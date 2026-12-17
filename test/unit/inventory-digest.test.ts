@@ -51,5 +51,18 @@ test("the live list is capped, with the overflow counted", () => {
   const out = inventoryDigest(many)
   expect(out.goals).toHaveLength(INVENTORY_LIVE_LIMIT)
   expect(out.moreLive).toBe(3)
+  expect(out.hint).toContain(`offset:${INVENTORY_LIVE_LIMIT}`)
   expect(JSON.stringify(out, null, 2).length).toBeLessThan(14000)
+  const rest = inventoryDigest(many, { offset: INVENTORY_LIVE_LIMIT })
+  expect(rest.goals.map((g) => g.slug)).toEqual([`g${INVENTORY_LIVE_LIMIT}`, `g${INVENTORY_LIVE_LIMIT + 1}`, `g${INVENTORY_LIVE_LIMIT + 2}`])
+  expect("moreLive" in rest).toBe(false)
+})
+
+test("the terminal:true list is capped the same way", () => {
+  const done = Array.from({ length: INVENTORY_LIVE_LIMIT + 4 }, (_, i) => goal(`d${i}`, "complete"))
+  const out = inventoryDigest(done, { includeTerminal: true })
+  expect(out.terminal).toHaveLength(INVENTORY_LIVE_LIMIT)
+  expect(out.moreTerminal).toBe(4)
+  expect(out.terminalCount).toBe(INVENTORY_LIVE_LIMIT + 4)
+  expect(out.hint).toContain("4 more terminal")
 })

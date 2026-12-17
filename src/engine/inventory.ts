@@ -55,16 +55,26 @@ export function inventoryRow(goal: GoalSummary): InventoryRow {
 
 /** T191: live-first inventory. Live = not archived and not terminal (drafts,
  * running/waiting/verifying, paused, blocked, needs_review, limited). Terminal
- * and archived goals are only counted unless `includeTerminal` asks for them. */
-export function inventoryDigest(goals: readonly GoalSummary[], options: { includeTerminal?: boolean } = {}) {
+ * and archived goals are only counted unless `includeTerminal` asks for them.
+ * Both lists show at most INVENTORY_LIVE_LIMIT rows from `offset`; what is
+ * left is counted (moreLive/moreTerminal) and the hint names the next offset. */
+export function inventoryDigest(goals: readonly GoalSummary[], options: { includeTerminal?: boolean; offset?: number } = {}) {
+  const offset = Math.max(0, Math.floor(options.offset ?? 0))
   const isDone = (g: GoalSummary) => !!g.archived || !!g.terminal
   const live = goals.filter((g) => !isDone(g)), terminal = goals.filter(isDone)
+  const page = (rows: GoalSummary[]) => rows.slice(offset, offset + INVENTORY_LIVE_LIMIT).map(inventoryRow)
+  const after = (rows: GoalSummary[]) => Math.max(0, rows.length - offset - INVENTORY_LIVE_LIMIT)
+  const moreLive = after(live), moreTerminal = options.includeTerminal ? after(terminal) : 0
+  const next = offset + INVENTORY_LIVE_LIMIT
   return {
-    goals: live.slice(0, INVENTORY_LIVE_LIMIT).map(inventoryRow),
-    ...(live.length > INVENTORY_LIVE_LIMIT ? { moreLive: live.length - INVENTORY_LIVE_LIMIT } : {}),
+    goals: page(live),
+    ...(moreLive ? { moreLive } : {}),
     terminalCount: terminal.length,
-    ...(options.includeTerminal ? { terminal: terminal.map(inventoryRow) } : {}),
-    hint: "Pass terminal:true to list terminal/archived goals, or key:<goal key> for one goal's full record.",
+    ...(options.includeTerminal ? { terminal: page(terminal), ...(moreTerminal ? { moreTerminal } : {}) } : {}),
+    hint: [
+      ...(moreLive || moreTerminal ? [`${moreLive ? `${moreLive} more live` : ""}${moreLive && moreTerminal ? " and " : ""}${moreTerminal ? `${moreTerminal} more terminal` : ""} goal(s) not shown: pass offset:${next} for the next page.`] : []),
+      "Pass terminal:true to list terminal/archived goals, or key:<goal key> for one goal's full record.",
+    ].join(" "),
   }
 }
 
