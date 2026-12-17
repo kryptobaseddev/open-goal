@@ -24,7 +24,7 @@ import { AmendmentStore, recoveryChoices, type AmendmentRequest } from "../engin
 import { classifyChange, policyAllows } from "../engine/policy"
 import { selectedReviewChoice, reviewExpired } from "../engine/owner-reviews"
 import { DecisionStore, decisionChoices, shouldReaskDecision, type DecisionKind, type DecisionRequest, type DecisionTarget } from "../engine/decisions"
-import { projectInventory } from "../engine/inventory"
+import { inventoryDigest, projectInventory } from "../engine/inventory"
 import { admissionNote } from "../engine/similarity"
 import { triageKickoff, type TriageAssessment, type TriageGoal } from "../engine/kickoff-triage"
 import { INTERVIEW_MODES, INTERVIEW_TOPICS, decideInterviewMode, planInterview, type GoalAnswers, type InterviewMode, type InterviewTopic } from "../engine/interview"
@@ -4323,6 +4323,11 @@ export class GoalApp {
     return this.withSessionMetadata(this.list())
   }
 
+  /** One goal's full inventory record, with its criteria/constraints details. */
+  private async goalDetails(key: string): Promise<GoalSummary | null> {
+    return (await this.withSessionMetadata(projectInventory(this.store, this.runs.values(), { detailsForKey: key, launches: this.launches.all() }).filter((g) => g.key === key)))[0] ?? null
+  }
+
   private async withSessionMetadata(rows: GoalSummary[]): Promise<GoalSummary[]> {
     // Read metadata from THIS connected server. A configured agent in YAML
     // is not proof of the agent actually attached to the recorded session.
@@ -4681,7 +4686,7 @@ export class GoalApp {
           return { view: state ? (this.view(state) ?? null) : null, launches }
         },
         list: async () => ({ goals: await this.inventory(), directory: this.root }),
-        details: async (input: { key: string }) => ({ goal: (await this.withSessionMetadata(projectInventory(this.store, this.runs.values(), { detailsForKey: input.key, launches: this.launches.all() }).filter((g) => g.key === input.key)))[0] ?? null }),
+        details: async (input: { key: string }) => ({ goal: await this.goalDetails(input.key) }),
         review: async (input: { sessionID: string; decisionId?: string }) => {
           try { return { ok: true, message: await this.reviewDecision(input.sessionID, input.decisionId) } }
           catch (error) { return { ok: false, message: String(error instanceof Error ? error.message : error), actionExecuted: false } }
@@ -4733,14 +4738,20 @@ export class GoalApp {
     }
 
     const tools = [
-      tool("manage", "Request a supported lifecycle operation on the EXACT selected project goal. Use goal_inventory for target key/runId/lock/sessionID. A current, explicit owner resume/continue message can authorize one resume of that same session/run/lock; the host reads and consumes the original message, never worker-supplied consent. Otherwise a native owner decision is prepared. A baseline rebase (action \"rebase\", optional commit, default HEAD) is OWNER-ONLY and a worker call is refused — the owner runs /goal rebase. Cannot waive criteria, approve evidence or execute arbitrary owner operations.", { properties: { action: { type: "string", enum: ["pause", "resume", "verify", "attach", "abort", "archive", "rebase"] }, target: GoalRpc.methods.manage.input.properties.target, commit: { type: "string", maxLength: 200, description: "rebase only: the commit the run's baseline moves to (default HEAD)" } }, required: ["action", "target"] }, async (args, context) => {
+      tool("manage", "Request a supported lifecycle operation on the EXACT selected project goal. Use goal_inventory for target key/runId/lock/sessionID (it lists live goals by default; pass terminal:true to see terminal and archived goals, e.g. to archive or inspect one). A current, explicit owner resume/continue message can authorize one resume of that same session/run/lock; the host reads and consumes the original message, never worker-supplied consent. Otherwise a native owner decision is prepared. A baseline rebase (action \"rebase\", optional commit, default HEAD) is OWNER-ONLY and a worker call is refused — the owner runs /goal rebase. Cannot waive criteria, approve evidence or execute arbitrary owner operations.", { properties: { action: { type: "string", enum: ["pause", "resume", "verify", "attach", "abort", "archive", "rebase"] }, target: GoalRpc.methods.manage.input.properties.target, commit: { type: "string", maxLength: 200, description: "rebase only: the commit the run's baseline moves to (default HEAD)" } }, required: ["action", "target"] }, async (args, context) => {
         // After reload this instance may have missed execution.started. A
         // model tool call proves the turn is still busy; resume must not
         // enqueue a competing kickoff alongside this owner-approved work.
         this.factsOf(context.sessionID).busy = true
         return this.manageGoal(context.sessionID, args.action, args.target, true, args.commit ? String(args.commit) : undefined)
       }),
-      tool("inventory", "Read every goal contract in THIS project: drafts, live/stopped/complete runs and archives, with real session/agent/progress/priority and existing contract metadata. Goal contracts are not CLEO tasks; never infer a goal parent from a task ID. Unknown/missing metadata is reported honestly; this performs no lifecycle operation.", { properties: {} }, async () => ({ goals: await this.inventory() })),
+      tool("inventory", "Read the goal contracts in THIS project, live first: by default every live goal (draft, running/waiting/verifying, paused, blocked, needs_review, limited) as its exact goal_manage target (key/runId/lock/sessionID) plus a one-line summary, and only a COUNT of terminal/archived goals. terminal:true also lists terminal/archived goals; key returns that one goal's full record (intent, outcome, steps, criteria, metadata). Goal contracts are not CLEO tasks; never infer a goal parent from a task ID. Unknown/missing metadata is reported honestly; this performs no lifecycle operation.", { properties: { terminal: { type: "boolean", description: "Also list terminal (complete/failed/aborted/superseded) and archived goals." }, key: { type: "string", maxLength: 300, description: "One goal's exact key: return its full record instead of the summary." }, offset: { type: "integer", minimum: 0, description: "Skip this many rows of each list (25 are shown at a time); the hint names the next offset." } } }, async (args) => {
+        if (typeof args.key === "string") {
+          const goal = await this.goalDetails(args.key)
+          return goal ? { goal } : { goal: null, message: `No goal has key ${args.key}. Call goal_inventory for current keys (terminal:true for terminal or archived goals); a key changes when a run restarts or is archived.` }
+        }
+        return inventoryDigest(await this.inventory(), { includeTerminal: args.terminal === true, offset: typeof args.offset === "number" ? args.offset : 0 })
+      }),
       tool("review", "Re-present this session's pending engine decision in a native owner form after dismissal/commentary. Optional decisionId selects the exact review; this never approves, resumes or executes an operation. Expired reviews need a new review; changed target generations are refused.", { properties: { decisionId: { type: "string", minLength: 1, maxLength: 256 } } }, async (args, context) => this.reviewDecision(context.sessionID, args.decisionId ? String(args.decisionId) : undefined)),
       tool("resolve_amendment", "Resolve an exact staged amendment from the actual owner's latest Composer chat. The host fetches that user message and binds it once; tool-supplied text, quoted/conditional/stale/replayed consent cannot authorize anything. No sidebar/manual command or fabricated form reply. The host honors explicit owner continuation (resume/continue/get it done) after accepting this reviewed next lock even if the optional hint is omitted or false. A true continueGoal hint still requires that same actual owner directive; it never approves criteria.", {
         properties: { decisionId: { type: "string", minLength: 1, maxLength: 256 }, action: { type: "string", enum: ["accept", "reject", "comment"] }, continueGoal: { type: "boolean" } }, required: ["decisionId", "action"],

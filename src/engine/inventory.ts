@@ -26,6 +26,58 @@ export function preferredRun(disk: RunState | undefined, memory: RunState | unde
   return disk
 }
 
+/** T191: `goal_inventory`'s default budget. A cold recovery once got 1091
+ * lines for 10+ goals (6 terminal) when it needed one; the default answer now
+ * lists only live goals as compact identity rows with a one-line summary and
+ * collapses terminal/archived goals into a count. Each row is capped at
+ * INVENTORY_SUMMARY_MAX summary chars (~120 tokens with its identity fields),
+ * and at most INVENTORY_LIVE_LIMIT rows are listed, so the default output stays
+ * under ~3.5k tokens however many goals the project holds. */
+export const INVENTORY_LIVE_LIMIT = 25
+export const INVENTORY_SUMMARY_MAX = 200
+
+/** One compact inventory row: the exact goal_manage target plus one line. */
+export type InventoryRow = Pick<GoalSummary, "key" | "slug" | "status" | "runId" | "lock" | "sessionID" | "sessionState"> & { summary: string }
+
+const clip = (text: string, max: number) => (text = text.replace(/\s+/g, " ").trim()).length > max ? `${text.slice(0, max - 1)}…` : text
+
+/** A goal reduced to one line: title, status, priority, proof, turn and next step. */
+export function inventoryRow(goal: GoalSummary): InventoryRow {
+  const next = goal.progress?.next ?? goal.progress?.note
+  const parts = [`${goal.status}${goal.priority ? ` [${goal.priority}]` : ""}`, `${goal.proven}/${goal.total} proven`, ...(goal.turn !== undefined ? [`turn ${goal.turn}`] : []), ...(goal.issues?.length ? [`${goal.issues.length} issue(s)`] : []), clip(goal.title, 80), ...(next ? [`next: ${next}`] : [])]
+  return {
+    key: goal.key, slug: goal.slug, status: goal.status,
+    ...(goal.runId ? { runId: goal.runId } : {}), ...(goal.lock ? { lock: goal.lock } : {}),
+    ...(goal.sessionID ? { sessionID: goal.sessionID } : {}), ...(goal.sessionState ? { sessionState: goal.sessionState } : {}),
+    summary: clip(parts.join(" · "), INVENTORY_SUMMARY_MAX),
+  }
+}
+
+/** T191: live-first inventory. Live = not archived and not terminal (drafts,
+ * running/waiting/verifying, paused, blocked, needs_review, limited). Terminal
+ * and archived goals are only counted unless `includeTerminal` asks for them.
+ * Both lists show at most INVENTORY_LIVE_LIMIT rows from `offset`; what is
+ * left is counted (moreLive/moreTerminal) and the hint names the next offset. */
+export function inventoryDigest(goals: readonly GoalSummary[], options: { includeTerminal?: boolean; offset?: number } = {}) {
+  const offset = Math.max(0, Math.floor(options.offset ?? 0))
+  const isDone = (g: GoalSummary) => !!g.archived || !!g.terminal
+  const live = goals.filter((g) => !isDone(g)), terminal = goals.filter(isDone)
+  const page = (rows: GoalSummary[]) => rows.slice(offset, offset + INVENTORY_LIVE_LIMIT).map(inventoryRow)
+  const after = (rows: GoalSummary[]) => Math.max(0, rows.length - offset - INVENTORY_LIVE_LIMIT)
+  const moreLive = after(live), moreTerminal = options.includeTerminal ? after(terminal) : 0
+  const next = offset + INVENTORY_LIVE_LIMIT
+  return {
+    goals: page(live),
+    ...(moreLive ? { moreLive } : {}),
+    terminalCount: terminal.length,
+    ...(options.includeTerminal ? { terminal: page(terminal), ...(moreTerminal ? { moreTerminal } : {}) } : {}),
+    hint: [
+      ...(moreLive || moreTerminal ? [`${moreLive ? `${moreLive} more live` : ""}${moreLive && moreTerminal ? " and " : ""}${moreTerminal ? `${moreTerminal} more terminal` : ""} goal(s) not shown: pass offset:${next} for the next page.`] : []),
+      "Pass terminal:true to list terminal/archived goals, or key:<goal key> for one goal's full record.",
+    ].join(" "),
+  }
+}
+
 /** Project-local, source-of-truth inventory. Archives are READ ONLY. The
  * machine registry and CLEO task tree are not a substitute for goal folders. */
 export function projectInventory(store: Store, live: Iterable<RunState> = [], options: { detailsForKey?: string; launches?: LaunchRequest[] } = {}): GoalSummary[] {
