@@ -37,10 +37,18 @@ test("after a reload the session's active goal is the running one, not a complet
     // A host reload rebuilds every mirrored run from disk.
     await host.client.location.reload()
 
+    let lastSnap: any // T198-DIAG (temporary)
     const active = await until(async () => {
-      const snapshot: any = await host.client.rpc(GoalRpc).snapshot({ sessionID: owner }).catch(() => undefined)
+      const snapshot: any = await host.client.rpc(GoalRpc).snapshot({ sessionID: owner }).catch((e: unknown) => { lastSnap = { error: String((e as any)?.message ?? e) }; return undefined })
+      if (snapshot) lastSnap = { slug: snapshot.view?.slug, status: snapshot.view?.status, reason: snapshot.view?.reason }
       return snapshot?.view?.slug === "a-live" ? snapshot : undefined
-    }, 20000)
+    }, 20000).catch(async (e) => {
+      console.log("T198-DIAG snap", JSON.stringify(lastSnap))
+      for (const slug of ["a-live", "z-finished"]) console.log("T198-DIAG", slug, (await host.readProject(`.opencode/goals/${slug}/run.json`).catch(() => "none")).slice(0, 400))
+      console.log("T198-DIAG errors", await host.readProject(".opencode/goals/_errors/ledger.jsonl").catch(() => "none"))
+      console.log("T198-DIAG log", host.log().slice(-4000))
+      throw e
+    })
     expect(active.view.slug).toBe("a-live")
     // A clean reload resumes the live run (v0.8.0 C1); the point is that the
     // session reports the LIVE goal and not the completed sibling.

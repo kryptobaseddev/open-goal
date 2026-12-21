@@ -79,3 +79,26 @@ jobs:
           "$OPENCODE_BINARY" --version
           files=$(ls test/host/*.test.ts | awk -v n=3 -v s=${{ matrix.shard }} 'NR % n == s % n')
           bun test $files --timeout 120000
+
+  # T198-DIAG (temporary): loop the two reload races to capture diagnostics.
+  diag:
+    name: T198 diag loop
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.14.0
+      - run: bun install --frozen-lockfile
+      - run: npm install -g @opencode/cli@2.6.6
+      - name: Loop
+        run: |
+          export OPENCODE_BINARY="$(command -v opencode)"
+          for i in $(seq 1 12); do
+            bun test test/host/refresh-convergence.test.ts --timeout 120000 2>&1 | grep -E "T198-DIAG|\(pass\)|\(fail\)" || true
+            bun test test/host/session-goal-shadowing.test.ts --timeout 120000 2>&1 | grep -E "T198-DIAG|\(pass\)|\(fail\)" || true
+          done

@@ -87,6 +87,13 @@ describe("snapshot convergence across reloads (T072)", () => {
       // the engine PUSHED a final update on the terminal transition (after
       // the reload — not only the initial attachment saw it)
       const afterReload = [...updates.slice(seenAfterReload), ...reattached]
+      if (!afterReload.some((u) => u.view?.status === "complete")) { // T198-DIAG (temporary)
+        console.log("T198-DIAG updates", JSON.stringify(updates.map((u: any) => [u.view?.status ?? "x", u.view?.turn ?? null])), "seen", seenAfterReload, "reattached", JSON.stringify(reattached.map((u: any) => [u.view?.status ?? "x", u.view?.turn ?? null])))
+        console.log("T198-DIAG ledger", JSON.stringify((await ledger(host)).map((e: any) => [e.t, e.type, e.status ?? e.kind ?? e.reason ?? ""])))
+        console.log("T198-DIAG errors", await host.readProject(".opencode/goals/_errors/ledger.jsonl").catch(() => "none"))
+        console.log("T198-DIAG run", (await host.readProject(".opencode/goals/demo/run.json")).slice(0, 600))
+        console.log("T198-DIAG log", host.log().slice(-4000))
+      }
       expect(afterReload.some((u) => u.view?.status === "complete")).toBe(true)
 
       // run.json on disk agrees with the snapshot (disk truth, not memory)
