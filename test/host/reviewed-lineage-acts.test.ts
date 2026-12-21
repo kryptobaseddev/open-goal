@@ -15,7 +15,7 @@ import { until } from "./harness"
 // scripts on PATH answering from files the test writes. A gh failure is
 // unknown, and refused.
 
-const CHILD = `schema: goal/v1
+const CHILD = (oracle = "oracle.txt") => `schema: goal/v1
 id: child
 title: Child goal whose lead accepts reviewed oracle changes
 intent: {verbatim: the lead accepts an oracle change that was reviewed on GitHub}
@@ -28,7 +28,7 @@ criteria:
   - id: C2
     statement: one.txt exists
     check: {kind: file, path: one.txt}
-protect: ["oracle.txt"]
+protect: ["${oracle}"]
 verification: {mode: host, max_rejections: 1}
 `
 
@@ -59,7 +59,7 @@ type Host = Awaited<ReturnType<typeof goalHost>>
 const find = (host: Host, pick: (e: any) => boolean) => until(async () => (await ledger(host, "child")).find(pick), 60000)
   .catch(async (error) => { throw new Error(`${error}; ledger tail: ${JSON.stringify((await ledger(host, "child")).slice(-6)).slice(-2500)}`) })
 
-async function reviewed() {
+async function reviewed(oracle = "oracle.txt") {
   const remote = mkdtempSync(join(tmpdir(), "ocg-remote-"))
   const bare = join(remote, "widgets.git")
   Bun.spawnSync(["git", "init", "--bare", "-q", "-b", "main", bare])
@@ -77,7 +77,7 @@ async function reviewed() {
     if (turn.trigger.includes("SHELL_NOW") && turn.results === 0) return { toolCalls: [{ name: "shell", args: { command: io.cmd } }] }
     return { text: "Nothing else to do." }
   })
-  const host = await goalHost(worker, { ".opencode/goals/child/goal.yaml": CHILD, "one.txt": "one\n", "oracle.txt": "v1\n", ".bin/gh": GH, ".bin/cleo": CLEO },
+  const host = await goalHost(worker, { ".opencode/goals/child/goal.yaml": CHILD(oracle), "one.txt": "one\n", [oracle]: "v1\n", ".bin/gh": GH, ".bin/cleo": CLEO },
     { env: { PATH: `.bin:${process.env.PATH}`, GIT_CONFIG_GLOBAL: config }, executable: [".bin/gh", ".bin/cleo"] })
   // The run records its origin when it starts; only that repository can prove a commit.
   git(host.project, "remote", "add", "origin", "https://github.com/acme/widgets.git")
@@ -94,7 +94,7 @@ async function reviewed() {
     head: () => git(host.project, "rev-parse", "HEAD"),
     /** The lead commits a protected change, and it lands on GitHub's main through PR #7. */
     landReviewed: async (trailer = "") => {
-      io.cmd = `printf 'v2 reviewed\\n' > oracle.txt && ${G} commit -qam "oracle fix"${trailer ? ` -m '${trailer}'` : ""}`
+      io.cmd = `printf 'v2 reviewed\\n' > '${oracle}' && ${G} commit -qam "oracle fix"${trailer ? ` -m '${trailer}'` : ""}`
       const trigger = `SHELL_NOW ${++n}`
       await host.client.session.prompt({ sessionID: lead, text: trigger } as any)
       await until(() => host.fixture.requests.some((r) => JSON.stringify(r.messages).includes(trigger) && turnOf(r).results > 0) || undefined, 60000)
@@ -105,7 +105,7 @@ async function reviewed() {
       return sha
     },
     verdicts: (reviewers: Array<{ sessionId: string; agentId?: string }>) =>
-      bin("log.json", { success: true, data: { entries: reviewers.map((reviewer) => ({ operation: "review.verdict", taskId: "T900", details: { prNumber: 7, verdict: "met", headSha: "h7", reviewer } })) } }),
+      bin("log.json", { success: true, data: { entries: reviewers.map((reviewer) => ({ operation: "review.verdict", taskId: "T900", details: { prNumber: 7, verdict: "met", headSha: "h7", ac: "AC1", reviewer } })) } }),
     act: async (action: string, extra: { arg?: string; commit?: string }) => {
       Object.assign(io, { target, action, arg: extra.arg, commit: extra.commit })
       const trigger = `ACT_NOW ${action} ${++n}`
@@ -155,7 +155,7 @@ describe("lineage acts over a reviewed protected change (T216)", () => {
 
       // No verdict at all.
       c.verdicts([])
-      expect(await c.act("rebase", { commit: sha })).toContain("PR #7 has no met cleo review verdict on its head")
+      expect(await c.act("rebase", { commit: sha })).toContain("PR #7 has no met cleo review verdict on T900 AC1 at its head")
 
       // gh cannot answer: unknown, refused.
       c.verdicts([{ sessionId: "ses_20261221_reviewer", agentId: "independent-reviewer" }])
@@ -165,6 +165,23 @@ describe("lineage acts over a reviewed protected change (T216)", () => {
       expect(await until(async () => (await refusals()).length >= 3 || undefined, 30000)).toBe(true)
       expect((await ledger(c.host, "child")).filter((e) => e.type === "protected-bless" || e.type === "baseline-rebase")).toEqual([])
       expect((await run(c.host, "child")).base.commit).toBe(c.started.base.commit)
+    } finally {
+      await c.stop()
+    }
+  }, 300000)
+
+  test("MEDIUM: a non-ASCII protected path is seen in the range: no verdict refuses the bless, an outside one allows it", async () => {
+    const oracle = "orácle-ü.txt"
+    const c = await reviewed(oracle)
+    try {
+      const sha = await c.landReviewed()
+      c.verdicts([])
+      const told = await c.act("bless", { arg: `${oracle} ${sha}` })
+      expect(told).toContain(`the review is missing for ${sha.slice(0, 12)}`)
+      expect((await ledger(c.host, "child")).filter((e) => e.type === "protected-bless")).toEqual([])
+      c.verdicts([{ sessionId: "ses_20261221_reviewer", agentId: "independent-reviewer" }])
+      await c.act("bless", { arg: `${oracle} ${sha}` })
+      expect(await find(c.host, (e) => e.type === "protected-bless")).toMatchObject({ path: oracle, commit: sha })
     } finally {
       await c.stop()
     }

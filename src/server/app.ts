@@ -61,7 +61,8 @@ const askedDecisionIds = new Set<string>()
 
 import { ascendingId, runId as newRunId } from "../util/ids"
 import { blobAt, changedSince, commitObjects, filesBetween, fingerprint, gitDigest, headCommit, matchesAny, isAncestor, notAncestors, numstat, rangeCommits, remoteUrl, resolveCommit, topLevel, worktreeBlob } from "../util/git"
-import { AttributionStore, attestPrefix, type AttributionRecord } from "./attribution-store"
+import { AttributionStore, attestPrefix, opencodeDataDir, type AttributionRecord } from "./attribution-store"
+import { HostGuard } from "./host-guard"
 import { githubProofs, type ReviewLineage } from "./github-proof"
 import { actRefusal, goalLineage, isParentAct, isSensitive, parentOf, standingOf, workerSessions, type ActFacts, type Standing } from "../engine/authority"
 import { delegationDecision, isDelegable, judgeCommit, reviewedDecision, type CommitFacts, type Provenance } from "../engine/delegation"
@@ -159,12 +160,12 @@ export class GoalApp {
   private openTurns = new Map<string, { objects: Map<string, Set<string>>; tainted: boolean }>()
   /** T197: the attestation nonces of each session's shell calls since its turn began. */
   private attestations = new Map<string, string[]>()
-  private attributionStore?: AttributionStore
-  /** T197: the host-owned attribution record store, outside the worktree. */
-  private get attr() {
-    this.attributionStore ??= new AttributionStore(this.root)
-    return this.attributionStore
-  }
+  /** T197: the host-owned attribution record store, outside the worktree,
+   *  and the guard over it, the repo's hooks and config: both pinned at
+   *  start from the host process's own environment. */
+  private readonly attr: AttributionStore
+  private readonly hostGuard: HostGuard
+  private guardedRoots = new Set<string>()
   private legacyLaunchForms = new Map<string, { sessionID: string; slug: string; lock: string; fieldKey: string; value: string; label: string }>()
   /** T066: the session's offered-but-unanswered decision, for resolution pairing. */
   private pendingDecisions = new Map<string, { id: string; kind: string; slug: string; at: number; message: EngineMessage }>()
@@ -207,6 +208,10 @@ export class GoalApp {
   constructor(private ctx: Context, readonly adapter: HarnessAdapter = OPENCODE_ADAPTER) {
     this.root = ctx.location.directory
     this.rootReal = canonical(this.root)
+    this.attr = new AttributionStore(this.root, opencodeDataDir(process.env))
+    this.hostGuard = new HostGuard(this.attr.home, { HOME: process.env.HOME, XDG_DATA_HOME: process.env.XDG_DATA_HOME })
+    this.hostGuard.addRepo(this.root)
+    this.guardedRoots.add(this.root)
     this.store = new Store(this.root)
     // T185: owner-state sidecars resolve through the same store the project's
     // runs use; the other root stays a read source for a pre-flip record.
@@ -1791,7 +1796,7 @@ export class GoalApp {
       const run = this.runs.get(sid)
       facts.drives = run ? isActive(run.status) : undefined
       // T197: serialized like turnEnded, so a start never interleaves an end.
-      void this.serial(async () => this.turnStarted(sid))
+      void this.serial(() => this.turnStarted(sid))
     }
     if (type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted") {
       this.factsOf(sid).busy = false
@@ -2336,7 +2341,7 @@ export class GoalApp {
   /** T197: a turn started. Every turn already in flight (here, or recorded
    *  by an earlier engine) taints it and is tainted by it; the commit objects
    *  that exist now are read, so only those created during it are its own. */
-  private turnStarted(sid: string) {
+  private async turnStarted(sid: string) {
     const runs = this.delegatingRuns().map((r) => ({ ...r, record: this.attr.read(r.state.runId) }))
     if (!runs.length) return
     const recorded = new Set(runs.flatMap((r) => r.record?.openTurns ?? []))
@@ -2345,7 +2350,7 @@ export class GoalApp {
     others.delete(sid)
     for (const [other, turn] of this.openTurns) if (other !== sid) turn.tainted = true
     const objects = new Map<string, Set<string>>()
-    for (const { root } of runs) if (!objects.has(root)) { const o = commitObjects(root); if (o) objects.set(root, o) }
+    for (const { root } of runs) if (!objects.has(root)) { const o = await commitObjects(root); if (o) objects.set(root, o) }
     this.openTurns.set(sid, { objects, tainted: others.size > 0 })
     this.attestations.delete(sid)
     for (const { state, record } of runs) if (record) this.attr.write(state.runId, { ...record, openTurns: [...new Set([...record.openTurns, sid])] })
@@ -2369,7 +2374,7 @@ export class GoalApp {
       const wasOpen = record.openTurns.includes(sid)
       record.openTurns = record.openTurns.filter((s) => s !== sid)
       const before = turn?.objects.get(root)
-      const now = before ? commitObjects(root) : undefined
+      const now = before ? await commitObjects(root) : undefined
       const created = before && now ? [...now].filter((sha) => !before.has(sha)) : []
       if (!created.length) { if (wasOpen) this.attr.write(state.runId, record); continue }
       const standing = await this.standingIn(state, sid)
@@ -3569,12 +3574,6 @@ export class GoalApp {
           throw new Error("Goal mode defers questions to the owner during a run. Make the most reasonable reversible choice and note it as an assumption in goal_progress, or call goal_block if this truly needs the owner.")
         // T197: the host's attribution record, hooks and mirror live outside the
         // worktree; no tool call may write them.
-        const hostDir = this.attr.home
-        for (const p of targetPaths(event.tool, event.input, [hostDir])) {
-          const abs = resolve(this.root, p)
-          if (abs === hostDir || abs.startsWith(`${hostDir}/`))
-            throw new Error("That path is the goal host's own delegation record (commit attribution, hooks and mirror). It is owned by the host; no agent may write it.")
-        }
         const paths = targetPaths(event.tool, event.input, [this.store.roots.goalsRel, this.store.roots.legacy.goalsRel])
         for (const p of paths) {
           const rel = relative(this.root, resolve(this.root, p))
@@ -3595,6 +3594,14 @@ export class GoalApp {
           if (live.some((s) => this.contractOf(s)?.protect.some((g) => globMatch(rel, g))))
             throw new Error(`${rel} is protected by the goal contract (an oracle the worker may not change). If it is wrong, call goal_flag.`)
         }
+        // T197: the host store, and the repo's hooks and config while a run is
+        // live. Every spelling is canonicalised (src/server/host-guard.ts); while
+        // a live run delegates or protects paths, a shell write target that
+        // cannot be resolved statically is refused.
+        const strict = live.some((s) => { const c = this.contractOf(s); return !!c && (!!c.autonomy.delegate?.length || c.protect.length > 0) })
+        for (const { root } of this.delegatingRuns()) if (!this.guardedRoots.has(root)) { this.guardedRoots.add(root); this.hostGuard.addRepo(root) }
+        const hostRefusal = this.hostGuard.check(event.tool, event.input, this.root, { strict, repo: live.length > 0 })
+        if (hostRefusal) throw new Error(hostRefusal)
         this.attestShellCall(event)
       }),
     )

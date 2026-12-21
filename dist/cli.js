@@ -9006,7 +9006,7 @@ function cleoRollupReport(rollup) {
 }
 
 // src/util/git.ts
-import { spawnSync } from "node:child_process";
+import { spawn as spawn2, spawnSync } from "node:child_process";
 import { createHash as createHash3 } from "node:crypto";
 import { existsSync as existsSync5, statSync as statSync2 } from "node:fs";
 import { join as join6 } from "node:path";
@@ -9020,7 +9020,7 @@ function storeExcludePaths(cwd) {
 }
 var storePathspecs = (cwd) => storeExcludePaths(cwd).map((rel) => `:(exclude)${rel}`);
 function git(cwd, args) {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 });
+  const result = spawnSync("git", ["-c", "core.quotePath=false", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 });
   return { ok: result.status === 0, out: result.stdout ?? "", code: result.status };
 }
 var isRepo = (cwd) => git(cwd, ["rev-parse", "--is-inside-work-tree"]).out.trim() === "true";
@@ -9908,9 +9908,7 @@ async function tick(deps) {
 import { existsSync as existsSync9, readFileSync as readFileSync9 } from "node:fs";
 
 // src/util/shell.ts
-import { spawn as spawn2, spawnSync as spawnSync2 } from "node:child_process";
-import { readdirSync as readdirSync4, readFileSync as readFileSync7 } from "node:fs";
-import { join as join8 } from "node:path";
+import { spawn as spawn3 } from "node:child_process";
 var LIMIT = 64 * 1024;
 var clip = (out) => out.length > LIMIT ? `${out.slice(0, LIMIT / 4)}
 …[truncated ${out.length - LIMIT / 2} chars]…
@@ -10009,7 +10007,7 @@ function killTree(child) {
 async function runShell(command, cwd, timeoutSeconds = 300, extraEnv = {}) {
   const shell = process.env.SHELL && process.env.SHELL.startsWith("/") ? process.env.SHELL : "/bin/sh";
   const started = Date.now();
-  const child = spawn2(shell, ["-lc", command], { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...extraEnv, CI: process.env.CI ?? "1" } });
+  const child = spawn3(shell, ["-lc", command], { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...extraEnv, CI: process.env.CI ?? "1" } });
   let stdout = "";
   let stderr = "";
   child.stdout.setEncoding("utf8").on("data", (chunk) => {

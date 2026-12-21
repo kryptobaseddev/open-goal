@@ -14,17 +14,19 @@
 //   BLESS (delegated, and T216's lineage bless): only GitHub. Every
 //   protected-path commit in range is reachable from the freshly fetched
 //   remote default branch AND arrived through a merged PR that carries a met
-//   cleo review verdict from a session outside the goal's lineage. A gh,
+//   cleo review verdict, on every criterion of EVERY task it closes (Closes:
+//   lines; Refs: never counts), from a session outside the goal's lineage. A gh,
 //   network or cleo failure is unknown, and refused. The owner keeps their
 //   own bless.
 //
 //   REBASE (delegated): the GitHub proof above, or the host's local record:
 //   an ancestor of the run's start commit, or a commit the host credited to a
 //   lead turn. A lead turn is credited only with commits whose objects were
-//   created during that turn, that the lead's own shell call attested (a
-//   per-call nonce its git hooks write; a process without that environment,
-//   such as a worker's leftover background job, an IDE or another tool,
-//   attests nothing), by a session outside the worker lineage, while no other
+//   created during that turn, that the lead's own shell call attested (the
+//   host's reference-transaction hook records the refs that call's own git
+//   processes commit, before any repo hook runs; a process without that
+//   environment, such as a worker's leftover background job, an IDE, another
+//   tool, or a repo hook the call chains to, attests nothing), by a session outside the worker lineage, while no other
 //   turn was in flight. A commit created during a worker-lineage turn is
 //   marked the worker's and is never downgraded. Anything else is
 //   unattributable and refused. The local record lives outside the worktree
@@ -32,17 +34,21 @@
 //   T216: a lineage lead (parent or ancestor) with no delegation may rebase
 //   over a protected change through the GitHub proof only.
 //
-// Residual limits (fail-open cases this cannot see, documented on purpose):
-//   - a worker process that reads the lead's environment or lists the host's
-//     attestation directory while the lead's shell call runs could attest its
-//     own commit made inside that window (same OS user; no isolation);
-//   - a shell command that writes the host store through a path spelled
-//     differently from the one the write guard matches;
-//   - "outside the goal's lineage" for a cleo reviewer is judged against the
-//     identities the host knows for the lineage: its OpenCode session ids and
-//     the Cleo-Session / Cleo-Agent trailers of commits the host attributed to
-//     a lineage session. A lineage agent reviewing under an unrelated CLEO
-//     identity it never committed with is not recognised.
+// Residual limits (fail-open cases this cannot see, documented on purpose;
+// the round-3 review accepts the first and third):
+//   1. a worker process running as the same OS user that reads the lead's
+//      environment, or peeks into the host's attestation directory (it is
+//      write+search only, so this takes a deliberate chmod), while the lead's
+//      shell call runs, could attest its own commit made inside that window;
+//   2. while no live run delegates or protects a path, a shell write whose
+//      target is computed at run time (no guarded spelling in its words) is
+//      not refused; every literal, symlinked, aliased or $HOME/~/XDG spelling
+//      is (src/server/host-guard.ts);
+//   3. "outside the goal's lineage" for a cleo reviewer is judged against the
+//      identities the host knows for the lineage: its OpenCode session ids and
+//      the Cleo-Session / Cleo-Agent trailers of commits the host attributed to
+//      a lineage session. A lineage agent reviewing under an unrelated CLEO
+//      identity it never committed with is not recognised.
 //
 // Pure on purpose; pinned by test/unit/delegation.test.ts.
 import type { RangeCommit } from "../util/git"

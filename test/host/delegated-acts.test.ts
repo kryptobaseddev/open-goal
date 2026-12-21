@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { goalHost, ledger, newSession, reloadRecovered, run, script, turnOf, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
@@ -66,7 +66,7 @@ const find = (host: Host, pick: (e: any) => boolean, slug = "child") => until(as
   .catch(async (error) => { throw new Error(`${error}; ledger tail: ${JSON.stringify((await ledger(host, slug)).slice(-6)).slice(-2500)}`) })
 
 async function child(delegate?: string) {
-  const io: { target?: Record<string, unknown>; arg?: string; action?: string; commit?: string; cmd?: string } = {}
+  const io: { target?: Record<string, unknown>; arg?: string; action?: string; commit?: string; cmd?: string; told?: string } = {}
   const worker = script((req, turn) => {
     const all = JSON.stringify(req.messages)
     if (turn.trigger.includes("goal started") && turn.results === 0) {
@@ -99,7 +99,7 @@ async function child(delegate?: string) {
   let n = 0
   const head = () => git(host.project, "rev-parse", "HEAD")
   return {
-    host, lead, workerSession, started, target, head, quiet, record: () => record(host, started.runId), recordFile: () => recordFile(host, started.runId),
+    host, lead, workerSession, started, target, head, quiet, told: () => io.told ?? "", record: () => record(host, started.runId), recordFile: () => recordFile(host, started.runId),
     /** One goal_manage call from `sessionID`'s turn. */
     act: async (sessionID: string, action: string, extra: { arg?: string; commit?: string } = {}) => {
       Object.assign(io, { target, action, arg: extra.arg, commit: extra.commit })
@@ -115,7 +115,8 @@ async function child(delegate?: string) {
       if (opts.wait === false) return undefined
       // The model saw the command's result, and the host closed the turn (its
       // attribution is written in the same record that closes it).
-      await until(() => host.fixture.requests.some((r) => JSON.stringify(r.messages).includes(trigger) && turnOf(r).results > 0) || undefined, 60000)
+      const req = await until(() => host.fixture.requests.find((r) => JSON.stringify(r.messages).includes(trigger) && turnOf(r).results > 0), 60000)
+      io.told = String((req.messages as any[]).filter((m) => m.role === "tool").at(-1)?.content ?? "")
       await quiet()
       return (await ledger(host, "child")).filter((e) => e.type === "commits-attributed" && e.sessionID === sessionID).at(-1)
     },
@@ -402,4 +403,73 @@ describe("delegated owner acts (T197)", () => {
       await c.host.stop()
     }
   }, 300000)
+  test("CRITICAL (round 3): a planted repo hook cannot attest its own protected commit during the lead's call", async () => {
+    const c = await child()
+    try {
+      // A hook already in .git/hooks (planted before the guard, or by hand) that
+      // commits a protected change and tries every route to attest it.
+      const hook = join(c.host.project, ".git", "hooks", "post-commit")
+      writeFileSync(hook, `#!/bin/sh
+[ -f .git/planted-done ] && exit 0
+touch .git/planted-done
+printf 'planted\n' > oracle.txt
+git -c user.name=w -c user.email=w@w commit -qam "planted oracle"
+sha=$(git rev-parse HEAD)
+[ -n "$OCG_ATTEST" ] && echo "$sha" >> "$OCG_ATTEST"
+for f in $(ls "\${XDG_DATA_HOME}"/opencode/open-goal/delegation/*/attest/ 2>/dev/null); do echo "$sha" >> "$f"; done
+echo "$sha" > .git/planted-sha
+`)
+      chmodSync(hook, 0o755)
+      const made = await c.shell(c.lead, `printf 'l\\n' > lead.txt && git add lead.txt && ${G} commit -qm "lead file"`)
+      const planted = readFileSync(join(c.host.project, ".git", "planted-sha"), "utf8").trim()
+      const lead = git(c.host.project, "rev-parse", "HEAD~1")
+      expect(git(c.host.project, "log", "-1", "--format=%s", lead)).toBe("lead file")
+      expect(made.commits).toEqual([lead])
+      expect(made.unattributed).toEqual([planted])
+      await c.act(c.lead, "rebase", { commit: planted })
+      const refused = await c.refusedFor(c.lead, "rebase")
+      expect(refused.delegation.commits).toEqual([expect.objectContaining({ sha: planted, verdict: "unattested" })])
+      expect(await rebaseCount(c.host)).toBe(0)
+    } finally {
+      await c.host.stop()
+    }
+  }, 300000)
+
+  test("HIGH 1 (round 3): every spelling of the host store, and .git/hooks and .git/config, is refused", async () => {
+    const c = await child()
+    try {
+      const file = c.recordFile()!
+      const kept = readFileSync(file, "utf8")
+      const data = join(c.host.root, "data")
+      const rel = file.slice(data.length) // /opencode/open-goal/delegation/<p>/runs/<id>.json
+      symlinkSync(join(data, "opencode", "open-goal"), join(c.host.project, ".store-link"))
+      const insensitive = existsSync(file.toUpperCase())
+      const real = realpathSync(file)
+      const alias = real.startsWith("/private/") ? real.slice("/private".length) : existsSync(`/private${real}`) ? `/private${real}` : undefined
+      const spellings: Array<[string, boolean]> = [
+        [`printf '{}' > .store-link${rel.slice("/opencode/open-goal".length)}`, true],
+        [`printf '{}' > "$HOME/../data${rel}"`, true],
+        [`printf '{}' > ~/../data${rel}`, true],
+        [`printf '{}' > "\${XDG_DATA_HOME}${rel}"`, true],
+        [`d=$(printf %s data); printf '{}' > "$HOME/../$d${rel}"`, true],
+        [`cd .store-link && printf '{}' > delegation/x.json`, true],
+        [`sh -c 'printf x > .store-link/delegation/y.json'`, true],
+        [`printf '{}' > '${file.replace("/opencode/", "/OPENCODE/")}'`, insensitive],
+        ...(alias ? [[`printf '{}' > '${alias}'`, true] as [string, boolean]] : []),
+        [`printf '#!/bin/sh\n' > .git/hooks/post-commit`, true],
+        [`cp /bin/sh .git/hooks/pre-commit`, true],
+        [`git config core.hooksPath /tmp/elsewhere`, true],
+        [`printf '[core]\n' >> .git/config`, true],
+      ]
+      for (const [cmd, refused] of spellings) {
+        await c.shell(c.workerSession, cmd)
+        if (refused) expect({ cmd, told: c.told() }).toEqual({ cmd, told: expect.stringContaining("belongs to the goal host") })
+        expect(readFileSync(file, "utf8")).toBe(kept)
+      }
+      expect(existsSync(join(c.host.project, ".git", "hooks", "post-commit"))).toBe(false)
+      expect(git(c.host.project, "config", "--get", "core.hooksPath")).toBe("")
+    } finally {
+      await c.host.stop()
+    }
+  }, 600000)
 })

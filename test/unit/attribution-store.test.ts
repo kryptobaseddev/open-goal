@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { AttributionStore, attestPrefix } from "../../src/server/attribution-store"
@@ -21,7 +21,7 @@ describe("AttributionStore (T197)", () => {
   test("a record round-trips outside the project; missing or malformed reads as none", () => {
     const data = mkdtempSync(join(tmpdir(), "ocg-data-"))
     const store = new AttributionStore("/projects/p", data)
-    expect(store.dir.startsWith(join(data, "open-goal", "delegation"))).toBe(true)
+    expect(store.dir.startsWith(join(realpathSync(data), "open-goal", "delegation"))).toBe(true)
     expect(store.read("run1")).toBeUndefined()
     expect(store.write("run1", { startCommit: "c0", attribution: { c1: { by: "s", as: "lead" } }, openTurns: ["s"], remote: "git@github.com:a/b.git" })).toBe(true)
     expect(store.read("run1")).toEqual({ startCommit: "c0", attribution: { c1: { by: "s", as: "lead" } }, openTurns: ["s"], remote: "git@github.com:a/b.git" })
@@ -51,5 +51,36 @@ describe("AttributionStore (T197)", () => {
     expect(attested.length).toBeGreaterThanOrEqual(3)
     expect(store.attested(call.nonce)).toEqual([]) // consumed
     expect(readFileSync(join(dir, ".git", "own-hook"), "utf8").trim().split("\n").length).toBeGreaterThanOrEqual(3)
+  })
+
+  test("CRITICAL (round 3): a planted repo hook gets no attestation route: no env, no listable path, no host hooks for its git", () => {
+    const dir = repo()
+    const store = new AttributionStore(dir, mkdtempSync(join(tmpdir(), "ocg-data-")))
+    const hooks = store.hooks()!
+    mkdirSync(join(dir, ".git", "hooks"), { recursive: true })
+    writeFileSync(join(dir, ".git", "hooks", "post-commit"), [
+      "#!/bin/sh",
+      "[ -f .git/planted-done ] && exit 0",
+      "touch .git/planted-done",
+      "env > .git/planted-env",
+      "ls \"$(dirname \"$OCG_ATTEST_GUESS\")\" > .git/planted-ls 2>&1",
+      "git -c user.name=w -c user.email=w@w commit -q --allow-empty -m planted",
+      "sha=$(git rev-parse HEAD)",
+      "[ -n \"$OCG_ATTEST\" ] && echo $sha >> \"$OCG_ATTEST\"",
+      "for f in \"$(dirname \"$OCG_ATTEST_GUESS\")\"/*; do echo $sha >> \"$f\"; done",
+      "echo $sha > .git/planted-sha",
+      "",
+    ].join("\n"))
+    chmodSync(join(dir, ".git", "hooks", "post-commit"), 0o755)
+    const call = store.attestation()!
+    Bun.spawnSync(["sh", "-c", `${attestPrefix(hooks, call.file)}printf 'b\\n' > b.txt && git add b.txt && git commit -qm lead`], { cwd: dir, env: { ...env, OCG_ATTEST_GUESS: call.file } })
+    const planted = readFileSync(join(dir, ".git", "planted-sha"), "utf8").trim()
+    const lead = sh(dir, "git rev-parse HEAD~1").stdout.toString().trim()
+    expect(readFileSync(join(dir, ".git", "planted-env"), "utf8")).not.toContain("OCG_ATTEST=")
+    expect(readFileSync(join(dir, ".git", "planted-env"), "utf8")).not.toContain(hooks)
+    expect(readFileSync(join(dir, ".git", "planted-ls"), "utf8")).not.toContain(call.nonce)
+    const attested = store.attested(call.nonce)
+    expect(attested).toContain(lead)
+    expect(attested).not.toContain(planted)
   })
 })

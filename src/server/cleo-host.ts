@@ -26,7 +26,7 @@ export const defaultRunner: Runner = (command, args, timeoutMs = 2500) =>
 /** Run git and return stdout; never throws (empty string on failure). */
 export async function gitText(root: string, args: string[]): Promise<string> {
   try {
-    const child = Bun.spawn(["git", ...args], { cwd: root, stdout: "pipe", stderr: "ignore" })
+    const child = Bun.spawn(["git", "-c", "core.quotePath=false", ...args], { cwd: root, stdout: "pipe", stderr: "ignore" })
     const [out] = await Promise.all([new Response(child.stdout).text(), child.exited])
     return out
   } catch {

@@ -1,6 +1,6 @@
 // Worktree fingerprints: progress is measured by authoritative state change,
 // not by how much the model talked.
-import { spawnSync } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, statSync } from "node:fs"
 import { join } from "node:path"
@@ -28,7 +28,9 @@ const storePathspecs = (cwd: string) => storeExcludePaths(cwd).map((rel) => `:(e
 
 function git(cwd: string, args: string[]): { ok: boolean; out: string; code: number | null } {
   // node:child_process so the bin also runs on plain Node (Bun implements it too).
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 })
+  // core.quotePath=false: paths come back as written (UTF-8), never octal-quoted,
+  // so a non-ASCII protected path still matches its glob.
+  const result = spawnSync("git", ["-c", "core.quotePath=false", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 })
   return { ok: result.status === 0, out: result.stdout ?? "", code: result.status }
 }
 
@@ -192,16 +194,38 @@ export function notAncestors(cwd: string, shas: string[], base: string): Set<str
 }
 
 /** T197: every commit object in the repository now, packed or loose,
- *  reachable or not (a commit-tree result, a deleted branch's commits).
- *  A commit absent from a turn's starting set was created during that turn.
- *  undefined when git fails. */
-export function commitObjects(cwd: string): Set<string> | undefined {
-  if (!isRepo(cwd)) return undefined
-  const r = git(cwd, ["cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectname)"])
-  if (!r.ok) return undefined
-  const out = new Set<string>()
-  for (const line of r.out.split("\n")) if (line.startsWith("commit ")) out.add(line.slice(7).trim())
-  return out
+ *  reachable or not (a commit-tree result, a deleted branch's commits),
+ *  streamed (cat-file --batch-all-objects --unordered; measured on this repo:
+ *  ~90 ms for 5.3k objects, cheaper than rev-list --all --reflog plus
+ *  fsck --unreachable). A commit absent from a turn's starting set was
+ *  created during that turn. undefined, so nothing is credited, when git
+ *  fails, times out, or the repository holds more than `cap` commits. */
+export function commitObjects(cwd: string, cap = 2_000_000, timeoutMs = 120_000): Promise<Set<string> | undefined> {
+  return new Promise((resolve) => {
+    const out = new Set<string>()
+    let rest = ""
+    let done = false
+    const finish = (value: Set<string> | undefined) => { if (!done) { done = true; clearTimeout(timer); resolve(value) } }
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn("git", ["-c", "core.quotePath=false", "cat-file", "--batch-all-objects", "--unordered", "--batch-check=%(objecttype) %(objectname)"], { cwd, stdio: ["ignore", "pipe", "ignore"] })
+    } catch {
+      return resolve(undefined)
+    }
+    const timer = setTimeout(() => { child.kill(); finish(undefined) }, timeoutMs)
+    child.on("error", () => finish(undefined))
+    child.stdout!.setEncoding("utf8")
+    child.stdout!.on("data", (chunk: string) => {
+      const lines = (rest + chunk).split("\n")
+      rest = lines.pop() ?? ""
+      for (const line of lines) if (line.startsWith("commit ")) out.add(line.slice(7).trim())
+      if (out.size > cap) { child.kill(); finish(undefined) }
+    })
+    child.on("close", (code) => {
+      if (rest.startsWith("commit ")) out.add(rest.slice(7).trim())
+      finish(code === 0 && out.size <= cap ? out : undefined)
+    })
+  })
 }
 
 /** T197: the URL configured for `origin`, as written (url.insteadOf is not

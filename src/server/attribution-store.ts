@@ -12,7 +12,7 @@
 // own hook. A process without that environment (a worker's background job, an
 // IDE, another tool) attests nothing.
 import { createHash, randomBytes } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import type { Attribution } from "../engine/delegation"
@@ -36,7 +36,12 @@ export class AttributionStore {
   /** Every project's records, hooks and mirrors: the write guard covers it all. */
   readonly home: string
   constructor(projectRoot: string, dataDir = opencodeDataDir()) {
-    this.home = join(dataDir, "open-goal")
+    // Pinned once, canonical: the write guard compares real paths against it.
+    const home = join(dataDir, "open-goal")
+    try { mkdirSync(home, { recursive: true }) } catch {}
+    let real = home
+    try { real = realpathSync.native(home) } catch {}
+    this.home = real
     this.dir = join(this.home, "delegation", createHash("sha256").update(projectRoot).digest("hex").slice(0, 16))
   }
   private runFile(runId: string) { return join(this.dir, "runs", `${runId.replace(/[^A-Za-z0-9_-]/g, "_")}.json`) }
@@ -85,10 +90,13 @@ export class AttributionStore {
     }
   }
 
-  /** A fresh attestation file for one shell call. */
+  /** A fresh attestation file for one shell call. The directory is
+   *  write+search only (0300): a file is reachable only by its random name,
+   *  which only the call's own wrapper hook holds; nothing can list it. */
   attestation(): { nonce: string; file: string } | undefined {
     try {
       mkdirSync(join(this.dir, "attest"), { recursive: true })
+      chmodSync(join(this.dir, "attest"), 0o300)
       const nonce = randomBytes(16).toString("hex")
       return { nonce, file: join(this.dir, "attest", nonce) }
     } catch {
@@ -111,24 +119,30 @@ export class AttributionStore {
 
 const HOOK_NAMES = ["applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-commit", "pre-rebase", "post-checkout", "post-merge", "pre-push", "post-rewrite", "reference-transaction", "pre-auto-gc", "push-to-checkout", "sendemail-validate", "post-index-change"]
 
-// Records the commit each post-commit/post-merge/post-rewrite creates for the
-// calling lead shell, then runs the repository's own hook of the same name
-// (its hooks directory read with this override removed).
+// Records, for the calling lead shell only, the ref updates its own git
+// processes commit (reference-transaction "committed", read before any other
+// hook can move a ref), then runs the repository's own hook of the same name.
+// The attestation path leaves the environment before anything else runs: the
+// chained hook, and every git it starts, get neither OCG_ATTEST nor the host
+// hooksPath, and the path is held only in an unexported shell variable.
 const HOOK_SCRIPT = `#!/bin/sh
+attest=$OCG_ATTEST
+unset OCG_ATTEST
 name=$(basename "$0")
 own=$(env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 git rev-parse --path-format=absolute --git-path "hooks/$name" 2>/dev/null)
 [ "$own" = "$0" ] && own=
-case "$name" in
-  post-commit|post-merge)
-    [ -n "$OCG_ATTEST" ] && git rev-parse HEAD >> "$OCG_ATTEST" 2>/dev/null ;;
-  post-rewrite)
-    input=$(cat)
-    [ -n "$OCG_ATTEST" ] && printf '%s\\n' "$input" | awk '{print $2}' >> "$OCG_ATTEST" 2>/dev/null
-    if [ -n "$own" ] && [ -x "$own" ]; then printf '%s\\n' "$input" | env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 "$own" "$@"; exit $?; fi
-    exit 0 ;;
-esac
-if [ -n "$own" ] && [ -x "$own" ]; then exec env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 "$own" "$@"; fi
-exit 0
+chain() {
+  if [ -n "$own" ] && [ -x "$own" ]; then env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 -u OCG_ATTEST "$own" "$@"; else return 0; fi
+}
+if [ "$name" = reference-transaction ]; then
+  input=$(cat)
+  if [ "$1" = committed ] && [ -n "$attest" ]; then printf '%s\\n' "$input" | awk '$2 !~ /^0+$/ {print $2}' >> "$attest" 2>/dev/null; fi
+  attest=
+  printf '%s\\n' "$input" | chain "$@"
+  exit $?
+fi
+attest=
+chain "$@"
 `
 
 /** The shell prefix that gives one lead call its hooks and attestation file. */
