@@ -4,7 +4,7 @@ import { join, relative } from "node:path"
 import { ownerStatePath } from "../../src/engine/owner-state"
 import { resolveStoreRoots } from "../../src/engine/store-root"
 import { GoalRpc } from "../../src/rpc"
-import { PLUGIN, goalHost, ledger, newSession, run, script, turnOf, waitStatus } from "./goal.helpers"
+import { PLUGIN, goalHost, ledger, liveNotices, newSession, run, script, turnOf, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 // Three owner-facing defects, each proven on a real `opencode serve`:
@@ -125,9 +125,13 @@ test("T204: on a project whose store is .cleo/goals the start picker orders draf
 
     const goalRpc = (host.client as any).rpc(GoalRpc)
     const notices: any[] = [], decisions: any[] = []
+    const sessionID = await newSession(host)
+    // T231: join the event stream only once it is proven live, so the fast
+    // picker answer cannot beat the subscription (the warm-up help stays out).
+    const live = await liveNotices(host, sessionID)
     goalRpc.events.on("notice", (event: any) => notices.push(event.data))
     goalRpc.events.on("decision", (event: any) => decisions.push(event.data))
-    const sessionID = await newSession(host)
+    live.off()
     await host.client.session.command({ sessionID, name: "goal", text: "start" } as any)
     const picker = await until(async () => decisions.find((d) => d.sessionID === sessionID && d.kind === "start-picker"), 10000)
     expect(picker.choices.map((choice: any) => choice.arg)).toEqual([fresh, stale])
@@ -182,8 +186,11 @@ test("T205: /goal help names the installed version", async () => {
   try {
     const goalRpc = (host.client as any).rpc(GoalRpc)
     const notices: any[] = []
-    goalRpc.events.on("notice", (event: any) => notices.push(event.data))
     const sessionID = await newSession(host)
+    // T231: subscribe once the stream is proven live; the warm-up help stays out
+    const live = await liveNotices(host, sessionID)
+    goalRpc.events.on("notice", (event: any) => notices.push(event.data))
+    live.off()
     await host.client.session.command({ sessionID, name: "goal", text: "help" } as any)
 
     const help = await until(async () => notices.find((n) => n.sessionID === sessionID && n.text.startsWith("# open-goal v"))?.text, 10000)
