@@ -3,8 +3,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { until } from "./harness"
-import { goalHost, newSession, script } from "./goal.helpers"
-import { GoalRpc } from "../../src/rpc"
+import { commandNotice, goalHost, newSession, script } from "./goal.helpers"
 
 // T171 — the criterion → task map, one evidence write per (task, gate), the
 // read-only saga/epic rollup, and the refusal to close without proof, end to end
@@ -132,16 +131,6 @@ function fixture(acs: Record<string, string>, mode?: "no-evidence") {
   }
 }
 
-async function command(host: Awaited<ReturnType<typeof goalHost>>, sessionID: string, text: string, match: RegExp): Promise<string> {
-  const goalRpc = (host.client as any).rpc(GoalRpc)
-  const notices: string[] = []
-  const off = goalRpc.events.on("notice", (e: any) => notices.push(String(e?.data?.text ?? e?.text ?? "")))
-  await host.client.session.command({ sessionID, name: "goal", text } as any)
-  const found = await until(async () => notices.find((n) => match.test(n)) ?? undefined, 60000)
-  off?.()
-  return found ?? notices.join("\n")
-}
-
 function head(host: Awaited<ReturnType<typeof goalHost>>): string {
   const out = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: host.project })
   return out.stdout.toString().trim()
@@ -159,7 +148,7 @@ describe("CLEO evidence rollup (T171)", () => {
     const host = await goalHost(idle, { ...projectFiles(broken), ".opencode/goals/broken/goal.yaml": broken.replace("id: demo", "id: broken") }, { env: fx.env })
     try {
       const sessionID = await newSession(host)
-      const text = await command(host, sessionID, "validate broken", /cleo\.tasks/)
+      const text = await commandNotice(host, sessionID, "validate broken", /cleo\.tasks/)
       expect(text).toContain("cleo.tasks does not declare")
       expect(text).toContain("T912#AC1")
       // validation never ran a CLEO write
@@ -178,7 +167,7 @@ describe("CLEO evidence rollup (T171)", () => {
       await until(async () => existsSync(join(host.project, ".opencode/goals/demo/run.json")), 30000)
       const sha = head(host)
 
-      const first = await command(host, sessionID, `cleo sync demo T911@${sha} T912@${sha}`, /completed|not completed/)
+      const first = await commandNotice(host, sessionID, `cleo sync demo T911@${sha} T912@${sha}`, /completed|not completed/)
       expect(first).toContain("✓ T911 completed")
       expect(first).toContain("✓ T912 completed")
       const writes = fx.calls().filter((c) => c.startsWith("verify"))
@@ -191,7 +180,7 @@ describe("CLEO evidence rollup (T171)", () => {
       expect(writes.find((c) => c.includes("--gate implemented") && c.includes("T911"))).toContain("satisfies:T911#AC1")
 
       const before = fx.calls().filter((c) => c.startsWith("verify")).length
-      const second = await command(host, sessionID, `cleo sync demo T911@${sha} T912@${sha}`, /completed|not completed/)
+      const second = await commandNotice(host, sessionID, `cleo sync demo T911@${sha} T912@${sha}`, /completed|not completed/)
       expect(second).toContain("reused")
       // no duplicate evidence write on the second pass
       expect(fx.calls().filter((c) => c.startsWith("verify"))).toHaveLength(before)
@@ -209,7 +198,7 @@ describe("CLEO evidence rollup (T171)", () => {
       await host.client.session.command({ sessionID, name: "goal", text: "start demo" } as any)
       await until(async () => existsSync(join(host.project, ".opencode/goals/demo/run.json")), 30000)
 
-      const report = await command(host, sessionID, "cleo rollup demo", /CLEO rollup/)
+      const report = await commandNotice(host, sessionID, "cleo rollup demo", /CLEO rollup/)
       expect(report).toContain("read-only")
       expect(report).toContain("saga T900 Evidence saga (pending)")
       expect(report).toContain("epic T910 Rollup epic (pending) · 1/2 tasks proven")
@@ -220,7 +209,7 @@ describe("CLEO evidence rollup (T171)", () => {
       // read-only: no verify/complete was issued by a status command
       expect(fx.calls().filter((c) => c.startsWith("verify") || c.startsWith("complete"))).toEqual([])
 
-      const status = await command(host, sessionID, "status", /CLEO rollup:/)
+      const status = await commandNotice(host, sessionID, "status", /CLEO rollup:/)
       expect(status).toContain("CLEO rollup: saga T900 (pending)")
       expect(status).toContain("epics: T910 1/2 proven")
     } finally {
@@ -237,7 +226,7 @@ describe("CLEO evidence rollup (T171)", () => {
       await until(async () => existsSync(join(host.project, ".opencode/goals/demo/run.json")), 30000)
       const sha = head(host)
       // T999 is linked nowhere in the contract, so the plan has no gate to write
-      const text = await command(host, sessionID, `cleo sync demo T999@${sha}`, /not completed|refusing/)
+      const text = await commandNotice(host, sessionID, `cleo sync demo T999@${sha}`, /not completed|refusing/)
       expect(text).toContain("not completed")
       expect(text).toContain("refusing to close a task without proof")
       expect(fx.calls().filter((c) => c.startsWith("complete"))).toEqual([])

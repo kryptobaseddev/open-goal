@@ -151,6 +151,25 @@ export async function reloadRecovered(host: Awaited<ReturnType<typeof goalHost>>
   return goalRecovered(host, before, timeoutMs)
 }
 
+/** T231: send `/goal <text>` and return the first notice matching `match`.
+ *  Subscribing and sending at once loses a fast answer (validation replies in
+ *  the same tick): `events.on` was still connecting, the notice is never
+ *  redelivered, and the wait ran out. The "socket connection was closed"
+ *  ECONNRESET in those logs was host.stop() killing the stream that the
+ *  timed-out test never released, not a server restart. So the subscription is
+ *  proven live first (liveNotices) and always released here. */
+export async function commandNotice(host: Awaited<ReturnType<typeof goalHost>>, sessionID: string, text: string, match: RegExp, timeoutMs = 60000): Promise<string> {
+  const live = await liveNotices(host, sessionID)
+  try {
+    await host.client.session.command({ sessionID, name: "goal", text } as any)
+    return await until(async () => live.notices.find((n) => match.test(n)), timeoutMs).catch((error) => {
+      throw new Error(`${error}; notices seen: ${JSON.stringify(live.notices)}`)
+    })
+  } finally {
+    live.off()
+  }
+}
+
 /** A location reload re-runs plugin setup; `reload()` resolves before the
  *  new surface exists, so callers wait for it before the next rpc call. */
 export async function reloadHost(host: Awaited<ReturnType<typeof goalHost>>) {
