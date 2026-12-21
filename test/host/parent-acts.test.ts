@@ -80,14 +80,17 @@ describe("parent acts (T207)", () => {
         await prompt(host, sessionID, `ACT_NOW ${action} ${arg ?? ""}`)
       }
 
-      // AC2 — the worker's tool call and an RPC call carrying the worker's
-      // session are refused, and nothing changes.
+      // AC2 — the worker's tool call is refused, and nothing changes.
       await act(workerSession, "approve", "C1")
       expect(await find(host, "child", (e) => e.type === "lineage-refused" && e.source === "tool" && e.actorSessionID === workerSession && e.action === "approve")).toMatchObject({ standing: "worker" })
-      const rpc = (host.client as any).rpc(GoalRpc)
-      expect((await rpc.act({ sessionID: workerSession, action: "reject", arg: "C1 the worker judging itself" })).ok).toBe(false)
-      expect(await find(host, "child", (e) => e.type === "lineage-refused" && e.source === "rpc" && e.action === "reject")).toMatchObject({ standing: "worker", actorSessionID: workerSession })
       expect((await run(host, "child")).criteria.C1.status).not.toBe("pass")
+      // The RPC is the TUI and owner surface (the worker model has only tools):
+      // the dashboard's approve in the goal's own session stays allowed, audited.
+      const rpc = (host.client as any).rpc(GoalRpc)
+      expect((await rpc.act({ sessionID: workerSession, action: "approve", arg: "C1" })).ok).toBe(true)
+      expect(await find(host, "child", (e) => e.type === "authority-act" && e.action === "approve")).toMatchObject({ standing: "worker-session-rpc", source: "rpc", authority: "guardrail", actorSessionID: workerSession, ok: true })
+      expect((await run(host, "child")).criteria.C1).toMatchObject({ status: "pass", by: "human" })
+      await until(async () => ((await run(host, "child")).status !== "verifying" ? true : undefined), 30000)
       // The owner's typed /goal in the goal's own session (the composer; the
       // worker model has only tools) stays allowed, audited.
       await command(host, workerSession, "reject C1 the owner wants a better plan")
@@ -104,7 +107,7 @@ describe("parent acts (T207)", () => {
       const signed = await find(host, "child", (e) => e.type === "parent-act" && e.action === "approve" && e.ok === true)
       expect(signed.agent).toBe("build")
       expect(signed).toMatchObject({ actorSessionID: lead, standing: "parent", parentOf: workerSession, source: "tool", authority: "guardrail", runId: started.runId, arg: "C1" })
-      expect(await find(host, "child", (e) => e.type === "approve")).toMatchObject({ criterion: "C1", actorSessionID: lead })
+      expect(await find(host, "child", (e) => e.type === "approve" && e.actorSessionID === lead)).toMatchObject({ criterion: "C1" })
       expect((await run(host, "child")).criteria.C1).toMatchObject({ status: "pass", by: "human" })
       expect((await run(host, "child")).criteria.C2.status).not.toBe("pass")
 

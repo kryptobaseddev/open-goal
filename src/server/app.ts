@@ -3810,14 +3810,15 @@ export class GoalApp {
       if (["resume", "verify", "amend", "approve", "reject"].includes(action) && this.amendmentReviews.all().some((p) => p.slug === state!.slug && ["pending", "interrupted"].includes(p.status)))
         return { ok: false, message: "This goal has an unresolved staged amendment. Resolve that exact review in Composer chat with goal_resolve_amendment before resuming or verifying; there is no sidebar Accept." }
       const contract = this.contractOf(state)
-      // T207: separation of duties for agent surfaces. A tool or RPC act from
-      // the worker (or anything it spawned) never judges its own goal; the
-      // lineage above it signs off kind:human criteria only and never accepts
-      // a protected change. A typed /goal command (the composer; the worker
-      // model only has tools) and a native decision the host bound and
-      // reserved keep the shipped owner flow, audited.
+      // T207: separation of duties for the agent surface. The worker model
+      // reaches a goal only through tools, so a TOOL act from the worker (or
+      // anything it spawned) never judges its own goal, and a tool act from
+      // the lineage above it signs off kind:human criteria only and never
+      // accepts a protected change. A typed /goal command (the composer), an
+      // RPC act (the TUI and owner surface) and a native decision the host
+      // bound and reserved keep the shipped owner flow, audited.
       const run = state
-      const typed = act.source === "command"
+      const typed = act.source !== "tool"
       const standing = isSensitive(action) || act.source === "tool" ? await this.standingIn(run, sessionID) : "outside"
       const verdictId = (arg ?? "").trim().split(/\s+/)[0]?.toUpperCase()
       const unknownCriterion = (action === "approve" || action === "reject") && !contract?.criteria.some((c) => c.id === verdictId)
@@ -3830,12 +3831,12 @@ export class GoalApp {
           return { ok: false, message: refusal }
         }
       }
-      const workerTyped = typed && isSensitive(action) && (standing === "worker" || standing === "descendant")
+      const ownerSurface = typed && isSensitive(action) && (standing === "worker" || standing === "descendant")
       const parentAct = (ok?: boolean) => {
         const base = { action, actorSessionID: sessionID, ...(act.agent ? { agent: act.agent } : {}), source: act.source ?? "rpc", authority: "guardrail",
           runId: run.runId, lock: run.lock, ...(arg ? { arg } : {}), ...(ok === undefined ? {} : { ok }) }
         if (standing === "parent" || standing === "ancestor") this.store.ledger(run.slug, { type: "parent-act", ...base, standing, parentOf: run.sessionID })
-        else if (workerTyped) this.store.ledger(run.slug, { type: "authority-act", ...base, standing: "worker-session-typed" })
+        else if (ownerSurface) this.store.ledger(run.slug, { type: "authority-act", ...base, standing: act.source === "command" ? "worker-session-typed" : "worker-session-rpc" })
       }
       // An archive moves the folder, so its receipt is written before the move.
       if (action === "archive") parentAct()
