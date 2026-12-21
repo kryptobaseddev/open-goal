@@ -2,7 +2,7 @@
 
 Status: design note for **T200** ("Verifier and form capabilities for every harness, not only OpenCode"), written 2026-12-21 for the lead architect of ADR-097 amendment A1 and for the owner. It changes no code.
 
-Code is cited at commit `2be6dc6` (open-goal `origin/main`) and `d6c1a8411` (cleocode). Harness facts were retrieved from the official documentation on 2026-12-21 and are listed in §8 with their dates. A fact is marked **unknown** wherever the documentation did not answer it. Nothing said about a harness below comes from memory.
+Code is cited at commit `2be6dc6` (open-goal), with one later commit named where it is used, and `d6c1a8411` (cleocode). Harness facts were retrieved from the official documentation on 2026-12-21 and are listed in §8 with their dates. A fact is marked **unknown** wherever the documentation did not answer it. Nothing said about a harness below comes from memory.
 
 ## Read this first
 
@@ -298,9 +298,9 @@ Rejected: letting the worker spawn the verifier through the harness's own subage
 ### 3.8 Load path, and what can ship first
 
 - **P1 (Node).** `cleo-goal mcp`, the verifier runners and the daemon run on Node. The bin's floor must become `>=24.16`; it is `>=22.14.0` today (`package.json`). `app.ts` uses `Bun.spawn`, `Bun.YAML` and `Bun.sleep` (`app.ts:61`, `2863`, `4017`, `4030`), which is one more reason the catalogue and `GoalCore` must not import it.
-- **P2 (Bun in OpenCode).** Unchanged and still blocked on macOS. OpenCode keeps its own store adapter until the ADR's step 5.
+- **P2 (Bun in OpenCode).** Unchanged and still blocked on macOS: the T199 spike measured Bun 1.4.2 failing with `SQLITE_OMIT_LOAD_EXTENSION`. OpenCode keeps its own store adapter until the ADR's step 5, then reaches core through the `cleo serve` seam until the core change lands, as the spike recommends.
 - **P3 (load discipline).** Core is dynamic-imported in the hook entry and the runtime boot. `cleo-goal mcp` and the daemon are runtime boots: one instance per process.
-- **P4 (daemon).** The ADR calls one long-lived `cleo serve` per project a fallback. For hook harnesses it is the primary host process: it owns verification longer than a hook deadline, the `goal_wait` timer, the wake after an external process, the re-prompt of an idle session, and the engine memory that a fresh `cleo-goal tick` process loses on every call (`app.ts:57`, `140`). The MCP server reaches it over the project socket. Still one process per project, never one per call.
+- **P4 (daemon).** The ADR calls one long-lived `cleo serve` per project a fallback. For hook harnesses it is the primary host process: it owns verification longer than a hook deadline, the `goal_wait` timer, the wake after an external process, the re-prompt of an idle session, and the engine memory that a fresh `cleo-goal tick` process loses on every call (`app.ts:57`, `140`). The MCP server reaches it over the project socket. Still one process per project, never one per call. The T199 spike measured what a per-Stop process pays instead: a one-time import of 487 ms and a first call of 149 ms on Node 24.21, on every turn, against a read median of 0.26 ms once loaded (`spikes/core-inprocess/REPORT.md`, merged in PR #40 after this note's base commit).
 
 How the runtime is loaded on each harness:
 
@@ -483,5 +483,6 @@ All pages were retrieved on 2026-12-21. Where the fetch tool served a crawl take
 **Repositories**
 
 - open-goal at `2be6dc6`: `src/engine/harness.ts`, `src/engine/tick.ts`, `src/engine/tick-record.ts`, `src/engine/loop.ts`, `src/engine/state.ts`, `src/engine/decisions.ts`, `src/engine/owner-intent.ts`, `src/engine/owner-reviews.ts`, `src/verify/pipeline.ts`, `src/rpc.ts`, `src/server/app.ts`, `src/server/index.ts`, `cli/ocg.ts`, `test/unit/harness-matrix.test.ts`, `test/unit/harness-adapter.test.ts`, `test/host/claude-harness.test.ts`, PR #42.
+- open-goal at `2485105` (read after this note's base commit): `spikes/core-inprocess/REPORT.md` (T199, PR #40).
 - cleocode at `d6c1a8411`: `packages/cleo/src/cli/stop-dispatch-entry.ts`, `packages/cleo/src/cli/commands/goal.ts`, `packages/core/src/goal/runtime.ts`, `packages/adapters/src/providers/shared/heavy-command-hook-delivery.ts`, `packages/adapters/src/providers/shared/heavy-command-hook-install.ts`, `packages/contracts/src/goal-runtime.ts`, `packages/caamp/src/core/hooks/generated.ts`.
 - ADR-097 amendment A1, revision 3 (2026-12-21), and the lead's addendum on owner authority.
