@@ -138,7 +138,7 @@ describe("delegated owner acts (T197)", () => {
     try {
       await c.shell(c.workerSession, [
         `git checkout -qb side && printf 'side\\n' > side.txt && git add side.txt && ${G} commit -qm side && git checkout -q -`,
-        `git merge -q --no-ff --no-commit side; printf 'evil merge\\n' > oracle.txt && git add oracle.txt && ${G} commit -qm "merge side"`,
+        `${G} merge -q --no-ff --no-commit side; printf 'evil merge\\n' > oracle.txt && git add oracle.txt && ${G} commit -qm "merge side"`,
       ].join(" && "))
       const merge = c.head()
       expect(git(c.host.project, "rev-list", "--parents", "-n1", merge).split(" ")).toHaveLength(3)
