@@ -169,7 +169,7 @@ describe("recoverRuns", () => {
     expect(ledger("alpha")[0]).toMatchObject({ type: "recovered", status: "paused", code: "interrupted-write" })
   })
 
-  test("a paused run whose owner-accepted amendment was committed during recovery resumes", () => {
+  test("a paused run whose owner-accepted amendment was committed during recovery is not resumed today (recoveredAccept is only computed for an active run)", () => {
     const { host, goal, runJson, ledger } = fixture()
     const state = goal("alpha", { status: "paused" })
     runJson("alpha", JSON.stringify(state))
