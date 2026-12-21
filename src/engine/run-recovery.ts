@@ -15,7 +15,7 @@ import { initialRun, isActive, isTerminal, setStatus, type RunState } from "./st
 import { announceAfterWrite, type Store } from "./store"
 
 export type RecoveryHost = {
-  store: Pick<Store, "slugs" | "readContract" | "writeRun" | "ledger" | "readRunRaw" | "recent" | "locate" | "keepCorruptRun">
+  store: Pick<Store, "slugs" | "readContract" | "readRun" | "writeRun" | "ledger" | "readRunRaw" | "recent" | "locate" | "keepCorruptRun">
   /** The engine's run map, keyed by session — the same object, never a copy. */
   runs: Map<string, RunState>
   /** The owner amendment review store itself: its sidecar is read once per slug. */
@@ -35,28 +35,43 @@ export type RecoveryHost = {
  */
 export function recoverRuns(host: RecoveryHost) {
   for (const slug of host.store.slugs()) {
-    const { state, intact } = recoverRunState(host, slug)
+    const recovered = recoverRunState(host, slug)
+    let state = recovered.state
+    const intact = recovered.intact
     if (!state) continue
-    if (isActive(state.status)) {
+    // T232: an owner-accepted amendment commits its run PAUSED (the live path
+    // resumes it in the same act). When the host died after the write-ahead,
+    // recoverAmendmentCommits redoes the commit at startup and names the run in
+    // recoveredAmendmentRuns only when that receipt itself resumes the run.
+    // Such a run is judged as the active run the acceptance paused: every
+    // restart guard applies (intact, no write in flight, disk lock = run lock).
+    // Every other paused run stays the owner's to resume.
+    const acceptedBeforeRestart = state.status === "paused" && host.recoveredAmendmentRuns.has(state.runId)
+    if (isActive(state.status) || acceptedBeforeRestart) {
       let disk: { lock: string } | undefined
       try { disk = host.store.readContract(slug) } catch { disk = undefined }
       const decision = restartDecision({
-        status: state.status,
+        status: acceptedBeforeRestart ? "running" : state.status,
         lock: state.lock,
         ...(disk ? { diskLock: disk.lock } : {}),
         runIntact: intact,
-        interruptedWrite: host.amendmentReviews.all().some((p) => p.slug === slug && p.runId === state.runId && p.status === "executing"),
+        interruptedWrite: host.amendmentReviews.all().some((p) => p.slug === slug && p.runId === state!.runId && p.status === "executing"),
       })
-      const recoveredAccept = host.recoveredAmendmentRuns.has(state.runId) && state.status === "paused" && intact && !!disk && disk.lock === state.lock
-      if (decision.action === "resume" || recoveredAccept) {
-        // T233: the row is written before the event that announces it.
+      if (decision.action === "resume") {
+        // resumeRestarted admits only an active run: lift the amendment's pause.
+        if (acceptedBeforeRestart) setStatus(state, "running", "owner accepted an amendment")
+        const reason = acceptedBeforeRestart ? "an owner-accepted amendment was committed before the restart" : decision.reason
+        // T233: the row is written before the event that announces it; a
+        // refused write announces nothing, queues no resume and mirrors disk.
         const written = host.store.writeRun(state).written
-        announceAfterWrite((event) => host.store.ledger(slug, event), written, [{ type: "recovered", status: "resumed", reason: recoveredAccept ? "an owner-accepted amendment was committed before the restart" : decision.reason }])
-        host.pendingResumes.push(state)
+        announceAfterWrite((event) => host.store.ledger(slug, event), written, [{ type: "recovered", status: "resumed", reason }])
+        if (written) host.pendingResumes.push(state)
+        else state = host.store.readRun(slug) ?? state
       } else if (decision.action === "pause") {
         setStatus(state, "paused", `host restarted; ${decision.reason}`)
         const written = host.store.writeRun(state).written
         announceAfterWrite((event) => host.store.ledger(slug, event), written, [{ type: "recovered", status: "paused", code: decision.code, reason: decision.reason }])
+        if (!written) state = host.store.readRun(slug) ?? state
       }
     }
     // T072: EVERY goal on disk — terminal ones included — is mirrored in

@@ -13,7 +13,15 @@ export type AmendmentRequest = ReviewRequest & {
   chatAdmissionMessageID?: string
   diff: ReturnType<typeof amendmentDiff>
   /** Host write-ahead record: populated ONLY after authenticated acceptance. */
-  commit?: { state: RunState; acceptedAt: number }
+  commit?: {
+    state: RunState
+    acceptedAt: number
+    /** T232: this commit resumes the run (an owner acceptance, which resumes in
+     * the same act). Restart recovery resumes a recovered commit's paused run
+     * only when this is true; an adopt, a policy edit, a revert or a receipt
+     * written before T232 leaves it as it was. */
+    resumes?: boolean
+  }
   /** Who authorised application: the owner (default), the owner-set autonomy
    * policy for an in-policy agent change, or the owner's revert. */
   appliedBy?: "owner" | "agent-policy" | "owner-revert"
