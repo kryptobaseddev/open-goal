@@ -13,11 +13,14 @@ const result = await Bun.build({
   target: "node",
   format: "esm",
   minify: false,
+  // T239: the optional @cleocode/core peer is loaded at runtime, never inlined.
+  external: ["@cleocode/core", "@cleocode/core/*"],
 })
 if (!result.success) throw new AggregateError(result.logs, "CLI build failed")
 if (result.outputs.length !== 1) throw new Error("Expected one self-contained CLI module")
 const body = (await result.outputs[0].text()).replace(/^#!.*\n/, "")
 const contents = `#!/usr/bin/env node\n${body}`
+if (/\bfrom\s*["']@cleocode\/core|\brequire\(["']@cleocode\/core/.test(body)) throw new Error("dist/cli.js imports @cleocode/core statically; it must stay a dynamic, optional peer")
 if (/\bBun\./.test(body)) throw new Error("dist/cli.js references the Bun global; the bin must run on plain Node")
 const path = join(root, "dist", "cli.js")
 if (process.argv.includes("--check")) {

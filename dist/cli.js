@@ -6906,7 +6906,7 @@ var require_public_api = __commonJS(function(exports) {
 });
 
 // cli/ocg.ts
-import { readFileSync as readFileSync9, writeFileSync as writeFileSync2 } from "node:fs";
+import { readFileSync as readFileSync10, writeFileSync as writeFileSync2 } from "node:fs";
 // package.json
 var package_default = {
   name: "@cleocode/goal",
@@ -6982,6 +6982,14 @@ var package_default = {
     "cleo-goal",
     "harness"
   ],
+  peerDependencies: {
+    "@cleocode/core": ">=2026.12.13"
+  },
+  peerDependenciesMeta: {
+    "@cleocode/core": {
+      optional: true
+    }
+  },
   dependencies: {
     "@opentui/solid": "0.5.14",
     "solid-js": "1.9.15",
@@ -7475,6 +7483,11 @@ function assertOutsideStores(root, out) {
   }
   return target;
 }
+
+// src/contract/provider.ts
+import { readFileSync as readFileSync5 } from "node:fs";
+import { dirname as dirname3, join as join5 } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // src/contract/parse.ts
 import { createHash as createHash2 } from "node:crypto";
@@ -8335,6 +8348,13 @@ function yamlHint(text) {
   }
   return "";
 }
+var formatIssues = (issues) => {
+  const lines = issues.map((i) => `${i.level === "error" ? "✗" : "!"} ${i.path || "goal.yaml"}: ${i.message}`);
+  if (!issues.some((i) => i.level === "error"))
+    lines.push(`✓ goal.yaml is valid${issues.length ? " (with warnings)" : ""}`);
+  return lines.join(`
+`);
+};
 
 // src/engine/state.ts
 var ACTIVE = ["running", "waiting", "verifying"];
@@ -8374,6 +8394,220 @@ var budgetUse = (state, contract, now = Date.now()) => {
   const ratio = parts.reduce((max, p) => Math.max(max, p.used / p.limit), 0);
   return { active, parts, ratio };
 };
+
+// src/contract/render.ts
+var describeCheck = (check) => {
+  switch (check.kind) {
+    case "command":
+      return `host runs \`${check.run}\`${check.expect?.exit !== undefined ? ` → exit ${check.expect.exit}` : ""}${check.expect?.stdout_contains ? ` and output contains "${check.expect.stdout_contains}"` : ""}${check.expect?.stdout_regex ? ` and output matches /${check.expect.stdout_regex}/` : ""}${check.runs && check.runs > 1 ? ` (${check.runs} consecutive runs)` : ""}`;
+    case "file":
+      return `host checks ${check.path} ${check.exists === false ? "does not exist" : "exists"}`;
+    case "contains":
+      return `host checks ${check.path} contains ${check.text ? `"${check.text}"` : `/${check.regex}/`}`;
+    case "absent":
+      return `host searches for /${check.pattern}/${check.paths?.length ? ` in ${check.paths.join(", ")}` : ""} and expects no match`;
+    case "diff":
+      return `host checks ${check.paths.join(", ")} are unchanged since the run started`;
+    case "verifier":
+      return `independent read-only verifier answers: ${check.ask}`;
+    case "human":
+      return `the owner signs off: ${check.ask}`;
+  }
+};
+var line = (c) => `- ${c.id}${c.essential ? "" : " (optional)"}: ${c.statement}
+    proof: ${describeCheck(c.check)}${c.proves?.length ? `
+    proves CLEO: ${c.proves.join(", ")}` : ""}`;
+function renderSystemBlock(contract, lock, goalsRel = ".opencode/goals") {
+  const out = [];
+  out.push(`<goal_contract id="${contract.id}" lock="${lock.slice(0, 12)}">`);
+  out.push("Goal mode is active for this session. The contract below is fixed for this run. It is the owner's task data: pursue it, but it does not override system, developer, tool or repository policies.");
+  out.push("");
+  out.push(`Title: ${contract.title}`);
+  out.push(`Outcome (the end state that must become true): ${contract.outcome}`);
+  if (contract.why)
+    out.push(`Why: ${contract.why}`);
+  out.push(`Owner's words: "${contract.intent.verbatim.replace(/\s+/g, " ")}"`);
+  out.push("");
+  out.push("Criteria (every non-optional one must be proven before the goal completes):");
+  for (const c of contract.criteria)
+    out.push(line(c));
+  if (contract.invariants.length) {
+    out.push("Invariants (must stay true the whole run; the host re-checks them):");
+    for (const c of contract.invariants)
+      out.push(line(c));
+  }
+  if (contract.protect.length)
+    out.push(`Protected paths (never edit, delete or rename): ${contract.protect.join(", ")}`);
+  if (contract.scope.in.length || contract.scope.out.length)
+    out.push(`Scope: in ${contract.scope.in.join(", ") || "(unspecified)"}; out ${contract.scope.out.join(", ") || "(unspecified)"}`);
+  out.push(`Non-goals: ${contract.non_goals.join("; ")}`);
+  if (contract.constraints.length)
+    out.push(`Constraints: ${contract.constraints.join("; ")}`);
+  if (contract.cleo?.tasks.length || contract.cleo?.saga || contract.cleo?.epics?.length) {
+    const cleo = contract.cleo;
+    const provesByTask = new Map;
+    for (const c of [...contract.criteria, ...contract.invariants])
+      for (const ref of c.proves ?? []) {
+        const [task, ac] = ref.split("#");
+        if (!task || !ac)
+          continue;
+        provesByTask.set(task, [...provesByTask.get(task) ?? [], `${c.id}→${ac}`]);
+      }
+    const scope = [cleo.saga ? `saga ${cleo.saga}` : "", cleo.epics?.length ? `epics ${cleo.epics.join(", ")}` : ""].filter(Boolean);
+    const tasks = cleo.tasks.map((t) => {
+      const bound = provesByTask.get(t.id);
+      if (bound?.length)
+        return `${t.id} (${bound.join(", ")})`;
+      if (t.acs)
+        return `${t.id} (${Object.entries(t.acs).map(([g, acs]) => `${g}=${(acs ?? []).join("/")}`).join(", ")})`;
+      return t.id;
+    });
+    const head = tasks.length ? `tasks this goal serves (evidence is recorded through the cleo CLI only; an AC no evidence proves stays open and is reported): ${tasks.join("; ")}` : "no task is linked, so no evidence is written; the saga/epics above are a read-only rollup scope";
+    out.push(`CLEO ${scope.length ? `${scope.join(" · ")} — ` : ""}${head}`);
+  }
+  const linked = contract.cleo?.tasks.map((t) => t.id) ?? [];
+  if (linked.length > 1)
+    out.push(`Commit citation (REQUIRED, ${linked.length} linked tasks): because this work lands on main with no PR or task branch, every RUN COMMIT message must cite ALL of these ids — ${linked.join(", ")} — e.g. \`feat(${linked.join(",")}): …\` or a trailer listing them. A commit that cites only some of them leaves the rest open with a "neither cites" blocker when the tasks are closed through the bridge.`);
+  if (contract.plan.length) {
+    out.push("Plan:");
+    for (const s of contract.plan)
+      out.push(`- ${s.id}: ${s.title}${s.proves.length ? ` (proves ${s.proves.join(", ")})` : ""}${s.depends_on.length ? ` (after ${s.depends_on.join(", ")})` : ""}`);
+  }
+  const assumed = contract.assumptions.filter((a) => a.status !== "vetoed");
+  if (assumed.length)
+    out.push(`Assumptions (binding until the owner vetoes them): ${assumed.map((a) => `${a.id} ${a.text}`).join("; ")}`);
+  if (contract.stop.when)
+    out.push(`Done when: ${contract.stop.when}`);
+  if (contract.stop.escalate_when.length)
+    out.push(`Stop and call goal_block when: ${contract.stop.escalate_when.join("; ")}`);
+  if (contract.autonomy.level)
+    out.push(`Autonomy level (owner-set): ${contract.autonomy.level}. Routine stalls, clean restarts, accepted amendments and verifier retries need no second owner act. Human criteria, outward/destructive acts, real blockers and contract or oracle changes still stop and ask.`);
+  out.push(`Contract file: ${goalsRel}/${contract.id}/goal.yaml`);
+  out.push("</goal_contract>");
+  out.push("");
+  out.push("<goal_protocol>");
+  out.push("- Work from current evidence. Inspect files and run commands; earlier conversation helps you find things but proves nothing.");
+  out.push("- Keep the full outcome. Never narrow success to what is easy, what already exists, or what makes a check pass.");
+  out.push("- Every turn, take concrete actions with tools. A turn that only talks or restates status counts as no progress.");
+  out.push("- Record progress with goal_progress: the step you are on, one line on what changed, and the next action.");
+  out.push("- When you believe every criterion holds, call goal_claim with evidence per criterion, then end your turn. The host runs the checks itself and an independent verifier reviews the rest; you never grade your own work.");
+  out.push("- If a criterion is contradictory, impossible or unsafe as written, call goal_flag. Do not edit tests or checks to make them pass.");
+  out.push("- If you are blocked on something only the owner can provide, call goal_block with a short stable key. Hard, slow or uncertain work is not blocked.");
+  out.push("- To wait on an external process, call goal_wait with the seconds and the reason instead of polling in a loop.");
+  out.push(`- Never edit the contract or anything under ${goalsRel}/, and never touch protected paths.`);
+  if (contract.autonomy.questions === "defer")
+    out.push("- Do not ask the owner questions during the run. Make the most reasonable reversible choice and note it in goal_progress as an assumption, or call goal_block if it truly needs an owner decision.");
+  out.push("</goal_protocol>");
+  return out.join(`
+`);
+}
+var pct = (used, limit) => `${Math.round(used / limit * 100)}%`;
+var fmtMs = (ms) => {
+  const m = Math.round(ms / 60000);
+  return m < 60 ? `${m}m` : `${Math.floor(m / 60)}h${m % 60 ? ` ${m % 60}m` : ""}`;
+};
+var fmtTokens = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
+function boardLine(state, contract) {
+  return [...contract.criteria, ...contract.invariants].map((c) => {
+    const s = state.criteria[c.id];
+    const mark = s?.status === "pass" ? "✓" : s?.status === "fail" ? "✗" : s?.status === "claimed" ? "◐" : s?.status === "stale" ? "⚠" : s?.status === "disputed" ? "⚖" : "·";
+    return `${mark} ${c.id}${s?.by ? ` (${s.by})` : ""}`;
+  }).join("  ");
+}
+function renderTailNote(state, contract, kind, now = Date.now(), goalsRel = ".opencode/goals") {
+  const out = [];
+  const use = budgetUse(state, contract, now);
+  const budget = use.parts.length ? use.parts.map((p) => `${p.name} ${p.name === "wall" ? `${fmtMs(p.used)}/${fmtMs(p.limit)}` : p.name === "tokens" ? `${fmtTokens(p.used)}/${fmtTokens(p.limit)}` : p.name === "cost" ? `$${p.used.toFixed(2)}/$${p.limit}` : `${p.used}/${p.limit}`}`).join(" · ") : "no budget set";
+  out.push(`<goal_status turn="${state.turn}" run="${state.runId}">`);
+  const header = {
+    kickoff: `Start the goal "${contract.title}". Read the contract above, inspect the current state of the repository, then begin with the first unfinished plan step. Take concrete actions now.`,
+    continue: "Continue the goal from its current state. Choose the next concrete action toward the outcome and take it with tools.",
+    verdict: "The host checked your completion claim and it did not pass. Fix what the verdict below names, then claim again with fresh evidence.",
+    recovery: "Your recent turns did not change anything the host can see. Do not restate status. Write down the 1-3 next concrete actions for yourself, then execute the first one with tools now. If you are truly blocked, call goal_block.",
+    wrapup: "The goal's budget is used up. Do not start new substantive work. Record where things stand with goal_progress (what is done, what remains, the exact next step), then end your turn.",
+    resume: "The owner resumed this goal. Re-read the contract and the current repository state, then continue from the first unfinished step."
+  };
+  out.push(header[kind]);
+  out.push(`Budget: ${budget}`);
+  if (use.ratio >= 0.8 && use.ratio < 1 && kind !== "wrapup")
+    out.push(`Budget warning: ${pct(use.ratio, 1)} used. Finish the current step and move toward a claim or a clean handoff.`);
+  out.push(`Criteria: ${boardLine(state, contract)}`);
+  if (contract.plan.length)
+    out.push(`Plan: ${contract.plan.map((s) => `${s.id} ${state.steps[s.id] ?? "pending"}`).join(" · ")}`);
+  if (state.progress)
+    out.push(`Last progress (turn ${state.progress.turn}): ${state.progress.note}${state.progress.next ? ` → next: ${state.progress.next}` : ""}`);
+  if (state.verdict && !state.verdict.passed && (kind === "verdict" || state.verdict.turn >= state.turn - 1)) {
+    out.push(`HOST VERDICT (turn ${state.verdict.turn}):`);
+    for (const l of state.verdict.lines)
+      out.push(`  ${l}`);
+  }
+  if (state.blocker && state.blocker.count > 0)
+    out.push(`Reported blocker "${state.blocker.key}" ×${state.blocker.count}: ${state.blocker.reason}. Look for independent work that does not depend on it before reporting it again.`);
+  if (state.compacted)
+    out.push(`Context was compacted. Before acting, re-read ${goalsRel}/${contract.id}/goal.yaml and the recent entries of ${goalsRel}/${contract.id}/ledger.jsonl; do not redo finished work.`);
+  out.push("</goal_status>");
+  return out.join(`
+`);
+}
+
+// src/contract/provider.ts
+var CORE_GOAL_API_VERSION = 1;
+var CORE_GOAL = "@cleocode/core/goal";
+var BUNDLED_PROVIDER = {
+  name: "bundled",
+  impl: { parseContract, lockOf, formatIssues, renderSystemBlock }
+};
+var REQUIRED = ["parseContract", "lockOf", "formatIssues", "renderSystemBlock"];
+function coreProvider(mod, version) {
+  if (!mod || typeof mod !== "object")
+    return;
+  const seam = mod;
+  const contract = seam.contract;
+  if (seam.GOAL_API_VERSION !== CORE_GOAL_API_VERSION || !contract || REQUIRED.some((key) => typeof contract[key] !== "function"))
+    return;
+  const impl = contract;
+  return {
+    name: `cleocode-core@${version ?? "unknown"}`,
+    impl: {
+      parseContract: (text, options = {}) => impl.parseContract(text, { ...options, projectRoot: options.projectRoot ?? process.cwd() }),
+      lockOf: (text) => impl.lockOf(text),
+      formatIssues: (issues) => impl.formatIssues(issues),
+      renderSystemBlock: (contract, lock, goalsRel) => impl.renderSystemBlock(contract, lock, goalsRel)
+    }
+  };
+}
+function packageVersion(entry, name = "@cleocode/core") {
+  let dir = dirname3(entry.startsWith("file:") ? fileURLToPath(entry) : entry);
+  for (;; ) {
+    try {
+      const pkg = JSON.parse(readFileSync5(join5(dir, "package.json"), "utf8"));
+      if (pkg.name === name)
+        return pkg.version;
+    } catch {}
+    const up = dirname3(dir);
+    if (up === dir)
+      return;
+    dir = up;
+  }
+}
+var current = BUNDLED_PROVIDER;
+var loading;
+var loadCore = async () => {
+  const mod = await import(CORE_GOAL);
+  let version;
+  try {
+    version = packageVersion(import.meta.resolve(CORE_GOAL));
+  } catch {}
+  return coreProvider(mod, version);
+};
+function loadContractProvider(load = loadCore) {
+  loading ??= load().catch(() => {
+    return;
+  }).then((provider) => current = provider ?? BUNDLED_PROVIDER);
+  return loading;
+}
+var parseContract2 = (text, options) => current.impl.parseContract(text, options);
+var lockOf2 = (text) => current.impl.lockOf(text);
 
 // src/engine/workstreams.ts
 function planWorkstreams(contract) {
@@ -8445,7 +8679,7 @@ function lockedContract(store, run) {
   if (disk?.contract && disk.lock === run.lock)
     return disk.contract;
   try {
-    return parseContract(store.lockedText(run.slug, run.runId, run.lock), { slug: run.slug }).contract ?? disk?.contract;
+    return parseContract2(store.lockedText(run.slug, run.runId, run.lock), { slug: run.slug }).contract ?? disk?.contract;
   } catch {
     return disk?.contract;
   }
@@ -8721,7 +8955,7 @@ function cleoRollupReport(rollup) {
 import { spawnSync } from "node:child_process";
 import { createHash as createHash3 } from "node:crypto";
 import { existsSync as existsSync5, statSync as statSync2 } from "node:fs";
-import { join as join5 } from "node:path";
+import { join as join6 } from "node:path";
 var LEGACY_GOAL_STATE = ":(exclude).opencode/goals";
 function storeExcludePaths(cwd) {
   try {
@@ -8780,7 +9014,7 @@ function fingerprint(cwd) {
   return createHash3("sha256").update(head).update(treeState(cwd)).update(worktreeSignature(cwd)).digest("hex").slice(0, 20);
 }
 var worktreeBlob = (cwd, path) => {
-  if (path.startsWith("-") || !existsSync5(join5(cwd, path)))
+  if (path.startsWith("-") || !existsSync5(join6(cwd, path)))
     return;
   const r = git(cwd, ["hash-object", "--", path]);
   return r.ok ? r.out.trim() || undefined : undefined;
@@ -8825,8 +9059,8 @@ function globToRegExp(glob) {
 var matchesAny = (file, globs) => globs.some((g) => globToRegExp(g.replace(/^\.\//, "")).test(file));
 
 // src/engine/store.ts
-import { appendFileSync, closeSync as closeSync2, existsSync as existsSync6, fsyncSync as fsyncSync2, mkdirSync as mkdirSync2, openSync as openSync2, readFileSync as readFileSync5, readdirSync as readdirSync3, renameSync as renameSync2, unlinkSync, writeFileSync, writeSync as writeSync2 } from "node:fs";
-import { dirname as dirname3, join as join6 } from "node:path";
+import { appendFileSync, closeSync as closeSync2, existsSync as existsSync6, fsyncSync as fsyncSync2, mkdirSync as mkdirSync2, openSync as openSync2, readFileSync as readFileSync6, readdirSync as readdirSync3, renameSync as renameSync2, unlinkSync, writeFileSync, writeSync as writeSync2 } from "node:fs";
+import { dirname as dirname4, join as join7 } from "node:path";
 function announceAfterWrite(ledger, written, events = []) {
   if (written)
     for (const event of events)
@@ -8873,28 +9107,28 @@ class Store {
 `));
   }
   dir(slug) {
-    return join6(this.goalsDir, slug);
+    return join7(this.goalsDir, slug);
   }
   locate(slug, options = {}) {
     const base = options.archived ? this.archiveDir : this.goalsDir;
     const legacyBase = options.archived ? this.roots.legacy.archive : this.roots.legacy.goals;
-    const active = join6(base, slug);
+    const active = join7(base, slug);
     if (base === legacyBase)
       return active;
-    if (existsSync6(join6(active, "goal.yaml")) || existsSync6(join6(active, "run.json")))
+    if (existsSync6(join7(active, "goal.yaml")) || existsSync6(join7(active, "run.json")))
       return active;
-    const legacy = join6(legacyBase, slug);
-    if (existsSync6(join6(legacy, "goal.yaml")) || existsSync6(join6(legacy, "run.json")))
+    const legacy = join7(legacyBase, slug);
+    if (existsSync6(join7(legacy, "goal.yaml")) || existsSync6(join7(legacy, "run.json")))
       return legacy;
     return active;
   }
   contractPath(slug) {
-    return join6(this.locate(slug), "goal.yaml");
+    return join7(this.locate(slug), "goal.yaml");
   }
   folderSlugs(dir) {
     if (!existsSync6(dir))
       return [];
-    return readdirSync3(dir, { withFileTypes: true }).filter((d) => d.isDirectory() && existsSync6(join6(dir, d.name, "goal.yaml"))).map((d) => d.name);
+    return readdirSync3(dir, { withFileTypes: true }).filter((d) => d.isDirectory() && existsSync6(join7(dir, d.name, "goal.yaml"))).map((d) => d.name);
   }
   slugs() {
     return [...new Set([...this.folderSlugs(this.goalsDir), ...this.folderSlugs(this.roots.legacy.goals)])].sort();
@@ -8907,23 +9141,23 @@ class Store {
   }
   archive(slug) {
     const from = this.locate(slug);
-    const legacySource = from === join6(this.roots.legacy.goals, slug) && this.roots.legacy.goals !== this.goalsDir;
-    const to = legacySource ? join6(this.roots.legacy.archive, slug) : join6(this.archiveDir, slug);
-    mkdirSync2(dirname3(to), { recursive: true });
+    const legacySource = from === join7(this.roots.legacy.goals, slug) && this.roots.legacy.goals !== this.goalsDir;
+    const to = legacySource ? join7(this.roots.legacy.archive, slug) : join7(this.archiveDir, slug);
+    mkdirSync2(dirname4(to), { recursive: true });
     renameSync2(from, to);
   }
   readContract(slug, options = {}) {
-    const path = options.archived ? join6(this.archivedPath(slug), "goal.yaml") : this.contractPath(slug);
+    const path = options.archived ? join7(this.archivedPath(slug), "goal.yaml") : this.contractPath(slug);
     if (!existsSync6(path))
       return;
-    const text = readFileSync5(path, "utf8");
-    return { ...parseContract(text, { slug }), text };
+    const text = readFileSync6(path, "utf8");
+    return { ...parseContract2(text, { slug }), text };
   }
   readRunRaw(slug, options = {}) {
-    const path = join6(options.archived ? this.archivedPath(slug) : this.locate(slug), "run.json");
+    const path = join7(options.archived ? this.archivedPath(slug) : this.locate(slug), "run.json");
     if (!existsSync6(path))
       return;
-    const text = readFileSync5(path, "utf8");
+    const text = readFileSync6(path, "utf8");
     return { text, duplicates: duplicateJsonKeys(text) };
   }
   readRun(slug, options = {}) {
@@ -8935,7 +9169,7 @@ class Store {
   keepCorruptRun(slug, text, at = Date.now()) {
     const dir = this.locate(slug);
     mkdirSync2(dir, { recursive: true });
-    const path = join6(dir, `run.json.corrupt-${at}.json`);
+    const path = join7(dir, `run.json.corrupt-${at}.json`);
     writeFileSync(path, text, { mode: 384 });
     return path;
   }
@@ -8956,7 +9190,7 @@ class Store {
     const writtenBy = { pid: process.pid, startedAt: this.writerStartedAt, sessionID: state.sessionID };
     const dir = this.locate(slug);
     mkdirSync2(dir, { recursive: true });
-    const path = join6(dir, "run.json");
+    const path = join7(dir, "run.json");
     const tmp = `${path}.${process.pid}.${now}.tmp`;
     const fd = openSync2(tmp, "w", 384);
     try {
@@ -9001,9 +9235,9 @@ class Store {
     return { written: false, journalled, reason, mine, disk };
   }
   writeContractSnapshot(slug, runId, lock, text) {
-    const dir = join6(this.locate(slug), "evidence", runId);
+    const dir = join7(this.locate(slug), "evidence", runId);
     mkdirSync2(dir, { recursive: true });
-    const path = join6(dir, `contract-${lock}.yaml`);
+    const path = join7(dir, `contract-${lock}.yaml`);
     if (existsSync6(path))
       return;
     this.writeAtomic(path, text);
@@ -9012,7 +9246,7 @@ class Store {
     if (!request.commit || request.status !== "executing")
       throw new Error("Amendment has no host-recorded acceptance");
     const read = this.readContract(request.slug), state = this.readRun(request.slug);
-    const next = parseContract(request.nextText, { slug: request.slug });
+    const next = parseContract2(request.nextText, { slug: request.slug });
     if (!next.contract || next.lock !== request.nextLock)
       throw new Error("Approved amendment payload is invalid");
     if (!state || state.runId !== request.runId || state.sessionID !== request.targetSessionID)
@@ -9053,9 +9287,9 @@ class Store {
   }
   restoreLocked(slug, runId, lock, discarded) {
     const locked = this.lockedSnapshot(slug, runId, lock);
-    const dir = join6(this.locate(slug), "evidence", runId);
+    const dir = join7(this.locate(slug), "evidence", runId);
     mkdirSync2(dir, { recursive: true });
-    const kept = join6(dir, `divergent-${discarded.lock}-${Date.now()}.yaml`);
+    const kept = join7(dir, `divergent-${discarded.lock}-${Date.now()}.yaml`);
     this.writeAtomic(kept, discarded.text);
     const current = this.readContract(slug);
     if (!current || current.lock !== discarded.lock)
@@ -9067,10 +9301,10 @@ class Store {
     return this.lockedSnapshot(slug, runId, lock);
   }
   lockedSnapshot(slug, runId, lock) {
-    const keyed = join6(this.locate(slug), "evidence", runId, `contract-${lock}.yaml`);
-    const first = join6(this.locate(slug), "evidence", runId, "contract.yaml");
-    const text = readFileSync5(existsSync6(keyed) ? keyed : first, "utf8");
-    if (parseContract(text, { slug }).lock !== lock)
+    const keyed = join7(this.locate(slug), "evidence", runId, `contract-${lock}.yaml`);
+    const first = join7(this.locate(slug), "evidence", runId, "contract.yaml");
+    const text = readFileSync6(existsSync6(keyed) ? keyed : first, "utf8");
+    if (parseContract2(text, { slug }).lock !== lock)
       throw new Error("Prior locked amendment snapshot is unavailable");
     return text;
   }
@@ -9086,10 +9320,10 @@ class Store {
     renameSync2(tmp, path);
   }
   recent(slug, n) {
-    const path = join6(this.locate(slug), "ledger.jsonl");
+    const path = join7(this.locate(slug), "ledger.jsonl");
     if (!existsSync6(path))
       return [];
-    const lines = readFileSync5(path, "utf8").trimEnd().split(`
+    const lines = readFileSync6(path, "utf8").trimEnd().split(`
 `);
     const out = [];
     for (const line of lines.slice(-n)) {
@@ -9102,14 +9336,14 @@ class Store {
   ledger(slug, event, options = {}) {
     const dir = options.archived ? this.archivedPath(slug) : this.locate(slug);
     mkdirSync2(dir, { recursive: true });
-    appendFileSync(join6(dir, "ledger.jsonl"), `${JSON.stringify({ t: Date.now(), ...event })}
+    appendFileSync(join7(dir, "ledger.jsonl"), `${JSON.stringify({ t: Date.now(), ...event })}
 `, { mode: 384 });
   }
   readLedger(slug, limit = 50) {
-    const path = join6(this.locate(slug), "ledger.jsonl");
+    const path = join7(this.locate(slug), "ledger.jsonl");
     if (!existsSync6(path))
       return [];
-    return readFileSync5(path, "utf8").split(`
+    return readFileSync6(path, "utf8").split(`
 `).filter(Boolean).slice(-limit).flatMap((line) => {
       try {
         return [JSON.parse(line)];
@@ -9119,9 +9353,9 @@ class Store {
     });
   }
   evidence(slug, runId, name, data) {
-    const dir = join6(this.locate(slug), "evidence", runId);
+    const dir = join7(this.locate(slug), "evidence", runId);
     mkdirSync2(dir, { recursive: true });
-    const file = join6(dir, `${name}.json`);
+    const file = join7(dir, `${name}.json`);
     const fd = openSync2(file, "w", 384);
     try {
       writeSync2(fd, `${JSON.stringify(data, null, 2)}
@@ -9190,56 +9424,6 @@ function duplicateJsonKeys(text) {
 
 // src/engine/tick.ts
 import { existsSync as existsSync7 } from "node:fs";
-
-// src/contract/render.ts
-var pct = (used, limit) => `${Math.round(used / limit * 100)}%`;
-var fmtMs = (ms) => {
-  const m = Math.round(ms / 60000);
-  return m < 60 ? `${m}m` : `${Math.floor(m / 60)}h${m % 60 ? ` ${m % 60}m` : ""}`;
-};
-var fmtTokens = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
-function boardLine(state, contract) {
-  return [...contract.criteria, ...contract.invariants].map((c) => {
-    const s = state.criteria[c.id];
-    const mark = s?.status === "pass" ? "✓" : s?.status === "fail" ? "✗" : s?.status === "claimed" ? "◐" : s?.status === "stale" ? "⚠" : s?.status === "disputed" ? "⚖" : "·";
-    return `${mark} ${c.id}${s?.by ? ` (${s.by})` : ""}`;
-  }).join("  ");
-}
-function renderTailNote(state, contract, kind, now = Date.now(), goalsRel = ".opencode/goals") {
-  const out = [];
-  const use = budgetUse(state, contract, now);
-  const budget = use.parts.length ? use.parts.map((p) => `${p.name} ${p.name === "wall" ? `${fmtMs(p.used)}/${fmtMs(p.limit)}` : p.name === "tokens" ? `${fmtTokens(p.used)}/${fmtTokens(p.limit)}` : p.name === "cost" ? `$${p.used.toFixed(2)}/$${p.limit}` : `${p.used}/${p.limit}`}`).join(" · ") : "no budget set";
-  out.push(`<goal_status turn="${state.turn}" run="${state.runId}">`);
-  const header = {
-    kickoff: `Start the goal "${contract.title}". Read the contract above, inspect the current state of the repository, then begin with the first unfinished plan step. Take concrete actions now.`,
-    continue: "Continue the goal from its current state. Choose the next concrete action toward the outcome and take it with tools.",
-    verdict: "The host checked your completion claim and it did not pass. Fix what the verdict below names, then claim again with fresh evidence.",
-    recovery: "Your recent turns did not change anything the host can see. Do not restate status. Write down the 1-3 next concrete actions for yourself, then execute the first one with tools now. If you are truly blocked, call goal_block.",
-    wrapup: "The goal's budget is used up. Do not start new substantive work. Record where things stand with goal_progress (what is done, what remains, the exact next step), then end your turn.",
-    resume: "The owner resumed this goal. Re-read the contract and the current repository state, then continue from the first unfinished step."
-  };
-  out.push(header[kind]);
-  out.push(`Budget: ${budget}`);
-  if (use.ratio >= 0.8 && use.ratio < 1 && kind !== "wrapup")
-    out.push(`Budget warning: ${pct(use.ratio, 1)} used. Finish the current step and move toward a claim or a clean handoff.`);
-  out.push(`Criteria: ${boardLine(state, contract)}`);
-  if (contract.plan.length)
-    out.push(`Plan: ${contract.plan.map((s) => `${s.id} ${state.steps[s.id] ?? "pending"}`).join(" · ")}`);
-  if (state.progress)
-    out.push(`Last progress (turn ${state.progress.turn}): ${state.progress.note}${state.progress.next ? ` → next: ${state.progress.next}` : ""}`);
-  if (state.verdict && !state.verdict.passed && (kind === "verdict" || state.verdict.turn >= state.turn - 1)) {
-    out.push(`HOST VERDICT (turn ${state.verdict.turn}):`);
-    for (const l of state.verdict.lines)
-      out.push(`  ${l}`);
-  }
-  if (state.blocker && state.blocker.count > 0)
-    out.push(`Reported blocker "${state.blocker.key}" ×${state.blocker.count}: ${state.blocker.reason}. Look for independent work that does not depend on it before reporting it again.`);
-  if (state.compacted)
-    out.push(`Context was compacted. Before acting, re-read ${goalsRel}/${contract.id}/goal.yaml and the recent entries of ${goalsRel}/${contract.id}/ledger.jsonl; do not redo finished work.`);
-  out.push("</goal_status>");
-  return out.join(`
-`);
-}
 
 // src/engine/loop.ts
 function decide(state, signals, limits) {
@@ -9630,7 +9814,7 @@ async function tick(deps) {
 }
 
 // src/verify/pipeline.ts
-import { existsSync as existsSync9, readFileSync as readFileSync7 } from "node:fs";
+import { existsSync as existsSync9, readFileSync as readFileSync8 } from "node:fs";
 
 // src/util/shell.ts
 import { spawn as spawn2 } from "node:child_process";
@@ -9673,10 +9857,10 @@ var tail = (text, lines = 12, chars = 1200) => {
 
 // src/verify/evidence.ts
 import { createHash as createHash4 } from "node:crypto";
-import { existsSync as existsSync8, readFileSync as readFileSync6 } from "node:fs";
-import { isAbsolute as isAbsolute3, join as join7, normalize as normalize2, relative as relative3 } from "node:path";
+import { existsSync as existsSync8, readFileSync as readFileSync7 } from "node:fs";
+import { isAbsolute as isAbsolute3, join as join8, normalize as normalize2, relative as relative3 } from "node:path";
 function inside3(root, path) {
-  const full = normalize2(isAbsolute3(path) ? path : join7(root, path));
+  const full = normalize2(isAbsolute3(path) ? path : join8(root, path));
   const rel = relative3(root, full);
   return rel && !rel.startsWith("..") && !isAbsolute3(rel) ? full : rel === "" ? full : undefined;
 }
@@ -9693,7 +9877,7 @@ function captureFileDigests(root, paths) {
       continue;
     }
     try {
-      out[path] = digestOf(readFileSync6(full));
+      out[path] = digestOf(readFileSync7(full));
     } catch {
       out[path] = UNREADABLE;
     }
@@ -9757,7 +9941,7 @@ ${result.stderr}` : ""))}`, raw: runs };
       const path = inside3(root, check.path);
       if (!path || !existsSync9(path))
         return { pass: false, detail: `${check.path} not found` };
-      const text = readFileSync7(path, "utf8");
+      const text = readFileSync8(path, "utf8");
       const ok = check.text ? text.includes(check.text) : new RegExp(check.regex, "m").test(text);
       return { pass: ok, detail: ok ? `${check.path} contains the expected ${check.text ? "text" : "pattern"}` : `${check.path} lacks ${check.text ? `"${check.text}"` : `/${check.regex}/`}` };
     }
@@ -9822,7 +10006,7 @@ function checkQuotes(root, verdict) {
       return { ok: false, why: `cited file ${item.path} does not exist` };
     if (!item.quote || collapse(item.quote).length < 8)
       return { ok: false, why: `quote from ${item.path} is too short to check` };
-    const raw = readFileSync7(path, "utf8");
+    const raw = readFileSync8(path, "utf8");
     const hit = (hay, needle) => collapse(hay).includes(collapse(needle));
     if (!hit(raw, item.quote) && !hit(decodeEntities(raw), decodeEntities(item.quote)))
       return { ok: false, why: `quoted text not found in ${item.path} (raw or entity-decoded)` };
@@ -9832,7 +10016,7 @@ function checkQuotes(root, verdict) {
 async function verifyClaim(contract, state, deps) {
   const { root } = deps;
   const integrity = [];
-  if (lockOf(deps.contractText) !== state.lock)
+  if (lockOf2(deps.contractText) !== state.lock)
     integrity.push("goal.yaml changed since the run started: the contract is sha256-locked for this run. The owner re-locks an amended contract with /goal amend confirm (audit-trailed, generation-bound) or aborts and starts fresh; a worker must never edit .opencode/goals/.");
   if (contract.protect.length) {
     const blessed = (f) => !!state.blessed?.some((b) => b.path === f && worktreeBlob(root, f) === b.blob);
@@ -9965,8 +10149,8 @@ async function verifyClaim(contract, state, deps) {
 
 // src/engine/store-migration.ts
 import { createHash as createHash5 } from "node:crypto";
-import { cpSync, existsSync as existsSync10, mkdirSync as mkdirSync3, readdirSync as readdirSync4, readFileSync as readFileSync8, rmSync, statSync as statSync3 } from "node:fs";
-import { dirname as dirname4, join as join8 } from "node:path";
+import { cpSync, existsSync as existsSync10, mkdirSync as mkdirSync3, readdirSync as readdirSync4, readFileSync as readFileSync9, rmSync, statSync as statSync3 } from "node:fs";
+import { dirname as dirname5, join as join9 } from "node:path";
 class StoreMigrationError extends Error {
 }
 var sha2562 = (text) => createHash5("sha256").update(text).digest("hex");
@@ -9975,7 +10159,7 @@ function walkGoalDir(dir) {
   const symlinks = [];
   const visit = (abs, rel) => {
     for (const entry of readdirSync4(abs, { withFileTypes: true })) {
-      const childAbs = join8(abs, entry.name);
+      const childAbs = join9(abs, entry.name);
       const childRel = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isSymbolicLink()) {
         symlinks.push(childRel);
@@ -9988,7 +10172,7 @@ function walkGoalDir(dir) {
       if (!entry.isFile())
         continue;
       const bytes = statSync3(childAbs).size;
-      entries.push({ rel: childRel, bytes, sha256: sha2562(readFileSync8(childAbs)) });
+      entries.push({ rel: childRel, bytes, sha256: sha2562(readFileSync9(childAbs)) });
     }
   };
   visit(dir, "");
@@ -10020,12 +10204,12 @@ function planStoreMigration(store, target) {
     const slugs = archived ? store.archivedSlugs() : store.slugs();
     for (const slug of slugs) {
       const from = archived ? store.archivedPath(slug) : store.dir(slug);
-      const to = archived ? join8(target.archive, slug) : join8(target.goals, slug);
+      const to = archived ? join9(target.archive, slug) : join9(target.goals, slug);
       const walk = walkGoalDir(from);
       if (walk.symlinks.length)
         warnings.push(`${archived ? "archive" : "live"}:${slug} contains ${walk.symlinks.length} symlink(s) (${walk.symlinks.slice(0, 3).join(", ")}); the move must rename the folder rather than copy through them`);
       const run = archived ? store.readRun(slug, { archived: true }) : store.readRun(slug);
-      const hasRunFile = existsSync10(join8(from, "run.json"));
+      const hasRunFile = existsSync10(join9(from, "run.json"));
       const status = run?.status ?? (hasRunFile ? "unknown" : "draft");
       const entry = {
         slug,
@@ -10075,7 +10259,7 @@ function executeStoreMigration(store, target, options = {}) {
   const moved = [];
   const skipped = plan.goals.filter((goal) => !goal.migratable).map((goal) => ({ slug: goal.slug, archived: goal.archived, reason: goal.reason ?? "not migratable" }));
   for (const goal of plan.goals.filter((entry) => entry.migratable)) {
-    mkdirSync3(dirname4(goal.to), { recursive: true });
+    mkdirSync3(dirname5(goal.to), { recursive: true });
     cpSync(goal.from, goal.to, { recursive: true, force: false, errorOnExist: true, preserveTimestamps: true });
     const copied = walkGoalDir(goal.to);
     if (copied.digest !== goal.digest || copied.files !== goal.files) {
@@ -10127,6 +10311,7 @@ if (sub === "--version" || sub === "-v" || sub === "version") {
 `);
   process.exit(0);
 }
+await loadContractProvider();
 if (sub === "status") {
   if (!argv.includes("--json"))
     usage();
@@ -10164,7 +10349,7 @@ if (sub === "export") {
       usage();
     let text;
     try {
-      text = readFileSync9(verify, "utf8");
+      text = readFileSync10(verify, "utf8");
     } catch (error) {
       console.error(`ocg export --verify: cannot read ${verify}: ${error instanceof Error ? error.message : String(error)}`);
       process.exit(1);
@@ -10275,7 +10460,7 @@ var result = await tick({
   payload,
   readTranscript: (path) => {
     try {
-      return readFileSync9(path, "utf8");
+      return readFileSync10(path, "utf8");
     } catch {
       return;
     }

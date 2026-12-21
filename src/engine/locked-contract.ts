@@ -5,7 +5,7 @@
 // docs/research/app-split-plan.md).
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
-import { formatIssues, parseContract } from "../contract/parse"
+import { formatIssues, parseContract } from "../contract/provider"
 import type { Contract } from "../contract/types"
 import type { RunState } from "./state"
 import type { Store } from "./store"

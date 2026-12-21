@@ -11,7 +11,7 @@
 // reached through the port. No Bun, no OpenCode. Moved out of app.ts unchanged
 // (T225, slice 9 of docs/research/app-split-plan.md).
 import { statSync } from "node:fs"
-import { formatIssues, parseContract } from "../contract/parse"
+import { formatIssues, parseContract } from "../contract/provider"
 import type { Contract } from "../contract/types"
 import type { GoalTarget } from "../rpc"
 import { M, type EngineMessage } from "../server/messages"

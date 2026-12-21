@@ -6,7 +6,7 @@
 // unchanged (T219, slice 3 of docs/research/app-split-plan.md).
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
-import { parseContract } from "../contract/parse"
+import { parseContract } from "../contract/provider"
 import { M, type EngineMessage } from "../server/messages"
 import type { AmendmentStore } from "./amendments"
 import { isHarnessIdentity } from "./harness-identity"

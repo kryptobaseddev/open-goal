@@ -1,7 +1,7 @@
 // `cleo-goal status --json`: the read contract CLEO parses (schemaVersion 1).
 // CLEO never reads run.json directly; this is the only shape it relies on, so
 // a field change here is a schemaVersion bump.
-import { parseContract } from "../contract/parse"
+import { parseContract } from "../contract/provider"
 import type { Contract } from "../contract/types"
 import { budgetUse, isTerminal, type CriterionStatus, type RunState, type Status } from "../engine/state"
 import type { HarnessIdentity } from "../engine/harness-identity"

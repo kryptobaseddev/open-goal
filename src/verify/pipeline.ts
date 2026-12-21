@@ -4,7 +4,7 @@
 import { existsSync, readFileSync } from "node:fs"
 import type { Check, Contract, Criterion } from "../contract/types"
 import { isHostCheck } from "../contract/types"
-import { lockOf } from "../contract/parse"
+import { lockOf } from "../contract/provider"
 import type { RunState } from "../engine/state"
 import { changedSince, isRepo, matchesAny, storeExcludePaths, worktreeBlob } from "../util/git"
 import { runShell, tail, type ShellResult } from "../util/shell"

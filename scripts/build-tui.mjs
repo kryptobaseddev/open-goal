@@ -28,6 +28,8 @@ const result = await Bun.build({
 })
 if (!result.success) throw new AggregateError(result.logs, "TUI build failed")
 if (result.outputs.length !== 1) throw new Error("Expected one self-contained TUI module")
+// T239: the optional @cleocode/core peer belongs to the server and the bin, never the TUI.
+if ((await result.outputs[0].text()).includes("@cleocode/core")) throw new Error("dist/tui.js references @cleocode/core")
 const files = {
   "tui.js": await result.outputs[0].text(),
   "tui.d.ts": 'declare const plugin: typeof import("../src/tui/index").default\nexport default plugin\n',

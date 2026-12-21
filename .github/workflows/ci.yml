@@ -48,6 +48,47 @@ jobs:
           PATH="$nobun" cleo-goal install --project --json --dry-run
           PATH="$nobun" ocg --version
 
+  # T239 (ADR-097 A1): the bundled goal/v1 contract and @cleocode/core/goal built
+  # from cleocode main must parse, render and lock the whole corpus byte for byte.
+  contract-parity-core:
+    name: Contract parity with cleocode main core
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: kryptobaseddev/cleo
+          ref: main
+          path: cleo
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          package_json_file: cleo/package.json
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: cleo/pnpm-lock.yaml
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.2
+      - run: bun install --frozen-lockfile
+      # Only core and its workspace dependencies; the contract runtime needs no native postinstall.
+      - name: Build cleocode contracts and core from source
+        working-directory: cleo
+        run: |
+          set -euo pipefail
+          git log -1 --format='cleocode main %H %s'
+          pnpm install --frozen-lockfile --filter "@cleocode/core..." --ignore-scripts
+          # core <-> caamp cycle: the repo's own pre-emit step, as its typecheck does.
+          node scripts/preemit-skill-root-dts.mjs
+          pnpm exec tsc -b packages/core
+          test -f packages/core/dist/goal/api.js
+      - name: Parity test
+        env:
+          CLEOCODE_CORE_DIR: ${{ github.workspace }}/cleo/packages/core
+        run: bun test test/unit/contract-parity-core.test.ts --timeout 120000
+
   # T198: the OpenCode-driven host suite. It never ran in CI before, so OpenCode
   # releases changed behavior unseen. Sharded by file; the pinned version is the
   # OpenCode the suite is proven against (bump it deliberately).
