@@ -65,7 +65,7 @@ const askedDecisionIds = new Set<string>()
       .finally(() => clearTimeout(timer))
   })
 import { ascendingId, runId as newRunId } from "../util/ids"
-import { fingerprint, gitDigest, headCommit, resolveCommit, topLevel } from "../util/git"
+import { blobAt, fingerprint, gitDigest, headCommit, matchesAny, resolveCommit, topLevel } from "../util/git"
 import { runHostCheck, verifyClaim, type VerifierVerdict } from "../verify/pipeline"
 import { demotionReason } from "../verify/evidence"
 import { captureEnvironment, compareEnvironment, environmentLine } from "../verify/environment"
@@ -699,7 +699,7 @@ export class GoalApp {
     // immediate for the same reason pause is: it is the owner's control over
     // what the next verification measures, and holding it behind a busy turn
     // would make the very claim that follows measure the old baseline.
-    if (["", "status", "list", "help", "pause", "abort", "approve", "reject", "rebase"].includes(sub)) return false
+    if (["", "status", "list", "help", "pause", "abort", "approve", "reject", "rebase", "bless"].includes(sub)) return false
     // A direct OWNER command can resume this session's stopped run while
     // an unrelated inspection turn is still busy. ownerAct still validates
     // the exact state/lock/reviews and never admits a competing kickoff.
@@ -3587,7 +3587,7 @@ export class GoalApp {
 
   // ───────────────────────────── owner actions (command, RPC)
 
-  async ownerAct(sessionID: string, action: "pause" | "resume" | "abort" | "verify" | "approve" | "reject" | "amend" | "archive" | "attach" | "start" | "start-next" | "decompose" | "revert" | "rebase" | "migrate", arg?: string, via: "form" | "dialog" = "dialog", decisionId?: string): Promise<{ ok: boolean; message: string }> {
+  async ownerAct(sessionID: string, action: "pause" | "resume" | "abort" | "verify" | "approve" | "reject" | "amend" | "archive" | "attach" | "start" | "start-next" | "decompose" | "revert" | "rebase" | "bless" | "migrate", arg?: string, via: "form" | "dialog" = "dialog", decisionId?: string): Promise<{ ok: boolean; message: string }> {
     return this.serial(async () => {
       const pending = this.pendingDecisions.get(sessionID)
       const request = this.decisions.get(decisionId ?? pending?.id ?? "")
@@ -3845,6 +3845,30 @@ export class GoalApp {
             `◎ owner rebased the run baseline ${from ? `${from.slice(0, 12)} → ` : "to "}${commit.slice(0, 12)}. Files already changed before this commit are no longer counted as your changes; anything you modify from now on is. The contract and its protected paths are unchanged.`,
           )
           return { ok: true, message: `Baseline rebased ${from ? `${from.slice(0, 12)} → ` : "to "}${commit.slice(0, 12)} for ${state.slug}. The contract, its lock and its protect list are unchanged; changes after this commit are still caught.` }
+        }
+        case "bless": {
+          // T193: the OWNER blesses one protected path at one commit (an
+          // owner-directed oracle or doctrine change). The blessing is bound to
+          // that commit's blob: verification exempts the path only while its
+          // working copy is byte-identical to it, so a later edit is caught
+          // again. goal.yaml, its lock and the protect list are not rewritten.
+          if (!contract) return { ok: false, message: "contract unavailable" }
+          const [rawPath = "", requested = "HEAD"] = (arg ?? "").trim().split(/\s+/)
+          const path = rawPath.replace(/^\.\//, "")
+          if (!path) return { ok: false, message: "Usage: /goal bless <protected path> [commit] — the commit defaults to HEAD." }
+          if (!matchesAny(path, contract.protect))
+            return { ok: false, message: `${path.slice(0, 120)} is not a protected path of ${state.slug} (protect: ${contract.protect.join(", ") || "none"}). Nothing changed.` }
+          const root = this.executionRoot(contract)
+          const commit = resolveCommit(root, requested)
+          if (!commit) return { ok: false, message: `Cannot bless at "${requested.slice(0, 60)}": it is not a commit in ${root === this.root ? "this project" : "the goal's workspace"}. Nothing changed.` }
+          const blob = blobAt(root, commit, path)
+          if (!blob) return { ok: false, message: `${path.slice(0, 120)} does not exist at ${commit.slice(0, 12)}; bless a commit that contains it. Nothing changed.` }
+          state.blessed = [...(state.blessed ?? []).filter((b) => b.path !== path), { path, commit, blob, at: Date.now() }]
+          this.store.ledger(state.slug, { type: "protected-bless", by: "owner", actorSessionID: sessionID, runId: state.runId, lock: state.lock, path, commit, blob, requested, status: state.status })
+          this.persist(state)
+          this.noticeM(state.sessionID, M.protectedBlessed(state.slug, path, commit))
+          await this.transcript(state.sessionID, `◎ owner blessed the protected path ${path} at ${commit.slice(0, 12)}. It is accepted while it holds exactly those bytes; never edit it yourself. Any later change is still caught.`)
+          return { ok: true, message: `Blessed ${path} at ${commit.slice(0, 12)} for ${state.slug}. It is exempt while it matches that commit; any later edit is caught again. The contract and its protect list are unchanged.` }
         }
         case "archive": {
           // T032: demote, never delete — the folder moves to goals-archive/
@@ -4198,6 +4222,7 @@ export class GoalApp {
       case "attach":
       case "revert":
       case "rebase":
+      case "bless":
       case "decompose": {
         const result = await this.ownerAct(sessionID, sub as any, arg)
         return say(result.message, result.ok ? "success" : "error")
@@ -4790,7 +4815,7 @@ export class GoalApp {
       }),
       tool(
         "progress",
-        "Record progress only on the active goal in this session. Check goal_status after interruption/reload; stopped or terminal goals return recorded:false with their exact status and no mutation. Do not retry a stopped goal or infer resume permission. Keep note and next within 400 characters each; plan progress is not host-proven criteria.",
+        "Record progress only on the active goal in this session. Check goal_status after interruption/reload; a goal waiting for the owner's review (needs_review, for example after goal_flag) still records progress notes without changing its status; other stopped or terminal goals return recorded:false with their exact status and no mutation. Do not retry a stopped goal or infer resume permission. Keep note and next within 400 characters each; plan progress is not host-proven criteria.",
         {
           properties: {
             step: { type: "string", description: "Plan step id, e.g. S2" },

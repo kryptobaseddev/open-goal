@@ -6,7 +6,7 @@ import type { Check, Contract, Criterion } from "../contract/types"
 import { isHostCheck } from "../contract/types"
 import { lockOf } from "../contract/parse"
 import type { RunState } from "../engine/state"
-import { changedSince, isRepo, matchesAny, storeExcludePaths } from "../util/git"
+import { changedSince, isRepo, matchesAny, storeExcludePaths, worktreeBlob } from "../util/git"
 import { runShell, tail, type ShellResult } from "../util/shell"
 import { bindingNote, captureFileDigests, demotionReason, inside, staleBindings, type StaleBinding } from "./evidence"
 
@@ -147,7 +147,10 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
       "goal.yaml changed since the run started: the contract is sha256-locked for this run. The owner re-locks an amended contract with /goal amend confirm (audit-trailed, generation-bound) or aborts and starts fresh; a worker must never edit .opencode/goals/.",
     )
   if (contract.protect.length) {
-    const touched = changedSince(root, state.base.commit).filter((f) => matchesAny(f, contract.protect))
+    // T193: an owner-blessed path is exempt only while it still holds the exact
+    // blob the owner blessed, so a later edit is caught again.
+    const blessed = (f: string) => !!state.blessed?.some((b) => b.path === f && worktreeBlob(root, f) === b.blob)
+    const touched = changedSince(root, state.base.commit).filter((f) => matchesAny(f, contract.protect) && !blessed(f))
     if (touched.length) integrity.push(`protected paths were modified: ${touched.slice(0, 10).join(", ")}. Restore them; do not change the oracle to make it pass.`)
   }
 

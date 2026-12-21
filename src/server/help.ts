@@ -30,6 +30,7 @@ export function goalHelp({ version, goalsRel, archiveRel, legacyGoalsRel, legacy
     "- `/goal status` · `/goal pause` · `/goal resume` · `/goal verify` — status costs no model turn",
     "- `/goal abort` — end the run for good (ledger and evidence stay)",
     "- `/goal amend [confirm]` — propose/confirm a contract re-lock after editing goal.yaml out of band",
+    "- `/goal bless <protected path> [<commit>]` — owner-only: accept one protected path as it is at a commit (default HEAD); verification exempts it only while it holds exactly those bytes, so a later edit is caught again",
     "- `/goal rebase [<commit>]` — owner-only: move the run's baseline to a commit (default HEAD) so a merged oracle update no longer trips INTEGRITY; the contract, its lock and its protect list stay unchanged, and changes after the new commit are still caught",
     `- \`/goal archive\` — demote a finished goal to ${archiveRel}/ (never deleted)`,
     `- \`/goal migrate [confirm]\` — plan (dry run) or, after the native owner confirmation, copy finished goals from the legacy ${legacyGoalsRel ?? goalsRel}/ into ${goalsRel}/; the legacy copy is kept and live runs are skipped`,

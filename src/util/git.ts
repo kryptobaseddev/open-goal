@@ -2,7 +2,8 @@
 // not by how much the model talked.
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { statSync } from "node:fs"
+import { existsSync, statSync } from "node:fs"
+import { join } from "node:path"
 import { CANONICAL_ARCHIVE_REL, CANONICAL_GOALS_REL, LEGACY_ARCHIVE_REL, LEGACY_GOALS_REL, goalStatePaths, resolveStoreRoots } from "../engine/store-root"
 
 /** Pre-T182 rule, still used by `changedSince` where a protect/diff check must
@@ -117,6 +118,20 @@ export function gitDigest(cwd: string, limit = 20): string {
   const log = git(cwd, ["log", "-n", String(limit), "--no-color", "--pretty=format:%h %ad %s", "--date=short"]).out.trim()
   const trees = worktreeSignature(cwd)
   return [`HEAD ${head}`, `branch ${branch}`, log, trees ? `linked worktrees:\n${trees}` : ""].filter(Boolean).join("\n")
+}
+
+/** T193: the blob id of `path` at `commit`, or undefined when it is absent there. */
+export const blobAt = (cwd: string, commit: string, path: string): string | undefined => {
+  if (path.startsWith("-") || commit.startsWith("-")) return undefined
+  const r = git(cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${commit}:${path}`])
+  return r.ok ? r.out.trim() || undefined : undefined
+}
+
+/** T193: the blob id the working copy of `path` would have, or undefined when it is missing. */
+export const worktreeBlob = (cwd: string, path: string): string | undefined => {
+  if (path.startsWith("-") || !existsSync(join(cwd, path))) return undefined
+  const r = git(cwd, ["hash-object", "--", path])
+  return r.ok ? r.out.trim() || undefined : undefined
 }
 
 /** Files changed relative to `base` (committed, staged, unstaged and untracked).
