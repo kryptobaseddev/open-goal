@@ -6906,7 +6906,7 @@ var require_public_api = __commonJS(function(exports) {
 });
 
 // cli/ocg.ts
-import { readFileSync as readFileSync8 } from "node:fs";
+import { readFileSync as readFileSync9, writeFileSync as writeFileSync2 } from "node:fs";
 // package.json
 var package_default = {
   name: "@cleocode/goal",
@@ -7137,8 +7137,324 @@ function cleoRunner(command = process.env.OCGOAL_CLEO_BIN ?? "cleo", timeoutMs =
   });
 }
 
-// src/contract/parse.ts
+// src/cli/export.ts
 import { createHash } from "node:crypto";
+import { existsSync as existsSync3, lstatSync, readFileSync as readFileSync3, readdirSync as readdirSync2, readlinkSync, realpathSync as realpathSync3 } from "node:fs";
+import { dirname as dirname2, join as join3, resolve as resolve3 } from "node:path";
+
+// src/engine/store-root.ts
+import { existsSync as existsSync2, readFileSync as readFileSync2, readdirSync, realpathSync as realpathSync2, statSync } from "node:fs";
+import { dirname, isAbsolute as isAbsolute2, join as join2, normalize, relative as relative2, resolve as resolve2, sep as sep2 } from "node:path";
+var STORE_PROTOCOL_VERSION = 1;
+var LEGACY_GOALS_REL = ".opencode/goals";
+var LEGACY_ARCHIVE_REL = ".opencode/goals-archive";
+var CANONICAL_GOALS_REL = ".cleo/goals";
+var CANONICAL_ARCHIVE_REL = ".cleo/goals-archive";
+var DEFAULT_RESOLVED_LAYOUT = "cleo";
+var STORE_CONFIG_REL = ".cleo/goal-store.json";
+function readStoreConfig(root) {
+  const path = join2(root, STORE_CONFIG_REL);
+  if (!existsSync2(path))
+    return;
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync2(path, "utf8"));
+  } catch {
+    throw new StoreRootError(`${STORE_CONFIG_REL} is not valid JSON`);
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw))
+    throw new StoreRootError(`${STORE_CONFIG_REL} must be a JSON object`);
+  const record = raw;
+  for (const key of Object.keys(record)) {
+    if (key !== "goalsDir" && key !== "archiveDir")
+      throw new StoreRootError(`${STORE_CONFIG_REL} has an unknown key "${key}"; allowed: goalsDir, archiveDir`);
+    if (typeof record[key] !== "string")
+      throw new StoreRootError(`${STORE_CONFIG_REL}.${key} must be a string`);
+  }
+  const goalsDir = record.goalsDir;
+  const archiveDir = record.archiveDir;
+  return { ...goalsDir !== undefined ? { goalsDir } : {}, ...archiveDir !== undefined ? { archiveDir } : {} };
+}
+
+class StoreRootError extends Error {
+}
+var REL_SEPARATORS = /[\\/]+/;
+var RESERVED_ROOTS = new Set([".cleo", ".opencode", ".git", "node_modules"]);
+var posix = (path) => path.split(sep2).join("/");
+var inside2 = (child, parent) => {
+  const rel = relative2(parent, child);
+  return rel === "" || !(rel === ".." || rel.startsWith(`..${sep2}`) || isAbsolute2(rel));
+};
+var insideRel = (rel, dirRel) => rel === dirRel || rel.startsWith(`${dirRel}/`);
+function configuredRel(value) {
+  if (typeof value !== "string" || !value.trim())
+    throw new StoreRootError("the configured goal-store root is empty");
+  const raw = value.trim();
+  if (isAbsolute2(raw))
+    throw new StoreRootError(`the configured goal-store root must be project-relative, got the absolute path ${raw}`);
+  if (raw.split(REL_SEPARATORS).includes(".."))
+    throw new StoreRootError(`the configured goal-store root may not contain "..": ${raw}`);
+  const normalized = posix(normalize(raw)).replace(/\/+$/, "");
+  if (!normalized || normalized === ".")
+    throw new StoreRootError("the configured goal-store root may not be the project root itself");
+  const segments = normalized.split("/");
+  if (segments.includes(".git"))
+    throw new StoreRootError(`the configured goal-store root may not live inside .git: ${raw}`);
+  if (segments.includes("node_modules"))
+    throw new StoreRootError(`the configured goal-store root may not live inside node_modules: ${raw}`);
+  if (RESERVED_ROOTS.has(normalized))
+    throw new StoreRootError(`the configured goal-store root may not be the harness state directory ${normalized}; name a goals directory inside it`);
+  return normalized;
+}
+function assertClearOfLegacy(rel) {
+  for (const legacy of [LEGACY_GOALS_REL, LEGACY_ARCHIVE_REL]) {
+    if (rel === legacy)
+      continue;
+    if (insideRel(rel, legacy))
+      throw new StoreRootError(`the configured goal-store root ${rel} is inside the legacy store ${legacy}`);
+    if (insideRel(legacy, rel))
+      throw new StoreRootError(`the configured goal-store root ${rel} would contain the legacy store ${legacy}`);
+  }
+}
+function assertContained(rootReal, absolute) {
+  let probe = absolute;
+  while (!existsSync2(probe)) {
+    const parent = dirname(probe);
+    if (parent === probe)
+      break;
+    probe = parent;
+  }
+  let real;
+  try {
+    real = realpathSync2(probe);
+  } catch {
+    throw new StoreRootError(`the configured goal-store root ${absolute} cannot be resolved`);
+  }
+  if (!inside2(real, rootReal))
+    throw new StoreRootError(`the configured goal-store root ${absolute} resolves outside the project (${real})`);
+  if (existsSync2(absolute) && !statSync(absolute).isDirectory())
+    throw new StoreRootError(`the configured goal-store root ${absolute} is not a directory`);
+}
+var archiveBeside = (goalsRel) => {
+  const parent = dirname(goalsRel);
+  return parent === "." ? "goals-archive" : posix(join2(parent, "goals-archive"));
+};
+function goalStatePaths(roots) {
+  return [...new Set([roots.goalsRel, roots.archiveRel, roots.legacy.goalsRel, roots.legacy.archiveRel])];
+}
+function resolveStoreRoots(root, options = {}) {
+  const absoluteRoot = resolve2(root);
+  const rootReal = existsSync2(absoluteRoot) ? realpathSync2(absoluteRoot) : absoluteRoot;
+  const legacy = {
+    goals: join2(absoluteRoot, LEGACY_GOALS_REL),
+    archive: join2(absoluteRoot, LEGACY_ARCHIVE_REL),
+    goalsRel: LEGACY_GOALS_REL,
+    archiveRel: LEGACY_ARCHIVE_REL
+  };
+  const base = { protocolVersion: STORE_PROTOCOL_VERSION, root: absoluteRoot, legacy };
+  const fromFile = options.goalsDir === undefined && options.archiveDir === undefined ? readStoreConfig(absoluteRoot) : undefined;
+  const goalsOption = options.goalsDir ?? fromFile?.goalsDir;
+  const archiveOption = options.archiveDir ?? fromFile?.archiveDir;
+  if (goalsOption === undefined && archiveOption === undefined)
+    return {
+      ...base,
+      layout: DEFAULT_RESOLVED_LAYOUT,
+      goals: join2(absoluteRoot, CANONICAL_GOALS_REL),
+      archive: join2(absoluteRoot, CANONICAL_ARCHIVE_REL),
+      goalsRel: CANONICAL_GOALS_REL,
+      archiveRel: CANONICAL_ARCHIVE_REL,
+      explicit: false
+    };
+  const goalsRel = configuredRel(goalsOption ?? CANONICAL_GOALS_REL);
+  assertClearOfLegacy(goalsRel);
+  const archiveRel = archiveOption === undefined ? archiveBeside(goalsRel) : configuredRel(archiveOption);
+  assertClearOfLegacy(archiveRel);
+  if (insideRel(archiveRel, goalsRel) || insideRel(goalsRel, archiveRel))
+    throw new StoreRootError(`the goal store ${goalsRel} and its archive ${archiveRel} may not contain one another`);
+  for (const rel of [goalsRel, archiveRel])
+    assertContained(rootReal, join2(absoluteRoot, rel));
+  return {
+    ...base,
+    layout: goalsRel === LEGACY_GOALS_REL ? "legacy-opencode" : "cleo",
+    goals: join2(absoluteRoot, goalsRel),
+    archive: join2(absoluteRoot, archiveRel),
+    goalsRel,
+    archiveRel,
+    explicit: true
+  };
+}
+
+// src/cli/export.ts
+var EXPORT_SCHEMA_VERSION = 1;
+var EXPORT_FORMAT = "cleo-goal-export";
+var PRIMARY_FILES = ["decisions.jsonl", "goal.yaml", "ledger.jsonl", "run.json"];
+
+class ExportError extends Error {
+}
+var sha256 = (data) => createHash("sha256").update(data).digest("hex");
+var byName = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+function canonicalJson(value) {
+  const sort = (v) => {
+    if (Array.isArray(v))
+      return v.map(sort);
+    if (v && typeof v === "object") {
+      const out = {};
+      for (const key of Object.keys(v).sort(byName))
+        out[key] = sort(v[key]);
+      return out;
+    }
+    return v;
+  };
+  return `${JSON.stringify(sort(value), null, 2)}
+`;
+}
+var rawFile = (path) => {
+  const data = readFileSync3(path);
+  return { base64: data.toString("base64"), bytes: data.length, sha256: sha256(data) };
+};
+function listFiles(dir, skip = new Set, prefix = "") {
+  const out = [];
+  for (const name of readdirSync2(dir).sort(byName)) {
+    if (!prefix && skip.has(name))
+      continue;
+    const abs = join3(dir, name);
+    const rel = prefix ? `${prefix}/${name}` : name;
+    const stat = lstatSync(abs);
+    if (stat.isSymbolicLink())
+      out.push({ path: rel, symlink: readlinkSync(abs) });
+    else if (stat.isDirectory())
+      out.push(...listFiles(abs, skip, rel));
+    else {
+      const data = readFileSync3(abs);
+      out.push({ path: rel, bytes: data.length, sha256: sha256(data) });
+    }
+  }
+  return out;
+}
+var isGoalFolder = (abs) => {
+  const stat = lstatSync(abs);
+  return stat.isDirectory() && existsSync3(join3(abs, "goal.yaml"));
+};
+function exportRoots(root) {
+  const roots = resolveStoreRoots(root);
+  const all = [
+    { kind: "canonical", abs: roots.goals, rel: roots.goalsRel },
+    { kind: "canonical-archive", abs: roots.archive, rel: roots.archiveRel },
+    { kind: "legacy", abs: roots.legacy.goals, rel: LEGACY_GOALS_REL },
+    { kind: "legacy-archive", abs: roots.legacy.archive, rel: LEGACY_ARCHIVE_REL }
+  ];
+  const legacy = new Set([roots.legacy.goals, roots.legacy.archive]);
+  return all.filter((r) => r.kind.startsWith("legacy") || !legacy.has(r.abs));
+}
+function exportGoals(root, options = {}) {
+  const slug = options.slug;
+  if (slug !== undefined && (!slug || slug.includes("/") || slug.includes("\\") || slug === "." || slug === ".."))
+    throw new ExportError(`invalid --slug "${slug}"`);
+  const roots = [];
+  const goals = [];
+  for (const { kind, abs, rel } of exportRoots(root)) {
+    const exists = existsSync3(abs) && lstatSync(abs).isDirectory();
+    const names = exists ? readdirSync2(abs).sort(byName) : [];
+    const folders = names.filter((name) => isGoalFolder(join3(abs, name)));
+    if (slug === undefined) {
+      const goalSet = new Set(folders);
+      roots.push({ kind, dir: rel, exists, strays: exists ? listFiles(abs, goalSet) : [] });
+    } else
+      roots.push({ kind, dir: rel, exists });
+    for (const name of folders) {
+      if (slug !== undefined && name !== slug)
+        continue;
+      const folder = join3(abs, name);
+      const primary = {};
+      for (const file of PRIMARY_FILES) {
+        const path = join3(folder, file);
+        primary[file] = existsSync3(path) && lstatSync(path).isFile() ? rawFile(path) : null;
+      }
+      const skip = new Set(PRIMARY_FILES.filter((file) => primary[file] !== null));
+      goals.push({ slug: name, rootKind: kind, dir: `${rel}/${name}`, primary, files: listFiles(folder, skip) });
+    }
+  }
+  return { schemaVersion: EXPORT_SCHEMA_VERSION, format: EXPORT_FORMAT, scope: { slug: slug ?? null }, roots, goals };
+}
+var goalKey = (g) => `${g.rootKind}/${g.slug}`;
+function verifyBundle(root, text) {
+  let bundle;
+  try {
+    bundle = JSON.parse(text);
+  } catch {
+    return { ok: false, goals: 0, mismatches: [{ where: "bundle", reason: "not valid JSON" }] };
+  }
+  if (!bundle || bundle.format !== EXPORT_FORMAT || bundle.schemaVersion !== EXPORT_SCHEMA_VERSION || !Array.isArray(bundle.goals) || !Array.isArray(bundle.roots))
+    return { ok: false, goals: 0, mismatches: [{ where: "bundle", reason: `not a ${EXPORT_FORMAT} v${EXPORT_SCHEMA_VERSION} bundle` }] };
+  const mismatches = [];
+  for (const goal of bundle.goals)
+    for (const file of PRIMARY_FILES) {
+      const raw = goal.primary?.[file];
+      if (!raw)
+        continue;
+      const data = Buffer.from(String(raw.base64), "base64");
+      if (sha256(data) !== raw.sha256 || data.length !== raw.bytes)
+        mismatches.push({ where: `${goalKey(goal)}/${file}`, reason: "embedded bytes do not match their sha256 or size" });
+    }
+  const slug = bundle.scope?.slug ?? undefined;
+  let fresh;
+  try {
+    fresh = exportGoals(root, slug === undefined ? {} : { slug });
+  } catch (error) {
+    return { ok: false, goals: bundle.goals.length, mismatches: [...mismatches, { where: "disk", reason: error instanceof Error ? error.message : String(error) }] };
+  }
+  const index = (goals) => new Map(goals.map((g) => [goalKey(g), g]));
+  const want = index(bundle.goals);
+  const have = index(fresh.goals);
+  for (const [key, goal] of want) {
+    const disk = have.get(key);
+    if (!disk) {
+      mismatches.push({ where: key, reason: "goal folder is missing on disk" });
+      continue;
+    }
+    for (const file of PRIMARY_FILES) {
+      const a = goal.primary?.[file] ?? null;
+      const b = disk.primary[file];
+      if (canonicalJson(a) !== canonicalJson(b))
+        mismatches.push({ where: `${key}/${file}`, reason: !a ? "present on disk, absent in bundle" : !b ? "absent on disk" : "bytes differ" });
+    }
+    const files = (list = []) => new Map(list.map((f) => [f.path, canonicalJson(f)]));
+    const fa = files(goal.files);
+    const fb = files(disk.files);
+    for (const [path, entry] of fa)
+      if (fb.get(path) !== entry)
+        mismatches.push({ where: `${key}/${path}`, reason: fb.has(path) ? "file differs" : "file is missing on disk" });
+    for (const path of fb.keys())
+      if (!fa.has(path))
+        mismatches.push({ where: `${key}/${path}`, reason: "file on disk is not in the bundle" });
+    if (canonicalJson({ ...goal, primary: null, files: null }) !== canonicalJson({ ...disk, primary: null, files: null }))
+      mismatches.push({ where: key, reason: "goal metadata differs" });
+  }
+  for (const key of have.keys())
+    if (!want.has(key))
+      mismatches.push({ where: key, reason: "goal folder on disk is not in the bundle" });
+  if (canonicalJson(bundle.roots) !== canonicalJson(fresh.roots))
+    mismatches.push({ where: "roots", reason: "store roots or their non-goal entries differ" });
+  if (!mismatches.length && canonicalJson(bundle) !== canonicalJson(fresh))
+    mismatches.push({ where: "bundle", reason: "bundle differs from a fresh export" });
+  return { ok: mismatches.length === 0, goals: bundle.goals.length, mismatches };
+}
+function assertOutsideStores(root, out) {
+  const target = resolve3(root, out);
+  let probe = dirname2(target);
+  while (!existsSync3(probe) && dirname2(probe) !== probe)
+    probe = dirname2(probe);
+  const real = join3(realpathSync3(probe), target.slice(probe.length));
+  for (const { abs, rel } of exportRoots(root)) {
+    const store = existsSync3(abs) ? realpathSync3(abs) : abs;
+    if (real === store || real.startsWith(`${store}/`) || target === abs || target.startsWith(`${abs}/`))
+      throw new ExportError(`--out ${out} is inside the goal store ${rel}; write the bundle elsewhere`);
+  }
+  return target;
+}
+
+// src/contract/parse.ts
+import { createHash as createHash2 } from "node:crypto";
 
 // node_modules/yaml/dist/index.js
 var composer = require_composer();
@@ -7187,8 +7503,8 @@ var $visit = visit.visit;
 var $visitAsync = visit.visitAsync;
 
 // src/contract/adr-guard.ts
-import { existsSync as existsSync2, readFileSync as readFileSync2 } from "node:fs";
-import { join as join2 } from "node:path";
+import { existsSync as existsSync4, readFileSync as readFileSync4 } from "node:fs";
+import { join as join4 } from "node:path";
 var ADR_DECISIONS_PATH = "docs/adr/decisions.json";
 var str = (v) => typeof v === "string" ? v.trim() : "";
 var isRecord = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -7293,11 +7609,11 @@ function parseAdrDecisions(raw) {
   });
 }
 function loadAdrDecisions(root) {
-  const file = join2(root, ADR_DECISIONS_PATH);
+  const file = join4(root, ADR_DECISIONS_PATH);
   try {
-    if (!existsSync2(file))
+    if (!existsSync4(file))
       return [];
-    return parseAdrDecisions(JSON.parse(readFileSync2(file, "utf8")));
+    return parseAdrDecisions(JSON.parse(readFileSync4(file, "utf8")));
   } catch {
     return [];
   }
@@ -7435,7 +7751,7 @@ var VAGUE = [
 ];
 var ACTIVITY = /^(keep|continue|improve|investigate|explore|work on|look into|try to|help|refactor as needed|clean up)\b/i;
 var AC_REF = /^T\d+#(?:AC\d{1,4}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:@\d{14})?$/;
-var lockOf = (text) => createHash("sha256").update(text).digest("hex");
+var lockOf = (text) => createHash2("sha256").update(text).digest("hex");
 var isRecord2 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 var str2 = (v) => typeof v === "string" ? v.trim() : typeof v === "number" ? String(v) : "";
 var strings = (v) => Array.isArray(v) ? v.map(str2).filter(Boolean) : typeof v === "string" && v.trim() ? [v.trim()] : [];
@@ -8380,153 +8696,9 @@ function cleoRollupReport(rollup) {
 
 // src/util/git.ts
 import { spawnSync } from "node:child_process";
-import { createHash as createHash2 } from "node:crypto";
-import { existsSync as existsSync4, statSync as statSync2 } from "node:fs";
-import { join as join4 } from "node:path";
-
-// src/engine/store-root.ts
-import { existsSync as existsSync3, readFileSync as readFileSync3, readdirSync, realpathSync as realpathSync2, statSync } from "node:fs";
-import { dirname, isAbsolute as isAbsolute2, join as join3, normalize, relative as relative2, resolve as resolve2, sep as sep2 } from "node:path";
-var STORE_PROTOCOL_VERSION = 1;
-var LEGACY_GOALS_REL = ".opencode/goals";
-var LEGACY_ARCHIVE_REL = ".opencode/goals-archive";
-var CANONICAL_GOALS_REL = ".cleo/goals";
-var CANONICAL_ARCHIVE_REL = ".cleo/goals-archive";
-var DEFAULT_RESOLVED_LAYOUT = "cleo";
-var STORE_CONFIG_REL = ".cleo/goal-store.json";
-function readStoreConfig(root) {
-  const path = join3(root, STORE_CONFIG_REL);
-  if (!existsSync3(path))
-    return;
-  let raw;
-  try {
-    raw = JSON.parse(readFileSync3(path, "utf8"));
-  } catch {
-    throw new StoreRootError(`${STORE_CONFIG_REL} is not valid JSON`);
-  }
-  if (!raw || typeof raw !== "object" || Array.isArray(raw))
-    throw new StoreRootError(`${STORE_CONFIG_REL} must be a JSON object`);
-  const record = raw;
-  for (const key of Object.keys(record)) {
-    if (key !== "goalsDir" && key !== "archiveDir")
-      throw new StoreRootError(`${STORE_CONFIG_REL} has an unknown key "${key}"; allowed: goalsDir, archiveDir`);
-    if (typeof record[key] !== "string")
-      throw new StoreRootError(`${STORE_CONFIG_REL}.${key} must be a string`);
-  }
-  const goalsDir = record.goalsDir;
-  const archiveDir = record.archiveDir;
-  return { ...goalsDir !== undefined ? { goalsDir } : {}, ...archiveDir !== undefined ? { archiveDir } : {} };
-}
-
-class StoreRootError extends Error {
-}
-var REL_SEPARATORS = /[\\/]+/;
-var RESERVED_ROOTS = new Set([".cleo", ".opencode", ".git", "node_modules"]);
-var posix = (path) => path.split(sep2).join("/");
-var inside2 = (child, parent) => {
-  const rel = relative2(parent, child);
-  return rel === "" || !(rel === ".." || rel.startsWith(`..${sep2}`) || isAbsolute2(rel));
-};
-var insideRel = (rel, dirRel) => rel === dirRel || rel.startsWith(`${dirRel}/`);
-function configuredRel(value) {
-  if (typeof value !== "string" || !value.trim())
-    throw new StoreRootError("the configured goal-store root is empty");
-  const raw = value.trim();
-  if (isAbsolute2(raw))
-    throw new StoreRootError(`the configured goal-store root must be project-relative, got the absolute path ${raw}`);
-  if (raw.split(REL_SEPARATORS).includes(".."))
-    throw new StoreRootError(`the configured goal-store root may not contain "..": ${raw}`);
-  const normalized = posix(normalize(raw)).replace(/\/+$/, "");
-  if (!normalized || normalized === ".")
-    throw new StoreRootError("the configured goal-store root may not be the project root itself");
-  const segments = normalized.split("/");
-  if (segments.includes(".git"))
-    throw new StoreRootError(`the configured goal-store root may not live inside .git: ${raw}`);
-  if (segments.includes("node_modules"))
-    throw new StoreRootError(`the configured goal-store root may not live inside node_modules: ${raw}`);
-  if (RESERVED_ROOTS.has(normalized))
-    throw new StoreRootError(`the configured goal-store root may not be the harness state directory ${normalized}; name a goals directory inside it`);
-  return normalized;
-}
-function assertClearOfLegacy(rel) {
-  for (const legacy of [LEGACY_GOALS_REL, LEGACY_ARCHIVE_REL]) {
-    if (rel === legacy)
-      continue;
-    if (insideRel(rel, legacy))
-      throw new StoreRootError(`the configured goal-store root ${rel} is inside the legacy store ${legacy}`);
-    if (insideRel(legacy, rel))
-      throw new StoreRootError(`the configured goal-store root ${rel} would contain the legacy store ${legacy}`);
-  }
-}
-function assertContained(rootReal, absolute) {
-  let probe = absolute;
-  while (!existsSync3(probe)) {
-    const parent = dirname(probe);
-    if (parent === probe)
-      break;
-    probe = parent;
-  }
-  let real;
-  try {
-    real = realpathSync2(probe);
-  } catch {
-    throw new StoreRootError(`the configured goal-store root ${absolute} cannot be resolved`);
-  }
-  if (!inside2(real, rootReal))
-    throw new StoreRootError(`the configured goal-store root ${absolute} resolves outside the project (${real})`);
-  if (existsSync3(absolute) && !statSync(absolute).isDirectory())
-    throw new StoreRootError(`the configured goal-store root ${absolute} is not a directory`);
-}
-var archiveBeside = (goalsRel) => {
-  const parent = dirname(goalsRel);
-  return parent === "." ? "goals-archive" : posix(join3(parent, "goals-archive"));
-};
-function goalStatePaths(roots) {
-  return [...new Set([roots.goalsRel, roots.archiveRel, roots.legacy.goalsRel, roots.legacy.archiveRel])];
-}
-function resolveStoreRoots(root, options = {}) {
-  const absoluteRoot = resolve2(root);
-  const rootReal = existsSync3(absoluteRoot) ? realpathSync2(absoluteRoot) : absoluteRoot;
-  const legacy = {
-    goals: join3(absoluteRoot, LEGACY_GOALS_REL),
-    archive: join3(absoluteRoot, LEGACY_ARCHIVE_REL),
-    goalsRel: LEGACY_GOALS_REL,
-    archiveRel: LEGACY_ARCHIVE_REL
-  };
-  const base = { protocolVersion: STORE_PROTOCOL_VERSION, root: absoluteRoot, legacy };
-  const fromFile = options.goalsDir === undefined && options.archiveDir === undefined ? readStoreConfig(absoluteRoot) : undefined;
-  const goalsOption = options.goalsDir ?? fromFile?.goalsDir;
-  const archiveOption = options.archiveDir ?? fromFile?.archiveDir;
-  if (goalsOption === undefined && archiveOption === undefined)
-    return {
-      ...base,
-      layout: DEFAULT_RESOLVED_LAYOUT,
-      goals: join3(absoluteRoot, CANONICAL_GOALS_REL),
-      archive: join3(absoluteRoot, CANONICAL_ARCHIVE_REL),
-      goalsRel: CANONICAL_GOALS_REL,
-      archiveRel: CANONICAL_ARCHIVE_REL,
-      explicit: false
-    };
-  const goalsRel = configuredRel(goalsOption ?? CANONICAL_GOALS_REL);
-  assertClearOfLegacy(goalsRel);
-  const archiveRel = archiveOption === undefined ? archiveBeside(goalsRel) : configuredRel(archiveOption);
-  assertClearOfLegacy(archiveRel);
-  if (insideRel(archiveRel, goalsRel) || insideRel(goalsRel, archiveRel))
-    throw new StoreRootError(`the goal store ${goalsRel} and its archive ${archiveRel} may not contain one another`);
-  for (const rel of [goalsRel, archiveRel])
-    assertContained(rootReal, join3(absoluteRoot, rel));
-  return {
-    ...base,
-    layout: goalsRel === LEGACY_GOALS_REL ? "legacy-opencode" : "cleo",
-    goals: join3(absoluteRoot, goalsRel),
-    archive: join3(absoluteRoot, archiveRel),
-    goalsRel,
-    archiveRel,
-    explicit: true
-  };
-}
-
-// src/util/git.ts
+import { createHash as createHash3 } from "node:crypto";
+import { existsSync as existsSync5, statSync as statSync2 } from "node:fs";
+import { join as join5 } from "node:path";
 var LEGACY_GOAL_STATE = ":(exclude).opencode/goals";
 function storeExcludePaths(cwd) {
   try {
@@ -8558,7 +8730,7 @@ function treeState(cwd) {
       return file;
     }
   });
-  return createHash2("sha256").update(diff).update(contents.join(`
+  return createHash3("sha256").update(diff).update(contents.join(`
 `)).digest("hex").slice(0, 20);
 }
 function worktreeSignature(cwd) {
@@ -8582,10 +8754,10 @@ function fingerprint(cwd) {
   if (!isRepo(cwd))
     return;
   const head = git(cwd, ["rev-parse", "HEAD"]).out;
-  return createHash2("sha256").update(head).update(treeState(cwd)).update(worktreeSignature(cwd)).digest("hex").slice(0, 20);
+  return createHash3("sha256").update(head).update(treeState(cwd)).update(worktreeSignature(cwd)).digest("hex").slice(0, 20);
 }
 var worktreeBlob = (cwd, path) => {
-  if (path.startsWith("-") || !existsSync4(join4(cwd, path)))
+  if (path.startsWith("-") || !existsSync5(join5(cwd, path)))
     return;
   const r = git(cwd, ["hash-object", "--", path]);
   return r.ok ? r.out.trim() || undefined : undefined;
@@ -8630,8 +8802,8 @@ function globToRegExp(glob) {
 var matchesAny = (file, globs) => globs.some((g) => globToRegExp(g.replace(/^\.\//, "")).test(file));
 
 // src/engine/store.ts
-import { appendFileSync, closeSync as closeSync2, existsSync as existsSync5, fsyncSync as fsyncSync2, mkdirSync as mkdirSync2, openSync as openSync2, readFileSync as readFileSync4, readdirSync as readdirSync2, renameSync as renameSync2, unlinkSync, writeFileSync, writeSync as writeSync2 } from "node:fs";
-import { dirname as dirname2, join as join5 } from "node:path";
+import { appendFileSync, closeSync as closeSync2, existsSync as existsSync6, fsyncSync as fsyncSync2, mkdirSync as mkdirSync2, openSync as openSync2, readFileSync as readFileSync5, readdirSync as readdirSync3, renameSync as renameSync2, unlinkSync, writeFileSync, writeSync as writeSync2 } from "node:fs";
+import { dirname as dirname3, join as join6 } from "node:path";
 var runGeneration = (state) => ({
   revision: state.revision ?? 0,
   runId: state.runId,
@@ -8673,28 +8845,28 @@ class Store {
 `));
   }
   dir(slug) {
-    return join5(this.goalsDir, slug);
+    return join6(this.goalsDir, slug);
   }
   locate(slug, options = {}) {
     const base = options.archived ? this.archiveDir : this.goalsDir;
     const legacyBase = options.archived ? this.roots.legacy.archive : this.roots.legacy.goals;
-    const active = join5(base, slug);
+    const active = join6(base, slug);
     if (base === legacyBase)
       return active;
-    if (existsSync5(join5(active, "goal.yaml")) || existsSync5(join5(active, "run.json")))
+    if (existsSync6(join6(active, "goal.yaml")) || existsSync6(join6(active, "run.json")))
       return active;
-    const legacy = join5(legacyBase, slug);
-    if (existsSync5(join5(legacy, "goal.yaml")) || existsSync5(join5(legacy, "run.json")))
+    const legacy = join6(legacyBase, slug);
+    if (existsSync6(join6(legacy, "goal.yaml")) || existsSync6(join6(legacy, "run.json")))
       return legacy;
     return active;
   }
   contractPath(slug) {
-    return join5(this.locate(slug), "goal.yaml");
+    return join6(this.locate(slug), "goal.yaml");
   }
   folderSlugs(dir) {
-    if (!existsSync5(dir))
+    if (!existsSync6(dir))
       return [];
-    return readdirSync2(dir, { withFileTypes: true }).filter((d) => d.isDirectory() && existsSync5(join5(dir, d.name, "goal.yaml"))).map((d) => d.name);
+    return readdirSync3(dir, { withFileTypes: true }).filter((d) => d.isDirectory() && existsSync6(join6(dir, d.name, "goal.yaml"))).map((d) => d.name);
   }
   slugs() {
     return [...new Set([...this.folderSlugs(this.goalsDir), ...this.folderSlugs(this.roots.legacy.goals)])].sort();
@@ -8707,23 +8879,23 @@ class Store {
   }
   archive(slug) {
     const from = this.locate(slug);
-    const legacySource = from === join5(this.roots.legacy.goals, slug) && this.roots.legacy.goals !== this.goalsDir;
-    const to = legacySource ? join5(this.roots.legacy.archive, slug) : join5(this.archiveDir, slug);
-    mkdirSync2(dirname2(to), { recursive: true });
+    const legacySource = from === join6(this.roots.legacy.goals, slug) && this.roots.legacy.goals !== this.goalsDir;
+    const to = legacySource ? join6(this.roots.legacy.archive, slug) : join6(this.archiveDir, slug);
+    mkdirSync2(dirname3(to), { recursive: true });
     renameSync2(from, to);
   }
   readContract(slug, options = {}) {
-    const path = options.archived ? join5(this.archivedPath(slug), "goal.yaml") : this.contractPath(slug);
-    if (!existsSync5(path))
+    const path = options.archived ? join6(this.archivedPath(slug), "goal.yaml") : this.contractPath(slug);
+    if (!existsSync6(path))
       return;
-    const text = readFileSync4(path, "utf8");
+    const text = readFileSync5(path, "utf8");
     return { ...parseContract(text, { slug }), text };
   }
   readRunRaw(slug, options = {}) {
-    const path = join5(options.archived ? this.archivedPath(slug) : this.locate(slug), "run.json");
-    if (!existsSync5(path))
+    const path = join6(options.archived ? this.archivedPath(slug) : this.locate(slug), "run.json");
+    if (!existsSync6(path))
       return;
-    const text = readFileSync4(path, "utf8");
+    const text = readFileSync5(path, "utf8");
     return { text, duplicates: duplicateJsonKeys(text) };
   }
   readRun(slug, options = {}) {
@@ -8735,7 +8907,7 @@ class Store {
   keepCorruptRun(slug, text, at = Date.now()) {
     const dir = this.locate(slug);
     mkdirSync2(dir, { recursive: true });
-    const path = join5(dir, `run.json.corrupt-${at}.json`);
+    const path = join6(dir, `run.json.corrupt-${at}.json`);
     writeFileSync(path, text, { mode: 384 });
     return path;
   }
@@ -8756,7 +8928,7 @@ class Store {
     const writtenBy = { pid: process.pid, startedAt: this.writerStartedAt, sessionID: state.sessionID };
     const dir = this.locate(slug);
     mkdirSync2(dir, { recursive: true });
-    const path = join5(dir, "run.json");
+    const path = join6(dir, "run.json");
     const tmp = `${path}.${process.pid}.${now}.tmp`;
     const fd = openSync2(tmp, "w", 384);
     try {
@@ -8801,10 +8973,10 @@ class Store {
     return { written: false, journalled, reason, mine, disk };
   }
   writeContractSnapshot(slug, runId, lock, text) {
-    const dir = join5(this.locate(slug), "evidence", runId);
+    const dir = join6(this.locate(slug), "evidence", runId);
     mkdirSync2(dir, { recursive: true });
-    const path = join5(dir, `contract-${lock}.yaml`);
-    if (existsSync5(path))
+    const path = join6(dir, `contract-${lock}.yaml`);
+    if (existsSync6(path))
       return;
     this.writeAtomic(path, text);
   }
@@ -8853,9 +9025,9 @@ class Store {
   }
   restoreLocked(slug, runId, lock, discarded) {
     const locked = this.lockedSnapshot(slug, runId, lock);
-    const dir = join5(this.locate(slug), "evidence", runId);
+    const dir = join6(this.locate(slug), "evidence", runId);
     mkdirSync2(dir, { recursive: true });
-    const kept = join5(dir, `divergent-${discarded.lock}-${Date.now()}.yaml`);
+    const kept = join6(dir, `divergent-${discarded.lock}-${Date.now()}.yaml`);
     this.writeAtomic(kept, discarded.text);
     const current = this.readContract(slug);
     if (!current || current.lock !== discarded.lock)
@@ -8867,9 +9039,9 @@ class Store {
     return this.lockedSnapshot(slug, runId, lock);
   }
   lockedSnapshot(slug, runId, lock) {
-    const keyed = join5(this.locate(slug), "evidence", runId, `contract-${lock}.yaml`);
-    const first = join5(this.locate(slug), "evidence", runId, "contract.yaml");
-    const text = readFileSync4(existsSync5(keyed) ? keyed : first, "utf8");
+    const keyed = join6(this.locate(slug), "evidence", runId, `contract-${lock}.yaml`);
+    const first = join6(this.locate(slug), "evidence", runId, "contract.yaml");
+    const text = readFileSync5(existsSync6(keyed) ? keyed : first, "utf8");
     if (parseContract(text, { slug }).lock !== lock)
       throw new Error("Prior locked amendment snapshot is unavailable");
     return text;
@@ -8886,10 +9058,10 @@ class Store {
     renameSync2(tmp, path);
   }
   recent(slug, n) {
-    const path = join5(this.locate(slug), "ledger.jsonl");
-    if (!existsSync5(path))
+    const path = join6(this.locate(slug), "ledger.jsonl");
+    if (!existsSync6(path))
       return [];
-    const lines = readFileSync4(path, "utf8").trimEnd().split(`
+    const lines = readFileSync5(path, "utf8").trimEnd().split(`
 `);
     const out = [];
     for (const line of lines.slice(-n)) {
@@ -8902,14 +9074,14 @@ class Store {
   ledger(slug, event, options = {}) {
     const dir = options.archived ? this.archivedPath(slug) : this.locate(slug);
     mkdirSync2(dir, { recursive: true });
-    appendFileSync(join5(dir, "ledger.jsonl"), `${JSON.stringify({ t: Date.now(), ...event })}
+    appendFileSync(join6(dir, "ledger.jsonl"), `${JSON.stringify({ t: Date.now(), ...event })}
 `, { mode: 384 });
   }
   readLedger(slug, limit = 50) {
-    const path = join5(this.locate(slug), "ledger.jsonl");
-    if (!existsSync5(path))
+    const path = join6(this.locate(slug), "ledger.jsonl");
+    if (!existsSync6(path))
       return [];
-    return readFileSync4(path, "utf8").split(`
+    return readFileSync5(path, "utf8").split(`
 `).filter(Boolean).slice(-limit).flatMap((line) => {
       try {
         return [JSON.parse(line)];
@@ -8919,9 +9091,9 @@ class Store {
     });
   }
   evidence(slug, runId, name, data) {
-    const dir = join5(this.locate(slug), "evidence", runId);
+    const dir = join6(this.locate(slug), "evidence", runId);
     mkdirSync2(dir, { recursive: true });
-    const file = join5(dir, `${name}.json`);
+    const file = join6(dir, `${name}.json`);
     const fd = openSync2(file, "w", 384);
     try {
       writeSync2(fd, `${JSON.stringify(data, null, 2)}
@@ -8989,7 +9161,7 @@ function duplicateJsonKeys(text) {
 }
 
 // src/engine/tick.ts
-import { existsSync as existsSync6 } from "node:fs";
+import { existsSync as existsSync7 } from "node:fs";
 
 // src/contract/render.ts
 var pct = (used, limit) => `${Math.round(used / limit * 100)}%`;
@@ -9262,7 +9434,7 @@ async function tick(deps) {
     log.push(`the goal-store configuration cannot be resolved (${why(error)}); holding`);
     return { stdout: HOLD, log, harness };
   }
-  if (!existsSync6(storeRoots.goals) && !existsSync6(storeRoots.legacy.goals)) {
+  if (!existsSync7(storeRoots.goals) && !existsSync7(storeRoots.legacy.goals)) {
     log.push("no .opencode/goals or .cleo/goals directory; nothing to tick");
     return { stdout: "", log, harness };
   }
@@ -9392,7 +9564,7 @@ async function tick(deps) {
 }
 
 // src/verify/pipeline.ts
-import { existsSync as existsSync8, readFileSync as readFileSync6 } from "node:fs";
+import { existsSync as existsSync9, readFileSync as readFileSync7 } from "node:fs";
 
 // src/util/shell.ts
 import { spawn as spawn2 } from "node:child_process";
@@ -9434,15 +9606,15 @@ var tail = (text, lines = 12, chars = 1200) => {
 };
 
 // src/verify/evidence.ts
-import { createHash as createHash3 } from "node:crypto";
-import { existsSync as existsSync7, readFileSync as readFileSync5 } from "node:fs";
-import { isAbsolute as isAbsolute3, join as join6, normalize as normalize2, relative as relative3 } from "node:path";
+import { createHash as createHash4 } from "node:crypto";
+import { existsSync as existsSync8, readFileSync as readFileSync6 } from "node:fs";
+import { isAbsolute as isAbsolute3, join as join7, normalize as normalize2, relative as relative3 } from "node:path";
 function inside3(root, path) {
-  const full = normalize2(isAbsolute3(path) ? path : join6(root, path));
+  const full = normalize2(isAbsolute3(path) ? path : join7(root, path));
   const rel = relative3(root, full);
   return rel && !rel.startsWith("..") && !isAbsolute3(rel) ? full : rel === "" ? full : undefined;
 }
-var digestOf = (bytes) => createHash3("sha256").update(bytes).digest("hex");
+var digestOf = (bytes) => createHash4("sha256").update(bytes).digest("hex");
 var UNREADABLE = "unreadable";
 function captureFileDigests(root, paths) {
   const out = {};
@@ -9450,12 +9622,12 @@ function captureFileDigests(root, paths) {
     if (path in out)
       continue;
     const full = inside3(root, path);
-    if (!full || !existsSync7(full)) {
+    if (!full || !existsSync8(full)) {
       out[path] = UNREADABLE;
       continue;
     }
     try {
-      out[path] = digestOf(readFileSync5(full));
+      out[path] = digestOf(readFileSync6(full));
     } catch {
       out[path] = UNREADABLE;
     }
@@ -9511,15 +9683,15 @@ ${result.stderr}` : ""))}`, raw: runs };
       const path = inside3(root, check.path);
       if (!path)
         return { pass: false, detail: `${check.path} is outside the project` };
-      const exists = existsSync8(path);
+      const exists = existsSync9(path);
       const want = check.exists !== false;
       return { pass: exists === want, detail: `${check.path} ${exists ? "exists" : "does not exist"}` };
     }
     case "contains": {
       const path = inside3(root, check.path);
-      if (!path || !existsSync8(path))
+      if (!path || !existsSync9(path))
         return { pass: false, detail: `${check.path} not found` };
-      const text = readFileSync6(path, "utf8");
+      const text = readFileSync7(path, "utf8");
       const ok = check.text ? text.includes(check.text) : new RegExp(check.regex, "m").test(text);
       return { pass: ok, detail: ok ? `${check.path} contains the expected ${check.text ? "text" : "pattern"}` : `${check.path} lacks ${check.text ? `"${check.text}"` : `/${check.regex}/`}` };
     }
@@ -9580,11 +9752,11 @@ function checkQuotes(root, verdict) {
     return { ok: false, why: "verifier cited no evidence" };
   for (const item of verdict.evidence) {
     const path = inside3(root, item.path);
-    if (!path || !existsSync8(path))
+    if (!path || !existsSync9(path))
       return { ok: false, why: `cited file ${item.path} does not exist` };
     if (!item.quote || collapse(item.quote).length < 8)
       return { ok: false, why: `quote from ${item.path} is too short to check` };
-    const raw = readFileSync6(path, "utf8");
+    const raw = readFileSync7(path, "utf8");
     const hit = (hay, needle) => collapse(hay).includes(collapse(needle));
     if (!hit(raw, item.quote) && !hit(decodeEntities(raw), decodeEntities(item.quote)))
       return { ok: false, why: `quoted text not found in ${item.path} (raw or entity-decoded)` };
@@ -9726,18 +9898,18 @@ async function verifyClaim(contract, state, deps) {
 }
 
 // src/engine/store-migration.ts
-import { createHash as createHash4 } from "node:crypto";
-import { cpSync, existsSync as existsSync9, mkdirSync as mkdirSync3, readdirSync as readdirSync3, readFileSync as readFileSync7, rmSync, statSync as statSync3 } from "node:fs";
-import { dirname as dirname3, join as join7 } from "node:path";
+import { createHash as createHash5 } from "node:crypto";
+import { cpSync, existsSync as existsSync10, mkdirSync as mkdirSync3, readdirSync as readdirSync4, readFileSync as readFileSync8, rmSync, statSync as statSync3 } from "node:fs";
+import { dirname as dirname4, join as join8 } from "node:path";
 class StoreMigrationError extends Error {
 }
-var sha256 = (text) => createHash4("sha256").update(text).digest("hex");
+var sha2562 = (text) => createHash5("sha256").update(text).digest("hex");
 function walkGoalDir(dir) {
   const entries = [];
   const symlinks = [];
   const visit = (abs, rel) => {
-    for (const entry of readdirSync3(abs, { withFileTypes: true })) {
-      const childAbs = join7(abs, entry.name);
+    for (const entry of readdirSync4(abs, { withFileTypes: true })) {
+      const childAbs = join8(abs, entry.name);
       const childRel = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isSymbolicLink()) {
         symlinks.push(childRel);
@@ -9750,12 +9922,12 @@ function walkGoalDir(dir) {
       if (!entry.isFile())
         continue;
       const bytes = statSync3(childAbs).size;
-      entries.push({ rel: childRel, bytes, sha256: sha256(readFileSync7(childAbs)) });
+      entries.push({ rel: childRel, bytes, sha256: sha2562(readFileSync8(childAbs)) });
     }
   };
   visit(dir, "");
   entries.sort((a, b) => a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0);
-  const digest = sha256(entries.map((e) => `${e.rel}\x00${e.bytes}\x00${e.sha256}
+  const digest = sha2562(entries.map((e) => `${e.rel}\x00${e.bytes}\x00${e.sha256}
 `).join(""));
   return { files: entries.length, bytes: entries.reduce((sum, e) => sum + e.bytes, 0), digest, symlinks };
 }
@@ -9782,12 +9954,12 @@ function planStoreMigration(store, target) {
     const slugs = archived ? store.archivedSlugs() : store.slugs();
     for (const slug of slugs) {
       const from = archived ? store.archivedPath(slug) : store.dir(slug);
-      const to = archived ? join7(target.archive, slug) : join7(target.goals, slug);
+      const to = archived ? join8(target.archive, slug) : join8(target.goals, slug);
       const walk = walkGoalDir(from);
       if (walk.symlinks.length)
         warnings.push(`${archived ? "archive" : "live"}:${slug} contains ${walk.symlinks.length} symlink(s) (${walk.symlinks.slice(0, 3).join(", ")}); the move must rename the folder rather than copy through them`);
       const run = archived ? store.readRun(slug, { archived: true }) : store.readRun(slug);
-      const hasRunFile = existsSync9(join7(from, "run.json"));
+      const hasRunFile = existsSync10(join8(from, "run.json"));
       const status = run?.status ?? (hasRunFile ? "unknown" : "draft");
       const entry = {
         slug,
@@ -9808,7 +9980,7 @@ function planStoreMigration(store, target) {
         entry.migratable = false;
         entry.reason = `run is ${run.status}; finish, stop or abort it before moving its history`;
       }
-      if (existsSync9(to)) {
+      if (existsSync10(to)) {
         const existing = walkGoalDir(to);
         entry.migratable = false;
         const reason = existing.digest === walk.digest ? "already present at the target with identical bytes; nothing to move" : "the target already holds this slug with different bytes";
@@ -9837,7 +10009,7 @@ function executeStoreMigration(store, target, options = {}) {
   const moved = [];
   const skipped = plan.goals.filter((goal) => !goal.migratable).map((goal) => ({ slug: goal.slug, archived: goal.archived, reason: goal.reason ?? "not migratable" }));
   for (const goal of plan.goals.filter((entry) => entry.migratable)) {
-    mkdirSync3(dirname3(goal.to), { recursive: true });
+    mkdirSync3(dirname4(goal.to), { recursive: true });
     cpSync(goal.from, goal.to, { recursive: true, force: false, errorOnExist: true, preserveTimestamps: true });
     const copied = walkGoalDir(goal.to);
     if (copied.digest !== goal.digest || copied.files !== goal.files) {
@@ -9872,6 +10044,8 @@ var USAGE = [
   "       cleo-goal status --json",
   "       cleo-goal rollup [--json]",
   "       cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]",
+  "       cleo-goal export --json [--slug <slug>] [--out <file>]   (read-only bundle of every goal folder)",
+  "       cleo-goal export --verify <bundle>   (exit 1 on any mismatch with the disk)",
   "       cleo-goal migrate [--confirm]   (dry run by default; copies legacy goals into the active store)",
   "       cleo-goal tick   (reads the harness Stop JSON on stdin; writes JSON on stdout)",
   "usage: ocg tick   (alias; same contract)",
@@ -9914,6 +10088,44 @@ if (sub === "rollup") {
 ` : `${cleoRollupReport(rollup)}
 `);
   process.exit(0);
+}
+if (sub === "export") {
+  const verify = flag("--verify");
+  const slug = flag("--slug");
+  const out = flag("--out");
+  if (verify !== undefined) {
+    if (!verify || verify.startsWith("--"))
+      usage();
+    let text;
+    try {
+      text = readFileSync9(verify, "utf8");
+    } catch (error) {
+      console.error(`ocg export --verify: cannot read ${verify}: ${error instanceof Error ? error.message : String(error)}`);
+      process.exit(1);
+    }
+    const result = verifyBundle(root, text);
+    process.stdout.write(`${JSON.stringify(result)}
+`);
+    process.exit(result.ok ? 0 : 1);
+  }
+  if (!argv.includes("--json") || argv.includes("--slug") && (!slug || slug.startsWith("--")) || argv.includes("--out") && (!out || out.startsWith("--")))
+    usage();
+  try {
+    const text = canonicalJson(exportGoals(root, slug === undefined ? {} : { slug }));
+    if (out === undefined)
+      process.stdout.write(text);
+    else {
+      const target = assertOutsideStores(root, out);
+      writeFileSync2(target, text);
+      const bundle = JSON.parse(text);
+      process.stdout.write(`${JSON.stringify({ ok: true, out: target, goals: bundle.goals.length, bytes: Buffer.byteLength(text) })}
+`);
+    }
+    process.exit(0);
+  } catch (error) {
+    console.error(`ocg export: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  }
 }
 if (sub === "migrate") {
   try {
@@ -9997,7 +10209,7 @@ var result = await tick({
   payload,
   readTranscript: (path) => {
     try {
-      return readFileSync8(path, "utf8");
+      return readFileSync9(path, "utf8");
     } catch {
       return;
     }

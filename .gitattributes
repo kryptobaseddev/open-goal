@@ -1,0 +1,2 @@
+# Goal-export fixture bytes are the golden input: no EOL conversion, ever.
+test/fixtures/goal-export/** -text

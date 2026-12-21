@@ -1,0 +1,1 @@
+a folder without goal.yaml is listed as a stray
