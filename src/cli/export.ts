@@ -60,7 +60,7 @@ export class ExportError extends Error {}
 
 /** An entry that is neither a regular file, a directory nor a symlink. It is
  *  only lstat-ed, never opened: reading a FIFO or a device can block forever. */
-export type NonRegularKind = "fifo" | "socket" | "char-device" | "block-device"
+export type NonRegularKind = "fifo" | "socket" | "char-device" | "block-device" | "unknown"
 export type NonRegularEntry = { path: string; kind: NonRegularKind }
 
 /** The export fails closed when a goal folder or a store root holds a FIFO,
@@ -72,8 +72,17 @@ export class NonRegularEntryError extends ExportError {
   }
 }
 
-const nonRegularKind = (stat: Stats): NonRegularKind =>
-  stat.isFIFO() ? "fifo" : stat.isSocket() ? "socket" : stat.isCharacterDevice() ? "char-device" : "block-device"
+/** Each kind is checked explicitly; anything else is "unknown" and still fails closed. */
+export const nonRegularKind = (stat: Pick<Stats, "isBlockDevice" | "isCharacterDevice" | "isFIFO" | "isSocket">): NonRegularKind =>
+  stat.isFIFO()
+    ? "fifo"
+    : stat.isSocket()
+      ? "socket"
+      : stat.isCharacterDevice()
+        ? "char-device"
+        : stat.isBlockDevice()
+          ? "block-device"
+          : "unknown"
 
 const sha256 = (data: Uint8Array) => createHash("sha256").update(data).digest("hex")
 /** Code-unit order: locale-independent, so the bytes match on every machine. */

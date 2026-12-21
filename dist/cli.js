@@ -7299,7 +7299,7 @@ class NonRegularEntryError extends ExportError {
     this.entries = entries;
   }
 }
-var nonRegularKind = (stat) => stat.isFIFO() ? "fifo" : stat.isSocket() ? "socket" : stat.isCharacterDevice() ? "char-device" : "block-device";
+var nonRegularKind = (stat) => stat.isFIFO() ? "fifo" : stat.isSocket() ? "socket" : stat.isCharacterDevice() ? "char-device" : stat.isBlockDevice() ? "block-device" : "unknown";
 var sha256 = (data) => createHash("sha256").update(data).digest("hex");
 var byName = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 function canonicalJson(value) {

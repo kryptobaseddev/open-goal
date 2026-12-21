@@ -1,10 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
+import { createServer } from "node:net"
 import { join } from "node:path"
-import { assertOutsideStores, canonicalJson, ExportError, exportGoals, type NonRegularEntry, NonRegularEntryError, PRIMARY_FILES, verifyBundle } from "../../src/cli/export"
+import { assertOutsideStores, canonicalJson, ExportError, exportGoals, type NonRegularEntry, NonRegularEntryError, nonRegularKind, PRIMARY_FILES, verifyBundle } from "../../src/cli/export"
 
 // T208: `ocg export --json` is the oracle CLEO's `cleo goal import` is checked
 // against. The fixture corpus and this repo's own .opencode/goals-archive must
@@ -235,6 +236,41 @@ describe("ocg export: a FIFO, socket or device fails closed (T227)", () => {
     const verified = verifyBundle(root, GOLDEN)
     expect(verified.ok).toBe(false)
     expect(verified.mismatches).toEqual(expected.map(({ path }) => ({ where: path, reason: "fifo on disk is not a regular file; the export refuses it" })))
+  })
+
+  test("the classifier checks each kind explicitly; an unknown kind is \"unknown\"", () => {
+    const stub = (kind: string) => ({
+      isFIFO: () => kind === "fifo",
+      isSocket: () => kind === "socket",
+      isCharacterDevice: () => kind === "char-device",
+      isBlockDevice: () => kind === "block-device",
+    })
+    for (const kind of ["fifo", "socket", "char-device", "block-device"] as const) expect(nonRegularKind(stub(kind))).toBe(kind)
+    expect(nonRegularKind(stub("none"))).toBe("unknown")
+  })
+
+  // A Unix socket path is capped near 104 bytes on macOS, so this root lives
+  // under /tmp, not the long per-user tmpdir; the test skips if it is still too long.
+  const sockRoot = process.platform === "win32" ? "" : mkdtempSync("/tmp/ocg-sock-")
+  const sock = sockRoot && join(sockRoot, ".cleo/goals/alpha/s")
+  afterAll(() => sockRoot && rmSync(sockRoot, { recursive: true, force: true }))
+  test.skipIf(!sock || sock.length > 100)("names a real socket in a goal folder, never opening it", async () => {
+    cpSync(CORPUS, sockRoot, { recursive: true, verbatimSymlinks: true })
+    const server = createServer()
+    await new Promise<void>((done) => server.listen(sock, done))
+    try {
+      expect(existsSync(sock)).toBe(true)
+      let error: unknown
+      try {
+        exportGoals(sockRoot, { slug: "alpha" })
+      } catch (e) {
+        error = e
+      }
+      expect(error).toBeInstanceOf(NonRegularEntryError)
+      expect((error as NonRegularEntryError).entries).toEqual([{ path: ".cleo/goals/alpha/s", kind: "socket" }])
+    } finally {
+      await new Promise<void>((done) => server.close(() => done()))
+    }
   })
 })
 
