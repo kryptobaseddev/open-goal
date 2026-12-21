@@ -69,17 +69,6 @@ const reload = async (host: Awaited<ReturnType<typeof goalHost>>) => {
   }, 30000)
 }
 
-/** T198: run.json minus turn accounting. A model turn in the goal's session
- *  (the read probe itself) adds its tokens and tool count to the run
- *  (usage, turnFacts, revision, timestamps) even while paused; on the CI
- *  runner that write lands before the comparison. What a read must never
- *  change is the run's state, so that is what is compared. */
-const readState = (bytes: string) => {
-  const { revision, updatedAt, writtenAt, writtenBy, lastUsageEmit, usage, activeMs, turnFacts, ...state } = JSON.parse(bytes)
-  void revision; void updatedAt; void writtenAt; void writtenBy; void lastUsageEmit; void usage; void activeMs; void turnFacts
-  return state
-}
-
 /** Idle session and a run.json that stopped changing (two equal reads). */
 const settle = async (host: Awaited<ReturnType<typeof goalHost>>, sessionID: string) => {
   await host.client.session.wait({ sessionID } as any)
@@ -151,7 +140,7 @@ test("a hot-load mid-session keeps exactly one complete goal surface and reads t
     expect(inventory).toContain(paused.lock)
 
     // 3. Reads never mutate the run on disk.
-    expect(readState(await host.readProject(".opencode/goals/demo/run.json"))).toEqual(readState(runBytes))
+    expect(await host.readProject(".opencode/goals/demo/run.json")).toBe(runBytes)
 
     // The supported reconcile is reachable without a restart and never turns
     // the owner's command into a model instruction.
@@ -159,7 +148,7 @@ test("a hot-load mid-session keeps exactly one complete goal surface and reads t
     await host.client.session.command({ sessionID, name: "goal", text: "reload" } as any)
     await Bun.sleep(1000)
     expect(host.fixture.requests.length).toBe(quiet)
-    expect(readState(await host.readProject(".opencode/goals/demo/run.json"))).toEqual(readState(runBytes))
+    expect(await host.readProject(".opencode/goals/demo/run.json")).toBe(runBytes)
 
     // 4. The ordinary owner resume path still works after the hot-load.
     await host.client.session.command({ sessionID, name: "goal", text: "resume" } as any)

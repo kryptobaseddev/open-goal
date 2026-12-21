@@ -119,7 +119,7 @@ export const DEFAULTS: Options = {
 }
 
 type Loaded = { contract: Contract; lock: string; text: string }
-type SessionFacts = { busy: boolean; forms: Set<string>; launchApprovedAt?: number; cancelledAt?: number; lastFormAnswer?: { labels: string[]; at: number }; deferred: string[] }
+type SessionFacts = { busy: boolean; drives?: boolean; forms: Set<string>; launchApprovedAt?: number; cancelledAt?: number; lastFormAnswer?: { labels: string[]; at: number }; deferred: string[] }
 type LegacyLaunchApproval = { at: number; label: string; slug?: string; lock?: string; fresh?: false; formID?: string }
 type StartOptions = { acknowledgeSupersede?: boolean; expectedLock?: string; decisionId?: string; handoff?: Handoff }
 
@@ -3010,9 +3010,17 @@ export class GoalApp {
     }
     const sid: string | undefined = data.sessionID
     if (!sid) return
-    if (type === "session.execution.started") this.factsOf(sid).busy = true
+    if (type === "session.execution.started") {
+      const facts = this.factsOf(sid)
+      facts.busy = true
+      // T198: a turn belongs to the run only if the run was active when the
+      // turn started; an owner chat or read in a paused session is not the run's.
+      const run = this.runs.get(sid)
+      facts.drives = run ? isActive(run.status) : undefined
+    }
     if (type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted") {
       this.factsOf(sid).busy = false
+      this.factsOf(sid).drives = undefined
       // T069: deferred /goal commands run the moment the turn ends — the
       // ack promised exactly that. Before any goal handling so commands for
       // goal-less sessions flush too.
@@ -3023,11 +3031,15 @@ export class GoalApp {
     }
     const state = this.runs.get(sid)
     if (!state) return
+    // T198: turns the run did not drive (an owner chat or read while it is
+    // paused) accrue no turn accounting. A turn already in flight when this
+    // engine loaded has no start event here; the run's status decides.
+    const drives = this.factsOf(sid).drives ?? isActive(state.status)
     switch (type) {
       case "session.inbox.enqueued":
         return this.serial(() => this.onEnqueued(state, data))
       case "session.tool.called":
-        state.turnFacts.tools += 1
+        if (drives) state.turnFacts.tools += 1
         return
       case "session.usage.updated": {
         // T013: this event fires per message with cumulative session totals
@@ -3037,9 +3049,11 @@ export class GoalApp {
         // execution of run 0ffe5ac6e001. Baseline = the cumulative total at
         // goal start; persist and re-render throttled so counters stay live.
         const total = (data.tokens?.input ?? 0) + (data.tokens?.output ?? 0) + (data.tokens?.reasoning ?? 0)
-        if (state.usage.baseTokens === null) {
-          state.usage.baseTokens = total
-          state.usage.baseCost = data.cost ?? 0
+        if (state.usage.baseTokens === null || !drives) {
+          // Undriven turns move the baseline, so the run's own count stays put.
+          state.usage.baseTokens = total - state.usage.tokens
+          state.usage.baseCost = (data.cost ?? 0) - state.usage.cost
+          if (!drives) return
         }
         state.usage.tokens = Math.max(0, total - (state.usage.baseTokens ?? 0))
         state.usage.cost = Math.max(0, (data.cost ?? 0) - (state.usage.baseCost ?? 0))
