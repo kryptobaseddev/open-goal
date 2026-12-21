@@ -11,7 +11,7 @@ import { renderSystemBlock, renderTailNote, triggerText, type TailKind } from ".
 import type { Contract } from "../contract/types"
 import { isHostCheck } from "../contract/types"
 import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageAction } from "../rpc"
-import { account, budgetUse, initialRun, isActive, isTerminal, modelCan, ownerCan, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
+import { account, initialRun, isActive, isTerminal, modelCan, ownerCan, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
 import { Store, announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "../engine/store"
 import { storePathKind } from "../engine/store-root"
 import { globMatch, targetPaths } from "../engine/write-guard"
@@ -34,7 +34,6 @@ import { INTERVIEW_MODES, INTERVIEW_TOPICS, decideInterviewMode } from "../engin
 import { interviewPlan, kickoffTriage, triageRefusal, type InterviewDeps } from "../engine/kickoff-admission"
 import { goalHelp } from "./help"
 import { buildGoalView, listText, statusText, targetOf, timelineOf } from "./view"
-import { decide } from "../engine/loop"
 import { adopt, liveRunOf, mirrorDisk, runOf, stateFor, type RunReads } from "../engine/run-reads"
 import { divergenceOf, divergenceRefusal, loadContract, lockedContract, priorContract, type ContractCache, type LoadedContract } from "../engine/locked-contract"
 import { recoverRunState, recoverRuns, type RecoveryHost } from "../engine/run-recovery"
@@ -51,6 +50,8 @@ import { ownerAmendmentMessage, ownerLaunchMessage, ownerResumeMessage } from ".
 import { planWorkstreams } from "../engine/workstreams"
 import { handoffDigest } from "../engine/handoff"
 import { WorkstreamsFlow } from "../engine/workstreams-flow"
+import { onEnqueued, onFailed, onInterrupted, onTurnEnd, type LoopHost, type SessionFacts } from "../engine/turn-application"
+import { flagCriterion, recordClaim, recordProgress, reportBlocker, scheduleWait, type WorkerToolHost } from "../engine/worker-tools"
 
 /** Decisions whose native form has already been presented in THIS process.
  *  Kept at module scope so a re-run of `setup` (which creates a new GoalApp)
@@ -115,7 +116,6 @@ export const DEFAULTS: Options = {
   nativeForms: true,
 }
 
-type SessionFacts = { busy: boolean; drives?: boolean; forms: Set<string>; cancelledAt?: number; lastFormAnswer?: { labels: string[]; at: number }; deferred: string[] }
 type StartOptions = { acknowledgeSupersede?: boolean; expectedLock?: string; decisionId?: string; handoff?: Handoff }
 
 const canonical = (p: string) => {
@@ -2254,219 +2254,36 @@ export class GoalApp {
   }
 
   /** A prompt entered the session: ours (tagged) or the owner's (a steer). */
-  private async onEnqueued(state: RunState, data: any) {
-    const meta = data.item?.payload?.metadata?.goal
-    if (meta) return
-    if (data.item?.type !== "user") return
-    const contract = this.contractOf(state)
-    if (isActive(state.status)) {
-      if (contract?.autonomy.on_user_message === "pause") {
-        setStatus(state, "paused", "owner sent a message")
-        this.persist(state, { announce: [{ type: "paused", reason: "owner message" }] })
-        this.noticeM(state.sessionID, M.pausedUserMessage())
-      } else {
-        state.steers += 1
-        this.persist(state, { announce: [{ type: "steer", text: String(data.item?.payload?.text ?? "").slice(0, 1000) }] })
-      }
-    } else if (state.status === "paused" && state.reason?.startsWith("interrupted") && contract?.autonomy.on_interrupt === "resume-on-message") {
-      setStatus(state, "running")
-      this.persist(state, { announce: [{ type: "resumed", by: "owner message" }] })
-    }
-  }
+  private onEnqueued(state: RunState, data: any) { return onEnqueued(this.loopHost(), state, data) }
 
-  private async onTurnEnd(state: RunState) {
-    // Only the host's actual execution.succeeded signal clears the streak.
-    // This also covers successful goal_wait turns, whose status is waiting.
-    if (isActive(state.status)) state.counters.failures = 0
-    if (state.status !== "running" && !(state.status === "waiting" && state.claim)) return
-    const contract = this.contractOf(state)
-    if (!contract) return
-    const kind = state.pending?.kind
-    state.pending = undefined
-    this.notes.delete(state.sessionID)
+  /** Apply the pure loop decision to a succeeded turn (src/engine/turn-application.ts). */
+  private onTurnEnd(state: RunState) { return onTurnEnd(this.loopHost(), state) }
 
-    if (state.claim) return this.verify(state, contract, "claim")
-    // Started from a tool call while the session was busy: kick off now.
-    if (state.turn === 0) return this.admit(state, "kickoff")
-
-    // Progress is authoritative state change, not activity (R3).
-    const fp = fingerprint(this.executionRoot(contract))
-    const changed = fp !== undefined && fp !== state.fingerprint
-    state.fingerprint = fp
-    // T108: recording progress with goal_progress is the supported way for an
-    // agent to say what it did; it must count, or agents are pushed to editing
-    // run.json to make their work visible. Host-visible activity is recorded
-    // too, so a stalled-but-working run is never described as idle.
-    const turnFacts = { ...state.turnFacts }
-    let progress = changed || turnFacts.stepsChanged || turnFacts.progressRecorded
-    if (changed && this.options.liveChecks) progress = (await this.liveChecks(state, contract)) || progress
-    state.counters.noProgress = progress ? 0 : state.counters.noProgress + 1
-    state.turnFacts = { tools: 0, goalCalls: 0, stepsChanged: false, progressRecorded: false }
-    // T233: the turn's counters reach run.json before its ledger line; the
-    // stall check below reads that line back.
-    this.persist(state, { announce: [{ type: "turn", turn: state.turn, kind, tools: turnFacts.tools, activity: turnFacts.tools > 0, changed, progress, noProgress: state.counters.noProgress }] })
-
-    // v0.6.0: the DECISION is the extracted pure function (src/engine/loop.ts).
-    // This method only APPLIES its side effects, which are unchanged - the
-    // OpenCode adapter and the `ocg tick` entry point share one decision.
-    const use = budgetUse(state, contract)
-    const backstop = !contract.budget.turns && state.turn >= this.options.backstopTurns
-    const stallTurns = state.counters.noProgress
-    const stalled = stallTurns >= this.options.stallTurns
-    const active = stalled && this.store.recent(state.slug, 100).filter((e) => e.type === "turn").slice(-stallTurns).some((e) => e.activity === true || Number(e.tools) > 0)
-    const stallReason = active
-      ? `stalled: no visible change for ${stallTurns} turns while the agent kept working (host-visible activity)`
-      : `stalled: no change the host could see for ${stallTurns} turns`
-    const action = decide(
-      state,
-      {
-        turn: "succeeded",
-        pending: kind,
-        changed,
-        progressRecorded: turnFacts.progressRecorded,
-        stepsChanged: turnFacts.stepsChanged,
-        activeStalled: active,
-        stallReason,
-        onStall: contract.autonomy.on_stall,
-        budgetRatio: use.ratio,
-        backstop,
-        cooldownMs: this.options.cooldownMs,
-      },
-      {
-        blockerRepeats: this.options.blockerRepeats,
-        stallTurns: this.options.stallTurns,
-        recoveryAt: this.options.recoveryAt,
-        backstopTurns: this.options.backstopTurns,
-      },
-    )
-
-    switch (action.kind) {
-      case "none":
-        return
-      case "admit":
-        if (action.tail === "wrapup") {
-          state.wrapup = true
-          this.persist(state, { announce: [{ type: "wrapup", ratio: use.ratio, backstop }] })
-          return this.admit(state, "wrapup")
-        }
-        return this.admit(state, action.tail)
-      case "schedule": {
-        if (action.waiting) {
-          setStatus(state, "waiting", action.waiting.reason)
-          state.activity = { kind: "waiting", since: Date.now(), until: state.wait!.until, detail: action.waiting.reason }
-          this.persist(state)
-          return this.schedule(state, action.delayMs, action.tail)
-        }
-        if (stalled) {
-          state.counters.noProgress = 0
-          this.persist(state, { announce: [
-            { type: "stall", turns: stallTurns, activity: active, reason: stallReason, policy: contract.autonomy.on_stall },
-            { type: "stall-report", turns: stallTurns, action: "continued", policy: contract.autonomy.on_stall },
-          ] })
-          this.noticeM(state.sessionID, M.stallReported(stallTurns))
-          return this.schedule(state, action.delayMs, action.tail)
-        }
-        state.wait = undefined
-        this.persist(state)
-        return this.schedule(state, action.delayMs, action.tail)
-      }
-      case "stop": {
-        switch (action.code) {
-          case "blocked":
-            setStatus(state, "blocked", action.reason)
-            this.persist(state, { announce: [{ type: "blocked", blocker: state.blocker }] })
-            this.decide(state.sessionID, state.slug, "blocked", M.blocked(String(state.blocker?.key), String(state.blocker?.reason), state.blocker?.needs), { blocker: state.blocker })
-            await this.transcript(state.sessionID, `◎ blocked on ${state.blocker?.key}: ${state.blocker?.reason}${state.blocker?.needs ? ` (needs ${state.blocker.needs})` : ""}. Only the owner can resolve this; stop working around it and wait.`)
-            return this.persist(state)
-          case "wrapup":
-            setStatus(state, "budget_limited", action.reason)
-            this.persist(state, { announce: [{ type: "budget_limited" }] })
-            this.decide(state.sessionID, state.slug, "budget_limited", M.budgetStopped(contract.title))
-            await this.transcript(state.sessionID, `◎ budget used (${contract.title}). The owner decides: raise the budget in goal.yaml and amend, or abort. Do not start new work.`)
-            await this.summarize(state, contract)
-            return this.persist(state)
-          case "budget":
-            setStatus(state, "budget_limited", action.reason)
-            this.decide(state.sessionID, state.slug, "budget_limited", M.budgetStopped(contract.title))
-            await this.transcript(state.sessionID, `◎ budget used (${contract.title}). The owner decides: raise the budget in goal.yaml and amend, or abort. Do not start new work.`)
-            await this.summarize(state, contract)
-            return this.persist(state)
-          case "backstop":
-            setStatus(state, "backstop_limited", action.reason)
-            this.persist(state, { announce: [{ type: "backstop_limited", turns: state.turn, backstopTurns: this.options.backstopTurns }] })
-            this.decide(state.sessionID, state.slug, "backstop_limited", M.backstopStopped(contract.title, this.options.backstopTurns))
-            await this.transcript(state.sessionID, `◎ turn backstop reached (${contract.title}): no contract budget was set. The owner decides: set budget.turns in goal.yaml and amend, or abort. Do not start new work.`)
-            await this.summarize(state, contract)
-            return this.persist(state)
-          case "stalled":
-            setStatus(state, "paused", action.reason)
-            this.noticeM(state.sessionID, M.pausedStalled(state.reason ?? "stalled", contract.autonomy.on_stall))
-            return this.persist(state, { announce: [
-              { type: "stall", turns: stallTurns, activity: active, reason: stallReason, policy: contract.autonomy.on_stall },
-              { type: "paused", reason: state.reason, activity: active },
-            ] })
-        }
-      }
-    }
-  }
-
-  /** Re-run cheap `live: true` command checks after a turn that changed files. */
-  private async liveChecks(state: RunState, contract: Contract): Promise<boolean> {
-    let transitioned = false
-    for (const c of [...contract.criteria, ...contract.invariants]) {
-      if (c.check.kind !== "command" || !c.check.live) continue
-      const r = await runHostCheck({ ...c.check, runs: 1 }, this.executionRoot(contract), state.base.commit)
-      const prev = state.criteria[c.id]
-      const status = r.pass ? "pass" : "fail"
-      if (prev?.status !== status) transitioned = true
-      state.criteria[c.id] = { status, by: "host", at: Date.now(), detail: r.detail.slice(0, 600), rejections: prev?.rejections ?? 0 }
-    }
-    return transitioned
-  }
-
-  private async onFailed(state: RunState, error: any) {
-    if (!isActive(state.status)) return
-    const message = String(error?.message ?? error?.type ?? error ?? "unknown error")
-    state.pending = undefined
-    this.notes.delete(state.sessionID)
-    state.counters.failures += 1
-    const failed: LedgerInput = { type: "turn-failed", error: message, failures: state.counters.failures }
-    let reason: string | undefined
-    if (/\bmodel\b[^\n]*(?:unavailable|not found|not available|does not exist|disabled)/i.test(message)) reason = `model unavailable: ${message}`
-    else if (/quota|insufficient|billing|credit|usage limit/i.test(message)) reason = `provider usage limit: ${message}`
-    else if (/context|too long|maximum.*tokens/i.test(message)) reason = `context overflow: ${message}`
-    else if (/auth|unauthorized|forbidden|api key/i.test(message)) reason = `provider auth error: ${message}`
-    else {
-      if (state.counters.failures < this.options.maxPromptFailures) {
-        this.persist(state, { announce: [failed] })
-        return this.schedule(state, 5000 * 2 ** state.counters.failures, "continue")
-      }
-      reason = `repeated errors: ${message}`
-    }
-    clearTimeout(this.timers.get(state.sessionID))
-    this.timers.delete(state.sessionID)
-    setStatus(state, "paused", reason.slice(0, 300))
-    this.noticeM(state.sessionID, M.pausedInterrupted(reason))
-    this.persist(state, { announce: [failed, { type: "paused", reason }] })
-  }
+  private onFailed(state: RunState, error: any) { return onFailed(this.loopHost(), state, error) }
 
   /** S8: Esc → reason "user"; a dismissed question → form.cancelled then "shutdown". */
-  private async onInterrupted(state: RunState, reason: string) {
-    if (!isActive(state.status)) return
-    if (reason === "superseded") return
-    const f = this.factsOf(state.sessionID)
-    const why =
-      reason === "user"
-        ? "interrupted by you (Esc)"
-        : reason === "shutdown" && f.cancelledAt && Date.now() - f.cancelledAt < 10_000
-          ? "interrupted: a question was dismissed"
-          : reason === "inactivity"
-            ? "interrupted: host evicted the idle project"
-            : `interrupted: ${reason}`
-    clearTimeout(this.timers.get(state.sessionID))
-    setStatus(state, "paused", why)
-    this.noticeM(state.sessionID, M.pausedStalled(why))
-    this.persist(state, { announce: [{ type: "paused", reason: why }] })
+  private onInterrupted(state: RunState, reason: string) { return onInterrupted(this.loopHost(), state, reason) }
+
+  /** The turn-application port: the options object and the notes, timer and
+   *  session-facts maps are passed by reference, never copied. */
+  private loopHost(): LoopHost {
+    return {
+      options: this.options,
+      store: this.store,
+      notes: this.notes,
+      timers: this.timers,
+      factsOf: (sessionID) => this.factsOf(sessionID),
+      contractOf: (state) => this.contractOf(state),
+      executionRoot: (contract) => this.executionRoot(contract),
+      persist: (state, options) => this.persist(state, options),
+      notice: (sessionID, message) => this.noticeM(sessionID, message),
+      transcript: (sessionID, text) => this.transcript(sessionID, text),
+      decide: (sessionID, slug, kind, message, extra) => this.decide(sessionID, slug, kind, message, extra),
+      summarize: (state, contract, continued) => this.summarize(state, contract, continued),
+      admit: (state, kind) => this.admit(state, kind),
+      schedule: (state, delayMs, kind) => this.schedule(state, delayMs, kind),
+      verify: (state, contract, source) => this.verify(state, contract, source),
+    }
   }
 
   // ───────────────────────────── verification
@@ -3941,6 +3758,12 @@ export class GoalApp {
       if (why) throw new Error(why)
       return state!
     }
+    const workerHost: WorkerToolHost = {
+      contractOf: (state) => this.contractOf(state),
+      persist: (state, options) => this.persist(state, options),
+      notice: (sessionID, message) => this.noticeM(sessionID, message),
+      blockerRepeats: this.options.blockerRepeats,
+    }
 
     const tools = [
       tool("manage", "Request a supported lifecycle operation on the EXACT selected project goal. Use goal_inventory for target key/runId/lock/sessionID (it lists live goals by default; pass terminal:true to see terminal and archived goals, e.g. to archive or inspect one). A current, explicit owner resume/continue message can authorize one resume of that same session/run/lock; the host reads and consumes the original message, never worker-supplied consent. Otherwise a native owner decision is prepared. The goal's recorded PARENT session (the session that launched it fresh), or a lead above it, executes pause/resume/verify/abort/archive/rebase/bless/approve/reject directly, journaled as a parent-act: approve/reject apply only to kind:human criteria, and a bless (or a rebase whose range touches protected paths) is refused to every session in the goal's lineage, the parent included: only the owner's session or a lead outside the lineage accepts a protected change. A tool call from the goal's own worker, or any session spawned below it, is refused rebase/bless/approve/reject on that goal. Cannot waive host or verifier checks.", { properties: { action: { type: "string", enum: ["pause", "resume", "verify", "attach", "abort", "archive", "rebase", "bless", "approve", "reject"] }, target: GoalRpc.methods.manage.input.properties.target, commit: { type: "string", maxLength: 200, description: "rebase only: the commit the run's baseline moves to (default HEAD)" }, arg: { type: "string", maxLength: 2000, description: "bless: '<protected path> [commit]'; approve/reject: '<C#> [reason]'" } }, required: ["action", "target"] }, async (args, context) => {
@@ -4015,26 +3838,7 @@ export class GoalApp {
             if (unavailable) return { ok: false, recorded: false, status: selected?.status ?? "none", message: unavailable,
               nextAction: selected && !isTerminal(selected.status) ? "Owner may resume this exact goal; do not retry progress while stopped." : "Inspect goal_status; no progress was recorded.",
               ...(selected ? { slug: selected.slug, runId: selected.runId } : {}) }
-            const state = selected!
-            const contract = this.contractOf(state)
-            if (args.step) {
-              const id = String(args.step).toUpperCase()
-              if (!contract?.plan.some((s) => s.id === id)) throw new Error(`unknown plan step ${id}`)
-              const before = state.steps[id]
-              state.steps[id] = args.step_done ? "done" : "active"
-              if (args.step_done) {
-                const nextStep = contract!.plan.find((s) => state.steps[s.id] === "pending" && s.depends_on.every((d) => state.steps[d] === "done"))
-                if (nextStep) state.steps[nextStep.id] = "active"
-              }
-              if (before !== state.steps[id]) state.turnFacts.stepsChanged = true
-            }
-            state.progress = { note: String(args.note).slice(0, 400), ...(args.next ? { next: String(args.next).slice(0, 400) } : {}), at: Date.now(), turn: state.turn }
-            state.turnFacts.goalCalls += 1
-            // T108: a recorded progress note is host-visible work, so it counts
-            // as progress for the stall detector.
-            state.turnFacts.progressRecorded = true
-            this.persist(state, { announce: [{ type: "progress", turn: state.turn, step: args.step, done: !!args.step_done, note: state.progress.note, next: state.progress.next }] })
-            return { ok: true, recorded: true, status: state.status, slug: state.slug, runId: state.runId, message: "Recorded. Plan progress does not approve completion criteria." }
+            return recordProgress(workerHost, selected!, args)
           }),
       ),
       tool(
@@ -4050,14 +3854,7 @@ export class GoalApp {
         async (args, context) =>
           this.serial(() => {
             const state = guard(context, "claim")
-            const contract = this.contractOf(state)!
-            const evidence = Object.fromEntries(Object.entries(args.evidence ?? {}).map(([k, v]) => [k.toUpperCase(), String(v).slice(0, 1000)]))
-            const missing = contract.criteria.filter((c) => c.essential && !evidence[c.id]).map((c) => c.id)
-            if (missing.length) throw new Error(`Give evidence for every essential criterion; missing: ${missing.join(", ")}`)
-            state.claim = { at: Date.now(), turn: state.turn, summary: String(args.summary).slice(0, 2000), evidence }
-            for (const id of Object.keys(evidence)) if (state.criteria[id] && state.criteria[id]!.status !== "pass") state.criteria[id]!.status = "claimed"
-            this.persist(state, { announce: [{ type: "claim", turn: state.turn, summary: state.claim.summary }] })
-            return "Claim recorded. End your turn now; the host will verify it and either complete the goal or return a verdict."
+            return recordClaim(workerHost, state, args)
           }),
       ),
       tool(
@@ -4074,13 +3871,7 @@ export class GoalApp {
         async (args, context) =>
           this.serial(() => {
             const state = guard(context, "block")
-            const key = String(args.key).toLowerCase().replace(/[^a-z0-9-]+/g, "-").slice(0, 80)
-            const same = state.blocker?.key === key && state.blocker.lastTurn >= state.turn - 1
-            state.blocker = { key, count: same ? state.blocker!.count + (state.blocker!.lastTurn === state.turn ? 0 : 1) : 1, reason: String(args.reason).slice(0, 500), ...(args.needs ? { needs: String(args.needs) } : {}), lastTurn: state.turn }
-            this.persist(state, { announce: [{ type: "block", key, count: state.blocker.count, reason: state.blocker.reason }] })
-            return state.blocker.count >= this.options.blockerRepeats
-              ? "Blocker confirmed. The goal will stop and ask the owner when this turn ends."
-              : `Blocker noted (${state.blocker.count}/${this.options.blockerRepeats}). Continue with any work that does not depend on it.`
+            return reportBlocker(workerHost, state, args)
           }),
       ),
       tool(
@@ -4097,11 +3888,7 @@ export class GoalApp {
         async (args, context) =>
           this.serial(() => {
             const state = guard(context, "flag")
-            state.flags.push({ ...(args.criterion ? { criterion: String(args.criterion).toUpperCase() } : {}), kind: String(args.kind), reason: String(args.reason).slice(0, 800), at: Date.now() })
-            setStatus(state, "needs_review", `${args.criterion ? `${String(args.criterion).toUpperCase()} ` : ""}flagged ${args.kind}: ${String(args.reason).slice(0, 160)}`)
-            this.persist(state, { announce: [{ type: "flag", ...state.flags.at(-1) }] })
-            this.noticeM(state.sessionID, M.needsReview(state.reason ?? "criterion failed repeatedly"))
-            return "Flag recorded; the goal is stopped for the owner's review. End your turn."
+            return flagCriterion(workerHost, state, args)
           }),
       ),
       tool(
@@ -4117,12 +3904,7 @@ export class GoalApp {
         async (args, context) =>
           this.serial(() => {
             const state = guard(context, "wait")
-            const seconds = Math.max(10, Math.min(3000, Number(args.seconds) || 60))
-            state.wait = { until: Date.now() + seconds * 1000, reason: String(args.reason).slice(0, 300) }
-            state.activity = { kind: "waiting", since: Date.now(), until: state.wait.until, detail: state.wait.reason }
-            this.persist(state, { announce: [{ type: "wait", seconds, reason: state.wait.reason }] })
-            this.noticeM(state.sessionID, M.goalWait(seconds, state.wait.reason))
-            return `The goal will resume in ${seconds}s. End your turn now.`
+            return scheduleWait(workerHost, state, args)
           }),
       ),
       tool(
