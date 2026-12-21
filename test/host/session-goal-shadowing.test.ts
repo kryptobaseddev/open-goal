@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { DEMO_GOAL, goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { DEMO_GOAL, goalHost, newSession, run, script, waitStatus } from "./goal.helpers"
 import { GoalRpc } from "../../src/rpc"
 import { until } from "./harness"
 
@@ -13,7 +13,11 @@ const DONE = "status: ok - shadowing check\n"
 
 test("after a reload the session's active goal is the running one, not a completed sibling", async () => {
   const host = await goalHost(script((_request, turn) => {
-    if (turn.trigger.includes("Older finished goal")) {
+    // T198: only the older goal's own kickoff. Its completion decision is a
+    // model turn too, and that message also names "Older finished goal"; a
+    // looser match replayed write/progress/claim there, and when `start a-live`
+    // landed during that turn the replayed claim completed a-live.
+    if (turn.trigger.includes("goal started: Older finished goal")) {
       if (turn.results === 0) return { toolCalls: [{ name: "write", args: { path: "done.txt", content: DONE } }] }
       if (turn.results === 1) return { toolCalls: [{ name: "goal_progress", args: { step: "S1", step_done: true, note: "wrote done.txt", next: "claim" } }] }
       if (turn.results === 2) return { toolCalls: [{ name: "goal_claim", args: { summary: "done.txt written", evidence: { C1: "file", C2: "grep", C3: "states it" } } }] }
@@ -32,27 +36,15 @@ test("after a reload the session's active goal is the running one, not a complet
     expect(finished.status).toBe("complete")
 
     await host.client.session.command({ sessionID: owner, name: "goal", text: "start a-live" } as never)
-    const live = await waitStatus(host, ["waiting"], 20000, "a-live").catch(async (e) => { // T198-DIAG (temporary)
-      console.log("T198-DIAG pre-reload", (await host.readProject(".opencode/goals/a-live/run.json").catch(() => "none")).slice(0, 300).replace(/\n/g, " "))
-      console.log("T198-DIAG ledger a-live", JSON.stringify((await ledger(host, "a-live").catch(() => [])).map((e: any) => [e.t, e.type, e.status ?? e.kind ?? e.reason ?? ""])))
-      console.log("T198-DIAG ledger z", JSON.stringify((await ledger(host, "z-finished").catch(() => [])).map((e: any) => [e.t, e.type, e.status ?? e.kind ?? e.reason ?? ""])))
-      throw e
-    })
+    const live = await waitStatus(host, ["waiting"], 20000, "a-live")
 
     // A host reload rebuilds every mirrored run from disk.
     await host.client.location.reload()
 
-    let lastSnap: any // T198-DIAG (temporary)
     const active = await until(async () => {
-      const snapshot: any = await host.client.rpc(GoalRpc).snapshot({ sessionID: owner }).catch((e: unknown) => { lastSnap = { error: String((e as any)?.message ?? e) }; return undefined })
-      if (snapshot) lastSnap = { slug: snapshot.view?.slug, status: snapshot.view?.status, reason: snapshot.view?.reason }
+      const snapshot: any = await host.client.rpc(GoalRpc).snapshot({ sessionID: owner }).catch(() => undefined)
       return snapshot?.view?.slug === "a-live" ? snapshot : undefined
-    }, 20000).catch(async (e) => {
-      console.log("T198-DIAG snap", JSON.stringify(lastSnap))
-      for (const slug of ["a-live", "z-finished"]) console.log("T198-DIAG", slug, (await host.readProject(`.opencode/goals/${slug}/run.json`).catch(() => "none")).slice(0, 400).replace(/\n/g, " "))
-      console.log("T198-DIAG errors", await host.readProject(".opencode/goals/_errors/ledger.jsonl").catch(() => "none"))
-      throw e
-    })
+    }, 20000)
     expect(active.view.slug).toBe("a-live")
     // A clean reload resumes the live run (v0.8.0 C1); the point is that the
     // session reports the LIVE goal and not the completed sibling.
