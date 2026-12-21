@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { join } from "node:path"
 import { GoalRpc } from "../../src/rpc"
-import { goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, reloadHost, run, script, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 const observer = join(import.meta.dir, "../fixtures/lab-tool-boundary")
@@ -45,7 +45,7 @@ test("settled decision diagnostics are owned, non-executing and durable; pending
     expect(changed).toMatchObject({ ok: false, actionExecuted: false })
     expect(JSON.stringify(changed)).toContain("generation or owning session changed")
     // The settled receipts survive reload; no restored answer can execute them.
-    await host.client.location.reload()
+    await reloadHost(host)
     const records = await Bun.file(receiptFile).json()
     for (const status of statuses) {
       const record = Object.values(records.requests).find((p) => (p as { result?: string }).result === `recorded ${status} outcome; not a new choice`) as { id: string }
@@ -113,7 +113,7 @@ test("amendment disposition inspection never consumes chat or leaks another auth
     await host.client.session.wait({ sessionID: actor })
     expect(JSON.stringify((await boundary()).at(-1).error)).toContain("has expired")
     expect((await Bun.file(receiptFile).json()).requests[decisionId].status).toBe("pending")
-    await host.client.location.reload()
+    await reloadHost(host)
     decisionId = "fixture-amendment-succeeded"
     await host.client.session.prompt({ sessionID: actor, text: "INSPECT_RECEIPT" } as never)
     await until(async () => (await boundary()).findLast((e) => e.phase === "after" && e.input?.decisionId === decisionId && e.result?.metadata?.alreadyResolved), 10000)

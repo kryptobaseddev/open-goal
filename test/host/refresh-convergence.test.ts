@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { until } from "./harness"
-import { goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, run, script, waitStatus, reloadHost } from "./goal.helpers"
 import { GoalRpc } from "../../src/rpc"
 
 // T072 — snapshot convergence across a server reload (the v0.3.1 completion's
@@ -53,15 +53,13 @@ describe("snapshot convergence across reloads (T072)", () => {
       await waitForView((v) => v?.status === "running" && v?.steps?.some((s: any) => s.id === "S1" && s.status === "done"))
 
       // ── reload mid-run (like an install/reload bounce) ──
-      await host.client.location.reload()
-      await until(async () => {
-        try {
-          await host.client.plugin.list({ location: host.location } as any)
-          return true
-        } catch {
-          return false
-        }
-      }, 30000)
+      await reloadHost(host)
+      // T198: the client's event stream can drop across a location reload
+      // (ECONNRESET) and miss pushes until it reconnects. A panel re-attaching
+      // after the reload subscribes anew; listen the same way, so the push
+      // asserted below is one made after the reload either way.
+      const reattached: any[] = []
+      goalRpc().events.on("updated", (event: any) => reattached.push(event.data))
 
       // v0.8.0 C1: a clean reload resumes by itself — no resume command and no
       // pause. The recovered state on disk is the live run, not a frozen card.
@@ -80,7 +78,7 @@ describe("snapshot convergence across reloads (T072)", () => {
 
       // the engine PUSHED a final update on the terminal transition (after
       // the reload — not only the initial attachment saw it)
-      const afterReload = updates.slice(seenAfterReload)
+      const afterReload = [...updates.slice(seenAfterReload), ...reattached]
       expect(afterReload.some((u) => u.view?.status === "complete")).toBe(true)
 
       // run.json on disk agrees with the snapshot (disk truth, not memory)
@@ -90,15 +88,7 @@ describe("snapshot convergence across reloads (T072)", () => {
       // ── a SECOND reload after completion: terminal goals stay mirrored,
       // so a re-attaching TUI still sees complete — the stale-card defect
       // has no window left ──
-      await host.client.location.reload()
-      await until(async () => {
-        try {
-          await host.client.plugin.list({ location: host.location } as any)
-          return true
-        } catch {
-          return false
-        }
-      }, 30000)
+      await reloadHost(host)
       const stillComplete = await waitForView((v) => v?.status === "complete")
       expect(stillComplete.criteria.filter((c: any) => c.status === "pass").length).toBe(stillComplete.criteria.length)
     } finally {
