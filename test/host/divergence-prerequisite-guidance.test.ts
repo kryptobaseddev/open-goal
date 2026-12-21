@@ -66,13 +66,19 @@ test("while the disk differs, the amendment review is not re-presented and the r
   const state = { lock: "", decisionId: "", runId: "", sessionID: "" }
   const { host, owner, initial, request } = await divergent(state)
   try {
+    // T198: on OpenCode 2.6 the staged review is itself a native form (it was
+    // a question-tool prompt this worker never answered on 2.0). That form is
+    // the one review; REVIEW must not mint another.
+    const amendmentForms = async () => ((await (host.client.session.form as any).list({ sessionID: owner })) as any[])
+      .filter((f) => JSON.stringify(f).includes("Accept amendment") && JSON.stringify(f).includes(request.id)).map((f) => f.id as string)
+    const before = await amendmentForms()
+    expect(before.length).toBeLessThanOrEqual(1)
     await host.client.session.prompt({ sessionID: owner, text: "REVIEW" } as never)
     const refusal = await until(async () => (await toolResults(host)).find((text) => text.includes("goal_recover_divergence")), 15000)
     expect(refusal).toContain(initial.lock)
     expect(refusal).toContain(sha(DISK))
     // No second native form was minted for the impossible review.
-    const forms: any[] = await (host.client.session.form as any).list({ sessionID: owner })
-    expect(forms.some((f) => JSON.stringify(f).includes("Accept amendment") && JSON.stringify(f).includes(request.id))).toBe(false)
+    expect(await amendmentForms()).toEqual(before)
     expect((await run(host)).lock).toBe(initial.lock)
   } finally { await host.stop() }
 }, 60000)

@@ -146,6 +146,10 @@ export class GoalApp {
   private loaded = new Map<string, Loaded>()
   private notes = new Map<string, string>()
   private facts = new Map<string, SessionFacts>()
+  /** T198: review forms this process created through OpenCode 2.6's native
+   *  ctx.session.form. No tool call holds them, so an owner chat that
+   *  supersedes one cancels the form instead of interrupting a turn. */
+  private nativeReviewForms = new Set<string>()
   private legacyLaunchForms = new Map<string, { sessionID: string; slug: string; lock: string; fieldKey: string; value: string; label: string }>()
   /** T066: the session's offered-but-unanswered decision, for resolution pairing. */
   private pendingDecisions = new Map<string, { id: string; kind: string; slug: string; at: number; message: EngineMessage }>()
@@ -1241,6 +1245,9 @@ export class GoalApp {
         // custom answer such as "launch" can never equal a consent value.
         fields: [{ key: "action", title: request.question, type: "string", custom: true, options: launchChoices.map((c) => ({ value: c.label, label: c.label, description: c.description })) }],
       })
+      this.nativeReviewForms.add(form.id)
+      // form.created ledgers the binding (launch-form-bound) whichever of the
+      // two binds first; binding here keeps the review usable without waiting.
       this.launches.bind(form)
       return "native-form"
     } else {
@@ -1362,7 +1369,12 @@ export class GoalApp {
       if ([...this.runs.values()].some((state) => state.slug === slug && !isTerminal(state.status))) throw new Error("That goal is already live; no new run or approval was created.")
       const here = this.runs.get(sessionID)
       if (here && !isTerminal(here.status)) throw new Error("This session owns a live goal; manage it or choose an exact native fresh-session review. No chat launch or replacement was inferred.")
-      if (this.factsOf(sessionID).forms.size) throw new Error("An owner form is still pending; its dismissal is not launch consent.")
+      // T198: on the 2.0 path interrupting the question tool removed the
+      // displayed review's form before this ran. A native form (2.6) holds no
+      // turn and stays open, so only it is set aside here; any other pending
+      // form still refuses. It is cancelled once the owner message is bound.
+      const reviewForm = reviewed.formID && this.nativeReviewForms.has(reviewed.formID) ? reviewed.formID : undefined
+      if ([...this.factsOf(sessionID).forms].some((id) => id !== reviewForm)) throw new Error("An owner form is still pending; its dismissal is not launch consent.")
       const now = Date.now()
       // A distinct fresh owner message creates a new authorization receipt.
       // The expired timed review and its unconsumed form answer stay spent.
@@ -1375,6 +1387,12 @@ export class GoalApp {
       }
       this.store.ledger(slug, { type: "owner-message-consumed", ownerMessageID: source.id, decisionId: bound.id,
         reviewedDecisionId: reviewed.id, actorSessionID: sessionID, lock: bound.lock, fresh, action: "launch" })
+      // The displayed review is spent by this chat launch: close its native
+      // form so a later answer cannot reach it (form.cancelled interrupts it).
+      if (reviewForm) {
+        await (this.ctx.session as any).form?.cancel?.({ sessionID, formID: reviewForm }).catch(() => {})
+        this.nativeReviewForms.delete(reviewForm)
+      }
       return bound
     })
     if (!admission) return undefined
@@ -1876,6 +1894,7 @@ export class GoalApp {
           // internal values ("accept") equal what an owner may type as custom
           // commentary, and a typed answer must never select consent.
           options: this.amendmentReviews.choicesFor(request).map((c) => ({ value: c.label, label: c.label, description: c.description })) }] })
+        this.nativeReviewForms.add(form.id)
         this.amendmentReviews.bind(form)
         this.store.ledger(request.slug, { type: "amendment-review-presented", decisionId: request.id, formID: (form as any)?.id ?? null, sessionID: request.sessionID })
       } else {
@@ -2888,13 +2907,15 @@ export class GoalApp {
         const sid = data.form?.sessionID
         if (!sid) return
         this.factsOf(sid).forms.add(data.form.id)
-        const launch = this.launches.bind(data.form)
+        // T198: a native review form was already bound by its creator, so
+        // bind() finds nothing left to bind; it is still this review's form.
+        const launch = this.launches.bind(data.form) ?? this.launches.byForm(sid, data.form.id)
         if (launch) {
           this.store.ledger(launch.slug, { type: "launch-form-bound", decisionId: launch.id, formID: launch.formID, sessionID: sid, lock: launch.lock, fresh: launch.fresh })
           await this.unholdLaunchChat(launch)
           return
         }
-        const amendment = this.amendmentReviews.bind(data.form)
+        const amendment = this.amendmentReviews.bind(data.form) ?? this.amendmentReviews.byForm(sid, data.form.id)
         if (amendment) {
           this.store.ledger(amendment.slug, { type: "amendment-form-bound", decisionId: amendment.id, formID: amendment.formID })
           await this.unholdAmendmentChat(amendment)

@@ -64,6 +64,13 @@ test("an unresolved amendment blocks resume before another impossible owner ques
     expect((await ledger(host)).filter((event) => event.type === "resumed")).toHaveLength(1)
     expect((await ledger(host)).filter((event) => event.type === "amendment-resumed" && event.decisionId === replacement.id)).toHaveLength(1)
     target = { ...target, lock: replacement.nextLock }
+    // T198: on OpenCode 2.0 superseding the original review cancelled its
+    // question tool, which interrupted the owner's held turn and so paused the
+    // resumed run. A native form (2.6) holds no turn, so the run keeps waiting
+    // and a resume is rightly refused as "running". The owner stops it here,
+    // so the resume below is the separate act on a stopped run under test.
+    await host.client.session.command({ sessionID: owner, name: "goal", text: "pause" } as never)
+    await waitStatus(host, ["paused"], 10000)
     await host.client.session.prompt({ sessionID: actor, text: "RESUME_THIS" } as never)
     const resumeForm = await until(async () => (await host.client.session.form.list({ sessionID: actor })).find((form) => JSON.stringify(form).includes("Resume selected goal")), 10000)
     const resumeField = resumeForm.fields[0]!

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { GoalRpc } from "../../src/rpc"
 import { launchChoices } from "../../src/engine/launches"
-import { goalHost, newSession, run, ledger, script, waitStatus } from "./goal.helpers"
+import { goalHost, newSession, PLUGIN, run, ledger, script, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 test("a late launch review fails honestly without recommending abort of the exact existing run", async () => {
@@ -9,7 +9,12 @@ test("a late launch review fails honestly without recommending abort of the exac
     if (turn.trigger === "PREPARE_LAUNCH" && !turn.results) return { toolCalls: [{ name: "goal_prepare_launch", args: { slug: "demo", fresh: false } }] }
     if (turn.trigger.includes("goal started") && !turn.results) return { toolCalls: [{ name: "goal_wait", args: { seconds: 300, reason: "duplicate-launch inspection" } }] }
     return { text: "No second launch or fabricated approval." }
-  }), {}, { plugin: process.env.OCGOAL_GIT_SPEC })
+  // T198: the case is a review answered AFTER the owner already started the
+  // draft, so the review form must not exist yet when /goal start runs. On
+  // OpenCode 2.6 the host shows a native form at once, and a pending form
+  // rightly defers /goal start until it is answered. nativeForms: false pins
+  // the 2.0.22 question-tool presentation, whose form this worker never opens.
+  }), {}, { plugin: { package: process.env.OCGOAL_GIT_SPEC ?? PLUGIN, options: { nativeForms: false } } as unknown as string })
   try {
     const sid = await newSession(host)
     await host.client.session.prompt({ sessionID: sid, text: "PREPARE_LAUNCH" } as any)
