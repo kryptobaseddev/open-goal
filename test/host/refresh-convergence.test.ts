@@ -21,8 +21,9 @@ import { GoalRpc } from "../../src/rpc"
 const DONE = "status: ok - converging\n"
 const evidence = { C1: "wrote done.txt", C2: "grep finds status: ok", C3: "the file states it" }
 
-const worker = () => (req: any, turn: { trigger: string; results: number }) => {
-  const claiming = turn.trigger.includes("resumed") || turn.trigger.includes("goal turn")
+// T198: the claim is held until the test opens the gate (see below).
+const worker = (gate: { open: boolean }) => (req: any, turn: { trigger: string; results: number }) => {
+  const claiming = gate.open && (turn.trigger.includes("resumed") || turn.trigger.includes("goal turn"))
   if (turn.trigger.includes("goal started") || turn.trigger.includes("goal turn") || turn.trigger.includes("resumed")) {
     if (turn.results === 0) return { toolCalls: [{ name: "write", args: { path: "done.txt", content: DONE } }] }
     if (turn.results === 1) return { toolCalls: [{ name: "goal_progress", args: { step: "S1", step_done: true, note: "wrote done.txt", next: "claim" } }] }
@@ -35,7 +36,8 @@ const proven = () => ({ toolCalls: [{ name: "goal_verdict", args: { verdicts: [{
 
 describe("snapshot convergence across reloads (T072)", () => {
   test("reload mid-run → resume → complete: the snapshot shows disk truth, terminal pushes, and survives a second reload", async () => {
-    const host = await goalHost(script(worker(), proven))
+    const gate = { open: false }
+    const host = await goalHost(script(worker(gate), proven))
     try {
       const sessionID = await newSession(host)
       const goalRpc = () => (host.client as any).rpc(GoalRpc)
@@ -54,12 +56,15 @@ describe("snapshot convergence across reloads (T072)", () => {
 
       // ── reload mid-run (like an install/reload bounce) ──
       await reloadHost(host)
-      // T198: the client's event stream can drop across a location reload
-      // (ECONNRESET) and miss pushes until it reconnects. A panel re-attaching
-      // after the reload subscribes anew; listen the same way, so the push
-      // asserted below is one made after the reload either way.
+      // T198: on OpenCode 2.6 a location reload closes the client's event
+      // stream (ECONNRESET) and an `events.on` subscription ends with it; a
+      // panel re-attaching after the reload subscribes anew. Listen the same
+      // way, and hold the worker's claim until this subscription has received
+      // a push, so the terminal push asserted below cannot beat it.
       const reattached: any[] = []
       goalRpc().events.on("updated", (event: any) => reattached.push(event.data))
+      await until(async () => reattached.length > 0, 30000)
+      gate.open = true
 
       // v0.8.0 C1: a clean reload resumes by itself — no resume command and no
       // pause. The recovered state on disk is the live run, not a frozen card.

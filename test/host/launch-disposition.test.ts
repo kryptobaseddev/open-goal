@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { join } from "node:path"
 import { GoalRpc } from "../../src/rpc"
-import { DEMO_GOAL, goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { DEMO_GOAL, goalHost, ledger, newSession, run, script, waitStatus, goalSurfaceReady } from "./goal.helpers"
 import { until } from "./harness"
 
 function launchHost(files: Record<string, string> = {}) {
@@ -166,6 +166,9 @@ test("a contract edit or host reload during approved rehearsal cannot finish sta
       if (scenario === "edit") await Bun.write(join(host.project, ".opencode/goals/demo/goal.yaml"), yaml.replace("done.txt SHALL exist", "done.txt SHALL exist after a new review"))
       else await host.client.location.reload()
       await Bun.write(join(host.project, "rehearsal-release"), "release")
+      // T198: after a reload the failure is written by the NEW engine's
+      // startup recovery; on a slow runner its setup can outlast the bound.
+      if (scenario === "reload") await goalSurfaceReady(host, 30000)
       await until(async () => (await ledger(host)).some((e) => e.type === "launch-failed" && e.decisionId === request.id), 10000)
       const failed = await launchRequest(host, sessionID)
       expect(failed.status).toBe("failed")
