@@ -1,0 +1,95 @@
+// The locked-contract reads: load a goal's contract into the engine's cache,
+// resolve the contract a run is locked to, and detect a disk goal.yaml that
+// diverges from it. Pure apart from the store and evidence reads: no host
+// effect, no Bun. Moved out of app.ts unchanged (T219, slice 3 of
+// docs/research/app-split-plan.md).
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
+import { formatIssues, parseContract } from "../contract/parse"
+import type { Contract } from "../contract/types"
+import type { RunState } from "./state"
+import type { Store } from "./store"
+
+export type LoadedContract = { contract: Contract; lock: string; text: string }
+/** The engine's per-slug contract cache, passed by reference. */
+export type ContractCache = Map<string, LoadedContract>
+/** The store reads the contract rules take. */
+export type ContractStoreReader = Pick<Store, "readContract" | "locate" | "roots">
+
+export function loadContract(store: ContractStoreReader, cache: ContractCache, slug: string): LoadedContract | { error: string } {
+  const read = store.readContract(slug)
+  if (!read) return { error: `no goal named "${slug}" (expected ${store.roots.goalsRel}/${slug}/goal.yaml)` }
+  if (!read.contract) return { error: `goal.yaml for "${slug}" is invalid:\n${formatIssues(read.issues)}` }
+  const value = { contract: read.contract, lock: read.lock, text: read.text }
+  cache.set(slug, value)
+  return value
+}
+
+/** T163/D9 repair: a generation locked under an older, laxer validator can
+ *  become unreadable when the validator tightens (for example a free-text
+ *  `budget.rationale` key). The strict parser stays the default; this helper
+ *  is used only to form the "prior" side of a repair amendment so the owner
+ *  can stage a valid generation instead of hand-editing goal.yaml. It
+ *  tolerates unknown `budget.*` keys and nothing else. */
+export function priorContract(text: string, slug: string): Contract | undefined {
+  const strict = parseContract(text, { slug })
+  if (strict.contract) return strict.contract
+  return parseContract(text, { slug, tolerateUnknownBudgetKeys: true }).contract
+}
+
+export function lockedContract(store: ContractStoreReader, cache: ContractCache, state: RunState): Contract | undefined {
+  const cached = cache.get(state.slug)
+  if (cached && cached.lock === state.lock) return cached.contract
+  // The locked contract is the one the run started with; if the file changed,
+  // keep using the locked copy from the evidence of the run start.
+  const locked = store.readContract(state.slug)
+  if (locked?.contract && locked.lock === state.lock) {
+    cache.set(state.slug, { contract: locked.contract, lock: locked.lock, text: locked.text })
+    return locked.contract
+  }
+  const currentSnapshot = join(store.locate(state.slug), "evidence", state.runId, `contract-${state.lock}.yaml`)
+  const snapshot = existsSync(currentSnapshot) ? currentSnapshot : join(store.locate(state.slug), "evidence", state.runId, "contract.yaml")
+  if (existsSync(snapshot)) {
+    const raw = readFileSync(snapshot, "utf8")
+    const parsed = parseContract(raw, { slug: state.slug })
+    if (parsed.contract && parsed.lock === state.lock) return parsed.contract
+    // T124/B: the locked snapshot may predate a validator tightening (D10),
+    // so the strict parse fails on metadata such as `budget.rationale`. This
+    // snapshot is only ever the PRIOR side of a recovery diff — the contract
+    // that runs is always parsed strictly — so fall back to the tolerant
+    // loader, which accepts unknown `budget.*` keys and nothing else.
+    if (parsed.lock === state.lock) {
+      const tolerant = priorContract(raw, state.slug)
+      if (tolerant) return tolerant
+    }
+  }
+  return undefined
+}
+
+/** The exact supported recovery call for a divergent generation. */
+export function recoveryCall(slug: string, lock: string): string {
+  return `goal_recover_divergence {"slug":"${slug}","expectedLock":"${lock}"}`
+}
+
+/** T106: the disk contract differing from its locked generation is a
+ * distinct, detectable cause. Read the locked snapshot versus the disk bytes
+ * — never infer it from the presence of a pending proposal. */
+export function divergenceOf(store: Pick<Store, "readContract">, state: RunState): { diskLock: string; diskText: string } | undefined {
+  const disk = store.readContract(state.slug)
+  // Differing bytes are a divergence even when the disk copy does not parse:
+  // recovery must at least be reachable so it can name an invalid edit
+  // instead of reporting "nothing to recover" while staging refuses.
+  if (!disk || disk.lock === state.lock) return undefined
+  return { diskLock: disk.lock, diskText: disk.text }
+}
+
+/** T106: name the real cause, both hashes and the exact recovery call so no
+ * unauthorizing answer is retried and no round is lost to discovery. */
+export function divergenceRefusal(state: RunState, disk: { diskLock: string }): string {
+  return [
+    `The disk goal.yaml of "${state.slug}" differs from its locked generation, so no amendment answer can be applied.`,
+    `Locked SHA256 ${state.lock}; disk SHA256 ${disk.diskLock}.`,
+    `Run ${recoveryCall(state.slug, state.lock)} and choose Adopt disk version or Restore locked version (Leave unchanged changes nothing).`,
+    "No earlier proposal, byte match or owner message is counted as acceptance.",
+  ].join(" ")
+}
