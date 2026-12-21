@@ -1,0 +1,66 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { parseContract } from "../../src/contract/parse"
+import { initialRun, setStatus } from "../../src/engine/state"
+import type { LedgerInput } from "../../src/engine/store"
+import { onTurnEnd, type LoopHost, type SessionFacts } from "../../src/engine/turn-application"
+import { DEFAULTS } from "../../src/server/app"
+import { M } from "../../src/server/messages"
+
+// Pins one onTurnEnd stop branch as it runs today: a repeated blocker stops the
+// run as blocked after the turn line, with the decision, the transcript and a
+// second persist, in that order. Written from the code moved out of
+// src/server/app.ts in T224 (slice 8 of docs/research/app-split-plan.md).
+
+const contract = parseContract(readFileSync(join(import.meta.dir, "..", "fixtures", "valid.goal.yaml"), "utf8")).contract!
+const roots: string[] = []
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
+
+describe("turn application (T224)", () => {
+  test("onTurnEnd stops a run whose blocker reached the repeat limit", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ocgoal-turn-application-"))
+    roots.push(root)
+    const state = initialRun(contract, { sessionID: "ses", runId: "r1", lock: "x".repeat(64) })
+    setStatus(state, "running")
+    state.turn = 4
+    state.pending = { kind: "continue" } as any
+    state.blocker = { key: "missing-stripe-key", count: 3, reason: "no key", needs: "credential", lastTurn: 4 }
+    state.turnFacts = { tools: 2, goalCalls: 1, stepsChanged: false, progressRecorded: false }
+    const effects: unknown[] = []
+    const notes = new Map([["ses", "a note"]])
+    const host: LoopHost = {
+      options: { ...DEFAULTS, liveChecks: false },
+      store: { recent: () => [] },
+      notes,
+      timers: new Map(),
+      factsOf: () => ({ busy: false, forms: new Set(), deferred: [] }) as SessionFacts,
+      contractOf: () => contract,
+      executionRoot: () => root,
+      persist: (s, options) => { effects.push(["persist", s.status, options?.announce]); return { written: true, revision: effects.length } as any },
+      notice: (sessionID, message) => { effects.push(["notice", sessionID, message]) },
+      transcript: async (sessionID, text) => { effects.push(["transcript", sessionID, text]) },
+      decide: (sessionID, slug, kind, message, extra) => { effects.push(["decide", sessionID, slug, kind, message, extra]) },
+      summarize: async () => { effects.push(["summarize"]) },
+      admit: async (_s, kind) => { effects.push(["admit", kind]) },
+      schedule: (_s, delayMs, kind) => { effects.push(["schedule", delayMs, kind]) },
+      verify: async () => { effects.push(["verify"]) },
+    }
+    await onTurnEnd(host, state)
+    const blocker = { key: "missing-stripe-key", count: 3, reason: "no key", needs: "credential", lastTurn: 4 }
+    const turn: LedgerInput = { type: "turn", turn: 4, kind: "continue", tools: 2, activity: true, changed: false, progress: false, noProgress: 1 }
+    expect(state.status).toBe("blocked")
+    expect(state.reason).toBe("missing-stripe-key: no key")
+    expect(state.pending).toBeUndefined()
+    expect(notes.has("ses")).toBe(false)
+    expect(state.turnFacts).toEqual({ tools: 0, goalCalls: 0, stepsChanged: false, progressRecorded: false })
+    expect(effects).toEqual([
+      ["persist", "running", [turn]],
+      ["persist", "blocked", [{ type: "blocked", blocker }]],
+      ["decide", "ses", state.slug, "blocked", M.blocked("missing-stripe-key", "no key", "credential"), { blocker }],
+      ["transcript", "ses", "◎ blocked on missing-stripe-key: no key (needs credential). Only the owner can resolve this; stop working around it and wait."],
+      ["persist", "blocked", undefined],
+    ])
+  })
+})
