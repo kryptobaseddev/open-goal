@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { verifierCause, verdictsFromTranscript } from "../../src/server/app"
+import { verifierCause, verdictsFromTranscript } from "../../src/verify/verifier-transcript"
 
 // T108: the goal engine's own verdict on this work exposed two bugs in the
 // verifier diagnostics shipped earlier.
