@@ -56,10 +56,13 @@ test("a goal started under OpenCode records and exposes its harness identity", a
     }, 60000)
     expect(toolResult).toContain(`"version": "${pkg.version}"`)
     expect(toolResult).toContain('"forms"')
+    // T239: and which goal/v1 contract runtime serves (no @cleocode/core installed here).
+    expect(toolResult).toContain('"contractProvider": "bundled"')
 
     // ── the view behind goal_status and the runtime provenance agree
     const rpc: any = (host.client as any).rpc(GoalRpc)
     const snapshot = await rpc.snapshot({ sessionID })
+    expect(snapshot.engine.contractProvider).toBe("bundled")
     expect(snapshot.view.harness).toEqual({ name: "opencode", version: pkg.version, capabilities: OPENCODE_CAPABILITIES })
     const provenance = await rpc.provenance({ sessionID })
     expect(provenance.harness).toEqual({ name: "opencode", version: pkg.version, capabilities: OPENCODE_CAPABILITIES })

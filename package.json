@@ -72,6 +72,14 @@
     "cleo-goal",
     "harness"
   ],
+  "peerDependencies": {
+    "@cleocode/core": ">=2026.12.13"
+  },
+  "peerDependenciesMeta": {
+    "@cleocode/core": {
+      "optional": true
+    }
+  },
   "dependencies": {
     "@opentui/solid": "0.5.14",
     "solid-js": "1.9.15",

@@ -34,6 +34,7 @@ import { tick } from "../src/engine/tick"
 import { verifyClaim } from "../src/verify/pipeline"
 import { executeStoreMigration, planStoreMigration } from "../src/engine/store-migration"
 import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
+import { loadContractProvider } from "../src/contract/provider"
 
 const argv = process.argv.slice(2)
 const sub = argv[0]
@@ -64,6 +65,9 @@ if (sub === "--version" || sub === "-v" || sub === "version") {
   process.stdout.write(`cleo-goal ${pkg.version}\n`)
   process.exit(0)
 }
+
+// T239: the goal/v1 contract runtime is @cleocode/core/goal when installed, else bundled.
+await loadContractProvider()
 
 if (sub === "status") {
   if (!argv.includes("--json")) usage()

@@ -6,8 +6,8 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { dirname, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { Plugin } from "@opencode/plugin"
-import { formatIssues } from "../contract/parse"
-import { renderSystemBlock, renderTailNote, triggerText, type TailKind } from "../contract/render"
+import { contractProvider, formatIssues, loadContractProvider, renderSystemBlock } from "../contract/provider"
+import { renderTailNote, triggerText, type TailKind } from "../contract/render"
 import type { Contract } from "../contract/types"
 import { isHostCheck } from "../contract/types"
 import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageAction } from "../rpc"
@@ -256,6 +256,8 @@ export class GoalApp {
     // T173: recovery finishes BEFORE any tool, command or TUI surface exists.
     // A hot-load that fails here never replaces a working surface, and a
     // half-registered one is impossible (see the rollback below).
+    // T239: pick the contract runtime (core peer or bundled) before any read.
+    await loadContractProvider()
     this.recoverAmendmentCommits()
     this.recover()
     const mark = this.registrations.length
@@ -3236,7 +3238,7 @@ export class GoalApp {
         snapshot: async (input: { sessionID: string }) => {
           const state = this.stateFor(input.sessionID)
           const launches = this.launches.all(input.sessionID).map(launchView)
-          return { view: state ? (this.view(state) ?? null) : null, launches, engine: { id: this.instanceId, startedAt: this.capturedAt, recovered: this.ownerReviewsRecovered } }
+          return { view: state ? (this.view(state) ?? null) : null, launches, engine: { id: this.instanceId, startedAt: this.capturedAt, recovered: this.ownerReviewsRecovered, contractProvider: contractProvider() } }
         },
         list: async () => ({ goals: await this.inventory(), directory: this.root }),
         details: async (input: { key: string }) => ({ goal: await this.goalDetails(input.key) }),
@@ -3348,7 +3350,8 @@ export class GoalApp {
         const view = this.view(state) ?? { status: state.status }
         // T207: the most recent authority acts (parent acts and guardrail refusals).
         const authorityActs = this.store.recent(state.slug, 1000).filter((e) => e.type === "parent-act" || e.type === "lineage-refused" || e.type === "authority-act").slice(-5)
-        return authorityActs.length ? { ...view, authorityActs } : view
+        // T239: which goal/v1 contract runtime serves this process.
+        return { ...view, ...(authorityActs.length ? { authorityActs } : {}), contractProvider: contractProvider() }
       }),
       tool(
         "progress",

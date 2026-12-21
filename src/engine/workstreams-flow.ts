@@ -10,7 +10,7 @@
 // unchanged (T223, slice 7 of docs/research/app-split-plan.md).
 import { existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { dirname, join, relative, sep } from "node:path"
-import { parseContract } from "../contract/parse"
+import { parseContract } from "../contract/provider"
 import type { Contract } from "../contract/types"
 import type { GoalSummary } from "../rpc"
 import { M, type EngineMessage } from "../server/messages"

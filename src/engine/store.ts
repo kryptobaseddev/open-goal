@@ -4,7 +4,8 @@
 // configured, it is still `.opencode/goals`, so existing projects are untouched.
 import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { dirname, join } from "node:path"
-import { parseContract, type ParseResult } from "../contract/parse"
+import type { ParseResult } from "../contract/parse"
+import { parseContract } from "../contract/provider"
 import type { RunState, RunWriter } from "./state"
 import type { AmendmentRequest } from "./amendments"
 import { resolveStoreRoots, type StoreRoots } from "./store-root"

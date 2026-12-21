@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 import type { Contract } from "../contract/types"
-import { parseContract } from "../contract/parse"
+import { parseContract } from "../contract/provider"
 import type { GoalSummary } from "../rpc"
 import { isActive, isTerminal, type RunState } from "./state"
 import { Store } from "./store"
