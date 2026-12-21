@@ -472,4 +472,27 @@ echo "$sha" > .git/planted-sha
       await c.host.stop()
     }
   }, 600000)
+  test("a protect-only run still allows an unresolvable write target outside guarded paths; a delegating run refuses it", async () => {
+    const loop = "mkdir -p backup && for f in *.txt; do cp $f backup/; done"
+    const plain = await child("[]")
+    try {
+      expect(plain.started.sessionID).toBeDefined()
+      await plain.shell(plain.workerSession, loop)
+      expect(plain.told()).not.toContain("belongs to the goal host")
+      expect(existsSync(join(plain.host.project, "backup", "one.txt"))).toBe(true)
+      // A guarded spelling is still refused in a protect-only run.
+      await plain.shell(plain.workerSession, "d=$(pwd); printf x > $d/.git/hooks/post-commit")
+      expect(plain.told()).toContain("belongs to the goal host")
+    } finally {
+      await plain.host.stop()
+    }
+    const delegating = await child()
+    try {
+      await delegating.shell(delegating.workerSession, loop)
+      expect(delegating.told()).toContain("cannot resolve")
+      expect(existsSync(join(delegating.host.project, "backup", "one.txt"))).toBe(false)
+    } finally {
+      await delegating.host.stop()
+    }
+  }, 600000)
 })

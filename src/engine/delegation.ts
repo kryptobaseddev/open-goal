@@ -40,10 +40,13 @@
 //      environment, or peeks into the host's attestation directory (it is
 //      write+search only, so this takes a deliberate chmod), while the lead's
 //      shell call runs, could attest its own commit made inside that window;
-//   2. while no live run delegates or protects a path, a shell write whose
-//      target is computed at run time (no guarded spelling in its words) is
-//      not refused; every literal, symlinked, aliased or $HOME/~/XDG spelling
-//      is (src/server/host-guard.ts);
+//   2. a shell write whose target is computed at run time is refused outright
+//      only while a live run delegates (autonomy.delegate: the host store and
+//      the attestation carry weight only then). In a protect-only run it is
+//      refused only when its words name a guarded spelling, so ordinary work
+//      such as `cp $f backup/` keeps running; a computed path with no guarded
+//      word in it is not refused there. Every literal, symlinked, aliased or
+//      $HOME/~/XDG spelling is refused in every run (src/server/host-guard.ts);
 //   3. "outside the goal's lineage" for a cleo reviewer is judged against the
 //      identities the host knows for the lineage: its OpenCode session ids and
 //      the Cleo-Session / Cleo-Agent trailers of commits the host attributed to

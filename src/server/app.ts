@@ -3595,12 +3595,13 @@ export class GoalApp {
             throw new Error(`${rel} is protected by the goal contract (an oracle the worker may not change). If it is wrong, call goal_flag.`)
         }
         // T197: the host store, and the repo's hooks and config while a run is
-        // live. Every spelling is canonicalised (src/server/host-guard.ts); while
-        // a live run delegates or protects paths, a shell write target that
-        // cannot be resolved statically is refused.
-        const strict = live.some((s) => { const c = this.contractOf(s); return !!c && (!!c.autonomy.delegate?.length || c.protect.length > 0) })
-        for (const { root } of this.delegatingRuns()) if (!this.guardedRoots.has(root)) { this.guardedRoots.add(root); this.hostGuard.addRepo(root) }
-        const hostRefusal = this.hostGuard.check(event.tool, event.input, this.root, { strict, repo: live.length > 0 })
+        // live. Every spelling is canonicalised (src/server/host-guard.ts). Only
+        // while a live run delegates (the store and the attestation carry weight
+        // only then) is a shell write target that cannot be resolved statically
+        // refused outright; otherwise only when its words name a guarded spelling.
+        const delegating = this.delegatingRuns()
+        for (const { root } of delegating) if (!this.guardedRoots.has(root)) { this.guardedRoots.add(root); this.hostGuard.addRepo(root) }
+        const hostRefusal = this.hostGuard.check(event.tool, event.input, this.root, { strict: delegating.length > 0, repo: live.length > 0 })
         if (hostRefusal) throw new Error(hostRefusal)
         this.attestShellCall(event)
       }),
