@@ -95,6 +95,11 @@ export type Options = {
   verifierGraceMs: number
   liveChecks: boolean
   launchApprovalMs: number
+  /** T198: create owner review forms through the server plugin's native form API
+   * when it has one (OpenCode 2.6 exposes ctx.session.form; 2.0.22 does not).
+   * false pins the question-tool presentation 2.0.22 uses, so a host test can
+   * exercise that path, and its pre-form window, on a newer server. */
+  nativeForms: boolean
 }
 
 export const DEFAULTS: Options = {
@@ -110,6 +115,7 @@ export const DEFAULTS: Options = {
   verifierGraceMs: 30_000,
   liveChecks: true,
   launchApprovalMs: 10 * 60_000,
+  nativeForms: true,
 }
 
 type Loaded = { contract: Contract; lock: string; text: string }
@@ -1221,13 +1227,19 @@ export class GoalApp {
     return { decisionId: request.id, slug, lock, fresh, status: "pending", transport, triage: assessment, message: "Launch review offered natively. The host, not a later model call, executes the owner's choice." }
   }
 
+  private nativeFormApi() {
+    return this.options.nativeForms ? (this.ctx.session as any).form : undefined
+  }
+
   private async presentLaunch(request: LaunchRequest): Promise<"native-form" | "question-tool"> {
     const sessionID = request.sessionID, slug = request.slug
-    const nativeForm = (this.ctx.session as any).form
+    const nativeForm = this.nativeFormApi()
     if (typeof nativeForm?.create === "function") {
       const form = await nativeForm.create({
         sessionID, title: `Launch ${slug}?`, metadata: { goalDecisionID: request.id },
-        fields: [{ key: "action", title: request.question, type: "string", custom: true, options: launchChoices }],
+        // T198: each option's value is its label, as on the question-tool path, so a typed
+        // custom answer such as "launch" can never equal a consent value.
+        fields: [{ key: "action", title: request.question, type: "string", custom: true, options: launchChoices.map((c) => ({ value: c.label, label: c.label, description: c.description })) }],
       })
       this.launches.bind(form)
       return "native-form"
@@ -1856,10 +1868,14 @@ export class GoalApp {
   }
 
   private async presentAmendment(request: AmendmentRequest) {
-    const nativeForm = (this.ctx.session as any).form
+    const nativeForm = this.nativeFormApi()
     try {
       if (typeof nativeForm?.create === "function") {
-        const form = await nativeForm.create({ sessionID: request.sessionID, title: `${request.recovery ? "Recover" : "Amend"} ${request.slug}?`, metadata: { goalDecisionID: request.id }, fields: [{ key: "action", title: request.question, type: "string", custom: true, options: [...this.amendmentReviews.choicesFor(request)] }] })
+        const form = await nativeForm.create({ sessionID: request.sessionID, title: `${request.recovery ? "Recover" : "Amend"} ${request.slug}?`, metadata: { goalDecisionID: request.id }, fields: [{ key: "action", title: request.question, type: "string", custom: true,
+          // T198: offer each option under its label, as the question tool does. Bare
+          // internal values ("accept") equal what an owner may type as custom
+          // commentary, and a typed answer must never select consent.
+          options: this.amendmentReviews.choicesFor(request).map((c) => ({ value: c.label, label: c.label, description: c.description })) }] })
         this.amendmentReviews.bind(form)
         this.store.ledger(request.slug, { type: "amendment-review-presented", decisionId: request.id, formID: (form as any)?.id ?? null, sessionID: request.sessionID })
       } else {

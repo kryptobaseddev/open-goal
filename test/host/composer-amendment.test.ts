@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { parseContract } from "../../src/contract/parse"
 import { join } from "node:path"
-import { goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, PLUGIN, run, script, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 const yaml = `schema: goal/v1
@@ -22,7 +22,12 @@ protect: [oracle.txt]
 const changed = yaml.replace("marker exists\n", "marker exists with revised meaning\n")
 const lock = parseContract(yaml).lock
 
-async function setup(action: "accept" | "reject" | "comment" = "accept", continueGoal: boolean | null = false, withForm = false, delayedForm = false) {
+// T198: OpenCode 2.6 gives server plugins ctx.session.form, so the host creates
+// the amendment form itself. nativeForms: false pins the 2.0.22 question-tool
+// presentation for the cases that need an amendment review not yet presented:
+// the delayed fixture hooks that question, and the resume prerequisite review
+// is offered only for a review that has no form.
+async function setup(action: "accept" | "reject" | "comment" = "accept", continueGoal: boolean | null = false, withForm = false, delayedForm = false, nativeForms = !delayedForm) {
   let decisionId = ""
   let runId = "", actorID = ""
   let repeat = false
@@ -44,7 +49,7 @@ async function setup(action: "accept" | "reject" | "comment" = "accept", continu
     if (decisionId && !turn.trigger.includes("Owner commentary") && (turn.results === 0 || repeat && turn.results === 1))
       return { toolCalls: [{ name: "goal_resolve_amendment", args: { decisionId, action, ...(continueGoal === null ? {} : { continueGoal }) } }] }
     return { text: "No fabricated acceptance or additional action." }
-  }), { ".opencode/goals/chat-amend/goal.yaml": yaml }, { plugin: process.env.OCGOAL_GIT_SPEC,
+  }), { ".opencode/goals/chat-amend/goal.yaml": yaml }, { plugin: nativeForms ? process.env.OCGOAL_GIT_SPEC : ({ package: process.env.OCGOAL_GIT_SPEC ?? PLUGIN, options: { nativeForms: false } } as unknown as string),
     ...(delayedForm ? { extraPlugins: [join(import.meta.dir, "../fixtures/delayed-amendment-form")] } : {}) })
   const sessionID = await newSession(host)
   await host.client.session.command({ sessionID, name: "goal", text: "start chat-amend" } as any)
@@ -206,7 +211,7 @@ for (const hint of [false, null]) test(`actual owner continuation is authoritati
 }, 60000)
 
 test("an outstanding resume review cannot hide explicit amendment acceptance; generic approve remains ambiguous", async () => {
-  const { host, sessionID, before, request } = await setup()
+  const { host, sessionID, before, request } = await setup("accept", false, false, false, false)
   try {
     await host.client.session.prompt({ sessionID, text: "Request a resume review" } as any)
     await until(async () => {
