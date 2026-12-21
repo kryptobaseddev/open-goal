@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { join } from "node:path"
 import { GoalRpc } from "../../src/rpc"
-import { DEMO_GOAL, goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { DEMO_GOAL, goalHost, ledger, newSession, run, script, waitStatus, goalSurfaceReady } from "./goal.helpers"
 import { until } from "./harness"
 
 function launchHost(files: Record<string, string> = {}) {
@@ -166,11 +166,21 @@ test("a contract edit or host reload during approved rehearsal cannot finish sta
       if (scenario === "edit") await Bun.write(join(host.project, ".opencode/goals/demo/goal.yaml"), yaml.replace("done.txt SHALL exist", "done.txt SHALL exist after a new review"))
       else await host.client.location.reload()
       await Bun.write(join(host.project, "rehearsal-release"), "release")
-      await until(async () => (await ledger(host)).some((e) => e.type === "launch-failed" && e.decisionId === request.id), 10000)
+      // T198: after a reload the failure is written by the NEW engine's
+      // startup recovery; on a slow runner its setup can outlast the bound.
+      if (scenario === "reload") await goalSurfaceReady(host, 30000)
+      // T198: after a reload two engines live in one process. Either the
+      // disposed one finishes its rehearsal and refuses ("interrupted by host
+      // reload"), or the new one's startup recovery settles the same-pid
+      // "executing" receipt first ("interrupted with no matching run
+      // receipt"). Both are the honest failure; which lands first is timing.
+      const settled = ["launch-failed", ...(scenario === "reload" ? ["launch-recovery-disposition"] : [])]
+      await until(async () => (await ledger(host)).some((e) => settled.includes(e.type) && e.decisionId === request.id), 10000)
       const failed = await launchRequest(host, sessionID)
       expect(failed.status).toBe("failed")
       expect(failed.activity).toBeUndefined()
-      expect(failed.result).toContain(scenario === "edit" ? "changed during launch rehearsal" : "interrupted by host reload")
+      if (scenario === "edit") expect(failed.result).toContain("changed during launch rehearsal")
+      else expect(failed.result).toMatch(/interrupted by host reload|interrupted with no matching run receipt/)
       expect((await ledger(host)).filter((e) => e.type === "start")).toHaveLength(0)
       expect(await run(host).catch(() => undefined)).toBeUndefined()
     } finally { await Bun.write(join(host.project, "rehearsal-release"), "cleanup"); await host.stop() }

@@ -13,7 +13,11 @@ const DONE = "status: ok - shadowing check\n"
 
 test("after a reload the session's active goal is the running one, not a completed sibling", async () => {
   const host = await goalHost(script((_request, turn) => {
-    if (turn.trigger.includes("Older finished goal")) {
+    // T198: only the older goal's own kickoff. Its completion decision is a
+    // model turn too, and that message also names "Older finished goal"; a
+    // looser match replayed write/progress/claim there, and when `start a-live`
+    // landed during that turn the replayed claim completed a-live.
+    if (turn.trigger.includes("goal started: Older finished goal")) {
       if (turn.results === 0) return { toolCalls: [{ name: "write", args: { path: "done.txt", content: DONE } }] }
       if (turn.results === 1) return { toolCalls: [{ name: "goal_progress", args: { step: "S1", step_done: true, note: "wrote done.txt", next: "claim" } }] }
       if (turn.results === 2) return { toolCalls: [{ name: "goal_claim", args: { summary: "done.txt written", evidence: { C1: "file", C2: "grep", C3: "states it" } } }] }

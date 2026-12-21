@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { until } from "./harness"
-import { goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, run, script, waitStatus, reloadHost } from "./goal.helpers"
 import { GoalRpc } from "../../src/rpc"
 
 // T072 — snapshot convergence across a server reload (the v0.3.1 completion's
@@ -21,8 +21,9 @@ import { GoalRpc } from "../../src/rpc"
 const DONE = "status: ok - converging\n"
 const evidence = { C1: "wrote done.txt", C2: "grep finds status: ok", C3: "the file states it" }
 
-const worker = () => (req: any, turn: { trigger: string; results: number }) => {
-  const claiming = turn.trigger.includes("resumed") || turn.trigger.includes("goal turn")
+// T198: the claim is held until the test opens the gate (see below).
+const worker = (gate: { open: boolean }) => (req: any, turn: { trigger: string; results: number }) => {
+  const claiming = gate.open && (turn.trigger.includes("resumed") || turn.trigger.includes("goal turn"))
   if (turn.trigger.includes("goal started") || turn.trigger.includes("goal turn") || turn.trigger.includes("resumed")) {
     if (turn.results === 0) return { toolCalls: [{ name: "write", args: { path: "done.txt", content: DONE } }] }
     if (turn.results === 1) return { toolCalls: [{ name: "goal_progress", args: { step: "S1", step_done: true, note: "wrote done.txt", next: "claim" } }] }
@@ -35,7 +36,8 @@ const proven = () => ({ toolCalls: [{ name: "goal_verdict", args: { verdicts: [{
 
 describe("snapshot convergence across reloads (T072)", () => {
   test("reload mid-run → resume → complete: the snapshot shows disk truth, terminal pushes, and survives a second reload", async () => {
-    const host = await goalHost(script(worker(), proven))
+    const gate = { open: false }
+    const host = await goalHost(script(worker(gate), proven))
     try {
       const sessionID = await newSession(host)
       const goalRpc = () => (host.client as any).rpc(GoalRpc)
@@ -53,15 +55,19 @@ describe("snapshot convergence across reloads (T072)", () => {
       await waitForView((v) => v?.status === "running" && v?.steps?.some((s: any) => s.id === "S1" && s.status === "done"))
 
       // ── reload mid-run (like an install/reload bounce) ──
-      await host.client.location.reload()
-      await until(async () => {
-        try {
-          await host.client.plugin.list({ location: host.location } as any)
-          return true
-        } catch {
-          return false
-        }
-      }, 30000)
+      await reloadHost(host)
+      // T198: on OpenCode 2.6 a location reload closes the client's event
+      // stream (ECONNRESET) and an `events.on` subscription ends with it; a
+      // panel re-attaching after the reload subscribes anew. The new engine
+      // re-announces its surface after registering RPC, so subscribe only once
+      // its startup has finished (restart-resume is ledgered after that), and
+      // hold the worker's claim until this subscription has received a push,
+      // so the terminal push asserted below cannot beat it.
+      await until(async () => (await ledger(host)).some((e) => e.type === "restart-resume"), 20000)
+      const reattached: any[] = []
+      goalRpc().events.on("updated", (event: any) => reattached.push(event.data))
+      await until(async () => reattached.length > 0, 30000)
+      gate.open = true
 
       // v0.8.0 C1: a clean reload resumes by itself — no resume command and no
       // pause. The recovered state on disk is the live run, not a frozen card.
@@ -79,9 +85,13 @@ describe("snapshot convergence across reloads (T072)", () => {
       expect(completed.criteria.filter((c: any) => c.status === "pass").length).toBe(completed.criteria.length)
 
       // the engine PUSHED a final update on the terminal transition (after
-      // the reload — not only the initial attachment saw it)
-      const afterReload = updates.slice(seenAfterReload)
-      expect(afterReload.some((u) => u.view?.status === "complete")).toBe(true)
+      // the reload — not only the initial attachment saw it). T198: the push
+      // travels the event stream, which can trail the snapshot RPC reply above
+      // (measured on the CI runner: emitted before the disk write, delivered
+      // ~90 ms later, after the snapshot had already answered complete).
+      const afterReload = () => [...updates.slice(seenAfterReload), ...reattached]
+      await until(async () => afterReload().some((u) => u.view?.status === "complete"), 10000).catch(() => {})
+      expect(afterReload().some((u) => u.view?.status === "complete")).toBe(true)
 
       // run.json on disk agrees with the snapshot (disk truth, not memory)
       const disk = await run(host)
@@ -90,15 +100,7 @@ describe("snapshot convergence across reloads (T072)", () => {
       // ── a SECOND reload after completion: terminal goals stay mirrored,
       // so a re-attaching TUI still sees complete — the stale-card defect
       // has no window left ──
-      await host.client.location.reload()
-      await until(async () => {
-        try {
-          await host.client.plugin.list({ location: host.location } as any)
-          return true
-        } catch {
-          return false
-        }
-      }, 30000)
+      await reloadHost(host)
       const stillComplete = await waitForView((v) => v?.status === "complete")
       expect(stillComplete.criteria.filter((c: any) => c.status === "pass").length).toBe(stillComplete.criteria.length)
     } finally {

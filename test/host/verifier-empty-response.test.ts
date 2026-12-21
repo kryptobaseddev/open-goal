@@ -42,10 +42,15 @@ describe("verifier empty exchange (T044)", () => {
   test("an empty first response is retried and resolved: the child request carries an explicit model, the empty round is ledgered, the verdict lands on round 2", async () => {
     let verifierCalls = 0
     const host = await goalHost(
-      script(worker, () => {
+      script(worker, (req: any) => {
         verifierCalls++
         // round 1: entirely empty — no text, no tool calls (the main-host failure mode)
         if (verifierCalls === 1) return {}
+        // T198: OpenCode 2.6 re-asks an empty reply itself inside the same
+        // exchange ("no visible output"). The failure this pins was a model
+        // that stays empty, so the fixture stays empty for those host nudges
+        // and the engine's own round-2 retry is what gets the verdict.
+        if (JSON.stringify(req?.messages?.at(-1)?.content ?? "").includes("no visible output")) return {}
         return verdict()
       }),
     )
@@ -78,8 +83,9 @@ describe("verifier empty exchange (T044)", () => {
       // the fixture saw both rounds: an empty reply, then the verdict call
       const verifierRequests = host.fixture.requests.filter((r) => JSON.stringify(r.messages).includes("independent completion verifier"))
       expect(verifierRequests.length).toBeGreaterThanOrEqual(2)
-      // the retry nudge is explicit that emptiness is a failure
-      const nudge = JSON.stringify(verifierRequests[1]!.messages)
+      // the retry nudge is explicit that emptiness is a failure (T198: on 2.6
+      // the host's own "no visible output" nudges come before the engine's)
+      const nudge = verifierRequests.slice(1).map((r) => JSON.stringify(r.messages)).find((m) => m.includes("Your previous reply was empty"))
       expect(nudge).toContain("Your previous reply was empty")
       // the goal_verdict tool stays verifier-only
       const workerRequests = host.fixture.requests.filter((r) => r.tools?.length && !JSON.stringify(r.messages).includes("independent completion verifier"))

@@ -55,6 +55,8 @@ test("an idle loop announces once, waits for an answer, and turns the reply into
     expect(sent).toHaveLength(1)
     expect(sent[0]).toContain("send")
     expect(sent[0]).toContain("Available for work")
+    // T198: the bin's output is ledgered after it returns; wait for it.
+    await until(async () => (await ledger(host)).some((e) => e.type === "peer-announce"), 15000)
     const announced = (await ledger(host)).filter((e) => e.type === "peer-announce")
     expect(announced).toHaveLength(1)
     expect(announced[0]!.id).toBe("01TESTANNOUNCE0000000000001")

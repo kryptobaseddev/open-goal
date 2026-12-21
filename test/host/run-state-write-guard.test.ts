@@ -19,12 +19,23 @@ async function toolResults(host: Awaited<ReturnType<typeof goalHost>>) {
   )
 }
 
+// T198: read the tool result that follows THIS attempt's prompt. Counting tool
+// messages across every request raced: each request replays the history, so
+// the earlier goal_wait result satisfied the wait before the shell call ran
+// (seen against OpenCode 2.6.6).
 async function attempt(host: Awaited<ReturnType<typeof goalHost>>, sessionID: string, command: string, tag: string) {
-  const before = (await toolResults(host)).length
-  await host.client.session.prompt({ sessionID, text: `SHELL ${tag}` } as never)
+  type Message = { role?: string; content?: unknown }
+  const text = (m: Message) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? ""))
+  const trigger = `SHELL ${tag}`
+  await host.client.session.prompt({ sessionID, text: trigger } as never)
   return until(async () => {
-    const results = await toolResults(host)
-    return results.length > before ? results.at(-1) : undefined
+    for (const request of [...(host.fixture.requests as Array<{ messages?: Message[] }>)].reverse()) {
+      const messages = request.messages ?? []
+      const at = messages.findLastIndex((m) => m.role === "user" && text(m).includes(trigger))
+      const result = at >= 0 ? messages.slice(at + 1).find((m) => m.role === "tool") : undefined
+      if (result) return text(result)
+    }
+    return undefined
   }, 20000)
 }
 

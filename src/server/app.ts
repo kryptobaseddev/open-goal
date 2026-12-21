@@ -97,6 +97,11 @@ export type Options = {
   verifierGraceMs: number
   liveChecks: boolean
   launchApprovalMs: number
+  /** T198: create owner review forms through the server plugin's native form API
+   * when it has one (OpenCode 2.6 exposes ctx.session.form; 2.0.22 does not).
+   * false pins the question-tool presentation 2.0.22 uses, so a host test can
+   * exercise that path, and its pre-form window, on a newer server. */
+  nativeForms: boolean
 }
 
 export const DEFAULTS: Options = {
@@ -112,10 +117,11 @@ export const DEFAULTS: Options = {
   verifierGraceMs: 30_000,
   liveChecks: true,
   launchApprovalMs: 10 * 60_000,
+  nativeForms: true,
 }
 
 type Loaded = { contract: Contract; lock: string; text: string }
-type SessionFacts = { busy: boolean; forms: Set<string>; launchApprovedAt?: number; cancelledAt?: number; lastFormAnswer?: { labels: string[]; at: number }; deferred: string[] }
+type SessionFacts = { busy: boolean; drives?: boolean; forms: Set<string>; launchApprovedAt?: number; cancelledAt?: number; lastFormAnswer?: { labels: string[]; at: number }; deferred: string[] }
 type LegacyLaunchApproval = { at: number; label: string; slug?: string; lock?: string; fresh?: false; formID?: string }
 type StartOptions = { acknowledgeSupersede?: boolean; expectedLock?: string; decisionId?: string; handoff?: Handoff }
 
@@ -142,6 +148,10 @@ export class GoalApp {
   private loaded = new Map<string, Loaded>()
   private notes = new Map<string, string>()
   private facts = new Map<string, SessionFacts>()
+  /** T198: review forms this process created through OpenCode 2.6's native
+   *  ctx.session.form. No tool call holds them, so an owner chat that
+   *  supersedes one cancels the form instead of interrupting a turn. */
+  private nativeReviewForms = new Set<string>()
   private legacyLaunchForms = new Map<string, { sessionID: string; slug: string; lock: string; fieldKey: string; value: string; label: string }>()
   /** T066: the session's offered-but-unanswered decision, for resolution pairing. */
   private pendingDecisions = new Map<string, { id: string; kind: string; slug: string; at: number; message: EngineMessage }>()
@@ -1224,14 +1234,23 @@ export class GoalApp {
     return { decisionId: request.id, slug, lock, fresh, status: "pending", transport, triage: assessment, message: "Launch review offered natively. The host, not a later model call, executes the owner's choice." }
   }
 
+  private nativeFormApi() {
+    return this.options.nativeForms ? (this.ctx.session as any).form : undefined
+  }
+
   private async presentLaunch(request: LaunchRequest): Promise<"native-form" | "question-tool"> {
     const sessionID = request.sessionID, slug = request.slug
-    const nativeForm = (this.ctx.session as any).form
+    const nativeForm = this.nativeFormApi()
     if (typeof nativeForm?.create === "function") {
       const form = await nativeForm.create({
         sessionID, title: `Launch ${slug}?`, metadata: { goalDecisionID: request.id },
-        fields: [{ key: "action", title: request.question, type: "string", custom: true, options: launchChoices }],
+        // T198: each option's value is its label, as on the question-tool path, so a typed
+        // custom answer such as "launch" can never equal a consent value.
+        fields: [{ key: "action", title: request.question, type: "string", custom: true, options: launchChoices.map((c) => ({ value: c.label, label: c.label, description: c.description })) }],
       })
+      this.nativeReviewForms.add(form.id)
+      // form.created ledgers the binding (launch-form-bound) whichever of the
+      // two binds first; binding here keeps the review usable without waiting.
       this.launches.bind(form)
       return "native-form"
     } else {
@@ -1353,7 +1372,12 @@ export class GoalApp {
       if ([...this.runs.values()].some((state) => state.slug === slug && !isTerminal(state.status))) throw new Error("That goal is already live; no new run or approval was created.")
       const here = this.runs.get(sessionID)
       if (here && !isTerminal(here.status)) throw new Error("This session owns a live goal; manage it or choose an exact native fresh-session review. No chat launch or replacement was inferred.")
-      if (this.factsOf(sessionID).forms.size) throw new Error("An owner form is still pending; its dismissal is not launch consent.")
+      // T198: on the 2.0 path interrupting the question tool removed the
+      // displayed review's form before this ran. A native form (2.6) holds no
+      // turn and stays open, so only it is set aside here; any other pending
+      // form still refuses. It is cancelled once the owner message is bound.
+      const reviewForm = reviewed.formID && this.nativeReviewForms.has(reviewed.formID) ? reviewed.formID : undefined
+      if ([...this.factsOf(sessionID).forms].some((id) => id !== reviewForm)) throw new Error("An owner form is still pending; its dismissal is not launch consent.")
       const now = Date.now()
       // A distinct fresh owner message creates a new authorization receipt.
       // The expired timed review and its unconsumed form answer stay spent.
@@ -1366,6 +1390,12 @@ export class GoalApp {
       }
       this.store.ledger(slug, { type: "owner-message-consumed", ownerMessageID: source.id, decisionId: bound.id,
         reviewedDecisionId: reviewed.id, actorSessionID: sessionID, lock: bound.lock, fresh, action: "launch" })
+      // The displayed review is spent by this chat launch: close its native
+      // form so a later answer cannot reach it (form.cancelled interrupts it).
+      if (reviewForm) {
+        await (this.ctx.session as any).form?.cancel?.({ sessionID, formID: reviewForm }).catch(() => {})
+        this.nativeReviewForms.delete(reviewForm)
+      }
       return bound
     })
     if (!admission) return undefined
@@ -1859,10 +1889,15 @@ export class GoalApp {
   }
 
   private async presentAmendment(request: AmendmentRequest) {
-    const nativeForm = (this.ctx.session as any).form
+    const nativeForm = this.nativeFormApi()
     try {
       if (typeof nativeForm?.create === "function") {
-        const form = await nativeForm.create({ sessionID: request.sessionID, title: `${request.recovery ? "Recover" : "Amend"} ${request.slug}?`, metadata: { goalDecisionID: request.id }, fields: [{ key: "action", title: request.question, type: "string", custom: true, options: [...this.amendmentReviews.choicesFor(request)] }] })
+        const form = await nativeForm.create({ sessionID: request.sessionID, title: `${request.recovery ? "Recover" : "Amend"} ${request.slug}?`, metadata: { goalDecisionID: request.id }, fields: [{ key: "action", title: request.question, type: "string", custom: true,
+          // T198: offer each option under its label, as the question tool does. Bare
+          // internal values ("accept") equal what an owner may type as custom
+          // commentary, and a typed answer must never select consent.
+          options: this.amendmentReviews.choicesFor(request).map((c) => ({ value: c.label, label: c.label, description: c.description })) }] })
+        this.nativeReviewForms.add(form.id)
         this.amendmentReviews.bind(form)
         this.store.ledger(request.slug, { type: "amendment-review-presented", decisionId: request.id, formID: (form as any)?.id ?? null, sessionID: request.sessionID })
       } else {
@@ -2881,13 +2916,15 @@ export class GoalApp {
         const sid = data.form?.sessionID
         if (!sid) return
         this.factsOf(sid).forms.add(data.form.id)
-        const launch = this.launches.bind(data.form)
+        // T198: a native review form was already bound by its creator, so
+        // bind() finds nothing left to bind; it is still this review's form.
+        const launch = this.launches.bind(data.form) ?? this.launches.byForm(sid, data.form.id)
         if (launch) {
           this.store.ledger(launch.slug, { type: "launch-form-bound", decisionId: launch.id, formID: launch.formID, sessionID: sid, lock: launch.lock, fresh: launch.fresh })
           await this.unholdLaunchChat(launch)
           return
         }
-        const amendment = this.amendmentReviews.bind(data.form)
+        const amendment = this.amendmentReviews.bind(data.form) ?? this.amendmentReviews.byForm(sid, data.form.id)
         if (amendment) {
           this.store.ledger(amendment.slug, { type: "amendment-form-bound", decisionId: amendment.id, formID: amendment.formID })
           await this.unholdAmendmentChat(amendment)
@@ -2982,9 +3019,17 @@ export class GoalApp {
     }
     const sid: string | undefined = data.sessionID
     if (!sid) return
-    if (type === "session.execution.started") this.factsOf(sid).busy = true
+    if (type === "session.execution.started") {
+      const facts = this.factsOf(sid)
+      facts.busy = true
+      // T198: a turn belongs to the run only if the run was active when the
+      // turn started; an owner chat or read in a paused session is not the run's.
+      const run = this.runs.get(sid)
+      facts.drives = run ? isActive(run.status) : undefined
+    }
     if (type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted") {
       this.factsOf(sid).busy = false
+      this.factsOf(sid).drives = undefined
       // T069: deferred /goal commands run the moment the turn ends — the
       // ack promised exactly that. Before any goal handling so commands for
       // goal-less sessions flush too.
@@ -2995,11 +3040,15 @@ export class GoalApp {
     }
     const state = this.runs.get(sid)
     if (!state) return
+    // T198: turns the run did not drive (an owner chat or read while it is
+    // paused) accrue no turn accounting. A turn already in flight when this
+    // engine loaded has no start event here; the run's status decides.
+    const drives = this.factsOf(sid).drives ?? isActive(state.status)
     switch (type) {
       case "session.inbox.enqueued":
         return this.serial(() => this.onEnqueued(state, data))
       case "session.tool.called":
-        state.turnFacts.tools += 1
+        if (drives) state.turnFacts.tools += 1
         return
       case "session.usage.updated": {
         // T013: this event fires per message with cumulative session totals
@@ -3009,9 +3058,11 @@ export class GoalApp {
         // execution of run 0ffe5ac6e001. Baseline = the cumulative total at
         // goal start; persist and re-render throttled so counters stay live.
         const total = (data.tokens?.input ?? 0) + (data.tokens?.output ?? 0) + (data.tokens?.reasoning ?? 0)
-        if (state.usage.baseTokens === null) {
-          state.usage.baseTokens = total
-          state.usage.baseCost = data.cost ?? 0
+        if (state.usage.baseTokens === null || !drives) {
+          // Undriven turns move the baseline, so the run's own count stays put.
+          state.usage.baseTokens = total - state.usage.tokens
+          state.usage.baseCost = (data.cost ?? 0) - state.usage.cost
+          if (!drives) return
         }
         state.usage.tokens = Math.max(0, total - (state.usage.baseTokens ?? 0))
         state.usage.cost = Math.max(0, (data.cost ?? 0) - (state.usage.baseCost ?? 0))
@@ -4126,8 +4177,15 @@ export class GoalApp {
 
   /** The cleo CLI as a subprocess — the engine NEVER opens .cleo or its database. */
   private cleoRun: CleoRun = async (argv) => {
-    const { stdout, exit } = await defaultRunner("cleo", argv, 120_000)
-    return { stdout, exit }
+    // T198: with no cleo CLI on PATH the spawn itself rejects. Report that as
+    // a refusal the bridge and rollup render as the task's blocker, instead of
+    // failing the whole /goal command with a raw host error.
+    try {
+      const { stdout, exit } = await defaultRunner("cleo", argv, 120_000)
+      return { stdout, exit }
+    } catch (error) {
+      return { stdout: `the cleo CLI could not be run (${error instanceof Error ? error.message : String(error)}); ${CLEO_INSTALL_COMMAND} installs it`, exit: 127 }
+    }
   }
 
   /** Run a task's changed test files and emit the vitest-shaped JSON `test-run:` parses. */

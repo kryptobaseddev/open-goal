@@ -70,7 +70,10 @@ describe("view refresh across transitions (T058)", () => {
       expect(completed.criteria.filter((c: any) => c.status === "pass").length).toBe(3)
 
       // the event stream (the fast path) carried the same stages: statuses
-      // seen include running, paused and complete — never just the first one
+      // seen include running, paused and complete — never just the first one.
+      // T198: the polled snapshot can see "complete" before the pushed event
+      // is delivered, so give the push a bounded moment to arrive.
+      await until(async () => updates.some((u) => u.view?.status === "complete"), 10000).catch(() => {})
       const statuses = updates.map((u) => u.view?.status).filter(Boolean)
       for (const wanted of ["running", "paused", "complete"]) expect(statuses).toContain(wanted)
       expect(updates.length).toBeGreaterThan(6)

@@ -69,6 +69,18 @@ const reload = async (host: Awaited<ReturnType<typeof goalHost>>) => {
   }, 30000)
 }
 
+/** Idle session and a run.json that stopped changing (two equal reads). */
+const settle = async (host: Awaited<ReturnType<typeof goalHost>>, sessionID: string) => {
+  await host.client.session.wait({ sessionID } as any)
+  let last = ""
+  await until(async () => {
+    const bytes = await host.readProject(".opencode/goals/demo/run.json")
+    const same = bytes === last
+    last = bytes
+    return same
+  }, 10000, 500)
+}
+
 const waitProbeRequest = (host: Awaited<ReturnType<typeof goalHost>>, from: number) =>
   until(async () => {
     const request = host.fixture.requests.slice(from).find((r) => r.tools?.length && r.messages.some((m) => m.role === "user" && resultText(m).includes(READ_PROBE)))
@@ -92,6 +104,9 @@ test("a hot-load mid-session keeps exactly one complete goal surface and reads t
     expect(beforeNames).toContain("goal_inventory")
     expect(beforeNames.length).toBeGreaterThanOrEqual(15)
 
+    // T198: the paused turn's own end (usage, writtenAt) can land after the
+    // pause; capture the bytes once the session is idle and run.json settled.
+    await settle(host, sessionID)
     const runBytes = await host.readProject(".opencode/goals/demo/run.json")
 
     // ── the hot-load ──
@@ -146,6 +161,10 @@ test("a hot-load mid-session keeps exactly one complete goal surface and reads t
     await until(async () => host.fixture.requests.slice(quiet).some((r) => r.messages.some((m) => m.role === "user" && resultText(m).includes("resumed"))), 30000)
     await host.client.session.command({ sessionID, name: "goal", text: "pause" } as any)
     await waitStatus(host, ["paused"], 30000)
+    // T198: the resumed turn can still be ending after the pause lands, and
+    // its final persist (revision + 1) would overwrite the simulated amendment
+    // below (same revision). Let the session go idle first.
+    await settle(host, sessionID)
 
     // ── a stale in-memory generation must not shadow disk ──
     // Simulate another engine accepting an amendment: new contract bytes, a

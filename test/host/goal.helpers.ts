@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs"
 import { mkdtemp } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { startHost, until, type ChatRequest, type Reply, type Script } from "./harness"
+import { GoalRpc } from "../../src/rpc"
 
 export const PLUGIN = join(import.meta.dir, "..", "..")
 
@@ -78,7 +79,7 @@ export async function goalHost(worker: Script, files: Record<string, string> = {
   delete process.env.CLEO_SESSION_ID
   delete process.env.CLEO_AGENT_ID
   process.env.CLEO_HEAVY_COMMAND_HOOK = "off"
-  return startHost({
+  const host = await startHost({
     plugins: [options.plugin ?? PLUGIN, ...(options.extraPlugins ?? [])] as any,
     git: true,
     files: { "README.md": "# demo\n", "oracle.txt": "do not edit\n", ...(options.seedLegacy === false ? {} : { ".opencode/goals/demo/goal.yaml": DEMO_GOAL }), ...files },
@@ -86,6 +87,50 @@ export async function goalHost(worker: Script, files: Record<string, string> = {
     ...(options.env ? { env: options.env } : {}),
     ...(options.executable ? { executable: options.executable } : {}),
   })
+  // T198: `serve` answers before the location's plugins finish setup, and the
+  // plugin registers its RPC LAST (after tools, the command and the event
+  // hooks). Until then an rpc call is "RPC is unavailable" and a form or
+  // command can reach a host with no goal hook yet. A slower CI runner widened
+  // that window into failures, so every host waits for the surface first. The
+  // probe is the read-only list. A plugin that never registers RPC just
+  // proceeds after the bound and the test fails on its own assertions.
+  await goalSurfaceReady(host)
+  return host
+}
+
+/** T198: wait (bounded, never throwing) until the goal plugin's RPC answers,
+ *  the last thing its setup registers. */
+export async function goalSurfaceReady(host: { client: unknown }, timeoutMs = 15000) {
+  await until(async () => { await (host.client as any).rpc(GoalRpc).list({}); return true }, timeoutMs).catch(() => {})
+}
+
+/** T198: subscribe to the goal plugin's notices and return only once the
+ *  subscription is live. `events.on` connects asynchronously, so a notice
+ *  emitted right after it (a fast /goal command on a slow runner) could be
+ *  missed. /goal help is read-only; it is re-sent until one notice arrives,
+ *  and the warm-up notices are dropped before the caller's command. */
+export async function liveNotices(host: Awaited<ReturnType<typeof goalHost>>, sessionID: string) {
+  const notices: string[] = []
+  let warmup: string | undefined
+  const off = (host.client as any).rpc(GoalRpc).events.on("notice", (e: any) => {
+    const text = String(e?.data?.text ?? e?.text ?? "")
+    if (warmup === undefined) warmup = text
+    else if (text !== warmup) notices.push(text) // a late duplicate help is dropped too
+  })
+  await until(async () => {
+    if (warmup !== undefined) return true
+    await host.client.session.command({ sessionID, name: "goal", text: "help" } as any)
+    await Bun.sleep(1000)
+    return warmup !== undefined
+  }, 30000, 0)
+  return { notices, off: () => off?.() }
+}
+
+/** A location reload re-runs plugin setup; `reload()` resolves before the
+ *  new surface exists, so callers wait for it before the next rpc call. */
+export async function reloadHost(host: Awaited<ReturnType<typeof goalHost>>) {
+  await host.client.location.reload()
+  await goalSurfaceReady(host, 30000)
 }
 
 export async function newSession(host: Awaited<ReturnType<typeof goalHost>>) {
