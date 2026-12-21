@@ -131,6 +131,8 @@ export type GoalView = {
   target?: GoalTarget
   /** v0.9.5: the harness that produced this run (absent on older runs). */
   harness?: HarnessIdentity
+  /** T207: the host-observed session that launched this run, when not in place. */
+  parentSessionID?: string
   turn: number
   timeline: TimelineEntry[]
   activeMs: number
@@ -196,5 +198,5 @@ export type GoalSummary = {
   launch?: LaunchView
 }
 export type GoalTarget = { key: string; lock: string; runId?: string; sessionID?: string }
-export type ManageAction = "pause" | "resume" | "verify" | "attach" | "abort" | "archive" | "rebase"
+export type ManageAction = "pause" | "resume" | "verify" | "attach" | "abort" | "archive" | "rebase" | "bless" | "approve" | "reject"
 type RunProgress = { note: string; next?: string; at: number; turn: number }

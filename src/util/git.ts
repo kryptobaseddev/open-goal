@@ -134,6 +134,10 @@ export const worktreeBlob = (cwd: string, path: string): string | undefined => {
   return r.ok ? r.out.trim() || undefined : undefined
 }
 
+/** T207: the files that differ between two commits. */
+export const filesBetween = (cwd: string, from: string, to: string): string[] =>
+  from.startsWith("-") || to.startsWith("-") ? [] : git(cwd, ["diff", "--name-only", from, to, "--"]).out.split("\n").filter(Boolean)
+
 /** Files changed relative to `base` (committed, staged, unstaged and untracked).
  *  Only the legacy store is excluded here: `protect` and `diff` checks judge
  *  edits, not progress, so they keep seeing the resolved store. */

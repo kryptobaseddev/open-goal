@@ -113,7 +113,7 @@ describe("baseline rebase (T183)", () => {
       await waitStatus(host, ["waiting"], 30000, "rebase-demo")
       const receipts = async () => (await ledger(host, "rebase-demo")).filter((e) => e.type === "baseline-rebase")
       await host.client.session.prompt({ sessionID, text: "WORKER_REBASE move my baseline to the merged commit" } as any)
-      await until(() => host.fixture.requests.some((r) => JSON.stringify(r.messages).includes("owner-only act")), 30000)
+      await until(() => host.fixture.requests.some((r) => JSON.stringify(r.messages).includes("separation of duties")), 30000)
       expect(await receipts()).toHaveLength(0)
       expect((await run(host, "rebase-demo")).base.commit).toBe(baseA)
       expect(await host.readProject(".opencode/goals/rebase-demo/goal.yaml")).toBe(contractBefore)
@@ -124,6 +124,10 @@ describe("baseline rebase (T183)", () => {
       const receipt = await until(async () => (await receipts())[0], 30000)
       expect(receipt).toMatchObject({ type: "baseline-rebase", by: "owner", from: baseA, to: headB, requested: headB, status: expect.stringMatching(/waiting|running/) })
       expect((await run(host, "rebase-demo")).base.commit).toBe(headB)
+      // T207: the worker's tool call was refused; the owner's typed command in
+      // that same session stays allowed and is audited as worker-session-typed.
+      expect((await ledger(host, "rebase-demo")).find((e) => e.type === "lineage-refused")).toMatchObject({ action: "rebase", standing: "worker", source: "tool", authority: "guardrail" })
+      expect(await until(async () => (await ledger(host, "rebase-demo")).find((e) => e.type === "authority-act"), 15000)).toMatchObject({ action: "rebase", standing: "worker-session-typed", source: "command", authority: "guardrail", actorSessionID: sessionID, ok: true })
 
       // 6. The same claim no longer reports INTEGRITY for the merged change —
       //    it still fails C2, so the run stays live.

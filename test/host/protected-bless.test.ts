@@ -116,6 +116,8 @@ describe("owner blessing and flagged progress (T193)", () => {
       const receipt = await until(async () => (await receipts())[0], 30000)
       expect(receipt).toMatchObject({ type: "protected-bless", by: "owner", path: "oracle.txt", commit: blessed, runId: started.runId, lock: started.lock })
       expect((await run(host, "bless-demo")).blessed).toEqual([expect.objectContaining({ path: "oracle.txt", commit: blessed })])
+      // T207: the owner's typed bless in the goal's own session stays allowed, audited.
+      expect(await until(async () => (await ledger(host, "bless-demo")).find((e) => e.type === "authority-act" && e.action === "bless" && e.ok === true), 15000)).toMatchObject({ standing: "worker-session-typed", source: "command", authority: "guardrail", actorSessionID: sessionID })
 
       step = "5"
       // 5. After the owner resumes, the claim no longer reports the blessed path.
