@@ -62,11 +62,25 @@ test("a clean restart resumes the run by itself; a changed contract and an inter
     expect((await ledger(host)).some((e) => e.type === "recovered" && e.status === "paused" && e.code === "diverged")).toBe(true)
 
     // ── an interrupted run.json write: repair, then pause ──
+    // T198: the recovering engine can still persist the paused run just after
+    // it is observed; corrupt the file only once it has stopped changing, or
+    // that write replaces the corruption and there is nothing to repair.
+    let settledRun = ""
+    await until(async () => {
+      const bytes = await host.readProject(".opencode/goals/demo/run.json")
+      const same = bytes === settledRun
+      settledRun = bytes
+      return same
+    }, 10000, 500)
     const raw = await host.readProject(".opencode/goals/demo/run.json")
     const broken = raw.replace(/\n\}\s*$/, ',\n  "status": "running"\n}\n') // duplicate key = an interrupted write
     await Bun.write(join(host.project, ".opencode/goals/demo/run.json"), broken)
     await reload(host)
-    const repaired = await waitStatus(host, ["paused"], 20000)
+    // The run was already paused (diverged), so wait for the repaired pause.
+    const repaired = await until(async () => {
+      const current = await run(host).catch(() => undefined)
+      return current?.status === "paused" && /repaired|corrupt/i.test(String(current.reason ?? "")) ? current : undefined
+    }, 20000)
     expect(repaired.reason).toMatch(/repaired|corrupt/i)
     expect((await ledger(host)).some((e) => e.type === "run-state-repaired")).toBe(true)
   } finally {
