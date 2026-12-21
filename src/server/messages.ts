@@ -286,5 +286,30 @@ export const M = {
     ], "question"),
 }
 
+// T194 — owner-command target resolution. These return as the command's result
+// text ({ ok, message }), so they are plain strings rather than M builders; the
+// exact commands are the choices. The order itself lives in
+// src/engine/owner-target.ts.
+
+/** The command that names a candidate. Verdicts take the criterion first;
+ *  bless takes the protected path and an optional commit after the slug. */
+export function ownerTargetCommand(action: string, slug: string): string {
+  if (action === "approve" || action === "reject") return `/goal ${action} <C#> ${slug}`
+  return action === "bless" ? `/goal bless ${slug} <protected path> [commit]` : `/goal ${action} ${slug}`
+}
+
+/** No single target. Only the session's own candidates are named — or, for a
+ *  session with no recorded stake, the goals waiting on the owner — never every
+ *  live goal. Nothing acts without a slug. */
+export function ownerTargetRefusal(action: string, owned: ReadonlyArray<{ slug: string; status: string }>, waiting: ReadonlyArray<{ slug: string; status: string }>, liveCount: number): string {
+  const rows = (goals: typeof owned) => goals.map((g) => `${g.slug} (${g.status})`).join(", ")
+  const commands = (goals: typeof owned) => goals.map((g) => ownerTargetCommand(action, g.slug)).join(" · ")
+  if (owned.length)
+    return `This session has a recorded stake in ${owned.length} live goal${owned.length === 1 ? "" : "s"} and no single one is waiting on the owner: ${rows(owned)}. Name one — ${commands(owned)}`
+  if (waiting.length)
+    return `No goal is bound to this session and this session has no recorded stake in these goals. ${waiting.length} live goal${waiting.length === 1 ? " waits" : "s wait"} on the owner: ${rows(waiting)}. Name one — ${commands(waiting)}`
+  return `No goal is bound to this session and this session has no recorded stake in the ${liveCount} live goal${liveCount === 1 ? "" : "s"}, and none is waiting on the owner. /goal list shows them — /goal ${action} <slug> names one, or /goal attach <slug> works on it here.`
+}
+
 /** Every engine notice comes from M — the unit suite pins none is actionless. */
 export const MESSAGE_BUILDERS = Object.keys(M)

@@ -15,6 +15,10 @@ describe("goal help (T025)", () => {
       "/goal start <slug> [acknowledge-supersede]",
       "/goal amend [confirm]",
       "/goal rebase [<commit>]",
+      // T194: the named-goal form and the resolution order are part of the contract
+      "/goal rebase <slug> [<commit>]",
+      "the run bound to this session; else the goal you name",
+      "nothing acts on a goal nobody named",
       "/goal archive",
       "/goal migrate [confirm]",
       "/goal approve <C#>",

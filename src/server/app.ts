@@ -17,6 +17,7 @@ import { Store, type RunWriteOutcome } from "../engine/store"
 import { LEGACY_ARCHIVE_REL, LEGACY_GOALS_REL, resolveStoreRoots, storePathKind, type StoreRoots } from "../engine/store-root"
 import { executeStoreMigration, migrationPlanDigest, planStoreMigration, StoreMigrationError, type StoreMigrationPlan } from "../engine/store-migration"
 import { ownerStatePath, ownerStateReadPaths } from "../engine/owner-state"
+import { resolveOwnerTarget } from "../engine/owner-target"
 import { Registry, byPriorityThenRecency } from "../engine/registry"
 import { LaunchStore, launchChoices, launchView, processAlive, type LaunchActivity, type LaunchRequest } from "../engine/launches"
 import { amendmentDiff, amendedState } from "../engine/amendment"
@@ -39,7 +40,7 @@ import { OPENCODE_ADAPTER, type HarnessAdapter } from "../engine/harness"
 import type { CleoTaskLink } from "../contract/types"
 import { buildPostGoalSummary } from "../summary/build"
 import { completionAudit } from "../summary/audit"
-import { M, renderMessage, type EngineMessage } from "./messages"
+import { M, ownerTargetRefusal, renderMessage, type EngineMessage } from "./messages"
 import { directGoalCommand } from "./intent"
 import { ownerAmendmentMessage, ownerLaunchMessage, ownerResumeMessage } from "../engine/owner-intent"
 import { nextWork, type WorkCandidate } from "../engine/next-work"
@@ -3587,6 +3588,18 @@ export class GoalApp {
 
   // ───────────────────────────── owner actions (command, RPC)
 
+  /** T194: the goals this session has a recorded stake in — it launched the
+   *  goal (a fresh start or a launch review), authored an amendment for it, or
+   *  an owner decision for it is open here. Nothing is inferred. */
+  private ownedSlugs(sessionID: string, live: RunState[]): Set<string> {
+    return new Set([
+      ...this.launches.all(sessionID),
+      ...this.amendmentReviews.all(sessionID),
+      ...this.decisions.all(sessionID).filter((p) => ["pending", "interrupted"].includes(p.status)),
+      ...live.filter((r) => r.handoff?.fromSessionID === sessionID),
+    ].map((p) => p.slug))
+  }
+
   async ownerAct(sessionID: string, action: "pause" | "resume" | "abort" | "verify" | "approve" | "reject" | "amend" | "archive" | "attach" | "start" | "start-next" | "decompose" | "revert" | "rebase" | "bless" | "migrate", arg?: string, via: "form" | "dialog" = "dialog", decisionId?: string): Promise<{ ok: boolean; message: string }> {
     return this.serial(async () => {
       const pending = this.pendingDecisions.get(sessionID)
@@ -3723,20 +3736,17 @@ export class GoalApp {
       if (state && !this.adopt(state) && this.runs.get(state.sessionID)?.runId !== state.runId)
         return { ok: false, message: `Session ${state.sessionID} already owns a different live goal; nothing executed.` }
       if (!state) {
-        // T049: goals escape their session. With no goal here, act on the
-        // project's unique non-terminal goal, or the slug the owner names
-        // (… <slug> for most actions, /goal approve <C#> <slug> for verdicts).
-        const tokens = (arg ?? "").trim().split(/\s+/).filter(Boolean)
-        const slugHint = action === "approve" || action === "reject" ? tokens[1] : tokens[0]
+        // T049: goals escape their session, so with no goal here the target is
+        // inferred before the owner is asked for a slug (T194): the goal the
+        // owner names, else the unique goal this session has a recorded stake
+        // in that needs the owner, else the project's unique live goal. A
+        // refusal names only this session's candidates.
         const live = [...this.runs.values()].filter((r) => !isTerminal(r.status))
-        const named = slugHint ? live.find((r) => r.slug === slugHint) : undefined
-        if (named) state = named
-        else if (slugHint)
-          return { ok: false, message: `No live goal "${slugHint}". Live goal(s): ${live.map((r) => r.slug).join(", ") || "none"}.` }
-        else if (live.length === 1) state = live[0]!
-        else if (live.length > 1)
-          return { ok: false, message: `Several live goals: ${live.map((r) => `${r.slug} (${r.status})`).join(", ")}. Name one — /goal ${action} <slug>${action === "approve" || action === "reject" ? " <C#>" : ""} — or /goal attach <slug> to work on it here.` }
-        else return { ok: false, message: "No goal in this session. Start one with /goal start <slug> or write one with /goal new <what you want>." }
+        const target = resolveOwnerTarget({ action, arg, live, owned: this.ownedSlugs(sessionID, live), known: new Set([...this.store.slugs(), ...this.store.archivedSlugs()]) })
+        if ("state" in target) { state = target.state; arg = target.arg }
+        else if (target.refusal === "not-live") return { ok: false, message: `No live goal "${target.slug}". Live goal(s): ${live.map((r) => r.slug).join(", ") || "none"}.` }
+        else if (!live.length) return { ok: false, message: "No goal in this session. Start one with /goal start <slug> or write one with /goal new <what you want>." }
+        else return { ok: false, message: ownerTargetRefusal(action, target.owned, target.waiting, live.length) }
       }
       const why = ownerCan(state, action)
       if (why) return { ok: false, message: why }
