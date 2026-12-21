@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, run, script, waitLedger, waitStatus } from "./goal.helpers"
 
 // T150 C2 — a project that still has runs under the legacy store keeps them.
 //
@@ -39,6 +39,9 @@ test("a legacy draft is started in place and never copied into .cleo/goals", asy
     const sessionID = await newSession(host)
     await host.client.session.command({ sessionID, name: "goal", text: "start old" } as any)
     await waitStatus(host, ["complete"], 120000, "old")
+    // T240: run.json reaches "complete" before the ledger event announcing it
+    // (T233 persist-before-announce); wait for that event, then assert.
+    await waitLedger(host, "old", (events) => events.some((e) => e.type === "complete"), 30000).catch(() => {})
 
     // the run, ledger and evidence live beside the contract it started from
     expect(JSON.parse(readFileSync(join(host.project, ".opencode", "goals", "old", "run.json"), "utf8"))).toMatchObject({ slug: "old", status: "complete" })
