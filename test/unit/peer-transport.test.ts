@@ -84,6 +84,7 @@ test("replies spawns inbox --json and keeps only newer, well-formed messages fro
     { from: "worker@pc", ts: "2026-12-21T10:00:00Z", subject: "no id" },
     { id: "m5", from: "other@pc", ts: "2026-12-21T11:00:00Z", text: "preview" },
     { id: "m6", from: "other@pc", ts: "2026-12-21T11:00:00Z" },
+    { id: "m7", from: "other@pc", ts: "2026-12-21T11:00:00Z", subject: "subject only" },
   ]
   const since = Date.parse("2026-12-21T09:00:00Z")
   const fake = fakeSpawn({ stdout: JSON.stringify({ messages: rows }) })
@@ -95,6 +96,7 @@ test("replies spawns inbox --json and keeps only newer, well-formed messages fro
     { id: "m1", from: "worker@pc", at: Date.parse("2026-12-21T10:00:00Z"), text: "done; commit:abc" },
     { id: "m5", from: "other@pc", at: Date.parse("2026-12-21T11:00:00Z"), text: "preview" },
     { id: "m6", from: "other@pc", at: Date.parse("2026-12-21T11:00:00Z"), text: "(no subject)" },
+    { id: "m7", from: "other@pc", at: Date.parse("2026-12-21T11:00:00Z"), text: "subject only" },
   ])
   // A bare array is accepted too; unparseable stdout is "no replies".
   expect(await channel(fakeSpawn({ stdout: JSON.stringify(rows.slice(0, 1)) })).replies({ since })).toHaveLength(1)
@@ -105,7 +107,10 @@ test("a non-zero exit is no id / no replies, even when stdout carries one", asyn
   const fake = fakeSpawn({ stdout: JSON.stringify({ id: "msg_abc123" }), exit: 2 })
   expect(await channel(fake).announce({ text: "x" })).toBeUndefined()
   expect(await channel(fake).send({ to: "w", subject: "s", text: "t" })).toBeUndefined()
-  expect(await channel(fakeSpawn({ stdout: "[]", exit: 1 })).replies({ since: 0 })).toEqual([])
+  // A valid, non-empty inbox on stdout is still discarded when the exit is non-zero.
+  const inbox = JSON.stringify([{ id: "m1", from: "worker@pc", ts: "2026-12-21T10:00:00Z", subject: "done" }])
+  expect(await channel(fakeSpawn({ stdout: inbox })).replies({ since: 0 })).toHaveLength(1)
+  expect(await channel(fakeSpawn({ stdout: inbox, exit: 1 })).replies({ since: 0 })).toEqual([])
   // Exit 0 without a recognisable id is still no id.
   expect(await channel(fakeSpawn({ stdout: "queued" })).announce({ text: "x" })).toBeUndefined()
 })
@@ -115,19 +120,51 @@ test("a stdout stream error maps to exit 1: no id, no replies", async () => {
   expect(await channel(fakeSpawn({ streamError: true })).replies({ since: 0 })).toEqual([])
 })
 
-test("a child that outlives timeoutMs is killed once and reads as no id", async () => {
-  const fake = fakeSpawn({ stdout: JSON.stringify({ id: "msg_late00" }), hang: true })
-  const started = Date.now()
-  expect(await channel(fake, 30).announce({ text: "x" })).toBeUndefined()
-  expect(fake.kills()).toBe(1)
-  expect(Date.now() - started).toBeLessThan(2_000)
+// A fake clock: the transport's timer is the global setTimeout/clearTimeout, so
+// the test swaps them for recorders and fires the timeout by hand. No wall clock.
+async function withFakeTimers(body: (clock: { timers: { fn: () => void; ms: number; id: number }[]; cleared: number[] }) => Promise<void>) {
+  const realSet = globalThis.setTimeout
+  const realClear = globalThis.clearTimeout
+  const clock = { timers: [] as { fn: () => void; ms: number; id: number }[], cleared: [] as number[] }
+  globalThis.setTimeout = ((fn: () => void, ms: number) => {
+    const id = clock.timers.length + 1
+    clock.timers.push({ fn, ms, id })
+    return id
+  }) as unknown as typeof setTimeout
+  globalThis.clearTimeout = ((id: number) => { clock.cleared.push(id) }) as unknown as typeof clearTimeout
+  try { await body(clock) } finally {
+    globalThis.setTimeout = realSet
+    globalThis.clearTimeout = realClear
+  }
+}
+
+test("a child that outlives timeoutMs is killed once, when the timer fires, and reads as no id", async () => {
+  await withFakeTimers(async (clock) => {
+    const fake = fakeSpawn({ stdout: JSON.stringify({ id: "msg_late00" }), hang: true })
+    const pending = channel(fake, 30).announce({ text: "x" })
+    expect(clock.timers.map((t) => t.ms)).toEqual([30])
+    expect(fake.kills()).toBe(0)
+    clock.timers[0].fn()
+    expect(await pending).toBeUndefined()
+    expect(fake.kills()).toBe(1)
+  })
+}, 2_000)
+
+test("a child that exits in time is never killed: its timer is cleared", async () => {
+  await withFakeTimers(async (clock) => {
+    const fake = fakeSpawn({ stdout: JSON.stringify({ id: "msg_fast00" }) })
+    expect(await channel(fake, 30).announce({ text: "x" })).toEqual({ id: "msg_fast00" })
+    expect(clock.timers.map((t) => t.ms)).toEqual([30])
+    expect(clock.cleared).toEqual([clock.timers[0].id])
+    expect(fake.kills()).toBe(0)
+  })
 })
 
-test("a child that exits in time is never killed (the timer is cleared)", async () => {
-  const fake = fakeSpawn({ stdout: JSON.stringify({ id: "msg_fast00" }) })
-  expect(await channel(fake, 30).announce({ text: "x" })).toEqual({ id: "msg_fast00" })
-  await Bun.sleep(80)
-  expect(fake.kills()).toBe(0)
+test("timeoutMs defaults to 10 seconds", async () => {
+  await withFakeTimers(async (clock) => {
+    await channel(fakeSpawn({ stdout: "{}" })).announce({ text: "x" })
+    expect(clock.timers.map((t) => t.ms)).toEqual([10_000])
+  })
 })
 
 test("a spawn that throws (e.g. ENOENT) rejects the call; every caller catches it", async () => {
@@ -136,9 +173,19 @@ test("a spawn that throws (e.g. ENOENT) rejects the call; every caller catches i
   await expect(ch.announce({ text: "x" })).rejects.toThrow("ENOENT")
   await expect(ch.replies({ since: 0 })).rejects.toThrow("ENOENT")
   const flow = readFileSync(join(root, "src/engine/workstreams-flow.ts"), "utf8")
-  const calls = flow.match(/channel\s*\.(?:announce|send|replies)\(/g) ?? []
+  const calls = [...flow.matchAll(/channel\s*\.(?:announce|send|replies)\(/g)]
   expect(calls.length).toBeGreaterThan(0)
-  expect([...flow.matchAll(/channel\s*\.(?:announce|send|replies)\([\s\S]*?\)\s*\.catch\(/g)].length).toBe(calls.length)
+  // Anchor on each call: walk to its own closing paren, then require .catch( right after it.
+  const uncaught = calls.flatMap((m) => {
+    let depth = 0
+    let i = (m.index ?? 0) + m[0].length - 1
+    for (; i < flow.length; i++) {
+      if (flow[i] === "(") depth++
+      else if (flow[i] === ")" && --depth === 0) break
+    }
+    return /^\s*\.catch\(/.test(flow.slice(i + 1)) ? [] : [flow.slice(0, m.index).split("\n").length]
+  })
+  expect(uncaught).toEqual([])
 })
 
 test("parseMessageId reads JSON, data.id, id:/messageId= lines and bare long ids", () => {
