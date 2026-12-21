@@ -2,9 +2,10 @@
 // ./test (a directory). Give typed evidence an actual, fingerprinted entry
 // file without changing any test, expectation, result or covered file list.
 import { lstatSync, realpathSync } from "node:fs"
-import { isAbsolute, relative, resolve } from "node:path"
+import { isAbsolute, join, relative, resolve } from "node:path"
 
-const root = realpathSync(process.cwd())
+// Test paths are relative to the package dir, which need not be the git root.
+const root = realpathSync(join(import.meta.dir, ".."))
 const files = process.argv.slice(2)
 if (!files.length) throw Error("Explicit .test.ts/.test.tsx files required; whole-suite execution is refused")
 for (const file of files) {

@@ -120,10 +120,12 @@ export function gitDigest(cwd: string, limit = 20): string {
   return [`HEAD ${head}`, `branch ${branch}`, log, trees ? `linked worktrees:\n${trees}` : ""].filter(Boolean).join("\n")
 }
 
-/** T193: the blob id of `path` at `commit`, or undefined when it is absent there. */
+/** T193: the blob id of `path` at `commit`, or undefined when it is absent there.
+ *  `path` is relative to `cwd` (as worktreeBlob reads it), so it is read as
+ *  "commit:./path": a bare "commit:path" is git-root-relative. */
 export const blobAt = (cwd: string, commit: string, path: string): string | undefined => {
   if (path.startsWith("-") || commit.startsWith("-")) return undefined
-  const r = git(cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${commit}:${path}`])
+  const r = git(cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${commit}:./${path}`])
   return r.ok ? r.out.trim() || undefined : undefined
 }
 
@@ -134,18 +136,22 @@ export const worktreeBlob = (cwd: string, path: string): string | undefined => {
   return r.ok ? r.out.trim() || undefined : undefined
 }
 
-/** T207: the files that differ between two commits. */
+/** T207: the files that differ between two commits, relative to `cwd`.
+ *  `--relative` keeps them project-relative (the base protect globs use) when
+ *  the project sits below the git root, and drops files outside it. */
 export const filesBetween = (cwd: string, from: string, to: string): string[] =>
-  from.startsWith("-") || to.startsWith("-") ? [] : git(cwd, ["diff", "--name-only", from, to, "--"]).out.split("\n").filter(Boolean)
+  from.startsWith("-") || to.startsWith("-") ? [] : git(cwd, ["diff", "--name-only", "--relative", from, to, "--"]).out.split("\n").filter(Boolean)
 
-/** Files changed relative to `base` (committed, staged, unstaged and untracked).
+/** Files changed relative to `base` (committed, staged, unstaged and untracked),
+ *  as paths relative to `cwd`: `--relative` (ls-files already is) so a project
+ *  below the git root matches its globs and never sees files outside it.
  *  Only the legacy store is excluded here: `protect` and `diff` checks judge
  *  edits, not progress, so they keep seeing the resolved store. */
 export function changedSince(cwd: string, base: string | undefined): string[] {
   if (!isRepo(cwd)) return []
   const files = new Set<string>()
-  if (base) for (const f of git(cwd, ["diff", "--name-only", base, "--", ".", LEGACY_GOAL_STATE]).out.split("\n")) if (f) files.add(f)
-  for (const f of git(cwd, ["diff", "--name-only", "HEAD", "--", ".", LEGACY_GOAL_STATE]).out.split("\n")) if (f) files.add(f)
+  if (base) for (const f of git(cwd, ["diff", "--name-only", "--relative", base, "--", ".", LEGACY_GOAL_STATE]).out.split("\n")) if (f) files.add(f)
+  for (const f of git(cwd, ["diff", "--name-only", "--relative", "HEAD", "--", ".", LEGACY_GOAL_STATE]).out.split("\n")) if (f) files.add(f)
   for (const f of git(cwd, ["ls-files", "--others", "--exclude-standard", "--", ".", LEGACY_GOAL_STATE]).out.split("\n")) if (f) files.add(f)
   return [...files].sort()
 }

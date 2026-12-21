@@ -8790,12 +8790,12 @@ function changedSince(cwd, base) {
     return [];
   const files = new Set;
   if (base) {
-    for (const f of git(cwd, ["diff", "--name-only", base, "--", ".", LEGACY_GOAL_STATE]).out.split(`
+    for (const f of git(cwd, ["diff", "--name-only", "--relative", base, "--", ".", LEGACY_GOAL_STATE]).out.split(`
 `))
       if (f)
         files.add(f);
   }
-  for (const f of git(cwd, ["diff", "--name-only", "HEAD", "--", ".", LEGACY_GOAL_STATE]).out.split(`
+  for (const f of git(cwd, ["diff", "--name-only", "--relative", "HEAD", "--", ".", LEGACY_GOAL_STATE]).out.split(`
 `))
     if (f)
       files.add(f);

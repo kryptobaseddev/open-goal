@@ -1,0 +1,34 @@
+import { expect, test } from "bun:test"
+import { deriveChangeSet } from "../../src/engine/cleo-bridge"
+
+// git show --name-only and git status --porcelain print git-root-relative
+// paths; cleo-sync runs bun test and records files: from the package dir. With
+// the package at packages/goal of a monorepo, the change-set must be
+// package-relative, or bun test resolves packages/goal/packages/goal/...
+const gitOf = (map: Record<string, string>) => async (args: string[]) => map[args.join(" ")] ?? ""
+
+test("deriveChangeSet returns package-relative paths when the package sits below the git root", async () => {
+  const git = gitOf({
+    "log --all --format=%H --grep T209": "deadbeef",
+    "rev-parse --show-prefix": "packages/goal/\n",
+    "show --name-only --format= deadbeef": "packages/goal/src/a.ts\npackages/goal/test/unit/a.test.ts\npackages/other/b.test.ts\nREADME.md",
+    "status --porcelain": " M packages/goal/test/unit/w.test.ts\n?? packages/other/x.test.ts\n M packages/goal/src/a.ts",
+  })
+  expect(await deriveChangeSet("T209", git)).toEqual({
+    commit: "deadbeef",
+    files: ["src/a.ts", "test/unit/a.test.ts"],
+    testFiles: ["test/unit/a.test.ts", "test/unit/w.test.ts"],
+  })
+})
+
+test("deriveChangeSet keeps paths unchanged at the git root", async () => {
+  const git = gitOf({
+    "show --name-only --format= facefeed": "src/a.ts\ntest/unit/a.test.ts",
+    "status --porcelain": "?? test/unit/w.test.ts",
+  })
+  expect(await deriveChangeSet("T1", git, "facefeed")).toEqual({
+    commit: "facefeed",
+    files: ["src/a.ts", "test/unit/a.test.ts"],
+    testFiles: ["test/unit/a.test.ts", "test/unit/w.test.ts"],
+  })
+})

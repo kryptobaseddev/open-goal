@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test"
+import { join } from "node:path"
 import { parseContract, lockOf } from "../../src/contract/parse"
 import { initialRun } from "../../src/engine/state"
 import type { Contract } from "../../src/contract/types"
 import { verifyClaim } from "../../src/verify/pipeline"
+
+const PKG = join(import.meta.dir, "../..")
 
 // T057 — owner-final beats host re-checks too. Live case (2026-10-04):
 // /goal approve C15 (host-kind contains check) set pass by:human, then
@@ -62,7 +65,7 @@ describe("owner-final beats host re-checks (T057)", () => {
     st.criteria.C2 = { status: "pass", by: "human", rejections: 0 }
     const ran: string[] = []
     const outcome = await verifyClaim(contract, st, {
-      root: process.cwd(),
+      root: PKG,
       contractText: contractText(),
       shell: spyShell(ran) as any,
     })
@@ -90,7 +93,7 @@ describe("owner-final beats host re-checks (T057)", () => {
     const st = cleanState(contract)
     for (const id of ["C1", "C2", "C3"]) st.criteria[id as "C1"] = { status: "pass", by: "human", rejections: 0 }
     const outcome = await verifyClaim(contract, st, {
-      root: process.cwd(),
+      root: PKG,
       contractText: contractText(),
       shell: spyShell([]) as any,
     })
@@ -107,7 +110,7 @@ describe("owner-final beats host re-checks (T057)", () => {
     const ran: string[] = []
     const verifierCriteria: string[] = []
     const outcome = await verifyClaim(contract, st, {
-      root: process.cwd(),
+      root: PKG,
       contractText: contractText("strict"),
       shell: spyShell(ran) as any,
       verifier: async (input) => {
@@ -128,7 +131,7 @@ describe("owner-final beats host re-checks (T057)", () => {
     const st = cleanState(contract)
     const ran: string[] = []
     const outcome = await verifyClaim(contract, st, {
-      root: process.cwd(),
+      root: PKG,
       contractText: contractText(),
       shell: spyShell(ran) as any,
     })

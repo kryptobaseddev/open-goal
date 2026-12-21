@@ -24,7 +24,7 @@ const value = (name: string): string | undefined => {
   return i === -1 ? undefined : argv[i + 1]
 }
 const every = (name: string): string[] => argv.flatMap((a, i) => (a === name && argv[i + 1] ? [argv[i + 1]!] : []))
-const root = value("--root") ?? process.cwd()
+const root = value("--root") ?? join(import.meta.dir, "..") // the package dir, wherever the git root is
 const dryRun = argv.includes("--dry-run")
 const tasks = argv.filter((a) => /^[A-Z]{1,4}\d+$/.test(a))
 const commitByTask: Record<string, string> = {}

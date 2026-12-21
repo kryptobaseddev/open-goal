@@ -10,7 +10,7 @@
 // label. The tag, the published-tag equality, the caller binding and all
 // artifact bytes are still required.
 import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs"
-import { basename, dirname, join } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import { artifactDiscrepancies, captureArtifactHashes, hashArtifact, isArtifactPath, type RuntimeProvenance } from "../src/verify/artifact"
 
 function option(name: string): string | undefined {
@@ -50,7 +50,14 @@ try {
   const projectRoot = (() => {
     try {
       const common = realpathSync(decode(git("rev-parse", "--path-format=absolute", "--git-common-dir")))
-      return basename(common) === ".git" ? dirname(common) : root
+      // The package may sit below the git root (a monorepo subdirectory): keep
+      // the cwd's offset from the top level inside the main checkout too.
+      // --show-prefix ends in "/" (join keeps it), so canonicalize the result
+      // the same way as the runtime location it is compared with below.
+      const prefix = decode(git("rev-parse", "--show-prefix"))
+      if (basename(common) !== ".git") return root
+      const main = resolve(dirname(common), prefix)
+      return existsSync(main) ? realpathSync(main) : main
     } catch {
       return root
     }
@@ -83,7 +90,7 @@ try {
   const actual: RuntimeProvenance = JSON.parse(readFileSync(proof, "utf8"))
   if (!ancestors().has(actual.serverPID)) throw new Error(`Provenance server PID ${actual.serverPID} is not this check's serving ancestor`)
   const names = decode(git("ls-tree", "-r", "--name-only", revision)).split("\n").filter(isArtifactPath)
-  const artifacts = Object.fromEntries(names.map((path) => [path, hashArtifact(git("show", `${revision}:${path}`))]))
+  const artifacts = Object.fromEntries(names.map((path) => [path, hashArtifact(git("show", `${revision}:./${path}`))]))
   const errors = artifactDiscrepancies(actual, {
     revision, artifacts, sessionID, runId: state.runId, lock: state.lock,
     serverPID: context?.serverPID ?? actual.serverPID, minVersion,
@@ -98,7 +105,7 @@ try {
   // serve a worktree that has no goal store of its own. A non-workspace goal has
   // projectRoot === root, so this is unchanged there, and a runtime serving any
   // other project is still refused.
-  if (realpathSync(actual.location) !== projectRoot) errors.push("runtime location differs from the goal project")
+  if (realpathSync(resolve(actual.location)) !== projectRoot) errors.push("runtime location differs from the goal project")
   // The files have not been changed after their loaded-byte capture either.
   const disk = captureArtifactHashes(actual.packageRoot)
   if (JSON.stringify(disk) !== JSON.stringify(actual.artifacts)) errors.push("installed artifact bytes changed after setup")
