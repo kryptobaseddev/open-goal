@@ -206,6 +206,22 @@ export async function startHost(options: HostOptions) {
 
   const location = { directory: project }
 
+  // T231: stop() kills the server under every open event subscription, and
+  // each one then logged "ClientError: Transport ... ECONNRESET". That
+  // teardown noise sat beside every timed-out test and read as the cause of
+  // the timeout. Every `events.on` made through this client is tied to one
+  // signal that stop() aborts first, so the stream closes as intended and a
+  // reset printed while the host still runs is a real one.
+  const streams = new AbortController()
+  const rpc = client.rpc
+  ;(client as any).rpc = Object.assign((definition: unknown) => {
+    const surface = (rpc as any)(definition)
+    const on = surface.events.on
+    surface.events.on = (name: string, handler: unknown, options?: { signal?: AbortSignal }) =>
+      on(name, handler, { ...options, signal: options?.signal ? AbortSignal.any([options.signal, streams.signal]) : streams.signal })
+    return surface
+  }, rpc)
+
   return {
     root,
     project,
@@ -222,6 +238,7 @@ export async function startHost(options: HostOptions) {
       return readFile(join(project, rel), "utf8")
     },
     async stop(keep = !!process.env.KEEP_HOST) {
+      streams.abort()
       child.kill("SIGTERM")
       await Promise.race([child.exited, Bun.sleep(5000)])
       fixture.stop()
