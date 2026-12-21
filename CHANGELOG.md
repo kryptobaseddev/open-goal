@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.13.1 — 2026-12-21
+
+Field breakfixes from axiom-instrument-studio (run 19eca1779001).
+
+- **Recovery inventory is live-first and bounded (T191).** `goal_inventory` lists live goals first and collapses terminal goals to a count. Both lists are paged and capped, so a cold recovery no longer returns 1,091 lines for one goal.
+- **A flagged goal still records progress (T193).** `goal_progress` is accepted in `needs_review` and changes nothing but the progress note. Every other worker tool still refuses there.
+- **The owner can bless a protected path at a commit (T193).** `/goal bless [<slug>] <path> [<commit>]` (default HEAD) accepts one protected path exactly as it is in that commit. Verification exempts the path only while its working-copy blob equals the blessed blob, so a later edit is caught again. The receipt journals the path, commit, blob, run and lock. It is owner-only: no worker tool can reach it.
+- **Owner commands find their goal (T194).** With no run bound to the session, `/goal rebase`, `approve`, `reject`, `resume` and the other owner commands resolve their target in this order:
+  1. the goal you name;
+  2. the single goal this session launched or is being asked about that waits on you;
+  3. the project's only live goal.
+  Otherwise the refusal lists just those candidates, each with its exact command. `/goal rebase <slug> [<commit>]` no longer reads the slug as a commit, and the advice for verdicts is criterion-first (`/goal approve <C#> <slug>`).
+
 ## 0.13.0 — 2026-11-02
 
 - **An owner-only mid-run baseline rebase (T183).** `/goal rebase [<commit>]` (default HEAD) moves the run's verification baseline to a named commit and journals one `baseline-rebase` receipt with the old and new commit. A legitimate merged change to a protected oracle no longer forces a contract amendment; a worker tool call is refused outright (it could otherwise launder an INTEGRITY failure), a verifying run refuses, and a protected edit made after the new baseline is still caught. `goal.yaml`, its lock and the protect list are unchanged.
