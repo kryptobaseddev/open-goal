@@ -6,6 +6,8 @@ import { parseContract } from "../../src/contract/parse"
 import { initialRun } from "../../src/engine/state"
 import { verifyClaim } from "../../src/verify/pipeline"
 
+const PKG = join(import.meta.dir, "../..")
+
 // The environment is context, not a criterion. A verdict must say when the
 // package version, HEAD or the release tag moved since the last verdict, so a
 // "pass" stamped on an older tree is never silently carried forward.
@@ -23,10 +25,10 @@ describe("environment snapshot", () => {
       "rev-parse --verify v": { status: 0, stdout: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n" },
       "merge-base --is-ancestor": { status: 0, stdout: "" },
     })
-    const snap = captureEnvironment(process.cwd(), 1000, git as never)
+    const snap = captureEnvironment(PKG, 1000, git as never)
     expect(snap.at).toBe(1000)
     // Derive the expected version: the release job runs this file on the tag it is publishing.
-    const expected = JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf8")).version
+    const expected = JSON.parse(readFileSync(join(PKG, "package.json"), "utf8")).version
     expect(snap.packageVersion).toBe(expected)
     expect(snap.head).toBe("a".repeat(40))
     expect(snap.tagCommit).toBe("b".repeat(40))
@@ -85,7 +87,7 @@ criteria:
   const state = initialRun(parsed.contract!, { sessionID: "sess1", runId: "run1", lock: parsed.lock })
   state.lock = parsed.lock
   const outcome = await verifyClaim(parsed.contract!, state, {
-    root: process.cwd(),
+    root: PKG,
     contractText: text,
     environment: ["ENVIRONMENT changed since the last verdict: package.json 0.12.1 → 0.12.2"],
     shell: (() => ({ exit: 0, stdout: "", stderr: "", timedOut: false, ms: 1 })) as never,

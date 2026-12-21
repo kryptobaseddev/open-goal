@@ -105,7 +105,7 @@ criteria:
     st.criteria.C1 = { status: "pass", by: "human", rejections: 0 }
     const calls: string[] = []
     const outcome = await verifyClaim(parsed.contract, st, {
-      root: process.cwd(),
+      root: join(import.meta.dir, "../.."),
       contractText: base,
       verifier: async (input) => {
         calls.push(...input.criteria.map((c) => c.id))

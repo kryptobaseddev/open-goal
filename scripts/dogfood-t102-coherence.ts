@@ -18,7 +18,7 @@ const argOf = (name: string, fallback: string) => {
   return i === -1 ? fallback : (argv[i + 1] ?? fallback)
 }
 const task = argOf("--slug", "T102")
-const root = process.cwd()
+const root = join(import.meta.dir, "..") // the package dir, wherever the git root is
 const version = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version as string
 const revision = Bun.spawnSync(["git", "rev-parse", `v${version}^{commit}`], { cwd: root, stdout: "pipe" }).stdout.toString().trim()
 const exportFile = argOf("--export", join(root, exportPaths(version, revision).index))

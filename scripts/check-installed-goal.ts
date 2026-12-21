@@ -50,7 +50,10 @@ try {
   const projectRoot = (() => {
     try {
       const common = realpathSync(decode(git("rev-parse", "--path-format=absolute", "--git-common-dir")))
-      return basename(common) === ".git" ? dirname(common) : root
+      // The package may sit below the git root (a monorepo subdirectory): keep
+      // the cwd's offset from the top level inside the main checkout too.
+      const prefix = decode(git("rev-parse", "--show-prefix"))
+      return basename(common) === ".git" ? join(dirname(common), prefix) : root
     } catch {
       return root
     }
@@ -83,7 +86,7 @@ try {
   const actual: RuntimeProvenance = JSON.parse(readFileSync(proof, "utf8"))
   if (!ancestors().has(actual.serverPID)) throw new Error(`Provenance server PID ${actual.serverPID} is not this check's serving ancestor`)
   const names = decode(git("ls-tree", "-r", "--name-only", revision)).split("\n").filter(isArtifactPath)
-  const artifacts = Object.fromEntries(names.map((path) => [path, hashArtifact(git("show", `${revision}:${path}`))]))
+  const artifacts = Object.fromEntries(names.map((path) => [path, hashArtifact(git("show", `${revision}:./${path}`))]))
   const errors = artifactDiscrepancies(actual, {
     revision, artifacts, sessionID, runId: state.runId, lock: state.lock,
     serverPID: context?.serverPID ?? actual.serverPID, minVersion,

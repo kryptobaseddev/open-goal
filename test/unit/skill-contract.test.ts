@@ -8,7 +8,7 @@ import { join } from "node:path"
 // contract instead of trusting the prose: portable frontmatter fields, a
 // store-neutral description, and every declared tool actually registered.
 
-const root = process.cwd()
+const root = join(import.meta.dir, "../..") // the package dir, wherever the git root is
 const text = readFileSync(join(root, "skills/write-goal/SKILL.md"), "utf8")
 const front = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(text)
 const yaml = (globalThis as any).Bun?.YAML

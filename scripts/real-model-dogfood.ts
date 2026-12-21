@@ -49,7 +49,7 @@ if (argv.includes("--list")) {
   process.exit(0)
 }
 
-const root = process.cwd()
+const root = join(import.meta.dir, "..") // the package dir, wherever the git root is
 const sh = (args: string[], cwd = root) => {
   const r = Bun.spawnSync(args, { cwd, stdout: "pipe", stderr: "pipe" })
   if (r.exitCode) throw Error(`${args.join(" ")} failed: ${r.stderr.toString().slice(0, 300)}`)
@@ -62,7 +62,7 @@ const ref = `v${version}`
 const revision = sh(["git", "rev-parse", `${ref}^{commit}`])
 const artifactFiles = sh(["git", "ls-tree", "-r", "--name-only", revision]).split("\n").filter(isArtifactPath)
 const artifacts = Object.fromEntries(
-  artifactFiles.map((f) => [f, new Bun.CryptoHasher("sha256").update(Bun.spawnSync(["git", "show", `${revision}:${f}`], { cwd: root, stdout: "pipe" }).stdout).digest("hex")]),
+  artifactFiles.map((f) => [f, new Bun.CryptoHasher("sha256").update(Bun.spawnSync(["git", "show", `${revision}:./${f}`], { cwd: root, stdout: "pipe" }).stdout).digest("hex")]),
 )
 const release: ReleaseIdentity = { version, ref, sha: revision, artifacts }
 

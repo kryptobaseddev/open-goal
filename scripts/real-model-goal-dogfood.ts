@@ -45,7 +45,7 @@ const rpc: any = (client as any).rpc(GoalRpc)
 const ref = `v${JSON.parse(await readFile(join(import.meta.dir, "../package.json"), "utf8")).version}`
 const revision = git(join(import.meta.dir, ".."), "rev-parse", `${ref}^{commit}`)
 const files = git(join(import.meta.dir, ".."), "ls-tree", "-r", "--name-only", revision).split("\n").filter(isArtifactPath)
-const artifacts = Object.fromEntries(files.map((f) => [f, hashArtifact(Bun.spawnSync(["git", "show", `${revision}:${f}`], { cwd: join(import.meta.dir, ".."), stdout: "pipe" }).stdout)]))
+const artifacts = Object.fromEntries(files.map((f) => [f, hashArtifact(Bun.spawnSync(["git", "show", `${revision}:./${f}`], { cwd: join(import.meta.dir, ".."), stdout: "pipe" }).stdout)]))
 const prior = resumeRoot ? JSON.parse(await readFile(join(evidence, "context.json"), "utf8")) : undefined
 if (prior && (prior.serverPID !== info.pid || prior.location.directory !== root || prior.revision !== revision)) throw Error("Retry cannot bind a different host/location/release")
 const author: any = prior ? await client.session.get({ sessionID: prior.authorID } as any)

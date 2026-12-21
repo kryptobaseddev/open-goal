@@ -32,6 +32,8 @@ jobs:
       - run: bun test test/unit --timeout 120000
       # The scripted-harness host test needs no OpenCode; it drives the bin under Bun and plain Node.
       - run: bun test test/host/tick-scripted-harness.test.ts --timeout 120000
+      # T209: the same gates with the package as packages/goal of another git repo (the monorepo subtree layout).
+      - run: bun scripts/check-subdir.ts
       - name: Packed bin runs on plain Node without Bun
         run: |
           set -euo pipefail

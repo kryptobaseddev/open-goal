@@ -49,7 +49,7 @@ const requireClean = flag("--require-clean")
 if (!Number.isInteger(runs) || runs < 1) throw new Error("--runs must be a positive integer")
 if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 16) throw new Error("--concurrency must be 1..16 (bun --parallel worker processes)")
 
-const root = process.cwd()
+const root = join(import.meta.dir, "..") // the package dir, wherever the git root is
 const flakeDir = join(root, ".tmp", "verification", "flake")
 // Every run gets its own stamp directory: a later stress run must never
 // overwrite the artifacts that document an earlier failure.

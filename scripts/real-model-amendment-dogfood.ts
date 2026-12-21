@@ -47,7 +47,7 @@ function git(...args: string[]) {
 }
 const ref = `v${JSON.parse(await readFile(join(import.meta.dir, "../package.json"), "utf8")).version}`
 const revision = git("rev-parse", `${ref}^{commit}`)
-const artifacts = Object.fromEntries(git("ls-tree", "-r", "--name-only", revision).split("\n").filter(isArtifactPath).map((path) => [path, hashArtifact(Bun.spawnSync(["git", "show", `${revision}:${path}`], { cwd: join(import.meta.dir, ".."), stdout: "pipe" }).stdout)]))
+const artifacts = Object.fromEntries(git("ls-tree", "-r", "--name-only", revision).split("\n").filter(isArtifactPath).map((path) => [path, hashArtifact(Bun.spawnSync(["git", "show", `${revision}:./${path}`], { cwd: join(import.meta.dir, ".."), stdout: "pipe" }).stdout)]))
 const provenance = await rpc.provenance({ sessionID }, { location })
 const discrepancies = artifactDiscrepancies(provenance, { revision, artifacts, serverPID: info.pid, location: root, minVersion: "0.3.10" })
 if (discrepancies.length) throw Error(discrepancies.join("\n"))
