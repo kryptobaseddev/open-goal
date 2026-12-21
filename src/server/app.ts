@@ -4815,7 +4815,7 @@ export class GoalApp {
       }),
       tool(
         "progress",
-        "Record progress only on the active goal in this session. Check goal_status after interruption/reload; stopped or terminal goals return recorded:false with their exact status and no mutation. Do not retry a stopped goal or infer resume permission. Keep note and next within 400 characters each; plan progress is not host-proven criteria.",
+        "Record progress only on the active goal in this session. Check goal_status after interruption/reload; a goal waiting for the owner's review (needs_review, for example after goal_flag) still records progress notes without changing its status; other stopped or terminal goals return recorded:false with their exact status and no mutation. Do not retry a stopped goal or infer resume permission. Keep note and next within 400 characters each; plan progress is not host-proven criteria.",
         {
           properties: {
             step: { type: "string", description: "Plan step id, e.g. S2" },
