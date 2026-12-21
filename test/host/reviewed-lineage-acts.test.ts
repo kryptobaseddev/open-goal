@@ -13,9 +13,10 @@ import { until } from "./harness"
 // (owner decision, T197). GitHub is a local bare repository behind a
 // url.insteadOf in a test-only global git config; gh and cleo are fixture
 // scripts on PATH answering from files the test writes. A gh failure is
-// unknown, and refused.
+// unknown, and refused. Round 4 (owner decision): a delegated rebase takes the
+// same GitHub proof, and nothing else.
 
-const CHILD = (oracle = "oracle.txt") => `schema: goal/v1
+const CHILD = (oracle = "oracle.txt", delegate = "") => `schema: goal/v1
 id: child
 title: Child goal whose lead accepts reviewed oracle changes
 intent: {verbatim: the lead accepts an oracle change that was reviewed on GitHub}
@@ -29,7 +30,7 @@ criteria:
     statement: one.txt exists
     check: {kind: file, path: one.txt}
 protect: ["${oracle}"]
-verification: {mode: host, max_rejections: 1}
+${delegate ? `autonomy: {delegate: ${delegate}}\n` : ""}verification: {mode: host, max_rejections: 1}
 `
 
 const GH = `#!/bin/sh
@@ -59,7 +60,7 @@ type Host = Awaited<ReturnType<typeof goalHost>>
 const find = (host: Host, pick: (e: any) => boolean) => until(async () => (await ledger(host, "child")).find(pick), 60000)
   .catch(async (error) => { throw new Error(`${error}; ledger tail: ${JSON.stringify((await ledger(host, "child")).slice(-6)).slice(-2500)}`) })
 
-async function reviewed(oracle = "oracle.txt") {
+async function reviewed(oracle = "oracle.txt", delegate = "") {
   const remote = mkdtempSync(join(tmpdir(), "ocg-remote-"))
   const bare = join(remote, "widgets.git")
   Bun.spawnSync(["git", "init", "--bare", "-q", "-b", "main", bare])
@@ -77,7 +78,7 @@ async function reviewed(oracle = "oracle.txt") {
     if (turn.trigger.includes("SHELL_NOW") && turn.results === 0) return { toolCalls: [{ name: "shell", args: { command: io.cmd } }] }
     return { text: "Nothing else to do." }
   })
-  const host = await goalHost(worker, { ".opencode/goals/child/goal.yaml": CHILD(oracle), "one.txt": "one\n", [oracle]: "v1\n", ".bin/gh": GH, ".bin/cleo": CLEO },
+  const host = await goalHost(worker, { ".opencode/goals/child/goal.yaml": CHILD(oracle, delegate), "one.txt": "one\n", [oracle]: "v1\n", ".bin/gh": GH, ".bin/cleo": CLEO },
     { env: { PATH: `.bin:${process.env.PATH}`, GIT_CONFIG_GLOBAL: config }, executable: [".bin/gh", ".bin/cleo"] })
   // The run records its origin when it starts; only that repository can prove a commit.
   git(host.project, "remote", "add", "origin", "https://github.com/acme/widgets.git")
@@ -92,17 +93,20 @@ async function reviewed(oracle = "oracle.txt") {
   return {
     host, lead, started, remote, bin,
     head: () => git(host.project, "rev-parse", "HEAD"),
-    /** The lead commits a protected change, and it lands on GitHub's main through PR #7. */
-    landReviewed: async (trailer = "") => {
+    /** The lead commits a protected change; GitHub's main holds only the baseline. */
+    commitOracle: async (trailer = "") => {
       io.cmd = `printf 'v2 reviewed\\n' > '${oracle}' && ${G} commit -qam "oracle fix"${trailer ? ` -m '${trailer}'` : ""}`
       const trigger = `SHELL_NOW ${++n}`
       await host.client.session.prompt({ sessionID: lead, text: trigger } as any)
       await until(() => host.fixture.requests.some((r) => JSON.stringify(r.messages).includes(trigger) && turnOf(r).results > 0) || undefined, 60000)
-      const sha = git(host.project, "rev-parse", "HEAD")
+      Bun.spawnSync(["git", "push", "-q", bare, `${started.base.commit}:refs/heads/main`], { cwd: host.project, env })
+      return git(host.project, "rev-parse", "HEAD")
+    },
+    /** That commit lands on GitHub's main through PR #7. */
+    publish: (sha: string) => {
       Bun.spawnSync(["git", "push", "-q", bare, `${sha}:refs/heads/main`], { cwd: host.project, env })
       bin(`pulls-${sha}.json`, [{ number: 7, merged_at: "2026-12-21T00:00:00Z", base: { ref: "main" }, body: "Fix the oracle\n\nCloses: T900 AC1" }])
       bin("check.json", { success: true, data: { prNumber: 7, ready: true, checks: [{ taskId: "T900", headSha: "h7", met: ["AC1"], gaps: [] }] } })
-      return sha
     },
     verdicts: (reviewers: Array<{ sessionId: string; agentId?: string }>) =>
       bin("log.json", { success: true, data: { entries: reviewers.map((reviewer) => ({ operation: "review.verdict", taskId: "T900", details: { prNumber: 7, verdict: "met", headSha: "h7", ac: "AC1", reviewer } })) } }),
@@ -122,7 +126,8 @@ describe("lineage acts over a reviewed protected change (T216)", () => {
   test("AC1: the parent blesses and rebases when the commit is on main through a PR with an outside cleo verdict", async () => {
     const c = await reviewed()
     try {
-      const sha = await c.landReviewed()
+      const sha = await c.commitOracle()
+      c.publish(sha)
       c.verdicts([{ sessionId: "ses_20261221_reviewer", agentId: "independent-reviewer" }])
       await c.act("bless", { arg: `oracle.txt ${sha}` })
       const blessed = await find(c.host, (e) => e.type === "protected-bless")
@@ -143,7 +148,8 @@ describe("lineage acts over a reviewed protected change (T216)", () => {
   test("AC2: without an outside verdict the lineage act is refused, naming the missing review; gh down is refused", async () => {
     const c = await reviewed()
     try {
-      const sha = await c.landReviewed("Cleo-Agent: lead-agent")
+      const sha = await c.commitOracle("Cleo-Agent: lead-agent")
+      c.publish(sha)
       const refusals = () => ledger(c.host, "child").then((l) => l.filter((e) => e.type === "lineage-refused" && e.actorSessionID === c.lead))
       // A verdict from the lineage's own CLEO identity (the commit's trailer) does not count.
       c.verdicts([{ sessionId: "ses_20261221_lead", agentId: "lead-agent" }])
@@ -174,7 +180,8 @@ describe("lineage acts over a reviewed protected change (T216)", () => {
     const oracle = "orácle-ü.txt"
     const c = await reviewed(oracle)
     try {
-      const sha = await c.landReviewed()
+      const sha = await c.commitOracle()
+      c.publish(sha)
       c.verdicts([])
       const told = await c.act("bless", { arg: `${oracle} ${sha}` })
       expect(told).toContain(`the review is missing for ${sha.slice(0, 12)}`)
@@ -182,6 +189,47 @@ describe("lineage acts over a reviewed protected change (T216)", () => {
       c.verdicts([{ sessionId: "ses_20261221_reviewer", agentId: "independent-reviewer" }])
       await c.act("bless", { arg: `${oracle} ${sha}` })
       expect(await find(c.host, (e) => e.type === "protected-bless")).toMatchObject({ path: oracle, commit: sha })
+    } finally {
+      await c.stop()
+    }
+  }, 300000)
+
+  test("round 4: a delegated rebase over an unmerged protected commit is refused, naming the missing review; a gh failure is refused", async () => {
+    const c = await reviewed("oracle.txt", "[rebase]")
+    try {
+      const sha = await c.commitOracle()
+      c.verdicts([{ sessionId: "ses_20261221_reviewer", agentId: "independent-reviewer" }])
+      const told = await c.act("rebase", { commit: sha })
+      expect(told).toContain(`the review is missing for ${sha.slice(0, 12)} (it is not on acme/widgets's default branch main)`)
+      const refused = await find(c.host, (e) => e.type === "lineage-refused" && e.action === "rebase" && e.actorSessionID === c.lead)
+      expect(refused).toMatchObject({ standing: "parent", delegation: { class: "rebase", entry: "autonomy.delegate", refused: true } })
+
+      // Merged and reviewed, but gh cannot answer: unknown, refused.
+      c.publish(sha)
+      c.bin("gh-down", "")
+      expect(await c.act("rebase", { commit: sha })).toContain("unknown: gh could not read")
+      expect((await ledger(c.host, "child")).filter((e) => e.type === "baseline-rebase")).toEqual([])
+      expect((await run(c.host, "child")).base.commit).toBe(c.started.base.commit)
+    } finally {
+      await c.stop()
+    }
+  }, 300000)
+
+  test("round 4: a delegated rebase over a merged, outside-reviewed protected change runs, journaled; a rewind is refused", async () => {
+    const c = await reviewed("oracle.txt", "[rebase]")
+    try {
+      const sha = await c.commitOracle()
+      c.publish(sha)
+      c.verdicts([{ sessionId: "ses_20261221_reviewer", agentId: "independent-reviewer" }])
+      await c.act("rebase", { commit: sha })
+      expect(await find(c.host, (e) => e.type === "baseline-rebase")).toMatchObject({ by: "delegate", from: c.started.base.commit, to: sha })
+      const act = await find(c.host, (e) => e.type === "parent-act" && e.action === "rebase" && e.ok === true)
+      expect(act).toMatchObject({ standing: "parent", delegation: { class: "rebase", entry: "autonomy.delegate", to: sha } })
+      expect(act.delegation.commits).toEqual([expect.objectContaining({ sha, verdict: "outside", pr: 7 })])
+      expect((await run(c.host, "child")).base.commit).toBe(sha)
+      // Back to an ancestor of the new baseline: not a descendant, so the range is unknown, and refused.
+      expect(await c.act("rebase", { commit: c.started.base.commit })).toContain("does not descend from the baseline")
+      expect((await run(c.host, "child")).base.commit).toBe(sha)
     } finally {
       await c.stop()
     }

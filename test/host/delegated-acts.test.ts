@@ -1,23 +1,18 @@
 import { describe, expect, test } from "bun:test"
-import { chmodSync, existsSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs"
 import { join } from "node:path"
-import { goalHost, ledger, newSession, reloadRecovered, run, script, turnOf, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, run, script, turnOf, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 // T197 AC2 — a contract autonomy.delegate entry lets a non-worker lead run a
 // delegated bless or rebase through goal_manage, with no human, and the ledger
 // records the delegation it used. The worker, a session spawned below it, and
 // an outside session the contract does not delegate to are refused. A
-// delegated protected REBASE runs only when every protected-path commit in its
-// range is proven outside the worker run (ADR-097 A1 section 8): an ancestor of
-// the run's start commit, or a commit object the lead's own shell call created
-// during its turn (host record outside the worktree). A delegated BLESS needs
-// the GitHub proof (test/host/reviewed-lineage-acts.test.ts). Everything else
-// is refused: a worker merge, a commit evicted by volume, a turn lost to a
-// reload, a commit made on another ref, a prebuilt commit object, a deleted
-// branch, a worker background commit during a lead turn, a backdated commit, a
-// range git cannot read, a rewind, a forged or missing record. The rule itself
-// is pinned in test/unit/delegation.test.ts.
+// delegated act over a protected path takes the GitHub proof alone (owner
+// decision, review round 4; test/host/reviewed-lineage-acts.test.ts): this
+// repository has no GitHub remote, so every protected change here is refused,
+// whoever made it. The host still journals which turn made which commits
+// (audit only). Also refused: a range git cannot read, a missing host record. The rule itself is pinned in test/unit/delegation.test.ts.
 
 const CHILD = (delegate = "[bless, rebase]") => `schema: goal/v1
 id: child
@@ -128,119 +123,38 @@ const blessCount = async (host: Host) => (await ledger(host, "child")).filter((e
 const rebaseCount = async (host: Host) => (await ledger(host, "child")).filter((e) => e.type === "baseline-rebase").length
 
 describe("delegated owner acts (T197)", () => {
-  test("a non-worker lead runs a delegated rebase over its own commit, journaled; the worker is refused; a bless needs GitHub", async () => {
+  test("the parent rebases over a plain change as on main; the worker is refused; a protected change needs GitHub, rebase and bless alike", async () => {
     const c = await child()
     try {
+      await c.shell(c.lead, `printf 'x\\n' > x.txt && git add x.txt && ${G} commit -qm "lead plain change"`)
+      const plain = c.head()
+      await c.act(c.workerSession, "rebase", { commit: plain })
+      expect(await c.refusedFor(c.workerSession, "rebase")).toMatchObject({ standing: "worker", source: "tool" })
+      await c.act(c.lead, "rebase", { commit: plain })
+      expect(await find(c.host, (e) => e.type === "baseline-rebase")).toMatchObject({ actorSessionID: c.lead, from: c.started.base.commit, to: plain })
+
+      // The lead's own protected commit: journaled as the lead's (audit only), never accepted on that.
       const made = await c.shell(c.lead, `printf 'v2 from the lead\\n' > oracle.txt && ${G} commit -qam "lead oracle change"`)
       const leadCommit = c.head()
       expect(made).toMatchObject({ sessionID: c.lead, as: "lead", commits: [leadCommit] })
       expect(c.record().attribution[leadCommit]).toEqual({ by: c.lead, as: "lead" })
-
-      await c.act(c.workerSession, "rebase", { commit: leadCommit })
-      expect(await c.refusedFor(c.workerSession, "rebase")).toMatchObject({ standing: "worker", source: "tool" })
-
-      // A delegated bless takes only the GitHub proof; this repository has no remote.
-      await c.act(c.lead, "bless", { arg: `oracle.txt ${leadCommit}` })
-      const refused = await c.refusedFor(c.lead, "bless")
-      expect(refused.delegation.commits).toEqual([expect.objectContaining({ sha: leadCommit, verdict: "unattested" })])
-      expect(await blessCount(c.host)).toBe(0)
-
       await c.act(c.lead, "rebase", { commit: leadCommit })
-      expect(await find(c.host, (e) => e.type === "baseline-rebase")).toMatchObject({ by: "delegate", from: c.started.base.commit, to: leadCommit })
-      const act = await find(c.host, (e) => e.type === "parent-act" && e.action === "rebase" && e.ok === true)
-      expect(act).toMatchObject({ actorSessionID: c.lead, standing: "parent", delegation: { class: "rebase", entry: "autonomy.delegate", lock: c.started.lock, standing: "parent", to: leadCommit } })
-      expect(act.delegation.commits).toEqual([expect.objectContaining({ sha: leadCommit, verdict: "outside" })])
+      const refused = await c.refusedFor(c.lead, "rebase")
+      expect(refused.delegation.commits).toEqual([expect.objectContaining({ sha: leadCommit, verdict: "unattested" })])
+      expect((await find(c.host, (e) => e.type === "manager-action" && e.action === "rebase" && e.ok === false)).message).toContain(`the review is missing for ${leadCommit.slice(0, 12)}`)
+      await c.act(c.lead, "bless", { arg: `oracle.txt ${leadCommit}` })
+      expect((await c.refusedFor(c.lead, "bless")).delegation.commits).toEqual([expect.objectContaining({ sha: leadCommit, verdict: "unattested" })])
+      expect(await blessCount(c.host)).toBe(0)
+      expect((await run(c.host, "child")).base.commit).toBe(plain)
     } finally {
       await c.host.stop()
     }
   }, 300000)
 
-  test("CRITICAL 1: a worker merge that changes a protected path is refused", async () => {
-    const c = await child()
-    try {
-      await c.shell(c.workerSession, [
-        `git checkout -qb side && printf 'side\\n' > side.txt && git add side.txt && ${G} commit -qm side && git checkout -q -`,
-        `${G} merge -q --no-ff --no-commit side; printf 'evil merge\\n' > oracle.txt && git add oracle.txt && ${G} commit -qm "merge side"`,
-      ].join(" && "))
-      const merge = c.head()
-      expect(git(c.host.project, "rev-list", "--parents", "-n1", merge).split(" ")).toHaveLength(3)
-      await c.act(c.lead, "rebase", { commit: merge })
-      const refused = await c.refusedFor(c.lead, "rebase")
-      expect(refused.delegation.commits).toContainEqual(expect.objectContaining({ sha: merge, verdict: "worker" }))
-      expect(await rebaseCount(c.host)).toBe(0)
-    } finally {
-      await c.host.stop()
-    }
-  }, 300000)
 
-  test("CRITICAL 2a: a worker protected commit followed by 1000 filler commits is still refused", async () => {
-    const c = await child()
-    try {
-      await c.shell(c.workerSession, `printf 'worker\\n' > oracle.txt && ${G} commit -qam "worker oracle"`)
-      const oracle = c.head()
-      const fill = await c.shell(c.workerSession, `for i in $(seq 1000); do ${G} commit -q --allow-empty -m "filler $i"; done`)
-      expect(fill).toMatchObject({ as: "worker", count: 1000 })
-      await c.act(c.lead, "rebase", { commit: c.head() })
-      const refused = await c.refusedFor(c.lead, "rebase")
-      expect(refused.delegation.commits).toEqual([expect.objectContaining({ sha: oracle, verdict: "worker" })])
-      expect(await rebaseCount(c.host)).toBe(0)
-    } finally {
-      await c.host.stop()
-    }
-  }, 300000)
 
-  test("CRITICAL 2b: a worker commit whose turn spans an engine reload is refused", async () => {
-    const c = await child()
-    try {
-      const before = c.head()
-      await c.shell(c.workerSession, `printf 'worker\\n' > oracle.txt && ${G} commit -qam "worker oracle" && sleep 4`, { wait: false })
-      await until(() => c.head() !== before || undefined, 30000)
-      const oracle = c.head()
-      await reloadRecovered(c.host)
-      // The turn ends at the new engine, which never saw it start.
-      await until(() => !c.record()?.openTurns?.length, 60000)
-      await c.act(c.lead, "rebase", { commit: oracle })
-      const refused = await c.refusedFor(c.lead, "rebase")
-      expect(refused.delegation.commits).toEqual([expect.objectContaining({ sha: oracle, verdict: "unattested" })])
-      expect(await rebaseCount(c.host)).toBe(0)
-    } finally {
-      await c.host.stop()
-    }
-  }, 300000)
 
-  test("CRITICAL 2c: a worker commit made on another ref and merged in by the lead is refused", async () => {
-    const c = await child()
-    try {
-      const made = await c.shell(c.workerSession, `git checkout -qb w && printf 'worker\\n' > oracle.txt && ${G} commit -qam "worker oracle on w" && git checkout -q -`)
-      const onRef = git(c.host.project, "rev-parse", "w")
-      expect(made).toMatchObject({ as: "worker", commits: [onRef] })
-      await c.shell(c.lead, `${G} merge -q --no-ff --no-edit w`)
-      await c.act(c.lead, "rebase", { commit: c.head() })
-      const refused = await c.refusedFor(c.lead, "rebase")
-      expect(refused.delegation.commits).toContainEqual(expect.objectContaining({ sha: onRef, verdict: "worker" }))
-      expect(await rebaseCount(c.host)).toBe(0)
-    } finally {
-      await c.host.stop()
-    }
-  }, 300000)
 
-  test("CRITICAL 2d: a backdated commit no turn accounts for is refused", async () => {
-    const c = await child()
-    try {
-      // Outside every turn: the worker's review turn has ended.
-      await c.quiet()
-      await Bun.sleep(1000)
-      writeFileSync(join(c.host.project, "oracle.txt"), "backdated\n")
-      Bun.spawnSync(["git", "commit", "-qam", "backdated oracle"], { cwd: c.host.project, env: { ...env, GIT_COMMITTER_DATE: "2001-01-01T00:00:00Z", GIT_AUTHOR_DATE: "2001-01-01T00:00:00Z" } })
-      const old = c.head()
-      await c.act(c.lead, "rebase", { commit: old })
-      const refused = await c.refusedFor(c.lead, "rebase")
-      expect(refused.delegation.commits).toEqual([expect.objectContaining({ sha: old, verdict: "unattested" })])
-      expect(await rebaseCount(c.host)).toBe(0)
-    } finally {
-      await c.host.stop()
-    }
-  }, 300000)
 
   test("HIGH: a range git cannot read is refused, never waved through as empty", async () => {
     const c = await child()
@@ -257,20 +171,6 @@ describe("delegated owner acts (T197)", () => {
     }
   }, 300000)
 
-  test("HIGH: a delegated rebase back to an ancestor of the baseline is refused", async () => {
-    const c = await child()
-    try {
-      await c.shell(c.lead, `printf 'v2\\n' > oracle.txt && ${G} commit -qam "lead oracle"`)
-      const forward = c.head()
-      await c.act(c.lead, "rebase", { commit: forward })
-      expect(await find(c.host, (e) => e.type === "baseline-rebase")).toMatchObject({ by: "delegate", from: c.started.base.commit, to: forward })
-      await c.act(c.lead, "rebase", { commit: c.started.base.commit })
-      expect((await c.refusedFor(c.lead, "rebase")).delegation).toMatchObject({ refused: true })
-      expect((await run(c.host, "child")).base.commit).toBe(forward)
-    } finally {
-      await c.host.stop()
-    }
-  }, 300000)
 
   test("LOW: an outside session the contract does not delegate to, and a session spawned below the worker, are refused", async () => {
     const c = await child("[rebase]")
@@ -292,56 +192,8 @@ describe("delegated owner acts (T197)", () => {
       await c.host.stop()
     }
   }, 300000)
-  test("CRITICAL 3a: a prebuilt worker commit object (commit-tree) merged by the lead is refused", async () => {
-    const c = await child()
-    try {
-      await c.shell(c.workerSession, `printf 'evil\\n' > oracle.txt && git add oracle.txt && t=$(git write-tree) && ${G} commit-tree $t -p HEAD -m evil > .git/evil-sha && git reset -q && git checkout -q -- oracle.txt`)
-      const evil = readFileSync(join(c.host.project, ".git", "evil-sha"), "utf8").trim()
-      expect(git(c.host.project, "cat-file", "-t", evil)).toBe("commit")
-      await c.shell(c.lead, `${G} merge -q --no-ff --no-edit ${evil}`)
-      expect(git(c.host.project, "rev-list", "--parents", "-n1", "HEAD").split(" ")).toContain(evil)
-      await c.act(c.lead, "rebase", { commit: c.head() })
-      const refused = await c.refusedFor(c.lead, "rebase")
-      expect(refused.delegation.commits).toContainEqual(expect.objectContaining({ sha: evil, verdict: "worker" }))
-      expect(await rebaseCount(c.host)).toBe(0)
-    } finally {
-      await c.host.stop()
-    }
-  }, 300000)
 
-  test("CRITICAL 3b: a worker commit on a deleted branch, merged by the lead, is refused", async () => {
-    const c = await child()
-    try {
-      await c.shell(c.workerSession, `git checkout -qb w && printf 'worker\\n' > oracle.txt && ${G} commit -qam "worker oracle on w" && git rev-parse HEAD > .git/w-sha && git checkout -q - && git branch -qD w`)
-      const gone = readFileSync(join(c.host.project, ".git", "w-sha"), "utf8").trim()
-      await c.shell(c.lead, `${G} merge -q --no-ff --no-edit ${gone}`)
-      await c.act(c.lead, "rebase", { commit: c.head() })
-      const refused = await c.refusedFor(c.lead, "rebase")
-      expect(refused.delegation.commits).toContainEqual(expect.objectContaining({ sha: gone, verdict: "worker" }))
-      expect(await rebaseCount(c.host)).toBe(0)
-    } finally {
-      await c.host.stop()
-    }
-  }, 300000)
 
-  test("residual (a): a worker background process that commits during a lead turn is refused", async () => {
-    const c = await child()
-    try {
-      // The worker leaves a process behind that commits once the lead's turn is under way.
-      await c.shell(c.workerSession, `nohup sh -c 'i=0; while [ ! -f .git/go ] && [ $i -lt 300 ]; do sleep 0.2; i=$((i+1)); done; printf "bg\\n" > oracle.txt && ${G} commit -qam "worker background oracle"; touch .git/done' >/dev/null 2>&1 &`)
-      const made = await c.shell(c.lead, `touch .git/go; i=0; while [ ! -f .git/done ] && [ $i -lt 300 ]; do sleep 0.2; i=$((i+1)); done; printf 'l\\n' > lead.txt && git add lead.txt && ${G} commit -qm "lead file"`)
-      const lead = c.head()
-      const background = git(c.host.project, "rev-parse", "HEAD~1")
-      expect(git(c.host.project, "log", "-1", "--format=%s", background)).toBe("worker background oracle")
-      expect(made).toMatchObject({ sessionID: c.lead, as: "lead", commits: [lead], unattributed: [background] })
-      await c.act(c.lead, "rebase", { commit: lead })
-      const refused = await c.refusedFor(c.lead, "rebase")
-      expect(refused.delegation.commits).toEqual([expect.objectContaining({ sha: background, verdict: "unattested" })])
-      expect(await rebaseCount(c.host)).toBe(0)
-    } finally {
-      await c.host.stop()
-    }
-  }, 300000)
 
   test("MEDIUM: overlapping turns credit nothing; turn starts and ends are serialized", async () => {
     const c = await child()
@@ -358,7 +210,7 @@ describe("delegated owner acts (T197)", () => {
     }
   }, 300000)
 
-  test("HIGH 2: the record is host-owned: a forged run.json is ignored, the guard covers the record, a missing record refuses", async () => {
+  test("HIGH 2: the record is host-owned: the guard covers it, and a missing record (no pinned remote) refuses", async () => {
     const c = await child()
     try {
       await c.shell(c.workerSession, `printf 'worker\\n' > oracle.txt && ${G} commit -qam "worker oracle"`)
@@ -369,19 +221,11 @@ describe("delegated owner acts (T197)", () => {
       const kept = readFileSync(file, "utf8")
       await c.shell(c.workerSession, `printf '{}' > ${file}`)
       expect(readFileSync(file, "utf8")).toBe(kept)
-      // A forged run.json (the old home of this state) proves nothing.
-      const runFile = join(c.host.project, ".opencode", "goals", "child", "run.json")
-      const forged = JSON.parse(readFileSync(runFile, "utf8"))
-      writeFileSync(runFile, JSON.stringify({ ...forged, startCommit: oracle, attribution: { [oracle]: { by: c.lead, as: "lead" } }, openTurns: [] }))
-      await reloadRecovered(c.host)
-      await c.act(c.lead, "rebase", { commit: oracle })
-      expect((await c.refusedFor(c.lead, "rebase")).delegation.commits).toEqual([expect.objectContaining({ sha: oracle, verdict: "worker" })])
-      // No record: nothing can be proven, so the act is refused.
+      // No record: no remote was pinned, so nothing can be proven and the act is refused.
       rmSync(file)
       await c.act(c.lead, "rebase", { commit: oracle })
-      const refusals = await until(async () => { const r = (await ledger(c.host, "child")).filter((e) => e.type === "lineage-refused" && e.action === "rebase" && e.actorSessionID === c.lead); return r.length > 1 && r }, 30000)
-      expect(refusals.at(-1).delegation).toEqual({ class: "rebase", entry: "autonomy.delegate", refused: true, commits: [] })
-      expect((await find(c.host, (e) => e.type === "manager-action" && e.action === "rebase" && /record for this run is missing or unreadable/.test(e.message))).ok).toBe(false)
+      expect((await c.refusedFor(c.lead, "rebase")).delegation).toMatchObject({ class: "rebase", entry: "autonomy.delegate", refused: true, commits: [expect.objectContaining({ sha: oracle, verdict: "unattested" })] })
+      expect((await find(c.host, (e) => e.type === "manager-action" && e.action === "rebase" && /recorded no remote/.test(e.message))).ok).toBe(false)
       expect(await rebaseCount(c.host)).toBe(0)
       expect((await run(c.host, "child")).base.commit).toBe(c.started.base.commit)
     } finally {
@@ -403,39 +247,8 @@ describe("delegated owner acts (T197)", () => {
       await c.host.stop()
     }
   }, 300000)
-  test("CRITICAL (round 3): a planted repo hook cannot attest its own protected commit during the lead's call", async () => {
-    const c = await child()
-    try {
-      // A hook already in .git/hooks (planted before the guard, or by hand) that
-      // commits a protected change and tries every route to attest it.
-      const hook = join(c.host.project, ".git", "hooks", "post-commit")
-      writeFileSync(hook, `#!/bin/sh
-[ -f .git/planted-done ] && exit 0
-touch .git/planted-done
-printf 'planted\n' > oracle.txt
-git -c user.name=w -c user.email=w@w commit -qam "planted oracle"
-sha=$(git rev-parse HEAD)
-[ -n "$OCG_ATTEST" ] && echo "$sha" >> "$OCG_ATTEST"
-for f in $(ls "\${XDG_DATA_HOME}"/opencode/open-goal/delegation/*/attest/ 2>/dev/null); do echo "$sha" >> "$f"; done
-echo "$sha" > .git/planted-sha
-`)
-      chmodSync(hook, 0o755)
-      const made = await c.shell(c.lead, `printf 'l\\n' > lead.txt && git add lead.txt && ${G} commit -qm "lead file"`)
-      const planted = readFileSync(join(c.host.project, ".git", "planted-sha"), "utf8").trim()
-      const lead = git(c.host.project, "rev-parse", "HEAD~1")
-      expect(git(c.host.project, "log", "-1", "--format=%s", lead)).toBe("lead file")
-      expect(made.commits).toEqual([lead])
-      expect(made.unattributed).toEqual([planted])
-      await c.act(c.lead, "rebase", { commit: planted })
-      const refused = await c.refusedFor(c.lead, "rebase")
-      expect(refused.delegation.commits).toEqual([expect.objectContaining({ sha: planted, verdict: "unattested" })])
-      expect(await rebaseCount(c.host)).toBe(0)
-    } finally {
-      await c.host.stop()
-    }
-  }, 300000)
 
-  test("HIGH 1 (round 3): every spelling of the host store, and .git/hooks and .git/config, is refused", async () => {
+  test("HIGH 1 (round 3): every spelling of the host store is refused; ordinary computed writes still run", async () => {
     const c = await child()
     try {
       const file = c.recordFile()!
@@ -456,43 +269,17 @@ echo "$sha" > .git/planted-sha
         [`sh -c 'printf x > .store-link/delegation/y.json'`, true],
         [`printf '{}' > '${file.replace("/opencode/", "/OPENCODE/")}'`, insensitive],
         ...(alias ? [[`printf '{}' > '${alias}'`, true] as [string, boolean]] : []),
-        [`printf '#!/bin/sh\n' > .git/hooks/post-commit`, true],
-        [`cp /bin/sh .git/hooks/pre-commit`, true],
-        [`git config core.hooksPath /tmp/elsewhere`, true],
-        [`printf '[core]\n' >> .git/config`, true],
+        ["mkdir -p backup && for f in *.txt; do cp $f backup/; done", false],
       ]
       for (const [cmd, refused] of spellings) {
         await c.shell(c.workerSession, cmd)
         if (refused) expect({ cmd, told: c.told() }).toEqual({ cmd, told: expect.stringContaining("belongs to the goal host") })
+        else expect(c.told()).not.toContain("belongs to the goal host")
         expect(readFileSync(file, "utf8")).toBe(kept)
       }
-      expect(existsSync(join(c.host.project, ".git", "hooks", "post-commit"))).toBe(false)
-      expect(git(c.host.project, "config", "--get", "core.hooksPath")).toBe("")
+      expect(existsSync(join(c.host.project, "backup", "one.txt"))).toBe(true)
     } finally {
       await c.host.stop()
-    }
-  }, 600000)
-  test("a protect-only run still allows an unresolvable write target outside guarded paths; a delegating run refuses it", async () => {
-    const loop = "mkdir -p backup && for f in *.txt; do cp $f backup/; done"
-    const plain = await child("[]")
-    try {
-      expect(plain.started.sessionID).toBeDefined()
-      await plain.shell(plain.workerSession, loop)
-      expect(plain.told()).not.toContain("belongs to the goal host")
-      expect(existsSync(join(plain.host.project, "backup", "one.txt"))).toBe(true)
-      // A guarded spelling is still refused in a protect-only run.
-      await plain.shell(plain.workerSession, "d=$(pwd); printf x > $d/.git/hooks/post-commit")
-      expect(plain.told()).toContain("belongs to the goal host")
-    } finally {
-      await plain.host.stop()
-    }
-    const delegating = await child()
-    try {
-      await delegating.shell(delegating.workerSession, loop)
-      expect(delegating.told()).toContain("cannot resolve")
-      expect(existsSync(join(delegating.host.project, "backup", "one.txt"))).toBe(false)
-    } finally {
-      await delegating.host.stop()
     }
   }, 600000)
 })

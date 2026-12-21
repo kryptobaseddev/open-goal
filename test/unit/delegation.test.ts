@@ -3,22 +3,19 @@ import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
 import { renderSystemBlock } from "../../src/contract/render"
 import { classifyChange } from "../../src/engine/policy"
-import { delegationDecision, judgeCommit, reviewedDecision, type CommitFacts, type GithubProof, type Provenance } from "../../src/engine/delegation"
+import { delegationDecision, judgeCommit, reviewedDecision, type CommitFacts, type GithubProof } from "../../src/engine/delegation"
 
 // T197 — audited delegation of named owner act classes (contract
-// autonomy.delegate) to a non-worker lead, never a worker. A delegated
-// protected rebase needs every protected-path commit in its range outside the
-// worker run (ADR-097 A1 section 8): proven by ancestry of the run's start
-// commit, a host record of the lead's own shell call, or the GitHub proof;
-// never by a date. A delegated bless, and T216's lineage bless or rebase, take
-// the GitHub proof alone (owner decision).
+// autonomy.delegate) to a non-worker lead, never a worker. A delegated bless
+// or rebase over a protected path, and T216's lineage bless or rebase, take
+// the GitHub proof alone (owner decisions, review rounds 2 and 4): no local
+// ancestry, attribution or date makes a commit outside the lineage.
 
 const valid = await Bun.file(join(import.meta.dir, "..", "fixtures", "valid.goal.yaml")).text()
 const parsed = (line: string) => parseContract(`${valid}\n${line}\n`)
-const provenance = (over: Partial<Provenance> = {}): Provenance => ({ workerSessions: new Set(["ses_worker", "ses_spawned"]), workerRuns: new Set(["run1"]), startCommit: "c-start", ...over })
-const commit = (sha: string, over: Partial<CommitFacts> = {}): CommitFacts => ({ sha, trailers: "", beforeStart: false, ...over })
+const commit = (sha: string, over: Partial<CommitFacts> = {}): CommitFacts => ({ sha, trailers: "", ...over })
 const verified: GithubProof = { verified: true, pr: 7, tasks: ["T1"], reviewer: { sessionId: "ses_reviewer", agentId: "reviewer" } }
-const decide = (over: Partial<Parameters<typeof delegationDecision>[0]> = {}) => delegationDecision({ action: "rebase", delegate: ["bless", "rebase"], standing: "parent", slug: "g", commits: [], provenance: provenance(), range: { known: true }, ...over })
+const decide = (over: Partial<Parameters<typeof delegationDecision>[0]> = {}) => delegationDecision({ action: "rebase", delegate: ["bless", "rebase"], standing: "parent", slug: "g", commits: [], range: { known: true }, ...over })
 
 describe("autonomy.delegate in the contract (T197)", () => {
   test("parses the delegable classes, dedupes, and is absent when not set", () => {
@@ -49,22 +46,10 @@ describe("autonomy.delegate in the contract (T197)", () => {
 })
 
 describe("judgeCommit (T197)", () => {
-  test("a commit the host saw during a worker turn is the worker's, even an ancestor of the start", () => {
-    expect(judgeCommit(commit("c1", { beforeStart: true, seen: { by: "ses_worker", as: "worker" } }), provenance())).toMatchObject({ verdict: "worker", why: expect.stringContaining("ses_worker") })
-    expect(judgeCommit(commit("c1", { seen: { by: "ses_spawned", as: "lead" } }), provenance()).verdict).toBe("worker")
-  })
-  test("a trailer naming a worker or spawned session, or the run, is the worker's", () => {
-    expect(judgeCommit(commit("c1", { trailers: "Goal-Session: ses_spawned" }), provenance())).toMatchObject({ verdict: "worker", why: expect.stringContaining("ses_spawned") })
-    expect(judgeCommit(commit("c2", { trailers: "Goal-Run: run1" }), provenance()).verdict).toBe("worker")
-    expect(judgeCommit(commit("c3", { trailers: "Goal-Session: ses_worker_x", beforeStart: true }), provenance()).verdict).toBe("outside")
-  })
-  test("outside only by ancestry of the start commit or a host record of a non-worker turn", () => {
-    expect(judgeCommit(commit("c4", { beforeStart: true }), provenance())).toMatchObject({ verdict: "outside", why: expect.stringContaining("ancestor") })
-    expect(judgeCommit(commit("c5", { seen: { by: "ses_lead", as: "lead" } }), provenance())).toMatchObject({ verdict: "outside", why: expect.stringContaining("ses_lead") })
-  })
-  test("anything else is unattested: no date, count or missing record makes it outside", () => {
-    expect(judgeCommit(commit("c6"), provenance()).verdict).toBe("unattested")
-    expect(judgeCommit(commit("c7", { beforeStart: undefined }), provenance())).toMatchObject({ verdict: "unattested", why: expect.stringContaining("could not tell") })
+  test("outside only on the GitHub proof; a missing or failed proof is unattested", () => {
+    expect(judgeCommit(commit("c1", { github: verified }))).toMatchObject({ verdict: "outside", pr: 7, why: expect.stringContaining("reviewer") })
+    expect(judgeCommit(commit("c2", { github: { verified: false, why: "unknown: gh could not list" } }))).toMatchObject({ verdict: "unattested", why: "unknown: gh could not list" })
+    expect(judgeCommit(commit("c3")).verdict).toBe("unattested")
   })
 })
 
@@ -75,43 +60,28 @@ describe("delegationDecision (T197)", () => {
     expect(decide({ action: "bless", delegate: ["rebase"] })).toBeUndefined()
     expect(decide({ action: "approve" })).toBeUndefined()
   })
-  test("a non-worker lead is allowed when every protected commit is outside the worker run", () => {
-    for (const standing of ["parent", "ancestor", "outside"] as const)
-      expect(decide({ standing, commits: [commit("c-lead", { seen: { by: "ses_lead", as: "lead" } })] })).toMatchObject({ allowed: true, act: "rebase", judged: [{ sha: "c-lead", verdict: "outside" }] })
+  test("a non-worker lead is allowed when every protected commit has the GitHub proof", () => {
+    for (const action of ["rebase", "bless"])
+      for (const standing of ["parent", "ancestor", "outside"] as const)
+        expect(decide({ action, standing, commits: [commit("c-gh", { github: verified })] })).toMatchObject({ allowed: true, act: action, judged: [{ sha: "c-gh", verdict: "outside", pr: 7 }] })
   })
   test("the worker, and anything spawned below it, is never a delegate", () => {
     for (const standing of ["worker", "descendant"] as const)
-      expect(decide({ standing })).toMatchObject({ allowed: false, reason: expect.stringContaining("never covers the goal's own worker") })
+      expect(decide({ standing, commits: [commit("c-gh", { github: verified })] })).toMatchObject({ allowed: false, reason: expect.stringContaining("never covers the goal's own worker") })
   })
-  test("a worker-authored protected commit in range refuses, naming it", () => {
-    const d = decide({ commits: [commit("c-lead", { beforeStart: true }), commit("c-worker", { seen: { by: "ses_worker", as: "worker" } })] })
+  test("round 4: a delegated rebase without the GitHub proof is refused, naming the missing review", () => {
+    const d = decide({ commits: [commit("c-gh", { github: verified }), commit("c-local", { github: { verified: false, why: "it is not on acme/widgets's default branch main" } })] })
     // One matcher: bun's toMatchObject writes the asymmetric matcher back into the received object.
-    expect(d).toMatchObject({ allowed: false, reason: expect.stringMatching(/c-worker[\s\S]*Nothing changed\./) })
+    expect(d).toMatchObject({ allowed: false, reason: expect.stringMatching(/delegated rebase needs[\s\S]*the review is missing for c-local \(it is not on[\s\S]*Nothing changed\./) })
+    expect(decide({ commits: [commit("c-gh-down", { github: { verified: false, why: "unknown: gh could not read acme/widgets's default branch" } })] })).toMatchObject({ allowed: false, reason: expect.stringContaining("unknown: gh could not read") })
   })
-  test("an unattested commit, an unknown range, no start commit or an unreadable standing fails closed", () => {
-    expect(decide({ commits: [commit("c8")] })).toMatchObject({ allowed: false, reason: expect.stringContaining("not proven to be outside") })
+  test("an unknown range or an unreadable standing fails closed", () => {
     expect(decide({ range: { known: false, why: "git could not list the commits in the range" } })).toMatchObject({ allowed: false, reason: expect.stringContaining("git could not list") })
-    expect(decide({ provenance: provenance({ startCommit: undefined }) })).toMatchObject({ allowed: false, reason: expect.stringContaining("attribution record for this run is missing or unreadable") })
     expect(decide({ standing: "unknown" })).toMatchObject({ allowed: false })
   })
 })
 
 describe("the GitHub proof (owner decision; T216)", () => {
-  test("a delegated bless takes only the GitHub proof: no local record, ancestry or lead turn is enough", () => {
-    for (const c of [commit("c1", { beforeStart: true }), commit("c2", { seen: { by: "ses_lead", as: "lead" } })]) {
-      const d = decide({ action: "bless", commits: [c] })
-      expect(d?.allowed).toBe(false)
-      expect(d && !d.allowed && d.reason).toContain("cleo review verdict from a session outside the goal's lineage")
-    }
-    expect(decide({ action: "bless", commits: [commit("c3", { github: { verified: false, pr: 7, why: "PR #7 has no met cleo review verdict on its head" } })] })).toMatchObject({ allowed: false, reason: expect.stringContaining("PR #7 has no met cleo review verdict") })
-    expect(decide({ action: "bless", commits: [commit("c4", { github: verified })] })).toMatchObject({ allowed: true, judged: [{ sha: "c4", verdict: "outside", pr: 7 }] })
-    // The bless needs no local start commit; only the GitHub proof decides it.
-    expect(decide({ action: "bless", provenance: provenance({ startCommit: undefined }), commits: [commit("c4", { github: verified })] })?.allowed).toBe(true)
-  })
-  test("a rebase accepts the GitHub proof in place of the local record", () => {
-    expect(judgeCommit(commit("c5", { github: verified }), provenance())).toMatchObject({ verdict: "outside", pr: 7 })
-    expect(judgeCommit(commit("c6", { github: { verified: false, why: "unknown: gh could not list" } }), provenance()).verdict).toBe("unattested")
-  })
   test("T216 AC1: a parent or ancestor may bless or rebase over a protected change on the GitHub proof", () => {
     for (const standing of ["parent", "ancestor"] as const)
       for (const action of ["bless", "rebase"])

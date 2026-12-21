@@ -4,7 +4,7 @@ description: 'Interview the owner and write a goal contract (a goal.yaml under t
 license: MIT
 metadata:
   version: "0.3.2"
-  last_updated: "2026-12-21 21:30:00"
+  last_updated: "2026-12-21 23:45:00"
   author: kryptobaseddev
   tags: "opencode, goal, goal-mode, planning, interview, autonomous-agents"
   # T161: the tools this skill may instruct the worker to call. Validated by
@@ -148,13 +148,11 @@ interruptions: `autonomy.amend` lists change classes (`timeout`, `budget`,
 `/goal revert <slug>`. The owner sets it; the agent can never widen it.
 `autonomy.delegate` (`[rebase, bless]`, either or both) lets a lead session that
 is not the goal's worker, or below it, run that owner act through `goal_manage`,
-journalled as a delegation. A delegated bless runs only when every
-protected-path commit in it is on the remote default branch through a merged PR
-that carries a cleo review verdict from a session outside the goal's lineage
-(checked fresh with gh and cleo; a failure refuses). A delegated rebase over
-protected paths also accepts commits that predate the run, or that the lead's
-own shell call made during its turn while no other turn was running; a commit
-from any other process, and any range git cannot read, refuses it. Offer it only
+journalled as a delegation. A delegated bless or rebase over protected paths
+runs only when every protected-path commit in it is on the remote default branch
+through a merged PR that carries a cleo review verdict from a session outside
+the goal's lineage (checked fresh with gh and cleo; a failure, or a range git
+cannot read, refuses). Offer it only
 when the owner wants a lead to unblock committed oracle changes with no human. Ask
 whether the verifier must read sibling folders; list them under
 `verification.read` (read-only) instead of letting rounds time out.

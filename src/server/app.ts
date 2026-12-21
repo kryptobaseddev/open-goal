@@ -61,11 +61,11 @@ const askedDecisionIds = new Set<string>()
 
 import { ascendingId, runId as newRunId } from "../util/ids"
 import { blobAt, changedSince, commitObjects, filesBetween, fingerprint, gitDigest, headCommit, matchesAny, isAncestor, notAncestors, numstat, rangeCommits, remoteUrl, resolveCommit, topLevel, worktreeBlob } from "../util/git"
-import { AttributionStore, attestPrefix, opencodeDataDir, type AttributionRecord } from "./attribution-store"
+import { AttributionStore, opencodeDataDir, type AttributionRecord } from "./attribution-store"
 import { HostGuard } from "./host-guard"
 import { githubProofs, type ReviewLineage } from "./github-proof"
-import { actRefusal, goalLineage, isParentAct, isSensitive, parentOf, standingOf, workerSessions, type ActFacts, type Standing } from "../engine/authority"
-import { delegationDecision, isDelegable, judgeCommit, reviewedDecision, type CommitFacts, type Provenance } from "../engine/delegation"
+import { actRefusal, goalLineage, isParentAct, isSensitive, parentOf, standingOf, type ActFacts, type Standing } from "../engine/authority"
+import { delegationDecision, isDelegable, reviewedDecision, type CommitFacts } from "../engine/delegation"
 import { runHostCheck, verifyClaim, type VerifierVerdict } from "../verify/pipeline"
 import { compactTranscript, contractVerifierModel, exchangeEmpty, parseFallbackVerdicts, verdictsFromTranscript, verifierCause } from "../verify/verifier-transcript"
 import { demotionReason } from "../verify/evidence"
@@ -158,14 +158,11 @@ export class GoalApp {
    *  only ever leaves commits unattributed (refused). */
   /** T197: turns in flight: the commit objects that existed when each began, per root. */
   private openTurns = new Map<string, { objects: Map<string, Set<string>>; tainted: boolean }>()
-  /** T197: the attestation nonces of each session's shell calls since its turn began. */
-  private attestations = new Map<string, string[]>()
-  /** T197: the host-owned attribution record store, outside the worktree,
-   *  and the guard over it, the repo's hooks and config: both pinned at
-   *  start from the host process's own environment. */
+  /** T197: the host-owned record store (start commit, pinned remote, audit
+   *  attribution, mirror), outside the worktree, and the guard over it: both
+   *  pinned at start from the host process's own environment. */
   private readonly attr: AttributionStore
   private readonly hostGuard: HostGuard
-  private guardedRoots = new Set<string>()
   private legacyLaunchForms = new Map<string, { sessionID: string; slug: string; lock: string; fieldKey: string; value: string; label: string }>()
   /** T066: the session's offered-but-unanswered decision, for resolution pairing. */
   private pendingDecisions = new Map<string, { id: string; kind: string; slug: string; at: number; message: EngineMessage }>()
@@ -210,8 +207,6 @@ export class GoalApp {
     this.rootReal = canonical(this.root)
     this.attr = new AttributionStore(this.root, opencodeDataDir(process.env))
     this.hostGuard = new HostGuard(this.attr.home, { HOME: process.env.HOME, XDG_DATA_HOME: process.env.XDG_DATA_HOME })
-    this.hostGuard.addRepo(this.root)
-    this.guardedRoots.add(this.root)
     this.store = new Store(this.root)
     // T185: owner-state sidecars resolve through the same store the project's
     // runs use; the other root stays a read source for a pre-flip record.
@@ -2352,22 +2347,18 @@ export class GoalApp {
     const objects = new Map<string, Set<string>>()
     for (const { root } of runs) if (!objects.has(root)) { const o = await commitObjects(root); if (o) objects.set(root, o) }
     this.openTurns.set(sid, { objects, tainted: others.size > 0 })
-    this.attestations.delete(sid)
     for (const { state, record } of runs) if (record) this.attr.write(state.runId, { ...record, openTurns: [...new Set([...record.openTurns, sid])] })
   }
 
-  /** T197: a turn ended. The commit objects created during it are the
-   *  worker's when its session stands in the worker lineage. A session
-   *  outside it is credited only with those its own shell calls attested
-   *  (the per-call hook record), and only when no other turn overlapped it.
-   *  Anything else created during the turn stays unattributed, so a
-   *  delegated rebase over it is refused. A worker mark is never replaced. */
+  /** T197: a turn ended. The commit objects created during it are journaled
+   *  as the worker's when its session stands in the worker lineage, else as
+   *  the lead's when no other turn overlapped it; anything else stays
+   *  unattributed. Audit only: no act is granted on it (it only widens the
+   *  identities a GitHub reviewer must stand outside of). A worker mark is
+   *  never replaced. */
   private async turnEnded(sid: string) {
     const turn = this.openTurns.get(sid)
     this.openTurns.delete(sid)
-    const nonces = this.attestations.get(sid) ?? []
-    this.attestations.delete(sid)
-    const attested = new Set(nonces.flatMap((n) => this.attr.attested(n)))
     for (const { state, root } of this.delegatingRuns()) {
       const record = this.attr.read(state.runId)
       if (!record) continue
@@ -2380,7 +2371,7 @@ export class GoalApp {
       const standing = await this.standingIn(state, sid)
       const worker = standing === "worker" || standing === "descendant"
       const lead = !worker && !turn!.tainted && standing !== "unknown"
-      const credited = worker ? created : lead ? created.filter((sha) => attested.has(sha)) : []
+      const credited = worker || lead ? created : []
       const as = worker ? "worker" as const : "lead" as const
       const kept = state.base.commit ? notAncestors(root, Object.keys(record.attribution), state.base.commit) : undefined
       const attribution = Object.fromEntries(Object.entries(record.attribution).filter(([sha]) => !kept || kept.has(sha)))
@@ -2388,20 +2379,9 @@ export class GoalApp {
       this.attr.write(state.runId, { ...record, attribution })
       const left = created.filter((sha) => !credited.includes(sha))
       this.store.ledger(state.slug, { type: "commits-attributed", runId: state.runId, sessionID: sid, as: credited.length ? as : "none",
-        ...(left.length ? { unattributed: left.slice(0, 50), why: standing === "unknown" ? "standing unknown" : turn!.tainted ? "another turn overlapped" : "not created by this session's own shell call" } : {}),
+        ...(left.length ? { unattributed: left.slice(0, 50), why: standing === "unknown" ? "standing unknown" : "another turn overlapped" } : {}),
         commits: credited.slice(0, 50), count: credited.length })
     }
-  }
-
-  /** T197: who made which commits, for a delegated act on this goal: the
-   *  sessions and run ids of its worker lineage, and its start commit from
-   *  the host record (absent when the record is missing or unreadable). */
-  private provenanceFor(state: RunState, record: AttributionRecord | undefined): Provenance {
-    const runs = this.knownRuns()
-    const lineage = goalLineage(state, runs)
-    const sessions = new Set([...lineage.workers, ...lineage.descendants])
-    const mine = runs.filter((r) => r.runId === state.runId || [...workerSessions(r)].some((s) => sessions.has(s)))
-    return { workerSessions: sessions, workerRuns: new Set(mine.map((r) => r.runId)), ...(record ? { startCommit: record.startCommit } : {}) }
   }
 
   /** T216: who counts as the goal's lineage for a cleo review verdict: its
@@ -2420,12 +2400,10 @@ export class GoalApp {
     return { sessions, cleo }
   }
 
-  /** T216: attach the GitHub proof to the commits that need it (every one for
-   *  a bless; for a rebase, those the local record does not already prove). */
-  private async withGithubProof(state: RunState, contract: Contract, record: AttributionRecord | undefined, action: string, commits: CommitFacts[], provenance: Provenance): Promise<CommitFacts[]> {
-    const need = action === "bless" ? commits : commits.filter((c) => judgeCommit(c, provenance, "rebase").verdict !== "outside")
-    if (!need.length) return commits
-    const proofs = await githubProofs({ root: this.executionRoot(contract), mirror: this.attr.mirror, remote: record?.remote, shas: need.map((c) => c.sha), lineage: this.reviewLineage(state, contract, record, commits) })
+  /** T197/T216: attach the GitHub proof to every protected-path commit in range. */
+  private async withGithubProof(state: RunState, contract: Contract, record: AttributionRecord | undefined, commits: CommitFacts[]): Promise<CommitFacts[]> {
+    if (!commits.length) return commits
+    const proofs = await githubProofs({ root: this.executionRoot(contract), mirror: this.attr.mirror, remote: record?.remote, shas: commits.map((c) => c.sha), lineage: this.reviewLineage(state, contract, record, commits) })
     return commits.map((c) => proofs.has(c.sha) ? { ...c, github: proofs.get(c.sha)! } : c)
   }
 
@@ -2434,7 +2412,7 @@ export class GoalApp {
    *  included, diffed against each parent). The range is unknown when git
    *  cannot list it or the target does not descend from the baseline (a
    *  rewind), so the act is refused, never waved through on an empty list. */
-  private delegationRange(state: RunState, contract: Contract, action: string, arg: string | undefined, record: AttributionRecord | undefined): { known: boolean; why?: string; from?: string; to?: string; commits: CommitFacts[] } {
+  private delegationRange(state: RunState, contract: Contract, action: string, arg: string | undefined): { known: boolean; why?: string; from?: string; to?: string; commits: CommitFacts[] } {
     const root = this.executionRoot(contract)
     const from = state.base.commit
     const [first = "", second] = (arg ?? "").trim().split(/\s+/)
@@ -2448,7 +2426,7 @@ export class GoalApp {
     const listed = rangeCommits(root, from, to)
     if (!listed) return { known: false, why: "git could not list the commits in the range", ...ends, commits: [] }
     const commits = listed.filter((c) => path ? c.paths.includes(path) : c.paths.some((p) => matchesAny(p, contract.protect)))
-    return { known: true, ...ends, commits: commits.map((c) => ({ sha: c.sha, trailers: c.trailers, beforeStart: record ? isAncestor(root, c.sha, record.startCommit) : undefined, ...(record?.attribution[c.sha] ? { seen: record.attribution[c.sha] } : {}) })) }
+    return { known: true, ...ends, commits: commits.map((c) => ({ sha: c.sha, trailers: c.trailers })) }
   }
 
   /** T197: protected paths whose ONLY change since the baseline is committed
@@ -2729,12 +2707,11 @@ export class GoalApp {
           // T216: a lineage lead with no delegation may still act over a
           // protected change on the GitHub proof alone (reviewedDecision).
           const record = this.attr.read(run.runId)
-          const range = this.delegationRange(run, contract, action, arg, record)
-          const provenance = this.provenanceFor(run, record)
-          const commits = range.known ? await this.withGithubProof(run, contract, record, delegated ? action : "bless", range.commits, provenance) : range.commits
+          const range = this.delegationRange(run, contract, action, arg)
+          const commits = range.known ? await this.withGithubProof(run, contract, record, range.commits) : range.commits
           const known = { known: range.known, ...(range.why ? { why: range.why } : {}) }
           const decision = delegated
-            ? delegationDecision({ action, delegate: contract.autonomy.delegate, standing, slug: run.slug, commits, provenance, range: known })
+            ? delegationDecision({ action, delegate: contract.autonomy.delegate, standing, slug: run.slug, commits, range: known })
             : reviewedDecision({ action, standing, slug: run.slug, commits, range: known })
           if (!delegated) entry = "github-review"
           if (decision?.allowed) {
@@ -3594,32 +3571,12 @@ export class GoalApp {
           if (live.some((s) => this.contractOf(s)?.protect.some((g) => globMatch(rel, g))))
             throw new Error(`${rel} is protected by the goal contract (an oracle the worker may not change). If it is wrong, call goal_flag.`)
         }
-        // T197: the host store, and the repo's hooks and config while a run is
-        // live. Every spelling is canonicalised (src/server/host-guard.ts). Only
-        // while a live run delegates (the store and the attestation carry weight
-        // only then) is a shell write target that cannot be resolved statically
-        // refused outright; otherwise only when its words name a guarded spelling.
-        const delegating = this.delegatingRuns()
-        for (const { root } of delegating) if (!this.guardedRoots.has(root)) { this.guardedRoots.add(root); this.hostGuard.addRepo(root) }
-        const hostRefusal = this.hostGuard.check(event.tool, event.input, this.root, { strict: delegating.length > 0, repo: live.length > 0 })
+        // T197: the host store (record, pinned remote, mirror), by every
+        // canonical spelling (src/server/host-guard.ts).
+        const hostRefusal = this.hostGuard.check(event.tool, event.input, this.root)
         if (hostRefusal) throw new Error(hostRefusal)
-        this.attestShellCall(event)
       }),
     )
-  }
-
-  /** T197: a shell call of a session that runs no goal, while a run delegates
-   *  an act, runs with the host's commit hooks and a fresh per-call nonce, so
-   *  the commits it makes are attested as that session's own (turnEnded). A
-   *  process without that environment attests nothing. */
-  private attestShellCall(event: any) {
-    if (!["shell", "bash", "execute"].includes(event?.tool) || typeof event?.input?.command !== "string" || typeof event.sessionID !== "string") return
-    if (this.runs.has(event.sessionID) || !this.delegatingRuns().length) return
-    const hooks = this.attr.hooks()
-    const attest = hooks && this.attr.attestation()
-    if (!hooks || !attest) return
-    event.input.command = attestPrefix(hooks, attest.file) + event.input.command
-    this.attestations.set(event.sessionID, [...(this.attestations.get(event.sessionID) ?? []), attest.nonce])
   }
 
   private async registerRpc() {
