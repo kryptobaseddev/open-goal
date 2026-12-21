@@ -132,12 +132,20 @@ export type RunState = {
   /** T207: sessions this run was attached away from; they stay its workers. */
   workers?: string[]
   /**
-   * T197: commits the host saw appear in the execution root during this run's
-   * worker turns, recorded since `since` (ms). A delegated bless or protected
-   * rebase is refused when one of them, or a run commit landed before `since`,
-   * is in its range. Optional and additive.
+   * T197: the commit the run launched from (its first baseline), never moved
+   * by a rebase. Only its ancestors count as predating the run for a delegated
+   * act; a run without it refuses every delegated act. Optional and additive.
    */
-  workerCommits?: { since: number; commits: string[] }
+  startCommit?: string
+  /**
+   * T197: commits the host saw appear, on any ref, during a turn: who made
+   * them, judged worker or lead. Pruned by ancestry (entries the baseline
+   * already contains go), never by count. Optional and additive.
+   */
+  attribution?: Record<string, { by: string; as: "worker" | "lead" }>
+  /** T197: sessions with a turn in flight when this run was last written; a
+   *  turn overlapping any of them attributes nothing. */
+  openTurns?: string[]
   /** v0.8.0: peer availability announcements and the candidates they produced. */
   peer?: {
     lastAt?: number

@@ -7,10 +7,17 @@
 //     delegate (it would bless its own oracle edits);
 //   - a delegated bless, or a rebase whose range touches a protected path,
 //     still needs every protected-path commit in the range to be outside the
-//     worker run. A commit counts as the worker's when the host saw it appear
-//     during a worker turn (an authority record), or when a trailer names a
-//     worker session or run. A commit that landed during the run before the
-//     host recorded worker turns is unattested, and fails closed.
+//     worker run.
+//
+// "Outside" is proven two ways only, and never by a date:
+//   - ancestry: the commit is an ancestor of the run's recorded start commit
+//     (it existed before the run began);
+//   - a host record: the host saw the commit appear, on any ref, during a
+//     turn of a session that stands outside the worker lineage while no other
+//     turn was in flight.
+// A trailer naming a worker session or run, or a host record of a worker
+// turn, marks the commit as the worker's. Anything else is unattributed and
+// refused. A run with no recorded start commit refuses every delegated act.
 //
 // Pure on purpose; pinned by test/unit/delegation.test.ts.
 import type { RangeCommit } from "../util/git"
@@ -19,37 +26,40 @@ import type { Standing } from "./authority"
 
 export const isDelegable = (action: string): action is DelegableAct => (DELEGABLE_ACTS as readonly string[]).includes(action)
 
+/** Who the host saw make a commit: a turn of `by`, judged worker or lead. */
+export type Attribution = { by: string; as: "worker" | "lead" }
+
 export type Provenance = {
   /** Sessions of the goal's worker and of every goal spawned below it. */
   workerSessions: ReadonlySet<string>
   /** Run ids of those goals. */
   workerRuns: ReadonlySet<string>
-  /** Commits the host saw appear during a worker turn of those goals. */
-  workerCommits: ReadonlySet<string>
-  /** When the run started (ms). */
-  runStart: number
-  /** Since when the host has recorded this run's worker commits; absent: never. */
-  watchedSince?: number
+  /** The run's recorded start commit; absent: never recorded. */
+  startCommit?: string
 }
+
+/** One protected-path commit in range, with the facts read from git and the
+ *  host's records: whether it is an ancestor of the start commit (undefined:
+ *  git could not tell) and who the host saw make it. */
+export type CommitFacts = Pick<RangeCommit, "sha" | "trailers"> & { beforeStart: boolean | undefined; seen?: Attribution }
 
 export type CommitJudgement = { sha: string; verdict: "outside" | "worker" | "unattested"; why: string }
 
-const second = (ms: number) => Math.floor(ms / 1000) * 1000
 const tokens = (text: string) => new Set(text.split(/[^A-Za-z0-9_-]+/).filter(Boolean))
 
-/** Whose commit this is, as far as the host can tell. Worker evidence wins
- *  over any timestamp, because a committer date is set by whoever commits. */
-export function judgeCommit(commit: Pick<RangeCommit, "sha" | "committedAt" | "trailers">, p: Provenance): CommitJudgement {
+/** Whose commit this is, as far as the host can prove. Worker evidence wins. */
+export function judgeCommit(commit: CommitFacts, p: Provenance): CommitJudgement {
   const sha = commit.sha
-  if (p.workerCommits.has(sha)) return { sha, verdict: "worker", why: "the host saw it appear during a worker turn" }
+  if (commit.seen?.as === "worker" || (commit.seen && p.workerSessions.has(commit.seen.by)))
+    return { sha, verdict: "worker", why: `the host saw it appear during a turn of worker session ${commit.seen.by}` }
   const named = tokens(commit.trailers)
   const session = [...p.workerSessions].find((s) => named.has(s))
   if (session) return { sha, verdict: "worker", why: `its trailer names worker session ${session}` }
   const runId = [...p.workerRuns].find((r) => named.has(r))
   if (runId) return { sha, verdict: "worker", why: `its trailer names worker run ${runId}` }
-  if (commit.committedAt < second(p.runStart)) return { sha, verdict: "outside", why: "committed before the run started" }
-  if (p.watchedSince !== undefined && commit.committedAt >= second(p.watchedSince)) return { sha, verdict: "outside", why: "landed outside every recorded worker turn" }
-  return { sha, verdict: "unattested", why: "landed during the run before the host recorded worker turns, so its author is unknown" }
+  if (commit.beforeStart === true) return { sha, verdict: "outside", why: "an ancestor of the run's start commit" }
+  if (commit.seen?.as === "lead") return { sha, verdict: "outside", why: `the host saw it appear during a turn of session ${commit.seen.by}, outside the worker lineage` }
+  return { sha, verdict: "unattested", why: commit.beforeStart === undefined ? "git could not tell whether it predates the run" : "made after the run started, and the host has no record that a session outside the worker lineage made it" }
 }
 
 export type DelegationDecision =
@@ -59,17 +69,18 @@ export type DelegationDecision =
 /**
  * Whether a delegated act may run. undefined when the contract does not
  * delegate this act (the caller's own rules apply unchanged).
- * `commits` are the protected-path commits in the act's range; `rangeKnown`
- * is false when the run has no baseline to measure the range from.
+ * `commits` are the protected-path commits in the act's range; `range` is
+ * known: false (with why) when git could not list it, or the target is not a
+ * descendant of the baseline.
  */
 export function delegationDecision(input: {
   action: string
   delegate?: readonly string[]
   standing: Standing | "unknown"
   slug: string
-  commits: ReadonlyArray<Pick<RangeCommit, "sha" | "committedAt" | "trailers">>
+  commits: ReadonlyArray<CommitFacts>
   provenance: Provenance
-  rangeKnown: boolean
+  range: { known: boolean; why?: string }
 }): DelegationDecision | undefined {
   const { action, slug } = input
   if (!isDelegable(action) || !input.delegate?.includes(action)) return undefined
@@ -77,13 +88,14 @@ export function delegationDecision(input: {
   if (input.standing === "worker" || input.standing === "descendant")
     return refuse(`autonomy.delegate never covers the goal's own worker or a session spawned below it.`)
   if (input.standing === "unknown") return refuse("the acting session's ancestry could not be read, so it cannot be shown to be a non-worker lead.")
-  if (!input.rangeKnown) return refuse("the run has no recorded baseline, so the range of this act is unknown.")
+  if (!input.provenance.startCommit) return refuse("the run has no recorded start commit, so no commit can be shown to predate it.")
+  if (!input.range.known) return refuse(`the range of this act is unknown: ${input.range.why ?? "git could not list it"}.`)
   const judged = input.commits.map((c) => judgeCommit(c, input.provenance))
   const worker = judged.filter((j) => j.verdict === "worker")
   if (worker.length)
     return refuse(`a protected-path commit in the range was made by the worker run: ${worker.slice(0, 5).map((j) => `${j.sha.slice(0, 12)} (${j.why})`).join(", ")}.`, judged)
   const unattested = judged.filter((j) => j.verdict === "unattested")
   if (unattested.length)
-    return refuse(`a protected-path commit in the range has no recorded author: ${unattested.slice(0, 5).map((j) => `${j.sha.slice(0, 12)} (${j.why})`).join(", ")}.`, judged)
+    return refuse(`a protected-path commit in the range is not proven to be outside the worker run: ${unattested.slice(0, 5).map((j) => `${j.sha.slice(0, 12)} (${j.why})`).join(", ")}.`, judged)
   return { allowed: true, act: action, judged }
 }

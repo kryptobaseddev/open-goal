@@ -26,10 +26,10 @@ export function storeExcludePaths(cwd: string): string[] {
 /** The same set as git pathspec exclusions, for a `--` pathspec list. */
 const storePathspecs = (cwd: string) => storeExcludePaths(cwd).map((rel) => `:(exclude)${rel}`)
 
-function git(cwd: string, args: string[]): { ok: boolean; out: string } {
+function git(cwd: string, args: string[]): { ok: boolean; out: string; code: number | null } {
   // node:child_process so the bin also runs on plain Node (Bun implements it too).
   const result = spawnSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 })
-  return { ok: result.status === 0, out: result.stdout ?? "" }
+  return { ok: result.status === 0, out: result.stdout ?? "", code: result.status }
 }
 
 export const isRepo = (cwd: string) => git(cwd, ["rev-parse", "--is-inside-work-tree"]).out.trim() === "true"
@@ -142,24 +142,69 @@ export const worktreeBlob = (cwd: string, path: string): string | undefined => {
 export const filesBetween = (cwd: string, from: string, to: string): string[] =>
   from.startsWith("-") || to.startsWith("-") ? [] : git(cwd, ["diff", "--name-only", "--relative", from, to, "--"]).out.split("\n").filter(Boolean)
 
-/** T197: the commits in `from..to` (newest first) with their committer time
- *  (ms), author, subject, raw trailer block and the project-relative files each
- *  touched. Merge commits list no files (git log's default). */
-export type RangeCommit = { sha: string; committedAt: number; author: string; subject: string; trailers: string; paths: string[] }
-export function rangeCommits(cwd: string, from: string, to: string): RangeCommit[] {
-  if (from.startsWith("-") || to.startsWith("-") || !isRepo(cwd)) return []
-  const r = git(cwd, ["log", "--no-color", "--relative", "--name-only", "--format=%x1e%H%x1f%ct%x1f%an%x1f%s%x1f%(trailers:only,unfold)%x1d", `${from}..${to}`, "--"])
-  if (!r.ok) return []
-  return r.out.split("\x1e").filter((chunk) => chunk.trim()).map((chunk) => {
+/** T197: the commits in `from..to` (newest first) with their author, subject,
+ *  raw trailer block and the project-relative files each touched. A merge is
+ *  diffed against EACH parent (`-m`), so every path it introduces is listed,
+ *  an evil merge's included; renames list both names. undefined when git
+ *  fails (an unreadable object, an unknown revision): the range is unknown,
+ *  never empty. */
+export type RangeCommit = { sha: string; author: string; subject: string; trailers: string; paths: string[] }
+export function rangeCommits(cwd: string, from: string, to: string): RangeCommit[] | undefined {
+  if (from.startsWith("-") || to.startsWith("-") || !isRepo(cwd)) return undefined
+  const r = git(cwd, ["log", "--no-color", "-m", "--no-renames", "--relative", "--name-only", "--format=%x1e%H%x1f%an%x1f%s%x1f%(trailers:only,unfold)%x1d", "--end-of-options", `${from}..${to}`, "--"])
+  if (!r.ok) return undefined
+  const bySha = new Map<string, RangeCommit>()
+  for (const chunk of r.out.split("\x1e")) {
+    if (!chunk.trim()) continue
     const [head = "", files = ""] = chunk.split("\x1d")
-    const [sha = "", ct = "0", author = "", subject = "", trailers = ""] = head.split("\x1f")
-    return { sha: sha.trim(), committedAt: Number(ct) * 1000, author, subject, trailers: trailers.trim(), paths: files.split("\n").map((f) => f.trim()).filter(Boolean) }
-  }).filter((c) => c.sha)
+    const [raw = "", author = "", subject = "", trailers = ""] = head.split("\x1f")
+    const sha = raw.trim()
+    if (!sha) continue
+    const paths = files.split("\n").map((f) => f.trim()).filter(Boolean)
+    const seen = bySha.get(sha)
+    if (seen) seen.paths = [...new Set([...seen.paths, ...paths])]
+    else bySha.set(sha, { sha, author, subject, trailers: trailers.trim(), paths })
+  }
+  return [...bySha.values()]
 }
 
-/** T197: the commits reachable from `to` but not `from` (rev-list). */
-export const commitsBetween = (cwd: string, from: string, to: string): string[] =>
-  from.startsWith("-") || to.startsWith("-") ? [] : git(cwd, ["rev-list", `${from}..${to}`, "--"]).out.split("\n").map((s) => s.trim()).filter(Boolean)
+/** T197: whether `ancestor` is reachable from `descendant` (a commit is its
+ *  own ancestor). undefined when git cannot tell. */
+export function isAncestor(cwd: string, ancestor: string, descendant: string): boolean | undefined {
+  if (ancestor.startsWith("-") || descendant.startsWith("-")) return undefined
+  const r = git(cwd, ["merge-base", "--is-ancestor", "--end-of-options", ancestor, descendant])
+  if (r.ok) return true
+  return r.code === 1 ? false : undefined
+}
+
+/** T197: which of `shas` are NOT ancestors of `base` (one rev-list).
+ *  undefined when git fails. */
+export function notAncestors(cwd: string, shas: string[], base: string): Set<string> | undefined {
+  if (!shas.length) return new Set()
+  if (base.startsWith("-") || shas.some((s) => s.startsWith("-"))) return undefined
+  const r = git(cwd, ["rev-list", ...shas, `^${base}`, "--"])
+  if (!r.ok) return undefined
+  const out = new Set(r.out.split("\n").map((s) => s.trim()).filter(Boolean))
+  return new Set(shas.filter((s) => out.has(s)))
+}
+
+/** T197: every ref tip and HEAD, for "which commits appeared since". */
+export function refTips(cwd: string): string[] | undefined {
+  if (!isRepo(cwd)) return undefined
+  const refs = git(cwd, ["for-each-ref", "--format=%(objectname)"])
+  if (!refs.ok) return undefined
+  const head = headCommit(cwd)
+  return [...new Set([...refs.out.split("\n").map((s) => s.trim()).filter(Boolean), ...(head ? [head] : [])])]
+}
+
+/** T197: commits reachable from any ref or HEAD now but from none of `tips`
+ *  (the commits that appeared since those tips were read, on any ref).
+ *  undefined when git fails. */
+export function commitsSince(cwd: string, tips: string[]): string[] | undefined {
+  if (!isRepo(cwd) || tips.some((t) => t.startsWith("-"))) return undefined
+  const r = git(cwd, ["rev-list", "--all", "HEAD", ...tips.map((t) => `^${t}`), "--"])
+  return r.ok ? r.out.split("\n").map((s) => s.trim()).filter(Boolean) : undefined
+}
 
 /** T197: lines added and removed in `path` between two commits. */
 export function numstat(cwd: string, from: string, to: string, path: string): { added: number; removed: number } {

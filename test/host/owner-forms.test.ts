@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { GoalRpc } from "../../src/rpc"
-import { PLUGIN, goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { PLUGIN, commandNotice, goalHost, ledger, newSession, run, script, text, waitStatus } from "./goal.helpers"
 import { until, type ChatRequest } from "./harness"
 
 // T197 — owner acts are one-click native forms (OpenCode 2.6 ctx.session.form).
@@ -34,6 +34,7 @@ async function choose(host: Host, sessionID: string, form: any, label: string) {
   await (host.client.session.form as any).reply({ sessionID, formID: form.id, answer: { [field.key]: option.value } })
 }
 const find = (host: Host, slug: string, pick: (e: any) => boolean) => until(async () => (await ledger(host, slug)).find(pick), 30000)
+  .catch(async (error) => { throw new Error(`${error}; ledger tail: ${JSON.stringify((await ledger(host, slug)).slice(-8).map(({ message, ...e }: any) => e)).slice(-3000)}`) })
 const hold = { toolCalls: [{ name: "goal_wait", args: { seconds: 900, reason: "waiting for the owner" } }] }
 
 const BLESS_GOAL = `schema: goal/v1
@@ -142,7 +143,77 @@ describe("owner acts as native forms (T197)", () => {
   }, 300000)
 
   test("AC3: rebase, bless, approve, reject and resume are each reachable from a native form with their context", async () => {
-    const GOAL = `schema: goal/v1
+    const { host, sessionID, rpc, started, sha, opened } = await actsHost()
+    try {
+      // The goal's open question-tool review is superseded: its form closes, so the acts form really opens.
+      let form = await actsForm(host, sessionID, opened)
+      expect((await forms(host, sessionID)).map((f) => f.id)).toEqual([form.id])
+      const labels = form.fields[0].options.map((o: any) => o.label)
+      expect(labels).toEqual(["Resume acts", "Approve C1", "Reject C1", `Bless oracle.txt at ${sha.slice(0, 12)}`, `Rebase baseline to ${sha.slice(0, 12)}`, "Cancel operation"])
+      const described = (label: string) => form.fields[0].options.find((o: any) => o.label === label).description as string
+      expect(described("Resume acts")).toContain("needs_review")
+      expect(described("Approve C1")).toContain("the owner signs off the plan")
+      expect(described(`Bless oracle.txt at ${sha.slice(0, 12)}`)).toContain("test: owner oracle for acts")
+      expect(described(`Rebase baseline to ${sha.slice(0, 12)}`)).toContain("protected: oracle.txt")
+      expect(form.fields[0].title).toContain(`Status: needs_review`)
+
+      /** Choose `label` on the acts form the RPC opened, and prove that very decision ran it. */
+      const via = async (decision: { decisionId: string }, label: string, action: string) => {
+        await choose(host, sessionID, form, label)
+        expect(await find(host, "acts", (e) => e.type === "decision-resolved" && e.decision === decision.decisionId)).toMatchObject({ kind: "owner-acts", action, ok: true })
+      }
+      await via(opened, "Reject C1", "reject")
+      expect(await find(host, "acts", (e) => e.type === "reject" && e.criterion === "C1")).toMatchObject({ actorSessionID: sessionID })
+      expect((await run(host, "acts")).criteria.C1).toMatchObject({ status: "fail", by: "human" })
+
+      let next = await rpc.acts({ sessionID })
+      form = await actsForm(host, sessionID, next)
+      await via(next, "Approve C1", "approve")
+      expect(await find(host, "acts", (e) => e.type === "approve" && e.criterion === "C1")).toMatchObject({ actorSessionID: sessionID })
+      await until(async () => ((await run(host, "acts")).status !== "verifying" ? true : undefined), 30000)
+
+      next = await rpc.acts({ sessionID })
+      form = await actsForm(host, sessionID, next)
+      await via(next, `Bless oracle.txt at ${sha.slice(0, 12)}`, "bless")
+      expect(await find(host, "acts", (e) => e.type === "protected-bless")).toMatchObject({ path: "oracle.txt", commit: sha })
+
+      next = await rpc.acts({ sessionID })
+      form = await actsForm(host, sessionID, next)
+      await via(next, `Rebase baseline to ${sha.slice(0, 12)}`, "rebase")
+      expect(await find(host, "acts", (e) => e.type === "baseline-rebase")).toMatchObject({ from: started.base.commit, to: sha })
+
+      expect(["paused", "needs_review"]).toContain((await run(host, "acts")).status)
+      next = await rpc.acts({ sessionID })
+      form = await actsForm(host, sessionID, next)
+      await via(next, "Resume acts", "resume")
+      expect(await find(host, "acts", (e) => e.type === "resumed")).toMatchObject({ by: "owner" })
+    } finally {
+      await host.stop()
+    }
+  }, 300000)
+
+  test("MEDIUM 2: an owner-acts form offered before the baseline moved cannot move it back", async () => {
+    const { host, sessionID, opened, sha } = await actsHost()
+    try {
+      const stale = await actsForm(host, sessionID, opened)
+      const later = commit(host, "oracle.txt", "owner oracle, second\n", "test: second owner oracle")
+      await commandNotice(host, sessionID, `rebase ${later}`, /aseline/)
+      expect(await find(host, "acts", (e) => e.type === "baseline-rebase")).toMatchObject({ to: later })
+      // The stale form is withdrawn; answering it anyway changes nothing.
+      await until(async () => !(await forms(host, sessionID)).some((f) => f.id === stale.id) || undefined, 30000)
+      await choose(host, sessionID, stale, `Rebase baseline to ${sha.slice(0, 12)}`).catch(() => {})
+      await (host.client as any).rpc(GoalRpc).act({ sessionID, action: "rebase", arg: sha, decisionId: opened.decisionId }).catch(() => {})
+      await Bun.sleep(1000)
+      expect((await run(host, "acts")).base.commit).toBe(later)
+      expect((await ledger(host, "acts")).filter((e) => e.type === "baseline-rebase")).toHaveLength(1)
+      expect((await ledger(host, "acts")).some((e) => e.type === "decision-resolved" && e.decision === opened.decisionId)).toBe(false)
+    } finally {
+      await host.stop()
+    }
+  }, 300000)
+})
+
+const ACTS_GOAL = `schema: goal/v1
 id: acts
 title: Every owner act from a form
 intent: {verbatim: "the owner acts on the goal from native forms only"}
@@ -158,68 +229,45 @@ criteria:
 protect: ["oracle.txt"]
 verification: {mode: host, max_rejections: 5}
 `
-    const host = await goalHost(script((_req: ChatRequest, turn) => {
-      if (turn.trigger.includes("goal started") && turn.results === 0) return { toolCalls: [{ name: "goal_claim", args: { summary: "asks for sign-off", evidence: { C1: "owner reviews", C2: "done.txt" } } }] }
-      return turn.results === 0 ? hold : { text: "Holding for the owner." }
-    }), { ".opencode/goals/acts/goal.yaml": GOAL, "done.txt": "done\n" })
-    try {
-      const sessionID = await newSession(host)
-      const rpc = (host.client as any).rpc(GoalRpc)
-      await host.client.session.command({ sessionID, name: "goal", text: "start acts" } as any)
-      const started = await waitStatus(host, ["needs_review"], 60000, "acts")
-      const sha = commit(host, "oracle.txt", "owner oracle\n", "test: owner oracle for acts")
-      // Clear the composer: the needs_review question-tool review is not the one under test.
-      for (const f of await forms(host, sessionID)) await (host.client.session.form as any).cancel({ sessionID, formID: f.id }).catch(() => {})
 
-      // One form lists every act that applies now, each with its context.
-      const opened = await rpc.acts({ sessionID })
-      expect(opened).toMatchObject({ ok: true })
-      let form = await formWith(host, sessionID, "Owner acts for acts")
-      const labels = form.fields[0].options.map((o: any) => o.label)
-      expect(labels).toEqual(["Resume acts", "Approve C1", "Reject C1", `Bless oracle.txt at ${sha.slice(0, 12)}`, `Rebase baseline to ${sha.slice(0, 12)}`, "Cancel operation"])
-      const described = (label: string) => form.fields[0].options.find((o: any) => o.label === label).description as string
-      expect(described("Resume acts")).toContain("needs_review")
-      expect(described("Approve C1")).toContain("the owner signs off the plan")
-      expect(described(`Bless oracle.txt at ${sha.slice(0, 12)}`)).toContain("test: owner oracle for acts")
-      expect(described(`Rebase baseline to ${sha.slice(0, 12)}`)).toContain("protected: oracle.txt")
-      expect(form.fields[0].title).toContain(`Status: needs_review`)
-
-      // reject
-      await choose(host, sessionID, form, "Reject C1")
-      expect(await find(host, "acts", (e) => e.type === "reject" && e.criterion === "C1")).toMatchObject({ actorSessionID: sessionID })
-      expect((await run(host, "acts")).criteria.C1).toMatchObject({ status: "fail", by: "human" })
-
-      // approve
-      await rpc.acts({ sessionID })
-      form = await formWith(host, sessionID, "Owner acts for acts")
-      await choose(host, sessionID, form, "Approve C1")
-      expect(await find(host, "acts", (e) => e.type === "approve" && e.criterion === "C1")).toMatchObject({ actorSessionID: sessionID })
-      await until(async () => ((await run(host, "acts")).status !== "verifying" ? true : undefined), 30000)
-      for (const f of await forms(host, sessionID)) await (host.client.session.form as any).cancel({ sessionID, formID: f.id }).catch(() => {})
-
-      // bless
-      await rpc.acts({ sessionID })
-      form = await formWith(host, sessionID, "Owner acts for acts")
-      await choose(host, sessionID, form, `Bless oracle.txt at ${sha.slice(0, 12)}`)
-      expect(await find(host, "acts", (e) => e.type === "protected-bless")).toMatchObject({ path: "oracle.txt", commit: sha })
-
-      // rebase
-      await rpc.acts({ sessionID })
-      form = await formWith(host, sessionID, "Owner acts for acts")
-      await choose(host, sessionID, form, `Rebase baseline to ${sha.slice(0, 12)}`)
-      expect(await find(host, "acts", (e) => e.type === "baseline-rebase")).toMatchObject({ from: started.base.commit, to: sha })
-
-      // resume
-      const stopped = (await run(host, "acts")).status
-      expect(["paused", "needs_review"]).toContain(stopped)
-      await rpc.acts({ sessionID })
-      form = await formWith(host, sessionID, "Owner acts for acts")
-      await choose(host, sessionID, form, "Resume acts")
-      expect(await find(host, "acts", (e) => e.type === "resumed")).toMatchObject({ by: "owner" })
-      for (const act of ["reject", "approve", "bless", "rebase", "resume"])
-        expect(await find(host, "acts", (e) => e.type === "decision-resolved" && e.action === act)).toMatchObject({ kind: "owner-acts", ok: true })
-    } finally {
-      await host.stop()
+/** A goal in needs_review whose review the worker asked with the question
+ *  tool (that form holds the session), an owner commit of its protected
+ *  oracle, and the owner-acts form opened over it. */
+async function actsHost() {
+  const asked = new Set<string>()
+  const host = await goalHost(script((req: ChatRequest, turn) => {
+    const lines = req.messages.map(text).join("\n").split("\n")
+    const payload = lines.findLast((s) => s.startsWith("GOAL_DECISION_JSON:"))
+    const presentation = lines.findLast((s) => s.startsWith("GOAL_DECISION_ASK:")) ?? payload
+    if (payload && !asked.has(presentation!)) {
+      asked.add(presentation!)
+      return { toolCalls: [{ name: "question", args: JSON.parse(payload.slice("GOAL_DECISION_JSON:".length)) }] }
     }
-  }, 300000)
-})
+    if (turn.trigger.includes("goal started") && turn.results === 0) return { toolCalls: [{ name: "goal_claim", args: { summary: "asks for sign-off", evidence: { C1: "owner reviews", C2: "done.txt" } } }] }
+    return turn.results === 0 ? hold : { text: "Holding for the owner." }
+  }), { ".opencode/goals/acts/goal.yaml": ACTS_GOAL, "done.txt": "done\n" })
+  const sessionID = await newSession(host)
+  const rpc = (host.client as any).rpc(GoalRpc)
+  await host.client.session.command({ sessionID, name: "goal", text: "start acts" } as any)
+  const started = await waitStatus(host, ["needs_review"], 60000, "acts")
+  const sha = commit(host, "oracle.txt", "owner oracle\n", "test: owner oracle for acts")
+  // The review's question-tool form is open and holds the session.
+  const review = await until(async () => (await forms(host, sessionID))[0], 30000)
+  expect(JSON.stringify(review)).not.toContain("Owner acts for acts")
+  const opened = await rpc.acts({ sessionID })
+  // Plain checks: bun's toMatchObject writes an asymmetric matcher back into the received object.
+  expect(opened.ok).toBe(true)
+  expect(typeof opened.decisionId).toBe("string")
+  return { host, sessionID, rpc, started, sha, opened }
+}
+
+/** The native form of exactly this owner-acts decision: asked natively, not merely reported. */
+async function actsForm(host: Host, sessionID: string, opened: { ok: boolean; decisionId: string }) {
+  expect(opened).toMatchObject({ ok: true })
+  const asked = await find(host, "acts", (e) => e.type === "decision-form-asked" && e.decision === opened.decisionId)
+  expect(asked).toMatchObject({ kind: "owner-acts", presentation: "native-form" })
+  const form = await until(async () => (await forms(host, sessionID)).find((f) => f.id === asked.formID), 30000)
+    .catch(async (error) => { throw new Error(`${error}; forms: ${JSON.stringify((await forms(host, sessionID)).map((f) => ({ id: f.id, t: f.title, s: f.status })))}; want ${asked.formID}`) })
+  expect(JSON.stringify(form)).toContain("Owner acts for acts")
+  return form
+}
