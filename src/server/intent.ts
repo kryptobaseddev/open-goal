@@ -21,7 +21,8 @@ export function directGoalCommand(text: string, slugs: readonly string[]): boole
     case "amend": return !arg || arg === "confirm" || rest.length === 1 && named(rest[0]!)
     // T183: the owner rebases the run's baseline to one named commit (or HEAD).
     // It is never a conversational instruction for the agent to interpret.
-    case "rebase": return rest.length <= 1
+    // T194: from a session with no bound run the goal is named first.
+    case "rebase": return rest.length <= 1 || rest.length === 2 && named(rest[0]!)
     // T193: the owner blesses one protected path, optionally at one commit.
     // A leading slug (it names a known goal) may precede the path and commit.
     case "bless": return rest.length >= 1 && (rest.length <= 2 || rest.length === 3 && named(rest[0]!))

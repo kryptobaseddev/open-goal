@@ -38,6 +38,8 @@ export function goalHelp({ version, goalsRel, archiveRel, legacyGoalsRel, legacy
     "- `/goal validate <slug>` · `/goal list [all]` — validate a contract; list live (or +archived) goals",
     "- `/goal reload` — after a plugin hot-load: re-announce the tool/command surface and mirror disk runs into this server; writes nothing and resumes nothing",
     "- `/goal cleo [install|init|sync|rollup]` — probe the CLEO CLI and this project's .cleo workspace (initialized / uninitialized / CLI absent); `install` and `init` run the exact documented command only on your explicit choice, never silently and never with sudo; `sync` writes per-gate evidence through the CLI; `rollup` shows proven vs unproven saga/epic work read-only",
+    // T194: the resolution order owner commands follow, in the same words as src/engine/owner-target.ts.
+    "- Which goal an owner command acts on: the run bound to this session; else the goal you name (`<slug>`, after the `<C#>` for approve/reject, as in `/goal rebase <slug> [<commit>]`); else the single goal this session launched or is being asked about that is waiting on you; else the project's only live goal. Anything else lists just those candidates with the exact command for each — nothing acts on a goal nobody named.",
     "",
     "## Worker tools (the agent in the loop)",
     "- `goal_progress` — record the step you are on, one line of change, the next action",
