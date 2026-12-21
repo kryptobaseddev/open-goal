@@ -85,6 +85,8 @@ export function renderSystemBlock(contract: Contract, lock: string, goalsRel = "
   if (contract.stop.escalate_when.length) out.push(`Stop and call goal_block when: ${contract.stop.escalate_when.join("; ")}`)
   if (contract.autonomy.level)
     out.push(`Autonomy level (owner-set): ${contract.autonomy.level}. Routine stalls, clean restarts, accepted amendments and verifier retries need no second owner act. Human criteria, outward/destructive acts, real blockers and contract or oracle changes still stop and ask.`)
+  if (contract.autonomy.delegate?.length)
+    out.push(`Delegated owner acts (owner-set): ${contract.autonomy.delegate.join(", ")}. A lead outside this run may run them through goal_manage, journaled, only when no protected-path commit in the range was made by this run. You are never a delegate: never edit protected paths to get them blessed.`)
   out.push(`Contract file: ${goalsRel}/${contract.id}/goal.yaml`)
   out.push("</goal_contract>")
   out.push("")

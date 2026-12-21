@@ -100,6 +100,23 @@ export const M = {
   // T193: the owner blessed one protected path at one commit.
   protectedBlessed: (slug: string, path: string, commit: string) =>
     msg("goal.protected.blessed", "success", `Protected path ${path} of ${slug} blessed at ${commit.slice(0, 12)}. Verification accepts it while it holds exactly that commit's bytes; any later edit is caught again. The contract and its protect list are unchanged.`, [status, verify]),
+  // T197: integrity failed only on protected paths changed in committed
+  // history since the baseline. One click blesses one exact path at the exact
+  // commit; the provenance (commits, authors, diff size) is in the question.
+  protectedCommitted: (slug: string, base: string, head: string, paths: ReadonlyArray<{ path: string; added: number; removed: number; commits: ReadonlyArray<{ sha: string; author: string; subject: string }> }>, extra: Choice[] = []) =>
+    msg("goal.protected.committed", "warning", [
+      `INTEGRITY on ${slug}: protected path${paths.length === 1 ? "" : "s"} changed in committed history since the run baseline ${base.slice(0, 12)}, not in the worker's uncommitted edits.`,
+      ...paths.map((p) => `- ${p.path} (+${p.added} -${p.removed}, ${base.slice(0, 12)}..${head.slice(0, 12)}): ${p.commits.slice(0, 5).map((c) => `${c.sha.slice(0, 12)} ${c.author} "${c.subject.slice(0, 80)}"`).join("; ") || "no single commit names it"}`),
+      `Bless accepts one path at exactly commit ${head.slice(0, 12)} (any later edit is caught again). Rebase moves the baseline to ${head.slice(0, 12)} and accepts every change before it.`,
+    ].join("\n"), [
+      ...paths.map((p) => ({ label: `Bless ${p.path} at ${head.slice(0, 12)}`, run: `/goal bless ${slug} ${p.path} ${head}`, act: "bless", arg: `${p.path} ${head}` })),
+      { label: `Rebase baseline to ${head.slice(0, 12)}`, run: `/goal rebase ${slug} ${head}`, act: "rebase", arg: head },
+      ...extra,
+      { label: "Cancel operation", run: "keep the baseline and blessings unchanged; verification keeps failing on these paths" },
+    ], "question"),
+  // T197: every owner act that applies to the goal now, each with its context.
+  ownerActs: (slug: string, title: string, context: string, choices: Choice[]) =>
+    msg("goal.owner.acts", "info", `Owner acts for ${slug} ("${title}").\n${context}`, [...choices, { label: "Cancel operation", run: "keep the goal unchanged" }], "question"),
   pausedAdmissionError: (reason: string) =>
     msg("goal.paused.admission", "error", `Goal paused: the host could not send the next turn (${reason}).`, [resume, abort], "error"),
   awaitingAnswer: (question: string) =>

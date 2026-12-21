@@ -142,6 +142,32 @@ export const worktreeBlob = (cwd: string, path: string): string | undefined => {
 export const filesBetween = (cwd: string, from: string, to: string): string[] =>
   from.startsWith("-") || to.startsWith("-") ? [] : git(cwd, ["diff", "--name-only", "--relative", from, to, "--"]).out.split("\n").filter(Boolean)
 
+/** T197: the commits in `from..to` (newest first) with their committer time
+ *  (ms), author, subject, raw trailer block and the project-relative files each
+ *  touched. Merge commits list no files (git log's default). */
+export type RangeCommit = { sha: string; committedAt: number; author: string; subject: string; trailers: string; paths: string[] }
+export function rangeCommits(cwd: string, from: string, to: string): RangeCommit[] {
+  if (from.startsWith("-") || to.startsWith("-") || !isRepo(cwd)) return []
+  const r = git(cwd, ["log", "--no-color", "--relative", "--name-only", "--format=%x1e%H%x1f%ct%x1f%an%x1f%s%x1f%(trailers:only,unfold)%x1d", `${from}..${to}`, "--"])
+  if (!r.ok) return []
+  return r.out.split("\x1e").filter((chunk) => chunk.trim()).map((chunk) => {
+    const [head = "", files = ""] = chunk.split("\x1d")
+    const [sha = "", ct = "0", author = "", subject = "", trailers = ""] = head.split("\x1f")
+    return { sha: sha.trim(), committedAt: Number(ct) * 1000, author, subject, trailers: trailers.trim(), paths: files.split("\n").map((f) => f.trim()).filter(Boolean) }
+  }).filter((c) => c.sha)
+}
+
+/** T197: the commits reachable from `to` but not `from` (rev-list). */
+export const commitsBetween = (cwd: string, from: string, to: string): string[] =>
+  from.startsWith("-") || to.startsWith("-") ? [] : git(cwd, ["rev-list", `${from}..${to}`, "--"]).out.split("\n").map((s) => s.trim()).filter(Boolean)
+
+/** T197: lines added and removed in `path` between two commits. */
+export function numstat(cwd: string, from: string, to: string, path: string): { added: number; removed: number } {
+  if ([from, to, path].some((s) => s.startsWith("-"))) return { added: 0, removed: 0 }
+  const [added = "0", removed = "0"] = git(cwd, ["diff", "--numstat", "--relative", from, to, "--", path]).out.split("\n")[0]?.split("\t") ?? []
+  return { added: Number(added) || 0, removed: Number(removed) || 0 }
+}
+
 /** Files changed relative to `base` (committed, staged, unstaged and untracked),
  *  as paths relative to `cwd`: `--relative` (ls-files already is) so a project
  *  below the git root matches its globs and never sees files outside it.

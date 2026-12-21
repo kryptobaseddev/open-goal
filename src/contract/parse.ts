@@ -7,10 +7,12 @@ import {
   AMEND_CLASSES,
   AUTONOMY_LEVEL_POLICY,
   AUTONOMY_LEVELS,
+  DELEGABLE_ACTS,
   CHECK_KINDS,
   CLEO_GATES,
   type AmendClass,
   type AutonomyLevel,
+  type DelegableAct,
   type CleoGate,
   type CleoTaskLink,
   type GoalAcRef,
@@ -367,6 +369,17 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
       else err("autonomy.amend", `unknown change class "${String(value)}"; allowed: ${AMEND_CLASSES.join(", ")}`)
     }
   }
+  // T197: owner act classes delegated to a non-worker lead. Owner-set, like the
+  // rest of autonomy: no agent amendment can change it (policy.ts).
+  const delegate: DelegableAct[] = []
+  if (autonomyRaw.delegate !== undefined) {
+    if (!Array.isArray(autonomyRaw.delegate)) err("autonomy.delegate", `delegate must be a list of ${DELEGABLE_ACTS.join(", ")}`)
+    else for (const value of autonomyRaw.delegate) {
+      const v = str(value)
+      if (v && (DELEGABLE_ACTS as readonly string[]).includes(v)) { if (!delegate.includes(v as DelegableAct)) delegate.push(v as DelegableAct) }
+      else err("autonomy.delegate", `unknown owner act class "${String(value)}"; delegable: ${DELEGABLE_ACTS.join(", ")}`)
+    }
+  }
   const ceiling = level ? AUTONOMY_LEVEL_POLICY[level] : undefined
   // Narrowing is allowed and named; widening is not possible through a level.
   for (const c of explicitAmend ?? []) if (ceiling && !ceiling.amend.includes(c)) warn("autonomy.amend", `"${c}" is outside autonomy.level ${level}; it is not granted`)
@@ -386,6 +399,7 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
     on_stall: onStall,
     ...(autonomyRaw.visit_new_projects === true ? { visit_new_projects: true } : {}),
     ...(autonomyRaw.continue_past_budget === true ? { continue_past_budget: true } : {}),
+    ...(delegate.length ? { delegate } : {}),
   }
   const verificationRaw = isRecord(raw.verification) ? raw.verification : {}
   const mode = pick<VerificationMode>("verification.mode", verificationRaw.mode, ["host", "host+verifier", "strict"] as const, "host+verifier")

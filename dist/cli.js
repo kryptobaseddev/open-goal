@@ -7749,6 +7749,7 @@ var AUTONOMY_LEVEL_POLICY = {
   standard: { on_stall: "continue", amend: ["timeout", "recover"] },
   full: { on_stall: "continue", amend: ["timeout", "budget", "plan", "recover"] }
 };
+var DELEGABLE_ACTS = ["rebase", "bless"];
 var CLEO_GATES = ["implemented", "testsPassed", "qaPassed"];
 var gateForCheck = (check) => {
   if (check.kind === "command")
@@ -8091,6 +8092,20 @@ function parseContract(text, options = {}) {
           err("autonomy.amend", `unknown change class "${String(value)}"; allowed: ${AMEND_CLASSES.join(", ")}`);
       }
   }
+  const delegate = [];
+  if (autonomyRaw.delegate !== undefined) {
+    if (!Array.isArray(autonomyRaw.delegate))
+      err("autonomy.delegate", `delegate must be a list of ${DELEGABLE_ACTS.join(", ")}`);
+    else
+      for (const value of autonomyRaw.delegate) {
+        const v = str2(value);
+        if (v && DELEGABLE_ACTS.includes(v)) {
+          if (!delegate.includes(v))
+            delegate.push(v);
+        } else
+          err("autonomy.delegate", `unknown owner act class "${String(value)}"; delegable: ${DELEGABLE_ACTS.join(", ")}`);
+      }
+  }
   const ceiling = level ? AUTONOMY_LEVEL_POLICY[level] : undefined;
   for (const c of explicitAmend ?? [])
     if (ceiling && !ceiling.amend.includes(c))
@@ -8107,7 +8122,8 @@ function parseContract(text, options = {}) {
     amend,
     on_stall: onStall,
     ...autonomyRaw.visit_new_projects === true ? { visit_new_projects: true } : {},
-    ...autonomyRaw.continue_past_budget === true ? { continue_past_budget: true } : {}
+    ...autonomyRaw.continue_past_budget === true ? { continue_past_budget: true } : {},
+    ...delegate.length ? { delegate } : {}
   };
   const verificationRaw = isRecord2(raw.verification) ? raw.verification : {};
   const mode = pick("verification.mode", verificationRaw.mode, ["host", "host+verifier", "strict"], "host+verifier");

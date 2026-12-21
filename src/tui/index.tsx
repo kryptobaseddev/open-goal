@@ -675,6 +675,23 @@ export default {
                 },
               },
               {
+                // T197: every owner act that applies now, as one native form.
+                id: "goal.owner-acts",
+                title: "Goal: Owner acts (form)",
+                group: "Goal",
+                palette: true,
+                enabled: () => !!currentSession(),
+                run: async () => {
+                  const sessionID = currentSession()
+                  if (!sessionID) return
+                  const location = locationOf(sessionID)
+                  try {
+                    const result = await rpc.acts({ sessionID }, location ? { location } : undefined)
+                    context.ui.toast.show({ title: "Goal owner acts", message: result.message, variant: result.ok ? "info" : "warning" })
+                  } catch (error) { context.ui.toast.show({ title: "Goal owner acts", message: String(error), variant: "warning" }) }
+                },
+              },
+              {
                 id: "goal.abort",
                 title: "Goal: Abort",
                 group: "Goal",

@@ -131,6 +131,13 @@ export type RunState = {
   parentSessionID?: string
   /** T207: sessions this run was attached away from; they stay its workers. */
   workers?: string[]
+  /**
+   * T197: commits the host saw appear in the execution root during this run's
+   * worker turns, recorded since `since` (ms). A delegated bless or protected
+   * rebase is refused when one of them, or a run commit landed before `since`,
+   * is in its range. Optional and additive.
+   */
+  workerCommits?: { since: number; commits: string[] }
   /** v0.8.0: peer availability announcements and the candidates they produced. */
   peer?: {
     lastAt?: number
