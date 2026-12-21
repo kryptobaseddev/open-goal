@@ -8827,8 +8827,10 @@ var matchesAny = (file, globs) => globs.some((g) => globToRegExp(g.replace(/^\.\
 // src/engine/store.ts
 import { appendFileSync, closeSync as closeSync2, existsSync as existsSync6, fsyncSync as fsyncSync2, mkdirSync as mkdirSync2, openSync as openSync2, readFileSync as readFileSync5, readdirSync as readdirSync3, renameSync as renameSync2, unlinkSync, writeFileSync, writeSync as writeSync2 } from "node:fs";
 import { dirname as dirname3, join as join6 } from "node:path";
-function announcement(event, written) {
-  return written ? event : { ...event, persisted: false };
+function announceAfterWrite(ledger, written, events = []) {
+  if (written)
+    for (const event of events)
+      ledger(event);
 }
 var runGeneration = (state) => ({
   revision: state.revision ?? 0,
@@ -9448,8 +9450,7 @@ async function tick(deps) {
   const write = (state, announce = []) => {
     const outcome = deps.store.writeRun(state);
     const written = !outcome || outcome.written;
-    for (const event of announce)
-      deps.store.ledger(state.slug, announcement(event, written));
+    announceAfterWrite((event) => deps.store.ledger(state.slug, event), written, announce);
     if (written)
       return true;
     if (outcome.journalled)

@@ -59,9 +59,6 @@ describe("ledger events follow the run state they announce (T233)", () => {
       const second = await at((p) => p.event.type === "progress" && p.event.note === "second note while flagged")
       expect(second.run?.status).toBe("needs_review")
       expect(second.run?.progress?.note).toBe("second note while flagged")
-
-      // No announced line carries the refused-write marker here.
-      expect(probes().filter((p) => p.event.persisted === false)).toEqual([])
     } finally {
       await host.stop()
     }

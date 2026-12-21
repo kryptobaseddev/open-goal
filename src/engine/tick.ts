@@ -24,7 +24,7 @@ import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./l
 import { recordTurn } from "./tick-record"
 import { tickAdapter, type HarnessAdapter, type HarnessName } from "./harness"
 import { resolveStoreRoots } from "./store-root"
-import { announcement, type LedgerInput, type RunWriteOutcome } from "./store"
+import { announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "./store"
 import type { VerifyOutcome } from "../verify/pipeline"
 
 /** The plugin's own defaults, so a tick agrees with the adapter unless overridden. */
@@ -130,7 +130,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   const write = (state: RunState, announce: LedgerInput[] = []): boolean => {
     const outcome = deps.store.writeRun(state)
     const written = !outcome || outcome.written
-    for (const event of announce) deps.store.ledger(state.slug, announcement(event, written))
+    announceAfterWrite((event) => deps.store.ledger(state.slug, event), written, announce)
     if (written) return true
     if (outcome.journalled)
       log.push(`refused to overwrite a newer run.json for ${state.slug}: this tick holds generation ${outcome.mine.revision}, disk is generation ${outcome.disk.revision} (${outcome.reason}); the disk bytes were left untouched and a stale-write receipt was journalled`)

@@ -12,7 +12,7 @@ import type { AmendmentStore } from "./amendments"
 import { isHarnessIdentity } from "./harness-identity"
 import { restartDecision } from "./interrupt-policy"
 import { initialRun, isActive, isTerminal, setStatus, type RunState } from "./state"
-import { announcement, type Store } from "./store"
+import { announceAfterWrite, type Store } from "./store"
 
 export type RecoveryHost = {
   store: Pick<Store, "slugs" | "readContract" | "writeRun" | "ledger" | "readRunRaw" | "recent" | "locate" | "keepCorruptRun">
@@ -51,12 +51,12 @@ export function recoverRuns(host: RecoveryHost) {
       if (decision.action === "resume" || recoveredAccept) {
         // T233: the row is written before the event that announces it.
         const written = host.store.writeRun(state).written
-        host.store.ledger(slug, announcement({ type: "recovered", status: "resumed", reason: recoveredAccept ? "an owner-accepted amendment was committed before the restart" : decision.reason }, written))
+        announceAfterWrite((event) => host.store.ledger(slug, event), written, [{ type: "recovered", status: "resumed", reason: recoveredAccept ? "an owner-accepted amendment was committed before the restart" : decision.reason }])
         host.pendingResumes.push(state)
       } else if (decision.action === "pause") {
         setStatus(state, "paused", `host restarted; ${decision.reason}`)
         const written = host.store.writeRun(state).written
-        host.store.ledger(slug, announcement({ type: "recovered", status: "paused", code: decision.code, reason: decision.reason }, written))
+        announceAfterWrite((event) => host.store.ledger(slug, event), written, [{ type: "recovered", status: "paused", code: decision.code, reason: decision.reason }])
       }
     }
     // T072: EVERY goal on disk — terminal ones included — is mirrored in
@@ -124,8 +124,7 @@ export function repairRunState(host: RecoveryHost, slug: string, text: string, d
     if (recorded?.status) state.criteria[id] = { status: recorded.status, rejections: 0, ...(recorded.by ? { by: recorded.by } : {}) }
   }
   setStatus(state, "paused", "run state was repaired from its own ledger and evidence; resume when ready")
-  host.store.writeRun(state)
-  host.store.ledger(slug, { type: "run-state-repaired", kept, runId, lock, sessionID, duplicateKeys: duplicates, turn: state.turn })
+  announceAfterWrite((event) => host.store.ledger(slug, event), host.store.writeRun(state).written, [{ type: "run-state-repaired", kept, runId, lock, sessionID, duplicateKeys: duplicates, turn: state.turn }])
   host.notice(sessionID, M.runStateRepaired(slug, kept))
   return state
 }

@@ -27,15 +27,15 @@ export type LedgerInput = { type: string; t?: number; [key: string]: unknown }
 
 /**
  * T233: the ledger event that announces a run.json transition is appended
- * AFTER that write, so "the ledger shows X" implies "run.json reflects X" for
- * every reader (resume, the board, goal_status, verifiers, peers). A write the
- * T172 guard refused still leaves its audit line, marked `persisted: false`
- * after the stale-write receipt, so no reader takes it for persisted state.
- * A crash between the two writes leaves state without its event: the ledger
- * is the audit, and every reader of it tolerates a missing line.
+ * AFTER that write, and only when the write landed, so "the ledger shows X"
+ * implies "run.json reflects X" for every reader (resume, the board,
+ * goal_status, verifiers, peers, the summary). A write the T172 guard refused
+ * is a transition that never happened: its only line is the stale-write
+ * receipt. A crash between the two writes leaves state without its event; the
+ * ledger is the audit, and its readers tolerate a missing line.
  */
-export function announcement(event: LedgerInput, written: boolean): LedgerInput {
-  return written ? event : { ...event, persisted: false }
+export function announceAfterWrite(ledger: (event: LedgerInput) => void, written: boolean, events: LedgerInput[] = []) {
+  if (written) for (const event of events) ledger(event)
 }
 
 export type RunWriteOutcome =

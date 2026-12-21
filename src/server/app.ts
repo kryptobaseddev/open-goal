@@ -12,7 +12,7 @@ import type { Contract } from "../contract/types"
 import { isHostCheck } from "../contract/types"
 import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageAction } from "../rpc"
 import { account, budgetUse, initialRun, isActive, isTerminal, modelCan, ownerCan, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
-import { Store, announcement, type LedgerInput, type RunWriteOutcome } from "../engine/store"
+import { Store, announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "../engine/store"
 import { LEGACY_ARCHIVE_REL, LEGACY_GOALS_REL, resolveStoreRoots, storePathKind, type StoreRoots } from "../engine/store-root"
 import { globMatch, targetPaths } from "../engine/write-guard"
 import { executeStoreMigration, migrationPlanDigest, planStoreMigration, StoreMigrationError, type StoreMigrationPlan } from "../engine/store-migration"
@@ -390,7 +390,8 @@ export class GoalApp {
   private divergenceRefusal(state: RunState, disk: { diskLock: string }): string { return divergenceRefusal(state, disk) }
 
   /** T233: `announce` names the ledger events of this transition; they are
-   * appended only after run.json holds it (see `announcement`). */
+   * appended only after run.json holds it, never after a refused write
+   * (see `announceAfterWrite`). */
   private persist(state: RunState, options: { replace?: boolean; announce?: LedgerInput[] } = {}): RunWriteOutcome {
     account(state)
     if (!isActive(state.status)) state.activity = undefined // T053: no stale tracer on stopped/terminal states
@@ -414,7 +415,7 @@ export class GoalApp {
 
   /** T233: append a transition's events after its run.json write. */
   private journal(slug: string, outcome: RunWriteOutcome, events: LedgerInput[] = []) {
-    for (const event of events) this.store.ledger(slug, announcement(event, outcome.written))
+    announceAfterWrite((event) => this.store.ledger(slug, event), outcome.written, events)
   }
 
   private factsOf(sessionID: string): SessionFacts {
@@ -554,11 +555,11 @@ export class GoalApp {
         continued,
       })
       const file = this.store.evidence(state.slug, state.runId, `summary-turn-${state.turn}-${Date.now()}`, summary)
-      this.store.ledger(state.slug, { type: "summary", turn: state.turn, status: state.status, headline: summary.headline, file })
+      // T233: the status this summary reports is on disk before its line.
+      this.persist(state, { announce: [{ type: "summary", turn: state.turn, status: state.status, headline: summary.headline, file }] })
       void this.rpc?.events.emit("summary", { sessionID: state.sessionID, slug: state.slug, status: state.status, headline: summary.headline, title: summary.title, digest: summary.digest, text: summary.text }).catch(() => {})
       this.noticeM(state.sessionID, M.goalSummary(summary.headline, summary.caveats.length + summary.scopeAudit.length, state.status))
       await this.transcript(state.sessionID, `◎ goal.summary (${state.status}) — ${summary.headline}. ${summary.followUps[0] ?? ""}`)
-      this.persist(state)
       return summary
     } catch {
       // the summary is a reporting layer; a failure here never changes the run
@@ -1346,9 +1347,9 @@ export class GoalApp {
       clearTimeout(this.timers.get(state.sessionID))
       setStatus(state, "paused", "amendment staged; awaiting owner review")
       state.amendments.push({ change: diff.summary, rationale: `staged proposal ${p.id}`, at: now, status: "proposed" })
-      this.persist(state)
+      const staged = this.persist(state)
       this.invalidateOldDecision(state, "superseded by a staged amendment review; old contract remains locked")
-      this.store.ledger(state.slug, { type: "amendment-staged", decisionId: p.id, sessionID, runId: p.runId, lock: p.lock, nextLock: p.nextLock, summary: diff.summary, ...(outsidePolicy.length ? { outsidePolicy } : {}) })
+      this.journal(state.slug, staged, [{ type: "amendment-staged", decisionId: p.id, sessionID, runId: p.runId, lock: p.lock, nextLock: p.nextLock, summary: diff.summary, ...(outsidePolicy.length ? { outsidePolicy } : {}) }])
       return { staged: p, outsidePolicy }
     })
     if (!outcome) throw new Error("Amendment staging produced no outcome; nothing changed")
@@ -1376,6 +1377,7 @@ export class GoalApp {
     if (!this.amendmentReviews.reserve(p.id)) throw new Error("Could not reserve the policy amendment; nothing applied")
     const result = amendedState(state, prior, next, nextLock, `agent policy (${classes.join(", ")}): ${recovery ? "adopted out-of-band disk contract" : rationale} [${p.id}]`, now)
     const approved = this.amendmentReviews.writeAhead(p.id, { state: result, acceptedAt: now })
+    let adopted: RunWriteOutcome
     try {
       const applied = this.store.commitAmendment(approved)
       Object.assign(state, applied)
@@ -1383,7 +1385,7 @@ export class GoalApp {
       delete state.verdict
       if (!next.priority) delete state.priority
       this.loaded.set(state.slug, { contract: next, lock: nextLock, text: nextText })
-      this.persist(state)
+      adopted = this.persist(state)
     } catch (error) {
       this.store.ledger(state.slug, { type: "amendment-commit-interrupted", decisionId: p.id, error: String(error) })
       throw new Error(`Policy amendment commit interrupted; its journal is kept for recovery on reload: ${String(error)}`)
@@ -1391,7 +1393,7 @@ export class GoalApp {
     this.amendmentReviews.update(p.id, { status: "succeeded", result: `Applied by the agent under the owner-set policy (${classes.join(", ")}); the owner may undo it with /goal revert ${state.slug}.` })
     this.retireAmendmentReviews(approved)
     this.invalidateOldDecision(state)
-    if (recovery) this.store.ledger(state.slug, { type: "divergence-adopted", by: "agent-policy", decisionId: p.id, oldLock, newLock: nextLock, policyClasses: classes })
+    if (recovery) this.journal(state.slug, adopted, [{ type: "divergence-adopted", by: "agent-policy", decisionId: p.id, oldLock, newLock: nextLock, policyClasses: classes }])
     this.noticeM(state.sessionID, M.policyApplied(kind, classes.join(", "), diff.summary, state.slug))
     this.emitUpdate(state)
     return { ok: true, applied: true, appliedBy: "agent-policy", decisionId: p.id, slug: state.slug, runId: state.runId, lock: oldLock, nextLock, policyClasses: classes, diff,
@@ -1455,9 +1457,9 @@ export class GoalApp {
         clearTimeout(this.timers.get(state.sessionID))
         setStatus(state, "paused", "divergent disk contract under owner review")
       }
-      this.persist(state)
+      const staged = this.persist(state)
       this.invalidateOldDecision(state, "superseded by a divergence recovery review")
-      this.store.ledger(state.slug, { type: "divergence-staged", decisionId: p.id, sessionID, runId: state.runId, lock: state.lock, diskLock: disk.lock, provenance, ...(locked.autonomy.amend.length ? { outsidePolicy: allowed.reasons } : {}) })
+      this.journal(state.slug, staged, [{ type: "divergence-staged", decisionId: p.id, sessionID, runId: state.runId, lock: state.lock, diskLock: disk.lock, provenance, ...(locked.autonomy.amend.length ? { outsidePolicy: allowed.reasons } : {}) }])
       return { staged: p, outsidePolicy: locked.autonomy.amend.length ? allowed.reasons : [] }
     })
     if (outcome.applied) return outcome.applied
@@ -1500,11 +1502,11 @@ export class GoalApp {
           delete state.verdict
           if (!next.contract!.priority) delete state.priority
           this.loaded.set(state.slug, { contract: next.contract!, lock: next.lock, text: request.nextText })
-          this.persist(state)
+          const adopted = this.persist(state)
           this.amendmentReviews.update(request.id, { status: "succeeded", result: `Adopted the disk contract as ${state.lock}; the goal stays paused.` })
           this.retireAmendmentReviews(approved)
           this.invalidateOldDecision(state)
-          this.store.ledger(request.slug, { type: "divergence-adopted", by: "owner", decisionId: request.id, oldLock: request.lock, newLock: request.nextLock })
+          this.journal(request.slug, adopted, [{ type: "divergence-adopted", by: "owner", decisionId: request.id, oldLock: request.lock, newLock: request.nextLock }])
           this.noticeM(request.sessionID, M.divergenceAdopted(request.slug))
           this.emitUpdate(state)
         } catch (error) {
@@ -1556,9 +1558,9 @@ export class GoalApp {
     const from = state.lock
     Object.assign(state, applied)
     this.loaded.set(state.slug, { contract: prior.contract, lock: prior.lock, text: priorText })
-    this.persist(state)
+    const reverted = this.persist(state)
     this.amendmentReviews.update(p.id, { status: "succeeded", result: `Reverted to ${prior.lock}.` })
-    this.store.ledger(state.slug, { type: "reverted", by: "owner", decisionId: p.id, revertedDecisionId: last.id, from, to: prior.lock })
+    this.journal(state.slug, reverted, [{ type: "reverted", by: "owner", decisionId: p.id, revertedDecisionId: last.id, from, to: prior.lock }])
     this.emitUpdate(state)
     return { ok: true, message: `Reverted ${state.slug} to ${prior.lock.slice(0, 12)} (undoing agent change ${last.id}); journalled as ${p.id}.` }
   }
@@ -1690,14 +1692,14 @@ export class GoalApp {
       const rejected = selected?.value === "reject"
       const comment = typeof value === "string" ? value : "Invalid response; revise and review again."
       this.amendmentReviews.update(request.id, { status: rejected ? "rejected" : "commented", comment, result: "No contract change authorized." })
+      const feedback: LedgerInput = { type: "amendment-feedback", decisionId: request.id, status: rejected ? "rejected" : "commented", comment }
       await this.serial(() => {
         const state = this.runs.get(request.targetSessionID)
         if (state?.runId === request.runId && state.lock === request.lock) {
           const entry = state.amendments.find((a) => a.rationale === `staged proposal ${request.id}` && a.status === "proposed")
           if (entry) { entry.status = "rejected"; entry.rationale = comment }
-          this.persist(state)
-        }
-        this.store.ledger(request.slug, { type: "amendment-feedback", decisionId: request.id, status: rejected ? "rejected" : "commented", comment })
+          this.persist(state, { announce: [feedback] })
+        } else this.store.ledger(request.slug, feedback) // no live run row: the review store holds the answer
       })
       if (!rejected) await this.ctx.session.prompt({ sessionID: request.sessionID, text: `Owner commentary for amendment ${request.id} of ${request.slug}: ${JSON.stringify(comment)}. Nothing was accepted or resumed. Use goal_propose_amendment with a revised validated contract and the current lock; never edit goal.yaml directly.`, resume: true } as any)
       return
@@ -1736,10 +1738,10 @@ export class GoalApp {
         delete state.verdict
         if (!next.contract.priority) delete state.priority
         this.loaded.set(state.slug, { contract: next.contract, lock: next.lock, text: request.nextText })
-        this.persist(state)
+        const amended = this.persist(state)
         this.amendmentReviews.update(request.id, { status: "succeeded", result: `Amended ${state.slug} to ${state.lock}; the goal resumes.` })
         this.retireAmendmentReviews(approved)
-        if (ownerChat) this.store.ledger(request.slug, { type: "amendment-chat-resolved", decisionId: request.id, ownerMessageID: ownerChat.messageID, lock: state.lock, ok: true })
+        if (ownerChat) this.journal(request.slug, amended, [{ type: "amendment-chat-resolved", decisionId: request.id, ownerMessageID: ownerChat.messageID, lock: state.lock, ok: true }])
         this.invalidateOldDecision(state)
         // v0.8.0 C2: an accepted amendment resumes in the same act. No second
         // owner decision is created; the acceptance was the decision.
@@ -1916,8 +1918,7 @@ export class GoalApp {
             this.runs.delete(liveState.sessionID)
           } else setStatus(predecessorRun, "superseded", `superseded by ${slug}`)
           const finalState = liveState ?? predecessorRun
-          this.store.writeRun(finalState)
-          this.store.ledger(oldSlug, { type: "superseded-by", by: slug, atLock: lock, acknowledged: !!options.acknowledgeSupersede })
+          this.journal(oldSlug, this.store.writeRun(finalState), [{ type: "superseded-by", by: slug, atLock: lock, acknowledged: !!options.acknowledgeSupersede }])
           this.registry.update(this.rootReal, oldSlug, { title: finalState.title, status: "superseded", ...(finalState.runId ? { runId: finalState.runId } : {}), archived: true, updatedAt: Date.now() })
           this.store.archive(oldSlug)
         } else {
@@ -2139,13 +2140,9 @@ export class GoalApp {
           ? { ...current, status: "dispatched", messageId: sent.id, at: Date.now() }
           : { ...current, status: "pending", at: Date.now(), reason: "dispatch could not be sent" }
         state.workstreams = { ...(state.workstreams ?? {}), [workstream.id]: next }
-        this.persist(state)
-        this.store.ledger(
-          state.slug,
-          sent
-            ? { type: "workstream-dispatch", id: workstream.id, task: workstream.task, worker: workstream.worker, messageId: sent.id }
-            : { type: "workstream-dispatch-failed", id: workstream.id, task: workstream.task, worker: workstream.worker },
-        )
+        this.persist(state, { announce: [sent
+          ? { type: "workstream-dispatch", id: workstream.id, task: workstream.task, worker: workstream.worker, messageId: sent.id }
+          : { type: "workstream-dispatch-failed", id: workstream.id, task: workstream.task, worker: workstream.worker }] })
         if (sent) this.noticeM(state.sessionID, M.workstreamDispatched(workstream.id, workstream.worker, workstream.task))
       } finally {
         this.dispatchingWorkstreams.delete(workstream.id)
@@ -2267,8 +2264,7 @@ export class GoalApp {
         const now = Date.now()
         state.peer = { ...(state.peer ?? {}), outstanding: undefined, lastReplyAt: now,
           candidates: [...(state.peer?.candidates ?? []), ...asNextWork.map((r) => candidateFromReply(r, this.root))] }
-        this.persist(state)
-        this.store.ledger(state.slug, { type: "peer-reply", count: replies.length, from: replies.map((r) => r.from), candidates: replies.map((r) => r.text.slice(0, 200)) })
+        this.persist(state, { announce: [{ type: "peer-reply", count: replies.length, from: replies.map((r) => r.from), candidates: replies.map((r) => r.text.slice(0, 200)) }] })
         for (const reply of replies) {
           for (const candidate of [candidateFromReply(reply, this.root)])
             this.noticeM(state.sessionID, M.peerReplied(candidate.from ?? reply.from, candidate.taskId))
@@ -2363,8 +2359,7 @@ export class GoalApp {
       return
     }
     state.peer = { ...(state.peer ?? {}), lastAt: now, outstanding: { id: sent.id, at: now }, polls: 0 }
-    this.persist(state)
-    this.store.ledger(state.slug, { type: "peer-announce", id: sent.id, taskId: taskId ?? null })
+    this.persist(state, { announce: [{ type: "peer-announce", id: sent.id, taskId: taskId ?? null }] })
     this.noticeM(state.sessionID, M.peerAnnounced(taskId))
     this.schedulePeerPoll(state)
   }
@@ -2393,8 +2388,7 @@ export class GoalApp {
         const asNextWork = consumed.size ? replies.filter((reply) => !consumed.has(reply.id)) : replies
         const candidates = asNextWork.map((r) => candidateFromReply(r, this.root))
         state.peer = { ...(state.peer ?? {}), outstanding: undefined, lastReplyAt: now, candidates: [...(state.peer?.candidates ?? []), ...candidates] }
-        this.persist(state)
-        this.store.ledger(state.slug, { type: "peer-reply", count: replies.length, candidates: candidates.map((c) => ({ from: c.from, taskId: c.taskId ?? null, title: c.title })) })
+        this.persist(state, { announce: [{ type: "peer-reply", count: replies.length, candidates: candidates.map((c) => ({ from: c.from, taskId: c.taskId ?? null, title: c.title })) }] })
         for (const candidate of candidates) this.noticeM(state.sessionID, M.peerReplied(candidate.from ?? "a peer", candidate.taskId))
       })
     }, this.peerPollMs())
