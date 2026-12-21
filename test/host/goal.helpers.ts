@@ -219,6 +219,18 @@ export async function ledger(host: Awaited<ReturnType<typeof goalHost>>, slug = 
   throw new Error(`no ledger.jsonl for ${slug} in .cleo/goals or .opencode/goals`)
 }
 
+/** T240/T241: wait until the ledger holds the events `ready` looks for.
+ *  T233 persists run.json BEFORE the ledger events that announce it, so a run
+ *  state seen on disk (waitStatus, a new lock) can precede its events; a test
+ *  that asserts on the ledger waits for the announce itself. Returns the
+ *  ledger as read when `ready` held. */
+export async function waitLedger(host: Awaited<ReturnType<typeof goalHost>>, slug: string, ready: (events: Awaited<ReturnType<typeof ledger>>) => boolean, timeoutMs = 30000) {
+  return until(async () => {
+    const events = await ledger(host, slug).catch(() => undefined)
+    return events && ready(events) ? events : undefined
+  }, timeoutMs, 100)
+}
+
 export async function waitStatus(host: Awaited<ReturnType<typeof goalHost>>, statuses: string[], timeoutMs = 60000, slug = "demo") {
   return until(async () => {
     const r = await run(host, slug).catch(() => undefined)

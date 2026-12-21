@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { parseContract } from "../../src/contract/parse"
-import { goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, run, script, waitLedger, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 // v0.8.0 C2 — an accepted amendment resumes the run in the same act, and no
@@ -59,7 +59,14 @@ test("accepting a staged amendment resumes the same run and creates no second ow
       return current.lock === request.nextLock ? current : undefined
     }, 15000)
     expect(after.runId).toBe(before.runId)
-    const events = await ledger(host, "amend-continuity")
+    // T241: the new lock reaches run.json when the amendment commits (paused),
+    // BEFORE resumeAccepted persists the resume and announces it; the act ends
+    // with amendment-resumed and then the continuation's admit. Wait for that
+    // last announce, not the lock, before reading the ledger.
+    const events = await waitLedger(host, "amend-continuity", (all) => {
+      const resumedAt = all.findIndex((e) => e.type === "amendment-resumed" && e.decisionId === request.id)
+      return resumedAt >= 0 && all.slice(resumedAt + 1).some((e) => e.type === "admit")
+    }, 15000).catch(() => ledger(host, "amend-continuity"))
     expect(events.filter((e) => e.type === "amended")).toHaveLength(1)
     expect(events.filter((e) => e.type === "amendment-resumed")).toHaveLength(1)
     expect(events.filter((e) => e.type === "resumed")).toHaveLength(1)
