@@ -16,10 +16,12 @@ import { GoalRpc } from "../../src/rpc"
 const DONE = "status: ok - refreshing\n"
 const evidence = { C1: "wrote done.txt", C2: "grep finds status: ok", C3: "the file states it" }
 
-const worker = () => (req: any, turn: { trigger: string; results: number }) => {
+const worker = () => (req: any, turn: { trigger: string; results: number; all: string }) => {
   // claim only on a post-resume turn so the scenario can pause/resume a live
   // goal deterministically (a claim on turn 1 completes before the pause stage)
-  const claiming = turn.trigger.includes("resumed")
+  // T237: or on any turn after the resume (all), since a resume during a
+  // busy turn leaves that turn running and its end admits a plain continuation
+  const claiming = turn.trigger.includes("resumed") || turn.all.includes("owner resumed the goal")
   if (turn.trigger.includes("goal started") || turn.trigger.includes("goal turn") || turn.trigger.includes("resumed")) {
     if (turn.results === 0) return { toolCalls: [{ name: "write", args: { path: "done.txt", content: DONE } }] }
     if (turn.results === 1) return { toolCalls: [{ name: "goal_progress", args: { step: "S1", step_done: true, note: "wrote done.txt", next: "claim" } }] }
@@ -59,9 +61,18 @@ describe("view refresh across transitions (T058)", () => {
       await host.client.session.command({ sessionID, name: "goal", text: "pause" } as any)
       const paused = await waitForView((v) => v?.status === "paused", 30000)
       expect(paused.status).toBe("paused")
+      const pausedAt = updates.length
       await host.client.session.command({ sessionID, name: "goal", text: "resume" } as any)
-      const resumed = await waitForView((v) => v?.status === "running" && v?.turn > paused.turn)
-      expect(resumed.status).toBe("running")
+      // T237: a resume that lands while the paused turn is still busy admits
+      // no new turn (T091: that busy turn continues under the resumed status
+      // and its end admits exactly one continuation, or verifies its claim).
+      // So "turn > paused.turn" is not a resume signal: the run can claim and
+      // complete inside the same turn. The resume is proven by the run leaving
+      // paused in a fresh snapshot and by a pushed running view after the pause.
+      const resumed = await waitForView((v) => v?.status !== "paused")
+      expect(["running", "verifying", "complete"]).toContain(resumed.status)
+      expect(resumed.turn).toBeGreaterThanOrEqual(paused.turn)
+      await until(async () => (updates.slice(pausedAt).some((u) => u.view?.status === "running") ? true : undefined), 10000)
 
       // complete: the snapshot carries the terminal state and proven criteria
       const done = await waitStatus(host, ["complete", "paused", "needs_review", "blocked"], 120000)
