@@ -146,6 +146,17 @@ test("a hot-load mid-session keeps exactly one complete goal surface and reads t
     await until(async () => host.fixture.requests.slice(quiet).some((r) => r.messages.some((m) => m.role === "user" && resultText(m).includes("resumed"))), 30000)
     await host.client.session.command({ sessionID, name: "goal", text: "pause" } as any)
     await waitStatus(host, ["paused"], 30000)
+    // T198: the resumed turn can still be ending after the pause lands, and
+    // its final persist (revision + 1) would overwrite the simulated amendment
+    // below (same revision). Let the session go idle first.
+    await host.client.session.wait({ sessionID } as any)
+    let settledBytes = ""
+    await until(async () => {
+      const bytes = await host.readProject(".opencode/goals/demo/run.json")
+      const same = bytes === settledBytes
+      settledBytes = bytes
+      return same
+    }, 10000, 500)
 
     // ── a stale in-memory generation must not shadow disk ──
     // Simulate another engine accepting an amendment: new contract bytes, a

@@ -104,6 +104,28 @@ export async function goalSurfaceReady(host: { client: unknown }, timeoutMs = 15
   await until(async () => { await (host.client as any).rpc(GoalRpc).list({}); return true }, timeoutMs).catch(() => {})
 }
 
+/** T198: subscribe to the goal plugin's notices and return only once the
+ *  subscription is live. `events.on` connects asynchronously, so a notice
+ *  emitted right after it (a fast /goal command on a slow runner) could be
+ *  missed. /goal help is read-only; it is re-sent until one notice arrives,
+ *  and the warm-up notices are dropped before the caller's command. */
+export async function liveNotices(host: Awaited<ReturnType<typeof goalHost>>, sessionID: string) {
+  const notices: string[] = []
+  let warmup: string | undefined
+  const off = (host.client as any).rpc(GoalRpc).events.on("notice", (e: any) => {
+    const text = String(e?.data?.text ?? e?.text ?? "")
+    if (warmup === undefined) warmup = text
+    else if (text !== warmup) notices.push(text) // a late duplicate help is dropped too
+  })
+  await until(async () => {
+    if (warmup !== undefined) return true
+    await host.client.session.command({ sessionID, name: "goal", text: "help" } as any)
+    await Bun.sleep(1000)
+    return warmup !== undefined
+  }, 30000, 0)
+  return { notices, off: () => off?.() }
+}
+
 /** A location reload re-runs plugin setup; `reload()` resolves before the
  *  new surface exists, so callers wait for it before the next rpc call. */
 export async function reloadHost(host: Awaited<ReturnType<typeof goalHost>>) {

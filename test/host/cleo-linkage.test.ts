@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { until } from "./harness"
-import { goalHost, newSession, script } from "./goal.helpers"
-import { GoalRpc } from "../../src/rpc"
+import { goalHost, liveNotices, newSession, script } from "./goal.helpers"
 
 // v0.5.0 — the optional CLEO linkage block and the on-demand bridge, end to end.
 // A contract may name the CLEO tasks it serves; a contract without the block
@@ -36,12 +35,10 @@ criteria:
 ${cleo}`
 
 async function command(host: Awaited<ReturnType<typeof goalHost>>, sessionID: string, text: string, match: RegExp): Promise<string> {
-  const goalRpc = (host.client as any).rpc(GoalRpc)
-  const notices: string[] = []
-  const off = goalRpc.events.on("notice", (e: any) => notices.push(String(e?.data?.text ?? e?.text ?? "")))
+  const { notices, off } = await liveNotices(host, sessionID)
   await host.client.session.command({ sessionID, name: "goal", text } as any)
   const found = await until(async () => notices.find((n) => match.test(n)) ?? undefined, 30000)
-  off?.()
+  off()
   return found ?? notices.join("\n")
 }
 
