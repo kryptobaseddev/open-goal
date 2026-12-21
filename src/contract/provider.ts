@@ -53,8 +53,8 @@ export { renderTailNote, triggerText }
  */
 export type ContractFallback =
   | { reason: "not-installed" }
-  | { reason: "load-error"; message: string }
-  | { reason: "api-mismatch"; foundVersion: unknown; missing: string[] }
+  | { reason: "load-error"; code: string; summary: string }
+  | { reason: "api-mismatch"; foundVersion: number | string | null; missing: string[] }
 
 /** Why the seam module is not a compatible `@cleocode/core/goal`, or undefined when it is. */
 export function coreMismatch(mod: unknown): Extract<ContractFallback, { reason: "api-mismatch" }> | undefined {
@@ -62,11 +62,36 @@ export function coreMismatch(mod: unknown): Extract<ContractFallback, { reason: 
   const contract = seam.contract && typeof seam.contract === "object" ? seam.contract : {}
   const missing = REQUIRED.filter((key) => typeof contract[key] !== "function").map((key) => `contract.${key}`)
   if (seam.GOAL_API_VERSION === CORE_GOAL_API_VERSION && !missing.length) return undefined
-  return { reason: "api-mismatch", foundVersion: seam.GOAL_API_VERSION ?? null, missing }
+  const found = seam.GOAL_API_VERSION
+  return { reason: "api-mismatch", foundVersion: typeof found === "number" ? found : found == null ? null : summarize(String(found), 40), missing }
 }
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
 const NOT_FOUND = new Set(["ERR_MODULE_NOT_FOUND", "MODULE_NOT_FOUND"])
+const SUMMARY_MAX = 200
+// An absolute POSIX, Windows or file: path, or a home-relative one.
+const PATH = /(?<![\w@.~-])(?:file:\/\/)?(?:[A-Za-z]:[\\/]|\/|~[\\/])[^\s'"`()<>,;]+/g
+
+/**
+ * T242: what a worker may see of a load failure. Every path is replaced by the
+ * package that owns it (the segment after its last node_modules) or <path>,
+ * so no host directory leaks; the result is capped. The full message goes
+ * only to the host log.
+ */
+export function summarize(text: string, max = SUMMARY_MAX): string {
+  const clean = text
+    .replace(PATH, (path) => path.replace(/\\/g, "/").match(/.*\/node_modules\/((?:@[^/]+\/)?[^/]+)/)?.[1] ?? "<path>")
+    .replace(/\s+/g, " ")
+    .trim()
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean
+}
+
+/** The fixed load-error reason with a bounded, sanitized summary of the error. */
+export function loadError(error: unknown): Extract<ContractFallback, { reason: "load-error" }> {
+  const code = (error as { code?: unknown } | undefined)?.code
+  const name = error instanceof Error ? error.name : typeof error
+  return { reason: "load-error", code: typeof code === "string" ? summarize(code, 40) : summarize(name, 40), summary: summarize(message(error)) }
+}
 
 /** The core seam module as a provider, or undefined when it is not a compatible `@cleocode/core/goal`. */
 export function coreProvider(mod: unknown, version: string | undefined): ContractProvider | undefined {
@@ -103,35 +128,44 @@ let current = BUNDLED_PROVIDER
 let fallback: ContractFallback | undefined
 let loading: Promise<ContractProvider> | undefined
 
-/** A core that cannot be resolved is not installed; one that resolves but fails to import is broken. */
-const loadCore = async (): Promise<ContractProvider | ContractFallback> => {
+/**
+ * A core that cannot be resolved is not installed. One that resolves but fails
+ * to import (a missing nested dependency included) throws, which
+ * loadContractProvider records as a load-error. The specifier is a test seam.
+ */
+export const loadCore = async (specifier = CORE_GOAL): Promise<ContractProvider | ContractFallback> => {
   let entry: string
   try {
-    entry = import.meta.resolve(CORE_GOAL)
+    entry = import.meta.resolve(specifier)
   } catch (error) {
     const code = (error as { code?: unknown } | undefined)?.code
     if ((typeof code === "string" && NOT_FOUND.has(code)) || /cannot find (module|package)/i.test(message(error))) return { reason: "not-installed" }
-    return { reason: "load-error", message: message(error) }
+    throw error
   }
-  let mod: unknown
-  try {
-    mod = await import(CORE_GOAL)
-  } catch (error) {
-    return { reason: "load-error", message: message(error) }
-  }
+  const mod: unknown = await import(specifier)
   return coreMismatch(mod) ?? (coreProvider(mod, packageVersion(entry)) as ContractProvider)
+}
+
+const hostLog = (line: string) => {
+  process.stderr.write(`${line}\n`)
 }
 
 /**
  * Select the provider: tries `@cleocode/core/goal` at most once per process
  * (later calls return the same promise) and falls back to the bundled copy
  * when it is absent, fails to load or does not speak this API version,
- * recording which (contractFallback). A loader that throws is a load-error.
+ * recording which (contractFallback). A loader that throws is a load-error;
+ * its full message goes only to the host log (stderr), never to a worker.
  */
-export function loadContractProvider(load: () => Promise<ContractProvider | ContractFallback> = loadCore): Promise<ContractProvider> {
+export function loadContractProvider(load: () => Promise<ContractProvider | ContractFallback> = () => loadCore(), log: (line: string) => void = hostLog): Promise<ContractProvider> {
   loading ??= load()
-    .catch((error): ContractFallback => ({ reason: "load-error", message: message(error) }))
+    .catch((error): ContractFallback => {
+      log(`[cleo-goal] @cleocode/core/goal failed to load; the bundled contract copy serves: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`)
+      return loadError(error)
+    })
     .then((result) => {
+      if ("reason" in result && result.reason === "api-mismatch")
+        log(`[cleo-goal] @cleocode/core/goal does not speak goal API v${CORE_GOAL_API_VERSION} (found ${result.foundVersion}; missing ${result.missing.join(", ") || "nothing"}); the bundled contract copy serves`)
       fallback = "reason" in result ? result : undefined
       current = "reason" in result ? BUNDLED_PROVIDER : result
       return current

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { homedir } from "node:os"
 import { join } from "node:path"
 import { parseContract as bundledParse } from "../../src/contract/parse"
 import {
@@ -11,11 +12,14 @@ import {
   contractProviderStatus,
   coreMismatch,
   coreProvider,
+  loadCore,
+  loadError,
   loadContractProvider,
   lockOf,
   packageVersion,
   parseContract,
   resetContractProvider,
+  summarize,
 } from "../../src/contract/provider"
 
 // T239: parse, render and lock resolve through @cleocode/core/goal when it is
@@ -48,16 +52,55 @@ describe("contract provider (T239)", () => {
     expect(contractProviderStatus()).toEqual({ contractProvider: "bundled" })
   })
 
-  test("a broken core is a load-error carrying its message (T242)", async () => {
+  test("a broken core is a load-error with a code and summary; the full message goes only to the host log (T242)", async () => {
+    const logged: string[] = []
     await loadContractProvider(async () => {
       throw new SyntaxError("Unexpected token in dist/goal/api.js")
-    })
+    }, (line) => logged.push(line))
     expect(contractProvider()).toBe("bundled")
-    expect(contractFallback()).toEqual({ reason: "load-error", message: "Unexpected token in dist/goal/api.js" })
+    expect(contractFallback()).toEqual({ reason: "load-error", code: "SyntaxError", summary: "Unexpected token in dist/goal/api.js" })
+    expect(logged.join("\n")).toContain("Unexpected token in dist/goal/api.js")
+  })
+
+  test("a path-bearing load error reaches the worker without host paths, bounded (T242)", async () => {
+    const home = homedir()
+    const error = Object.assign(
+      new Error(`Cannot find package '@cleocode/contracts' imported from ${home}/projects/app/node_modules/@cleocode/core/dist/goal/api.js (also /srv/secret/build/x.js, file:///opt/run/y.mjs, C:\\Users\\me\\z.js, ~/notes/a.ts)${" pad".repeat(200)}`),
+      { code: "ERR_MODULE_NOT_FOUND" },
+    )
+    const logged: string[] = []
+    await loadContractProvider(async () => {
+      throw error
+    }, (line) => logged.push(line))
+    const fallback = contractFallback() as { reason: string; code: string; summary: string }
+    expect(fallback.reason).toBe("load-error")
+    expect(fallback.code).toBe("ERR_MODULE_NOT_FOUND")
+    expect(fallback.summary).toStartWith("Cannot find package '@cleocode/contracts' imported from @cleocode/core (also <path>, <path>, <path>, <path>)")
+    for (const leak of [home, "/srv/", "/opt/", "Users", "notes", "projects"]) expect(fallback.summary).not.toContain(leak)
+    expect(fallback.summary.length).toBeLessThanOrEqual(200)
+    expect(JSON.stringify(contractProviderStatus())).not.toContain(home)
+    // The host log keeps the whole message for the owner.
+    expect(logged.join("\n")).toContain(`${home}/projects/app/node_modules/@cleocode/core/dist/goal/api.js`)
+    expect(summarize("x".repeat(500)).length).toBe(200)
+    expect(loadError("plain").code).toBe("string")
+  })
+
+  test("the real loader: a missing peer is not-installed; a missing nested dependency is a load-error (T242)", async () => {
+    expect(await loadCore("@cleocode/t242-fixture-core-not-installed/goal")).toEqual({ reason: "not-installed" })
+    const logged: string[] = []
+    await loadContractProvider(() => loadCore(join(import.meta.dir, "../fixtures/core-nested-missing/goal/api.js")), (line) => logged.push(line))
+    expect(contractProvider()).toBe("bundled")
+    const fallback = contractFallback() as { reason: string; code: string; summary: string }
+    expect(fallback.reason).toBe("load-error")
+    expect(fallback.summary).toContain("@cleocode/t242-fixture-dependency-not-installed")
+    expect(fallback.summary).not.toContain(import.meta.dir)
+    expect(logged.join("\n")).toContain("t242-fixture-dependency-not-installed")
   })
 
   test("an incompatible core is an api-mismatch naming the found version or the missing functions (T242)", async () => {
-    await loadContractProvider(async () => coreMismatch({ GOAL_API_VERSION: 2, contract: fakeContract() })!)
+    const logged: string[] = []
+    await loadContractProvider(async () => coreMismatch({ GOAL_API_VERSION: 2, contract: fakeContract() })!, (line) => logged.push(line))
+    expect(logged.join("\n")).toContain("found 2")
     expect(contractProvider()).toBe("bundled")
     expect(contractFallback()).toEqual({ reason: "api-mismatch", foundVersion: 2, missing: [] })
     const { lockOf: _, ...partial } = fakeContract()
@@ -96,13 +139,14 @@ describe("contract provider (T239)", () => {
       attempts++
       throw new Error("Cannot find package '@cleocode/core'")
     }
-    const [a, b] = await Promise.all([loadContractProvider(failing), loadContractProvider(failing)])
-    await loadContractProvider(failing)
+    const quiet = () => {}
+    const [a, b] = await Promise.all([loadContractProvider(failing, quiet), loadContractProvider(failing, quiet)])
+    await loadContractProvider(failing, quiet)
     expect(attempts).toBe(1)
     expect(a).toBe(BUNDLED_PROVIDER)
     expect(b).toBe(BUNDLED_PROVIDER)
     expect(contractProvider()).toBe("bundled")
-    expect(contractFallback()).toEqual({ reason: "load-error", message: "Cannot find package '@cleocode/core'" })
+    expect(contractFallback()).toEqual({ reason: "load-error", code: "Error", summary: "Cannot find package '@cleocode/core'" })
     expect(parseContract("schema: goal/v1\n", { decisions: [] })).toEqual(bundledParse("schema: goal/v1\n", { decisions: [] }))
   })
 

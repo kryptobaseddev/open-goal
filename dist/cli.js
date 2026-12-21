@@ -8564,10 +8564,22 @@ function coreMismatch(mod) {
   const missing = REQUIRED.filter((key) => typeof contract[key] !== "function").map((key) => `contract.${key}`);
   if (seam.GOAL_API_VERSION === CORE_GOAL_API_VERSION && !missing.length)
     return;
-  return { reason: "api-mismatch", foundVersion: seam.GOAL_API_VERSION ?? null, missing };
+  const found = seam.GOAL_API_VERSION;
+  return { reason: "api-mismatch", foundVersion: typeof found === "number" ? found : found == null ? null : summarize(String(found), 40), missing };
 }
 var message = (error) => error instanceof Error ? error.message : String(error);
 var NOT_FOUND = new Set(["ERR_MODULE_NOT_FOUND", "MODULE_NOT_FOUND"]);
+var SUMMARY_MAX = 200;
+var PATH = /(?<![\w@.~-])(?:file:\/\/)?(?:[A-Za-z]:[\\/]|\/|~[\\/])[^\s'"`()<>,;]+/g;
+function summarize(text, max = SUMMARY_MAX) {
+  const clean = text.replace(PATH, (path) => path.replace(/\\/g, "/").match(/.*\/node_modules\/((?:@[^/]+\/)?[^/]+)/)?.[1] ?? "<path>").replace(/\s+/g, " ").trim();
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
+function loadError(error) {
+  const code = error?.code;
+  const name = error instanceof Error ? error.name : typeof error;
+  return { reason: "load-error", code: typeof code === "string" ? summarize(code, 40) : summarize(name, 40), summary: summarize(message(error)) };
+}
 function coreProvider(mod, version) {
   if (coreMismatch(mod))
     return;
@@ -8599,26 +8611,30 @@ function packageVersion(entry, name = "@cleocode/core") {
 var current = BUNDLED_PROVIDER;
 var fallback;
 var loading;
-var loadCore = async () => {
+var loadCore = async (specifier = CORE_GOAL) => {
   let entry;
   try {
-    entry = import.meta.resolve(CORE_GOAL);
+    entry = import.meta.resolve(specifier);
   } catch (error) {
     const code = error?.code;
     if (typeof code === "string" && NOT_FOUND.has(code) || /cannot find (module|package)/i.test(message(error)))
       return { reason: "not-installed" };
-    return { reason: "load-error", message: message(error) };
+    throw error;
   }
-  let mod;
-  try {
-    mod = await import(CORE_GOAL);
-  } catch (error) {
-    return { reason: "load-error", message: message(error) };
-  }
+  const mod = await import(specifier);
   return coreMismatch(mod) ?? coreProvider(mod, packageVersion(entry));
 };
-function loadContractProvider(load = loadCore) {
-  loading ??= load().catch((error) => ({ reason: "load-error", message: message(error) })).then((result) => {
+var hostLog = (line) => {
+  process.stderr.write(`${line}
+`);
+};
+function loadContractProvider(load = () => loadCore(), log = hostLog) {
+  loading ??= load().catch((error) => {
+    log(`[cleo-goal] @cleocode/core/goal failed to load; the bundled contract copy serves: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
+    return loadError(error);
+  }).then((result) => {
+    if ("reason" in result && result.reason === "api-mismatch")
+      log(`[cleo-goal] @cleocode/core/goal does not speak goal API v${CORE_GOAL_API_VERSION} (found ${result.foundVersion}; missing ${result.missing.join(", ") || "nothing"}); the bundled contract copy serves`);
     fallback = "reason" in result ? result : undefined;
     current = "reason" in result ? BUNDLED_PROVIDER : result;
     return current;
