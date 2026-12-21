@@ -7291,6 +7291,15 @@ var PRIMARY_FILES = ["decisions.jsonl", "goal.yaml", "ledger.jsonl", "run.json"]
 
 class ExportError extends Error {
 }
+
+class NonRegularEntryError extends ExportError {
+  entries;
+  constructor(entries) {
+    super(`non-regular entries cannot be exported: ${entries.map((e) => `${e.path} (${e.kind})`).join(", ")}`);
+    this.entries = entries;
+  }
+}
+var nonRegularKind = (stat) => stat.isFIFO() ? "fifo" : stat.isSocket() ? "socket" : stat.isCharacterDevice() ? "char-device" : stat.isBlockDevice() ? "block-device" : "unknown";
 var sha256 = (data) => createHash("sha256").update(data).digest("hex");
 var byName = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 function canonicalJson(value) {
@@ -7312,7 +7321,7 @@ var rawFile = (path) => {
   const data = readFileSync3(path);
   return { base64: data.toString("base64"), bytes: data.length, sha256: sha256(data) };
 };
-function listFiles(dir, skip = new Set, prefix = "") {
+function listFiles(dir, base, special, skip = new Set, prefix = "") {
   const out = [];
   for (const name of readdirSync2(dir).sort(byName)) {
     if (!prefix && skip.has(name))
@@ -7323,9 +7332,11 @@ function listFiles(dir, skip = new Set, prefix = "") {
     if (stat.isSymbolicLink())
       out.push({ path: rel, symlink: readlinkSync(abs) });
     else if (stat.isDirectory())
-      out.push(...listFiles(abs, skip, rel));
-    else
+      out.push(...listFiles(abs, base, special, skip, rel));
+    else if (stat.isFile())
       out.push({ path: rel, ...rawFile(abs) });
+    else
+      special.push({ path: `${base}/${rel}`, kind: nonRegularKind(stat) });
   }
   return out;
 }
@@ -7350,13 +7361,14 @@ function exportGoals(root, options = {}) {
     throw new ExportError(`invalid --slug "${slug}"`);
   const roots = [];
   const goals = [];
+  const special = [];
   for (const { kind, abs, rel } of exportRoots(root)) {
     const exists = existsSync3(abs) && lstatSync(abs).isDirectory();
     const names = exists ? readdirSync2(abs).sort(byName) : [];
     const folders = names.filter((name) => isGoalFolder(join3(abs, name)));
     if (slug === undefined) {
       const goalSet = new Set(folders);
-      roots.push({ kind, dir: rel, exists, strays: exists ? listFiles(abs, goalSet) : [] });
+      roots.push({ kind, dir: rel, exists, strays: exists ? listFiles(abs, rel, special, goalSet) : [] });
     } else
       roots.push({ kind, dir: rel, exists });
     for (const name of folders) {
@@ -7369,9 +7381,11 @@ function exportGoals(root, options = {}) {
         primary[file] = existsSync3(path) && lstatSync(path).isFile() ? rawFile(path) : null;
       }
       const skip = new Set(PRIMARY_FILES.filter((file) => primary[file] !== null));
-      goals.push({ slug: name, rootKind: kind, dir: `${rel}/${name}`, primary, files: listFiles(folder, skip) });
+      goals.push({ slug: name, rootKind: kind, dir: `${rel}/${name}`, primary, files: listFiles(folder, `${rel}/${name}`, special, skip) });
     }
   }
+  if (special.length)
+    throw new NonRegularEntryError(special);
   return { schemaVersion: EXPORT_SCHEMA_VERSION, format: EXPORT_FORMAT, scope: { slug: slug ?? null }, roots, goals };
 }
 var goalKey = (g) => `${g.rootKind}/${g.slug}`;
@@ -7409,7 +7423,8 @@ function verifyBundle(root, text) {
   try {
     fresh = exportGoals(root, slug === undefined ? {} : { slug });
   } catch (error) {
-    return { ok: false, goals: bundle.goals.length, mismatches: [...mismatches, { where: "disk", reason: error instanceof Error ? error.message : String(error) }] };
+    const disk = error instanceof NonRegularEntryError ? error.entries.map((e) => ({ where: e.path, reason: `${e.kind} on disk is not a regular file; the export refuses it` })) : [{ where: "disk", reason: error instanceof Error ? error.message : String(error) }];
+    return { ok: false, goals: bundle.goals.length, mismatches: [...mismatches, ...disk] };
   }
   const index = (goals) => new Map(goals.map((g) => [goalKey(g), g]));
   const want = index(bundle.goals);

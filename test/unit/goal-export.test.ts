@@ -1,9 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
+import { createServer } from "node:net"
 import { join } from "node:path"
-import { assertOutsideStores, canonicalJson, ExportError, exportGoals, PRIMARY_FILES, verifyBundle } from "../../src/cli/export"
+import { assertOutsideStores, canonicalJson, ExportError, exportGoals, type NonRegularEntry, NonRegularEntryError, nonRegularKind, PRIMARY_FILES, verifyBundle } from "../../src/cli/export"
 
 // T208: `ocg export --json` is the oracle CLEO's `cleo goal import` is checked
 // against. The fixture corpus and this repo's own .opencode/goals-archive must
@@ -195,6 +197,80 @@ describe("ocg export --verify", () => {
     expect(tampered.mismatches).toContainEqual({ where: "canonical/alpha/goal.yaml", reason: "embedded bytes do not match their sha256 or size" })
     expect(verifyBundle(CORPUS, JSON.stringify({ format: "other" })).ok).toBe(false)
     expect(verifyBundle(CORPUS, "{").mismatches).toEqual([{ where: "bundle", reason: "not valid JSON" }])
+  })
+})
+
+describe("ocg export: a FIFO, socket or device fails closed (T227)", () => {
+  // readFileSync on a FIFO with no writer blocks forever; the export must only
+  // lstat it. The CLI run goes first, under a spawn timeout, so a regression
+  // fails the test instead of hanging the in-process asserts after it.
+  test.skipIf(process.platform === "win32")("names each FIFO, never opens it, exits 1, and --verify reports it", () => {
+    const root = copyCorpus("fifo")
+    const fifos = [".cleo/goals/alpha/evidence/pipe", ".cleo/goals/.stray-pipe", ".opencode/goals/delta/run.json"]
+    for (const rel of fifos) expect(spawnSync("mkfifo", [join(root, rel)]).status).toBe(0)
+    const expected: NonRegularEntry[] = [
+      { path: ".cleo/goals/.stray-pipe", kind: "fifo" },
+      { path: ".cleo/goals/alpha/evidence/pipe", kind: "fifo" },
+      { path: ".opencode/goals/delta/run.json", kind: "fifo" },
+    ]
+
+    const cli = spawnSync(process.execPath, [join(REPO, "cli/ocg.ts"), "export", "--json"], { cwd: root, encoding: "utf8", timeout: 30_000 })
+    expect(cli.signal).toBeNull()
+    expect(cli.status).toBe(1)
+    expect(cli.stdout).toBe("")
+    for (const { path } of expected) expect(cli.stderr).toContain(`${path} (fifo)`)
+
+    let error: unknown
+    try {
+      exportGoals(root)
+    } catch (e) {
+      error = e
+    }
+    expect(error).toBeInstanceOf(NonRegularEntryError)
+    expect(error).toBeInstanceOf(ExportError)
+    expect((error as NonRegularEntryError).entries).toEqual(expected)
+    expect(() => exportGoals(root, { slug: "alpha" })).toThrow(NonRegularEntryError)
+    // A --slug export never looks at another slug or at the strays.
+    expect(exportGoals(root, { slug: "beta" }).goals.map((g) => g.slug)).toEqual(["beta"])
+
+    const verified = verifyBundle(root, GOLDEN)
+    expect(verified.ok).toBe(false)
+    expect(verified.mismatches).toEqual(expected.map(({ path }) => ({ where: path, reason: "fifo on disk is not a regular file; the export refuses it" })))
+  })
+
+  test("the classifier checks each kind explicitly; an unknown kind is \"unknown\"", () => {
+    const stub = (kind: string) => ({
+      isFIFO: () => kind === "fifo",
+      isSocket: () => kind === "socket",
+      isCharacterDevice: () => kind === "char-device",
+      isBlockDevice: () => kind === "block-device",
+    })
+    for (const kind of ["fifo", "socket", "char-device", "block-device"] as const) expect(nonRegularKind(stub(kind))).toBe(kind)
+    expect(nonRegularKind(stub("none"))).toBe("unknown")
+  })
+
+  // A Unix socket path is capped near 104 bytes on macOS, so this root lives
+  // under /tmp, not the long per-user tmpdir; the test skips if it is still too long.
+  const sockRoot = process.platform === "win32" ? "" : mkdtempSync("/tmp/ocg-sock-")
+  const sock = sockRoot && join(sockRoot, ".cleo/goals/alpha/s")
+  afterAll(() => sockRoot && rmSync(sockRoot, { recursive: true, force: true }))
+  test.skipIf(!sock || sock.length > 100)("names a real socket in a goal folder, never opening it", async () => {
+    cpSync(CORPUS, sockRoot, { recursive: true, verbatimSymlinks: true })
+    const server = createServer()
+    await new Promise<void>((done) => server.listen(sock, done))
+    try {
+      expect(existsSync(sock)).toBe(true)
+      let error: unknown
+      try {
+        exportGoals(sockRoot, { slug: "alpha" })
+      } catch (e) {
+        error = e
+      }
+      expect(error).toBeInstanceOf(NonRegularEntryError)
+      expect((error as NonRegularEntryError).entries).toEqual([{ path: ".cleo/goals/alpha/s", kind: "socket" }])
+    } finally {
+      await new Promise<void>((done) => server.close(() => done()))
+    }
   })
 })
 

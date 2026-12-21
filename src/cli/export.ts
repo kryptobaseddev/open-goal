@@ -7,7 +7,7 @@
 // Read-only by construction: this module only stats and reads files. The bin
 // writes --out, and refuses a path inside any goal store.
 import { createHash } from "node:crypto"
-import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync } from "node:fs"
+import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, type Stats } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { LEGACY_ARCHIVE_REL, LEGACY_GOALS_REL, resolveStoreRoots } from "../engine/store-root"
 
@@ -58,6 +58,32 @@ export type ExportBundle = {
 
 export class ExportError extends Error {}
 
+/** An entry that is neither a regular file, a directory nor a symlink. It is
+ *  only lstat-ed, never opened: reading a FIFO or a device can block forever. */
+export type NonRegularKind = "fifo" | "socket" | "char-device" | "block-device" | "unknown"
+export type NonRegularEntry = { path: string; kind: NonRegularKind }
+
+/** The export fails closed when a goal folder or a store root holds a FIFO,
+ *  socket or device: the bundle cannot carry its bytes, so it is not lossless.
+ *  entries name each one by project-relative POSIX path. */
+export class NonRegularEntryError extends ExportError {
+  constructor(readonly entries: NonRegularEntry[]) {
+    super(`non-regular entries cannot be exported: ${entries.map((e) => `${e.path} (${e.kind})`).join(", ")}`)
+  }
+}
+
+/** Each kind is checked explicitly; anything else is "unknown" and still fails closed. */
+export const nonRegularKind = (stat: Pick<Stats, "isBlockDevice" | "isCharacterDevice" | "isFIFO" | "isSocket">): NonRegularKind =>
+  stat.isFIFO()
+    ? "fifo"
+    : stat.isSocket()
+      ? "socket"
+      : stat.isCharacterDevice()
+        ? "char-device"
+        : stat.isBlockDevice()
+          ? "block-device"
+          : "unknown"
+
 const sha256 = (data: Uint8Array) => createHash("sha256").update(data).digest("hex")
 /** Code-unit order: locale-independent, so the bytes match on every machine. */
 const byName = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
@@ -81,8 +107,9 @@ const rawFile = (path: string): RawFile => {
   return { base64: data.toString("base64"), bytes: data.length, sha256: sha256(data) }
 }
 
-/** Every file under dir, recursively, sorted; skip names at the top level. */
-function listFiles(dir: string, skip: ReadonlySet<string> = new Set(), prefix = ""): ListedFile[] {
+/** Every file under dir, recursively, sorted; skip names at the top level.
+ *  A non-regular entry is pushed to special (by base/path) and never read. */
+function listFiles(dir: string, base: string, special: NonRegularEntry[], skip: ReadonlySet<string> = new Set(), prefix = ""): ListedFile[] {
   const out: ListedFile[] = []
   for (const name of readdirSync(dir).sort(byName)) {
     if (!prefix && skip.has(name)) continue
@@ -90,8 +117,9 @@ function listFiles(dir: string, skip: ReadonlySet<string> = new Set(), prefix = 
     const rel = prefix ? `${prefix}/${name}` : name
     const stat = lstatSync(abs)
     if (stat.isSymbolicLink()) out.push({ path: rel, symlink: readlinkSync(abs) })
-    else if (stat.isDirectory()) out.push(...listFiles(abs, skip, rel))
-    else out.push({ path: rel, ...rawFile(abs) })
+    else if (stat.isDirectory()) out.push(...listFiles(abs, base, special, skip, rel))
+    else if (stat.isFile()) out.push({ path: rel, ...rawFile(abs) })
+    else special.push({ path: `${base}/${rel}`, kind: nonRegularKind(stat) })
   }
   return out
 }
@@ -122,13 +150,14 @@ export function exportGoals(root: string, options: { slug?: string } = {}): Expo
     throw new ExportError(`invalid --slug "${slug}"`)
   const roots: ExportRoot[] = []
   const goals: ExportGoal[] = []
+  const special: NonRegularEntry[] = []
   for (const { kind, abs, rel } of exportRoots(root)) {
     const exists = existsSync(abs) && lstatSync(abs).isDirectory()
     const names = exists ? readdirSync(abs).sort(byName) : []
     const folders = names.filter((name) => isGoalFolder(join(abs, name)))
     if (slug === undefined) {
       const goalSet = new Set(folders)
-      roots.push({ kind, dir: rel, exists, strays: exists ? listFiles(abs, goalSet) : [] })
+      roots.push({ kind, dir: rel, exists, strays: exists ? listFiles(abs, rel, special, goalSet) : [] })
     } else roots.push({ kind, dir: rel, exists })
     for (const name of folders) {
       if (slug !== undefined && name !== slug) continue
@@ -141,9 +170,10 @@ export function exportGoals(root: string, options: { slug?: string } = {}): Expo
       // A primary name that is not a regular file (a symlink, a directory) is
       // not raw state; it stays in files so the mismatch is visible.
       const skip = new Set<string>(PRIMARY_FILES.filter((file) => primary[file] !== null))
-      goals.push({ slug: name, rootKind: kind, dir: `${rel}/${name}`, primary, files: listFiles(folder, skip) })
+      goals.push({ slug: name, rootKind: kind, dir: `${rel}/${name}`, primary, files: listFiles(folder, `${rel}/${name}`, special, skip) })
     }
   }
+  if (special.length) throw new NonRegularEntryError(special)
   return { schemaVersion: EXPORT_SCHEMA_VERSION, format: EXPORT_FORMAT, scope: { slug: slug ?? null }, roots, goals }
 }
 
@@ -187,7 +217,12 @@ export function verifyBundle(root: string, text: string): VerifyResult {
   try {
     fresh = exportGoals(root, slug === undefined ? {} : { slug })
   } catch (error) {
-    return { ok: false, goals: bundle.goals.length, mismatches: [...mismatches, { where: "disk", reason: error instanceof Error ? error.message : String(error) }] }
+    // A FIFO, socket or device on disk is named one mismatch per entry, never read.
+    const disk =
+      error instanceof NonRegularEntryError
+        ? error.entries.map((e) => ({ where: e.path, reason: `${e.kind} on disk is not a regular file; the export refuses it` }))
+        : [{ where: "disk", reason: error instanceof Error ? error.message : String(error) }]
+    return { ok: false, goals: bundle.goals.length, mismatches: [...mismatches, ...disk] }
   }
   const index = (goals: ExportGoal[]) => new Map(goals.map((g) => [goalKey(g), g]))
   const want = index(bundle.goals)
