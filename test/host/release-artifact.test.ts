@@ -85,7 +85,11 @@ test("immutable Git installs prove revision AND bytes; the old cache fails even 
   } finally { rmSync(root, { recursive: true, force: true }) }
 }, 240000)
 
-test("the published release installs at its exact tag commit and all production artifact hashes", async () => {
+// T198: this verifies a PUBLISHED release: it needs the release tag in the
+// clone and installs that tag from GitHub over the network. A PR's CI checkout
+// is shallow and has no tags, so the host job sets OCGOAL_SKIP_PUBLISHED_RELEASE.
+// It is a release-time check (run it locally, or in a release job with tags).
+test.skipIf(process.env.OCGOAL_SKIP_PUBLISHED_RELEASE === "1")("the published release installs at its exact tag commit and all production artifact hashes", async () => {
   const version = JSON.parse(readFileSync(join(project, "package.json"), "utf8")).version
   const ref = process.env.OCGOAL_RELEASE_REF ?? `v${version}`
   const revision = git(project, "rev-parse", "--verify", `${ref}^{commit}`)
