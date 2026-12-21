@@ -30,12 +30,13 @@ import { admissionNote } from "../engine/similarity"
 import { triageKickoff, type TriageAssessment, type TriageGoal } from "../engine/kickoff-triage"
 import { INTERVIEW_MODES, INTERVIEW_TOPICS, decideInterviewMode, planInterview, type GoalAnswers, type InterviewMode, type InterviewTopic } from "../engine/interview"
 import { goalHelp } from "./help"
+import { buildGoalView, listText, statusText, targetOf, timelineOf } from "./view"
 import { decide } from "../engine/loop"
 import { restartDecision } from "../engine/interrupt-policy"
 import { staleDecision } from "../engine/stale-decisions"
 import { cleoFacts, cleoHealth, cleoHealthReport, cleoLinkEvent, CLEO_INIT_COMMAND, CLEO_INSTALL_COMMAND, type Runner } from "../engine/cleo-link"
 import { bridgeReport, acsByGateFromProves, junitToVitestJson, runBridge, sha256Hex, suggestLinkedTasks, type BridgeReport, type CleoRun, type TaskOutcome } from "../engine/cleo-bridge"
-import { cleoRollupReport, cleoRollupSummary, readRollup, type CleoRollup } from "../engine/cleo-rollup"
+import { cleoRollupReport, readRollup, type CleoRollup } from "../engine/cleo-rollup"
 import { OPENCODE_ADAPTER, type HarnessAdapter } from "../engine/harness"
 import type { CleoTaskLink } from "../contract/types"
 import { buildPostGoalSummary } from "../summary/build"
@@ -46,7 +47,7 @@ import { ownerAmendmentMessage, ownerLaunchMessage, ownerResumeMessage } from ".
 import { nextWork, type WorkCandidate } from "../engine/next-work"
 import { candidateFromReply, announcementText, type PeerChannel, type PeerReply } from "../engine/peer-announce"
 import { createPeerChannel } from "../engine/peer-transport"
-import { aggregate, dispatchBrief, planWorkstreams, validateReturn, workstreamRows, type WorkstreamState } from "../engine/workstreams"
+import { dispatchBrief, planWorkstreams, validateReturn, type WorkstreamState } from "../engine/workstreams"
 import { readyCleoTask, continuationContractYaml, continuationSlug } from "../engine/continue-work"
 import { buildHandoff, handoffDigest } from "../engine/handoff"
 
@@ -630,9 +631,7 @@ export class GoalApp {
   }
 
   /** The run's live target in the shape goal_manage accepts. */
-  private targetOf(state: RunState): GoalTarget {
-    return { key: `live:${state.slug}:${state.runId}`, lock: state.lock, runId: state.runId, sessionID: state.sessionID }
-  }
+  private targetOf(state: RunState): GoalTarget { return targetOf(state) }
 
   /** T106: the disk contract differing from its locked generation is a
    * distinct, detectable cause. Read the locked snapshot versus the disk bytes
@@ -786,69 +785,10 @@ export class GoalApp {
     this.legacyLaunchForms.set(form.id, { sessionID: form.sessionID, slug: candidates[0]!.slug, lock: candidates[0]!.lock, fieldKey: field.key, value: choice.value, label: choice.label })
   }
 
-  /** Recent ledger events for the dashboard's Timeline section, oldest first. */
-  private timelineOf(state: RunState) {
-    return this.store
-      .recent(state.slug, 30)
-      .slice(-18)
-      .map((e) => ({ t: e.t, kind: e.type, text: timelineText(e) }))
-  }
-
   view(state: RunState): GoalView | undefined {
     const contract = this.contractOf(state)
     if (!contract) return undefined
-    const use = budgetUse(state, contract)
-    const workstreams = workstreamRows(contract, state.workstreams)
-    const all = [...contract.criteria.map((c) => ({ c, invariant: false })), ...contract.invariants.map((c) => ({ c, invariant: true }))]
-    return {
-      slug: state.slug,
-      title: contract.title,
-      outcome: contract.outcome,
-      status: state.status,
-      ...(state.reason ? { reason: state.reason } : {}),
-      runId: state.runId,
-      sessionID: state.sessionID,
-      lock: state.lock,
-      ...(state.harness ? { harness: state.harness } : {}),
-      ...(state.parentSessionID ? { parentSessionID: state.parentSessionID } : {}),
-      target: this.targetOf(state),
-      turn: state.turn,
-      timeline: this.timelineOf(state),
-      activeMs: state.activeMs,
-      activeSince: state.activeSince,
-      usage: { tokens: state.usage.tokens, cost: state.usage.cost },
-      budget: use.parts,
-      budgetRatio: use.ratio,
-      criteria: all.map(({ c, invariant }) => {
-        const s = state.criteria[c.id] ?? { status: "unknown" as const, rejections: 0 }
-        return { id: c.id, statement: c.statement, essential: c.essential, invariant, kind: c.check.kind, status: s.status, ...(s.by ? { by: s.by } : {}), ...(s.detail ? { detail: s.detail.slice(0, 400) } : {}), ...(s.at ? { at: s.at } : {}) }
-      }),
-      steps: contract.plan.map((s) => ({ id: s.id, title: s.title, status: state.steps[s.id] ?? "pending" })),
-      ...(workstreams.length ? { workstreams, workstreamsProven: aggregate(Object.values(state.workstreams ?? {})) } : {}),
-      ...(state.progress ? { progress: state.progress } : {}),
-      ...(state.verdict ? { verdict: { passed: state.verdict.passed, lines: state.verdict.lines.slice(0, 6), at: state.verdict.at, turn: state.verdict.turn } } : {}),
-      ...(state.blocker ? { blocker: { key: state.blocker.key, count: state.blocker.count, reason: state.blocker.reason, ...(state.blocker.needs ? { needs: state.blocker.needs } : {}) } } : {}),
-      ...(state.wait ? { wait: state.wait } : {}),
-      ...(state.activity ? { activity: state.activity } : {}),
-      awaitingUser: this.factsOf(state.sessionID).forms.size > 0,
-      // T052: derived from the persisted status — the sidebar keeps showing it
-      // until the owner resolves the decision, never a transient toast.
-      ...(state.status === "needs_review"
-        ? { actionRequired: `sign-off needed: ${state.reason?.replace("owner sign-off needed: ", "") ?? "criteria await your decision"} (/goal approve <C#>)` }
-        : state.status === "blocked"
-          ? { actionRequired: `blocked on ${state.blocker?.key ?? "owner decision"}: ${state.blocker?.reason ?? state.reason ?? ""}${state.blocker?.needs ? ` — needs ${state.blocker.needs}` : ""}` }
-          : state.status === "budget_limited"
-            ? { actionRequired: `budget used: raise the budget and amend, or abort (${state.reason ?? ""})` }
-            : state.status === "backstop_limited"
-              ? { actionRequired: `turn backstop: no contract budget set — set budget.turns and amend, or abort (${state.reason ?? ""})` }
-              : {}),
-      amendments: state.amendments.filter((a) => a.status === "proposed").length,
-      flags: state.flags.length,
-      updatedAt: state.updatedAt,
-      // T187: the resolved store travels with the view, so every TUI surface
-      // names the real folder instead of a layout guess.
-      store: { goalsRel: this.store.roots.goalsRel, archiveRel: this.store.roots.archiveRel },
-    }
+    return buildGoalView({ state, contract, timeline: timelineOf(this.store, state), awaitingUser: this.factsOf(state.sessionID).forms.size > 0, store: this.store })
   }
 
   private emitUpdate(state: RunState) {
@@ -4479,15 +4419,10 @@ export class GoalApp {
   private statusText(state: RunState, rollup?: CleoRollup): string {
     const v = this.view(state)
     if (!v) return `${state.slug}: ${state.status}`
-    const proven = v.criteria.filter((c) => c.status === "pass").length
-    return [`◎ ${v.title} — ${v.status}${v.reason ? ` (${v.reason})` : ""}`, `criteria ${proven}/${v.criteria.length} · turn ${v.turn}`, ...v.criteria.map((c) => `${c.status === "pass" ? "✓" : c.status === "fail" ? "✗" : c.status === "stale" ? "⚠" : c.status === "disputed" ? "⚖" : "·"} ${c.id} ${c.statement}`), ...(rollup ? ["", cleoRollupSummary(rollup)] : [])].join("\n")
+    return statusText(v, rollup)
   }
 
-  private listText(): string {
-    return this.list()
-      .map((g) => `${g.slug} — ${g.status}${g.priority ? ` [${g.priority}]` : ""}${g.total ? ` (${g.proven}/${g.total})` : ""}`)
-      .join("\n")
-  }
+  private listText(): string { return listText(this.list()) }
 
   list(): GoalSummary[] {
     return projectInventory(this.store, this.runs.values(), { launches: this.launches.all() })
@@ -5348,45 +5283,6 @@ function parseFallbackVerdicts(messages: unknown[], ids: Set<string>): VerifierV
     }
   }
   return []
-}
-
-/** One-line summary of a ledger event for the dashboard's Timeline section. */
-function timelineText(e: Record<string, unknown>): string {
-  const str = (v: unknown, max = 70) => String(v ?? "").slice(0, max)
-  switch (e.type) {
-    case "start":
-      return `run started via ${str(e.source, 20)}`
-    case "admit":
-      return `turn ${e.turn} admitted (${str(e.kind, 30)})`
-    case "admit-failed":
-      return `turn ${e.turn} admission failed: ${str(e.error)}`
-    case "claim":
-      return `completion claimed at turn ${e.turn}`
-    case "verdict":
-      return `verdict ${e.passed ? "passed" : "failed"}${Array.isArray(e.lines) && e.lines[0] ? ` — ${str(e.lines[0], 90)}` : ""}`
-    case "complete":
-      return "goal complete"
-    case "paused":
-      return `paused: ${str(e.reason, 60)}`
-    case "resumed":
-      return `resumed (${str(e.by, 40)})`
-    case "blocked":
-      return `blocked: ${str(e.reason, 60)}`
-    case "steer":
-      return `owner steered: ${str(e.text, 60)}`
-    case "attached":
-      return `goal attached to another session by the owner (from ${str(e.from, 24)})`
-    case "verifier-model":
-      return `verifier model resolved: ${str(e.model, 40)}`
-    case "verifier-empty":
-      return `verifier round ${str(e.round, 4)} was empty — retrying`
-    case "verifier-fallback":
-      return `verifier answered in prose; ${str(e.count, 4)} verdict(s) parsed from it`
-    default: {
-      const extra = e.reason ?? e.error ?? e.note ?? e.text ?? ""
-      return `${str(e.type, 24)}${extra ? `: ${str(extra, 60)}` : ""}`
-    }
-  }
 }
 
 /** Build a user message for the context hook from the host's own Message class. */
