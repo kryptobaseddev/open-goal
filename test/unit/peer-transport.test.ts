@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { afterEach, expect, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { createPeerChannel, parseMessageId, type PeerSpawn } from "../../src/engine/peer-transport"
@@ -122,6 +122,14 @@ test("a stdout stream error maps to exit 1: no id, no replies", async () => {
 
 // A fake clock: the transport's timer is the global setTimeout/clearTimeout, so
 // the test swaps them for recorders and fires the timeout by hand. No wall clock.
+const realSetTimeout = globalThis.setTimeout
+const realClearTimeout = globalThis.clearTimeout
+// T244: a test that times out never reaches withFakeTimers' finally; restore here too.
+afterEach(() => {
+  globalThis.setTimeout = realSetTimeout
+  globalThis.clearTimeout = realClearTimeout
+})
+
 async function withFakeTimers(body: (clock: { timers: { fn: () => void; ms: number; id: number }[]; cleared: number[] }) => Promise<void>) {
   const realSet = globalThis.setTimeout
   const realClear = globalThis.clearTimeout
@@ -145,8 +153,9 @@ test("a child that outlives timeoutMs is killed once, when the timer fires, and 
     expect(clock.timers.map((t) => t.ms)).toEqual([30])
     expect(fake.kills()).toBe(0)
     clock.timers[0].fn()
-    expect(await pending).toBeUndefined()
+    // T244: assert the kill before awaiting, so a no-op kill fails fast instead of hanging.
     expect(fake.kills()).toBe(1)
+    expect(await pending).toBeUndefined()
   })
 }, 2_000)
 
@@ -167,11 +176,12 @@ test("timeoutMs defaults to 10 seconds", async () => {
   })
 })
 
-test("a spawn that throws (e.g. ENOENT) rejects the call; every caller catches it", async () => {
+test("a spawn that throws (e.g. ENOENT) is no id / no replies, like a non-zero exit; callers still catch", async () => {
   const throwing: PeerSpawn = () => { throw new Error("ENOENT: posix_spawn") }
   const ch = createPeerChannel({ bin: "/missing", spawn: throwing, identity: "lead@mac", cli: "opencode" })
-  await expect(ch.announce({ text: "x" })).rejects.toThrow("ENOENT")
-  await expect(ch.replies({ since: 0 })).rejects.toThrow("ENOENT")
+  expect(await ch.announce({ text: "x" })).toBeUndefined()
+  expect(await ch.send({ to: "w", subject: "s", text: "t" })).toBeUndefined()
+  expect(await ch.replies({ since: 0 })).toEqual([])
   const flow = readFileSync(join(root, "src/engine/workstreams-flow.ts"), "utf8")
   const calls = [...flow.matchAll(/channel\s*\.(?:announce|send|replies)\(/g)]
   expect(calls.length).toBeGreaterThan(0)
