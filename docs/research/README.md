@@ -13,6 +13,7 @@ Collected 2026-10-02 while designing the plugin. Read them in this order.
 | [cleo-evidence-rollup.md](cleo-evidence-rollup.md) | T171: the criterion → CLEO task map (`proves:` + `cleo.saga/epics/tasks`), one evidence write per (task, gate), and the read-only proven-vs-unproven rollup. |
 | [adr-guard.md](adr-guard.md) | T180: the optional `docs/adr/decisions.json` projection, the matching rule (declared `forbidden` phrase/regex, or a negation flip on a shared statement), why it is a warning and never an error, and the false-positive guards that keep it silent. |
 | [app-split-plan.md](app-split-plan.md) | T201: the no-behavior-change split of `src/server/app.ts` (5,316 lines, one class) into engine modules. Eleven slices with exact line ranges, target modules, host ports, guarding tests and sequencing around the open pull requests; the preparation every non-OpenCode adapter needs. |
+| [multi-harness-surface.md](multi-harness-surface.md) | T202: how goal mode becomes first-class on Claude Code, Codex, Kimi, Antigravity and Hermes. Verified per-harness facts (MCP, hooks, forms, sub-agents, with sources), goal tools over MCP, turn signals and continuation, every shipped owner path kept and labelled, the verifier without a child session, capability declaration, phased delivery; input to T200 and ADR-097 A1. |
 
 ## Primary sources
 

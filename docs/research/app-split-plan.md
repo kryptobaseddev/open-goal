@@ -407,7 +407,7 @@ T-D and T-E are cut after PR #42 merges; T-K after PR #46 and T197 (section 3).
 - **It does not touch `src/engine/tick.ts`, the CLI bin, the TUI or `dist/`.** No slice edits a bundled module (Appendix B).
 - **It does not fix the defects the audits and this read found.** Two matter for owners and are not dead code: `/goal decompose <slug>` is named in a refusal (3669) but `directGoalCommand` has no `decompose` case, so the typed command opens the interview instead; and `/goal amend interview` (3816) is not a direct command either.
 - **It does not change `.cleo/project-context.json`.** That file names only the `Typecheck, unit tests, Node bin` job in `release.prRequiredWorkflows` and `evidence.ciChecks`. Until the three host shards are added there, a `ci:<pr>` atom attests only the first job, and the merge sweep does not require the host shards green. The lead's guard (rule 13) holds by review until then.
-- **It does not adopt T202's design** (the `GoalCore` facade, the MCP tool catalogue, removing the owner-chat paths). Section 3 only shows that its boundary and this plan's ports compose; the order — slices first, then T200/T202 — is the lead's call.
+- **It does not adopt T202's design** (the `GoalCore` facade, the MCP tool catalogue, the attested and signed owner acts of phase C). Section 3 only shows that its boundary and this plan's ports compose; the order — slices first, then T200/T202 — is the lead's call.
 - **It ran no test and no build.** Every guard list is read from test sources.
 
 ## 8. Decisions for the lead
