@@ -570,7 +570,7 @@ export class GoalApp {
     const cached = this.loaded.get(slug)
     if (cached && !fresh) return cached
     const read = this.store.readContract(slug)
-    if (!read) return { error: `no goal named "${slug}" (expected .opencode/goals/${slug}/goal.yaml)` }
+    if (!read) return { error: `no goal named "${slug}" (expected ${this.store.roots.goalsRel}/${slug}/goal.yaml)` }
     if (!read.contract) return { error: `goal.yaml for "${slug}" is invalid:\n${formatIssues(read.issues)}` }
     const value = { contract: read.contract, lock: read.lock, text: read.text }
     this.loaded.set(slug, value)
@@ -2163,7 +2163,10 @@ export class GoalApp {
         ? `Launch refused: the existing run ${current.runId} for "${current.slug}" is ${current.status}; no new run was started and the existing run is unchanged. Continue or manage that goal in the Composer; do not abort it just to retry launch.`
         : `Launch refused: this session owns "${current.slug}" (${current.status}); that run is unchanged. Manage it or request a fresh-session launch for "${slug}" rather than aborting a working goal.`
       for (const other of this.runs.values())
-        if (other.slug === slug && !isTerminal(other.status) && other.sessionID !== sessionID) return `Goal "${slug}" is already ${other.status} in another session (${other.sessionID}).`
+        // T203: callers read this result by its prefix — `Goal "` means "a run
+        // was created" (resolveLaunch, startClean, the picker's start act and
+        // /goal start). A refusal therefore begins with `Refused`.
+        if (other.slug === slug && !isTerminal(other.status) && other.sessionID !== sessionID) return `Refused: goal "${slug}" is already ${other.status} in another session (${other.sessionID}).`
       const loaded = this.load(slug, true)
       if ("error" in loaded) return loaded.error
       const { contract, lock, text } = loaded
@@ -3378,7 +3381,7 @@ export class GoalApp {
           this.decide(state.sessionID, state.slug, "complete", M.completeDecision(contract.title, Boolean(await cleoFacts(this.root, defaultRunner)), caveats))
         }
       }
-      await this.transcript(state.sessionID, `◎ Goal complete — "${contract.title}". Every required criterion was verified by the host${contract.verification.mode !== "host" ? " and the independent verifier" : ""}. The loop has stopped; follow-ups live in the summary dialog and .opencode/goals/${state.slug}/.`)
+      await this.transcript(state.sessionID, `◎ Goal complete — "${contract.title}". Every required criterion was verified by the host${contract.verification.mode !== "host" ? " and the independent verifier" : ""}. The loop has stopped; follow-ups live in the summary dialog and ${relative(this.root, this.store.locate(state.slug)).split(sep).join("/")}/.`)
       return
     }
     const onlyHuman = outcome.integrity.length === 0 && outcome.results.every((r) => r.pass || r.by === "human" || !this.required(contract).has(r.id))
@@ -3669,7 +3672,9 @@ export class GoalApp {
           .prompt({
             sessionID,
             text: [
-              `CLEO-DECOMPOSE the goal "${slug}": read .opencode/goals/${slug}/ (the latest summary under evidence/, the ledger, and goal.yaml) and decompose the follow-ups into CLEO tasks.`,
+              // T204: the folder THIS goal lives in — the active store, or the
+              // legacy one for a pre-flip goal that stays readable in place.
+              `CLEO-DECOMPOSE the goal "${slug}": read ${relative(this.root, this.store.locate(slug)).split(sep).join("/")}/ (the latest summary under evidence/, the ledger, and goal.yaml) and decompose the follow-ups into CLEO tasks.`,
               "For each follow-up (the summary's Follow-ups section, any discussed-but-unproven plan steps, and the non-goals the owner may want next): run `cleo add --type task --title <summary> --acceptance <how to prove it>` (plus `--parent <epic>` when the board has one), then link related tasks with `cleo relates add` where order matters.",
               "The goal folder is owner-owned history — read it, never edit it. Report the filed task ids when done.",
             ].join("\n"),
@@ -3700,7 +3705,7 @@ export class GoalApp {
         const slug = selected?.slug ?? (arg ?? "").trim().split(/\s+/)[0]
         if (!slug) {
           const attachable = this.list().filter((g) => g.attachable)
-          return { ok: false, message: attachable.length ? `Which goal? ${attachable.map((g) => `${g.slug} (${g.status})`).join(", ")} — /goal attach <slug>` : "No attachable goal: none is live in .opencode/goals/." }
+          return { ok: false, message: attachable.length ? `Which goal? ${attachable.map((g) => `${g.slug} (${g.status})`).join(", ")} — /goal attach <slug>` : `No attachable goal: none is live in ${this.store.roots.goalsRel}/.` }
         }
         const target = [...this.runs.values()].find((r) => r.slug === slug && !isTerminal(r.status))
         if (!target) return { ok: false, message: `No live goal "${slug}" here. /goal list shows what exists.` }
@@ -4117,7 +4122,7 @@ export class GoalApp {
       }
       case "list": {
         const archived = this.registry.list().filter((g) => g.project === this.rootReal && g.archived)
-        const live = this.listText() || "No live goals in .opencode/goals/."
+        const live = this.listText() || `No live goals in ${this.store.roots.goalsRel}/.`
         const all = arg.toLowerCase() === "all"
         const archivedText = all
           ? archived.map((g) => `${g.slug} — archived (${g.status})`).join("\n")
@@ -4188,7 +4193,8 @@ export class GoalApp {
               // T061: drafts order by priority then the goal.yaml mtime.
               let updatedAt = 0
               try {
-                updatedAt = statSync(join(this.root, ".opencode", "goals", slug, "goal.yaml")).mtimeMs
+                // T204: the contract lives in the store this project resolved.
+                updatedAt = statSync(this.store.contractPath(slug)).mtimeMs
               } catch {}
               return { slug, title: read?.contract?.title ?? slug, valid: valid as boolean, priority: read?.contract?.priority as "low" | "medium" | "high" | undefined, updatedAt }
             })
@@ -4285,7 +4291,7 @@ export class GoalApp {
       }
       case "help":
         return say(goalHelp({
-          version: (this.ctx.options as any)?.version ?? "v0.2.0",
+          version: `v${this.packageVersion}`,
           goalsRel: this.store.roots.goalsRel,
           archiveRel: this.store.roots.archiveRel,
           legacyGoalsRel: this.store.roots.legacy.goalsRel,
@@ -4959,11 +4965,11 @@ export class GoalApp {
       ),
       tool(
         "validate",
-        "Validate a goal contract at .opencode/goals/<slug>/goal.yaml and report every problem. Use while writing a goal.",
+        "Validate a goal's contract by slug and report every problem. Use while writing a goal.",
         { properties: { slug: { type: "string", maxLength: 64 } }, required: ["slug"] },
         async (args) => {
           const read = this.store.readContract(String(args.slug))
-          if (!read) return `No file at .opencode/goals/${args.slug}/goal.yaml`
+          if (!read) return `No file at ${this.store.roots.goalsRel}/${args.slug}/goal.yaml`
           return `${formatIssues(read.issues)}${read.contract ? `\nlock ${read.lock.slice(0, 12)} · ${read.contract.criteria.length} criteria (${read.contract.criteria.filter((c) => isHostCheck(c.check)).length} host-checked), ${read.contract.invariants.length} invariants` : ""}`
         },
       ),
