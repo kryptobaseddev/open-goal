@@ -4019,8 +4019,15 @@ export class GoalApp {
 
   /** The cleo CLI as a subprocess — the engine NEVER opens .cleo or its database. */
   private cleoRun: CleoRun = async (argv) => {
-    const { stdout, exit } = await defaultRunner("cleo", argv, 120_000)
-    return { stdout, exit }
+    // T198: with no cleo CLI on PATH the spawn itself rejects. Report that as
+    // a refusal the bridge and rollup render as the task's blocker, instead of
+    // failing the whole /goal command with a raw host error.
+    try {
+      const { stdout, exit } = await defaultRunner("cleo", argv, 120_000)
+      return { stdout, exit }
+    } catch (error) {
+      return { stdout: `the cleo CLI could not be run (${error instanceof Error ? error.message : String(error)}); ${CLEO_INSTALL_COMMAND} installs it`, exit: 127 }
+    }
   }
 
   /** Run a task's changed test files and emit the vitest-shaped JSON `test-run:` parses. */

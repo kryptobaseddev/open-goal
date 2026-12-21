@@ -10,6 +10,17 @@ import { GoalRpc } from "../../src/rpc"
 
 const idle = script(() => ({ text: "ok" }))
 
+// T198: a fixture `cleo` on PATH so the bridge test is the same with or
+// without the real CLI (CI has none). Like the real CLI it cannot find the
+// task; every write verb fails loudly, so a faked closure cannot pass.
+const CLEO = `#!/bin/sh
+case "$1" in
+  --version) echo '{"success":true,"data":{"version":"0.0.0-fixture"}}' ;;
+  done) echo '{"success":false,"error":{"code":4,"codeName":"E_NOT_FOUND","message":"Task '"$2"' not found"}}'; exit 4 ;;
+  *) echo '{"success":false,"error":{"message":"fixture cleo: unexpected '"$1"'"}}'; exit 2 ;;
+esac
+`
+
 const base = (id: string, cleo: string) => `schema: goal/v1
 id: ${id}
 title: ${id} goal
@@ -53,7 +64,7 @@ describe("the CLEO linkage block and the on-demand bridge (v0.5.0)", () => {
   }, 120000)
 
   test("the bridge reports the exact blocker for a task CLEO cannot bind — it never fakes a closure", async () => {
-    const host = await goalHost(idle, { ".opencode/goals/linked/goal.yaml": base("linked", "cleo:\n  tasks: [T080]\n") })
+    const host = await goalHost(idle, { ".opencode/goals/linked/goal.yaml": base("linked", "cleo:\n  tasks: [T080]\n"), ".bin/cleo": CLEO }, { env: { PATH: `.bin:${process.env.PATH}` }, executable: [".bin/cleo"] })
     try {
       const sessionID = await newSession(host)
       const text = await command(host, sessionID, "cleo sync linked T000000", /not completed|blocker/)
