@@ -66,6 +66,12 @@ export type HarnessIdentity = {
   version: string | null
   /** Null means "not known on this path" — never an empty array pretending to be a set. */
   capabilities: string[] | null
+  /**
+   * T211: the most times the harness re-triggers the agent from a Stop hook,
+   * where its documentation states a number (Kimi: 1). Absent means none is
+   * declared on this path, never that there is none.
+   */
+  continuationLimit?: number
 }
 
 /** Everything an adapter may need to answer who it is. */
@@ -90,6 +96,8 @@ export type AdmissionSurface =
 export type ContinuationSurface =
   | { kind: "session-prompt"; tail: TailKind; reason: string }
   | { kind: "stop-block"; tail: TailKind; reason: string; payload: string }
+  /** T211: the harness cannot keep the agent working turn after turn; `reason` says why. */
+  | { kind: "none"; reason: string }
 
 export type EventSurface =
   | { kind: "session-events"; turnSignal: string }
@@ -173,11 +181,13 @@ export const OPENCODE_ADAPTER: HarnessAdapter = {
 // ── the CLEO tick adapter
 
 /**
- * The tick is a Stop-time observer in a session it does not own. It can continue
- * the agent (CLEO's `{"decision":"block","reason":…}`) and mine a transcript the
- * Stop payload names. It cannot start a goal, call tools, show a form, spawn the
- * verifier child, paint a TUI or take a mid-turn owner message — so it declares
- * none of those, and a goal that needs one of them is not a tick goal.
+ * The tick is a Stop-time observer in a session it does not own. On four of
+ * the five harnesses below it can continue the agent (CLEO's
+ * `{"decision":"block","reason":…}`) and mine a transcript the Stop payload
+ * names. It cannot start a goal, call tools, show a form, spawn the verifier
+ * child, paint a TUI or take a mid-turn owner message — so it declares none of
+ * those, and a goal that needs one of them is not a tick goal. Kimi is the
+ * exception on continuation: see `KIMI_TICK_CAPABILITIES`.
  */
 export const TICK_CAPABILITIES: HarnessCapabilities = {
   start: false,
@@ -192,8 +202,27 @@ export const TICK_CAPABILITIES: HarnessCapabilities = {
   version: false,
 }
 
+/**
+ * T211 — Kimi Code cannot continue a goal, and says so.
+ *
+ * Kimi Code's documentation: "Stop hooks can only re-trigger once to prevent
+ * infinite loops" (Kimi Code CLI, Hooks (Beta), "Stop Hook Anti-Loop":
+ * https://moonshotai.github.io/kimi-cli/en/customization/hooks.html, read
+ * 2026-12-21). One re-trigger is not a loop, so `continuation` — keeping the
+ * agent working turn after turn — is a capability Kimi does not have. The
+ * profile withholds it, the limit is declared beside it for a caller to read,
+ * and `tick()` refuses a goal that needs continuing instead of emitting a Stop
+ * block that Kimi would honour only once.
+ */
+export const KIMI_STOP_RETRIGGER_LIMIT = 1
+
+export const KIMI_TICK_CAPABILITIES: HarnessCapabilities = { ...TICK_CAPABILITIES, continuation: false }
+
+/** Why the Kimi adapter has no continuation surface, in the documentation's terms. */
+export const KIMI_NO_CONTINUATION = "Kimi Code's Stop hook can only re-trigger once, so it cannot keep an agent working turn after turn"
+
 function tickAdapterFor(name: DispatchedHarness): HarnessAdapter {
-  return {
+  const tick: HarnessAdapter = {
     name,
     capabilities: TICK_CAPABILITIES,
     // CLEO does not tell the dispatcher the harness version or its capabilities
@@ -204,6 +233,22 @@ function tickAdapterFor(name: DispatchedHarness): HarnessAdapter {
     events: () => ({ kind: "stop-only", detail: "the dispatcher sees the turn only when it ends; there is no live event stream" }),
     forms: null,
     verification: { kind: "host-only", reason: "the tick has no session to spawn the independent verifier child in" },
+  }
+  if (name !== "kimi") return tick
+  // Declared differences, not accidental ones (T211): the profile without
+  // continuation, no continuation surface, and an identity that records what
+  // Kimi can do — `continuation` is not in the list — and the limit. A name
+  // alone would not tell a reader of the run that this harness cannot continue.
+  return {
+    ...tick,
+    capabilities: KIMI_TICK_CAPABILITIES,
+    identity: () => ({
+      name,
+      version: null,
+      capabilities: capabilityList(KIMI_TICK_CAPABILITIES),
+      continuationLimit: KIMI_STOP_RETRIGGER_LIMIT,
+    }),
+    continuation: () => ({ kind: "none", reason: KIMI_NO_CONTINUATION }),
   }
 }
 

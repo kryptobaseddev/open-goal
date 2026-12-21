@@ -5,7 +5,8 @@ path behind the seam, the tick adapter, and a real Claude project through CLEO's
 Stop dispatcher). Written 2026-10-28 for the `adapter-seam` goal; the seam ships
 in 0.10.0 and 0.10.1 is its packaging-only install fix (a top-level `build`
 script made OpenCode's git plugin preparation fail). It states what the code
-declares today, so the note never claims more than the seam delivers.
+declares today, so the note never claims more than the seam delivers. Updated
+2026-12-21 (T211): Kimi declares no continuation.
 
 Before this seam, "a harness" meant the OpenCode plugin plus an env var for
 everything else. The seam makes the difference explicit: one interface, two
@@ -33,7 +34,7 @@ The seven members are the seven things the engine needs from a harness:
 
 | Member | Meaning | OpenCode in-process | CLEO tick |
 |---|---|---|---|
-| `identity()` | who the harness is, in the shape a run records | `{name:"opencode", version:<serving version>, capabilities:[…]}` | `{name:"claude"\|"codex"\|"unknown", version:null, capabilities:null}` |
+| `identity()` | who the harness is, in the shape a run records | `{name:"opencode", version:<serving version>, capabilities:[…]}` | `{name:"claude"\|"codex"\|"unknown", version:null, capabilities:null}`; Kimi (T211): `{name:"kimi", version:null, capabilities:["transcript"], continuationLimit:1}` |
 | `capabilities` | what it can actually deliver (below) | see matrix | see matrix |
 | `admission()` | how a goal gets into a session | `{kind:"in-process", tool:"goal_start"}` | `{kind:"owner-only"}` — CLEO starts the goal |
 | `continuation()` | how the host keeps the agent working | `{kind:"session-prompt"}` | `{kind:"stop-block", payload:'{"decision":"block","reason":…}'}` |
@@ -112,7 +113,7 @@ drift apart silently.
 | **Claude** (`CLEO_HOOK_PROVIDER=claude-code`) | — | ✅ | — | — | — | — | — | — | ✅ | — |
 | **Codex** (`CLEO_HOOK_PROVIDER=codex`) | — | ✅ | — | — | — | — | — | — | ✅ | — |
 | **Hermes** | — | ✅ | — | — | — | — | — | — | ✅ | — |
-| **Kimi** | — | ✅ | — | — | — | — | — | — | ✅ | — |
+| **Kimi** (T211: no continuation) | — | — | — | — | — | — | — | — | ✅ | — |
 | **unknown** (no signal / any other value) | — | ✅ | — | — | — | — | — | — | ✅ | — |
 
 Notes that keep the table honest:
@@ -125,8 +126,19 @@ Notes that keep the table honest:
   nothing else.
 - **Hermes / Kimi** are install-and-tick smoke cases (assumption A3), not parity
   claims. CLEO's dispatcher has no value for them today, so a tick under one
-  records `unknown` rather than guessing the name — the matrix row describes the
-  tick mechanism they share, not a detection that does not exist.
+  records `unknown` rather than guessing the name. The Hermes row is the tick
+  mechanism the harnesses share; the Kimi row differs on one column, below.
+- **Kimi declares no continuation (T211).** Kimi Code's documentation says
+  "Stop hooks can only re-trigger once to prevent infinite loops" (Kimi Code
+  CLI, Hooks (Beta), "Stop Hook Anti-Loop":
+  <https://moonshotai.github.io/kimi-cli/en/customization/hooks.html>, read
+  2026-12-21). One re-trigger is not a loop, so `continuation` is a capability
+  Kimi does not have. The adapter declares the limit (`continuationLimit: 1`)
+  and a capability list without `continuation`, has no continuation surface
+  (`{kind:"none"}`), and `tick()` refuses a goal that needs continuing under
+  it — held, never blocked — naming Kimi, the goal and the way out, with one
+  `continuation-unsupported` ledger event. A goal that finishes without a
+  continuation (a claim that verifies at the Stop) still completes.
 - **unknown** is a real answer, not a fallback: the tick still continues and
   verifies, but the run does not pretend to know who drove it.
 - **The TUI stays OpenCode-specific** (assumption A1/A4): no harness is asked to
@@ -174,6 +186,15 @@ criteria are host checks (command, file, contains, absent, diff). It has:
   claim is not just prose.
 - **Cannot start a goal.** CLEO starts it and owns the session; the tick only
   continues, records and verifies.
+- **No continuation on Kimi (T211).** Under the Kimi adapter the tick never
+  sends a Stop block. It records the turn, verifies a claim, and holds; the
+  refusal names Kimi, the goal and the way out — run the goal on a harness that
+  can continue it, or drive it with CLEO-issued prompts — in the log and in one
+  `continuation-unsupported` ledger event. The decision keys on the declared
+  capability, so any adapter that withdraws it gets the same answer. CLEO's
+  dispatcher ignores the tick's stderr and forwards only `{decision, reason}`,
+  so on a real Stop the refusal reaches the ledger and `status --json` (the
+  recorded harness lists no `continuation`), not the owner's screen.
 - **No OCG tools.** The agent claims through `ocg claim`, not `goal_claim`.
 - **No live events.** It sees one turn, at Stop; it does not see tool calls as
   they happen, and a transcript is optional (a missing one is a stated
@@ -209,6 +230,11 @@ export const TICK_CAPABILITIES: HarnessCapabilities = {
   transcript: true,
   version: false,
 }
+
+// T211: "Stop hooks can only re-trigger once to prevent infinite loops."
+export const KIMI_STOP_RETRIGGER_LIMIT = 1
+
+export const KIMI_TICK_CAPABILITIES: HarnessCapabilities = { ...TICK_CAPABILITIES, continuation: false }
 ```
 
 ## The Claude proof (what S2/S3 landed)
@@ -233,8 +259,11 @@ parity claims. The same test file proves the Codex boundary: `cleo goal install
 --harness codex` installs the project Stop in `.codex/hooks.json`, and one real
 Stop through it records `codex` on the run. Hermes and Kimi have no dispatcher
 value today (CLEO returns `E_NOT_IMPLEMENTED` for their install), so a tick under
-them records `unknown` rather than guessing the name — the matrix row describes
-the tick mechanism they share.
+them records `unknown` rather than guessing the name — the Hermes row describes
+the tick mechanism they share, and the Kimi row differs on continuation (T211:
+there is no Kimi-shaped Stop to drive through the real dispatcher, so the
+refusal is proven under the Kimi adapter directly, in
+`test/unit/harness-matrix.test.ts`).
 
 **Recording identity on the run** (`harness` in `run.json`, `goal_status`,
 `status --json`) comes from the `harness-identity` goal (T126–T131); this seam
@@ -255,7 +284,11 @@ OpenCode's behaviour:
 2. **Declare the capabilities.** Build the adapter from `tickAdapterFor(...)` (or
    a new in-process shape) with a `HarnessCapabilities` object whose `true` keys
    each have a surface behind them. `test/unit/harness-adapter.test.ts` fails a
-   declaration with no surface for any name in `HARNESS_NAMES`.
+   declaration with no surface for any name in `HARNESS_NAMES`. A capability the
+   harness lacks is declared `false`, and its surface is `{kind:"none", reason}`
+   the way Kimi's continuation is (T211); the tick then refuses a goal that
+   needs it, by name, instead of guessing. A documented numeric limit rides on
+   the identity (`continuationLimit`), never on a capability.
 3. **Pin the row.** Add the row to the table in this note and to `MATRIX` in
    `test/unit/harness-matrix.test.ts`; the two must agree exactly. Then add the
    install proof: `cleo goal install --harness <h>` plus a real Stop through the

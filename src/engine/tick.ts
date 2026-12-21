@@ -7,6 +7,11 @@
 //   anything else (including non-JSON, or nothing)  no live goal
 // Logs go to stderr. It runs only where `.opencode/goals/` exists.
 //
+// T211 - continuing is a capability, not a default. Under a harness that
+// declares none (Kimi: its Stop hook re-triggers the agent only once) the tick
+// never sends a block; it holds the session, refuses the goal by name on stderr
+// and in the ledger, and leaves the run as it is.
+//
 // v0.6.0 made the tick decide; it was read-only, so nothing advanced the counters
 // the stall, recovery, wrap-up and claim decisions read - a goal could never be
 // driven to an end outside OpenCode. v0.7.0 records the turn first (through OCG's
@@ -22,7 +27,7 @@ import { renderTailNote, type TailKind } from "../contract/render"
 import { budgetUse, setStatus, TERMINAL as TERMINAL_STATUSES, type RunState } from "./state"
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
 import { recordTurn } from "./tick-record"
-import { tickAdapter, type HarnessAdapter, type HarnessName } from "./harness"
+import { tickAdapter, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
 import { resolveStoreRoots } from "./store-root"
 import { announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "./store"
 import type { VerifyOutcome } from "../verify/pipeline"
@@ -70,6 +75,39 @@ export type TickResult = {
   log: string[]
   /** The harness this tick declared (from CLEO_HOOK_PROVIDER), never guessed. */
   harness: HarnessName
+  /** T211: set when the harness declared no continuation and the goal needed it. Never set together with a Stop block. */
+  refusal?: ContinuationRefusal
+}
+
+/** T211: a goal the harness cannot continue, stated once for the log, the ledger and the caller. */
+export type ContinuationRefusal = {
+  /** The harness that declared no continuation, by its own name. */
+  harness: HarnessName
+  /** The goal that needs continuing. */
+  goal: string
+  /** How many times the harness re-triggers the agent from a Stop hook, when it declared a number. */
+  limit: number | null
+  /** The way out. */
+  remedy: string
+}
+
+/** The way out of a harness that cannot continue a goal. */
+export const CONTINUATION_REMEDY = "Run the goal on a harness that can continue it, or drive it with CLEO-issued prompts."
+
+/** T211: the refusal for a harness that declares no continuation. It names the harness, the goal and the way out. */
+export function continuationRefusal(identity: HarnessIdentity, goal: string): ContinuationRefusal {
+  return { harness: identity.name, goal, limit: identity.continuationLimit ?? null, remedy: CONTINUATION_REMEDY }
+}
+
+/** The refusal as one plain line. */
+function refusalLine(refusal: ContinuationRefusal): string {
+  const why =
+    refusal.limit === 1
+      ? "its Stop hook re-triggers the agent only once"
+      : refusal.limit === null
+        ? "it declares no continuation"
+        : `its Stop hook re-triggers the agent at most ${refusal.limit} times`
+  return `${refusal.harness} cannot keep an agent working turn after turn (${why}). ${refusal.remedy}`
 }
 
 const HOLD = JSON.stringify({ final: false })
@@ -220,6 +258,17 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   const action = decide(live, signals, limits)
 
   // ── 3. ACT.
+  // T211: a harness that declares no continuation never gets a Stop block it
+  // cannot honour. The goal is refused by name instead — the harness, the goal
+  // and the way out — once, in the ledger and in the log; the run is left as it
+  // is. The decision keys on the declared capability, never on a harness name.
+  const canContinue = adapter.capabilities.continuation
+  const refuse = (tail: TailKind): TickResult => {
+    const refusal = continuationRefusal(identity, live.slug)
+    deps.store.ledger(live.slug, { type: "continuation-unsupported", harness: refusal.harness, goal: refusal.goal, kind: tail, limit: refusal.limit, remedy: refusal.remedy, source: "tick" })
+    log.push(`goal ${live.slug}: decision ${tail}; not continuing - ${refusalLine(refusal)}`)
+    return { stdout: HOLD, log, harness, refusal }
+  }
   switch (action.kind) {
     case "verify": {
       if (!deps.verify) {
@@ -258,11 +307,13 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       setStatus(live, "running")
       if (!write(live)) return { stdout: HOLD, log, harness }
       log.push(`goal ${live.slug} did not pass verification: ${outcome.lines.slice(0, 2).join(" ").slice(0, 200)}`)
+      if (!canContinue) return refuse("verdict")
       return { stdout: block("verdict", renderTailNote(live, contract, "verdict", now).slice(0, REASON_CAP)), log, harness }
     }
     case "admit":
     case "schedule": {
       const tail = continuationTail(action)!
+      if (!canContinue) return refuse(tail)
       if (!write(live)) return { stdout: HOLD, log, harness }
       const reason = renderTailNote(live, contract, tail, now).slice(0, REASON_CAP)
       log.push(`goal ${live.slug}: decision ${action.kind}; continuing with the ${tail} continuation (${reason.length} chars)`)
