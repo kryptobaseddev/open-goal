@@ -2083,6 +2083,7 @@ export class GoalApp {
     if (!identity) return undefined
     this.peerChannelInstance ??= createPeerChannel({
       bin: process.env.OCGOAL_PEER_BIN ?? "agentmbx",
+      spawn: (argv) => Bun.spawn(argv, { stdout: "pipe", stderr: "ignore" }),
       identity,
       cli: "opencode",
       ...(Number(process.env.OCGOAL_PEER_TIMEOUT_MS) > 0 ? { timeoutMs: Number(process.env.OCGOAL_PEER_TIMEOUT_MS) } : {}),
