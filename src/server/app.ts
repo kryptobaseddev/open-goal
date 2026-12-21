@@ -12,7 +12,6 @@ import type { Contract } from "../contract/types"
 import { isHostCheck } from "../contract/types"
 import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageAction } from "../rpc"
 import { account, budgetUse, initialRun, isActive, isTerminal, modelCan, ownerCan, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
-import { isHarnessIdentity } from "../engine/harness-identity"
 import { Store, announcement, type LedgerInput, type RunWriteOutcome } from "../engine/store"
 import { LEGACY_ARCHIVE_REL, LEGACY_GOALS_REL, resolveStoreRoots, storePathKind, type StoreRoots } from "../engine/store-root"
 import { globMatch, targetPaths } from "../engine/write-guard"
@@ -33,7 +32,9 @@ import { INTERVIEW_MODES, INTERVIEW_TOPICS, decideInterviewMode, planInterview, 
 import { goalHelp } from "./help"
 import { buildGoalView, listText, statusText, targetOf, timelineOf } from "./view"
 import { decide } from "../engine/loop"
-import { restartDecision } from "../engine/interrupt-policy"
+import { adopt, liveRunOf, mirrorDisk, runOf, stateFor, type RunReads } from "../engine/run-reads"
+import { divergenceOf, divergenceRefusal, loadContract, lockedContract, priorContract, type ContractCache, type LoadedContract } from "../engine/locked-contract"
+import { recoverRunState, recoverRuns, type RecoveryHost } from "../engine/run-recovery"
 import { staleDecision } from "../engine/stale-decisions"
 import { cleoFacts, cleoHealth, cleoHealthReport, cleoLinkEvent, CLEO_INIT_COMMAND, CLEO_INSTALL_COMMAND, type Runner } from "../engine/cleo-link"
 import { bridgeReport, acsByGateFromProves, junitToVitestJson, runBridge, sha256Hex, suggestLinkedTasks, type BridgeReport, type CleoRun, type TaskOutcome } from "../engine/cleo-bridge"
@@ -123,7 +124,6 @@ export const DEFAULTS: Options = {
   nativeForms: true,
 }
 
-type Loaded = { contract: Contract; lock: string; text: string }
 type SessionFacts = { busy: boolean; drives?: boolean; forms: Set<string>; cancelledAt?: number; lastFormAnswer?: { labels: string[]; at: number }; deferred: string[] }
 type LegacyLaunchApproval = { at: number; label: string; slug?: string; lock?: string; fresh?: false; formID?: string }
 type StartOptions = { acknowledgeSupersede?: boolean; expectedLock?: string; decisionId?: string; handoff?: Handoff }
@@ -148,7 +148,7 @@ export class GoalApp {
   private readonly amendmentReviews: AmendmentStore
   private readonly decisions: DecisionStore
   private runs = new Map<string, RunState>()
-  private loaded = new Map<string, Loaded>()
+  private loaded: ContractCache = new Map()
   private notes = new Map<string, string>()
   private facts = new Map<string, SessionFacts>()
   /** T198: review forms this process created through OpenCode 2.6's native
@@ -326,175 +326,27 @@ export class GoalApp {
     return failed
   }
 
-  /**
-   * Running goals from a previous process: v0.8.0 resumes a clean restart by
-   * itself (unchanged lock, intact run) and still pauses on a changed contract,
-   * a repaired/divergent run or an interrupted write. The decision is the pure
-   * `restartDecision`; this method only gathers the facts and applies it.
-   */
-  private recover() {
-    for (const slug of this.store.slugs()) {
-      const { state, intact } = this.recoverRunState(slug)
-      if (!state) continue
-      if (isActive(state.status)) {
-        let disk: { lock: string } | undefined
-        try { disk = this.store.readContract(slug) } catch { disk = undefined }
-        const decision = restartDecision({
-          status: state.status,
-          lock: state.lock,
-          ...(disk ? { diskLock: disk.lock } : {}),
-          runIntact: intact,
-          interruptedWrite: this.amendmentReviews.all().some((p) => p.slug === slug && p.runId === state.runId && p.status === "executing"),
-        })
-        const recoveredAccept = this.recoveredAmendmentRuns.has(state.runId) && state.status === "paused" && intact && !!disk && disk.lock === state.lock
-        if (decision.action === "resume" || recoveredAccept) {
-          this.journal(slug, this.store.writeRun(state), [{ type: "recovered", status: "resumed", reason: recoveredAccept ? "an owner-accepted amendment was committed before the restart" : decision.reason }])
-          this.pendingResumes.push(state)
-        } else if (decision.action === "pause") {
-          setStatus(state, "paused", `host restarted; ${decision.reason}`)
-          this.journal(slug, this.store.writeRun(state), [{ type: "recovered", status: "paused", code: decision.code, reason: decision.reason }])
-        }
-      }
-      // T072: EVERY goal on disk — terminal ones included — is mirrored in
-      // memory. A re-attaching TUI's snapshot then reads the disk truth
-      // (complete/N) instead of nothing, so a server reload can never strand
-      // the sidebar card at its last pre-restart view.
-      // One session can own several goals over time (finish one, start the
-      // next). `runs` is keyed by session, so the mirror must never let a
-      // terminal sibling shadow the live run — that made goal_status, the
-      // injected contract and provenance report a finished goal after reload.
-      const held = this.runs.get(state.sessionID)
-      if (held && held.runId !== state.runId && !isTerminal(held.status) && isTerminal(state.status)) {
-        this.store.ledger(state.slug, { type: "recovery-shadow-avoided", sessionID: state.sessionID, kept: held.slug, ignored: state.slug })
-        continue
-      }
-      this.runs.set(state.sessionID, state)
-    }
+  /** Running goals from a previous process (src/engine/run-recovery.ts). */
+  private recover() { recoverRuns(this.recoveryHost()) }
+
+  /** The startup recovery port: the shared run map, resume queue and review
+   *  store are passed by reference, never copied. */
+  private recoveryHost(): RecoveryHost {
+    return { store: this.store, runs: this.runs, amendmentReviews: this.amendmentReviews, recoveredAmendmentRuns: this.recoveredAmendmentRuns, pendingResumes: this.pendingResumes, notice: (sessionID, message) => this.noticeM(sessionID, message) }
   }
 
   // ───────────────────────────── T173: disk-backed reads
 
-  /** The run.json on disk, or undefined when absent or unreadable. A read must
-   *  never throw because one goal folder is torn. */
-  private diskRun(slug: string, options: { archived?: boolean } = {}): RunState | undefined {
-    try { return this.store.readRun(slug, options) } catch { return undefined }
-  }
+  /** The run map and the store the run reads in src/engine/run-reads.ts take. */
+  private get reads(): RunReads { return { runs: this.runs, store: this.store } }
 
-  /** True when the in-memory copy is current: the same generation the disk
-   *  holds and not older than it. A changed runId or lock means memory is a
-   *  stale generation; a newer disk write within one generation means memory
-   *  missed it. Otherwise memory wins (it may carry a mid-turn field that has
-   *  not been persisted yet). */
-  private fresh(state: RunState | undefined): boolean {
-    if (!state) return false
-    const disk = this.diskRun(state.slug)
-    if (!disk) return true
-    if (disk.runId !== state.runId || disk.lock !== state.lock) return false
-    return this.recency(disk) <= this.recency(state)
-  }
-
-  /** T072 rule shared by every read path: a terminal in-memory sibling never
-   *  shadows a live run. */
-  private shadowSafe(memory: RunState, disk: RunState): boolean {
-    return !isTerminal(memory.status) && isTerminal(disk.status)
-  }
-
-  private recency(state: RunState): number {
-    return Number(state.updatedAt ?? state.createdAt ?? 0)
-  }
-
-  /** The disk run that names this session, preferring a live generation and
-   *  then the most recently touched one. One session can own several goals
-   *  over time; a finished sibling must not shadow the current run. */
-  private findRunForSession(sessionID: string): RunState | undefined {
-    let best: RunState | undefined
-    for (const slug of this.store.slugs()) {
-      const disk = this.diskRun(slug)
-      if (!disk || disk.sessionID !== sessionID) continue
-      if (!best) { best = disk; continue }
-      const bestLive = !isTerminal(best.status), diskLive = !isTerminal(disk.status)
-      if (bestLive !== diskLive) { if (diskLive) best = disk; continue }
-      if (this.recency(disk) > this.recency(best)) best = disk
-    }
-    return best
-  }
-
-  /** T173: resolve THIS session's run for a READ. Memory wins only when it is
-   *  the generation on disk; an empty or stale memory falls back to disk. The
-   *  lookup mutates nothing — no ledger write, no run.json write, no resume
-   *  decision. Write paths adopt explicitly through adopt() after their guards. */
-  private stateFor(sessionID: string | undefined): RunState | undefined {
-    if (!sessionID) return undefined
-    const held = this.runs.get(sessionID)
-    if (!held) return this.findRunForSession(sessionID)
-    if (this.fresh(held)) return held
-    const disk = this.diskRun(held.slug)
-    if (disk && this.shadowSafe(held, disk)) return held
-    return this.findRunForSession(sessionID)
-  }
-
-  /** Read a run by its exact generation: memory when it is that generation,
-   *  otherwise the disk copy. Never bypasses a guard. */
-  private runOf(slug: string, runId: string | undefined): RunState | undefined {
-    const held = [...this.runs.values()].find((s) => s.slug === slug && s.runId === runId)
-    if (held && this.fresh(held)) return held
-    const disk = this.diskRun(slug)
-    return disk?.runId === runId ? disk : held
-  }
-
-  /** The project's live run for a slug, from memory when it is current and
-   *  from disk otherwise. */
-  private liveRunOf(slug: string): RunState | undefined {
-    const held = [...this.runs.values()].find((s) => s.slug === slug && !isTerminal(s.status))
-    const disk = this.diskRun(slug)
-    if (disk && !isTerminal(disk.status) && (!held || disk.runId !== held.runId || disk.lock !== held.lock)) return disk
-    return held ?? (disk && !isTerminal(disk.status) ? disk : undefined)
-  }
-
-  /** A write path resolved this run from disk and its guards passed; mirror it
-   *  so the rest of the engine (hooks, continuation) sees the same object. It
-   *  never replaces another live generation of the same session. */
-  private adopt(state: RunState): boolean {
-    const held = this.runs.get(state.sessionID)
-    if (held === state) return true
-    if (held?.runId === state.runId && held.lock === state.lock) return true
-    // A same-run amendment changed the lock: replace the stale object. A
-    // different generation may replace only a terminal sibling.
-    if (held && held.runId !== state.runId && !isTerminal(held.status)) return false
-    this.runs.set(state.sessionID, state)
-    return true
-  }
-
-  /** Mirror every goal folder into memory WITHOUT writing anything and without
-   *  taking a restart decision. This is the explicit reconcile path. */
-  private mirrorDisk(): Array<{ slug: string; sessionID: string; runId: string; status: Status; changed: boolean }> {
-    const out: Array<{ slug: string; sessionID: string; runId: string; status: Status; changed: boolean }> = []
-    for (const slug of this.store.slugs()) {
-      const disk = this.diskRun(slug)
-      if (!disk) continue
-      const held = this.runs.get(disk.sessionID)
-      const current = held === disk
-        || held?.runId === disk.runId && held.lock === disk.lock && this.recency(disk) <= this.recency(held)
-      if (current) {
-        const state = held ?? disk
-        out.push({ slug, sessionID: state.sessionID, runId: state.runId, status: state.status, changed: false })
-        continue
-      }
-      // A newer in-memory generation is never regressed to older disk bytes.
-      if (held && (this.shadowSafe(held, disk) || this.recency(held) > this.recency(disk))) {
-        out.push({ slug, sessionID: held.sessionID, runId: held.runId, status: held.status, changed: false })
-        continue
-      }
-      this.runs.set(disk.sessionID, disk)
-      out.push({ slug, sessionID: disk.sessionID, runId: disk.runId, status: disk.status, changed: true })
-    }
-    return out
-  }
+  /** T173: resolve THIS session's run for a READ (src/engine/run-reads.ts). */
+  private stateFor(sessionID: string | undefined): RunState | undefined { return stateFor(this.reads, sessionID) }
 
   /** The one supported reconcile (/goal reload): re-read disk, re-announce the
    *  surface, and say what this server now sees. No disk writes, no resume. */
   private async reconcile(sessionID: string): Promise<string> {
-    const mirrored = this.mirrorDisk()
+    const mirrored = mirrorDisk(this.reads)
     const failed = await this.announceSurface()
     const attached = mirrored.filter((m) => m.changed)
     const here = this.stateFor(sessionID)
@@ -508,59 +360,8 @@ export class GoalApp {
     return lines.join("\n")
   }
 
-  /** T108: a run.json that is malformed or carries duplicate keys is never
-   * silently trusted (JSON would keep the last duplicate). Repair exactly what
-   * the run's own ledger and evidence prove; otherwise refuse and leave it to
-   * the owner. */
-  private recoverRunState(slug: string): { state?: RunState; intact: boolean } {
-    const raw = this.store.readRunRaw(slug)
-    if (!raw) return { intact: true }
-    let parsed: RunState | undefined
-    try {
-      const value = JSON.parse(raw.text)
-      parsed = value?.version === 1 ? (value as RunState) : undefined
-    } catch { parsed = undefined }
-    if (parsed && !raw.duplicates.length) return { state: parsed, intact: true }
-
-    const reason = raw.duplicates.length
-      ? `run.json carried duplicate keys (${raw.duplicates.join(", ")}); JSON keeps the last value silently`
-      : "run.json is not valid JSON"
-    this.store.ledger(slug, { type: "run-state-corruption", duplicateKeys: raw.duplicates, reason })
-
-    const repaired = this.repairRunState(slug, raw.text, raw.duplicates)
-    if (repaired) return { state: repaired, intact: false }
-    this.store.ledger(slug, { type: "run-state-unprovable", duplicateKeys: raw.duplicates, reason,
-      detail: "the run's own ledger/evidence cannot prove its runId, lock and session; owner decision required" })
-    return { intact: false }
-  }
-
-  /** Prove the run's identity from its own bytes: the ledger's last start event
-   * plus the locked contract snapshot. Nothing is taken from the corrupt file. */
-  private repairRunState(slug: string, text: string, duplicates: string[]): RunState | undefined {
-    const start = this.store.recent(slug, 5000).filter((e) => e.type === "start" && typeof e.runId === "string" && typeof e.sessionID === "string" && typeof e.lock === "string").at(-1)
-    if (!start) return undefined
-    const runId = String(start.runId), sessionID = String(start.sessionID), lock = String(start.lock)
-    const snapshot = join(this.store.locate(slug), "evidence", runId, `contract-${lock}.yaml`)
-    const plain = join(this.store.locate(slug), "evidence", runId, "contract.yaml")
-    const source = existsSync(snapshot) ? snapshot : existsSync(plain) ? plain : undefined
-    if (!source) return undefined
-    const parsed = parseContract(readFileSync(source, "utf8"), { slug })
-    if (!parsed.contract || parsed.lock !== lock) return undefined
-
-    const kept = this.store.keepCorruptRun(slug, text)
-    const lastTurn = this.store.recent(slug, 5000).filter((e) => e.type === "turn" && typeof e.turn === "number").at(-1)
-    const state = initialRun(parsed.contract, { sessionID, runId, lock, ...(typeof start.commit === "string" ? { commit: start.commit } : {}), ...(isHarnessIdentity(start.harness) ? { harness: start.harness } : {}) })
-    state.turn = Number(lastTurn?.turn ?? 0)
-    for (const id of Object.keys(state.criteria)) {
-      const recorded = this.store.recent(slug, 5000).findLast((e) => e.type === "criterion" && e.criterion === id) as any
-      if (recorded?.status) state.criteria[id] = { status: recorded.status, rejections: 0, ...(recorded.by ? { by: recorded.by } : {}) }
-    }
-    setStatus(state, "paused", "run state was repaired from its own ledger and evidence; resume when ready")
-    this.store.writeRun(state)
-    this.store.ledger(slug, { type: "run-state-repaired", kept, runId, lock, sessionID, duplicateKeys: duplicates, turn: state.turn })
-    this.noticeM(sessionID, M.runStateRepaired(slug, kept))
-    return state
-  }
+  /** T108: prove or repair a goal's run.json at startup (src/engine/run-recovery.ts). */
+  private recoverRunState(slug: string): { state?: RunState; intact: boolean } { return recoverRunState(this.recoveryHost(), slug) }
 
   /** Serialize state mutations so concurrent events cannot interleave writes. */
   private serial<T>(fn: () => Promise<T> | T): Promise<T> {
@@ -574,86 +375,19 @@ export class GoalApp {
 
   // ───────────────────────────── contracts and state helpers
 
-  private load(slug: string): Loaded | { error: string } {
-    const read = this.store.readContract(slug)
-    if (!read) return { error: `no goal named "${slug}" (expected ${this.store.roots.goalsRel}/${slug}/goal.yaml)` }
-    if (!read.contract) return { error: `goal.yaml for "${slug}" is invalid:\n${formatIssues(read.issues)}` }
-    const value = { contract: read.contract, lock: read.lock, text: read.text }
-    this.loaded.set(slug, value)
-    return value
-  }
+  private load(slug: string): LoadedContract | { error: string } { return loadContract(this.store, this.loaded, slug) }
 
-  /** T163/D9 repair: a generation locked under an older, laxer validator can
-   *  become unreadable when the validator tightens (for example a free-text
-   *  `budget.rationale` key). The strict parser stays the default; this helper
-   *  is used only to form the "prior" side of a repair amendment so the owner
-   *  can stage a valid generation instead of hand-editing goal.yaml. It
-   *  tolerates unknown `budget.*` keys and nothing else. */
-  private priorContract(text: string, slug: string): Contract | undefined {
-    const strict = parseContract(text, { slug })
-    if (strict.contract) return strict.contract
-    return parseContract(text, { slug, tolerateUnknownBudgetKeys: true }).contract
-  }
-
-  private contractOf(state: RunState): Contract | undefined {
-    const cached = this.loaded.get(state.slug)
-    if (cached && cached.lock === state.lock) return cached.contract
-    // The locked contract is the one the run started with; if the file changed,
-    // keep using the locked copy from the evidence of the run start.
-    const locked = this.store.readContract(state.slug)
-    if (locked?.contract && locked.lock === state.lock) {
-      this.loaded.set(state.slug, { contract: locked.contract, lock: locked.lock, text: locked.text })
-      return locked.contract
-    }
-    const currentSnapshot = join(this.store.locate(state.slug), "evidence", state.runId, `contract-${state.lock}.yaml`)
-    const snapshot = existsSync(currentSnapshot) ? currentSnapshot : join(this.store.locate(state.slug), "evidence", state.runId, "contract.yaml")
-    if (existsSync(snapshot)) {
-      const raw = readFileSync(snapshot, "utf8")
-      const parsed = parseContract(raw, { slug: state.slug })
-      if (parsed.contract && parsed.lock === state.lock) return parsed.contract
-      // T124/B: the locked snapshot may predate a validator tightening (D10),
-      // so the strict parse fails on metadata such as `budget.rationale`. This
-      // snapshot is only ever the PRIOR side of a recovery diff — the contract
-      // that runs is always parsed strictly — so fall back to the tolerant
-      // loader, which accepts unknown `budget.*` keys and nothing else.
-      if (parsed.lock === state.lock) {
-        const tolerant = this.priorContract(raw, state.slug)
-        if (tolerant) return tolerant
-      }
-    }
-    return undefined
-  }
-
-  /** The exact supported recovery call for a divergent generation. */
-  private recoveryCall(slug: string, lock: string): string {
-    return `goal_recover_divergence {"slug":"${slug}","expectedLock":"${lock}"}`
-  }
+  /** The contract this run is locked to (src/engine/locked-contract.ts). */
+  private contractOf(state: RunState): Contract | undefined { return lockedContract(this.store, this.loaded, state) }
 
   /** The run's live target in the shape goal_manage accepts. */
   private targetOf(state: RunState): GoalTarget { return targetOf(state) }
 
-  /** T106: the disk contract differing from its locked generation is a
-   * distinct, detectable cause. Read the locked snapshot versus the disk bytes
-   * — never infer it from the presence of a pending proposal. */
-  private divergenceOf(state: RunState): { diskLock: string; diskText: string } | undefined {
-    const disk = this.store.readContract(state.slug)
-    // Differing bytes are a divergence even when the disk copy does not parse:
-    // recovery must at least be reachable so it can name an invalid edit
-    // instead of reporting "nothing to recover" while staging refuses.
-    if (!disk || disk.lock === state.lock) return undefined
-    return { diskLock: disk.lock, diskText: disk.text }
-  }
+  /** T106: the disk contract differing from its locked generation (src/engine/locked-contract.ts). */
+  private divergenceOf(state: RunState): { diskLock: string; diskText: string } | undefined { return divergenceOf(this.store, state) }
 
-  /** T106: name the real cause, both hashes and the exact recovery call so no
-   * unauthorizing answer is retried and no round is lost to discovery. */
-  private divergenceRefusal(state: RunState, disk: { diskLock: string }): string {
-    return [
-      `The disk goal.yaml of "${state.slug}" differs from its locked generation, so no amendment answer can be applied.`,
-      `Locked SHA256 ${state.lock}; disk SHA256 ${disk.diskLock}.`,
-      `Run ${this.recoveryCall(state.slug, state.lock)} and choose Adopt disk version or Restore locked version (Leave unchanged changes nothing).`,
-      "No earlier proposal, byte match or owner message is counted as acceptance.",
-    ].join(" ")
-  }
+  /** T106: the divergence refusal text (src/engine/locked-contract.ts). */
+  private divergenceRefusal(state: RunState, disk: { diskLock: string }): string { return divergenceRefusal(state, disk) }
 
   /** T233: `announce` names the ledger events of this transition; they are
    * appended only after run.json holds it (see `announcement`). */
@@ -1041,7 +775,7 @@ export class GoalApp {
     const row = this.list().find((g) => !g.archived && g.slug === slug)
     if (!row) return undefined
     const read = this.store.readContract(slug)
-    const run = row.runId ? this.runOf(slug, row.runId) : undefined
+    const run = row.runId ? runOf(this.reads, slug, row.runId) : undefined
     const contract = run ? this.contractOf(run) ?? read?.contract : read?.contract
     const text = read?.text ?? ""
     const explicit = (key: string) => new RegExp(`^${key}:`, "m").test(text)
@@ -1579,7 +1313,7 @@ export class GoalApp {
       // rejects a metadata key, the locked generation is unreadable. Read it
       // leniently so the owner can stage a valid repair generation instead of
       // hitting a wall where propose refuses and recover says nothing differs.
-      const prior = disk.contract ?? this.priorContract(disk.text, state.slug)
+      const prior = disk.contract ?? priorContract(disk.text, state.slug)
       if (!prior) throw new Error(`The locked contract is invalid and cannot be read for repair:\n${formatIssues(disk.issues)}`)
       const next = parseContract(input.yaml, { slug: state.slug })
       if (!next.contract) throw new Error(`Invalid amendment; current contract unchanged:\n${formatIssues(next.issues)}`)
@@ -1687,9 +1421,9 @@ export class GoalApp {
     const outcome = await this.serial(async () => {
       // T173: recovery is a read of disk state too — a hot-loaded engine must
       // find the run from run.json, not require it to be mirrored in memory.
-      const state = this.liveRunOf(input.slug)
+      const state = liveRunOf(this.reads, input.slug)
       if (!state) throw new Error("No live run for the selected goal")
-      if (!this.adopt(state)) throw new Error("The selected goal's session is running another goal; nothing recovered")
+      if (!adopt(this.runs, state)) throw new Error("The selected goal's session is running another goal; nothing recovered")
       if (state.lock !== input.expectedLock) throw new Error("Recovery targets a stale lock; re-read the selected goal")
       if (state.status === "verifying") throw new Error("The selected goal is verifying; wait for its verdict before recovering")
       if (this.amendmentReviews.all().some((p) => p.slug === state.slug && p.status === "executing")) throw new Error("An accepted amendment is committing; reload to recover it first")
@@ -1981,7 +1715,7 @@ export class GoalApp {
         this.noticeM(request.sessionID, M.amendmentChanged())
         return
       }
-      const prior = disk.contract ?? this.priorContract(disk.text, request.slug)
+      const prior = disk.contract ?? priorContract(disk.text, request.slug)
       if (!prior) {
         this.amendmentReviews.update(request.id, { status: "failed", result: "The locked contract is invalid and cannot be read; no amendment applied." })
         this.store.ledger(request.slug, { type: "amendment-resolution-failed", decisionId: request.id, reason: "locked contract unreadable" })
@@ -3768,12 +3502,12 @@ export class GoalApp {
         this.emitUpdate(target)
         return { ok: true, message: `Goal "${target.slug}" attached to this session (${target.status}).` }
       }
-       let state = selected ? this.runOf(selected.slug, selected.runId) : this.stateFor(sessionID)
+       let state = selected ? runOf(this.reads, selected.slug, selected.runId) : this.stateFor(sessionID)
        if (selected && !state) return { ok: false, message: "The selected goal has no live run to manage." }
       // T173: an owner action may have resolved the generation from disk (a
       // hot-load never witnessed it). Mirror it only now, after the action's
       // own guards, so the continuation and hooks share one object.
-      if (state && !this.adopt(state) && this.runs.get(state.sessionID)?.runId !== state.runId)
+      if (state && !adopt(this.runs, state) && this.runs.get(state.sessionID)?.runId !== state.runId)
         return { ok: false, message: `Session ${state.sessionID} already owns a different live goal; nothing executed.` }
       if (!state) {
         // T049: goals escape their session, so with no goal here the target is
@@ -4581,7 +4315,7 @@ export class GoalApp {
         }
         return { ok: false, message: "This selected goal is read-only (draft, archived or invalid); review/launch a valid draft instead." }
       }
-      const state = selected ? this.runOf(selected.slug, selected.runId) : this.stateFor(sessionID)
+      const state = selected ? runOf(this.reads, selected.slug, selected.runId) : this.stateFor(sessionID)
       if (!state) return { ok: false, message: "The selected run is unavailable; no other goal was used as a fallback." }
       // T183/T207: a tool call may rebase, bless, approve or reject only from
       // the goal's host-recorded parent or a lead above it. A worker could
