@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { GoalRpc } from "../../src/rpc"
-import { goalHost, ledger, newSession, run, script, text, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, reloadRecovered, newSession, run, script, text, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 const yaml = `schema: goal/v1
@@ -143,7 +143,7 @@ test("a dismissed/reloaded review is re-presented with its exact decision identi
     const decision = (await ledger(host, "decision-review")).findLast((e) => e.type === "decision")!
     // Core cancellation on location reload must not be mistaken for owner
     // acceptance/rejection. The actual pending review is restored natively.
-    await host.client.location.reload()
+    await reloadRecovered(host) // T234: wait for the new engine's startup recovery, not a bound on its setup
     const restored: any = await until(async () => {
       const forms: any[] = await (host.client.session.form as any).list({ sessionID })
       return forms.find((f) => JSON.stringify(f).includes(decision.decisionId))

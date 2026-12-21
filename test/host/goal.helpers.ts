@@ -126,6 +126,31 @@ export async function liveNotices(host: Awaited<ReturnType<typeof goalHost>>, se
   return { notices, off: () => off?.() }
 }
 
+/** T234: the engine instance serving the goal RPC and whether its deferred
+ *  startup recovery (launch, amendment and decision reviews) has settled. */
+export async function goalEngine(host: { client: unknown }): Promise<{ id: string; recovered: boolean }> {
+  return ((await (host.client as any).rpc(GoalRpc).snapshot({ sessionID: "engine-probe" })) as any).engine
+}
+
+/** T234: wait until an engine other than `before` serves the RPC and has
+ *  finished its startup recovery: the deterministic end of a reload's
+ *  recovery, rather than a fixed bound on whatever it writes. The bound here
+ *  is only a failure ceiling. */
+export async function goalRecovered(host: { client: unknown }, before: string | undefined, timeoutMs = 60000) {
+  return until(async () => {
+    const engine = await goalEngine(host)
+    return engine.id !== before && engine.recovered ? engine : undefined
+  }, timeoutMs)
+}
+
+/** T234: reload the location and return once the new engine finished its
+ *  startup recovery (see goalRecovered). */
+export async function reloadRecovered(host: Awaited<ReturnType<typeof goalHost>>, timeoutMs = 60000) {
+  const before = (await goalEngine(host).catch(() => undefined))?.id
+  await host.client.location.reload()
+  return goalRecovered(host, before, timeoutMs)
+}
+
 /** A location reload re-runs plugin setup; `reload()` resolves before the
  *  new surface exists, so callers wait for it before the next rpc call. */
 export async function reloadHost(host: Awaited<ReturnType<typeof goalHost>>) {

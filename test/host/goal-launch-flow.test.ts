@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { join } from "node:path"
-import { DEMO_GOAL, goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { DEMO_GOAL, goalHost, ledger, reloadRecovered, newSession, run, script, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 function launchingHost(fresh: boolean) {
@@ -50,7 +50,7 @@ test("an unanswered launch decision survives reload and its fresh-session mode r
     const form = await prepare(host, original)
     const before = JSON.parse(await host.readProject(".opencode/goals/.owner-launches.json"))
     const request: any = Object.values(before.requests).find((p: any) => p.sessionID === original)
-    await host.client.location.reload()
+    await reloadRecovered(host) // T234: wait for the new engine's startup recovery, not a bound on its setup
     // Core question-form IDs are ephemeral on reload. Require a real
     // re-presented form for the SAME persisted review nonce/hash/mode, not
     // a fabricated reply to a form the core no longer has.
