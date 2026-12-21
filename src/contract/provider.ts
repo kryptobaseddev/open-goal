@@ -3,12 +3,14 @@
 // copy. Core is an optional peer, loaded by dynamic import only and never
 // bundled, so a process holds one core. Until the load settles (and for good
 // when core is absent or incompatible) the bundled copy serves; the parity test
-// (test/unit/contract-parity-core.test.ts) pins both to the same bytes.
+// (test/unit/contract-parity-core.test.ts) pins both to the same bytes. T242:
+// every runtime read of a contract value goes through this module, and the
+// reason the bundled copy serves is recorded (contractFallback).
 import { readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { formatIssues as bundledFormat, lockOf as bundledLock, type ParseOptions, type ParseResult, parseContract as bundledParse } from "./parse"
-import { renderSystemBlock as bundledRender } from "./render"
+import { renderSystemBlock as bundledRender, renderTailNote, triggerText } from "./render"
 import type { Contract, Issue } from "./types"
 
 /** The `@cleocode/core/goal` seam version this runtime speaks (core's GOAL_API_VERSION). */
@@ -31,13 +33,45 @@ export const BUNDLED_PROVIDER: ContractProvider = {
 
 const REQUIRED = ["parseContract", "lockOf", "formatIssues", "renderSystemBlock"] as const
 
+/**
+ * T242: contract reads @cleocode/core/goal does not export, so the bundled copy
+ * always serves them (name → reason). Every other runtime read of a contract
+ * value goes through this module; test/unit/contract-imports.test.ts fails on
+ * a runtime import of contract/parse or contract/render outside src/contract
+ * that is not named here.
+ */
+export const BUNDLED_ONLY: Readonly<Record<string, string>> = {
+  renderTailNote: "the per-turn tail note is runtime prose, not part of the goal/v1 seam; core/goal exports no renderTailNote",
+  triggerText: "the continuation trigger line is runtime prose; core/goal exports no triggerText",
+}
+export { renderTailNote, triggerText }
+
+/**
+ * T242: why the bundled copy serves although core was tried. A missing peer
+ * (not-installed) is the normal case; load-error and api-mismatch mean an
+ * installed core is broken or incompatible, and goal_status shows them.
+ */
+export type ContractFallback =
+  | { reason: "not-installed" }
+  | { reason: "load-error"; message: string }
+  | { reason: "api-mismatch"; foundVersion: unknown; missing: string[] }
+
+/** Why the seam module is not a compatible `@cleocode/core/goal`, or undefined when it is. */
+export function coreMismatch(mod: unknown): Extract<ContractFallback, { reason: "api-mismatch" }> | undefined {
+  const seam = (mod && typeof mod === "object" ? mod : {}) as { GOAL_API_VERSION?: unknown; contract?: Record<string, unknown> }
+  const contract = seam.contract && typeof seam.contract === "object" ? seam.contract : {}
+  const missing = REQUIRED.filter((key) => typeof contract[key] !== "function").map((key) => `contract.${key}`)
+  if (seam.GOAL_API_VERSION === CORE_GOAL_API_VERSION && !missing.length) return undefined
+  return { reason: "api-mismatch", foundVersion: seam.GOAL_API_VERSION ?? null, missing }
+}
+
+const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
+const NOT_FOUND = new Set(["ERR_MODULE_NOT_FOUND", "MODULE_NOT_FOUND"])
+
 /** The core seam module as a provider, or undefined when it is not a compatible `@cleocode/core/goal`. */
 export function coreProvider(mod: unknown, version: string | undefined): ContractProvider | undefined {
-  if (!mod || typeof mod !== "object") return undefined
-  const seam = mod as { GOAL_API_VERSION?: unknown; contract?: Record<string, unknown> }
-  const contract = seam.contract
-  if (seam.GOAL_API_VERSION !== CORE_GOAL_API_VERSION || !contract || REQUIRED.some((key) => typeof contract[key] !== "function")) return undefined
-  const impl = contract as unknown as ContractImpl
+  if (coreMismatch(mod)) return undefined
+  const impl = (mod as { contract: unknown }).contract as ContractImpl
   return {
     name: `cleocode-core@${version ?? "unknown"}`,
     impl: {
@@ -66,37 +100,61 @@ export function packageVersion(entry: string, name = "@cleocode/core"): string |
 }
 
 let current = BUNDLED_PROVIDER
+let fallback: ContractFallback | undefined
 let loading: Promise<ContractProvider> | undefined
 
-const loadCore = async (): Promise<ContractProvider | undefined> => {
-  const mod = await import(CORE_GOAL)
-  let version: string | undefined
+/** A core that cannot be resolved is not installed; one that resolves but fails to import is broken. */
+const loadCore = async (): Promise<ContractProvider | ContractFallback> => {
+  let entry: string
   try {
-    version = packageVersion(import.meta.resolve(CORE_GOAL))
-  } catch {}
-  return coreProvider(mod, version)
+    entry = import.meta.resolve(CORE_GOAL)
+  } catch (error) {
+    const code = (error as { code?: unknown } | undefined)?.code
+    if ((typeof code === "string" && NOT_FOUND.has(code)) || /cannot find (module|package)/i.test(message(error))) return { reason: "not-installed" }
+    return { reason: "load-error", message: message(error) }
+  }
+  let mod: unknown
+  try {
+    mod = await import(CORE_GOAL)
+  } catch (error) {
+    return { reason: "load-error", message: message(error) }
+  }
+  return coreMismatch(mod) ?? (coreProvider(mod, packageVersion(entry)) as ContractProvider)
 }
 
 /**
  * Select the provider: tries `@cleocode/core/goal` at most once per process
  * (later calls return the same promise) and falls back to the bundled copy
- * when it is absent, fails to load or does not speak this API version.
+ * when it is absent, fails to load or does not speak this API version,
+ * recording which (contractFallback). A loader that throws is a load-error.
  */
-export function loadContractProvider(load: () => Promise<ContractProvider | undefined> = loadCore): Promise<ContractProvider> {
+export function loadContractProvider(load: () => Promise<ContractProvider | ContractFallback> = loadCore): Promise<ContractProvider> {
   loading ??= load()
-    .catch(() => undefined)
-    .then((provider) => (current = provider ?? BUNDLED_PROVIDER))
+    .catch((error): ContractFallback => ({ reason: "load-error", message: message(error) }))
+    .then((result) => {
+      fallback = "reason" in result ? result : undefined
+      current = "reason" in result ? BUNDLED_PROVIDER : result
+      return current
+    })
   return loading
 }
 
 /** Test seam: forget the selection so the next load runs again. */
 export function resetContractProvider() {
   current = BUNDLED_PROVIDER
+  fallback = undefined
   loading = undefined
 }
 
 /** Which implementation serves: "cleocode-core@<version>" or "bundled". */
 export const contractProvider = () => current.name
+
+/** Why the bundled copy serves after core was tried; undefined while core serves or before the load settles. */
+export const contractFallback = () => fallback
+
+/** goal_status / snapshot fields: the serving provider and, when the bundled copy serves after a load, why. */
+export const contractProviderStatus = (): { contractProvider: string; contractFallback?: ContractFallback } =>
+  fallback ? { contractProvider: current.name, contractFallback: fallback } : { contractProvider: current.name }
 
 export const parseContract = (text: string, options?: ParseOptions): ParseResult => current.impl.parseContract(text, options)
 export const lockOf = (text: string) => current.impl.lockOf(text)

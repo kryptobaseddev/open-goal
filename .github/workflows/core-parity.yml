@@ -11,6 +11,7 @@ on:
     paths:
       - "src/contract/**"
       - "test/unit/contract-parity-core.test.ts"
+      - ".github/workflows/core-parity.yml"
 
 permissions:
   contents: read
@@ -27,12 +28,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # T242: no step pushes or calls the API, so neither checkout keeps the token.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: kryptobaseddev/cleo
           ref: main
           path: cleo
+          persist-credentials: false
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
         with:
           package_json_file: cleo/package.json

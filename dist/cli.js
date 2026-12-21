@@ -8558,14 +8558,20 @@ var BUNDLED_PROVIDER = {
   impl: { parseContract, lockOf, formatIssues, renderSystemBlock }
 };
 var REQUIRED = ["parseContract", "lockOf", "formatIssues", "renderSystemBlock"];
+function coreMismatch(mod) {
+  const seam = mod && typeof mod === "object" ? mod : {};
+  const contract = seam.contract && typeof seam.contract === "object" ? seam.contract : {};
+  const missing = REQUIRED.filter((key) => typeof contract[key] !== "function").map((key) => `contract.${key}`);
+  if (seam.GOAL_API_VERSION === CORE_GOAL_API_VERSION && !missing.length)
+    return;
+  return { reason: "api-mismatch", foundVersion: seam.GOAL_API_VERSION ?? null, missing };
+}
+var message = (error) => error instanceof Error ? error.message : String(error);
+var NOT_FOUND = new Set(["ERR_MODULE_NOT_FOUND", "MODULE_NOT_FOUND"]);
 function coreProvider(mod, version) {
-  if (!mod || typeof mod !== "object")
+  if (coreMismatch(mod))
     return;
-  const seam = mod;
-  const contract = seam.contract;
-  if (seam.GOAL_API_VERSION !== CORE_GOAL_API_VERSION || !contract || REQUIRED.some((key) => typeof contract[key] !== "function"))
-    return;
-  const impl = contract;
+  const impl = mod.contract;
   return {
     name: `cleocode-core@${version ?? "unknown"}`,
     impl: {
@@ -8591,19 +8597,32 @@ function packageVersion(entry, name = "@cleocode/core") {
   }
 }
 var current = BUNDLED_PROVIDER;
+var fallback;
 var loading;
 var loadCore = async () => {
-  const mod = await import(CORE_GOAL);
-  let version;
+  let entry;
   try {
-    version = packageVersion(import.meta.resolve(CORE_GOAL));
-  } catch {}
-  return coreProvider(mod, version);
+    entry = import.meta.resolve(CORE_GOAL);
+  } catch (error) {
+    const code = error?.code;
+    if (typeof code === "string" && NOT_FOUND.has(code) || /cannot find (module|package)/i.test(message(error)))
+      return { reason: "not-installed" };
+    return { reason: "load-error", message: message(error) };
+  }
+  let mod;
+  try {
+    mod = await import(CORE_GOAL);
+  } catch (error) {
+    return { reason: "load-error", message: message(error) };
+  }
+  return coreMismatch(mod) ?? coreProvider(mod, packageVersion(entry));
 };
 function loadContractProvider(load = loadCore) {
-  loading ??= load().catch(() => {
-    return;
-  }).then((provider) => current = provider ?? BUNDLED_PROVIDER);
+  loading ??= load().catch((error) => ({ reason: "load-error", message: message(error) })).then((result) => {
+    fallback = "reason" in result ? result : undefined;
+    current = "reason" in result ? BUNDLED_PROVIDER : result;
+    return current;
+  });
   return loading;
 }
 var parseContract2 = (text, options) => current.impl.parseContract(text, options);

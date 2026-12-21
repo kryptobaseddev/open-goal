@@ -6,8 +6,8 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { dirname, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { Plugin } from "@opencode/plugin"
-import { contractProvider, formatIssues, loadContractProvider, renderSystemBlock } from "../contract/provider"
-import { renderTailNote, triggerText, type TailKind } from "../contract/render"
+import { contractProviderStatus, formatIssues, loadContractProvider, renderSystemBlock, renderTailNote, triggerText } from "../contract/provider"
+import type { TailKind } from "../contract/render"
 import type { Contract } from "../contract/types"
 import { isHostCheck } from "../contract/types"
 import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageAction } from "../rpc"
@@ -3238,7 +3238,7 @@ export class GoalApp {
         snapshot: async (input: { sessionID: string }) => {
           const state = this.stateFor(input.sessionID)
           const launches = this.launches.all(input.sessionID).map(launchView)
-          return { view: state ? (this.view(state) ?? null) : null, launches, engine: { id: this.instanceId, startedAt: this.capturedAt, recovered: this.ownerReviewsRecovered, contractProvider: contractProvider() } }
+          return { view: state ? (this.view(state) ?? null) : null, launches, engine: { id: this.instanceId, startedAt: this.capturedAt, recovered: this.ownerReviewsRecovered, ...contractProviderStatus() } }
         },
         list: async () => ({ goals: await this.inventory(), directory: this.root }),
         details: async (input: { key: string }) => ({ goal: await this.goalDetails(input.key) }),
@@ -3346,12 +3346,14 @@ export class GoalApp {
         // T173: after a hot-load this process may never have witnessed the run.
         // The read resolves from disk instead of claiming no goal is running.
         const state = this.stateFor(context.sessionID)
-        if (!state) return "No goal is running in this session."
+        // T242: which contract runtime serves (and why the bundled copy does) is
+        // visible even with no goal running.
+        if (!state) return { status: "none", message: "No goal is running in this session.", ...contractProviderStatus() }
         const view = this.view(state) ?? { status: state.status }
         // T207: the most recent authority acts (parent acts and guardrail refusals).
         const authorityActs = this.store.recent(state.slug, 1000).filter((e) => e.type === "parent-act" || e.type === "lineage-refused" || e.type === "authority-act").slice(-5)
         // T239: which goal/v1 contract runtime serves this process.
-        return { ...view, ...(authorityActs.length ? { authorityActs } : {}), contractProvider: contractProvider() }
+        return { ...view, ...(authorityActs.length ? { authorityActs } : {}), ...contractProviderStatus() }
       }),
       tool(
         "progress",
