@@ -14,6 +14,9 @@
 //   codex      (CLEO T13884). It knows nothing else, so version and capabilities
 //              stay null — the run says "not known on this path", never an empty
 //              array pretending to be a set
+//   kimi       T211: the one tick profile that withholds a capability, so its run
+//              records what the adapter declares for it (`continuation` is not in
+//              the list) and the documented Stop re-trigger limit
 //
 // Anything else is `unknown`. A transcript (a Stop payload) is data the harness
 // wrote; it never renames the harness. There is deliberately no second
@@ -56,6 +59,8 @@ export function isHarnessIdentity(value: unknown): value is HarnessIdentity {
   return (
     HARNESS_NAMES.includes(identity.name as HarnessName) &&
     (identity.version === null || typeof identity.version === "string") &&
-    (identity.capabilities === null || (Array.isArray(identity.capabilities) && identity.capabilities.every((c) => typeof c === "string")))
+    (identity.capabilities === null || (Array.isArray(identity.capabilities) && identity.capabilities.every((c) => typeof c === "string"))) &&
+    // T211: optional and additive, like the rest; a recorded limit is a number.
+    (identity.continuationLimit === undefined || typeof identity.continuationLimit === "number")
   )
 }

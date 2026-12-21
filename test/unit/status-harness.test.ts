@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { goalStatus } from "../../src/cli/status"
 import { parseContract } from "../../src/contract/parse"
+import { adapterFor } from "../../src/engine/harness"
 import { opencodeIdentity } from "../../src/engine/harness-identity"
 import { initialRun } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
@@ -19,8 +20,8 @@ afterAll(() => rmSync(scratch, { recursive: true, force: true }))
 
 const CONTRACT = `schema: goal/v1\nid: demo\ntitle: Demo goal\nintent:\n  verbatim: "x"\noutcome: y\nnon_goals: [z]\ncriteria:\n  - id: C1\n    statement: the file exists\n    check: {kind: file, path: f}\n`
 
-/** A project with a live run; `harness` absent writes the pre-0.9.5 shape. */
-function project(name: string, harness: "present" | "absent") {
+/** A project with a live run; `harness` absent writes the pre-0.9.5 shape; `kimi` records the Kimi adapter's identity. */
+function project(name: string, harness: "present" | "absent" | "kimi") {
   const root = join(scratch, name)
   const store = new Store(root)
   mkdirSync(store.dir("demo"), { recursive: true })
@@ -28,7 +29,7 @@ function project(name: string, harness: "present" | "absent") {
   const parsed = parseContract(CONTRACT, { slug: "demo" })
   const run = initialRun(parsed.contract!, {
     sessionID: "ses_x", runId: "r1", lock: parsed.lock, now: 1000,
-    ...(harness === "present" ? { harness: opencodeIdentity("0.9.5") } : {}),
+    ...(harness === "present" ? { harness: opencodeIdentity("0.9.5") } : harness === "kimi" ? { harness: adapterFor("kimi").identity() } : {}),
   })
   store.writeRun(run)
   return { root, store, runPath: join(store.dir("demo"), "run.json") }
@@ -55,17 +56,30 @@ describe("cleo-goal status --json reports the recorded harness (C2)", () => {
     expect(status).toMatchObject({ goal: "demo", runId: "r1", status: "running", proven: 0, total: 1 })
   })
 
-  test("both shapes round-trip through the published bin on plain Node", () => {
+  test("a Kimi run reports what Kimi can really do - no continuation, and the limit - with no new option (T211)", () => {
+    const { store } = project("kimi", "kimi")
+    const status = goalStatus(store, 2000)
+    expect(status.schemaVersion).toBe(1)
+    expect(status.harness).toEqual({ name: "kimi", version: null, capabilities: ["transcript"], continuationLimit: 1 })
+  })
+
+  test("all three shapes round-trip through the published bin on plain Node", () => {
     if (!Bun.which("node")) return
     const bin = join(import.meta.dir, "../../dist/cli.js")
-    for (const [name, expected] of [["present", true], ["absent", false]] as const) {
+    const shapes = [
+      ["present", { name: "opencode", version: "0.9.5" }],
+      ["absent", undefined],
+      // T211: the Kimi identity, limit included, through the shipped bin.
+      ["kimi", { name: "kimi", version: null, capabilities: ["transcript"], continuationLimit: 1 }],
+    ] as const
+    for (const [name, harness] of shapes) {
       const { root } = project(`bin-${name}`, name)
       const result = spawnSync("node", [bin, "status", "--json"], { cwd: root, encoding: "utf8", env: { PATH: process.env.PATH, HOME: scratch } })
       expect(result.status).toBe(0)
       const parsed = JSON.parse(result.stdout)
       expect(parsed.schemaVersion).toBe(1)
-      expect("harness" in parsed).toBe(expected)
-      if (expected) expect(parsed.harness).toMatchObject({ name: "opencode", version: "0.9.5" })
+      expect("harness" in parsed).toBe(harness !== undefined)
+      if (harness) expect(parsed.harness).toMatchObject(harness)
     }
   })
 })

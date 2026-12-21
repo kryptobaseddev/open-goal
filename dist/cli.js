@@ -9363,6 +9363,9 @@ function recordTurn(state, _contract, inputs) {
 }
 
 // src/engine/harness.ts
+function capabilityList(capabilities) {
+  return Object.keys(capabilities).filter((key) => capabilities[key]);
+}
 var CLEO_HOOK_PROVIDER = "CLEO_HOOK_PROVIDER";
 function harnessFromHookProvider(value) {
   switch ((value ?? "").trim()) {
@@ -9386,8 +9389,11 @@ var TICK_CAPABILITIES = {
   transcript: true,
   version: false
 };
+var KIMI_STOP_RETRIGGER_LIMIT = 1;
+var KIMI_TICK_CAPABILITIES = { ...TICK_CAPABILITIES, continuation: false };
+var KIMI_NO_CONTINUATION = "Kimi Code's Stop hook can only re-trigger once, so it cannot keep an agent working turn after turn";
 function tickAdapterFor(name) {
-  return {
+  const tick = {
     name,
     capabilities: TICK_CAPABILITIES,
     identity: () => ({ name, version: null, capabilities: null }),
@@ -9396,6 +9402,19 @@ function tickAdapterFor(name) {
     events: () => ({ kind: "stop-only", detail: "the dispatcher sees the turn only when it ends; there is no live event stream" }),
     forms: null,
     verification: { kind: "host-only", reason: "the tick has no session to spawn the independent verifier child in" }
+  };
+  if (name !== "kimi")
+    return tick;
+  return {
+    ...tick,
+    capabilities: KIMI_TICK_CAPABILITIES,
+    identity: () => ({
+      name,
+      version: null,
+      capabilities: capabilityList(KIMI_TICK_CAPABILITIES),
+      continuationLimit: KIMI_STOP_RETRIGGER_LIMIT
+    }),
+    continuation: () => ({ kind: "none", reason: KIMI_NO_CONTINUATION })
   };
 }
 function tickAdapter(env = process.env) {
@@ -9406,6 +9425,14 @@ function tickAdapter(env = process.env) {
 var TICK_LIMITS = { blockerRepeats: 3, stallTurns: 3, recoveryAt: 2, backstopTurns: 200 };
 var TICK_COOLDOWN_MS = 1500;
 var REASON_CAP = 4000;
+var CONTINUATION_REMEDY = "Run the goal on a harness that can continue it, or drive it with CLEO-issued prompts.";
+function continuationRefusal(identity, goal) {
+  return { harness: identity.name, goal, limit: identity.continuationLimit ?? null, remedy: CONTINUATION_REMEDY };
+}
+function refusalLine(refusal) {
+  const why = refusal.limit === 1 ? "its Stop hook re-triggers the agent only once" : refusal.limit === null ? "it declares no continuation" : `its Stop hook re-triggers the agent at most ${refusal.limit} times`;
+  return `${refusal.harness} cannot keep an agent working turn after turn (${why}). ${refusal.remedy}`;
+}
 var HOLD = JSON.stringify({ final: false });
 var why = (error) => error instanceof Error ? error.message : String(error);
 function liveRun(store, log) {
@@ -9531,6 +9558,13 @@ async function tick(deps) {
     now
   };
   const action = decide(live, signals, limits);
+  const canContinue = adapter.capabilities.continuation;
+  const refuse = (tail) => {
+    const refusal = continuationRefusal(identity, live.slug);
+    deps.store.ledger(live.slug, { type: "continuation-unsupported", harness: refusal.harness, goal: refusal.goal, kind: tail, limit: refusal.limit, remedy: refusal.remedy, source: "tick" });
+    log.push(`goal ${live.slug}: decision ${tail}; not continuing - ${refusalLine(refusal)}`);
+    return { stdout: HOLD, log, harness, refusal };
+  };
   switch (action.kind) {
     case "verify": {
       if (!deps.verify) {
@@ -9569,11 +9603,15 @@ async function tick(deps) {
       if (!write(live))
         return { stdout: HOLD, log, harness };
       log.push(`goal ${live.slug} did not pass verification: ${outcome.lines.slice(0, 2).join(" ").slice(0, 200)}`);
+      if (!canContinue)
+        return refuse("verdict");
       return { stdout: block("verdict", renderTailNote(live, contract, "verdict", now).slice(0, REASON_CAP)), log, harness };
     }
     case "admit":
     case "schedule": {
       const tail = continuationTail(action);
+      if (!canContinue)
+        return refuse(tail);
       if (!write(live))
         return { stdout: HOLD, log, harness };
       const reason = renderTailNote(live, contract, tail, now).slice(0, REASON_CAP);

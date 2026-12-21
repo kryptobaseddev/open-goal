@@ -4,6 +4,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   HARNESS_NAMES,
+  KIMI_NO_CONTINUATION,
+  KIMI_STOP_RETRIGGER_LIMIT,
   OPENCODE_ADAPTER,
   TICK_CAPABILITIES,
   adapterFor,
@@ -98,8 +100,10 @@ describe("the HarnessAdapter seam (C1)", () => {
       expect(adapter.capabilities.events).toBe(s.events.kind === "session-events")
       expect(adapter.capabilities.forms).toBe(s.forms !== null)
       expect(adapter.capabilities.verifier).toBe(s.verification.kind === "verifier-child")
-      expect(adapter.capabilities.continuation).toBe(true)
-      expect(s.continuation.reason).toBe("keep going")
+      // T211: a continuation surface is `session-prompt` or `stop-block`; `none` is
+      // a harness saying it cannot loop, and it must not claim the capability.
+      expect(adapter.capabilities.continuation).toBe(s.continuation.kind !== "none")
+      if (s.continuation.kind !== "none") expect(s.continuation.reason).toBe("keep going")
       // Declared differences, not accidental ones.
       expect(adapter.capabilities.tui).toBe(name === "opencode")
       expect(adapter.capabilities.steering).toBe(name === "opencode")
@@ -133,5 +137,14 @@ describe("the HarnessAdapter seam (C1)", () => {
       expect(TICK_CAPABILITIES[capability]).toBe(false)
       for (const name of HARNESS_NAMES.filter((n) => n !== "opencode")) expect(adapterFor(name).capabilities[capability]).toBe(false)
     }
+    // T211: the same rule for continuation. Kimi is the one tick harness with no
+    // continuation surface, because its Stop hook "can only re-trigger once to
+    // prevent infinite loops" (Kimi Code CLI docs, Hooks (Beta)).
+    const kimi = adapterFor("kimi")
+    expect(surfaces(kimi).continuation).toEqual({ kind: "none", reason: KIMI_NO_CONTINUATION })
+    expect(KIMI_NO_CONTINUATION).toContain("re-trigger once")
+    expect(kimi.identity()).toEqual({ name: "kimi", version: null, capabilities: ["transcript"], continuationLimit: KIMI_STOP_RETRIGGER_LIMIT })
+    expect(KIMI_STOP_RETRIGGER_LIMIT).toBe(1)
+    for (const name of HARNESS_NAMES.filter((n) => n !== "opencode" && n !== "kimi")) expect(surfaces(adapterFor(name)).continuation.kind).not.toBe("none")
   })
 })
