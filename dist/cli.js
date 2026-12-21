@@ -7324,10 +7324,8 @@ function listFiles(dir, skip = new Set, prefix = "") {
       out.push({ path: rel, symlink: readlinkSync(abs) });
     else if (stat.isDirectory())
       out.push(...listFiles(abs, skip, rel));
-    else {
-      const data = readFileSync3(abs);
-      out.push({ path: rel, bytes: data.length, sha256: sha256(data) });
-    }
+    else
+      out.push({ path: rel, ...rawFile(abs) });
   }
   return out;
 }
@@ -7387,15 +7385,25 @@ function verifyBundle(root, text) {
   if (!bundle || bundle.format !== EXPORT_FORMAT || bundle.schemaVersion !== EXPORT_SCHEMA_VERSION || !Array.isArray(bundle.goals) || !Array.isArray(bundle.roots))
     return { ok: false, goals: 0, mismatches: [{ where: "bundle", reason: `not a ${EXPORT_FORMAT} v${EXPORT_SCHEMA_VERSION} bundle` }] };
   const mismatches = [];
-  for (const goal of bundle.goals)
-    for (const file of PRIMARY_FILES) {
-      const raw = goal.primary?.[file];
-      if (!raw)
-        continue;
-      const data = Buffer.from(String(raw.base64), "base64");
-      if (sha256(data) !== raw.sha256 || data.length !== raw.bytes)
-        mismatches.push({ where: `${goalKey(goal)}/${file}`, reason: "embedded bytes do not match their sha256 or size" });
-    }
+  const checkRaw = (where, raw) => {
+    if (!raw || typeof raw !== "object" || "symlink" in raw)
+      return;
+    const r = raw;
+    if (typeof r.base64 !== "string")
+      return void mismatches.push({ where, reason: "embedded bytes are missing" });
+    const data = Buffer.from(r.base64, "base64");
+    if (data.toString("base64") !== r.base64 || sha256(data) !== r.sha256 || data.length !== r.bytes)
+      mismatches.push({ where, reason: "embedded bytes do not match their sha256 or size" });
+  };
+  for (const goal of bundle.goals) {
+    for (const file of PRIMARY_FILES)
+      checkRaw(`${goalKey(goal)}/${file}`, goal.primary?.[file]);
+    for (const file of goal.files ?? [])
+      checkRaw(`${goalKey(goal)}/${file.path}`, file);
+  }
+  for (const r of bundle.roots)
+    for (const file of r.strays ?? [])
+      checkRaw(`${r.kind}:${file.path}`, file);
   const slug = bundle.scope?.slug ?? undefined;
   let fresh;
   try {
@@ -7423,7 +7431,7 @@ function verifyBundle(root, text) {
     const fb = files(disk.files);
     for (const [path, entry] of fa)
       if (fb.get(path) !== entry)
-        mismatches.push({ where: `${key}/${path}`, reason: fb.has(path) ? "file differs" : "file is missing on disk" });
+        mismatches.push({ where: `${key}/${path}`, reason: fb.has(path) ? "bytes differ" : "file is missing on disk" });
     for (const path of fb.keys())
       if (!fa.has(path))
         mismatches.push({ where: `${key}/${path}`, reason: "file on disk is not in the bundle" });

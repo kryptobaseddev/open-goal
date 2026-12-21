@@ -19,7 +19,7 @@ const scratch = mkdtempSync(join(tmpdir(), "ocgoal-export-"))
 afterAll(() => rmSync(scratch, { recursive: true, force: true }))
 const copyCorpus = (name: string) => {
   const dir = join(scratch, name)
-  cpSync(CORPUS, dir, { recursive: true })
+  cpSync(CORPUS, dir, { recursive: true, verbatimSymlinks: true })
   return dir
 }
 
@@ -70,6 +70,26 @@ describe("ocg export: the fixture corpus", () => {
       }
     const gamma = readFileSync(join(CORPUS, ".opencode/goals-archive/gamma/ledger.jsonl"))
     expect(gamma.includes(0xff)).toBe(true)
+  })
+
+  test("lossless: every other file and every store stray embeds its raw bytes; a symlink keeps its target", () => {
+    const bundle = exportGoals(CORPUS)
+    const embedded = [
+      ...bundle.goals.flatMap((g) => g.files.map((f) => ({ abs: join(CORPUS, g.dir, f.path), f }))),
+      ...bundle.roots.flatMap((r) => (r.strays ?? []).map((f) => ({ abs: join(CORPUS, r.dir, f.path), f }))),
+    ]
+    expect(embedded.map((e) => e.f.path)).toEqual(
+      expect.arrayContaining(["context.md", "evidence/r1/verify-turn-1.json", ".owner-alpha.json", "not-a-goal/notes.txt", ".launch-approvals.json", "handoff.md", "latest-handoff"]),
+    )
+    for (const { abs, f } of embedded) {
+      if ("symlink" in f) {
+        expect(f).toEqual({ path: "latest-handoff", symlink: "handoff.md" })
+        continue
+      }
+      const disk = readFileSync(abs)
+      expect(Buffer.from(f.base64, "base64").equals(disk)).toBe(true)
+      expect([f.sha256, f.bytes]).toEqual([sha(disk), disk.length])
+    }
   })
 
   test("--slug keeps every root's copy of that slug and drops the strays", () => {
@@ -144,6 +164,21 @@ describe("ocg export --verify", () => {
         { where: "legacy/epsilon", reason: "goal folder on disk is not in the bundle" },
       ]),
     )
+  })
+
+  test("compares bytes, not only digests: a same-size edit to evidence and a tampered files[] payload both fail", () => {
+    const root = copyCorpus("evidence")
+    writeFileSync(join(root, ".cleo/goals/alpha/evidence/r1/verify-turn-1.json"), '{"ok":nope}\n'.slice(0, 12))
+    expect(verifyBundle(root, GOLDEN).mismatches).toContainEqual({ where: "canonical/alpha/evidence/r1/verify-turn-1.json", reason: "bytes differ" })
+    const bundle = JSON.parse(GOLDEN)
+    const file = bundle.goals[0].files[0]
+    file.base64 = Buffer.from("X".repeat(file.bytes)).toString("base64")
+    const tampered = verifyBundle(CORPUS, JSON.stringify(bundle))
+    expect(tampered.mismatches).toContainEqual({ where: "canonical/alpha/context.md", reason: "embedded bytes do not match their sha256 or size" })
+    expect(tampered.mismatches).toContainEqual({ where: "canonical/alpha/context.md", reason: "bytes differ" })
+    const stray = JSON.parse(GOLDEN)
+    delete stray.roots[0].strays[0].base64
+    expect(verifyBundle(CORPUS, JSON.stringify(stray)).mismatches).toContainEqual({ where: "canonical:.owner-alpha.json", reason: "embedded bytes are missing" })
   })
 
   test("a stray store file added beside the goals is a mismatch", () => {
