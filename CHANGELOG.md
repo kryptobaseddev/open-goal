@@ -1,8 +1,43 @@
 # Changelog
 
-## Unreleased
+## 0.13.2 — 2026-12-21
 
-- **goal_status says which contract runtime serves, and why (T242).** goal_status and the RPC `snapshot.engine` report `contractProvider` with a `contractFallback` reason when the bundled goal/v1 copy serves: `not-installed` (the optional `@cleocode/core` peer is absent, the normal case), `load-error` (core is installed but fails to import; an error code and a path-free summary only, with the full message in the host log) or `api-mismatch` (the found `GOAL_API_VERSION` and the missing functions). **Shape change:** with no goal running, goal_status now returns an object, `{ status: "none", message: "No goal is running in this session.", contractProvider, contractFallback? }`, instead of the bare string `"No goal is running in this session."`. A caller that compared the string should read `status === "none"` or `message`.
+Owner decisions hold, goals can run with no human, and the contract runtime can come from `@cleocode/core`.
+
+### Owner decisions are honoured
+
+- **A paused run resumes after a restart only on the owner's accepted amendment (T232).** An amendment the owner accepted, whose commit was interrupted and finished by startup recovery, now resumes the run as intended; before, the run stayed paused for good. Only an owner-accept receipt (`commit.resumes: true`) can do this, and only when the run is intact, no review is still executing and the disk lock equals the run's lock. An owner pause, a divergence adopt, an agent-policy edit, an owner revert or an older receipt leaves the run paused, and a refused resume journals `recovered`/`paused` with a code and reason.
+- **Protect checks see a project below the git root (T209).** In a monorepo package (for example `packages/goal`), `git diff --name-only` printed git-root-relative paths, so a protected file edited inside the package never matched its `protect` glob and a same-named file outside the package could match instead. The protect and diff checks and the baseline-rebase range now use project-relative paths and ignore files outside the project. CI now builds, typechecks, lints, tests and packs the package as a subdirectory of another repository (`scripts/check-subdir.ts`).
+- **A refused write is never read as applied (T233).** Every transition now writes `run.json` first and appends the ledger events that announce it only if the write landed. A write the stale-writer guard refuses leaves only its `stale-write` receipt, so repair, stall detection, resume, provenance, the summary and the timeline can no longer take a transition that never happened as done. `ocg tick` and restart recovery follow the same order.
+- **Typing "accept" or "launch" is not consent (T198).** On OpenCode 2.6's native session forms, the amendment and launch forms used internal values as option values, so a custom answer of "accept" or "launch" counted as the owner's consent. Each option's value is now its label, as on the question-tool path.
+- **A refused launch is not journaled as succeeded (T203).** A start refused because another session owns the goal now begins `Refused:`; `/goal start`, `/goal start fresh` and an owner-approved launch review report it as an error, and the launch receipt settles `failed` instead of `launch-succeeded`.
+
+### Goals run with no human
+
+- **A goal's parent acts on it; its worker never judges it (T207).** The host records the session that launched a goal as its parent (`parentSessionID`, shown in `goal_status`; no tool argument, contract field or env var can set it). Through `goal_manage` (now with `bless`, `approve`, `reject` and an `arg`) the parent or a lead above it can pause, resume, verify, abort, archive and rebase, and approve or reject `kind: human` criteria. The worker and its descendants are refused bless, approve, reject and rebase; the lineage is refused bless and a rebase over a protected path, which stay with the owner or a lead outside it. Every act is journaled (`parent-act`, `lineage-refused`, `authority-act`) and `goal_status` lists the last five. Typed `/goal` commands and the dashboard keep the owner's flow.
+- **Kimi is refused by name instead of stalling (T211).** Kimi Code's Stop hook re-triggers only once, so it cannot keep a goal going turn after turn. Kimi now declares no continuation: under `ocg tick` the goal is held and refused with the harness, the goal, the limit and the way out, and one `continuation-unsupported` ledger event. A goal whose claim verifies at that Stop still completes.
+
+### Contract runtime
+
+- **The goal/v1 contract can come from `@cleocode/core/goal` (T239).** When the optional peer `@cleocode/core` (>=2026.12.13) is installed and exposes a compatible seam (`GOAL_API_VERSION` 1), parse, render and lock use it; otherwise the bundled copy serves. `goal_status` and the RPC `snapshot.engine` report `contractProvider` (`cleocode-core@<version>` or `bundled`).
+- **goal_status says why the bundled copy serves (T242).** goal_status and the RPC `snapshot.engine` report `contractProvider` with a `contractFallback` reason when the bundled goal/v1 copy serves: `not-installed` (the optional `@cleocode/core` peer is absent, the normal case), `load-error` (core is installed but fails to import; an error code and a path-free summary only, with the full message in the host log) or `api-mismatch` (the found `GOAL_API_VERSION` and the missing functions). **Shape change:** with no goal running, goal_status now returns an object, `{ status: "none", message: "No goal is running in this session.", contractProvider, contractFallback? }`, instead of the bare string `"No goal is running in this session."`. A caller that compared the string should read `status === "none"` or `message`.
+
+### Export
+
+- **`ocg export --json` writes a byte-exact goal bundle (T208).** It walks all four store roots (`.cleo/goals`, `.cleo/goals-archive` and the legacy `.opencode` pair), embeds every file and store-level stray as base64 with its size and sha256, records symlinks without following them, and prints canonical JSON with no timestamps or absolute paths. `--slug` limits it to one goal, `--out` refuses a path inside a goal store, and `--verify` checks a bundle against the disk.
+- **Export fails closed on a FIFO, socket or device (T227).** Such an entry used to hang the export forever. It is never opened now: `ocg export` exits 1 naming each one, and `--verify` reports it as a mismatch.
+
+### Owner-facing fixes
+
+- **Owner paths follow the resolved store (T204).** On a `.cleo/goals` project the start picker orders drafts by recency again, and the Decompose act sends the agent to the goal's real folder instead of `.opencode/goals`.
+- **`/goal help` shows the installed version (T205)** instead of a hard-coded `v0.2.0`.
+- **The RPC snapshot names the engine serving it (T234).** `snapshot.engine` carries `{ id, startedAt, recovered }`, read-only, so a client can tell a reloaded engine from the old one and see when its startup recovery has settled.
+
+### Internals (no behaviour change)
+
+- **`src/server/app.ts` is split into modules (T215, T217–T225, T235).** Dead code deleted, then views, verifier and write-guard helpers, run reads and restart recovery, CLEO process spawns, store migration and launch approvals, kickoff triage, workstreams and peers, worker tools and turn application, and the amendment flow moved out verbatim: 5,473 lines down to 3,533. Nothing under `src/engine` calls `Bun.`; the peer transport spawns through a host port, pinned by a fake-spawn unit test (T238).
+- **CI runs the host suite against OpenCode 2.6.6 (T198)**, sharded, and host-test races are fixed by waiting on the real signal instead of a timer (T231, T234, T237, T240, T241).
+- **Design notes:** the multi-harness goal surface (`docs/research/multi-harness-surface.md`, T202) and the app.ts split plan (`docs/research/app-split-plan.md`, T201).
 
 ## 0.13.1 — 2026-12-21
 
