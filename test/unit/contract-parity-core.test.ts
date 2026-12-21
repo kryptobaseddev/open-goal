@@ -9,6 +9,11 @@ import { BUNDLED_PROVIDER, type ContractProvider, coreProvider, packageVersion }
 // byte-identically through the bundled copy and @cleocode/core/goal. Core is
 // loaded from CLEOCODE_CORE_DIR, a built cleocode packages/core, through the
 // same provider adapter the runtime uses.
+//
+// TODO(T239 follow-up, separate PR): once @cleocode/core 2026.12.15 is on npm,
+// add it as an exact-pinned devDependency and run this test in the required
+// unit job against the installed package. The source-built core-parity.yml
+// workflow stays as the cleocode-main early warning.
 
 const coreDir = process.env.CLEOCODE_CORE_DIR
 const repo = join(import.meta.dir, "../..")
