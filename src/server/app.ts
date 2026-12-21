@@ -13,10 +13,12 @@ import { isHostCheck } from "../contract/types"
 import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageAction } from "../rpc"
 import { account, budgetUse, initialRun, isActive, isTerminal, modelCan, ownerCan, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
 import { Store, announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "../engine/store"
-import { LEGACY_ARCHIVE_REL, LEGACY_GOALS_REL, resolveStoreRoots, storePathKind, type StoreRoots } from "../engine/store-root"
+import { storePathKind } from "../engine/store-root"
 import { globMatch, targetPaths } from "../engine/write-guard"
-import { executeStoreMigration, migrationPlanDigest, planStoreMigration, StoreMigrationError, type StoreMigrationPlan } from "../engine/store-migration"
+import { migrationPlanDigest } from "../engine/store-migration"
+import { describeMigrationPlan, migrateStoreLocked, storeMigrationPlan } from "../engine/store-migration-surface"
 import { ownerStatePath, ownerStateReadPaths } from "../engine/owner-state"
+import { clearLaunchApproval, launchApproval, readLaunchApprovals, writeLaunchApproval } from "../engine/launch-approvals"
 import { resolveOwnerTarget } from "../engine/owner-target"
 import { Registry, byPriorityThenRecency } from "../engine/registry"
 import { LaunchStore, launchChoices, launchView, processAlive, type LaunchActivity, type LaunchRequest } from "../engine/launches"
@@ -116,7 +118,6 @@ export const DEFAULTS: Options = {
 }
 
 type SessionFacts = { busy: boolean; drives?: boolean; forms: Set<string>; cancelledAt?: number; lastFormAnswer?: { labels: string[]; at: number }; deferred: string[] }
-type LegacyLaunchApproval = { at: number; label: string; slug?: string; lock?: string; fresh?: false; formID?: string }
 type StartOptions = { acknowledgeSupersede?: boolean; expectedLock?: string; decisionId?: string; handoff?: Handoff }
 
 const canonical = (p: string) => {
@@ -463,47 +464,12 @@ export class GoalApp {
     for (const text of f.deferred.splice(0)) void this.command(sessionID, text)
   }
 
-  // T068: launch approvals persist across plugin/server restarts inside the
-  // TTL — in-memory state died with the process, so a legitimately approved
-  // launch refused after a restart (live: two restarts voided one). The
-  // sidecar lives beside the project's owner-state records (T185: resolved
-  // through the store); a file there never matches a slug (directories with
-  // goal.yaml only).
-  private get approvalsFile() {
-    return ownerStatePath(this.root, this.store.roots, ".launch-approvals.json")
+  private get approvalStore() {
+    return { root: this.root, roots: this.store.roots }
   }
-  private readLaunchApprovals(): Record<string, LegacyLaunchApproval> {
-    const all: Record<string, LegacyLaunchApproval> = {}
-    // T185: a pre-flip approval is still honored; the resolved file wins.
-    for (const file of [...ownerStateReadPaths(this.root, this.store.roots, ".launch-approvals.json")].reverse()) {
-      try {
-        const parsed = JSON.parse(readFileSync(file, "utf8"))
-        if (typeof parsed === "object" && parsed) Object.assign(all, parsed as Record<string, LegacyLaunchApproval>)
-      } catch {
-        // absent or unreadable: no approval from this source
-      }
-    }
-    return all
-  }
-  private writeLaunchApproval(sessionID: string, approval: LegacyLaunchApproval) {
-    const all = this.readLaunchApprovals()
-    all[sessionID] = approval
-    mkdirSync(dirname(this.approvalsFile), { recursive: true })
-    writeFileSync(this.approvalsFile, JSON.stringify(all, null, 2))
-  }
-  private clearLaunchApproval(sessionID: string) {
-    const all = this.readLaunchApprovals()
-    if (!(sessionID in all)) return
-    delete all[sessionID]
-    mkdirSync(dirname(this.approvalsFile), { recursive: true })
-    writeFileSync(this.approvalsFile, JSON.stringify(all, null, 2))
-  }
-  /** The approval state for a session: fresh on disk, else none. */
-  private launchApproval(sessionID: string): LegacyLaunchApproval | undefined {
-    const disk = this.readLaunchApprovals()[sessionID]
-    if (disk && Date.now() - disk.at <= this.options.launchApprovalMs) return disk
-    return undefined
-  }
+  private readLaunchApprovals() { return readLaunchApprovals(this.approvalStore) }
+  private clearLaunchApproval(sessionID: string) { clearLaunchApproval(this.approvalStore, sessionID) }
+  private launchApproval(sessionID: string) { return launchApproval(this.approvalStore, sessionID, this.options.launchApprovalMs) }
 
   private bindLegacyLaunchForm(form: any) {
     // Compatibility with the shipped skill's old launch question: only an
@@ -2651,7 +2617,7 @@ export class GoalApp {
         this.legacyLaunchForms.delete(data.id)
         if (legacy && legacy.sessionID === data.sessionID && data.answer?.[legacy.fieldKey] === legacy.value) {
           const approvedAt = Date.now()
-          this.writeLaunchApproval(data.sessionID, { at: approvedAt, label: legacy.label, slug: legacy.slug, lock: legacy.lock, fresh: false, formID: data.id })
+          writeLaunchApproval(this.approvalStore, data.sessionID, { at: approvedAt, label: legacy.label, slug: legacy.slug, lock: legacy.lock, fresh: false, formID: data.id })
         }
         const state = this.runs.get(data.sessionID)
         if (state) this.emitUpdate(state)
@@ -3448,7 +3414,7 @@ export class GoalApp {
       // transition. The native review is bound to the exact plan digest, and
       // the move copies only what that review listed. It runs before goal
       // resolution because the folders it moves are history, not this run.
-      if (action === "migrate") return this.migrateStoreLocked((arg ?? "").trim())
+      if (action === "migrate") return migrateStoreLocked({ root: this.root, roots: this.store.roots }, (arg ?? "").trim())
       // T060: the start picker's dialog dispatches act "start" with the slug
       // as arg — the standard start path, in THIS session. startGoalLocked,
       // not startGoal: ownerAct already holds the queue (not reentrant).
@@ -3872,7 +3838,7 @@ export class GoalApp {
         // T188: the dry run prints the plan and writes nothing; `confirm`
         // offers the native owner decision that performs the reviewed move.
         const result = await this.migrateStore(sessionID, arg === "confirm")
-        if ("dryRun" in result) return say(this.describeMigrationPlan(result), "info")
+        if ("dryRun" in result) return say(describeMigrationPlan(result), "info")
         return say(result.message, result.ok ? "success" : "warning")
       }
       case "reload":
@@ -4100,40 +4066,7 @@ export class GoalApp {
 
   // ───────────────────────────── store migration (T188)
 
-  /** The legacy store is the migration SOURCE; the resolved store is the
-   *  target. A project whose active store IS the legacy one has nothing to
-   *  move, and is told so instead of guessing. */
-  private migrationRoots(): { source: StoreRoots; target: StoreRoots } {
-    return {
-      source: resolveStoreRoots(this.root, { goalsDir: LEGACY_GOALS_REL, archiveDir: LEGACY_ARCHIVE_REL }),
-      target: this.store.roots,
-    }
-  }
-
-  /** Dry run over the ONE planner in store-migration.ts (never a second one).
-   *  Read-only: the plan's `writes` is the literal 0 and no path is created. */
-  private storeMigrationPlan(): { plan: StoreMigrationPlan } | { refusal: string } {
-    const { source, target } = this.migrationRoots()
-    if (source.goalsRel === target.goalsRel && source.archiveRel === target.archiveRel)
-      return { refusal: `This project keeps its goals in ${source.goalsRel}/, so there is no legacy store to migrate. Nothing was read or written.` }
-    try {
-      return { plan: planStoreMigration(new Store(this.root, source), target) }
-    } catch (error) {
-      if (!(error instanceof StoreMigrationError)) throw error
-      return { refusal: `No migration is possible: ${error.message}. Nothing was written.` }
-    }
-  }
-
-  /** A human plan summary for /goal migrate; the RPC returns the plan object. */
-  private describeMigrationPlan(plan: StoreMigrationPlan): string {
-    const lines = [
-      `Store migration plan (dry run, writes ${plan.writes}): ${plan.totals.migratable} of ${plan.totals.goals} goal folder(s) move from ${plan.source.goals}/ into ${plan.target.goals}/.`,
-      ...plan.goals.map((goal) => `- ${goal.archived ? "archived" : "live"} ${goal.slug}: ${goal.migratable ? "move" : `skip — ${goal.reason ?? "not migratable"}`}`),
-      "The legacy copy is never deleted; live, unreadable and conflicting runs are skipped.",
-      "Run `/goal migrate confirm` and answer the native owner decision to move exactly these folders.",
-    ]
-    return lines.join("\n")
-  }
+  private storeMigrationPlan() { return storeMigrationPlan({ root: this.root, roots: this.store.roots }) }
 
   /**
    * T188: the goal-side migration surface.
@@ -4172,24 +4105,6 @@ export class GoalApp {
       return { ok: true, pending: true, decisionId, plan,
         message: `Native migration review offered: ${plan.totals.migratable} goal folder(s) from ${plan.source.goals}/ into ${plan.target.goals}/. Nothing moved until the owner answers.` }
     })
-  }
-
-  /** The confirmed move. Re-plans and refuses if the bytes differ from the
-   *  reviewed plan, so a folder that changed after review is never copied. */
-  private migrateStoreLocked(reviewedDigest: string): { ok: boolean; message: string } {
-    const planned = this.storeMigrationPlan()
-    if ("refusal" in planned) return { ok: false, message: planned.refusal }
-    if (!reviewedDigest || reviewedDigest !== migrationPlanDigest(planned.plan))
-      return { ok: false, message: "The store changed since that migration review, so those bytes were not moved. Run /goal migrate again and confirm the fresh plan." }
-    try {
-      const { source, target } = this.migrationRoots()
-      const result = executeStoreMigration(new Store(this.root, source), target, { confirm: true })
-      const bytes = result.moved.reduce((sum, goal) => sum + goal.bytes, 0)
-      const skipped = result.skipped.length ? ` Skipped: ${result.skipped.map((goal) => `${goal.slug} (${goal.reason})`).join(", ")}.` : ""
-      return { ok: true, message: `Moved ${result.writes} goal folder(s) (${bytes} bytes, re-hashed) into ${result.target.goals}/; the legacy copies are retained.${skipped}` }
-    } catch (error) {
-      return { ok: false, message: `The migration did not complete: ${error instanceof Error ? error.message : String(error)}. The legacy store is untouched.` }
-    }
   }
 
   private async manageGoal(sessionID: string, action: ManageAction, target: GoalTarget, forceReview = false, commit?: string, extra: { arg?: string; agent?: string } = {}) {
