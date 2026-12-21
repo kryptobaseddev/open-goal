@@ -277,7 +277,7 @@ T202 (`docs/research/multi-harness-surface.md`, PR #44) proposes the same bounda
 - Each port this plan defines (`RecoveryHost`, `WorkstreamHost`, `LoopHost`, `AmendmentHost`, `OwnerActionHost`) is a set of host methods. T202's per-harness `HarnessAdapter` is the object that supplies them; the modules are `GoalCore`'s parts, and `GoalCore` can be a thin facade that constructs them in one place.
 - T202 wants `runVerifier` split into a prompt builder and the reducer sequence `verdictsFromTranscript`, `parseFallbackVerdicts`, `verifierCause`. Slice 2 already moves those three into `src/verify/verifier-transcript.ts`.
 - T202 proposes moving the 19 tool handlers out of `registerTools` into a tool catalogue. This plan keeps every `tool("name"` registration in `app.ts` (rule 6) and moves only the five pure worker-tool bodies (slice 8). That is compatible: slice 8's `worker-tools.ts` is the `run(args, core, caller)` half of T202's catalogue, and a T200 slice can add the catalogue and repoint `test/unit/skill-contract.test.ts`.
-- T202 removes resume-by-chat, launch-by-chat and amendment-by-chat. Slices 9 and 10 move those paths verbatim; the removal is then a deletion inside the new modules, not another split.
+- T202 keeps every shipped owner path, resume-by-chat, launch-by-chat and amendment-by-chat included, as owner intent labelled and audited as a guardrail entry. That is owner decision (d) ("never take stuff out") and ADR-097 A1 revision 8; an earlier T202 draft removed those paths and the lead rejected it. Slices 9 and 10 move those paths verbatim and nothing deletes them afterwards. Any attestation or signature Phase C adds lands inside the new modules as an addition, not another split.
 
 ## 4. Delete first
 
