@@ -6,7 +6,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { dirname, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { Plugin } from "@opencode/plugin"
-import { formatIssues, parseContract } from "../contract/parse"
+import { formatIssues } from "../contract/parse"
 import { renderSystemBlock, renderTailNote, triggerText, type TailKind } from "../contract/render"
 import type { Contract } from "../contract/types"
 import { isHostCheck } from "../contract/types"
@@ -23,8 +23,7 @@ import { resolveOwnerTarget } from "../engine/owner-target"
 import { Registry, byPriorityThenRecency } from "../engine/registry"
 import { LaunchStore, launchChoices, launchView, processAlive, type LaunchActivity, type LaunchRequest } from "../engine/launches"
 import { amendmentDiff, amendedState } from "../engine/amendment"
-import { AmendmentStore, recoveryChoices, type AmendmentRequest } from "../engine/amendments"
-import { classifyChange, policyAllows } from "../engine/policy"
+import { AmendmentStore, type AmendmentRequest } from "../engine/amendments"
 import { selectedReviewChoice, reviewExpired } from "../engine/owner-reviews"
 import { DecisionStore, decisionChoices, shouldReaskDecision, type DecisionKind, type DecisionRequest, type DecisionTarget } from "../engine/decisions"
 import { inventoryDigest, projectInventory } from "../engine/inventory"
@@ -34,8 +33,8 @@ import { INTERVIEW_MODES, INTERVIEW_TOPICS, decideInterviewMode } from "../engin
 import { interviewPlan, kickoffTriage, triageRefusal, type InterviewDeps } from "../engine/kickoff-admission"
 import { goalHelp } from "./help"
 import { buildGoalView, listText, statusText, targetOf, timelineOf } from "./view"
-import { adopt, liveRunOf, mirrorDisk, runOf, stateFor, type RunReads } from "../engine/run-reads"
-import { divergenceOf, divergenceRefusal, loadContract, lockedContract, priorContract, type ContractCache, type LoadedContract } from "../engine/locked-contract"
+import { adopt, mirrorDisk, runOf, stateFor, type RunReads } from "../engine/run-reads"
+import { divergenceOf, divergenceRefusal, loadContract, lockedContract, type ContractCache, type LoadedContract } from "../engine/locked-contract"
 import { recoverRunState, recoverRuns, type RecoveryHost } from "../engine/run-recovery"
 import { staleDecision } from "../engine/stale-decisions"
 import { cleoFacts, cleoHealth, cleoHealthReport, cleoLinkEvent, CLEO_INIT_COMMAND, CLEO_INSTALL_COMMAND } from "../engine/cleo-link"
@@ -50,6 +49,7 @@ import { ownerAmendmentMessage, ownerLaunchMessage, ownerResumeMessage } from ".
 import { planWorkstreams } from "../engine/workstreams"
 import { handoffDigest } from "../engine/handoff"
 import { WorkstreamsFlow } from "../engine/workstreams-flow"
+import { AmendmentFlow } from "../engine/amendment-flow"
 import { onEnqueued, onFailed, onInterrupted, onTurnEnd, type LoopHost, type SessionFacts } from "../engine/turn-application"
 import { flagCriterion, recordClaim, recordProgress, reportBlocker, scheduleWait, type WorkerToolHost } from "../engine/worker-tools"
 
@@ -181,6 +181,8 @@ export class GoalApp {
   private recoveredAmendmentRuns = new Set<string>()
   /** v0.8.0 C4/C5, T169: workstreams, peer polling, continue-work, handoff. */
   private readonly workstreams: WorkstreamsFlow
+  /** T225: the amendment and divergence state machine. */
+  private readonly amendmentFlow: AmendmentFlow
 
   constructor(private ctx: Context, readonly adapter: HarnessAdapter = OPENCODE_ADAPTER) {
     this.root = ctx.location.directory
@@ -208,6 +210,38 @@ export class GoalApp {
       run: defaultRunner,
       spawnPeer: (argv) => Bun.spawn(argv, { stdout: "pipe", stderr: "ignore" }),
       spawnSync: (argv, cwd) => Bun.spawnSync(argv, { cwd, stdout: "pipe", stderr: "ignore" }),
+    })
+    this.amendmentFlow = new AmendmentFlow({
+      serial: <T>(fn: () => Promise<T> | T) => this.serial(fn),
+      runs: this.runs,
+      loaded: this.loaded,
+      timers: this.timers,
+      store: this.store,
+      amendmentReviews: this.amendmentReviews,
+      launches: this.launches,
+      decisions: this.decisions,
+      pendingDecisions: this.pendingDecisions,
+      pendingFormDecisions: this.pendingFormDecisions,
+      recoveredAmendmentRuns: this.recoveredAmendmentRuns,
+      rpc: () => this.rpc,
+      factsOf: (sessionID) => this.factsOf(sessionID),
+      persist: (state, options) => this.persist(state, options),
+      journal: (slug, outcome, events) => this.journal(slug, outcome, events),
+      emitUpdate: (state) => this.emitUpdate(state),
+      notice: (sessionID, message) => this.noticeM(sessionID, message),
+      transcript: (sessionID, text) => this.transcript(sessionID, text),
+      resumeAccepted: (state, decisionId) => this.resumeAccepted(state, decisionId),
+      presentAmendment: (request) => this.presentAmendment(request),
+      // T225: the six ctx.session uses of the moved code, one callback each.
+      actorIsLive: async (sessionID) => { const info: any = await this.ctx.session.get({ sessionID } as any); return !!(info?.data ?? info)?.id },
+      ownerMessages: (sessionID) => this.ctx.session.context({ sessionID } as any),
+      sendRevisionPrompt: async (sessionID, text) => { await this.ctx.session.prompt({ sessionID, text, resume: true } as any) },
+      cancelForm: async (sessionID, formID) => { await (this.ctx.session as any).form?.cancel?.({ sessionID, formID }).catch(() => {}) },
+      interruptSession: (sessionID) => this.ctx.session.interrupt({ sessionID, resume: true }),
+      formState: async (sessionID, formID) => {
+        const api = (this.ctx.session as any).form
+        return typeof api?.get === "function" ? api.get({ sessionID, formID }) : undefined
+      },
     })
   }
 
@@ -1142,286 +1176,25 @@ export class GoalApp {
     return "The same pending decision has been re-presented natively. No choice, approval, rejection or operation was inferred."
   }
 
-  private async proposeAmendment(sessionID: string, input: { slug: string; expectedLock: string; yaml: string; rationale: string }) {
-    const outcome = await this.serial(() => {
-      // T124/A: a paused run may exist only on disk — during the reload window,
-      // or when another session recovered it. Fall back to run.json exactly as
-      // goal_manage does; otherwise a one-key repair is unreachable even though
-      // the run is intact. Mirror it so the later review acceptance binds to
-      // this exact run, but never shadow a different live run of that session.
-      const mirrored = [...this.runs.values()].find((s) => s.slug === input.slug)
-      const state = mirrored ?? this.store.readRun(input.slug)
-      if (!state) throw new Error("No live run for the selected goal")
-      if (!mirrored) {
-        const held = this.runs.get(state.sessionID)
-        if (!held || held.runId === state.runId || isTerminal(held.status)) this.runs.set(state.sessionID, state)
-        else throw new Error("The selected goal's session is running another goal; attach this goal to a session before staging an amendment")
-      }
-      const unavailable = ownerCan(state, "amend")
-      if (unavailable) throw new Error(unavailable)
-      if (this.amendmentReviews.all().some((p) => p.slug === state.slug && p.status === "executing")) throw new Error("An owner-accepted amendment is committing; recover it before another proposal")
-      if (state.lock !== input.expectedLock) throw new Error("Amendment targets a stale lock; re-read the selected goal")
-      if (state.status === "verifying") throw new Error("The selected goal is verifying; wait for its verdict before proposing a generation")
-      // An unanswered review holds a paused author's turn too; offering a
-      // fresh diff there is not execution or transfer of the old consent.
-      if (state.sessionID !== sessionID && this.factsOf(state.sessionID).busy && state.status !== "paused") throw new Error("The selected goal is executing elsewhere; pause it before proposing an amendment")
-      const disk = this.store.readContract(state.slug)
-      if (!disk) throw new Error("No goal.yaml on disk for the selected goal")
-      if (disk.lock !== state.lock) throw new Error("Disk contract differs from the locked goal; resolve the existing edit before staging")
-      // D9 repair: when the lock still matches but the current validator now
-      // rejects a metadata key, the locked generation is unreadable. Read it
-      // leniently so the owner can stage a valid repair generation instead of
-      // hitting a wall where propose refuses and recover says nothing differs.
-      const prior = disk.contract ?? priorContract(disk.text, state.slug)
-      if (!prior) throw new Error(`The locked contract is invalid and cannot be read for repair:\n${formatIssues(disk.issues)}`)
-      const next = parseContract(input.yaml, { slug: state.slug })
-      if (!next.contract) throw new Error(`Invalid amendment; current contract unchanged:\n${formatIssues(next.issues)}`)
-      if (next.lock === state.lock) throw new Error("Nothing changed; no amendment staged")
-      const diff = amendmentDiff(prior, next.contract)
-      // Owner-set autonomy: inside the launched policy the agent applies the
-      // change itself (journalled, owner-revertible). Anything outside it,
-      // including the policy itself, is routed to the owner below.
-      const policy = prior.autonomy.amend
-      const change = classifyChange(prior, next.contract)
-      const allowed = policyAllows(policy, change)
-      if (allowed.ok) return { applied: this.applyByPolicy(sessionID, state, prior, next.contract, next.lock, input.yaml, input.rationale, change.classes, false) }
-      const outsidePolicy = policy.length ? allowed.reasons : []
-      // A proposal is not permission to mutate the oracle. Stop the target
-      // under its OLD contract while the exact diff is being reviewed.
-      const now = Date.now()
-      const p = this.amendmentReviews.create({
-        sessionID, targetSessionID: state.sessionID, slug: state.slug, runId: state.runId,
-        lock: state.lock, nextLock: next.lock, nextText: input.yaml, rationale: input.rationale,
-        diff, title: next.contract.title, createdAt: now, expiresAt: 0, expiryPolicy: "target", issuerPID: process.pid,
-        question: [
-          `Amend ${state.slug} (run ${state.runId})?`,
-          `From SHA256 ${state.lock} to ${next.lock}.`, `Rationale: ${input.rationale}`,
-          diff.summary, diff.details,
-          "Only acceptance re-locks this exact diff. Reject/comment leaves the current contract unchanged; no choice resumes the run.",
-        ].join("\n\n"),
-      })
-      // Only stop/mutate the run AFTER the proposal receipt is durable. A
-      // failed store reservation must not leave memory paused and disk running.
-      clearTimeout(this.timers.get(state.sessionID))
-      setStatus(state, "paused", "amendment staged; awaiting owner review")
-      state.amendments.push({ change: diff.summary, rationale: `staged proposal ${p.id}`, at: now, status: "proposed" })
-      const staged = this.persist(state)
-      this.invalidateOldDecision(state, "superseded by a staged amendment review; old contract remains locked")
-      this.journal(state.slug, staged, [{ type: "amendment-staged", decisionId: p.id, sessionID, runId: p.runId, lock: p.lock, nextLock: p.nextLock, summary: diff.summary, ...(outsidePolicy.length ? { outsidePolicy } : {}) }])
-      return { staged: p, outsidePolicy }
-    })
-    if (!outcome) throw new Error("Amendment staging produced no outcome; nothing changed")
-    if (outcome.applied) return outcome.applied
-    const proposal = outcome.staged!
-    await this.presentAmendment(proposal)
-    return { decisionId: proposal.id, slug: proposal.slug, runId: proposal.runId, lock: proposal.lock, nextLock: proposal.nextLock, diff: proposal.diff, status: "pending",
-      ...(outcome.outsidePolicy?.length ? { outsidePolicy: outcome.outsidePolicy } : {}),
-      message: `${outcome.outsidePolicy?.length ? `This change is outside the owner-set autonomy policy (${outcome.outsidePolicy.join("; ")}), so it was routed to the owner. ` : ""}Validated amendment staged without changing goal.yaml. Show the exact diff in the Composer; resolve the owner's actual chat with goal_resolve_amendment or the native review. No sidebar Accept or manual command is required; acceptance alone does not resume.` }
-  }
+  // ───────────────────────────── amendments and divergence (src/engine/amendment-flow.ts)
 
-  /** Apply an in-policy change for the agent: the same write-ahead journal
-   * and commit as an owner acceptance, recorded as appliedBy agent-policy.
-   * Runs inside serial(). The owner can undo it with /goal revert. */
-  private applyByPolicy(sessionID: string, state: RunState, prior: Contract, next: Contract, nextLock: string, nextText: string, rationale: string, classes: string[], recovery: boolean) {
-    const now = Date.now(), oldLock = state.lock
-    const diff = amendmentDiff(prior, next)
-    const kind = recovery ? "divergence recovery" : "amendment"
-    const p = this.amendmentReviews.create({
-      sessionID, targetSessionID: state.sessionID, slug: state.slug, runId: state.runId, lock: oldLock, nextLock, nextText, rationale,
-      diff, title: next.title, createdAt: now, expiresAt: 0, expiryPolicy: "target", issuerPID: process.pid,
-      question: `Agent-applied ${kind} of ${state.slug} under the owner-set autonomy policy (${classes.join(", ")}).`,
-      appliedBy: "agent-policy", policyClasses: classes,
-    }, { keepOthers: true })
-    if (!this.amendmentReviews.reserve(p.id)) throw new Error("Could not reserve the policy amendment; nothing applied")
-    const result = amendedState(state, prior, next, nextLock, `agent policy (${classes.join(", ")}): ${recovery ? "adopted out-of-band disk contract" : rationale} [${p.id}]`, now)
-    const approved = this.amendmentReviews.writeAhead(p.id, { state: result, acceptedAt: now })
-    let adopted: RunWriteOutcome
-    try {
-      const applied = this.store.commitAmendment(approved)
-      Object.assign(state, applied)
-      delete state.claim
-      delete state.verdict
-      if (!next.priority) delete state.priority
-      this.loaded.set(state.slug, { contract: next, lock: nextLock, text: nextText })
-      adopted = this.persist(state)
-    } catch (error) {
-      this.store.ledger(state.slug, { type: "amendment-commit-interrupted", decisionId: p.id, error: String(error) })
-      throw new Error(`Policy amendment commit interrupted; its journal is kept for recovery on reload: ${String(error)}`)
-    }
-    this.amendmentReviews.update(p.id, { status: "succeeded", result: `Applied by the agent under the owner-set policy (${classes.join(", ")}); the owner may undo it with /goal revert ${state.slug}.` })
-    this.retireAmendmentReviews(approved)
-    this.invalidateOldDecision(state)
-    if (recovery) this.journal(state.slug, adopted, [{ type: "divergence-adopted", by: "agent-policy", decisionId: p.id, oldLock, newLock: nextLock, policyClasses: classes }])
-    this.noticeM(state.sessionID, M.policyApplied(kind, classes.join(", "), diff.summary, state.slug))
-    this.emitUpdate(state)
-    return { ok: true, applied: true, appliedBy: "agent-policy", decisionId: p.id, slug: state.slug, runId: state.runId, lock: oldLock, nextLock, policyClasses: classes, diff,
-      message: `Applied under the owner-set autonomy policy (${classes.join(", ")}); journalled as ${p.id} and revertible by the owner. Re-read the contract before continuing.` }
-  }
+  private proposeAmendment(sessionID: string, input: { slug: string; expectedLock: string; yaml: string; rationale: string }) { return this.amendmentFlow.proposeAmendment(sessionID, input) }
 
-  private async divergenceProvenance(state: RunState, diskLock: string): Promise<string[]> {
-    const lines: string[] = []
-    try { lines.push(`goal.yaml last modified ${new Date(statSync(this.store.contractPath(state.slug)).mtimeMs).toISOString()}`) } catch { lines.push("goal.yaml modification time unknown") }
-    const journalled = this.store.recent(state.slug, 5000).some((e) => e.type === "amended" && e.newLock === diskLock)
-    lines.push(journalled ? "a journalled amendment previously produced these bytes" : "no journalled acceptance produced these bytes; the writer is unknown (edited outside the engine)")
-    const matching = this.amendmentReviews.all().filter((p) => p.slug === state.slug && p.nextLock === diskLock && !p.recovery)
-    for (const p of matching) {
-      let author = "unavailable"
-      try { const info: any = await this.ctx.session.get({ sessionID: p.sessionID } as any); if ((info?.data ?? info)?.id) author = "live" } catch { /* removed or unknown */ }
-      lines.push(`proposal ${p.id} (status ${p.status}; ${p.commit ? "commit recorded" : "no commit: it was never accepted"}) from session ${p.sessionID} (author session ${author}) proposed exactly these bytes`)
-    }
-    if (!matching.length) lines.push("no staged proposal matches these bytes")
-    return lines
-  }
+  private recoverDivergence(sessionID: string, input: { slug: string; expectedLock: string }) { return this.amendmentFlow.recoverDivergence(sessionID, input) }
 
-  /** Disk goal.yaml differs from the locked generation (an unjournalled edit).
-   * Any live session of the project may ask; the owner reviews the exact
-   * difference and adopts, restores or leaves it. Within an owner-set policy
-   * that includes `recover`, an in-policy difference is adopted directly. */
-  private async recoverDivergence(sessionID: string, input: { slug: string; expectedLock: string }) {
-    const outcome = await this.serial(async () => {
-      // T173: recovery is a read of disk state too — a hot-loaded engine must
-      // find the run from run.json, not require it to be mirrored in memory.
-      const state = liveRunOf(this.reads, input.slug)
-      if (!state) throw new Error("No live run for the selected goal")
-      if (!adopt(this.runs, state)) throw new Error("The selected goal's session is running another goal; nothing recovered")
-      if (state.lock !== input.expectedLock) throw new Error("Recovery targets a stale lock; re-read the selected goal")
-      if (state.status === "verifying") throw new Error("The selected goal is verifying; wait for its verdict before recovering")
-      if (this.amendmentReviews.all().some((p) => p.slug === state.slug && p.status === "executing")) throw new Error("An accepted amendment is committing; reload to recover it first")
-      const disk = this.store.readContract(state.slug)
-      if (!disk) throw new Error("No goal.yaml on disk for the selected goal")
-      if (disk.lock === state.lock) throw new Error("The disk contract does not differ from the locked generation; nothing to recover.")
-      if (!disk.contract) throw new Error(`The disk contract is invalid, so it cannot be adopted:\n${formatIssues(disk.issues)}`)
-      const locked = this.contractOf(state)
-      if (!locked) throw new Error("The locked contract snapshot is unavailable; nothing changed")
-      const change = classifyChange(locked, disk.contract)
-      const allowed = policyAllows(locked.autonomy.amend, change, true)
-      if (allowed.ok) return { applied: this.applyByPolicy(sessionID, state, locked, disk.contract, disk.lock, disk.text, "out-of-band disk edit", change.classes, true) }
-      const provenance = await this.divergenceProvenance(state, disk.lock)
-      const diff = amendmentDiff(locked, disk.contract)
-      const now = Date.now()
-      const p = this.amendmentReviews.create({
-        sessionID, targetSessionID: state.sessionID, slug: state.slug, runId: state.runId, lock: state.lock, nextLock: disk.lock, nextText: disk.text,
-        rationale: "recover an out-of-band disk contract", diff, title: disk.contract.title, createdAt: now, expiresAt: 0, expiryPolicy: "target", issuerPID: process.pid,
-        recovery: { provenance },
-        question: [
-          `Recover the divergent contract of ${state.slug} (run ${state.runId})?`,
-          `Locked SHA256 ${state.lock}; disk SHA256 ${disk.lock}. The disk file differs from the locked generation.`,
-          `Provenance:\n${provenance.map((l) => `- ${l}`).join("\n")}`,
-          diff.summary, diff.details,
-          "Adopt makes the disk bytes a new journalled generation; Restore writes the locked bytes back and keeps the disk bytes as evidence; Leave changes nothing. No earlier proposal or approval counts as acceptance; the goal stays stopped.",
-        ].join("\n\n"),
-      })
-      if (isActive(state.status)) {
-        clearTimeout(this.timers.get(state.sessionID))
-        setStatus(state, "paused", "divergent disk contract under owner review")
-      }
-      const staged = this.persist(state)
-      this.invalidateOldDecision(state, "superseded by a divergence recovery review")
-      this.journal(state.slug, staged, [{ type: "divergence-staged", decisionId: p.id, sessionID, runId: state.runId, lock: state.lock, diskLock: disk.lock, provenance, ...(locked.autonomy.amend.length ? { outsidePolicy: allowed.reasons } : {}) }])
-      return { staged: p, outsidePolicy: locked.autonomy.amend.length ? allowed.reasons : [] }
-    })
-    if (outcome.applied) return outcome.applied
-    const p = outcome.staged!
-    await this.presentAmendment(p)
-    const live = [...this.runs.values()].find((s) => s.slug === p.slug && s.runId === p.runId)
-    return { decisionId: p.id, slug: p.slug, runId: p.runId, lock: p.lock, diskLock: p.nextLock, ...(live ? { target: this.targetOf(live) } : {}), diff: p.diff, provenance: p.recovery!.provenance, status: "pending",
-      ...(outcome.outsidePolicy?.length ? { outsidePolicy: outcome.outsidePolicy } : {}),
-      message: "Divergence recovery review offered natively (Adopt disk version / Restore locked version / Leave unchanged). Show it to the owner; no earlier proposal or approval is counted, and the goal stays stopped." }
-  }
+  private revertPolicyChange(state: RunState): { ok: boolean; message: string } { return this.amendmentFlow.revertPolicyChange(state) }
 
-  private async resolveRecovery(request: AmendmentRequest, answer: Record<string, unknown>) {
-    const choice = selectedReviewChoice(request, recoveryChoices, answer)
-    if (!choice || choice.value === "leave") {
-      this.amendmentReviews.update(request.id, { status: "rejected", result: "Owner left the divergence unchanged; nothing applied." })
-      this.store.ledger(request.slug, { type: "divergence-left", by: "owner", decisionId: request.id, lock: request.lock, diskLock: request.nextLock })
-      return
-    }
-    await this.serial(() => {
-      const state = this.runs.get(request.targetSessionID), disk = this.store.readContract(request.slug)
-      if (!state || isTerminal(state.status) || state.runId !== request.runId || state.lock !== request.lock || !disk || disk.lock !== request.nextLock) {
-        this.amendmentReviews.update(request.id, { status: "failed", result: "Run or disk contract changed since review; nothing applied." })
-        this.store.ledger(request.slug, { type: "divergence-recovery-failed", decisionId: request.id, reason: "review binding changed" })
-        this.noticeM(request.sessionID, M.divergenceChanged())
-        return
-      }
-      if (!this.amendmentReviews.reserve(request.id)) return
-      const locked = this.contractOf(state)!
-      if (choice.value === "adopt") {
-        const next = parseContract(request.nextText, { slug: request.slug })
-        const acceptedAt = Date.now()
-        const stopped = structuredClone(state)
-        setStatus(stopped, "paused", "owner adopted the disk contract; resume when ready")
-        const result = amendedState(stopped, locked, next.contract!, request.nextLock, `owner adopted out-of-band disk contract (recovery ${request.id})`, acceptedAt)
-        const approved = this.amendmentReviews.writeAhead(request.id, { state: result, acceptedAt })
-        try {
-          const applied = this.store.commitAmendment(approved)
-          Object.assign(state, applied)
-          delete state.claim
-          delete state.verdict
-          if (!next.contract!.priority) delete state.priority
-          this.loaded.set(state.slug, { contract: next.contract!, lock: next.lock, text: request.nextText })
-          const adopted = this.persist(state)
-          this.amendmentReviews.update(request.id, { status: "succeeded", result: `Adopted the disk contract as ${state.lock}; the goal stays paused.` })
-          this.retireAmendmentReviews(approved)
-          this.invalidateOldDecision(state)
-          this.journal(request.slug, adopted, [{ type: "divergence-adopted", by: "owner", decisionId: request.id, oldLock: request.lock, newLock: request.nextLock }])
-          this.noticeM(request.sessionID, M.divergenceAdopted(request.slug))
-          this.emitUpdate(state)
-        } catch (error) {
-          this.store.ledger(request.slug, { type: "amendment-commit-interrupted", decisionId: request.id, error: String(error) })
-          this.noticeM(request.sessionID, M.amendmentInterrupted())
-        }
-        return
-      }
-      try {
-        const kept = this.store.restoreLocked(request.slug, request.runId, request.lock, { text: disk.text, lock: disk.lock })
-        this.amendmentReviews.update(request.id, { status: "succeeded", result: `Restored the locked contract ${request.lock}; the disk bytes are kept at ${kept}.` })
-        for (const other of this.amendmentReviews.all())
-          if (other.id !== request.id && other.slug === request.slug && other.runId === request.runId && other.lock === request.lock
-            && other.nextLock === request.nextLock && ["pending", "interrupted"].includes(other.status)) {
-            this.amendmentReviews.update(other.id, { status: "cancelled", result: `Owner restored the locked generation (recovery ${request.id}); this proposal was not accepted.` })
-            this.store.ledger(request.slug, { type: "amendment-review-superseded", decisionId: other.id, restoredBy: request.id, actionExecuted: false })
-          }
-        this.store.ledger(request.slug, { type: "divergence-restored", by: "owner", decisionId: request.id, lock: request.lock, discardedLock: disk.lock, kept })
-        this.noticeM(request.sessionID, M.divergenceRestored(request.slug))
-        this.emitUpdate(state)
-      } catch (error) {
-        this.amendmentReviews.update(request.id, { status: "failed", result: `Restore failed; nothing written: ${String(error)}` })
-        this.store.ledger(request.slug, { type: "divergence-recovery-failed", decisionId: request.id, reason: String(error) })
-      }
-    })
-  }
+  private reviewAmendment(sessionID: string, request: AmendmentRequest) { return this.amendmentFlow.reviewAmendment(sessionID, request) }
 
-  /** Owner undo of the latest agent-policy generation: the prior locked bytes
-   * become a new journalled generation. Never available to the agent. */
-  private revertPolicyChange(state: RunState): { ok: boolean; message: string } {
-    const last = this.amendmentReviews.all().filter((p) => p.slug === state.slug && p.runId === state.runId && p.appliedBy === "agent-policy"
-      && p.status === "succeeded" && p.commit && p.nextLock === state.lock).sort((a, b) => b.createdAt - a.createdAt)[0]
-    if (!last) return { ok: false, message: "No agent-applied change is the current generation of this goal; nothing to revert." }
-    const disk = this.store.readContract(state.slug), current = this.contractOf(state)
-    if (!disk || disk.lock !== state.lock || !current) return { ok: false, message: disk && disk.lock !== state.lock ? this.divergenceRefusal(state, { diskLock: disk.lock }) : "The disk contract is unavailable; nothing reverted." }
-    const priorText = this.store.lockedText(state.slug, state.runId, last.lock)
-    const prior = parseContract(priorText, { slug: state.slug })
-    if (!prior.contract || prior.lock !== last.lock) return { ok: false, message: "The prior generation snapshot is unavailable; nothing reverted." }
-    const now = Date.now()
-    const p = this.amendmentReviews.create({
-      sessionID: state.sessionID, targetSessionID: state.sessionID, slug: state.slug, runId: state.runId, lock: state.lock, nextLock: prior.lock, nextText: priorText,
-      rationale: `owner reverted agent-policy change ${last.id}`, diff: amendmentDiff(current, prior.contract), title: prior.contract.title, createdAt: now, expiresAt: 0,
-      expiryPolicy: "target", issuerPID: process.pid, question: `Owner revert of agent-policy change ${last.id}.`, appliedBy: "owner-revert",
-    }, { keepOthers: true })
-    this.amendmentReviews.reserve(p.id)
-    const result = amendedState(state, current, prior.contract, prior.lock, `owner reverted agent-policy change ${last.id}`, now)
-    const approved = this.amendmentReviews.writeAhead(p.id, { state: result, acceptedAt: now })
-    const applied = this.store.commitAmendment(approved)
-    const from = state.lock
-    Object.assign(state, applied)
-    this.loaded.set(state.slug, { contract: prior.contract, lock: prior.lock, text: priorText })
-    const reverted = this.persist(state)
-    this.amendmentReviews.update(p.id, { status: "succeeded", result: `Reverted to ${prior.lock}.` })
-    this.journal(state.slug, reverted, [{ type: "reverted", by: "owner", decisionId: p.id, revertedDecisionId: last.id, from, to: prior.lock }])
-    this.emitUpdate(state)
-    return { ok: true, message: `Reverted ${state.slug} to ${prior.lock.slice(0, 12)} (undoing agent change ${last.id}); journalled as ${p.id}.` }
-  }
+  private resolveAmendmentChat(sessionID: string, input: { decisionId: string; action: "accept" | "reject" | "comment"; continueGoal?: boolean }) { return this.amendmentFlow.resolveAmendmentChat(sessionID, input) }
+
+  private resolveAmendment(request: AmendmentRequest, answer: Record<string, unknown>) { return this.amendmentFlow.resolveAmendment(request, answer) }
+
+  private recoverAmendmentCommits() { this.amendmentFlow.recoverAmendmentCommits() }
+
+  private invalidateOldDecision(state: RunState, reason?: string) { this.amendmentFlow.invalidateOldDecision(state, reason) }
+
+  private recoverAmendmentReviews() { return this.amendmentFlow.recoverAmendmentReviews() }
 
   private async presentAmendment(request: AmendmentRequest) {
     const nativeForm = this.nativeFormApi()
@@ -1443,248 +1216,6 @@ export class GoalApp {
     } catch (error) {
       this.store.ledger(request.slug, { type: "amendment-review-present-failed", decisionId: request.id, sessionID: request.sessionID, error: String(error).slice(0, 400) })
       throw error
-    }
-  }
-
-  private async reviewAmendment(sessionID: string, request: AmendmentRequest) {
-    if (request.sessionID !== sessionID) throw new Error("That amendment review belongs to another authoring session; nothing was reused.")
-    if (request.issuerPID !== process.pid && processAlive(request.issuerPID)) throw new Error("Another live server owns this amendment review; inspect it there.")
-    if (!["pending", "interrupted", "expired"].includes(request.status)) throw new Error(`Amendment review is ${request.status}; old approval cannot be replayed.`)
-    const state = this.runs.get(request.targetSessionID), disk = this.store.readContract(request.slug)
-    // T106/C2: when the disk differs from the lock the acceptance review
-    // cannot apply, so re-presenting it only burns rounds. This cause is named
-    // BEFORE the generic target-changed refusal, and only for this exact
-    // run/lock generation.
-    const divergent = state && state.runId === request.runId && state.lock === request.lock ? this.divergenceOf(state) : undefined
-    if (state && divergent) {
-      this.store.ledger(request.slug, { type: "amendment-review-divergent", decisionId: request.id, lock: request.lock, diskLock: divergent.diskLock, actionExecuted: false })
-      throw new Error(this.divergenceRefusal(state, divergent))
-    }
-    if (!state || isTerminal(state.status) || state.runId !== request.runId || state.lock !== request.lock || !disk?.contract || disk.lock !== (request.recovery ? request.nextLock : request.lock))
-      throw new Error("The reviewed amendment target changed; old choices cannot be reused.")
-    if (request.status === "expired" || reviewExpired(request)) {
-      if (request.status !== "expired") {
-        this.amendmentReviews.update(request.id, { status: "expired", result: "Legacy timed review expired; nothing applied." })
-        this.store.ledger(request.slug, { type: "amendment-review-expired", decisionId: request.id, actionExecuted: false })
-      }
-      const replacement = await this.proposeAmendment(sessionID, { slug: request.slug, expectedLock: request.lock, yaml: request.nextText, rationale: request.rationale })
-      this.store.ledger(request.slug, { type: "amendment-review-replaced", decisionId: request.id, replacementDecisionId: replacement.decisionId, actionExecuted: false })
-      return "Expired amendment review replaced by a validated native Composer review. A NEW real owner selection is required; no old approval was replayed."
-    }
-    if (request.formID && this.factsOf(sessionID).forms.has(request.formID)) return "The exact amendment review is already present in the native Composer; nothing applied."
-    const next = this.amendmentReviews.reopenForm(request.id)
-    if (!next) throw new Error("Amendment review changed while restoring it; inspect its receipt.")
-    this.store.ledger(request.slug, { type: "amendment-review-restored", decisionId: request.id, previousFormID: request.formID, actionExecuted: false })
-    await this.presentAmendment(next)
-    return "The same exact amendment review is restored in the Composer. No approval, application or resume was inferred."
-  }
-
-  private async resolveAmendmentChat(sessionID: string, input: { decisionId: string; action: "accept" | "reject" | "comment"; continueGoal?: boolean }) {
-    const resolved = await this.serial(async () => {
-      const request = this.amendmentReviews.get(input.decisionId)
-      if (!request || request.sessionID !== sessionID)
-        throw new Error("No current amendment review owned by this Composer session; nothing authorized.")
-      if (request.recovery) throw new Error("A divergence recovery is answered in its native review (Adopt disk version / Restore locked version / Leave unchanged); chat text is not mapped to it. Nothing authorized.")
-      if (request.status === "executing") throw new Error("Amendment review is executing; inspect its outcome before acting. No approval was replayed.")
-      if (!["pending", "interrupted"].includes(request.status)) return {
-        alreadyResolved: true as const, request,
-      }
-      if (reviewExpired(request)) throw new Error("Amendment review has expired; request a fresh review. No old owner reply was consumed or replayed.")
-      const state = this.runs.get(request.targetSessionID)
-      if (!state || state.runId !== request.runId || state.lock !== request.lock || isTerminal(state.status))
-        throw new Error("Reviewed target changed; no old owner reply can approve it.")
-      const alternatives = [...this.amendmentReviews.all(sessionID), ...this.launches.all(sessionID), ...this.decisions.all(sessionID)]
-        .filter((p) => p.id !== request.id && ["pending", "interrupted"].includes(p.status) && !reviewExpired(p))
-      const divergent = this.divergenceOf(state)
-      if (divergent) throw new Error(this.divergenceRefusal(state, divergent))
-      const messages: any = await this.ctx.session.context({ sessionID } as any)
-      const source = ownerAmendmentMessage(messages?.data ?? messages, request, input.action)
-      if (!source || input.continueGoal && (input.action !== "accept" || !source.continueGoal))
-        throw new Error("The latest actual owner chat does not authorize this action/continuation. Ask a genuine Composer clarification; no command or sidebar acceptance is required.")
-      if (alternatives.length && (!source.explicitAmendment || alternatives.some((p) => this.amendmentReviews.get(p.id))))
-        throw new Error("More than one review is pending; clarify the exact review in the Composer, not a sidebar.")
-      const continueGoal = input.action === "accept" && source.continueGoal
-      if ([...this.decisions.all(sessionID), ...this.launches.all(sessionID)].some((p) => p.ownerMessageID === source.id))
-        throw new Error("That owner message was already consumed; no action replayed.")
-      const bound = this.amendmentReviews.bindOwnerMessage(request.id, source.id)
-      if (!bound) throw new Error("Owner message/review was already consumed or changed; no action executed.")
-      this.store.ledger(request.slug, { type: "owner-message-consumed", ownerMessageID: source.id, decisionId: request.id,
-        actorSessionID: sessionID, targetRunId: request.runId, lock: request.lock, nextLock: request.nextLock, action: input.action, continueGoal })
-      return { request: bound, source, continueGoal }
-    })
-    if ("alreadyResolved" in resolved) return { ok: false, actionExecuted: false, alreadyResolved: true,
-      decisionId: resolved.request.id, status: resolved.request.status,
-      message: `Amendment review is ${resolved.request.status}; old approval cannot be replayed.`, ...(resolved.request.result ? { result: resolved.request.result } : {}) }
-    await this.resolveAmendment(resolved.request, {}, { action: input.action, text: resolved.source.text, messageID: resolved.source.id })
-    const after = this.amendmentReviews.get(resolved.request.id)!
-    let continuation: { ok: boolean; message: string } | undefined
-    if (resolved.continueGoal && after.status === "succeeded") {
-      const live = this.runs.get(after.targetSessionID)
-      const resumed = !!live && live.runId === after.runId && !isTerminal(live.status) && live.lock === after.nextLock
-      continuation = { ok: resumed, message: resumed ? "Resumed the accepted generation." : "Accepted; the run was not resumable." }
-      this.store.ledger(after.slug, { type: "amendment-chat-continuation", decisionId: after.id, ownerMessageID: resolved.source.id, lock: after.nextLock, ok: resumed, message: continuation.message })
-    }
-    if (resolved.request.formID) await (this.ctx.session as any).form?.cancel?.({ sessionID, formID: resolved.request.formID }).catch(() => {})
-    return { ok: input.action === "accept" ? after.status === "succeeded" && (!continuation || continuation.ok) : ["rejected", "commented"].includes(after.status),
-      decisionId: after.id, status: after.status, ownerMessageID: resolved.source.id, message: after.result, ...(continuation ? { continuation } : {}) }
-  }
-
-  private async resolveAmendment(request: AmendmentRequest, answer: Record<string, unknown>, ownerChat?: { action: "accept" | "reject" | "comment"; text: string; messageID: string }) {
-    request = this.amendmentReviews.get(request.id) ?? request
-    if (request.status !== "pending" || request.issuerPID !== process.pid && processAlive(request.issuerPID)) return
-    if (request.recovery) {
-      if (ownerChat) return
-      return this.resolveRecovery(request, answer)
-    }
-    const value = ownerChat?.text ?? (request.fieldKey ? answer[request.fieldKey] : undefined)
-    const choices = this.amendmentReviews.choicesFor(request)
-    const selected = ownerChat ? choices.find((c) => c.value === ownerChat.action) : selectedReviewChoice(request, choices, answer)
-    if (reviewExpired(request)) {
-      this.amendmentReviews.update(request.id, { status: "expired", result: "Review expired; the locked contract is unchanged." })
-      this.store.ledger(request.slug, { type: "amendment-review-expired", decisionId: request.id, sessionID: request.sessionID, actionExecuted: false })
-      this.noticeM(request.sessionID, M.amendmentExpired())
-      await this.transcript(request.sessionID, `◎ Amendment review ${request.id} expired; nothing applied. Request a fresh Composer review of this exact diff; the old approval cannot be replayed.`)
-      return
-    }
-    if (selected?.value !== "accept") {
-      const rejected = selected?.value === "reject"
-      const comment = typeof value === "string" ? value : "Invalid response; revise and review again."
-      this.amendmentReviews.update(request.id, { status: rejected ? "rejected" : "commented", comment, result: "No contract change authorized." })
-      const feedback: LedgerInput = { type: "amendment-feedback", decisionId: request.id, status: rejected ? "rejected" : "commented", comment }
-      await this.serial(() => {
-        const state = this.runs.get(request.targetSessionID)
-        if (state?.runId === request.runId && state.lock === request.lock) {
-          const entry = state.amendments.find((a) => a.rationale === `staged proposal ${request.id}` && a.status === "proposed")
-          if (entry) { entry.status = "rejected"; entry.rationale = comment }
-          this.persist(state, { announce: [feedback] })
-        } else this.store.ledger(request.slug, feedback) // no live run row: the review store holds the answer
-      })
-      if (!rejected) await this.ctx.session.prompt({ sessionID: request.sessionID, text: `Owner commentary for amendment ${request.id} of ${request.slug}: ${JSON.stringify(comment)}. Nothing was accepted or resumed. Use goal_propose_amendment with a revised validated contract and the current lock; never edit goal.yaml directly.`, resume: true } as any)
-      return
-    }
-    await this.serial(async () => {
-      const state = this.runs.get(request.targetSessionID)
-      const disk = this.store.readContract(request.slug)
-      const next = parseContract(request.nextText, { slug: request.slug })
-      // A lock match is what binds the review to this generation; the disk
-      // contract may still be unreadable under a tightened validator when the
-      // reviewed change repairs it (D9 repair path).
-      if (!state || state.runId !== request.runId || state.lock !== request.lock || isTerminal(state.status) || !disk || disk.lock !== request.lock || !next.contract || next.lock !== request.nextLock) {
-        this.amendmentReviews.update(request.id, { status: "failed", result: "Target/run/contract changed since review; no amendment applied." })
-        this.store.ledger(request.slug, { type: "amendment-resolution-failed", decisionId: request.id, reason: "review binding changed" })
-        this.noticeM(request.sessionID, M.amendmentChanged())
-        return
-      }
-      const prior = disk.contract ?? priorContract(disk.text, request.slug)
-      if (!prior) {
-        this.amendmentReviews.update(request.id, { status: "failed", result: "The locked contract is invalid and cannot be read; no amendment applied." })
-        this.store.ledger(request.slug, { type: "amendment-resolution-failed", decisionId: request.id, reason: "locked contract unreadable" })
-        this.noticeM(request.sessionID, M.amendmentChanged())
-        return
-      }
-      const reserved = this.amendmentReviews.reserve(request.id)
-      if (!reserved) return
-      const acceptedAt = Date.now()
-      const stopped = structuredClone(state)
-      setStatus(stopped, "paused", "owner accepted amendment; resume when ready")
-      const result = amendedState(stopped, prior, next.contract, request.nextLock, `owner accepted decision ${request.id}`, acceptedAt)
-      const approved = this.amendmentReviews.writeAhead(request.id, { state: result, acceptedAt, resumes: true })
-      try {
-        const applied = this.store.commitAmendment(approved)
-        Object.assign(state, applied)
-        delete state.claim
-        delete state.verdict
-        if (!next.contract.priority) delete state.priority
-        this.loaded.set(state.slug, { contract: next.contract, lock: next.lock, text: request.nextText })
-        const amended = this.persist(state)
-        this.amendmentReviews.update(request.id, { status: "succeeded", result: `Amended ${state.slug} to ${state.lock}; the goal resumes.` })
-        this.retireAmendmentReviews(approved)
-        if (ownerChat) this.journal(request.slug, amended, [{ type: "amendment-chat-resolved", decisionId: request.id, ownerMessageID: ownerChat.messageID, lock: state.lock, ok: true }])
-        this.invalidateOldDecision(state)
-        // v0.8.0 C2: an accepted amendment resumes in the same act. No second
-        // owner decision is created; the acceptance was the decision.
-        await this.resumeAccepted(state, request.id)
-        this.noticeM(request.sessionID, M.amended(state.amendments.filter((a) => a.status === "accepted").length, request.diff.summary))
-      } catch (error) {
-        // Keep executing+write-ahead receipt for recovery. Never report a
-        // half-written generation as failed/finished or allow a new proposal.
-        this.store.ledger(request.slug, { type: "amendment-commit-interrupted", decisionId: request.id, error: String(error) })
-        this.noticeM(request.sessionID, M.amendmentInterrupted())
-      }
-    })
-  }
-
-  private recoverAmendmentCommits() {
-    for (const p of this.amendmentReviews.all()) {
-      if (p.status === "succeeded" && p.commit) { this.retireAmendmentReviews(p); continue }
-      if (p.status !== "executing" || p.issuerPID !== process.pid && processAlive(p.issuerPID)) continue
-      if (!p.commit) { this.amendmentReviews.update(p.id, { status: "failed", result: "Host interrupted before acceptance was journalled; review again." }); continue }
-      // Conflicting third-generation bytes fail setup rather than admitting
-      // a worker with an inconsistent approved contract/state pair.
-      this.store.commitAmendment(p)
-      // T232: only a commit that itself resumes the run (an owner acceptance)
-      // resumes it after the restart; any other receipt keeps the run as is.
-      const resumes = p.commit.resumes === true
-      this.amendmentReviews.update(p.id, { status: "succeeded", result: resumes ? "Recovered owner-accepted amendment; the goal resumes." : "Recovered the accepted amendment; the goal keeps its recorded status." })
-      if (resumes) this.recoveredAmendmentRuns.add(p.runId)
-      this.retireAmendmentReviews(p)
-    }
-  }
-
-  /** Only an applied, journalled generation retires conflicting unanswered
-   * proposals. Staging in a live session alone spends no other author's review. */
-  private retireAmendmentReviews(accepted: AmendmentRequest) {
-    const state = this.store.readRun(accepted.slug)
-    if (!accepted.commit || this.amendmentReviews.get(accepted.id)?.status !== "succeeded"
-      || state?.runId !== accepted.runId || state.lock !== accepted.nextLock) return
-    for (const other of this.amendmentReviews.all()) {
-      if (other.id === accepted.id || other.slug !== accepted.slug || other.runId !== accepted.runId || other.lock !== accepted.lock
-        || !["pending", "interrupted"].includes(other.status)) continue
-      this.amendmentReviews.update(other.id, { status: "cancelled", result: `Generation accepted by ${accepted.id}; this unanswered proposal was superseded, not replayed.` })
-      this.store.ledger(accepted.slug, { type: "amendment-review-superseded", decisionId: other.id, acceptedDecisionId: accepted.id,
-        lock: accepted.lock, nextLock: accepted.nextLock, actionExecuted: false })
-      const forms = this.factsOf(other.sessionID).forms
-      // Plugin contexts can lack Core's form.cancel capability. Release
-      // only a sole nonce-bound obsolete review, never an unrelated form.
-      if (other.formID && forms.size === 1 && forms.has(other.formID))
-        void this.ctx.session.interrupt({ sessionID: other.sessionID, resume: true }).catch((error) => {
-          this.store.ledger(accepted.slug, { type: "amendment-review-release-failed", decisionId: other.id, error: String(error) })
-        })
-    }
-  }
-
-  private invalidateOldDecision(state: RunState, reason = "contract generation amended") {
-    const pending = this.pendingDecisions.get(state.sessionID)
-    this.pendingDecisions.delete(state.sessionID)
-    this.pendingFormDecisions.delete(state.sessionID)
-    if (pending) {
-      const request = this.decisions.get(pending.id)
-      if (request && ["pending", "interrupted"].includes(request.status)) this.decisions.update(request.id, { status: "cancelled", result: `Review invalidated: ${reason}.` })
-      this.store.ledger(state.slug, { type: "decision-invalidated", decision: pending.id, reason })
-      void this.rpc?.events.emit("decision.resolved", { sessionID: state.sessionID, kind: pending.kind, decisionId: pending.id, via: "amendment-invalidated" }).catch(() => {})
-    }
-  }
-
-  private async recoverAmendmentReviews() {
-    const api = (this.ctx.session as any).form
-    for (const p of this.amendmentReviews.all()) {
-      if (!["pending", "interrupted"].includes(p.status) || p.issuerPID !== process.pid && processAlive(p.issuerPID)) continue
-      if (reviewExpired(p)) {
-        this.amendmentReviews.update(p.id, { status: "expired", result: "Legacy timed review expired; the locked contract is unchanged." })
-        this.store.ledger(p.slug, { type: "amendment-review-expired", decisionId: p.id, actionExecuted: false })
-        await this.transcript(p.sessionID, `◎ Amendment review ${p.id} expired after reload; nothing applied. Request a fresh Composer review; no old approval will be replayed.`)
-        continue
-      }
-      if (p.formID && typeof api?.get === "function") {
-        try {
-          const form = await api.get({ sessionID: p.sessionID, formID: p.formID })
-          if (form.state?.status === "answered") { await this.resolveAmendment(p, form.state.answer); continue }
-          if (form.state?.status === "pending") { this.factsOf(p.sessionID).forms.add(p.formID); continue }
-          if (form.state?.status === "cancelled") this.amendmentReviews.interruptForm(p.id)
-        } catch { /* Core forms can disappear on reload; retain exact review. */ }
-      }
-      const next = this.amendmentReviews.reopenForm(p.id)
-      if (next) await this.presentAmendment(next)
     }
   }
 
