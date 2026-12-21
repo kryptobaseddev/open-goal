@@ -8381,7 +8381,8 @@ function cleoRollupReport(rollup) {
 // src/util/git.ts
 import { spawnSync } from "node:child_process";
 import { createHash as createHash2 } from "node:crypto";
-import { statSync as statSync2 } from "node:fs";
+import { existsSync as existsSync4, statSync as statSync2 } from "node:fs";
+import { join as join4 } from "node:path";
 
 // src/engine/store-root.ts
 import { existsSync as existsSync3, readFileSync as readFileSync3, readdirSync, realpathSync as realpathSync2, statSync } from "node:fs";
@@ -8583,6 +8584,12 @@ function fingerprint(cwd) {
   const head = git(cwd, ["rev-parse", "HEAD"]).out;
   return createHash2("sha256").update(head).update(treeState(cwd)).update(worktreeSignature(cwd)).digest("hex").slice(0, 20);
 }
+var worktreeBlob = (cwd, path) => {
+  if (path.startsWith("-") || !existsSync4(join4(cwd, path)))
+    return;
+  const r = git(cwd, ["hash-object", "--", path]);
+  return r.ok ? r.out.trim() || undefined : undefined;
+};
 function changedSince(cwd, base) {
   if (!isRepo(cwd))
     return [];
@@ -8623,8 +8630,8 @@ function globToRegExp(glob) {
 var matchesAny = (file, globs) => globs.some((g) => globToRegExp(g.replace(/^\.\//, "")).test(file));
 
 // src/engine/store.ts
-import { appendFileSync, closeSync as closeSync2, existsSync as existsSync4, fsyncSync as fsyncSync2, mkdirSync as mkdirSync2, openSync as openSync2, readFileSync as readFileSync4, readdirSync as readdirSync2, renameSync as renameSync2, unlinkSync, writeFileSync, writeSync as writeSync2 } from "node:fs";
-import { dirname as dirname2, join as join4 } from "node:path";
+import { appendFileSync, closeSync as closeSync2, existsSync as existsSync5, fsyncSync as fsyncSync2, mkdirSync as mkdirSync2, openSync as openSync2, readFileSync as readFileSync4, readdirSync as readdirSync2, renameSync as renameSync2, unlinkSync, writeFileSync, writeSync as writeSync2 } from "node:fs";
+import { dirname as dirname2, join as join5 } from "node:path";
 var runGeneration = (state) => ({
   revision: state.revision ?? 0,
   runId: state.runId,
@@ -8666,28 +8673,28 @@ class Store {
 `));
   }
   dir(slug) {
-    return join4(this.goalsDir, slug);
+    return join5(this.goalsDir, slug);
   }
   locate(slug, options = {}) {
     const base = options.archived ? this.archiveDir : this.goalsDir;
     const legacyBase = options.archived ? this.roots.legacy.archive : this.roots.legacy.goals;
-    const active = join4(base, slug);
+    const active = join5(base, slug);
     if (base === legacyBase)
       return active;
-    if (existsSync4(join4(active, "goal.yaml")) || existsSync4(join4(active, "run.json")))
+    if (existsSync5(join5(active, "goal.yaml")) || existsSync5(join5(active, "run.json")))
       return active;
-    const legacy = join4(legacyBase, slug);
-    if (existsSync4(join4(legacy, "goal.yaml")) || existsSync4(join4(legacy, "run.json")))
+    const legacy = join5(legacyBase, slug);
+    if (existsSync5(join5(legacy, "goal.yaml")) || existsSync5(join5(legacy, "run.json")))
       return legacy;
     return active;
   }
   contractPath(slug) {
-    return join4(this.locate(slug), "goal.yaml");
+    return join5(this.locate(slug), "goal.yaml");
   }
   folderSlugs(dir) {
-    if (!existsSync4(dir))
+    if (!existsSync5(dir))
       return [];
-    return readdirSync2(dir, { withFileTypes: true }).filter((d) => d.isDirectory() && existsSync4(join4(dir, d.name, "goal.yaml"))).map((d) => d.name);
+    return readdirSync2(dir, { withFileTypes: true }).filter((d) => d.isDirectory() && existsSync5(join5(dir, d.name, "goal.yaml"))).map((d) => d.name);
   }
   slugs() {
     return [...new Set([...this.folderSlugs(this.goalsDir), ...this.folderSlugs(this.roots.legacy.goals)])].sort();
@@ -8700,21 +8707,21 @@ class Store {
   }
   archive(slug) {
     const from = this.locate(slug);
-    const legacySource = from === join4(this.roots.legacy.goals, slug) && this.roots.legacy.goals !== this.goalsDir;
-    const to = legacySource ? join4(this.roots.legacy.archive, slug) : join4(this.archiveDir, slug);
+    const legacySource = from === join5(this.roots.legacy.goals, slug) && this.roots.legacy.goals !== this.goalsDir;
+    const to = legacySource ? join5(this.roots.legacy.archive, slug) : join5(this.archiveDir, slug);
     mkdirSync2(dirname2(to), { recursive: true });
     renameSync2(from, to);
   }
   readContract(slug, options = {}) {
-    const path = options.archived ? join4(this.archivedPath(slug), "goal.yaml") : this.contractPath(slug);
-    if (!existsSync4(path))
+    const path = options.archived ? join5(this.archivedPath(slug), "goal.yaml") : this.contractPath(slug);
+    if (!existsSync5(path))
       return;
     const text = readFileSync4(path, "utf8");
     return { ...parseContract(text, { slug }), text };
   }
   readRunRaw(slug, options = {}) {
-    const path = join4(options.archived ? this.archivedPath(slug) : this.locate(slug), "run.json");
-    if (!existsSync4(path))
+    const path = join5(options.archived ? this.archivedPath(slug) : this.locate(slug), "run.json");
+    if (!existsSync5(path))
       return;
     const text = readFileSync4(path, "utf8");
     return { text, duplicates: duplicateJsonKeys(text) };
@@ -8728,7 +8735,7 @@ class Store {
   keepCorruptRun(slug, text, at = Date.now()) {
     const dir = this.locate(slug);
     mkdirSync2(dir, { recursive: true });
-    const path = join4(dir, `run.json.corrupt-${at}.json`);
+    const path = join5(dir, `run.json.corrupt-${at}.json`);
     writeFileSync(path, text, { mode: 384 });
     return path;
   }
@@ -8749,7 +8756,7 @@ class Store {
     const writtenBy = { pid: process.pid, startedAt: this.writerStartedAt, sessionID: state.sessionID };
     const dir = this.locate(slug);
     mkdirSync2(dir, { recursive: true });
-    const path = join4(dir, "run.json");
+    const path = join5(dir, "run.json");
     const tmp = `${path}.${process.pid}.${now}.tmp`;
     const fd = openSync2(tmp, "w", 384);
     try {
@@ -8794,10 +8801,10 @@ class Store {
     return { written: false, journalled, reason, mine, disk };
   }
   writeContractSnapshot(slug, runId, lock, text) {
-    const dir = join4(this.locate(slug), "evidence", runId);
+    const dir = join5(this.locate(slug), "evidence", runId);
     mkdirSync2(dir, { recursive: true });
-    const path = join4(dir, `contract-${lock}.yaml`);
-    if (existsSync4(path))
+    const path = join5(dir, `contract-${lock}.yaml`);
+    if (existsSync5(path))
       return;
     this.writeAtomic(path, text);
   }
@@ -8846,9 +8853,9 @@ class Store {
   }
   restoreLocked(slug, runId, lock, discarded) {
     const locked = this.lockedSnapshot(slug, runId, lock);
-    const dir = join4(this.locate(slug), "evidence", runId);
+    const dir = join5(this.locate(slug), "evidence", runId);
     mkdirSync2(dir, { recursive: true });
-    const kept = join4(dir, `divergent-${discarded.lock}-${Date.now()}.yaml`);
+    const kept = join5(dir, `divergent-${discarded.lock}-${Date.now()}.yaml`);
     this.writeAtomic(kept, discarded.text);
     const current = this.readContract(slug);
     if (!current || current.lock !== discarded.lock)
@@ -8860,9 +8867,9 @@ class Store {
     return this.lockedSnapshot(slug, runId, lock);
   }
   lockedSnapshot(slug, runId, lock) {
-    const keyed = join4(this.locate(slug), "evidence", runId, `contract-${lock}.yaml`);
-    const first = join4(this.locate(slug), "evidence", runId, "contract.yaml");
-    const text = readFileSync4(existsSync4(keyed) ? keyed : first, "utf8");
+    const keyed = join5(this.locate(slug), "evidence", runId, `contract-${lock}.yaml`);
+    const first = join5(this.locate(slug), "evidence", runId, "contract.yaml");
+    const text = readFileSync4(existsSync5(keyed) ? keyed : first, "utf8");
     if (parseContract(text, { slug }).lock !== lock)
       throw new Error("Prior locked amendment snapshot is unavailable");
     return text;
@@ -8879,8 +8886,8 @@ class Store {
     renameSync2(tmp, path);
   }
   recent(slug, n) {
-    const path = join4(this.locate(slug), "ledger.jsonl");
-    if (!existsSync4(path))
+    const path = join5(this.locate(slug), "ledger.jsonl");
+    if (!existsSync5(path))
       return [];
     const lines = readFileSync4(path, "utf8").trimEnd().split(`
 `);
@@ -8895,12 +8902,12 @@ class Store {
   ledger(slug, event, options = {}) {
     const dir = options.archived ? this.archivedPath(slug) : this.locate(slug);
     mkdirSync2(dir, { recursive: true });
-    appendFileSync(join4(dir, "ledger.jsonl"), `${JSON.stringify({ t: Date.now(), ...event })}
+    appendFileSync(join5(dir, "ledger.jsonl"), `${JSON.stringify({ t: Date.now(), ...event })}
 `, { mode: 384 });
   }
   readLedger(slug, limit = 50) {
-    const path = join4(this.locate(slug), "ledger.jsonl");
-    if (!existsSync4(path))
+    const path = join5(this.locate(slug), "ledger.jsonl");
+    if (!existsSync5(path))
       return [];
     return readFileSync4(path, "utf8").split(`
 `).filter(Boolean).slice(-limit).flatMap((line) => {
@@ -8912,9 +8919,9 @@ class Store {
     });
   }
   evidence(slug, runId, name, data) {
-    const dir = join4(this.locate(slug), "evidence", runId);
+    const dir = join5(this.locate(slug), "evidence", runId);
     mkdirSync2(dir, { recursive: true });
-    const file = join4(dir, `${name}.json`);
+    const file = join5(dir, `${name}.json`);
     const fd = openSync2(file, "w", 384);
     try {
       writeSync2(fd, `${JSON.stringify(data, null, 2)}
@@ -8982,7 +8989,7 @@ function duplicateJsonKeys(text) {
 }
 
 // src/engine/tick.ts
-import { existsSync as existsSync5 } from "node:fs";
+import { existsSync as existsSync6 } from "node:fs";
 
 // src/contract/render.ts
 var pct = (used, limit) => `${Math.round(used / limit * 100)}%`;
@@ -9255,7 +9262,7 @@ async function tick(deps) {
     log.push(`the goal-store configuration cannot be resolved (${why(error)}); holding`);
     return { stdout: HOLD, log, harness };
   }
-  if (!existsSync5(storeRoots.goals) && !existsSync5(storeRoots.legacy.goals)) {
+  if (!existsSync6(storeRoots.goals) && !existsSync6(storeRoots.legacy.goals)) {
     log.push("no .opencode/goals or .cleo/goals directory; nothing to tick");
     return { stdout: "", log, harness };
   }
@@ -9385,7 +9392,7 @@ async function tick(deps) {
 }
 
 // src/verify/pipeline.ts
-import { existsSync as existsSync7, readFileSync as readFileSync6 } from "node:fs";
+import { existsSync as existsSync8, readFileSync as readFileSync6 } from "node:fs";
 
 // src/util/shell.ts
 import { spawn as spawn2 } from "node:child_process";
@@ -9428,10 +9435,10 @@ var tail = (text, lines = 12, chars = 1200) => {
 
 // src/verify/evidence.ts
 import { createHash as createHash3 } from "node:crypto";
-import { existsSync as existsSync6, readFileSync as readFileSync5 } from "node:fs";
-import { isAbsolute as isAbsolute3, join as join5, normalize as normalize2, relative as relative3 } from "node:path";
+import { existsSync as existsSync7, readFileSync as readFileSync5 } from "node:fs";
+import { isAbsolute as isAbsolute3, join as join6, normalize as normalize2, relative as relative3 } from "node:path";
 function inside3(root, path) {
-  const full = normalize2(isAbsolute3(path) ? path : join5(root, path));
+  const full = normalize2(isAbsolute3(path) ? path : join6(root, path));
   const rel = relative3(root, full);
   return rel && !rel.startsWith("..") && !isAbsolute3(rel) ? full : rel === "" ? full : undefined;
 }
@@ -9443,7 +9450,7 @@ function captureFileDigests(root, paths) {
     if (path in out)
       continue;
     const full = inside3(root, path);
-    if (!full || !existsSync6(full)) {
+    if (!full || !existsSync7(full)) {
       out[path] = UNREADABLE;
       continue;
     }
@@ -9504,13 +9511,13 @@ ${result.stderr}` : ""))}`, raw: runs };
       const path = inside3(root, check.path);
       if (!path)
         return { pass: false, detail: `${check.path} is outside the project` };
-      const exists = existsSync7(path);
+      const exists = existsSync8(path);
       const want = check.exists !== false;
       return { pass: exists === want, detail: `${check.path} ${exists ? "exists" : "does not exist"}` };
     }
     case "contains": {
       const path = inside3(root, check.path);
-      if (!path || !existsSync7(path))
+      if (!path || !existsSync8(path))
         return { pass: false, detail: `${check.path} not found` };
       const text = readFileSync6(path, "utf8");
       const ok = check.text ? text.includes(check.text) : new RegExp(check.regex, "m").test(text);
@@ -9573,7 +9580,7 @@ function checkQuotes(root, verdict) {
     return { ok: false, why: "verifier cited no evidence" };
   for (const item of verdict.evidence) {
     const path = inside3(root, item.path);
-    if (!path || !existsSync7(path))
+    if (!path || !existsSync8(path))
       return { ok: false, why: `cited file ${item.path} does not exist` };
     if (!item.quote || collapse(item.quote).length < 8)
       return { ok: false, why: `quote from ${item.path} is too short to check` };
@@ -9590,7 +9597,8 @@ async function verifyClaim(contract, state, deps) {
   if (lockOf(deps.contractText) !== state.lock)
     integrity.push("goal.yaml changed since the run started: the contract is sha256-locked for this run. The owner re-locks an amended contract with /goal amend confirm (audit-trailed, generation-bound) or aborts and starts fresh; a worker must never edit .opencode/goals/.");
   if (contract.protect.length) {
-    const touched = changedSince(root, state.base.commit).filter((f) => matchesAny(f, contract.protect));
+    const blessed = (f) => !!state.blessed?.some((b) => b.path === f && worktreeBlob(root, f) === b.blob);
+    const touched = changedSince(root, state.base.commit).filter((f) => matchesAny(f, contract.protect) && !blessed(f));
     if (touched.length)
       integrity.push(`protected paths were modified: ${touched.slice(0, 10).join(", ")}. Restore them; do not change the oracle to make it pass.`);
   }
@@ -9719,8 +9727,8 @@ async function verifyClaim(contract, state, deps) {
 
 // src/engine/store-migration.ts
 import { createHash as createHash4 } from "node:crypto";
-import { cpSync, existsSync as existsSync8, mkdirSync as mkdirSync3, readdirSync as readdirSync3, readFileSync as readFileSync7, rmSync, statSync as statSync3 } from "node:fs";
-import { dirname as dirname3, join as join6 } from "node:path";
+import { cpSync, existsSync as existsSync9, mkdirSync as mkdirSync3, readdirSync as readdirSync3, readFileSync as readFileSync7, rmSync, statSync as statSync3 } from "node:fs";
+import { dirname as dirname3, join as join7 } from "node:path";
 class StoreMigrationError extends Error {
 }
 var sha256 = (text) => createHash4("sha256").update(text).digest("hex");
@@ -9729,7 +9737,7 @@ function walkGoalDir(dir) {
   const symlinks = [];
   const visit = (abs, rel) => {
     for (const entry of readdirSync3(abs, { withFileTypes: true })) {
-      const childAbs = join6(abs, entry.name);
+      const childAbs = join7(abs, entry.name);
       const childRel = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isSymbolicLink()) {
         symlinks.push(childRel);
@@ -9774,12 +9782,12 @@ function planStoreMigration(store, target) {
     const slugs = archived ? store.archivedSlugs() : store.slugs();
     for (const slug of slugs) {
       const from = archived ? store.archivedPath(slug) : store.dir(slug);
-      const to = archived ? join6(target.archive, slug) : join6(target.goals, slug);
+      const to = archived ? join7(target.archive, slug) : join7(target.goals, slug);
       const walk = walkGoalDir(from);
       if (walk.symlinks.length)
         warnings.push(`${archived ? "archive" : "live"}:${slug} contains ${walk.symlinks.length} symlink(s) (${walk.symlinks.slice(0, 3).join(", ")}); the move must rename the folder rather than copy through them`);
       const run = archived ? store.readRun(slug, { archived: true }) : store.readRun(slug);
-      const hasRunFile = existsSync8(join6(from, "run.json"));
+      const hasRunFile = existsSync9(join7(from, "run.json"));
       const status = run?.status ?? (hasRunFile ? "unknown" : "draft");
       const entry = {
         slug,
@@ -9800,7 +9808,7 @@ function planStoreMigration(store, target) {
         entry.migratable = false;
         entry.reason = `run is ${run.status}; finish, stop or abort it before moving its history`;
       }
-      if (existsSync8(to)) {
+      if (existsSync9(to)) {
         const existing = walkGoalDir(to);
         entry.migratable = false;
         const reason = existing.digest === walk.digest ? "already present at the target with identical bytes; nothing to move" : "the target already holds this slug with different bytes";

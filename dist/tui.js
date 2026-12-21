@@ -51,7 +51,7 @@ var GoalRpc = {
         type: "object",
         properties: {
           sessionID: { type: "string", minLength: 1, maxLength: 256 },
-          action: { type: "string", enum: ["pause", "resume", "abort", "verify", "approve", "reject", "amend", "archive", "attach", "start", "start-next", "decompose", "rebase", "migrate"] },
+          action: { type: "string", enum: ["pause", "resume", "abort", "verify", "approve", "reject", "amend", "archive", "attach", "start", "start-next", "decompose", "rebase", "bless", "migrate"] },
           arg: { type: "string", maxLength: 2000 },
           decisionId: { type: "string", minLength: 1, maxLength: 256 }
         },

@@ -115,6 +115,12 @@ export type RunState = {
   /** T053: what the engine is doing right now — feeds the live activity tracer. */
   activity?: { kind: "turn" | "verifying" | "verifier-child" | "cooldown" | "waiting"; since: number; until?: number; detail?: string }
   flags: Array<{ criterion?: string; kind: string; reason: string; at: number }>
+  /**
+   * T193: owner-blessed protected paths. Each entry exempts one protected path
+   * from the integrity check only while its working copy equals the blob the
+   * owner blessed; any later edit is caught again. Optional and additive.
+   */
+  blessed?: Array<{ path: string; commit: string; blob: string; at: number }>
   amendments: Array<{ change: string; rationale: string; at: number; status: "proposed" | "accepted" | "rejected" }>
   handoff?: Handoff
   /** v0.8.0: peer availability announcements and the candidates they produced. */
@@ -185,7 +191,7 @@ export function setStatus(state: RunState, status: Status, reason?: string, now 
   return state
 }
 
-export type OwnerAction = "pause" | "resume" | "abort" | "verify" | "approve" | "reject" | "amend" | "archive" | "revert" | "rebase"
+export type OwnerAction = "pause" | "resume" | "abort" | "verify" | "approve" | "reject" | "amend" | "archive" | "revert" | "rebase" | "bless"
 
 /** Owner transitions; returns an error string when the action does not apply. */
 export function ownerCan(state: RunState, action: OwnerAction): string | undefined {
@@ -200,6 +206,7 @@ export function ownerCan(state: RunState, action: OwnerAction): string | undefin
       return isTerminal(state.status) ? `goal is ${state.status}` : undefined
     case "revert":
       return isTerminal(state.status) ? `goal is ${state.status}` : state.status === "verifying" ? "goal is verifying; wait for its verdict" : undefined
+    case "bless":
     case "rebase":
       // T183: the baseline is what verification measures from, so moving it
       // while the host is mid-verification would change the answer underneath
@@ -230,6 +237,10 @@ export function modelCan(state: RunState | undefined, action: ModelAction): stri
   if (!state) return "no goal is running in this session"
   if (isTerminal(state.status)) return `the goal is ${state.status}`
   if (state.status === "verifying" && action !== "progress") return "the host is verifying your last claim; end your turn"
+  // T193: a goal stopped for the owner's review still records progress notes.
+  // A note changes no status, criterion or flag, and refusing it left the goal
+  // store stale for days while work went on under owner steering.
+  if (action === "progress" && state.status === "needs_review") return undefined
   if (!["running", "waiting", "verifying"].includes(state.status)) return `the goal is ${state.status}; the owner must resume it`
   return undefined
 }

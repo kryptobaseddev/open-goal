@@ -97,6 +97,9 @@ export const M = {
     msg("goal.amended", "success", `Goal amended (generation ${generation}): ${summary}. The contract re-locked; the next turn renders the new text.`, [verify, status]),
   baselineRebased: (slug: string, from: string | undefined, to: string) =>
     msg("goal.baseline.rebased", "success", `Baseline of ${slug} rebased ${from ? `${from.slice(0, 12)} → ` : "to "}${to.slice(0, 12)}. Verification now measures from this commit: files changed before it (a merged oracle update, for example) are no longer counted, while anything changed after it still is. The contract, its lock and its protect list are unchanged.`, [status, verify]),
+  // T193: the owner blessed one protected path at one commit.
+  protectedBlessed: (slug: string, path: string, commit: string) =>
+    msg("goal.protected.blessed", "success", `Protected path ${path} of ${slug} blessed at ${commit.slice(0, 12)}. Verification accepts it while it holds exactly that commit's bytes; any later edit is caught again. The contract and its protect list are unchanged.`, [status, verify]),
   pausedAdmissionError: (reason: string) =>
     msg("goal.paused.admission", "error", `Goal paused: the host could not send the next turn (${reason}).`, [resume, abort], "error"),
   awaitingAnswer: (question: string) =>
