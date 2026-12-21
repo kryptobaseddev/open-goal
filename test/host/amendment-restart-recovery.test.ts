@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { chmodSync } from "node:fs"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
-import { goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { DEMO_GOAL, goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 // T232 — an owner-accepted amendment whose commit lands only after a host
@@ -76,6 +76,7 @@ test("an owner-accepted amendment committed during restart recovery resumes the 
     expect(receipt.status).toBe("executing")
     expect(receipt.commit.state.lock).toBe(request.nextLock)
     expect(receipt.commit.state.status).toBe("paused")
+    expect(receipt.commit.resumes).toBe(true) // the owner acceptance resumes the run
     expect((await run(host, SLUG)).lock).toBe(before.lock) // nothing committed yet
 
     // The restart lands after the receipt: recovery commits it, then resumes.
@@ -97,5 +98,123 @@ test("an owner-accepted amendment committed during restart recovery resumes the 
   } finally {
     chmodSync(goalDir, 0o755)
     await host.stop()
+  }
+}, 120000)
+
+// T232 negatives: an interrupted commit that does NOT itself resume the run (a
+// divergence adopt, an agent-policy edit, an owner /goal revert) is redone at
+// restart, and the paused run stays paused. An owner pause never auto-resumes.
+
+const sha = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex")
+const BASE = DEMO_GOAL.replace(`check: {kind: command, run: "grep -q 'status: ok' done.txt"}`, `check: {kind: command, run: "grep -q 'status: ok' done.txt", timeout: 30}`)
+const POLICY = `${BASE}autonomy: {amend: [timeout, recover]}\n`
+const TIMEOUT = POLICY.replace("timeout: 30}", "timeout: 90}")
+const DISK = BASE.replace("Demo file says ok", "Disk edit title")
+
+function policyWorker(state: { lock: string; yaml: string }) {
+  return script((_request, turn) => {
+    const form = turn.trigger.split("\n").find((line) => line.startsWith("GOAL_FORM_JSON:") || line.startsWith("GOAL_DECISION_JSON:"))
+    if (form && !turn.results) return { toolCalls: [{ name: "question", args: JSON.parse(form.slice(form.indexOf(":") + 1)) }] }
+    if (turn.trigger === "PROPOSE" && !turn.results)
+      return { toolCalls: [{ name: "goal_propose_amendment", args: { slug: "demo", expectedLock: state.lock, yaml: state.yaml, rationale: "agent change" } }] }
+    if (turn.trigger === "RECOVER" && !turn.results)
+      return { toolCalls: [{ name: "goal_recover_divergence", args: { slug: "demo", expectedLock: state.lock } }] }
+    if (["PROPOSE", "RECOVER"].includes(turn.trigger)) return { text: "Recorded." }
+    if (!turn.results) return { toolCalls: [{ name: "goal_wait", args: { seconds: 300, reason: "hold for restart scenario" } }] }
+    return { text: "Holding." }
+  })
+}
+
+async function launchDemo(goalYaml: string) {
+  const state = { lock: "", yaml: "" }
+  const host = await goalHost(policyWorker(state), { ".opencode/goals/demo/goal.yaml": goalYaml })
+  const owner = await newSession(host), agent = await newSession(host)
+  await host.client.session.command({ sessionID: owner, name: "goal", text: "start demo" } as never)
+  const initial = await waitStatus(host, ["waiting"], 20000)
+  state.lock = initial.lock
+  const reviews = async () => Object.values(JSON.parse(await host.readProject(".opencode/goals/.owner-amendments.json")).requests) as any[]
+  return { host, owner, agent, initial, state, reviews, dir: join(host.project, ".opencode/goals/demo") }
+}
+
+const ownerPause = async (host: Awaited<ReturnType<typeof goalHost>>, owner: string) => {
+  await host.client.session.command({ sessionID: owner, name: "goal", text: "pause demo" } as never)
+  return waitStatus(host, ["paused"], 15000)
+}
+
+/** Restart after an interrupted, non-resuming commit: the receipt is redone and
+ *  the run stays paused, with no restart resume. */
+async function expectStaysPausedAfterRestart(ctx: Awaited<ReturnType<typeof launchDemo>>, receiptId: string, nextLock: string) {
+  const { host, reviews } = ctx
+  const receipt = (await reviews()).find((r) => r.id === receiptId)
+  expect(receipt.status).toBe("executing")
+  expect(receipt.commit.state.lock).toBe(nextLock)
+  expect(receipt.commit.resumes).toBeUndefined()
+  const mark = Date.now()
+  await reload(host)
+  await until(async () => (await reviews()).find((r) => r.id === receiptId && r.status === "succeeded"), 20000)
+  const after = await until(async () => { const r = await run(host); return r.lock === nextLock ? r : undefined }, 20000)
+  await Bun.sleep(1500) // let the deferred restart resume run, if it (wrongly) would
+  expect((await run(host)).status).toBe("paused")
+  expect(after.runId).toBe(ctx.initial.runId)
+  const since = (await ledger(host)).filter((e) => (e.t as number) >= mark)
+  expect(since.filter((e) => e.type === "recovered" && e.status === "resumed")).toHaveLength(0)
+  expect(since.filter((e) => e.type === "restart-resume" || e.type === "admit")).toHaveLength(0)
+  expect((await reviews()).find((r) => r.id === receiptId).result).toBe("Recovered the accepted amendment; the goal keeps its recorded status.")
+}
+
+test("an interrupted owner divergence adopt stays paused after the restart", async () => {
+  const ctx = await launchDemo(BASE)
+  try {
+    await Bun.write(join(ctx.dir, "goal.yaml"), DISK)
+    await ctx.host.client.session.prompt({ sessionID: ctx.agent, text: "RECOVER" } as never)
+    const form = await until(async () => (await ctx.host.client.session.form.list({ sessionID: ctx.agent })).find((f) => JSON.stringify(f).includes("Adopt disk version")), 15000)
+    const request = await until(async () => (await ctx.reviews()).find((r) => r.recovery && r.status === "pending"), 10000)
+    chmodSync(ctx.dir, 0o555) // the adopt's run.json write cannot land
+    const field: any = form.fields[0]
+    await ctx.host.client.session.form.reply({ sessionID: ctx.agent, formID: form.id, answer: { [field.key]: field.options.find((o: any) => o.label === "Adopt disk version").value } })
+    await until(async () => (await ledger(ctx.host)).find((e) => e.type === "amendment-commit-interrupted" && e.decisionId === request.id), 15000)
+    chmodSync(ctx.dir, 0o755)
+    await expectStaysPausedAfterRestart(ctx, request.id, sha(DISK))
+  } finally {
+    chmodSync(ctx.dir, 0o755)
+    await ctx.host.stop()
+  }
+}, 120000)
+
+test("an interrupted agent-policy edit of an owner-paused run stays paused after the restart", async () => {
+  const ctx = await launchDemo(POLICY)
+  try {
+    await ownerPause(ctx.host, ctx.owner)
+    ctx.state.yaml = TIMEOUT
+    chmodSync(ctx.dir, 0o555)
+    await ctx.host.client.session.prompt({ sessionID: ctx.agent, text: "PROPOSE" } as never)
+    const interrupted = await until(async () => (await ledger(ctx.host)).find((e) => e.type === "amendment-commit-interrupted"), 15000)
+    chmodSync(ctx.dir, 0o755)
+    const request = (await ctx.reviews()).find((r) => r.id === interrupted.decisionId)
+    expect(request.appliedBy).toBe("agent-policy")
+    expect(request.commit.state.status).toBe("paused")
+    await expectStaysPausedAfterRestart(ctx, request.id, sha(TIMEOUT))
+  } finally {
+    chmodSync(ctx.dir, 0o755)
+    await ctx.host.stop()
+  }
+}, 120000)
+
+test("an interrupted owner /goal revert of a paused run stays paused after the restart", async () => {
+  const ctx = await launchDemo(POLICY)
+  try {
+    ctx.state.yaml = TIMEOUT
+    await ctx.host.client.session.prompt({ sessionID: ctx.agent, text: "PROPOSE" } as never)
+    await until(async () => (await run(ctx.host)).lock === sha(TIMEOUT), 15000)
+    await ownerPause(ctx.host, ctx.owner)
+    chmodSync(ctx.dir, 0o555)
+    await ctx.host.client.session.command({ sessionID: ctx.owner, name: "goal", text: "revert demo" } as never).catch(() => {})
+    const request = await until(async () => (await ctx.reviews()).find((r) => r.appliedBy === "owner-revert" && r.status === "executing" && r.commit), 15000)
+    chmodSync(ctx.dir, 0o755)
+    expect(request.commit.state.status).toBe("paused")
+    await expectStaysPausedAfterRestart(ctx, request.id, ctx.initial.lock)
+  } finally {
+    chmodSync(ctx.dir, 0o755)
+    await ctx.host.stop()
   }
 }, 120000)

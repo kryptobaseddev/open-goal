@@ -1736,7 +1736,7 @@ export class GoalApp {
       const stopped = structuredClone(state)
       setStatus(stopped, "paused", "owner accepted amendment; resume when ready")
       const result = amendedState(stopped, prior, next.contract, request.nextLock, `owner accepted decision ${request.id}`, acceptedAt)
-      const approved = this.amendmentReviews.writeAhead(request.id, { state: result, acceptedAt })
+      const approved = this.amendmentReviews.writeAhead(request.id, { state: result, acceptedAt, resumes: true })
       try {
         const applied = this.store.commitAmendment(approved)
         Object.assign(state, applied)
@@ -1770,8 +1770,11 @@ export class GoalApp {
       // Conflicting third-generation bytes fail setup rather than admitting
       // a worker with an inconsistent approved contract/state pair.
       this.store.commitAmendment(p)
-      this.amendmentReviews.update(p.id, { status: "succeeded", result: "Recovered owner-accepted amendment; the goal resumes." })
-      this.recoveredAmendmentRuns.add(p.runId)
+      // T232: only a commit that itself resumes the run (an owner acceptance)
+      // resumes it after the restart; any other receipt keeps the run as is.
+      const resumes = p.commit.resumes === true
+      this.amendmentReviews.update(p.id, { status: "succeeded", result: resumes ? "Recovered owner-accepted amendment; the goal resumes." : "Recovered the accepted amendment; the goal keeps its recorded status." })
+      if (resumes) this.recoveredAmendmentRuns.add(p.runId)
       this.retireAmendmentReviews(p)
     }
   }

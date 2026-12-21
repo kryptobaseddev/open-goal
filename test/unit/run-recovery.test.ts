@@ -196,15 +196,64 @@ describe("recoverRuns", () => {
     expect(host.runs.get("ses_a")?.status).toBe("paused")
   })
 
-  test("a recovered amendment run whose disk contract is not its lock stays paused", () => {
+  test("a recovered amendment run whose disk contract is not its lock stays paused and says why", () => {
     const { store, host, goal, runJson, ledger } = fixture()
     const state = goal("alpha", { status: "paused", diskYaml: YAML("alpha").replace("pin the run reads", "a changed intent") })
     runJson("alpha", JSON.stringify(state))
     host.recoveredAmendmentRuns.add("run_1")
     recoverRuns(host)
+    const [event, ...rest] = ledger("alpha")
+    expect(rest).toEqual([])
+    expect(event).toMatchObject({ type: "recovered", status: "paused", code: "diverged" })
+    expect(host.pendingResumes).toEqual([])
+    expect(store.readRun("alpha")).toMatchObject({ status: "paused", revision: 1, reason: expect.stringContaining("host restarted; the contract on disk") })
+  })
+
+  test("a recovered amendment run whose contract is missing stays paused and says why", () => {
+    const { store, host, goal, runJson, ledger } = fixture()
+    runJson("alpha", JSON.stringify(goal("alpha", { status: "paused" })))
+    host.store = Object.assign(Object.create(store), { readContract: () => { throw new Error("unreadable goal.yaml") } })
+    host.recoveredAmendmentRuns.add("run_1")
+    recoverRuns(host)
+    expect(ledger("alpha")).toEqual([{ type: "recovered", status: "paused", code: "contract-missing", reason: "the locked contract could not be read from disk; resume would run against unknown bytes" }])
+    expect(host.pendingResumes).toEqual([])
+  })
+
+  test("a recovered amendment run stays paused while another review for it is still executing", () => {
+    const { host, goal, runJson, ledger } = fixture([{ slug: "alpha", runId: "run_1", status: "executing" }])
+    runJson("alpha", JSON.stringify(goal("alpha", { status: "paused" })))
+    host.recoveredAmendmentRuns.add("run_1")
+    recoverRuns(host)
+    expect(ledger("alpha")).toEqual([{ type: "recovered", status: "paused", code: "interrupted-write", reason: "a write was interrupted when the host stopped; the accepted generation is uncertain" }])
+    expect(host.pendingResumes).toEqual([])
+    expect(host.runs.get("ses_a")?.status).toBe("paused")
+  })
+
+  test("a refused run write announces nothing and queues no resume (T233 order)", () => {
+    const { store, host, goal, runJson, ledger } = fixture()
+    runJson("alpha", JSON.stringify(goal("alpha")))
+    const writes: string[] = []
+    host.store = Object.assign(Object.create(store), {
+      writeRun: (state: RunState) => { writes.push(state.status); return { written: false } as any },
+    })
+    recoverRuns(host)
+    expect(writes).toEqual(["running"])
     expect(ledger("alpha")).toEqual([])
     expect(host.pendingResumes).toEqual([])
-    expect(store.readRun("alpha")).toMatchObject({ status: "paused", revision: 0 })
+    expect(host.runs.get("ses_a")).toMatchObject({ status: "running", revision: 0 }) // the disk truth, re-read
+  })
+
+  test("a resume is written before it is announced", () => {
+    const { store, host, goal, runJson } = fixture()
+    runJson("alpha", JSON.stringify(goal("alpha")))
+    const order: string[] = []
+    host.store = Object.assign(Object.create(store), {
+      writeRun: (state: RunState) => { order.push("write"); return store.writeRun(state) },
+      ledger: (slug: string, event: any) => { order.push(`ledger:${event.type}`); return store.ledger(slug, event) },
+    })
+    recoverRuns(host)
+    expect(order).toEqual(["write", "ledger:recovered"])
+    expect(host.pendingResumes).toHaveLength(1)
   })
 
   test("a terminal run is mirrored without a decision or a write", () => {
