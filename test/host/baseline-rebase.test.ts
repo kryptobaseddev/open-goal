@@ -118,20 +118,16 @@ describe("baseline rebase (T183)", () => {
       expect((await run(host, "rebase-demo")).base.commit).toBe(baseA)
       expect(await host.readProject(".opencode/goals/rebase-demo/goal.yaml")).toBe(contractBefore)
 
-      // 4b. T207: typed in the goal's own worker session the rebase is refused
-      //     the same way (separation of duties), and journaled.
+      // 5. The owner rebases to the named commit: run.base.commit moves, one
+      //    receipt names the old and new commits and the owner.
       await host.client.session.command({ sessionID, name: "goal", text: `rebase ${headB}` } as any)
-      await until(async () => (await ledger(host, "rebase-demo")).find((e) => e.type === "lineage-refused" && e.source === "command" && e.authority === "guardrail" && e.actorSessionID === sessionID), 30000)
-      expect(await receipts()).toHaveLength(0)
-
-      // 5. The owner rebases to the named commit from a session outside the
-      //    goal's lineage: run.base.commit moves, one receipt names the old and
-      //    new commits and the owner.
-      const owner = await newSession(host)
-      await host.client.session.command({ sessionID: owner, name: "goal", text: `rebase ${headB}` } as any)
       const receipt = await until(async () => (await receipts())[0], 30000)
       expect(receipt).toMatchObject({ type: "baseline-rebase", by: "owner", from: baseA, to: headB, requested: headB, status: expect.stringMatching(/waiting|running/) })
       expect((await run(host, "rebase-demo")).base.commit).toBe(headB)
+      // T207: the worker's tool call was refused; the owner's typed command in
+      // that same session stays allowed and is audited as worker-session-typed.
+      expect((await ledger(host, "rebase-demo")).find((e) => e.type === "lineage-refused")).toMatchObject({ action: "rebase", standing: "worker", source: "tool", authority: "guardrail" })
+      expect(await until(async () => (await ledger(host, "rebase-demo")).find((e) => e.type === "authority-act"), 15000)).toMatchObject({ action: "rebase", standing: "worker-session-typed", source: "command", authority: "guardrail", actorSessionID: sessionID, ok: true })
 
       // 6. The same claim no longer reports INTEGRITY for the merged change —
       //    it still fails C2, so the run stays live.

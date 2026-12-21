@@ -106,24 +106,18 @@ describe("owner blessing and flagged progress (T193)", () => {
 
       step = "3"
       // 3. Only a protected path can be blessed, and the attempt changes nothing.
-      //    T207: the owner acts from a session outside the goal's lineage.
-      const owner = await newSession(host)
-      await host.client.session.command({ sessionID: owner, name: "goal", text: "bless done.txt" } as any)
+      await host.client.session.command({ sessionID, name: "goal", text: "bless done.txt" } as any)
       const receipts = async () => (await ledger(host, "bless-demo")).filter((e) => e.type === "protected-bless")
       expect(await receipts()).toHaveLength(0)
 
       step = "4"
-      // 4a. T207: typed in the goal's own worker session, the bless is refused
-      //     (separation of duties) and journaled; nothing is blessed.
-      await host.client.session.command({ sessionID, name: "goal", text: `bless oracle.txt ${blessed}` } as any)
-      await until(async () => (await ledger(host, "bless-demo")).find((e) => e.type === "lineage-refused" && e.action === "bless" && e.standing === "worker"), 30000)
-      expect(await receipts()).toHaveLength(0)
-
       // 4. The owner blesses oracle.txt at the commit; one receipt names it.
-      await host.client.session.command({ sessionID: owner, name: "goal", text: `bless oracle.txt ${blessed}` } as any)
+      await host.client.session.command({ sessionID, name: "goal", text: `bless oracle.txt ${blessed}` } as any)
       const receipt = await until(async () => (await receipts())[0], 30000)
       expect(receipt).toMatchObject({ type: "protected-bless", by: "owner", path: "oracle.txt", commit: blessed, runId: started.runId, lock: started.lock })
       expect((await run(host, "bless-demo")).blessed).toEqual([expect.objectContaining({ path: "oracle.txt", commit: blessed })])
+      // T207: the owner's typed bless in the goal's own session stays allowed, audited.
+      expect(await until(async () => (await ledger(host, "bless-demo")).find((e) => e.type === "authority-act" && e.action === "bless" && e.ok === true), 15000)).toMatchObject({ standing: "worker-session-typed", source: "command", authority: "guardrail", actorSessionID: sessionID })
 
       step = "5"
       // 5. After the owner resumes, the claim no longer reports the blessed path.

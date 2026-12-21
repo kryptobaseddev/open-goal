@@ -3810,15 +3810,18 @@ export class GoalApp {
       if (["resume", "verify", "amend", "approve", "reject"].includes(action) && this.amendmentReviews.all().some((p) => p.slug === state!.slug && ["pending", "interrupted"].includes(p.status)))
         return { ok: false, message: "This goal has an unresolved staged amendment. Resolve that exact review in Composer chat with goal_resolve_amendment before resuming or verifying; there is no sidebar Accept." }
       const contract = this.contractOf(state)
-      // T207: separation of duties. The worker (and anything it spawned) never
-      // judges its own goal; the lineage above it signs off kind:human
-      // criteria only and never accepts a protected change. A native decision
-      // the host bound and reserved keeps its own consent path.
+      // T207: separation of duties for agent surfaces. A tool or RPC act from
+      // the worker (or anything it spawned) never judges its own goal; the
+      // lineage above it signs off kind:human criteria only and never accepts
+      // a protected change. A typed /goal command (the composer; the worker
+      // model only has tools) and a native decision the host bound and
+      // reserved keep the shipped owner flow, audited.
       const run = state
+      const typed = act.source === "command"
       const standing = isSensitive(action) || act.source === "tool" ? await this.standingIn(run, sessionID) : "outside"
       const verdictId = (arg ?? "").trim().split(/\s+/)[0]?.toUpperCase()
       const unknownCriterion = (action === "approve" || action === "reject") && !contract?.criteria.some((c) => c.id === verdictId)
-      if (isSensitive(action) && !act.decided && !unknownCriterion) {
+      if (isSensitive(action) && !act.decided && !typed && !unknownCriterion) {
         const refusal = standing === "unknown"
           ? `Refused: the acting session's ancestry could not be read, so its standing toward goal "${run.slug}" is unknown. Act from a session the host can read. Nothing changed.`
           : actRefusal(this.actFacts(run, contract, action, arg, standing))
@@ -3827,8 +3830,13 @@ export class GoalApp {
           return { ok: false, message: refusal }
         }
       }
-      const parentAct = (ok?: boolean) => standing === "parent" && this.store.ledger(run.slug, { type: "parent-act", action, actorSessionID: sessionID, ...(act.agent ? { agent: act.agent } : {}),
-        source: act.source ?? "rpc", authority: "guardrail", parentOf: run.sessionID, runId: run.runId, lock: run.lock, ...(arg ? { arg } : {}), ...(ok === undefined ? {} : { ok }) })
+      const workerTyped = typed && isSensitive(action) && (standing === "worker" || standing === "descendant")
+      const parentAct = (ok?: boolean) => {
+        const base = { action, actorSessionID: sessionID, ...(act.agent ? { agent: act.agent } : {}), source: act.source ?? "rpc", authority: "guardrail",
+          runId: run.runId, lock: run.lock, ...(arg ? { arg } : {}), ...(ok === undefined ? {} : { ok }) }
+        if (standing === "parent" || standing === "ancestor") this.store.ledger(run.slug, { type: "parent-act", ...base, standing, parentOf: run.sessionID })
+        else if (workerTyped) this.store.ledger(run.slug, { type: "authority-act", ...base, standing: "worker-session-typed" })
+      }
       // An archive moves the folder, so its receipt is written before the move.
       if (action === "archive") parentAct()
       const result = await (async (state: RunState): Promise<{ ok: boolean; message: string }> => {
@@ -4586,15 +4594,16 @@ export class GoalApp {
       }
       const state = selected ? this.runOf(selected.slug, selected.runId) : this.stateFor(sessionID)
       if (!state) return { ok: false, message: "The selected run is unavailable; no other goal was used as a fallback." }
-      // T183/T207: a tool call may rebase, bless, approve or reject only as the
-      // goal's host-recorded parent session. A worker could otherwise launder
-      // its own claim (rebase after an INTEGRITY failure, approve its own work).
+      // T183/T207: a tool call may rebase, bless, approve or reject only from
+      // the goal's host-recorded parent or a lead above it. A worker could
+      // otherwise launder its own claim (rebase after an INTEGRITY failure,
+      // approve its own work).
       const standing = forceReview && isParentAct(action) ? await this.standingIn(state, sessionID) : "outside"
-      const asParent = forceReview && standing === "parent"
+      const asParent = forceReview && (standing === "parent" || standing === "ancestor")
       if (forceReview && isSensitive(action) && !asParent) {
         const refusal = standing === "worker" || standing === "descendant" ? actRefusal({ action, standing, slug: state.slug, ...(parentOf(state) ? { parent: parentOf(state) } : {}) }) : undefined
         this.store.ledger(state.slug, { type: "lineage-refused", action, actorSessionID: sessionID, ...(extra.agent ? { agent: extra.agent } : {}), standing, source: "tool", authority: "guardrail", runId: state.runId, lock: state.lock })
-        return { ok: false, actionExecuted: false, message: refusal ?? `A ${action} through goal_manage is reserved to the goal's recorded parent session (the session that launched it fresh); this session is not it. The owner runs /goal ${action} … ${state.slug} from a session outside the goal's lineage. Nothing changed.` }
+        return { ok: false, actionExecuted: false, message: refusal ?? `A ${action} through goal_manage is reserved to the goal's recorded parent session (the session that launched it fresh) or a lead above it; this session is neither. The owner runs /goal ${action} … ${state.slug} from a session outside the goal's lineage. Nothing changed.` }
       }
       const unavailable = action === "attach" ? !selected.attachable ? "Only a stopped live goal can attach." : undefined : ownerCan(state, action)
       if (unavailable) return { ok: false, message: unavailable }
@@ -4622,12 +4631,12 @@ export class GoalApp {
             : `Resolve amendment ${amendment.id} in its authoring session ${amendment.sessionID} before ${action}. If that session is unavailable, stage the validated diff in a live session for a NEW owner review; no old approval transfers. No ${action} question was offered.` }
         }
       }
-      // T207: the recorded parent executes directly, with no human: the same
-      // owner transition, journaled as a parent-act with the acting session.
+      // T207: the recorded parent (or a lead above it) executes directly, with
+      // no human: the same owner transition, journaled as a parent-act.
       if (asParent) {
         const argument = action === "rebase" ? commit : action === "bless" || action === "approve" || action === "reject" ? extra.arg : undefined
         const result = await this.ownerActLocked(sessionID, action, argument, undefined, selected, { source: "tool", ...(extra.agent ? { agent: extra.agent } : {}) })
-        this.store.ledger(selected.slug, { type: "manager-action", actorSessionID: sessionID, targetRunId: selected.runId, action, ok: result.ok, message: result.message, as: "parent" })
+        this.store.ledger(selected.slug, { type: "manager-action", actorSessionID: sessionID, targetRunId: selected.runId, action, ok: result.ok, message: result.message, as: standing })
         return result
       }
       if (forceReview && action === "resume" && state.sessionID === sessionID) {
@@ -4859,7 +4868,7 @@ export class GoalApp {
     }
 
     const tools = [
-      tool("manage", "Request a supported lifecycle operation on the EXACT selected project goal. Use goal_inventory for target key/runId/lock/sessionID (it lists live goals by default; pass terminal:true to see terminal and archived goals, e.g. to archive or inspect one). A current, explicit owner resume/continue message can authorize one resume of that same session/run/lock; the host reads and consumes the original message, never worker-supplied consent. Otherwise a native owner decision is prepared. The goal's recorded PARENT session (the session that launched it fresh) executes pause/resume/verify/rebase/bless/approve/reject directly, journaled as a parent-act: approve/reject apply only to kind:human criteria, and a bless (or a rebase whose range touches protected paths) is refused to every session in the goal's lineage, the parent included: only the owner's session or a lead outside the lineage accepts a protected change. The goal's own worker, and any session spawned below it, is refused rebase/bless/approve/reject on that goal. Cannot waive host or verifier checks.", { properties: { action: { type: "string", enum: ["pause", "resume", "verify", "attach", "abort", "archive", "rebase", "bless", "approve", "reject"] }, target: GoalRpc.methods.manage.input.properties.target, commit: { type: "string", maxLength: 200, description: "rebase only: the commit the run's baseline moves to (default HEAD)" }, arg: { type: "string", maxLength: 2000, description: "bless: '<protected path> [commit]'; approve/reject: '<C#> [reason]'" } }, required: ["action", "target"] }, async (args, context) => {
+      tool("manage", "Request a supported lifecycle operation on the EXACT selected project goal. Use goal_inventory for target key/runId/lock/sessionID (it lists live goals by default; pass terminal:true to see terminal and archived goals, e.g. to archive or inspect one). A current, explicit owner resume/continue message can authorize one resume of that same session/run/lock; the host reads and consumes the original message, never worker-supplied consent. Otherwise a native owner decision is prepared. The goal's recorded PARENT session (the session that launched it fresh), or a lead above it, executes pause/resume/verify/abort/archive/rebase/bless/approve/reject directly, journaled as a parent-act: approve/reject apply only to kind:human criteria, and a bless (or a rebase whose range touches protected paths) is refused to every session in the goal's lineage, the parent included: only the owner's session or a lead outside the lineage accepts a protected change. A tool call from the goal's own worker, or any session spawned below it, is refused rebase/bless/approve/reject on that goal. Cannot waive host or verifier checks.", { properties: { action: { type: "string", enum: ["pause", "resume", "verify", "attach", "abort", "archive", "rebase", "bless", "approve", "reject"] }, target: GoalRpc.methods.manage.input.properties.target, commit: { type: "string", maxLength: 200, description: "rebase only: the commit the run's baseline moves to (default HEAD)" }, arg: { type: "string", maxLength: 2000, description: "bless: '<protected path> [commit]'; approve/reject: '<C#> [reason]'" } }, required: ["action", "target"] }, async (args, context) => {
         // After reload this instance may have missed execution.started. A
         // model tool call proves the turn is still busy; resume must not
         // enqueue a competing kickoff alongside this owner-approved work.
@@ -4909,7 +4918,7 @@ export class GoalApp {
         if (!state) return "No goal is running in this session."
         const view = this.view(state) ?? { status: state.status }
         // T207: the most recent authority acts (parent acts and guardrail refusals).
-        const authorityActs = this.store.recent(state.slug, 1000).filter((e) => e.type === "parent-act" || e.type === "lineage-refused").slice(-5)
+        const authorityActs = this.store.recent(state.slug, 1000).filter((e) => e.type === "parent-act" || e.type === "lineage-refused" || e.type === "authority-act").slice(-5)
         return authorityActs.length ? { ...view, authorityActs } : view
       }),
       tool(

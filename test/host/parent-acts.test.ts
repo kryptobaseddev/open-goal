@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { GoalRpc } from "../../src/rpc"
 import { goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
@@ -74,17 +75,24 @@ describe("parent acts (T207)", () => {
       expect(started.parentSessionID).toBe(lead)
       expect(await find(host, "child", (e) => e.type === "start")).toMatchObject({ parentSessionID: lead, sessionID: workerSession })
       const target = () => ({ key: `live:child:${started.runId}`, lock: started.lock, runId: started.runId, sessionID: workerSession })
-      const act = async (sessionID: string, action: string, arg?: string) => {
-        Object.assign(io, { target: target(), action, arg })
+      const act = async (sessionID: string, action: string, arg?: string, to: Record<string, unknown> = target()) => {
+        Object.assign(io, { target: to, action, arg })
         await prompt(host, sessionID, `ACT_NOW ${action} ${arg ?? ""}`)
       }
 
-      // AC2 — the worker is refused, by tool and typed, and nothing changes.
+      // AC2 — the worker's tool call and an RPC call carrying the worker's
+      // session are refused, and nothing changes.
       await act(workerSession, "approve", "C1")
       expect(await find(host, "child", (e) => e.type === "lineage-refused" && e.source === "tool" && e.actorSessionID === workerSession && e.action === "approve")).toMatchObject({ standing: "worker" })
-      await command(host, workerSession, "reject C1 the worker judging itself")
-      expect(await find(host, "child", (e) => e.type === "lineage-refused" && e.source === "command" && e.action === "reject")).toMatchObject({ standing: "worker", actorSessionID: workerSession })
+      const rpc = (host.client as any).rpc(GoalRpc)
+      expect((await rpc.act({ sessionID: workerSession, action: "reject", arg: "C1 the worker judging itself" })).ok).toBe(false)
+      expect(await find(host, "child", (e) => e.type === "lineage-refused" && e.source === "rpc" && e.action === "reject")).toMatchObject({ standing: "worker", actorSessionID: workerSession })
       expect((await run(host, "child")).criteria.C1.status).not.toBe("pass")
+      // The owner's typed /goal in the goal's own session (the composer; the
+      // worker model has only tools) stays allowed, audited.
+      await command(host, workerSession, "reject C1 the owner wants a better plan")
+      expect(await find(host, "child", (e) => e.type === "authority-act" && e.action === "reject")).toMatchObject({ standing: "worker-session-typed", source: "command", authority: "guardrail", actorSessionID: workerSession, ok: true })
+      expect((await run(host, "child")).criteria.C1).toMatchObject({ status: "fail", by: "human" })
 
       // AC3 — the lead cannot decide a host-checked criterion.
       await act(lead, "approve", "C2")
@@ -95,7 +103,7 @@ describe("parent acts (T207)", () => {
       await act(lead, "approve", "C1")
       const signed = await find(host, "child", (e) => e.type === "parent-act" && e.action === "approve" && e.ok === true)
       expect(signed.agent).toBe("build")
-      expect(signed).toMatchObject({ actorSessionID: lead, parentOf: workerSession, source: "tool", authority: "guardrail", runId: started.runId, arg: "C1" })
+      expect(signed).toMatchObject({ actorSessionID: lead, standing: "parent", parentOf: workerSession, source: "tool", authority: "guardrail", runId: started.runId, arg: "C1" })
       expect(await find(host, "child", (e) => e.type === "approve")).toMatchObject({ criterion: "C1", actorSessionID: lead })
       expect((await run(host, "child")).criteria.C1).toMatchObject({ status: "pass", by: "human" })
       expect((await run(host, "child")).criteria.C2.status).not.toBe("pass")
@@ -127,6 +135,15 @@ describe("parent acts (T207)", () => {
       await act(spawned, "approve", "C1")
       expect(await find(host, "child", (e) => e.type === "lineage-refused" && e.actorSessionID === spawned)).toMatchObject({ standing: "descendant", action: "approve", source: "tool", authority: "guardrail" })
       expect((await ledger(host, "child")).filter((e) => e.type === "protected-bless")).toHaveLength(1)
+
+      // Q2 — a lead above the parent executes directly too, abort included,
+      // audited as a parent-act with standing "ancestor".
+      const grandTarget = { key: `live:grand:${grand.runId}`, lock: grand.lock, runId: grand.runId, sessionID: spawned }
+      await act(lead, "pause", undefined, grandTarget)
+      expect(await find(host, "grand", (e) => e.type === "parent-act" && e.action === "pause")).toMatchObject({ standing: "ancestor", actorSessionID: lead, parentOf: spawned, ok: true })
+      await act(lead, "abort", undefined, grandTarget)
+      expect(await find(host, "grand", (e) => e.type === "parent-act" && e.action === "abort")).toMatchObject({ standing: "ancestor", ok: true })
+      expect((await run(host, "grand")).status).toBe("aborted")
     } finally {
       await host.stop()
     }

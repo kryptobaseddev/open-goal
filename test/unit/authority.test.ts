@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { actRefusal, goalLineage, parentOf, standingOf, workerSessions, type Standing } from "../../src/engine/authority"
+import { actRefusal, goalLineage, isParentAct, parentOf, standingOf, workerSessions, type Standing } from "../../src/engine/authority"
 import type { RunState } from "../../src/engine/state"
 
 // T207 — separation of duties. Each owner rule is pinned here; the wiring on a
@@ -98,7 +98,14 @@ describe("rule 3: kind:human sign-off belongs to the parent side, never the work
   })
 })
 
-describe("rule 4: one answer whichever surface asks", () => {
+describe("Q2: the parent and leads above it execute lifecycle acts directly", () => {
+  test("abort and archive are parent acts; attach is not", () => {
+    for (const a of ["pause", "resume", "verify", "abort", "archive", "rebase", "bless", "approve", "reject"]) expect(isParentAct(a)).toBe(true)
+    expect(isParentAct("attach")).toBe(false)
+  })
+})
+
+describe("rule 4: the facts decide for every tool and RPC act (typed composer commands stay the owner's, see the host tests)", () => {
   test("the refusal depends only on the facts, so typed, RPC and tool calls agree", () => {
     const facts = { action: "bless", standing: "worker" as const, slug: "g2", parent: "W1", protectedChange: true }
     expect(actRefusal(facts)).toBe(actRefusal({ ...facts }))

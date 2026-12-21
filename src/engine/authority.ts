@@ -5,7 +5,9 @@
 // of duties plus the independent verifier, never from proving a human:
 //
 //   - the WORKER of a goal (every session that has run it) and anything it
-//     spawned may never bless, approve, reject or rebase that goal;
+//     spawned may never bless, approve, reject or rebase that goal by tool or
+//     RPC (a typed /goal command in its session is the owner's composer: the
+//     worker model only has tools, so that shipped flow stays, audited);
 //   - the goal's LINEAGE (its worker, the host-recorded parent chain above it
 //     and every goal spawned below it) may sign off a kind:human criterion only
 //     from the parent side, and never makes a protected change (bless, or a
@@ -22,8 +24,8 @@ import type { RunState } from "./state"
 
 /** The acts that judge work: refused to the worker, restricted for lineage. */
 export const SENSITIVE_ACTS = ["bless", "approve", "reject", "rebase"] as const
-/** What the recorded parent may execute directly through goal_manage. */
-export const PARENT_ACTS = ["pause", "resume", "verify", "rebase", "bless", "approve", "reject"] as const
+/** What the recorded parent, or a lead above it, executes directly through goal_manage. */
+export const PARENT_ACTS = ["pause", "resume", "verify", "abort", "archive", "rebase", "bless", "approve", "reject"] as const
 export const isSensitive = (action: string) => (SENSITIVE_ACTS as readonly string[]).includes(action)
 export const isParentAct = (action: string) => (PARENT_ACTS as readonly string[]).includes(action)
 
