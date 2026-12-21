@@ -140,3 +140,50 @@ describe("the ocg tick, recording the turn (v0.7.0)", () => {
     expect(h.events.find((e) => e.type === "turn")).toMatchObject({ progress: false, noProgress: 1 })
   })
 })
+
+describe("ledger after run state (T233)", () => {
+  /** storeOf() hands the tick the live object, so its row aliases the run
+   *  before the first write. Keep a deep copy of each WRITTEN row instead and
+   *  read that, as a reader of run.json would. */
+  function written(state: RunState) {
+    const h = storeOf(state)
+    const disk = new Map<string, RunState>()
+    const seen: Array<{ type: string; row?: RunState }> = []
+    const writeRun = h.store.writeRun
+    h.store.writeRun = (s) => {
+      disk.set(s.slug, structuredClone(s))
+      return writeRun(s)
+    }
+    const ledger = h.store.ledger
+    h.store.ledger = (slug, event) => {
+      const row = disk.get(slug)
+      seen.push({ type: event.type, ...(row ? { row: structuredClone(row) } : {}) })
+      ledger(slug, event)
+    }
+    return { ...h, seen }
+  }
+
+  // One test per event, so each one is shown to fail on the pre-T233 order.
+  const reflected: Array<[string, (row: RunState | undefined) => unknown, unknown]> = [
+    ["harness", (row) => typeof row?.harness?.name, "string"],
+    ["turn", (row) => row?.turn, 5],
+    ["verify-start", (row) => row?.status, "verifying"],
+    ["complete", (row) => row?.status, "complete"],
+  ]
+  for (const [type, read, want] of reflected)
+    test(`the ${type} event is appended after the row that reflects it is written`, async () => {
+      const h = written(run({ turn: 4, claim: { at: 1, turn: 4, summary: "wrote proof.txt", evidence: { C1: "exists" } } }))
+      await tick({ root: project(), store: h.store, fingerprint: () => "fp", now: 10, verify: async () => okOutcome(true) })
+      const seen = h.seen.find((e) => e.type === type)
+      expect(seen).toBeDefined()
+      expect(read(seen!.row)).toBe(want)
+    })
+
+  test("a refused write announces nothing: the transition never happened", async () => {
+    const h = written(run({ turn: 3 }))
+    h.store.writeRun = (s) => ({ written: false, journalled: true, reason: "stale", mine: { runId: s.runId, lock: s.lock, revision: 1 }, disk: { runId: s.runId, lock: s.lock, revision: 9 } }) as any
+    const result = await tick({ root: project(), store: h.store, fingerprint: () => "fp", now: 10 })
+    expect(h.events).toEqual([])
+    expect(result.log.join(" ")).toContain("refused to overwrite a newer run.json")
+  })
+})

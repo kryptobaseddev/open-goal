@@ -22,6 +22,22 @@ export type RunGeneration = {
   writtenBy?: RunWriter
 }
 
+/** A ledger event before its timestamp is stamped. */
+export type LedgerInput = { type: string; t?: number; [key: string]: unknown }
+
+/**
+ * T233: the ledger event that announces a run.json transition is appended
+ * AFTER that write, and only when the write landed, so "the ledger shows X"
+ * implies "run.json reflects X" for every reader (resume, the board,
+ * goal_status, verifiers, peers, the summary). A write the T172 guard refused
+ * is a transition that never happened: its only line is the stale-write
+ * receipt. A crash between the two writes leaves state without its event; the
+ * ledger is the audit, and its readers tolerate a missing line.
+ */
+export function announceAfterWrite(ledger: (event: LedgerInput) => void, written: boolean, events: LedgerInput[] = []) {
+  if (written) for (const event of events) ledger(event)
+}
+
 export type RunWriteOutcome =
   | { written: true; revision: number }
   | {
@@ -338,7 +354,7 @@ export class Store {
     return out
   }
 
-  ledger(slug: string, event: Omit<LedgerEvent, "t"> & { t?: number }, options: { archived?: boolean } = {}) {
+  ledger(slug: string, event: LedgerInput, options: { archived?: boolean } = {}) {
     const dir = options.archived ? this.archivedPath(slug) : this.locate(slug)
     mkdirSync(dir, { recursive: true })
     appendFileSync(join(dir, "ledger.jsonl"), `${JSON.stringify({ t: Date.now(), ...event })}\n`, { mode: 0o600 })

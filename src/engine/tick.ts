@@ -24,7 +24,7 @@ import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./l
 import { recordTurn } from "./tick-record"
 import { tickAdapter, type HarnessAdapter, type HarnessName } from "./harness"
 import { resolveStoreRoots } from "./store-root"
-import type { RunWriteOutcome } from "./store"
+import { announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "./store"
 import type { VerifyOutcome } from "../verify/pipeline"
 
 /** The plugin's own defaults, so a tick agrees with the adapter unless overridden. */
@@ -126,9 +126,12 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   // T172: the tick must never overwrite a run row it has not observed. A
   // refusal is a stated stop, not a silent no-op: the store journals the
   // receipt and this line carries the same fact to the dispatcher's log.
-  const write = (state: RunState): boolean => {
+  // T233: the events that announce a transition are appended after its write.
+  const write = (state: RunState, announce: LedgerInput[] = []): boolean => {
     const outcome = deps.store.writeRun(state)
-    if (!outcome || outcome.written) return true
+    const written = !outcome || outcome.written
+    announceAfterWrite((event) => deps.store.ledger(state.slug, event), written, announce)
+    if (written) return true
     if (outcome.journalled)
       log.push(`refused to overwrite a newer run.json for ${state.slug}: this tick holds generation ${outcome.mine.revision}, disk is generation ${outcome.disk.revision} (${outcome.reason}); the disk bytes were left untouched and a stale-write receipt was journalled`)
     return false
@@ -177,14 +180,15 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   // guess from the payload. A run already carries its producer, so it is never
   // renamed by a later tick. The identity comes from the same adapter that
   // produced the continuation, so the seam owns both.
+  const recorded: LedgerInput[] = []
   if (!live.harness) {
     live.harness = identity
-    deps.store.ledger(live.slug, { type: "harness", name: identity.name, version: identity.version, capabilities: identity.capabilities, source: "tick" })
+    recorded.push({ type: "harness", name: identity.name, version: identity.version, capabilities: identity.capabilities, source: "tick" })
     log.push(`recorded harness ${identity.name}${identity.name === "unknown" ? " (no CLEO_HOOK_PROVIDER declared)" : ""}`)
   } else if (live.harness.name !== identity.name && identity.name !== "unknown") {
     log.push(`harness is already recorded as ${live.harness.name}; the dispatcher declared ${identity.name} - keeping the producer`)
   }
-  deps.store.ledger(live.slug, {
+  recorded.push({
     type: "turn",
     turn: live.turn,
     kind: "tick",
@@ -194,7 +198,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     progress: record.progress,
     noProgress: live.counters.noProgress,
   })
-  if (!write(live)) return { stdout: HOLD, log, harness }
+  if (!write(live, recorded)) return { stdout: HOLD, log, harness }
   log.push(`recorded turn ${record.turn} for ${live.slug} (${record.progress ? "progress" : "no progress"}${record.claimHonoured ? ", claim honoured" : ""})`)
   for (const gap of record.couldNotSee) log.push(`could not see ${gap}`)
 
@@ -224,8 +228,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       }
       live.claim = undefined
       setStatus(live, "verifying", "tick verification")
-      deps.store.ledger(live.slug, { type: "verify-start", source: "claim", turn: live.turn })
-      if (!write(live)) return { stdout: HOLD, log, harness }
+      if (!write(live, [{ type: "verify-start", source: "claim", turn: live.turn }])) return { stdout: HOLD, log, harness }
       const outcome = await deps.verify(live, contract, read.text)
       const demoted = new Set((outcome.demotions ?? []).map((d) => d.criterion))
       for (const r of outcome.results) {
@@ -240,16 +243,14 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       const disputed = outcome.results.filter((r) => r.by === "disputed").map((r) => r.id)
       if (disputed.length) {
         setStatus(live, "needs_review", `host and verifier disagree on ${disputed.join(", ")}`)
-        deps.store.ledger(live.slug, { type: "disputed", criteria: disputed, turn: live.turn })
-        if (!write(live)) return { stdout: HOLD, log, harness }
+        if (!write(live, [{ type: "disputed", criteria: disputed, turn: live.turn }])) return { stdout: HOLD, log, harness }
         log.push(`goal ${live.slug} needs an owner decision: host and verifier disagree on ${disputed.join(", ")}`)
         return { stdout: HOLD, log, harness }
       }
       if (outcome.passed) {
         setStatus(live, "complete", "all required criteria verified")
-        deps.store.ledger(live.slug, { type: "complete", turn: live.turn })
         // A completion this tick could not record is not reported as complete.
-        if (!write(live)) return { stdout: HOLD, log, harness }
+        if (!write(live, [{ type: "complete", turn: live.turn }])) return { stdout: HOLD, log, harness }
         log.push(`goal ${live.slug} complete: ${outcome.lines[0] ?? "all required criteria verified"}`)
         return { stdout: "", log, harness } // no live goal remains; the harness session may end
       }
