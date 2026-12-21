@@ -9652,6 +9652,19 @@ function refusalLine(refusal) {
   const why = refusal.limit === 1 ? "its Stop hook re-triggers the agent only once" : refusal.limit === null ? "it declares no continuation" : `its Stop hook re-triggers the agent at most ${refusal.limit} times`;
   return `${refusal.harness} cannot keep an agent working turn after turn (${why}). ${refusal.remedy}`;
 }
+var TICK_DEFAULT_DEADLINE_MS = 30000;
+var TICK_MAX_DEADLINE_MS = 60000;
+var TICK_WRITE_MARGIN_MS = 2000;
+var TICK_STALE_VERIFY_MS = TICK_MAX_DEADLINE_MS * 2;
+function tickDeadlineMs(env = process.env) {
+  return Math.min(Number(env.CLEO_GOAL_TICK_TIMEOUT_MS) || TICK_DEFAULT_DEADLINE_MS, TICK_MAX_DEADLINE_MS);
+}
+function tickBudget(startedAt, clock, deadlineMs) {
+  return {
+    deadlineMs,
+    remainingMs: () => Math.max(0, deadlineMs - TICK_WRITE_MARGIN_MS - (clock() - startedAt))
+  };
+}
 var HOLD = JSON.stringify({ final: false });
 var why = (error) => error instanceof Error ? error.message : String(error);
 function liveRun(store, log) {
@@ -9683,6 +9696,8 @@ function liveRun(store, log) {
 async function tick(deps) {
   const log = [];
   const now = deps.now ?? Date.now();
+  const clock = deps.clock ?? (() => Date.now());
+  const startedAt = clock();
   const limits = deps.limits ?? TICK_LIMITS;
   const adapter = deps.harness ?? tickAdapter(deps.env ?? process.env);
   const identity = adapter.identity();
@@ -9736,6 +9751,19 @@ async function tick(deps) {
     return { stdout: HOLD, log, harness };
   }
   const contract = read.contract;
+  if (live.status === "verifying" && live.harness && live.harness.name !== "opencode" && now - (live.updatedAt ?? 0) > TICK_STALE_VERIFY_MS) {
+    const since = live.updatedAt ?? 0;
+    setStatus(live, "running", "verification interrupted");
+    live.verdict = {
+      passed: false,
+      lines: ["the previous verification ended without a verdict: the goal tick was stopped before its checks finished. Claim again to verify."],
+      at: now,
+      turn: live.turn
+    };
+    log.push(`goal ${live.slug} was left verifying by an earlier tick; returned to running so it can be claimed again`);
+    if (!write(live, [{ type: "verify-interrupted", turn: live.turn, since }]))
+      return { stdout: HOLD, log, harness };
+  }
   const record = recordTurn(live, contract, { fingerprint: deps.fingerprint ?? (() => {
     return;
   }), ...deps.payload ? { payload: deps.payload } : {}, ...deps.readTranscript ? { readTranscript: deps.readTranscript } : {}, now });
@@ -9794,7 +9822,7 @@ async function tick(deps) {
       setStatus(live, "verifying", "tick verification");
       if (!write(live, [{ type: "verify-start", source: "claim", turn: live.turn }]))
         return { stdout: HOLD, log, harness };
-      const outcome = await deps.verify(live, contract, read.text);
+      const outcome = await deps.verify(live, contract, read.text, tickBudget(startedAt, clock, tickDeadlineMs(deps.env)));
       const demoted = new Set((outcome.demotions ?? []).map((d) => d.criterion));
       for (const r of outcome.results) {
         const prev = live.criteria[r.id];
@@ -9882,6 +9910,19 @@ async function runShell(command, cwd, timeoutSeconds = 300, extraEnv = {}) {
   });
   clearTimeout(timer);
   return { exit: timedOut ? 124 : exit, stdout: clip(stdout), stderr: clip(stderr), timedOut, ms: Date.now() - started };
+}
+var MIN_COMMAND_MS = 1000;
+function boundedShell(shell, remainingMs, clock = Date.now) {
+  const stopped = (started, detail) => ({ exit: 1, stdout: "", stderr: `stopped: ${detail}`, timedOut: false, ms: Math.max(0, clock() - started) });
+  return async (command, cwd, timeoutSeconds = 300, extraEnv = {}) => {
+    const started = clock();
+    const left = remainingMs();
+    if (left < MIN_COMMAND_MS)
+      return stopped(started, "the goal tick's time budget ran out before this check could start");
+    const seconds = Math.min(timeoutSeconds, left / 1000);
+    const result = await shell(command, cwd, seconds, extraEnv);
+    return result.timedOut && seconds < timeoutSeconds ? stopped(started, `the goal tick's time budget ran out while this check was running (it had ${Math.floor(seconds)}s of its ${timeoutSeconds}s)`) : result;
+  };
 }
 var tail = (text, lines = 12, chars = 1200) => {
   const t = text.trimEnd().split(`
@@ -10500,7 +10541,7 @@ var result = await tick({
       return;
     }
   },
-  verify: (state, contract, contractText) => verifyClaim(contract, state, { root, contractText })
+  verify: (state, contract, contractText, budget) => verifyClaim(contract, state, { root, contractText, shell: boundedShell(runShell, budget.remainingMs) })
 }).catch((error) => {
   console.error(`ocg tick: failed (${error instanceof Error ? error.message : String(error)}); holding the session`);
   return { stdout: JSON.stringify({ final: false }), log: [] };

@@ -32,6 +32,7 @@ import { fingerprint } from "../src/util/git"
 import { Store } from "../src/engine/store"
 import { tick } from "../src/engine/tick"
 import { verifyClaim } from "../src/verify/pipeline"
+import { boundedShell, runShell } from "../src/util/shell"
 import { executeStoreMigration, planStoreMigration } from "../src/engine/store-migration"
 import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
 import { loadContractProvider } from "../src/contract/provider"
@@ -223,7 +224,8 @@ const result = await tick({
   },
   // Host checks only: a contract that asks for the independent verifier child is
   // the adapter's mechanism, and the tick does not claim to run one.
-  verify: (state, contract, contractText) => verifyClaim(contract, state, { root, contractText }),
+  // T212: each check gets only the time this tick has left before the dispatcher kills it.
+  verify: (state, contract, contractText, budget) => verifyClaim(contract, state, { root, contractText, shell: boundedShell(runShell, budget.remainingMs) }),
 }).catch((error: unknown) => {
   // A crash is never the answer. Empty stdout means "no live goal" to the
   // dispatcher, which would silently drop the run; holding keeps the session
