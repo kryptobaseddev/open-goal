@@ -6,6 +6,11 @@
 //   cleo-goal status --json         the live goal, schemaVersion 1 (CLEO's read contract)
 //   cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]
 //                                   register the plugin in .opencode/opencode.json
+//   cleo-goal export --json [--slug <slug>] [--out <file>]
+//                                   a deterministic, read-only bundle of every goal
+//                                   folder (live and archived, .cleo and .opencode)
+//   cleo-goal export --verify <bundle>
+//                                   exit 1 unless the bundle still matches the disk
 //   ocg tick    CLEO's Stop dispatcher spawns this with the harness Stop JSON on
 //               stdin. JSON ONLY on stdout, logs on stderr, nothing when no goal
 //               is live. It records the turn, decides, and runs the verification
@@ -16,10 +21,11 @@
 //
 // We deliberately do NOT install our own Stop hook in any harness: CLEO's
 // dispatcher owns Stop, and a second entry would tick twice.
-import { readFileSync } from "node:fs"
+import { readFileSync, writeFileSync } from "node:fs"
 import pkg from "../package.json"
 import { InstallError, installProject, PACKAGE_NAME } from "../src/cli/install"
 import { cleoRunner } from "../src/cli/cleo-runner"
+import { assertOutsideStores, canonicalJson, exportGoals, verifyBundle } from "../src/cli/export"
 import { goalStatus, statusRollupInput } from "../src/cli/status"
 import { cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
 import { fingerprint } from "../src/util/git"
@@ -42,6 +48,8 @@ const USAGE = [
   "       cleo-goal status --json",
   "       cleo-goal rollup [--json]",
   "       cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]",
+  "       cleo-goal export --json [--slug <slug>] [--out <file>]   (read-only bundle of every goal folder)",
+  "       cleo-goal export --verify <bundle>   (exit 1 on any mismatch with the disk)",
   "       cleo-goal migrate [--confirm]   (dry run by default; copies legacy goals into the active store)",
   "       cleo-goal tick   (reads the harness Stop JSON on stdin; writes JSON on stdout)",
   "usage: ocg tick   (alias; same contract)",
@@ -83,6 +91,41 @@ if (sub === "rollup") {
   const rollup = await readRollup(input.targets, cleoRunner(), input.goal)
   process.stdout.write(argv.includes("--json") ? `${JSON.stringify(rollup)}\n` : `${cleoRollupReport(rollup)}\n`)
   process.exit(0)
+}
+
+if (sub === "export") {
+  // Read-only on every goal store. JSON only on stdout; errors on stderr.
+  const verify = flag("--verify")
+  const slug = flag("--slug")
+  const out = flag("--out")
+  if (verify !== undefined) {
+    if (!verify || verify.startsWith("--")) usage()
+    let text: string
+    try {
+      text = readFileSync(verify, "utf8")
+    } catch (error) {
+      console.error(`ocg export --verify: cannot read ${verify}: ${error instanceof Error ? error.message : String(error)}`)
+      process.exit(1)
+    }
+    const result = verifyBundle(root, text)
+    process.stdout.write(`${JSON.stringify(result)}\n`)
+    process.exit(result.ok ? 0 : 1)
+  }
+  if (!argv.includes("--json") || (argv.includes("--slug") && (!slug || slug.startsWith("--"))) || (argv.includes("--out") && (!out || out.startsWith("--")))) usage()
+  try {
+    const text = canonicalJson(exportGoals(root, slug === undefined ? {} : { slug }))
+    if (out === undefined) process.stdout.write(text)
+    else {
+      const target = assertOutsideStores(root, out)
+      writeFileSync(target, text)
+      const bundle = JSON.parse(text)
+      process.stdout.write(`${JSON.stringify({ ok: true, out: target, goals: bundle.goals.length, bytes: Buffer.byteLength(text) })}\n`)
+    }
+    process.exit(0)
+  } catch (error) {
+    console.error(`ocg export: ${error instanceof Error ? error.message : String(error)}`)
+    process.exit(1)
+  }
 }
 
 if (sub === "migrate") {
