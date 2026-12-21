@@ -169,15 +169,42 @@ describe("recoverRuns", () => {
     expect(ledger("alpha")[0]).toMatchObject({ type: "recovered", status: "paused", code: "interrupted-write" })
   })
 
-  test("a paused run whose owner-accepted amendment was committed during recovery is not resumed today (recoveredAccept is only computed for an active run)", () => {
-    const { host, goal, runJson, ledger } = fixture()
+  test("a paused run whose owner-accepted amendment was committed during recovery resumes (T232)", () => {
+    const { store, host, goal, runJson, ledger } = fixture()
     const state = goal("alpha", { status: "paused" })
+    state.reason = "owner accepted amendment; resume when ready"
+    runJson("alpha", JSON.stringify(state))
+    host.recoveredAmendmentRuns.add("run_1")
+    recoverRuns(host)
+    expect(ledger("alpha")).toEqual([{ type: "recovered", status: "resumed", reason: "an owner-accepted amendment was committed before the restart" }])
+    expect(host.pendingResumes.map((s) => s.slug)).toEqual(["alpha"])
+    expect(host.runs.get("ses_a")).toBe(host.pendingResumes[0])
+    expect(host.runs.get("ses_a")).toMatchObject({ status: "running", reason: "owner accepted an amendment" })
+    expect(store.readRun("alpha")).toMatchObject({ status: "running", revision: 1 })
+  })
+
+  test("a plain owner-paused run stays paused after a restart: no decision, no write, no resume", () => {
+    const { store, host, goal, runJson, ledger } = fixture()
+    const state = goal("alpha", { status: "paused" })
+    state.reason = "paused by owner"
+    runJson("alpha", JSON.stringify(state))
+    host.recoveredAmendmentRuns.add("run_other") // another run's recovered amendment never resumes this one
+    recoverRuns(host)
+    expect(ledger("alpha")).toEqual([])
+    expect(host.pendingResumes).toEqual([])
+    expect(store.readRun("alpha")).toMatchObject({ status: "paused", reason: "paused by owner", revision: 0 })
+    expect(host.runs.get("ses_a")?.status).toBe("paused")
+  })
+
+  test("a recovered amendment run whose disk contract is not its lock stays paused", () => {
+    const { store, host, goal, runJson, ledger } = fixture()
+    const state = goal("alpha", { status: "paused", diskYaml: YAML("alpha").replace("pin the run reads", "a changed intent") })
     runJson("alpha", JSON.stringify(state))
     host.recoveredAmendmentRuns.add("run_1")
     recoverRuns(host)
     expect(ledger("alpha")).toEqual([])
-    expect(host.pendingResumes).toEqual([]) // paused is not active, so no decision is taken
-    expect(host.runs.get("ses_a")?.status).toBe("paused")
+    expect(host.pendingResumes).toEqual([])
+    expect(store.readRun("alpha")).toMatchObject({ status: "paused", revision: 0 })
   })
 
   test("a terminal run is mirrored without a decision or a write", () => {

@@ -37,7 +37,13 @@ export function recoverRuns(host: RecoveryHost) {
   for (const slug of host.store.slugs()) {
     const { state, intact } = recoverRunState(host, slug)
     if (!state) continue
-    if (isActive(state.status)) {
+    // T232: an owner-accepted amendment commits its run PAUSED (the live path
+    // resumes it in the same act). When the host died after the write-ahead,
+    // recoverAmendmentCommits redoes the commit at startup and names the run in
+    // recoveredAmendmentRuns; that run, and only that run, resumes here. Every
+    // other paused run stays the owner's to resume.
+    const acceptedBeforeRestart = state.status === "paused" && host.recoveredAmendmentRuns.has(state.runId)
+    if (isActive(state.status) || acceptedBeforeRestart) {
       let disk: { lock: string } | undefined
       try { disk = host.store.readContract(slug) } catch { disk = undefined }
       const decision = restartDecision({
@@ -47,8 +53,10 @@ export function recoverRuns(host: RecoveryHost) {
         runIntact: intact,
         interruptedWrite: host.amendmentReviews.all().some((p) => p.slug === slug && p.runId === state.runId && p.status === "executing"),
       })
-      const recoveredAccept = host.recoveredAmendmentRuns.has(state.runId) && state.status === "paused" && intact && !!disk && disk.lock === state.lock
+      const recoveredAccept = acceptedBeforeRestart && intact && !!disk && disk.lock === state.lock
       if (decision.action === "resume" || recoveredAccept) {
+        // resumeRestarted admits only an active run: lift the amendment's pause.
+        if (recoveredAccept) setStatus(state, "running", "owner accepted an amendment")
         // T233: the row is written before the event that announces it.
         const written = host.store.writeRun(state).written
         announceAfterWrite((event) => host.store.ledger(slug, event), written, [{ type: "recovered", status: "resumed", reason: recoveredAccept ? "an owner-accepted amendment was committed before the restart" : decision.reason }])
