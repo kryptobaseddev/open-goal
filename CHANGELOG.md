@@ -10,7 +10,7 @@ Owner decisions hold, goals can run with no human, and the contract runtime can 
 - **Protect checks see a project below the git root (T209).** In a monorepo package (for example `packages/goal`), `git diff --name-only` printed git-root-relative paths, so a protected file edited inside the package never matched its `protect` glob and a same-named file outside the package could match instead. The protect and diff checks and the baseline-rebase range now use project-relative paths and ignore files outside the project. CI now builds, typechecks, lints, tests and packs the package as a subdirectory of another repository (`scripts/check-subdir.ts`).
 - **A refused write is never read as applied (T233).** Every transition now writes `run.json` first and appends the ledger events that announce it only if the write landed. A write the stale-writer guard refuses leaves only its `stale-write` receipt, so repair, stall detection, resume, provenance, the summary and the timeline can no longer take a transition that never happened as done. `ocg tick` and restart recovery follow the same order.
 - **Typing "accept" or "launch" is not consent (T198).** On OpenCode 2.6's native session forms, the amendment and launch forms used internal values as option values, so a custom answer of "accept" or "launch" counted as the owner's consent. Each option's value is now its label, as on the question-tool path.
-- **A refused launch is not journaled as succeeded (T203).** A start refused because another session owns the goal now begins `Refused:`; `/goal start`, `/goal start fresh` and an owner-approved launch review report it as an error, and the launch receipt settles `failed` instead of `launch-succeeded`.
+- **A refused launch is not journaled as succeeded (T203).** A start refused because another session owns the goal now begins `Refused:`; `/goal start`, `/goal start fresh` and an owner-approved launch review report it as an error, and the launch receipt settles `failed` and journals `launch-failed` instead of `launch-succeeded`.
 
 ### Goals run with no human
 
@@ -30,12 +30,13 @@ Owner decisions hold, goals can run with no human, and the contract runtime can 
 ### Owner-facing fixes
 
 - **Owner paths follow the resolved store (T204).** On a `.cleo/goals` project the start picker orders drafts by recency again, and the Decompose act sends the agent to the goal's real folder instead of `.opencode/goals`.
+- **A missing peer binary no longer throws (T243).** When the `cleo` or peer CLI cannot be spawned (for example ENOENT), sending to or reading from a peer returns "no message" like any other failed call instead of rejecting.
 - **`/goal help` shows the installed version (T205)** instead of a hard-coded `v0.2.0`.
 - **The RPC snapshot names the engine serving it (T234).** `snapshot.engine` carries `{ id, startedAt, recovered }`, read-only, so a client can tell a reloaded engine from the old one and see when its startup recovery has settled.
 
 ### Internals (no behaviour change)
 
-- **`src/server/app.ts` is split into modules (T215, T217–T225, T235).** Dead code deleted, then views, verifier and write-guard helpers, run reads and restart recovery, CLEO process spawns, store migration and launch approvals, kickoff triage, workstreams and peers, worker tools and turn application, and the amendment flow moved out verbatim: 5,473 lines down to 3,533. Nothing under `src/engine` calls `Bun.`; the peer transport spawns through a host port, pinned by a fake-spawn unit test (T238).
+- **`src/server/app.ts` is split into modules (T215, T217–T225, T235).** Dead code deleted, then views, verifier and write-guard helpers, run reads and restart recovery, CLEO process spawns, store migration and launch approvals, kickoff triage, workstreams and peers, worker tools and turn application, and the amendment flow moved out verbatim: 5,473 lines down to 3,538. Nothing under `src/engine` calls `Bun.`; the peer transport spawns through a host port, pinned by a fake-spawn unit test (T238, T244).
 - **CI runs the host suite against OpenCode 2.6.6 (T198)**, sharded, and host-test races are fixed by waiting on the real signal instead of a timer (T231, T234, T237, T240, T241).
 - **Design notes:** the multi-harness goal surface (`docs/research/multi-harness-surface.md`, T202) and the app.ts split plan (`docs/research/app-split-plan.md`, T201).
 
