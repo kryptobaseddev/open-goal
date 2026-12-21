@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **goal_status says which contract runtime serves, and why (T242).** goal_status and the RPC `snapshot.engine` report `contractProvider` with a `contractFallback` reason when the bundled goal/v1 copy serves: `not-installed` (the optional `@cleocode/core` peer is absent, the normal case), `load-error` (core is installed but fails to import; an error code and a path-free summary only, with the full message in the host log) or `api-mismatch` (the found `GOAL_API_VERSION` and the missing functions). **Shape change:** with no goal running, goal_status now returns an object, `{ status: "none", message: "No goal is running in this session.", contractProvider, contractFallback? }`, instead of the bare string `"No goal is running in this session."`. A caller that compared the string should read `status === "none"` or `message`.
+
 ## 0.13.1 — 2026-12-21
 
 Field breakfixes from axiom-instrument-studio (run 19eca1779001).

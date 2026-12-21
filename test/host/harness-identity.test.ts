@@ -58,14 +58,46 @@ test("a goal started under OpenCode records and exposes its harness identity", a
     expect(toolResult).toContain('"forms"')
     // T239: and which goal/v1 contract runtime serves (no @cleocode/core installed here).
     expect(toolResult).toContain('"contractProvider": "bundled"')
+    // T242: and why: the optional peer is simply not installed.
+    expect(toolResult).toContain('"reason": "not-installed"')
 
     // ── the view behind goal_status and the runtime provenance agree
     const rpc: any = (host.client as any).rpc(GoalRpc)
     const snapshot = await rpc.snapshot({ sessionID })
     expect(snapshot.engine.contractProvider).toBe("bundled")
+    expect(snapshot.engine.contractFallback).toEqual({ reason: "not-installed" })
     expect(snapshot.view.harness).toEqual({ name: "opencode", version: pkg.version, capabilities: OPENCODE_CAPABILITIES })
     const provenance = await rpc.provenance({ sessionID })
     expect(provenance.harness).toEqual({ name: "opencode", version: pkg.version, capabilities: OPENCODE_CAPABILITIES })
+  } finally {
+    await host.stop()
+  }
+}, 120000)
+
+// T242: goal_status names the contract runtime and its fallback reason even
+// when no goal is running in the session.
+test("goal_status with no goal running still shows the contract provider and why the bundled copy serves", async () => {
+  const host = await goalHost(
+    script((_req, turn) => {
+      if (turn.trigger.includes("STATUS_PROBE") && turn.results === 0) return { toolCalls: [{ name: "goal_status", args: {} }] }
+      return { text: "Done." }
+    }),
+  )
+  try {
+    const sessionID = await newSession(host)
+    await host.client.session.prompt({ sessionID, text: "STATUS_PROBE" } as any)
+    const toolResult = await until(() => {
+      for (const request of host.fixture.requests) {
+        const results = request.messages.filter((m) => m.role === "tool").map((m) => text(m)).join("\n")
+        if (results.includes("No goal is running")) return results
+      }
+      return undefined
+    }, 60000)
+    expect(toolResult).toContain('"contractProvider": "bundled"')
+    expect(toolResult).toContain('"reason": "not-installed"')
+    const snapshot = await ((host.client as any).rpc(GoalRpc) as any).snapshot({ sessionID })
+    expect(snapshot.view).toBeNull()
+    expect(snapshot.engine.contractFallback).toEqual({ reason: "not-installed" })
   } finally {
     await host.stop()
   }
