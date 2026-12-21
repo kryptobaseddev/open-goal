@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { join } from "node:path"
 import { GoalRpc } from "../../src/rpc"
-import { DEMO_GOAL, goalHost, ledger, newSession, run, script, waitStatus, goalSurfaceReady } from "./goal.helpers"
+import { DEMO_GOAL, goalEngine, goalHost, goalRecovered, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 function launchHost(files: Record<string, string> = {}) {
@@ -163,19 +163,32 @@ test("a contract edit or host reload during approved rehearsal cannot finish sta
       const request = await launchRequest(host, sessionID)
       await (host.client.session.form as any).reply({ sessionID, formID: form.id, answer: answer(form) })
       await until(() => Bun.file(join(host.project, "rehearsal-entered")).exists(), 10000)
+      const before = (await goalEngine(host)).id
       if (scenario === "edit") await Bun.write(join(host.project, ".opencode/goals/demo/goal.yaml"), yaml.replace("done.txt SHALL exist", "done.txt SHALL exist after a new review"))
-      else await host.client.location.reload()
+      else {
+        await host.client.location.reload()
+        // T234: reload() resolves before the reload reaches the plugin. A
+        // release written then let the still-live old engine finish its
+        // rehearsal and start the run before it was disposed (seen in CI), so
+        // the scenario never held a reload during rehearsal. Release only
+        // once a NEW engine serves and has finished its startup recovery.
+        await goalRecovered(host, before)
+      }
       await Bun.write(join(host.project, "rehearsal-release"), "release")
-      // T198: after a reload the failure is written by the NEW engine's
-      // startup recovery; on a slow runner its setup can outlast the bound.
-      if (scenario === "reload") await goalSurfaceReady(host, 30000)
       // T198: after a reload two engines live in one process. Either the
       // disposed one finishes its rehearsal and refuses ("interrupted by host
       // reload"), or the new one's startup recovery settles the same-pid
       // "executing" receipt first ("interrupted with no matching run
       // receipt"). Both are the honest failure; which lands first is timing.
       const settled = ["launch-failed", ...(scenario === "reload" ? ["launch-recovery-disposition"] : [])]
-      await until(async () => (await ledger(host)).some((e) => settled.includes(e.type) && e.decisionId === request.id), 10000)
+      const settledNow = async () => (await ledger(host)).some((e) => settled.includes(e.type) && e.decisionId === request.id)
+      // T234: after a reload the new engine's finished recovery already settled
+      // the same-pid "executing" receipt, so it is asserted, not waited for.
+      if (scenario === "edit") await until(settledNow, 10000)
+      else expect(await settledNow()).toBe(true)
+      // T234: the released rehearsal ends in the old engine's launch-resolved;
+      // only after it does "no start" prove the stale admission never finished.
+      if (scenario === "reload") await until(async () => (await ledger(host)).some((e) => e.type === "launch-resolved" && e.decisionId === request.id), 60000)
       const failed = await launchRequest(host, sessionID)
       expect(failed.status).toBe("failed")
       expect(failed.activity).toBeUndefined()
@@ -185,4 +198,4 @@ test("a contract edit or host reload during approved rehearsal cannot finish sta
       expect(await run(host).catch(() => undefined)).toBeUndefined()
     } finally { await Bun.write(join(host.project, "rehearsal-release"), "cleanup"); await host.stop() }
   }
-}, 60000)
+}, 120000)

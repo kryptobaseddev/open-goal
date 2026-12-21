@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { parseContract } from "../../src/contract/parse"
-import { goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, reloadRecovered, newSession, run, script, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 const yaml = `schema: goal/v1
@@ -113,7 +113,7 @@ test("pending amendment survives reload with the same diff and target; unrelated
     const unrelated = await (host.client.session.form as any).create({ sessionID, title: "Unrelated preference", fields: [{ key: "a", type: "string", options: [{ label: "Accept amendment", value: "accept" }] }] })
     await (host.client.session.form as any).reply({ sessionID, formID: unrelated.id, answer: { a: "accept" } })
     expect((await run(host, "amend-demo")).lock).toBe(before.lock)
-    await host.client.location.reload()
+    await reloadRecovered(host) // T234: wait for the new engine's startup recovery, not a bound on its setup
     const restored: any = await until(async () => {
       const forms: any[] = await (host.client.session.form as any).list({ sessionID })
       return forms.find((f) => JSON.stringify(f).includes(proposal.id))

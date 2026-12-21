@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { ensureSolidTransformPlugin } from "@opentui/solid/bun-plugin"
 import { GoalRpc } from "../../src/rpc"
-import { distinctDemoGoal, goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { distinctDemoGoal, goalHost, ledger, reloadRecovered, newSession, run, script, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 ensureSolidTransformPlugin()
@@ -52,7 +52,7 @@ test("real two-session sidebar converges after missed events and reload from a g
     }, 12000, 200)
     expect(["running", "waiting"]).toContain((await run(host)).status)
     expect(terminal.renderer.root.findDescendantById(id1)).toBe(originalControl)
-    await host.client.location.reload()
+    await reloadRecovered(host) // T234: wait for the new engine's startup recovery, not a bound on its setup
     // v0.8.0 C1: `second` was owner-paused and stays paused; `demo` resumes.
     await waitStatus(host, ["paused"], 10000, "second")
     await until(async () => (await ledger(host)).some((e) => e.type === "restart-resume"), 10000)

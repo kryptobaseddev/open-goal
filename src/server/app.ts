@@ -1,7 +1,7 @@
 // The goal engine: owns run state for this location, drives continuations from
 // session.execution.* events, injects the contract into every request, and runs
 // verification. Spike findings referenced as S1-S9 live in docs/spikes.md.
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs"
 import { dirname, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -179,6 +179,12 @@ export class GoalApp {
   private readonly artifacts = captureArtifactHashes(this.packageRoot)
   private readonly packageVersion: string = JSON.parse(readFileSync(join(this.packageRoot, "package.json"), "utf8")).version
   private launchRecoveryTimer?: ReturnType<typeof setTimeout>
+  /** T234: which engine instance answers the RPC, and whether its deferred
+   *  startup owner-review recovery (below) has settled. Read-only diagnostics
+   *  on the snapshot; nothing acts on them. After a reload, two instances can
+   *  share one process, so a waiter names the instance it means. */
+  private readonly instanceId = randomUUID()
+  private ownerReviewsRecovered = false
   /** Runs a clean restart decided to resume; admitted after setup completes. */
   private pendingResumes: RunState[] = []
   /** Runs whose owner-accepted amendment was committed during startup recovery. */
@@ -239,7 +245,7 @@ export class GoalApp {
     // Prompt admission waits for location plugins to finish setup. Awaiting
     // a recovery prompt here would wait for our own setup and deadlock.
     this.launchRecoveryTimer = setTimeout(() => {
-      if (!this.disposed) void this.recoverOwnerReviews().catch((error) => this.store.ledger("_errors", { type: "owner-review-recovery-error", error: String(error) }))
+      if (!this.disposed) void this.recoverOwnerReviews().catch((error) => this.store.ledger("_errors", { type: "owner-review-recovery-error", error: String(error) })).finally(() => { this.ownerReviewsRecovered = true })
       if (!this.disposed) this.resumeRestarted()
     }, 0)
   }
@@ -4538,7 +4544,7 @@ export class GoalApp {
         snapshot: async (input: { sessionID: string }) => {
           const state = this.stateFor(input.sessionID)
           const launches = this.launches.all(input.sessionID).map(launchView)
-          return { view: state ? (this.view(state) ?? null) : null, launches }
+          return { view: state ? (this.view(state) ?? null) : null, launches, engine: { id: this.instanceId, startedAt: this.capturedAt, recovered: this.ownerReviewsRecovered } }
         },
         list: async () => ({ goals: await this.inventory(), directory: this.root }),
         details: async (input: { key: string }) => ({ goal: await this.goalDetails(input.key) }),
