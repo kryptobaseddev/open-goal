@@ -121,7 +121,7 @@ export const DEFAULTS: Options = {
 }
 
 type Loaded = { contract: Contract; lock: string; text: string }
-type SessionFacts = { busy: boolean; drives?: boolean; forms: Set<string>; launchApprovedAt?: number; cancelledAt?: number; lastFormAnswer?: { labels: string[]; at: number }; deferred: string[] }
+type SessionFacts = { busy: boolean; drives?: boolean; forms: Set<string>; cancelledAt?: number; lastFormAnswer?: { labels: string[]; at: number }; deferred: string[] }
 type LegacyLaunchApproval = { at: number; label: string; slug?: string; lock?: string; fresh?: false; formID?: string }
 type StartOptions = { acknowledgeSupersede?: boolean; expectedLock?: string; decisionId?: string; handoff?: Handoff }
 
@@ -159,9 +159,6 @@ export class GoalApp {
    *  a reply dispatches the same act the TUI dialog would. */
   private pendingFormDecisions = new Map<string, { decisionId: string; kind: string; slug: string; choices: Array<{ label: string; act?: string; arg?: string }>; formID?: string; askedAt: number }>()
   private verifierInbox = new Map<string, VerifierVerdict[]>()
-  /** Verifier child → extra READ-ONLY roots the contract grants, and the
-   * external paths Core denied it (to name the cause of a stuck round). */
-  private verifierScopes = new Map<string, { allow: string[] }>()
   /** Per-scope verifier agents (base agent + contract-listed read roots). */
   private scopedVerifierAgents = new Set<string>()
   private timers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -577,9 +574,7 @@ export class GoalApp {
 
   // ───────────────────────────── contracts and state helpers
 
-  private load(slug: string, fresh = false): Loaded | { error: string } {
-    const cached = this.loaded.get(slug)
-    if (cached && !fresh) return cached
+  private load(slug: string): Loaded | { error: string } {
     const read = this.store.readContract(slug)
     if (!read) return { error: `no goal named "${slug}" (expected ${this.store.roots.goalsRel}/${slug}/goal.yaml)` }
     if (!read.contract) return { error: `goal.yaml for "${slug}" is invalid:\n${formatIssues(read.issues)}` }
@@ -765,7 +760,7 @@ export class GoalApp {
     mkdirSync(dirname(this.approvalsFile), { recursive: true })
     writeFileSync(this.approvalsFile, JSON.stringify(all, null, 2))
   }
-  /** The approval state for a session: fresh in memory, else fresh on disk, else none. */
+  /** The approval state for a session: fresh on disk, else none. */
   private launchApproval(sessionID: string): LegacyLaunchApproval | undefined {
     const disk = this.readLaunchApprovals()[sessionID]
     if (disk && Date.now() - disk.at <= this.options.launchApprovalMs) return disk
@@ -1200,7 +1195,7 @@ export class GoalApp {
    * is persisted before asking so a lost model/tool result cannot lose the
    * owner's choice, and the model never needs to call start afterwards. */
   private async prepareLaunch(sessionID: string, slug: string, fresh: boolean) {
-    const loaded = this.load(slug, true)
+    const loaded = this.load(slug)
     if ("error" in loaded) throw new Error(loaded.error)
     const here = this.runs.get(sessionID)
     if (!fresh && here && !isTerminal(here.status)) throw new Error(`This session owns ${here.slug}; choose a fresh session rather than replacing a live goal.`)
@@ -1282,7 +1277,7 @@ export class GoalApp {
         await this.launchDisposition(p, "expired", "Launch review expired. Prepare a fresh review; nothing started.", "launch-expired")
         continue
       }
-      const loaded = this.load(p.slug, true)
+      const loaded = this.load(p.slug)
       if ("error" in loaded || loaded.lock !== p.lock) {
         await this.launchDisposition(p, "failed", "The draft changed or is invalid after reload; nothing launched. Prepare a new review of the current contract.", "launch-changed")
         continue
@@ -1317,7 +1312,7 @@ export class GoalApp {
     if (request.sessionID !== sessionID) throw new Error("That launch review belongs to another authoring session; nothing was reused.")
     if (request.issuerPID !== process.pid && processAlive(request.issuerPID)) throw new Error("Another live server owns this launch review; inspect it there.")
     if (!["pending", "interrupted", "expired"].includes(request.status)) throw new Error(`Launch review is ${request.status}; inspect its disposition, then prepare a new review rather than replaying approval.`)
-    const loaded = this.load(request.slug, true)
+    const loaded = this.load(request.slug)
     if ("error" in loaded) throw new Error(loaded.error)
     if (loaded.lock !== request.lock) throw new Error("The reviewed draft changed; old choices cannot be reused. Prepare a new launch review of the current contract.")
     if (request.status === "expired" || request.expiresAt < Date.now()) {
@@ -1352,7 +1347,7 @@ export class GoalApp {
 
   private async launchFromOwnerChat(sessionID: string, slug: string, fresh: boolean): Promise<string | undefined> {
     const admission = await this.serial(async () => {
-      const loaded = this.load(slug, true)
+      const loaded = this.load(slug)
       if ("error" in loaded) throw new Error(loaded.error)
       const actor = await this.ctx.session.get({ sessionID })
       if (canonical(actor.location.directory) !== this.rootReal) throw new Error("The launch author is not in this project; nothing started.")
@@ -1424,7 +1419,7 @@ export class GoalApp {
       await this.launchDisposition(request, "rejected", "Draft saved; nothing launched.", "launch-declined")
       return
     }
-    const loaded = this.load(request.slug, true)
+    const loaded = this.load(request.slug)
     if ("error" in loaded || loaded.lock !== request.lock) {
       await this.launchDisposition(request, "failed", "The draft changed since review; nothing launched. Prepare a new review of the current contract.", "launch-changed")
       return
@@ -1582,7 +1577,6 @@ export class GoalApp {
     // failed choice is not consent for a newly inferred argument: replace
     // only the exact stopped target with a fresh criterion-bound question.
     if (request.kind === "needs_review" && request.message.choices.some((c) => c.act === "approve" && !c.arg)) {
-      if (!["pending", "interrupted", "expired"].includes(request.status)) throw new Error("The old review has an uncertain outcome; inspect status rather than replay it.")
       const state = [...this.runs.values()].find((s) => s.slug === request.slug)
       const contract = state && this.contractOf(state)
       const ids = request.extra.criteria
@@ -2204,7 +2198,7 @@ export class GoalApp {
         // was created" (resolveLaunch, startClean, the picker's start act and
         // /goal start). A refusal therefore begins with `Refused`.
         if (other.slug === slug && !isTerminal(other.status) && other.sessionID !== sessionID) return `Refused: goal "${slug}" is already ${other.status} in another session (${other.sessionID}).`
-      const loaded = this.load(slug, true)
+      const loaded = this.load(slug)
       if ("error" in loaded) return loaded.error
       const { contract, lock, text } = loaded
       if (options.expectedLock && lock !== options.expectedLock) return "Refused: contract changed after launch review; review the new locked bytes before starting."
@@ -2282,7 +2276,7 @@ export class GoalApp {
       }
       if (this.disposed) return "Launch admission interrupted by host reload; no run created."
       if (options.expectedLock) {
-        const current = this.load(slug, true)
+        const current = this.load(slug)
         if ("error" in current || current.lock !== options.expectedLock) return "Refused: contract changed during launch rehearsal; no run created. Prepare a new review."
       }
       // The seam names the producer: the adapter knows its own identity and the
@@ -2982,8 +2976,8 @@ export class GoalApp {
         const legacy = this.legacyLaunchForms.get(data.id)
         this.legacyLaunchForms.delete(data.id)
         if (legacy && legacy.sessionID === data.sessionID && data.answer?.[legacy.fieldKey] === legacy.value) {
-          f.launchApprovedAt = Date.now()
-          this.writeLaunchApproval(data.sessionID, { at: f.launchApprovedAt, label: legacy.label, slug: legacy.slug, lock: legacy.lock, fresh: false, formID: data.id })
+          const approvedAt = Date.now()
+          this.writeLaunchApproval(data.sessionID, { at: approvedAt, label: legacy.label, slug: legacy.slug, lock: legacy.lock, fresh: false, formID: data.id })
         }
         const state = this.runs.get(data.sessionID)
         if (state) this.emitUpdate(state)
@@ -3500,7 +3494,6 @@ export class GoalApp {
     const child: any = await this.ctx.session.create({ parentID: state.sessionID, agent: agentName, title: `goal verify · ${contract.id}`, ...(model ? { model: model.ref } : {}) } as any)
     const childID: string = child?.id ?? child?.data?.id
     this.verifierInbox.delete(childID)
-    this.verifierScopes.set(childID, { allow: readRoots })
     this.store.ledger(state.slug, { type: "verifier-model", turn: state.turn, model: model?.label ?? null })
     // T109: the verifier has only read/glob/grep, so a criterion that asks about
     // commit history was unanswerable and burned the round budget. The host
@@ -3610,7 +3603,6 @@ export class GoalApp {
       return { verdicts, by, ...(verdicts.length ? {} : { error: error! }) }
     } finally {
       this.verifierInbox.delete(childID)
-      this.verifierScopes.delete(childID)
       await this.ctx.session.remove({ sessionID: childID } as any).catch(() => {})
     }
   }
@@ -4253,7 +4245,6 @@ export class GoalApp {
     // message here would land inside the turn the command just started.
     const say = async (message: string, level: "info" | "success" | "warning" | "error" = "info") => this.notice(sessionID, message, level)
     switch (sub) {
-      case "":
       case "status": {
         const state = this.stateFor(sessionID)
         if (!state) return say(this.listText() || "No goal in this session. /goal new <what you want> writes one; /goal start <slug> runs an existing one.")
@@ -4771,7 +4762,7 @@ export class GoalApp {
   private async unholdLaunchChat(request: LaunchRequest) {
     const current = this.launches.get(request.id), forms = this.factsOf(request.sessionID).forms
     if (!current?.chatAdmissionMessageID || !current.formID || forms.size !== 1 || !forms.has(current.formID)) return
-    const loaded = this.load(current.slug, true)
+    const loaded = this.load(current.slug)
     if ("error" in loaded || loaded.lock !== current.lock) return
     const messageID = current.chatAdmissionMessageID
     if (!this.launches.takeChatAdmission(current.id, messageID)) return
@@ -4788,7 +4779,7 @@ export class GoalApp {
       const launch = this.launches.all(event.sessionID).filter((p) => ["pending", "interrupted", "expired"].includes(p.status))
         .sort((a, b) => b.createdAt - a.createdAt)[0]
       if (launch) {
-        const loaded = this.load(launch.slug, true)
+        const loaded = this.load(launch.slug)
         const shown = this.store.recent(launch.slug, 1000).findLast((e) => e.type === "launch-form-bound" && e.decisionId === launch.id)
         const candidate = [{ id: event.messageID, type: "user", text: event.prompt.text, time: { created: Date.now() } }]
         const intent = shown && !("error" in loaded) && loaded.lock === launch.lock
@@ -5157,7 +5148,6 @@ export class GoalApp {
               `Launching a goal needs the owner's approval: ${detail}. Use a fresh exact native review, or an explicit actual owner start instruction for the already displayed unchanged draft. No expired choice was replayed; restarting does not authorize it.`,
             )
           }
-          this.factsOf(context.sessionID).launchApprovedAt = undefined
           if (!approval.slug || !approval.lock || approval.fresh !== false || approval.slug !== String(args.slug) || args.fresh === true)
             throw new Error("Legacy launch approval does not bind this goal/contract/mode. Use goal_prepare_launch for an exact native review; nothing started.")
           this.clearLaunchApproval(context.sessionID)
@@ -5380,8 +5370,6 @@ function timelineText(e: Record<string, unknown>): string {
       return `paused: ${str(e.reason, 60)}`
     case "resumed":
       return `resumed (${str(e.by, 40)})`
-    case "waiting":
-      return `waiting ${e.seconds ? `${e.seconds}s` : ""}: ${str(e.reason, 50)}`
     case "blocked":
       return `blocked: ${str(e.reason, 60)}`
     case "steer":
@@ -5470,4 +5458,3 @@ function globMatch(file: string, glob: string): boolean {
   return new RegExp(`^${re}$`).test(file)
 }
 
-export type { Status }
