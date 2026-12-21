@@ -66,7 +66,8 @@ const askedDecisionIds = new Set<string>()
       .finally(() => clearTimeout(timer))
   })
 import { ascendingId, runId as newRunId } from "../util/ids"
-import { blobAt, fingerprint, gitDigest, headCommit, matchesAny, resolveCommit, topLevel } from "../util/git"
+import { blobAt, filesBetween, fingerprint, gitDigest, headCommit, matchesAny, resolveCommit, topLevel } from "../util/git"
+import { actRefusal, goalLineage, isParentAct, isSensitive, parentOf, standingOf, type Standing } from "../engine/authority"
 import { runHostCheck, verifyClaim, type VerifierVerdict } from "../verify/pipeline"
 import { demotionReason } from "../verify/evidence"
 import { captureEnvironment, compareEnvironment, environmentLine } from "../verify/environment"
@@ -804,6 +805,7 @@ export class GoalApp {
       sessionID: state.sessionID,
       lock: state.lock,
       ...(state.harness ? { harness: state.harness } : {}),
+      ...(state.parentSessionID ? { parentSessionID: state.parentSessionID } : {}),
       target: this.targetOf(state),
       turn: state.turn,
       timeline: this.timelineOf(state),
@@ -2254,6 +2256,9 @@ export class GoalApp {
       if (plannedWorkstreams.length)
         state.workstreams = Object.fromEntries(plannedWorkstreams.map((workstream) => [workstream.id, { id: workstream.id, task: workstream.task, worker: workstream.worker, status: "pending" as const }]))
       if (options.handoff) state.handoff = options.handoff
+      // T207: the parent is the session the host saw invoke this fresh start;
+      // a session that starts its own goal in place is its worker, not parent.
+      if (options.handoff?.fromSessionID && options.handoff.fromSessionID !== sessionID) state.parentSessionID = options.handoff.fromSessionID
       state.fingerprint = fingerprint(exec)
       if (rehearsal.length) {
         this.store.evidence(slug, state.runId, "rehearsal", { at: Date.now(), results: rehearsal })
@@ -2265,7 +2270,7 @@ export class GoalApp {
       this.store.evidence(slug, state.runId, "contract", { lock, text })
       await Bun.write(join(this.store.locate(slug), "evidence", state.runId, "contract.yaml"), text)
       this.runs.set(sessionID, state)
-      this.store.ledger(slug, { type: "start", runId: state.runId, sessionID, source, lock, commit: state.base.commit, ...(state.harness ? { harness: state.harness } : {}), ...(options.decisionId ? { decisionId: options.decisionId } : {}) })
+      this.store.ledger(slug, { type: "start", runId: state.runId, sessionID, source, lock, commit: state.base.commit, ...(state.parentSessionID ? { parentSessionID: state.parentSessionID } : {}), ...(state.harness ? { harness: state.harness } : {}), ...(options.decisionId ? { decisionId: options.decisionId } : {}) })
       // T027 / v0.5.0: record the CLEO linkage and health (CLI-only). A project
       // with no CLEO CLI records nothing and behaves EXACTLY as before; a project
       // with the CLI gets an honest state, and nothing is ever installed here.
@@ -3600,7 +3605,7 @@ export class GoalApp {
     ].map((p) => p.slug))
   }
 
-  async ownerAct(sessionID: string, action: "pause" | "resume" | "abort" | "verify" | "approve" | "reject" | "amend" | "archive" | "attach" | "start" | "start-next" | "decompose" | "revert" | "rebase" | "bless" | "migrate", arg?: string, via: "form" | "dialog" = "dialog", decisionId?: string): Promise<{ ok: boolean; message: string }> {
+  async ownerAct(sessionID: string, action: "pause" | "resume" | "abort" | "verify" | "approve" | "reject" | "amend" | "archive" | "attach" | "start" | "start-next" | "decompose" | "revert" | "rebase" | "bless" | "migrate", arg?: string, via: "form" | "dialog" = "dialog", decisionId?: string, source: "command" | "rpc" = "rpc"): Promise<{ ok: boolean; message: string }> {
     return this.serial(async () => {
       const pending = this.pendingDecisions.get(sessionID)
       const request = this.decisions.get(decisionId ?? pending?.id ?? "")
@@ -3626,7 +3631,7 @@ export class GoalApp {
         this.decisions.update(reserved.id, { status: "failed", result: "Selected goal generation no longer exists." })
         return { ok: false, message: "Selected goal generation no longer exists; nothing executed." }
       }
-      try { result = await this.ownerActLocked(sessionID, action, arg, reserved && action === "start" && arg ? reserved.candidates[arg]?.lock : undefined, targeted) }
+      try { result = await this.ownerActLocked(sessionID, action, arg, reserved && action === "start" && arg ? reserved.candidates[arg]?.lock : undefined, targeted, { decided: !!reserved, source }) }
       catch (error) { result = { ok: false, message: `Owner operation failed: ${String(error)}` } }
       if (reserved) {
         this.decisions.update(reserved.id, { status: result.ok ? "succeeded" : "interrupted", result: result.message })
@@ -3646,7 +3651,49 @@ export class GoalApp {
     })
   }
 
-  private async ownerActLocked(sessionID: string, action: Parameters<GoalApp["ownerAct"]>[1], arg?: string, expectedLock?: string, selected?: GoalSummary): Promise<{ ok: boolean; message: string }> {
+  /** T207: where the acting session stands in the goal's spawn lineage, from
+   *  host-recorded parents and the session's own parentID chain. "unknown"
+   *  when that chain cannot be read: a sensitive act then fails closed. */
+  private async standingIn(state: RunState, sessionID: string): Promise<Standing | "unknown"> {
+    const chain = [sessionID]
+    for (let id = sessionID, hops = 0; hops < 16; hops++) {
+      let info: any
+      try { info = await this.ctx.session.get({ sessionID: id } as any) } catch { return "unknown" }
+      const session = info?.data ?? info
+      if (!session) return "unknown"
+      const parent = session.parentID
+      if (!parent || chain.includes(parent)) break
+      chain.push(parent)
+      id = parent
+    }
+    const disk = this.store.slugs().map((slug) => this.store.readRun(slug)).filter((r): r is RunState => !!r)
+    const runs = [...new Map([...disk, ...this.runs.values()].map((r) => [`${r.slug}:${r.runId}`, r] as const)).values()]
+    return standingOf(goalLineage(state, runs), chain)
+  }
+
+  /** T207: the facts actRefusal judges, read from the contract and git. */
+  private actFacts(state: RunState, contract: Contract | undefined, action: string, arg: string | undefined, standing: Standing) {
+    const parent = parentOf(state)
+    const facts = { action, standing, slug: state.slug, ...(parent ? { parent } : {}) }
+    if (!contract) return facts
+    const root = this.executionRoot(contract)
+    if (action === "approve" || action === "reject") {
+      const id = (arg ?? "").trim().split(/\s+/)[0]?.toUpperCase()
+      const criterion = contract.criteria.find((c) => c.id === id)
+      return criterion ? { ...facts, criterionKind: criterion.check.kind } : facts
+    }
+    if (action === "bless") return { ...facts, protectedChange: true }
+    if (action === "rebase") {
+      const commit = resolveCommit(root, (arg ?? "").trim() || "HEAD")
+      if (!commit) return facts
+      const from = state.base.commit
+      const touched = from ? filesBetween(root, from, commit).some((f) => matchesAny(f, contract.protect)) : contract.protect.length > 0
+      return { ...facts, protectedChange: touched }
+    }
+    return facts
+  }
+
+  private async ownerActLocked(sessionID: string, action: Parameters<GoalApp["ownerAct"]>[1], arg?: string, expectedLock?: string, selected?: GoalSummary, act: { decided?: boolean; source?: "command" | "tool" | "rpc"; agent?: string } = {}): Promise<{ ok: boolean; message: string }> {
       // T067: the complete decision's "start the next goal" dispatches the
       // write-goal interview right here — the owner picks the next goal from
       // the dialog instead of typing /goal new.
@@ -3720,6 +3767,8 @@ export class GoalApp {
           this.notes.set(sessionID, note)
         }
         target.sessionID = sessionID
+        // T207: a session that ran this goal stays its worker after it moves.
+        target.workers = [...new Set([...(target.workers ?? []), from])].filter((s) => s !== sessionID)
         this.runs.set(sessionID, target)
         this.store.ledger(target.slug, { type: "attached", from, to: sessionID, by: "owner" })
         this.noticeM(sessionID, M.attached(target.title, target.status))
@@ -3761,6 +3810,28 @@ export class GoalApp {
       if (["resume", "verify", "amend", "approve", "reject"].includes(action) && this.amendmentReviews.all().some((p) => p.slug === state!.slug && ["pending", "interrupted"].includes(p.status)))
         return { ok: false, message: "This goal has an unresolved staged amendment. Resolve that exact review in Composer chat with goal_resolve_amendment before resuming or verifying; there is no sidebar Accept." }
       const contract = this.contractOf(state)
+      // T207: separation of duties. The worker (and anything it spawned) never
+      // judges its own goal; the lineage above it signs off kind:human
+      // criteria only and never accepts a protected change. A native decision
+      // the host bound and reserved keeps its own consent path.
+      const run = state
+      const standing = isSensitive(action) || act.source === "tool" ? await this.standingIn(run, sessionID) : "outside"
+      const verdictId = (arg ?? "").trim().split(/\s+/)[0]?.toUpperCase()
+      const unknownCriterion = (action === "approve" || action === "reject") && !contract?.criteria.some((c) => c.id === verdictId)
+      if (isSensitive(action) && !act.decided && !unknownCriterion) {
+        const refusal = standing === "unknown"
+          ? `Refused: the acting session's ancestry could not be read, so its standing toward goal "${run.slug}" is unknown. Act from a session the host can read. Nothing changed.`
+          : actRefusal(this.actFacts(run, contract, action, arg, standing))
+        if (refusal) {
+          this.store.ledger(run.slug, { type: "lineage-refused", action, actorSessionID: sessionID, ...(act.agent ? { agent: act.agent } : {}), standing, source: act.source ?? "rpc", authority: "guardrail", runId: run.runId, lock: run.lock, ...(arg ? { arg } : {}) })
+          return { ok: false, message: refusal }
+        }
+      }
+      const parentAct = (ok?: boolean) => standing === "parent" && this.store.ledger(run.slug, { type: "parent-act", action, actorSessionID: sessionID, ...(act.agent ? { agent: act.agent } : {}),
+        source: act.source ?? "rpc", authority: "guardrail", parentOf: run.sessionID, runId: run.runId, lock: run.lock, ...(arg ? { arg } : {}), ...(ok === undefined ? {} : { ok }) })
+      // An archive moves the folder, so its receipt is written before the move.
+      if (action === "archive") parentAct()
+      const result = await (async (state: RunState): Promise<{ ok: boolean; message: string }> => {
       switch (action) {
         case "pause":
           clearTimeout(this.timers.get(state.sessionID))
@@ -3903,7 +3974,7 @@ export class GoalApp {
           const criterion = contract?.criteria.find((c) => c.id === id)
           if (!criterion) return { ok: false, message: `Unknown criterion "${id}".` }
           state.criteria[criterion.id] = { status: action === "approve" ? "pass" : "fail", by: "human", at: Date.now(), detail: action === "approve" ? "approved by the owner" : `rejected by the owner: ${(arg ?? "").slice(id.length).trim() || "no reason given"}`, rejections: 0 }
-          this.store.ledger(state.slug, { type: action, criterion: criterion.id })
+          this.store.ledger(state.slug, { type: action, criterion: criterion.id, actorSessionID: sessionID })
           if (state.status === "needs_review" && action === "approve" && contract) {
             this.persist(state)
             await this.transcript(state.sessionID, `◎ owner approved ${criterion.id} (final — never re-checked). ${criterion.statement}`)
@@ -3920,6 +3991,10 @@ export class GoalApp {
           return { ok: true, message: `${criterion.id} ${action === "approve" ? "approved" : "rejected"} — /goal verify · /goal status` }
         }
       }
+      return { ok: false, message: `Unsupported owner action "${action}".` }
+      })(run)
+      if (action !== "archive") parentAct(result.ok)
+      return result
   }
 
   // ───────────────────────────── registrations
@@ -4234,7 +4309,7 @@ export class GoalApp {
       case "rebase":
       case "bless":
       case "decompose": {
-        const result = await this.ownerAct(sessionID, sub as any, arg)
+        const result = await this.ownerAct(sessionID, sub as any, arg, "dialog", undefined, "command")
         return say(result.message, result.ok ? "success" : "error")
       }
       case "cleo": {
@@ -4475,15 +4550,8 @@ export class GoalApp {
     }
   }
 
-  private async manageGoal(sessionID: string, action: ManageAction, target: GoalTarget, forceReview = false, commit?: string) {
+  private async manageGoal(sessionID: string, action: ManageAction, target: GoalTarget, forceReview = false, commit?: string, extra: { arg?: string; agent?: string } = {}) {
     return this.serial(async () => {
-      // T183: the baseline rebase is an OWNER act. The worker's goal_manage
-      // tool reaches here with forceReview; a worker must never move the
-      // verification baseline — after an INTEGRITY failure it could otherwise
-      // launder its own claim by asking for a rebase. Only the owner's own
-      // command/TUI surface reaches the act below.
-      if (action === "rebase" && forceReview)
-        return { ok: false, actionExecuted: false, message: "A baseline rebase is an owner-only act: a worker tool call or agent-supplied text cannot authorize moving the run's baseline. The owner runs /goal rebase <commit> (default HEAD) in Composer. Nothing changed." }
       if (!/^[a-f0-9]{64}$/.test(target.lock)) return { ok: false, message: "Invalid target lock; nothing executed." }
       try {
         const actor: any = await this.ctx.session.get({ sessionID } as any)
@@ -4518,6 +4586,16 @@ export class GoalApp {
       }
       const state = selected ? this.runOf(selected.slug, selected.runId) : this.stateFor(sessionID)
       if (!state) return { ok: false, message: "The selected run is unavailable; no other goal was used as a fallback." }
+      // T183/T207: a tool call may rebase, bless, approve or reject only as the
+      // goal's host-recorded parent session. A worker could otherwise launder
+      // its own claim (rebase after an INTEGRITY failure, approve its own work).
+      const standing = forceReview && isParentAct(action) ? await this.standingIn(state, sessionID) : "outside"
+      const asParent = forceReview && standing === "parent"
+      if (forceReview && isSensitive(action) && !asParent) {
+        const refusal = standing === "worker" || standing === "descendant" ? actRefusal({ action, standing, slug: state.slug, ...(parentOf(state) ? { parent: parentOf(state) } : {}) }) : undefined
+        this.store.ledger(state.slug, { type: "lineage-refused", action, actorSessionID: sessionID, ...(extra.agent ? { agent: extra.agent } : {}), standing, source: "tool", authority: "guardrail", runId: state.runId, lock: state.lock })
+        return { ok: false, actionExecuted: false, message: refusal ?? `A ${action} through goal_manage is reserved to the goal's recorded parent session (the session that launched it fresh); this session is not it. The owner runs /goal ${action} … ${state.slug} from a session outside the goal's lineage. Nothing changed.` }
+      }
       const unavailable = action === "attach" ? !selected.attachable ? "Only a stopped live goal can attach." : undefined : ownerCan(state, action)
       if (unavailable) return { ok: false, message: unavailable }
       if (action === "verify" && state.status === "verifying") return { ok: false, message: "The selected goal is already verifying." }
@@ -4543,6 +4621,14 @@ export class GoalApp {
             ? "An accepted amendment is committing; inspect its recovery receipt. No impossible resume review was offered."
             : `Resolve amendment ${amendment.id} in its authoring session ${amendment.sessionID} before ${action}. If that session is unavailable, stage the validated diff in a live session for a NEW owner review; no old approval transfers. No ${action} question was offered.` }
         }
+      }
+      // T207: the recorded parent executes directly, with no human: the same
+      // owner transition, journaled as a parent-act with the acting session.
+      if (asParent) {
+        const argument = action === "rebase" ? commit : action === "bless" || action === "approve" || action === "reject" ? extra.arg : undefined
+        const result = await this.ownerActLocked(sessionID, action, argument, undefined, selected, { source: "tool", ...(extra.agent ? { agent: extra.agent } : {}) })
+        this.store.ledger(selected.slug, { type: "manager-action", actorSessionID: sessionID, targetRunId: selected.runId, action, ok: result.ok, message: result.message, as: "parent" })
+        return result
       }
       if (forceReview && action === "resume" && state.sessionID === sessionID) {
         const generationAt = Math.max(state.createdAt, ...state.amendments.filter((a) => a.status === "accepted").map((a) => a.at),
@@ -4773,12 +4859,12 @@ export class GoalApp {
     }
 
     const tools = [
-      tool("manage", "Request a supported lifecycle operation on the EXACT selected project goal. Use goal_inventory for target key/runId/lock/sessionID (it lists live goals by default; pass terminal:true to see terminal and archived goals, e.g. to archive or inspect one). A current, explicit owner resume/continue message can authorize one resume of that same session/run/lock; the host reads and consumes the original message, never worker-supplied consent. Otherwise a native owner decision is prepared. A baseline rebase (action \"rebase\", optional commit, default HEAD) is OWNER-ONLY and a worker call is refused — the owner runs /goal rebase. Cannot waive criteria, approve evidence or execute arbitrary owner operations.", { properties: { action: { type: "string", enum: ["pause", "resume", "verify", "attach", "abort", "archive", "rebase"] }, target: GoalRpc.methods.manage.input.properties.target, commit: { type: "string", maxLength: 200, description: "rebase only: the commit the run's baseline moves to (default HEAD)" } }, required: ["action", "target"] }, async (args, context) => {
+      tool("manage", "Request a supported lifecycle operation on the EXACT selected project goal. Use goal_inventory for target key/runId/lock/sessionID (it lists live goals by default; pass terminal:true to see terminal and archived goals, e.g. to archive or inspect one). A current, explicit owner resume/continue message can authorize one resume of that same session/run/lock; the host reads and consumes the original message, never worker-supplied consent. Otherwise a native owner decision is prepared. The goal's recorded PARENT session (the session that launched it fresh) executes pause/resume/verify/rebase/bless/approve/reject directly, journaled as a parent-act: approve/reject apply only to kind:human criteria, and a bless (or a rebase whose range touches protected paths) is refused to every session in the goal's lineage, the parent included: only the owner's session or a lead outside the lineage accepts a protected change. The goal's own worker, and any session spawned below it, is refused rebase/bless/approve/reject on that goal. Cannot waive host or verifier checks.", { properties: { action: { type: "string", enum: ["pause", "resume", "verify", "attach", "abort", "archive", "rebase", "bless", "approve", "reject"] }, target: GoalRpc.methods.manage.input.properties.target, commit: { type: "string", maxLength: 200, description: "rebase only: the commit the run's baseline moves to (default HEAD)" }, arg: { type: "string", maxLength: 2000, description: "bless: '<protected path> [commit]'; approve/reject: '<C#> [reason]'" } }, required: ["action", "target"] }, async (args, context) => {
         // After reload this instance may have missed execution.started. A
         // model tool call proves the turn is still busy; resume must not
         // enqueue a competing kickoff alongside this owner-approved work.
         this.factsOf(context.sessionID).busy = true
-        return this.manageGoal(context.sessionID, args.action, args.target, true, args.commit ? String(args.commit) : undefined)
+        return this.manageGoal(context.sessionID, args.action, args.target, true, args.commit ? String(args.commit) : undefined, { ...(args.arg ? { arg: String(args.arg) } : {}), ...(context.agent ? { agent: String(context.agent) } : {}) })
       }),
       tool("inventory", "Read the goal contracts in THIS project, live first: by default every live goal (draft, running/waiting/verifying, paused, blocked, needs_review, limited) as its exact goal_manage target (key/runId/lock/sessionID) plus a one-line summary, and only a COUNT of terminal/archived goals. terminal:true also lists terminal/archived goals; key returns that one goal's full record (intent, outcome, steps, criteria, metadata). Goal contracts are not CLEO tasks; never infer a goal parent from a task ID. Unknown/missing metadata is reported honestly; this performs no lifecycle operation.", { properties: { terminal: { type: "boolean", description: "Also list terminal (complete/failed/aborted/superseded) and archived goals." }, key: { type: "string", maxLength: 300, description: "One goal's exact key: return its full record instead of the summary." }, offset: { type: "integer", minimum: 0, description: "Skip this many rows of each list (25 are shown at a time); the hint names the next offset." } } }, async (args) => {
         if (typeof args.key === "string") {
@@ -4821,7 +4907,10 @@ export class GoalApp {
         // The read resolves from disk instead of claiming no goal is running.
         const state = this.stateFor(context.sessionID)
         if (!state) return "No goal is running in this session."
-        return this.view(state) ?? { status: state.status }
+        const view = this.view(state) ?? { status: state.status }
+        // T207: the most recent authority acts (parent acts and guardrail refusals).
+        const authorityActs = this.store.recent(state.slug, 1000).filter((e) => e.type === "parent-act" || e.type === "lineage-refused").slice(-5)
+        return authorityActs.length ? { ...view, authorityActs } : view
       }),
       tool(
         "progress",

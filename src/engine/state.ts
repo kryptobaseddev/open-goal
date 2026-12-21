@@ -123,6 +123,14 @@ export type RunState = {
   blessed?: Array<{ path: string; commit: string; blob: string; at: number }>
   amendments: Array<{ change: string; rationale: string; at: number; status: "proposed" | "accepted" | "rejected" }>
   handoff?: Handoff
+  /**
+   * T207: the session that launched this run, as the host observed it (the
+   * fresh start's invoking session). Never taken from a tool argument or the
+   * contract. Optional and additive.
+   */
+  parentSessionID?: string
+  /** T207: sessions this run was attached away from; they stay its workers. */
+  workers?: string[]
   /** v0.8.0: peer availability announcements and the candidates they produced. */
   peer?: {
     lastAt?: number

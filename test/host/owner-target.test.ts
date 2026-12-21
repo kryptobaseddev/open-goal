@@ -93,9 +93,14 @@ describe("owner target (T194)", () => {
       const before = { demo: await baseOf(host, "demo"), second: await baseOf(host, "second"), prog: await baseOf(host, "prog") }
 
       // AC1 — three live goals; the owner's session is bound to demo, so "/goal
-      // rebase" with no slug acts on demo and touches nothing else.
+      // rebase" with no slug targets demo. T207: that session is demo's worker,
+      // so the rebase is refused (separation of duties) and nothing moves; a
+      // session outside demo's lineage naming it rebases demo and nothing else.
       const merged1 = commitFile(host, "upstream.txt", "merged change 1\n", "test: merged change 1")
       await command(host, owner, "rebase")
+      await until(async () => (await ledger(host, "demo")).find((e) => e.type === "lineage-refused" && e.actorSessionID === owner), 15000)
+      expect(await baseOf(host, "demo")).toBe(before.demo)
+      await command(host, await newSession(host), "rebase demo")
       await rebasedTo(host, "demo", merged1)
       expect(await baseOf(host, "second")).toBe(before.second)
       expect(await baseOf(host, "prog")).toBe(before.prog)
