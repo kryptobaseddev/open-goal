@@ -665,6 +665,7 @@ export class GoalApp {
     if (!isActive(state.status)) state.activity = undefined // T053: no stale tracer on stopped/terminal states
     const outcome = this.store.writeRun(state, options)
     if (!outcome.written) {
+      if (process.env.OCGOAL_DIAG_EMIT === "1") this.store.ledger(state.slug, { type: "diag-refused", engine: this.diagId, status: state.status }) // T198-DIAG (temporary)
       // T172: a newer VALID run.json exists (an owner repair, or a successor
       // run). The store left the disk bytes untouched and journalled the
       // receipt; never refresh the derived index or the UI from a snapshot the
@@ -853,9 +854,15 @@ export class GoalApp {
     }
   }
 
+  private diagId = Math.random().toString(36).slice(2, 8) // T198-DIAG (temporary)
   private emitUpdate(state: RunState) {
     const view = this.view(state)
-    void this.rpc?.events.emit("updated", { sessionID: state.sessionID, view: view ?? null }).catch(() => {})
+    const diag = process.env.OCGOAL_DIAG_EMIT === "1" // T198-DIAG (temporary)
+    const at = Date.now()
+    if (diag) this.store.ledger(state.slug, { type: "diag-emit", engine: this.diagId, status: view?.status ?? null, rpc: !!this.rpc })
+    const p = this.rpc?.events.emit("updated", { sessionID: state.sessionID, view: view ?? null })
+    void p?.then(() => { if (diag) this.store.ledger(state.slug, { type: "diag-emitted", engine: this.diagId, status: view?.status ?? null, ms: Date.now() - at }) })
+      .catch((e: unknown) => { if (diag) this.store.ledger(state.slug, { type: "diag-emit-failed", engine: this.diagId, status: view?.status ?? null, error: String((e as any)?.message ?? e) }) })
   }
 
   /**

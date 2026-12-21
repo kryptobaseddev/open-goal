@@ -42,7 +42,7 @@ describe("snapshot convergence across reloads (T072)", () => {
       const sessionID = await newSession(host)
       const goalRpc = () => (host.client as any).rpc(GoalRpc)
       const updates: any[] = []
-      goalRpc().events.on("updated", (event: any) => updates.push(event.data))
+      goalRpc().events.on("updated", (event: any) => updates.push({ ...event.data, _at: Date.now() }))
       const snapshot = async () => (await goalRpc().snapshot({ sessionID })).view
       const waitForView = async (pred: (view: any) => boolean, timeoutMs = 60000) =>
         until(async () => {
@@ -65,7 +65,7 @@ describe("snapshot convergence across reloads (T072)", () => {
       // so the terminal push asserted below cannot beat it.
       await until(async () => (await ledger(host)).some((e) => e.type === "restart-resume"), 20000)
       const reattached: any[] = []
-      goalRpc().events.on("updated", (event: any) => reattached.push(event.data))
+      goalRpc().events.on("updated", (event: any) => reattached.push({ ...event.data, _at: Date.now() }))
       await until(async () => reattached.length > 0, 30000)
       gate.open = true
 
@@ -88,11 +88,13 @@ describe("snapshot convergence across reloads (T072)", () => {
       // the reload — not only the initial attachment saw it)
       const afterReload = [...updates.slice(seenAfterReload), ...reattached]
       if (!afterReload.some((u) => u.view?.status === "complete")) { // T198-DIAG (temporary)
-        console.log("T198-DIAG updates", JSON.stringify(updates.map((u: any) => [u.view?.status ?? "x", u.view?.turn ?? null])), "seen", seenAfterReload, "reattached", JSON.stringify(reattached.map((u: any) => [u.view?.status ?? "x", u.view?.turn ?? null])))
-        console.log("T198-DIAG ledger", JSON.stringify((await ledger(host)).map((e: any) => [e.t, e.type, e.status ?? e.kind ?? e.reason ?? ""])))
-        console.log("T198-DIAG errors", await host.readProject(".opencode/goals/_errors/ledger.jsonl").catch(() => "none"))
-        console.log("T198-DIAG run", (await host.readProject(".opencode/goals/demo/run.json")).slice(0, 600))
-        console.log("T198-DIAG log", host.log().slice(-4000))
+        const failAt = Date.now()
+        await Bun.sleep(8000)
+        const fmt = (a: any[]) => JSON.stringify(a.map((u: any) => [u.view?.status ?? "x", u._at]))
+        console.log("T198-DIAG failAt", failAt, "updates", fmt(updates), "seen", seenAfterReload, "reattached", fmt(reattached))
+        console.log("T198-DIAG ledger", JSON.stringify((await ledger(host)).map((e: any) => [e.t ?? e.at, e.type, e.engine ?? "", e.status ?? e.kind ?? e.reason ?? "", e.ms ?? e.error ?? ""])))
+        const disk = JSON.parse(await host.readProject(".opencode/goals/demo/run.json"))
+        console.log("T198-DIAG run", JSON.stringify({ status: disk.status, revision: disk.revision, writtenBy: disk.writtenBy, writtenAt: disk.writtenAt }))
       }
       expect(afterReload.some((u) => u.view?.status === "complete")).toBe(true)
 

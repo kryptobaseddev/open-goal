@@ -96,9 +96,11 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: npm install -g @opencode/cli@2.6.6
       - name: Loop
+        env:
+          OCGOAL_DIAG_EMIT: "1"
         run: |
           export OPENCODE_BINARY="$(command -v opencode)"
           for i in $(seq 1 12); do
-            bun test test/host/refresh-convergence.test.ts --timeout 120000 2>&1 | grep -E "T198-DIAG|\(pass\)|\(fail\)" || true
-            bun test test/host/session-goal-shadowing.test.ts --timeout 120000 2>&1 | grep -E "T198-DIAG|\(pass\)|\(fail\)" || true
+            bun test test/host/refresh-convergence.test.ts --timeout 120000 2>&1 | grep -E 'T198-DIAG|\(pass\)|\(fail\)' || true
+            bun test test/host/session-goal-shadowing.test.ts --timeout 120000 2>&1 | grep -E 'T198-DIAG|\(pass\)|\(fail\)|error:|Expected|Received|anonymous' || true
           done

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { DEMO_GOAL, goalHost, newSession, run, script, waitStatus } from "./goal.helpers"
+import { DEMO_GOAL, goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
 import { GoalRpc } from "../../src/rpc"
 import { until } from "./harness"
 
@@ -32,7 +32,12 @@ test("after a reload the session's active goal is the running one, not a complet
     expect(finished.status).toBe("complete")
 
     await host.client.session.command({ sessionID: owner, name: "goal", text: "start a-live" } as never)
-    const live = await waitStatus(host, ["waiting"], 20000, "a-live")
+    const live = await waitStatus(host, ["waiting"], 20000, "a-live").catch(async (e) => { // T198-DIAG (temporary)
+      console.log("T198-DIAG pre-reload", (await host.readProject(".opencode/goals/a-live/run.json").catch(() => "none")).slice(0, 300).replace(/\n/g, " "))
+      console.log("T198-DIAG ledger a-live", JSON.stringify((await ledger(host, "a-live").catch(() => [])).map((e: any) => [e.t, e.type, e.status ?? e.kind ?? e.reason ?? ""])))
+      console.log("T198-DIAG ledger z", JSON.stringify((await ledger(host, "z-finished").catch(() => [])).map((e: any) => [e.t, e.type, e.status ?? e.kind ?? e.reason ?? ""])))
+      throw e
+    })
 
     // A host reload rebuilds every mirrored run from disk.
     await host.client.location.reload()
@@ -44,9 +49,8 @@ test("after a reload the session's active goal is the running one, not a complet
       return snapshot?.view?.slug === "a-live" ? snapshot : undefined
     }, 20000).catch(async (e) => {
       console.log("T198-DIAG snap", JSON.stringify(lastSnap))
-      for (const slug of ["a-live", "z-finished"]) console.log("T198-DIAG", slug, (await host.readProject(`.opencode/goals/${slug}/run.json`).catch(() => "none")).slice(0, 400))
+      for (const slug of ["a-live", "z-finished"]) console.log("T198-DIAG", slug, (await host.readProject(`.opencode/goals/${slug}/run.json`).catch(() => "none")).slice(0, 400).replace(/\n/g, " "))
       console.log("T198-DIAG errors", await host.readProject(".opencode/goals/_errors/ledger.jsonl").catch(() => "none"))
-      console.log("T198-DIAG log", host.log().slice(-4000))
       throw e
     })
     expect(active.view.slug).toBe("a-live")
