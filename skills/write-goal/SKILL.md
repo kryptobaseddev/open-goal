@@ -3,8 +3,8 @@ name: write-goal
 description: 'Interview the owner and write a goal contract (a goal.yaml under the project goal store: .cleo/goals by default, .opencode/goals when pinned) that an autonomous goal loop can run until the host proves it done — a "grill me" session through the ask tool that turns a rough intention into an end state, binary criteria with real checks, invariants, protected oracles, non-goals, an optional budget and stop rules, then launches it. The same interview continues or optimizes an existing goal: it asks only the decisions that goal does not already answer, and optimizing stages an amendment on the existing run instead of writing a second goal. Use when the user wants to set up, write, draft, refine, continue or optimize a goal, run something "until it''s done", use goal mode or /goal, make an agent loop on a task unattended, or says "grill me on this", "turn this into a goal", "goal new", "write-goal". In OpenCode, a bare "/goal new" phrasing is command-routed: the plugin attaches this skill explicitly, so no description-based triggering is needed for that phrasing — trigger evals should measure prose phrasings only. Do NOT use for ordinary one-off requests the user did not ask to turn into a goal.'
 license: MIT
 metadata:
-  version: "0.3.1"
-  last_updated: "2026-12-17 21:15:00"
+  version: "0.3.2"
+  last_updated: "2026-12-21 21:30:00"
   author: kryptobaseddev
   tags: "opencode, goal, goal-mode, planning, interview, autonomous-agents"
   # T161: the tools this skill may instruct the worker to call. Validated by
@@ -148,12 +148,14 @@ interruptions: `autonomy.amend` lists change classes (`timeout`, `budget`,
 `/goal revert <slug>`. The owner sets it; the agent can never widen it.
 `autonomy.delegate` (`[rebase, bless]`, either or both) lets a lead session that
 is not the goal's worker, or below it, run that owner act through `goal_manage`,
-journalled as a delegation. A delegated bless, or a rebase over protected paths,
-still runs only when every protected-path commit in its range predates the run
-(an ancestor of its start commit) or was seen by the host being made in a turn
-of a session outside the worker lineage while no other turn was running. Every
-other commit, and any range git cannot read, refuses it. Offer it only when the
-owner wants a lead to unblock committed oracle changes with no human. Ask
+journalled as a delegation. A delegated bless runs only when every
+protected-path commit in it is on the remote default branch through a merged PR
+that carries a cleo review verdict from a session outside the goal's lineage
+(checked fresh with gh and cleo; a failure refuses). A delegated rebase over
+protected paths also accepts commits that predate the run, or that the lead's
+own shell call made during its turn while no other turn was running; a commit
+from any other process, and any range git cannot read, refuses it. Offer it only
+when the owner wants a lead to unblock committed oracle changes with no human. Ask
 whether the verifier must read sibling folders; list them under
 `verification.read` (read-only) instead of letting rounds time out.
 

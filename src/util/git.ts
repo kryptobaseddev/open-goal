@@ -139,8 +139,11 @@ export const worktreeBlob = (cwd: string, path: string): string | undefined => {
 /** T207: the files that differ between two commits, relative to `cwd`.
  *  `--relative` keeps them project-relative (the base protect globs use) when
  *  the project sits below the git root, and drops files outside it. */
-export const filesBetween = (cwd: string, from: string, to: string): string[] =>
-  from.startsWith("-") || to.startsWith("-") ? [] : git(cwd, ["diff", "--name-only", "--relative", from, to, "--"]).out.split("\n").filter(Boolean)
+export function filesBetween(cwd: string, from: string, to: string): string[] | undefined {
+  if (from.startsWith("-") || to.startsWith("-")) return undefined
+  const r = git(cwd, ["diff", "--name-only", "--relative", "--end-of-options", from, to, "--"])
+  return r.ok ? r.out.split("\n").filter(Boolean) : undefined
+}
 
 /** T197: the commits in `from..to` (newest first) with their author, subject,
  *  raw trailer block and the project-relative files each touched. A merge is
@@ -188,23 +191,27 @@ export function notAncestors(cwd: string, shas: string[], base: string): Set<str
   return new Set(shas.filter((s) => out.has(s)))
 }
 
-/** T197: every ref tip and HEAD, for "which commits appeared since". */
-export function refTips(cwd: string): string[] | undefined {
+/** T197: every commit object in the repository now, packed or loose,
+ *  reachable or not (a commit-tree result, a deleted branch's commits).
+ *  A commit absent from a turn's starting set was created during that turn.
+ *  undefined when git fails. */
+export function commitObjects(cwd: string): Set<string> | undefined {
   if (!isRepo(cwd)) return undefined
-  const refs = git(cwd, ["for-each-ref", "--format=%(objectname)"])
-  if (!refs.ok) return undefined
-  const head = headCommit(cwd)
-  return [...new Set([...refs.out.split("\n").map((s) => s.trim()).filter(Boolean), ...(head ? [head] : [])])]
+  const r = git(cwd, ["cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectname)"])
+  if (!r.ok) return undefined
+  const out = new Set<string>()
+  for (const line of r.out.split("\n")) if (line.startsWith("commit ")) out.add(line.slice(7).trim())
+  return out
 }
 
-/** T197: commits reachable from any ref or HEAD now but from none of `tips`
- *  (the commits that appeared since those tips were read, on any ref).
- *  undefined when git fails. */
-export function commitsSince(cwd: string, tips: string[]): string[] | undefined {
-  if (!isRepo(cwd) || tips.some((t) => t.startsWith("-"))) return undefined
-  const r = git(cwd, ["rev-list", "--all", "HEAD", ...tips.map((t) => `^${t}`), "--"])
-  return r.ok ? r.out.split("\n").map((s) => s.trim()).filter(Boolean) : undefined
+/** T197: the URL configured for `origin`, as written (url.insteadOf is not
+ *  applied here; the fetch that proves a commit applies the user's own config). */
+export function remoteUrl(cwd: string, remote = "origin"): string | undefined {
+  if (remote.startsWith("-")) return undefined
+  const r = git(cwd, ["config", "--get", `remote.${remote}.url`])
+  return r.ok ? r.out.trim() || undefined : undefined
 }
+
 
 /** T197: lines added and removed in `path` between two commits. */
 export function numstat(cwd: string, from: string, to: string, path: string): { added: number; removed: number } {

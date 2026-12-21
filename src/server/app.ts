@@ -60,9 +60,11 @@ import { flagCriterion, recordClaim, recordProgress, reportBlocker, scheduleWait
 const askedDecisionIds = new Set<string>()
 
 import { ascendingId, runId as newRunId } from "../util/ids"
-import { blobAt, changedSince, commitsSince, filesBetween, fingerprint, gitDigest, headCommit, matchesAny, isAncestor, notAncestors, numstat, rangeCommits, refTips, resolveCommit, topLevel, worktreeBlob } from "../util/git"
+import { blobAt, changedSince, commitObjects, filesBetween, fingerprint, gitDigest, headCommit, matchesAny, isAncestor, notAncestors, numstat, rangeCommits, remoteUrl, resolveCommit, topLevel, worktreeBlob } from "../util/git"
+import { AttributionStore, attestPrefix, type AttributionRecord } from "./attribution-store"
+import { githubProofs, type ReviewLineage } from "./github-proof"
 import { actRefusal, goalLineage, isParentAct, isSensitive, parentOf, standingOf, workerSessions, type ActFacts, type Standing } from "../engine/authority"
-import { delegationDecision, isDelegable, type CommitFacts, type Provenance } from "../engine/delegation"
+import { delegationDecision, isDelegable, judgeCommit, reviewedDecision, type CommitFacts, type Provenance } from "../engine/delegation"
 import { runHostCheck, verifyClaim, type VerifierVerdict } from "../verify/pipeline"
 import { compactTranscript, contractVerifierModel, exchangeEmpty, parseFallbackVerdicts, verdictsFromTranscript, verifierCause } from "../verify/verifier-transcript"
 import { demotionReason } from "../verify/evidence"
@@ -153,7 +155,16 @@ export class GoalApp {
    *  it (on any ref) are attributed to its session. A turn that overlapped
    *  another is tainted: its commits stay unattributed. Lost on reload, which
    *  only ever leaves commits unattributed (refused). */
-  private openTurns = new Map<string, { tips: Map<string, string[]>; tainted: boolean }>()
+  /** T197: turns in flight: the commit objects that existed when each began, per root. */
+  private openTurns = new Map<string, { objects: Map<string, Set<string>>; tainted: boolean }>()
+  /** T197: the attestation nonces of each session's shell calls since its turn began. */
+  private attestations = new Map<string, string[]>()
+  private attributionStore?: AttributionStore
+  /** T197: the host-owned attribution record store, outside the worktree. */
+  private get attr() {
+    this.attributionStore ??= new AttributionStore(this.root)
+    return this.attributionStore
+  }
   private legacyLaunchForms = new Map<string, { sessionID: string; slug: string; lock: string; fieldKey: string; value: string; label: string }>()
   /** T066: the session's offered-but-unanswered decision, for resolution pairing. */
   private pendingDecisions = new Map<string, { id: string; kind: string; slug: string; at: number; message: EngineMessage }>()
@@ -1414,8 +1425,9 @@ export class GoalApp {
       // The seam names the producer: the adapter knows its own identity and the
       // serving version, so the run and the adapter can never disagree.
       const state = initialRun(contract, { sessionID, runId: newRunId(), lock, commit: headCommit(exec), harness: this.adapter.identity({ version: this.packageVersion }) })
-      // T197: the commit the run started from; only its ancestors predate the run.
-      if (state.base.commit) state.startCommit = state.base.commit
+      // T197: the commit the run started from (only its ancestors predate the
+      // run) and its origin, in host storage outside the worktree.
+      if (state.base.commit) { const remote = remoteUrl(exec); this.attr.write(state.runId, { startCommit: state.base.commit, attribution: {}, openTurns: [], ...(remote ? { remote } : {}) }) }
       // T169: a declared workstream belongs to the run from the start — pending
       // until its brief is sent. No workstream means the run is unchanged.
       const plannedWorkstreams = planWorkstreams(contract)
@@ -1778,7 +1790,8 @@ export class GoalApp {
       // turn started; an owner chat or read in a paused session is not the run's.
       const run = this.runs.get(sid)
       facts.drives = run ? isActive(run.status) : undefined
-      this.turnStarted(sid)
+      // T197: serialized like turnEnded, so a start never interleaves an end.
+      void this.serial(async () => this.turnStarted(sid))
     }
     if (type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted") {
       this.factsOf(sid).busy = false
@@ -2321,57 +2334,94 @@ export class GoalApp {
   }
 
   /** T197: a turn started. Every turn already in flight (here, or recorded
-   *  by an earlier engine) taints it and is tainted by it; the ref tips are
-   *  read so the commits that appear during it can be attributed at its end. */
+   *  by an earlier engine) taints it and is tainted by it; the commit objects
+   *  that exist now are read, so only those created during it are its own. */
   private turnStarted(sid: string) {
-    const runs = this.delegatingRuns()
+    const runs = this.delegatingRuns().map((r) => ({ ...r, record: this.attr.read(r.state.runId) }))
     if (!runs.length) return
-    const recorded = new Set(runs.flatMap((r) => r.state.openTurns ?? []))
+    const recorded = new Set(runs.flatMap((r) => r.record?.openTurns ?? []))
     recorded.delete(sid) // a new turn of a session means its earlier one ended
     const others = new Set([...this.openTurns.keys(), ...recorded])
     others.delete(sid)
     for (const [other, turn] of this.openTurns) if (other !== sid) turn.tainted = true
-    const tips = new Map<string, string[]>()
-    for (const { root } of runs) if (!tips.has(root)) { const t = refTips(root); if (t) tips.set(root, t) }
-    this.openTurns.set(sid, { tips, tainted: others.size > 0 })
-    for (const { state } of runs) {
-      state.openTurns = [...new Set([...(state.openTurns ?? []), sid])]
-      this.persist(state)
-    }
+    const objects = new Map<string, Set<string>>()
+    for (const { root } of runs) if (!objects.has(root)) { const o = commitObjects(root); if (o) objects.set(root, o) }
+    this.openTurns.set(sid, { objects, tainted: others.size > 0 })
+    this.attestations.delete(sid)
+    for (const { state, record } of runs) if (record) this.attr.write(state.runId, { ...record, openTurns: [...new Set([...record.openTurns, sid])] })
   }
 
-  /** T197: a turn ended. The commits that appeared on any ref during it are
-   *  the worker's when its session stands in the worker lineage, and a lead's
-   *  only when it stands outside that lineage and no other turn overlapped
-   *  it. Otherwise nothing is recorded, so those commits stay unattributed
-   *  and a delegated act over them is refused. */
+  /** T197: a turn ended. The commit objects created during it are the
+   *  worker's when its session stands in the worker lineage. A session
+   *  outside it is credited only with those its own shell calls attested
+   *  (the per-call hook record), and only when no other turn overlapped it.
+   *  Anything else created during the turn stays unattributed, so a
+   *  delegated rebase over it is refused. A worker mark is never replaced. */
   private async turnEnded(sid: string) {
     const turn = this.openTurns.get(sid)
     this.openTurns.delete(sid)
+    const nonces = this.attestations.get(sid) ?? []
+    this.attestations.delete(sid)
+    const attested = new Set(nonces.flatMap((n) => this.attr.attested(n)))
     for (const { state, root } of this.delegatingRuns()) {
-      const wasOpen = state.openTurns?.includes(sid)
-      if (wasOpen) state.openTurns = state.openTurns!.filter((s) => s !== sid)
-      const tips = turn?.tips.get(root)
-      const seen = tips ? commitsSince(root, tips) : undefined
-      if (!seen?.length) { if (wasOpen) this.persist(state); continue }
+      const record = this.attr.read(state.runId)
+      if (!record) continue
+      const wasOpen = record.openTurns.includes(sid)
+      record.openTurns = record.openTurns.filter((s) => s !== sid)
+      const before = turn?.objects.get(root)
+      const now = before ? commitObjects(root) : undefined
+      const created = before && now ? [...now].filter((sha) => !before.has(sha)) : []
+      if (!created.length) { if (wasOpen) this.attr.write(state.runId, record); continue }
       const standing = await this.standingIn(state, sid)
-      const as = standing === "worker" || standing === "descendant" ? "worker" : !turn!.tainted && standing !== "unknown" ? "lead" : undefined
-      if (as) {
-        const kept = state.attribution && state.base.commit ? notAncestors(root, Object.keys(state.attribution), state.base.commit) : undefined
-        state.attribution = Object.fromEntries([...Object.entries(state.attribution ?? {}).filter(([sha]) => !kept || kept.has(sha)), ...seen.map((sha) => [sha, { by: sid, as }] as const)])
-      }
-      this.persist(state, { announce: [{ type: "commits-attributed", runId: state.runId, sessionID: sid, ...(as ? { as } : { as: "none", why: standing === "unknown" ? "standing unknown" : "another turn overlapped" }), commits: seen.slice(0, 50), count: seen.length }] })
+      const worker = standing === "worker" || standing === "descendant"
+      const lead = !worker && !turn!.tainted && standing !== "unknown"
+      const credited = worker ? created : lead ? created.filter((sha) => attested.has(sha)) : []
+      const as = worker ? "worker" as const : "lead" as const
+      const kept = state.base.commit ? notAncestors(root, Object.keys(record.attribution), state.base.commit) : undefined
+      const attribution = Object.fromEntries(Object.entries(record.attribution).filter(([sha]) => !kept || kept.has(sha)))
+      for (const sha of credited) if (attribution[sha]?.as !== "worker") attribution[sha] = { by: sid, as }
+      this.attr.write(state.runId, { ...record, attribution })
+      const left = created.filter((sha) => !credited.includes(sha))
+      this.store.ledger(state.slug, { type: "commits-attributed", runId: state.runId, sessionID: sid, as: credited.length ? as : "none",
+        ...(left.length ? { unattributed: left.slice(0, 50), why: standing === "unknown" ? "standing unknown" : turn!.tainted ? "another turn overlapped" : "not created by this session's own shell call" } : {}),
+        commits: credited.slice(0, 50), count: credited.length })
     }
   }
 
   /** T197: who made which commits, for a delegated act on this goal: the
-   *  sessions and run ids of its worker lineage, and its start commit. */
-  private provenanceFor(state: RunState): Provenance {
+   *  sessions and run ids of its worker lineage, and its start commit from
+   *  the host record (absent when the record is missing or unreadable). */
+  private provenanceFor(state: RunState, record: AttributionRecord | undefined): Provenance {
     const runs = this.knownRuns()
     const lineage = goalLineage(state, runs)
     const sessions = new Set([...lineage.workers, ...lineage.descendants])
     const mine = runs.filter((r) => r.runId === state.runId || [...workerSessions(r)].some((s) => sessions.has(s)))
-    return { workerSessions: sessions, workerRuns: new Set(mine.map((r) => r.runId)), ...(state.startCommit ? { startCommit: state.startCommit } : {}) }
+    return { workerSessions: sessions, workerRuns: new Set(mine.map((r) => r.runId)), ...(record ? { startCommit: record.startCommit } : {}) }
+  }
+
+  /** T216: who counts as the goal's lineage for a cleo review verdict: its
+   *  sessions (worker, below it, above it), and the Cleo-Session/Cleo-Agent
+   *  trailers of the protected commits and of every commit the host credited
+   *  to one of those sessions. */
+  private reviewLineage(state: RunState, contract: Contract, record: AttributionRecord | undefined, commits: CommitFacts[]): ReviewLineage {
+    const lineage = goalLineage(state, this.knownRuns())
+    const sessions = new Set([...lineage.workers, ...lineage.descendants, ...lineage.ancestors])
+    const cleo = new Set<string>()
+    const add = (trailers: string) => { for (const m of trailers.matchAll(/^Cleo-(?:Session|Agent):\s*(\S+)/gim)) cleo.add(m[1]!) }
+    for (const c of commits) add(c.trailers)
+    const ours = Object.entries(record?.attribution ?? {}).filter(([, a]) => sessions.has(a.by)).map(([sha]) => sha)
+    const root = this.executionRoot(contract)
+    for (const sha of ours.slice(0, 200)) for (const c of rangeCommits(root, `${sha}^`, sha) ?? []) add(c.trailers)
+    return { sessions, cleo }
+  }
+
+  /** T216: attach the GitHub proof to the commits that need it (every one for
+   *  a bless; for a rebase, those the local record does not already prove). */
+  private async withGithubProof(state: RunState, contract: Contract, record: AttributionRecord | undefined, action: string, commits: CommitFacts[], provenance: Provenance): Promise<CommitFacts[]> {
+    const need = action === "bless" ? commits : commits.filter((c) => judgeCommit(c, provenance, "rebase").verdict !== "outside")
+    if (!need.length) return commits
+    const proofs = await githubProofs({ root: this.executionRoot(contract), mirror: this.attr.mirror, remote: record?.remote, shas: need.map((c) => c.sha), lineage: this.reviewLineage(state, contract, record, commits) })
+    return commits.map((c) => proofs.has(c.sha) ? { ...c, github: proofs.get(c.sha)! } : c)
   }
 
   /** T197: the protected-path commits a delegated act covers: base..target for
@@ -2379,7 +2429,7 @@ export class GoalApp {
    *  included, diffed against each parent). The range is unknown when git
    *  cannot list it or the target does not descend from the baseline (a
    *  rewind), so the act is refused, never waved through on an empty list. */
-  private delegationRange(state: RunState, contract: Contract, action: string, arg: string | undefined): { known: boolean; why?: string; from?: string; to?: string; commits: CommitFacts[] } {
+  private delegationRange(state: RunState, contract: Contract, action: string, arg: string | undefined, record: AttributionRecord | undefined): { known: boolean; why?: string; from?: string; to?: string; commits: CommitFacts[] } {
     const root = this.executionRoot(contract)
     const from = state.base.commit
     const [first = "", second] = (arg ?? "").trim().split(/\s+/)
@@ -2393,7 +2443,7 @@ export class GoalApp {
     const listed = rangeCommits(root, from, to)
     if (!listed) return { known: false, why: "git could not list the commits in the range", ...ends, commits: [] }
     const commits = listed.filter((c) => path ? c.paths.includes(path) : c.paths.some((p) => matchesAny(p, contract.protect)))
-    return { known: true, ...ends, commits: commits.map((c) => ({ sha: c.sha, trailers: c.trailers, beforeStart: state.startCommit ? isAncestor(root, c.sha, state.startCommit) : undefined, ...(state.attribution?.[c.sha] ? { seen: state.attribution[c.sha] } : {}) })) }
+    return { known: true, ...ends, commits: commits.map((c) => ({ sha: c.sha, trailers: c.trailers, beforeStart: record ? isAncestor(root, c.sha, record.startCommit) : undefined, ...(record?.attribution[c.sha] ? { seen: record.attribution[c.sha] } : {}) })) }
   }
 
   /** T197: protected paths whose ONLY change since the baseline is committed
@@ -2436,7 +2486,7 @@ export class GoalApp {
     for (const p of this.decisions.all()) {
       if ((p.kind !== "protected-change" && p.kind !== "owner-acts") || p.slug !== state.slug || !["pending", "interrupted"].includes(p.status)) continue
       this.decisions.update(p.id, { status: "cancelled", result: "Settled by a bless or rebase of this run; a fresh review covers any path still changed." })
-      this.withdrawDecisionForm(p)
+      this.withdrawDecisionForm(p, { any: true })
       if (this.pendingDecisions.get(p.sessionID)?.id === p.id) this.pendingDecisions.delete(p.sessionID)
       this.store.ledger(state.slug, { type: "decision-silenced", decision: p.id, kind: p.kind, code: "settled", reason: "a bless or rebase settled it", actionExecuted: false })
     }
@@ -2478,8 +2528,9 @@ export class GoalApp {
         choices.push({ label: `Bless ${p.path} at ${change!.head.slice(0, 12)}`, run: `/goal bless ${state.slug} ${p.path} ${change!.head} — +${p.added} -${p.removed}; ${p.commits.slice(0, 3).map((c) => `${c.sha.slice(0, 12)} ${c.author} "${c.subject.slice(0, 60)}"`).join("; ") || "no single commit"}`, act: "bless", arg: `${p.path} ${change!.head}` })
       const head = headCommit(root)
       if (head && head !== state.base.commit) {
-        const protectedFiles = state.base.commit ? filesBetween(root, state.base.commit, head).filter((f) => matchesAny(f, contract.protect)) : []
-        choices.push({ label: `Rebase baseline to ${head.slice(0, 12)}`, run: `/goal rebase ${state.slug} ${head} — accepts every change before it${protectedFiles.length ? `, protected: ${protectedFiles.slice(0, 5).join(", ")}` : ", no protected path in range"}`, act: "rebase", arg: head })
+        const protectedFiles = state.base.commit ? filesBetween(root, state.base.commit, head)?.filter((f) => matchesAny(f, contract.protect)) : undefined
+        const scope = !protectedFiles ? ", protected paths unknown (git could not diff the range)" : protectedFiles.length ? `, protected: ${protectedFiles.slice(0, 5).join(", ")}` : ", no protected path in range"
+        choices.push({ label: `Rebase baseline to ${head.slice(0, 12)}`, run: `/goal rebase ${state.slug} ${head} — accepts every change before it${scope}`, act: "rebase", arg: head })
       }
     }
     if (!choices.length) return { ok: false, message: `Nothing for the owner to decide on ${state.slug} (${state.status}); pause, verify and abort stay on the palette.` }
@@ -2515,7 +2566,9 @@ export class GoalApp {
       const commit = resolveCommit(root, (arg ?? "").trim() || "HEAD")
       if (!commit) return facts
       const from = state.base.commit
-      const touched = from ? filesBetween(root, from, commit).some((f) => matchesAny(f, contract.protect)) : contract.protect.length > 0
+      // A git error is unknown, and unknown is treated as a protected change.
+      const files = from ? filesBetween(root, from, commit) : undefined
+      const touched = files ? files.some((f) => matchesAny(f, contract.protect)) : contract.protect.length > 0
       return { ...facts, protectedChange: touched }
     }
     return facts
@@ -2663,20 +2716,32 @@ export class GoalApp {
           ? `Refused: the acting session's ancestry could not be read, so its standing toward goal "${run.slug}" is unknown. Act from a session the host can read. Nothing changed.`
           : actRefusal(facts)
         let judged: unknown
-        const lead = standing === "outside" || ((standing === "parent" || standing === "ancestor") && !!facts?.protectedChange)
-        if (facts && lead && act.source === "tool" && contract && isDelegable(action) && contract.autonomy.delegate?.includes(action)) {
-          const range = this.delegationRange(run, contract, action, arg)
-          const decision = delegationDecision({ action, delegate: contract.autonomy.delegate, standing, slug: run.slug, commits: range.commits, provenance: this.provenanceFor(run), range: { known: range.known, ...(range.why ? { why: range.why } : {}) } })
+        const lineageLead = (standing === "parent" || standing === "ancestor") && !!facts?.protectedChange
+        const lead = standing === "outside" || lineageLead
+        const delegated = !!contract && isDelegable(action) && !!contract.autonomy.delegate?.includes(action)
+        let entry = "autonomy.delegate"
+        if (facts && lead && act.source === "tool" && contract && isDelegable(action) && (delegated || lineageLead)) {
+          // T216: a lineage lead with no delegation may still act over a
+          // protected change on the GitHub proof alone (reviewedDecision).
+          const record = this.attr.read(run.runId)
+          const range = this.delegationRange(run, contract, action, arg, record)
+          const provenance = this.provenanceFor(run, record)
+          const commits = range.known ? await this.withGithubProof(run, contract, record, delegated ? action : "bless", range.commits, provenance) : range.commits
+          const known = { known: range.known, ...(range.why ? { why: range.why } : {}) }
+          const decision = delegated
+            ? delegationDecision({ action, delegate: contract.autonomy.delegate, standing, slug: run.slug, commits, provenance, range: known })
+            : reviewedDecision({ action, standing, slug: run.slug, commits, range: known })
+          if (!delegated) entry = "github-review"
           if (decision?.allowed) {
             refusal = undefined
-            delegation = { class: action, entry: "autonomy.delegate", lock: run.lock, standing, ...(range.from ? { from: range.from } : {}), ...(range.to ? { to: range.to } : {}), commits: decision.judged }
+            delegation = { class: action, entry, lock: run.lock, standing, ...(range.from ? { from: range.from } : {}), ...(range.to ? { to: range.to } : {}), commits: decision.judged }
           } else if (decision) {
             refusal = decision.reason
             judged = decision.judged
           }
         }
         if (refusal) {
-          this.store.ledger(run.slug, { type: "lineage-refused", action, actorSessionID: sessionID, ...(act.agent ? { agent: act.agent } : {}), standing, source: act.source ?? "rpc", authority: "guardrail", runId: run.runId, lock: run.lock, ...(arg ? { arg } : {}), ...(judged ? { delegation: { class: action, entry: "autonomy.delegate", refused: true, commits: judged } } : {}) })
+          this.store.ledger(run.slug, { type: "lineage-refused", action, actorSessionID: sessionID, ...(act.agent ? { agent: act.agent } : {}), standing, source: act.source ?? "rpc", authority: "guardrail", runId: run.runId, lock: run.lock, ...(arg ? { arg } : {}), ...(judged ? { delegation: { class: action, entry, refused: true, commits: judged } } : {}) })
           return { ok: false, message: refusal }
         }
       }
@@ -3502,6 +3567,14 @@ export class GoalApp {
           // T075 exception: the ENGINE-initiated decision form (askDecisionForm's
           // prompt) is the owner's ask — the worker's own questions stay deferred.
           throw new Error("Goal mode defers questions to the owner during a run. Make the most reasonable reversible choice and note it as an assumption in goal_progress, or call goal_block if this truly needs the owner.")
+        // T197: the host's attribution record, hooks and mirror live outside the
+        // worktree; no tool call may write them.
+        const hostDir = this.attr.home
+        for (const p of targetPaths(event.tool, event.input, [hostDir])) {
+          const abs = resolve(this.root, p)
+          if (abs === hostDir || abs.startsWith(`${hostDir}/`))
+            throw new Error("That path is the goal host's own delegation record (commit attribution, hooks and mirror). It is owned by the host; no agent may write it.")
+        }
         const paths = targetPaths(event.tool, event.input, [this.store.roots.goalsRel, this.store.roots.legacy.goalsRel])
         for (const p of paths) {
           const rel = relative(this.root, resolve(this.root, p))
@@ -3522,8 +3595,23 @@ export class GoalApp {
           if (live.some((s) => this.contractOf(s)?.protect.some((g) => globMatch(rel, g))))
             throw new Error(`${rel} is protected by the goal contract (an oracle the worker may not change). If it is wrong, call goal_flag.`)
         }
+        this.attestShellCall(event)
       }),
     )
+  }
+
+  /** T197: a shell call of a session that runs no goal, while a run delegates
+   *  an act, runs with the host's commit hooks and a fresh per-call nonce, so
+   *  the commits it makes are attested as that session's own (turnEnded). A
+   *  process without that environment attests nothing. */
+  private attestShellCall(event: any) {
+    if (!["shell", "bash", "execute"].includes(event?.tool) || typeof event?.input?.command !== "string" || typeof event.sessionID !== "string") return
+    if (this.runs.has(event.sessionID) || !this.delegatingRuns().length) return
+    const hooks = this.attr.hooks()
+    const attest = hooks && this.attr.attestation()
+    if (!hooks || !attest) return
+    event.input.command = attestPrefix(hooks, attest.file) + event.input.command
+    this.attestations.set(event.sessionID, [...(this.attestations.get(event.sessionID) ?? []), attest.nonce])
   }
 
   private async registerRpc() {
