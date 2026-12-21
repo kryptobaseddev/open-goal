@@ -58,9 +58,12 @@ describe("snapshot convergence across reloads (T072)", () => {
       await reloadHost(host)
       // T198: on OpenCode 2.6 a location reload closes the client's event
       // stream (ECONNRESET) and an `events.on` subscription ends with it; a
-      // panel re-attaching after the reload subscribes anew. Listen the same
-      // way, and hold the worker's claim until this subscription has received
-      // a push, so the terminal push asserted below cannot beat it.
+      // panel re-attaching after the reload subscribes anew. The new engine
+      // re-announces its surface after registering RPC, so subscribe only once
+      // its startup has finished (restart-resume is ledgered after that), and
+      // hold the worker's claim until this subscription has received a push,
+      // so the terminal push asserted below cannot beat it.
+      await until(async () => (await ledger(host)).some((e) => e.type === "restart-resume"), 20000)
       const reattached: any[] = []
       goalRpc().events.on("updated", (event: any) => reattached.push(event.data))
       await until(async () => reattached.length > 0, 30000)

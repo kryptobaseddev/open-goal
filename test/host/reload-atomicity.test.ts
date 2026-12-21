@@ -69,14 +69,14 @@ const reload = async (host: Awaited<ReturnType<typeof goalHost>>) => {
   }, 30000)
 }
 
-/** T198: run.json minus usage accounting. A model turn in the goal's session
- *  (the read probe itself) adds its tokens to the run's usage, persisting
- *  usage/revision/timestamps even while paused; on the CI runner that usage
- *  write lands before the comparison. What a read must never change is the
- *  run's state, so that is what is compared. */
+/** T198: run.json minus turn accounting. A model turn in the goal's session
+ *  (the read probe itself) adds its tokens and tool count to the run
+ *  (usage, turnFacts, revision, timestamps) even while paused; on the CI
+ *  runner that write lands before the comparison. What a read must never
+ *  change is the run's state, so that is what is compared. */
 const readState = (bytes: string) => {
-  const { revision, updatedAt, writtenAt, writtenBy, lastUsageEmit, usage, activeMs, ...state } = JSON.parse(bytes)
-  void revision; void updatedAt; void writtenAt; void writtenBy; void lastUsageEmit; void usage; void activeMs
+  const { revision, updatedAt, writtenAt, writtenBy, lastUsageEmit, usage, activeMs, turnFacts, ...state } = JSON.parse(bytes)
+  void revision; void updatedAt; void writtenAt; void writtenBy; void lastUsageEmit; void usage; void activeMs; void turnFacts
   return state
 }
 
