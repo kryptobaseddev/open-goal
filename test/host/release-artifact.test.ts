@@ -18,7 +18,9 @@ function git(root: string, ...args: string[]): string {
 function hashesAtCommit(root: string, revision: string): ArtifactHashes {
   const names = git(root, "ls-tree", "-r", "--name-only", revision).split("\n").filter(isArtifactPath)
   return Object.fromEntries(names.map((name) => {
-    const r = Bun.spawnSync(["git", "show", `${revision}:${name}`], { cwd: root, stdout: "pipe", stderr: "pipe" })
+    // ls-tree lists paths relative to the cwd; "rev:./path" reads them the same way
+    // (a bare "rev:path" is relative to the git root, wrong for a package subdir).
+    const r = Bun.spawnSync(["git", "show", `${revision}:./${name}`], { cwd: root, stdout: "pipe", stderr: "pipe" })
     if (r.exitCode) throw new Error(`Cannot read release artifact ${name}`)
     return [name, hashArtifact(r.stdout)]
   }))

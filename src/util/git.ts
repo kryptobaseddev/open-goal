@@ -120,10 +120,12 @@ export function gitDigest(cwd: string, limit = 20): string {
   return [`HEAD ${head}`, `branch ${branch}`, log, trees ? `linked worktrees:\n${trees}` : ""].filter(Boolean).join("\n")
 }
 
-/** T193: the blob id of `path` at `commit`, or undefined when it is absent there. */
+/** T193: the blob id of `path` at `commit`, or undefined when it is absent there.
+ *  `path` is relative to `cwd` (as worktreeBlob reads it), so it is read as
+ *  "commit:./path": a bare "commit:path" is git-root-relative. */
 export const blobAt = (cwd: string, commit: string, path: string): string | undefined => {
   if (path.startsWith("-") || commit.startsWith("-")) return undefined
-  const r = git(cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${commit}:${path}`])
+  const r = git(cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${commit}:./${path}`])
   return r.ok ? r.out.trim() || undefined : undefined
 }
 

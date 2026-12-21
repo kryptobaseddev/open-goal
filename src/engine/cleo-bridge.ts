@@ -236,6 +236,11 @@ export async function executePlan(plan: EvidencePlan, runCleo: CleoRun): Promise
  * id (the `type(T###): …` convention), or from an explicit commit for a legacy
  * task no commit names. The file list comes from `git show`, exactly like the
  * manual pass that defeated human hands.
+ *
+ * git reports both lists relative to the git root; every path returned here is
+ * relative to the cwd git runs in (the package dir, which may sit below the git
+ * root), the base `bun test` and the `files:` atom resolve against. Files
+ * outside that dir are not this package's change and are left out.
  */
 export async function deriveChangeSet(task: string, git: Git, explicitCommit?: string): Promise<ChangeSet> {
   let commit = explicitCommit?.trim()
@@ -245,14 +250,18 @@ export async function deriveChangeSet(task: string, git: Git, explicitCommit?: s
   }
   if (!commit) return { files: [], testFiles: [] }
   const isTest = (f: string) => /\.test\.[cm]?tsx?$/.test(f)
-  const files = (await git(["show", "--name-only", "--format=", commit])).split("\n").map((s) => s.trim()).filter(Boolean)
+  const prefix = (await git(["rev-parse", "--show-prefix"])).trim()
+  const local = (paths: string[]) => paths.flatMap((f) => (f.startsWith(prefix) ? [f.slice(prefix.length)] : []))
+  const files = local((await git(["show", "--name-only", "--format=", commit])).split("\n").map((s) => s.trim()).filter(Boolean))
   // CLEO binds a report to the TREE it ran on, so the change it judges is the
   // commit PLUS whatever the working tree changed. The report must therefore
   // also run the test files the working tree adds or edits, or CLEO refuses it.
-  const working = (await git(["status", "--porcelain"]))
-    .split("\n")
-    .map((line) => line.slice(3).trim())
-    .filter((f) => f && isTest(f))
+  const working = local(
+    (await git(["status", "--porcelain"]))
+      .split("\n")
+      .map((line) => line.slice(3).trim())
+      .filter((f) => f && isTest(f)),
+  )
   return { commit, files, testFiles: [...new Set([...files.filter(isTest), ...working])] }
 }
 

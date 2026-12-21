@@ -19,18 +19,9 @@ const env = {
   GIT_COMMITTER_EMAIL: "check-subdir@invalid",
 }
 
-const TESTS = [
-  "test/unit/skill-contract.test.ts",
-  "test/unit/environment.test.ts",
-  "test/unit/artifact.test.ts",
-  "test/unit/cli-contract.test.ts",
-  "test/unit/status-harness.test.ts",
-  "test/unit/state.test.ts",
-  "test/unit/owner-final.test.ts",
-  "test/unit/adr-guard.test.ts",
-  "test/unit/release-ancestry.test.ts",
-  "test/host/tick-scripted-harness.test.ts",
-]
+// The whole unit suite, plus the one host test that needs no OpenCode (the
+// OpenCode-driven host suite runs in CI's sharded host job).
+const TESTS = ["test/unit", "test/host/tick-scripted-harness.test.ts"]
 
 const FROM_OUTER = [
   "test/unit/skill-contract.test.ts",
@@ -80,7 +71,17 @@ try {
   run(["bun", "test", ...TESTS, "--timeout", "120000"], sub)
   // No test may lean on the cwd either: the cwd-sensitive ones again, from the outer root.
   run(["bun", "test", ...FROM_OUTER.map((t) => `./packages/goal/${t}`), "--timeout", "120000"], outer)
-  run(["npm", "pack", "--dry-run", "--silent"], sub)
+  // The packed file list must not depend on where the git root is.
+  const packed = (cwd: string) => {
+    const [entry] = JSON.parse(run(["npm", "pack", "--dry-run", "--json", "--ignore-scripts"], cwd, true))
+    return (entry.files as Array<{ path: string }>).map((f) => f.path).sort()
+  }
+  const standalone = packed(pkg), nested = packed(sub)
+  if (JSON.stringify(standalone) !== JSON.stringify(nested)) {
+    const only = (a: string[], b: string[]) => a.filter((f) => !b.includes(f))
+    throw new Error(`npm pack file lists differ: only standalone [${only(standalone, nested).join(", ")}], only nested [${only(nested, standalone).join(", ")}]`)
+  }
+  console.error(`✓ npm pack lists the same ${nested.length} files standalone and as packages/goal`)
   console.error(`✓ package checks pass with the package at packages/goal of ${outer}`)
 } catch (error) {
   failed = true
