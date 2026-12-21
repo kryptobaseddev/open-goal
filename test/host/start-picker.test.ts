@@ -4,7 +4,7 @@
 // = contract in this project, not archived, no live run anywhere. With no
 // startable goal the empty state offers /goal new instead.
 import { test, expect } from "bun:test"
-import { goalHost, newSession, run, script, waitStatus } from "./goal.helpers"
+import { goalHost, liveNotices, newSession, run, script, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 import { GoalRpc } from "../../src/rpc"
 
@@ -17,6 +17,10 @@ test("start picker: no-arg /goal start lists startable goals as an act-able dial
 
     // --- the picker: demo exists, unstarted → selectable, act-able choices
     const s1 = await newSession(host)
+    // T237 (as T231): the picker answers in the same tick, so a decision
+    // stream still connecting would miss it. Hold the command until the goal
+    // event stream is proven live; the warm-up help emits no decision.
+    ;(await liveNotices(host, s1)).off()
     await host.client.session.command({ sessionID: s1, name: "goal", text: "start" } as any)
     const picker = await until(() => decisions.find((d) => d.kind === "start-picker"), 10000)
     expect(picker.message).toContain("Start which goal?")
