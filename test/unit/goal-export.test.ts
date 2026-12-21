@@ -1,9 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { assertOutsideStores, canonicalJson, ExportError, exportGoals, PRIMARY_FILES, verifyBundle } from "../../src/cli/export"
+import { assertOutsideStores, canonicalJson, ExportError, exportGoals, type NonRegularEntry, NonRegularEntryError, PRIMARY_FILES, verifyBundle } from "../../src/cli/export"
 
 // T208: `ocg export --json` is the oracle CLEO's `cleo goal import` is checked
 // against. The fixture corpus and this repo's own .opencode/goals-archive must
@@ -195,6 +196,45 @@ describe("ocg export --verify", () => {
     expect(tampered.mismatches).toContainEqual({ where: "canonical/alpha/goal.yaml", reason: "embedded bytes do not match their sha256 or size" })
     expect(verifyBundle(CORPUS, JSON.stringify({ format: "other" })).ok).toBe(false)
     expect(verifyBundle(CORPUS, "{").mismatches).toEqual([{ where: "bundle", reason: "not valid JSON" }])
+  })
+})
+
+describe("ocg export: a FIFO, socket or device fails closed (T227)", () => {
+  // readFileSync on a FIFO with no writer blocks forever; the export must only
+  // lstat it. The CLI run goes first, under a spawn timeout, so a regression
+  // fails the test instead of hanging the in-process asserts after it.
+  test.skipIf(process.platform === "win32")("names each FIFO, never opens it, exits 1, and --verify reports it", () => {
+    const root = copyCorpus("fifo")
+    const fifos = [".cleo/goals/alpha/evidence/pipe", ".cleo/goals/.stray-pipe", ".opencode/goals/delta/run.json"]
+    for (const rel of fifos) expect(spawnSync("mkfifo", [join(root, rel)]).status).toBe(0)
+    const expected: NonRegularEntry[] = [
+      { path: ".cleo/goals/.stray-pipe", kind: "fifo" },
+      { path: ".cleo/goals/alpha/evidence/pipe", kind: "fifo" },
+      { path: ".opencode/goals/delta/run.json", kind: "fifo" },
+    ]
+
+    const cli = spawnSync(process.execPath, [join(REPO, "cli/ocg.ts"), "export", "--json"], { cwd: root, encoding: "utf8", timeout: 30_000 })
+    expect(cli.signal).toBeNull()
+    expect(cli.status).toBe(1)
+    expect(cli.stdout).toBe("")
+    for (const { path } of expected) expect(cli.stderr).toContain(`${path} (fifo)`)
+
+    let error: unknown
+    try {
+      exportGoals(root)
+    } catch (e) {
+      error = e
+    }
+    expect(error).toBeInstanceOf(NonRegularEntryError)
+    expect(error).toBeInstanceOf(ExportError)
+    expect((error as NonRegularEntryError).entries).toEqual(expected)
+    expect(() => exportGoals(root, { slug: "alpha" })).toThrow(NonRegularEntryError)
+    // A --slug export never looks at another slug or at the strays.
+    expect(exportGoals(root, { slug: "beta" }).goals.map((g) => g.slug)).toEqual(["beta"])
+
+    const verified = verifyBundle(root, GOLDEN)
+    expect(verified.ok).toBe(false)
+    expect(verified.mismatches).toEqual(expected.map(({ path }) => ({ where: path, reason: "fifo on disk is not a regular file; the export refuses it" })))
   })
 })
 
