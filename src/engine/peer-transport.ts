@@ -42,7 +42,13 @@ export function createPeerChannel(options: PeerTransportOptions): PeerChannel {
   const timeoutMs = options.timeoutMs ?? 10_000
   const run = async (args: string[]): Promise<{ stdout: string; exit: number }> =>
     new Promise((resolve) => {
-      const child = options.spawn([options.bin, ...args])
+      // T243: a spawn that throws (e.g. ENOENT for a missing binary) is the same
+      // failure as a non-zero exit, so the header's no id / no replies holds.
+      let child: ReturnType<PeerSpawn>
+      try { child = options.spawn([options.bin, ...args]) } catch {
+        resolve({ stdout: "", exit: 1 })
+        return
+      }
       const timer = setTimeout(() => child.kill(), timeoutMs)
       Promise.all([new Response(child.stdout).text(), child.exited])
         .then(([stdout, exit]) => resolve({ stdout, exit: Number(exit) }))
