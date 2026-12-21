@@ -8827,6 +8827,9 @@ var matchesAny = (file, globs) => globs.some((g) => globToRegExp(g.replace(/^\.\
 // src/engine/store.ts
 import { appendFileSync, closeSync as closeSync2, existsSync as existsSync6, fsyncSync as fsyncSync2, mkdirSync as mkdirSync2, openSync as openSync2, readFileSync as readFileSync5, readdirSync as readdirSync3, renameSync as renameSync2, unlinkSync, writeFileSync, writeSync as writeSync2 } from "node:fs";
 import { dirname as dirname3, join as join6 } from "node:path";
+function announcement(event, written) {
+  return written ? event : { ...event, persisted: false };
+}
 var runGeneration = (state) => ({
   revision: state.revision ?? 0,
   runId: state.runId,
@@ -9442,9 +9445,12 @@ async function tick(deps) {
       throw new Error(`${adapter.name} cannot continue a session through the Stop dispatcher`);
     return surface.payload;
   };
-  const write = (state) => {
+  const write = (state, announce = []) => {
     const outcome = deps.store.writeRun(state);
-    if (!outcome || outcome.written)
+    const written = !outcome || outcome.written;
+    for (const event of announce)
+      deps.store.ledger(state.slug, announcement(event, written));
+    if (written)
       return true;
     if (outcome.journalled)
       log.push(`refused to overwrite a newer run.json for ${state.slug}: this tick holds generation ${outcome.mine.revision}, disk is generation ${outcome.disk.revision} (${outcome.reason}); the disk bytes were left untouched and a stale-write receipt was journalled`);
@@ -9486,14 +9492,15 @@ async function tick(deps) {
   const record = recordTurn(live, contract, { fingerprint: deps.fingerprint ?? (() => {
     return;
   }), ...deps.payload ? { payload: deps.payload } : {}, ...deps.readTranscript ? { readTranscript: deps.readTranscript } : {}, now });
+  const recorded = [];
   if (!live.harness) {
     live.harness = identity;
-    deps.store.ledger(live.slug, { type: "harness", name: identity.name, version: identity.version, capabilities: identity.capabilities, source: "tick" });
+    recorded.push({ type: "harness", name: identity.name, version: identity.version, capabilities: identity.capabilities, source: "tick" });
     log.push(`recorded harness ${identity.name}${identity.name === "unknown" ? " (no CLEO_HOOK_PROVIDER declared)" : ""}`);
   } else if (live.harness.name !== identity.name && identity.name !== "unknown") {
     log.push(`harness is already recorded as ${live.harness.name}; the dispatcher declared ${identity.name} - keeping the producer`);
   }
-  deps.store.ledger(live.slug, {
+  recorded.push({
     type: "turn",
     turn: live.turn,
     kind: "tick",
@@ -9503,7 +9510,7 @@ async function tick(deps) {
     progress: record.progress,
     noProgress: live.counters.noProgress
   });
-  if (!write(live))
+  if (!write(live, recorded))
     return { stdout: HOLD, log, harness };
   log.push(`recorded turn ${record.turn} for ${live.slug} (${record.progress ? "progress" : "no progress"}${record.claimHonoured ? ", claim honoured" : ""})`);
   for (const gap of record.couldNotSee)
@@ -9531,8 +9538,7 @@ async function tick(deps) {
       }
       live.claim = undefined;
       setStatus(live, "verifying", "tick verification");
-      deps.store.ledger(live.slug, { type: "verify-start", source: "claim", turn: live.turn });
-      if (!write(live))
+      if (!write(live, [{ type: "verify-start", source: "claim", turn: live.turn }]))
         return { stdout: HOLD, log, harness };
       const outcome = await deps.verify(live, contract, read.text);
       const demoted = new Set((outcome.demotions ?? []).map((d) => d.criterion));
@@ -9546,16 +9552,14 @@ async function tick(deps) {
       const disputed = outcome.results.filter((r) => r.by === "disputed").map((r) => r.id);
       if (disputed.length) {
         setStatus(live, "needs_review", `host and verifier disagree on ${disputed.join(", ")}`);
-        deps.store.ledger(live.slug, { type: "disputed", criteria: disputed, turn: live.turn });
-        if (!write(live))
+        if (!write(live, [{ type: "disputed", criteria: disputed, turn: live.turn }]))
           return { stdout: HOLD, log, harness };
         log.push(`goal ${live.slug} needs an owner decision: host and verifier disagree on ${disputed.join(", ")}`);
         return { stdout: HOLD, log, harness };
       }
       if (outcome.passed) {
         setStatus(live, "complete", "all required criteria verified");
-        deps.store.ledger(live.slug, { type: "complete", turn: live.turn });
-        if (!write(live))
+        if (!write(live, [{ type: "complete", turn: live.turn }]))
           return { stdout: HOLD, log, harness };
         log.push(`goal ${live.slug} complete: ${outcome.lines[0] ?? "all required criteria verified"}`);
         return { stdout: "", log, harness };

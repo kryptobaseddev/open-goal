@@ -140,3 +140,31 @@ describe("the ocg tick, recording the turn (v0.7.0)", () => {
     expect(h.events.find((e) => e.type === "turn")).toMatchObject({ progress: false, noProgress: 1 })
   })
 })
+
+describe("ledger after run state (T233)", () => {
+  test("every event the tick appends is already reflected by the run row it wrote", async () => {
+    const state = run({ turn: 4, claim: { at: 1, turn: 4, summary: "wrote proof.txt", evidence: { C1: "exists" } } })
+    const h = storeOf(state)
+    const seen: Array<{ type: string; status?: string; turn?: number }> = []
+    const ledger = h.store.ledger
+    // Read the row the instant each event is appended, as a resuming reader would.
+    h.store.ledger = (slug, event) => {
+      const row = h.runs.get(slug)
+      seen.push({ type: event.type, status: row?.status, turn: row?.turn })
+      ledger(slug, event)
+    }
+    await tick({ root: project(), store: h.store, fingerprint: () => "fp", now: 10, verify: async () => okOutcome(true) })
+    expect(seen.map((e) => e.type)).toEqual(["harness", "turn", "verify-start", "complete"])
+    expect(seen.find((e) => e.type === "turn")!.turn).toBe(5)
+    expect(seen.find((e) => e.type === "verify-start")!.status).toBe("verifying")
+    expect(seen.find((e) => e.type === "complete")!.status).toBe("complete")
+  })
+
+  test("a refused write keeps its audit line, marked persisted:false", async () => {
+    const state = run({ turn: 3 })
+    const h = storeOf(state)
+    h.store.writeRun = (s) => ({ written: false, journalled: true, reason: "stale", mine: { runId: s.runId, lock: s.lock, revision: 1 }, disk: { runId: s.runId, lock: s.lock, revision: 9 } }) as any
+    await tick({ root: project(), store: h.store, fingerprint: () => "fp", now: 10 })
+    expect(h.events.find((e) => e.type === "turn")).toMatchObject({ persisted: false })
+  })
+})

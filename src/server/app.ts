@@ -13,7 +13,7 @@ import { isHostCheck } from "../contract/types"
 import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageAction } from "../rpc"
 import { account, budgetUse, initialRun, isActive, isTerminal, modelCan, ownerCan, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
 import { isHarnessIdentity } from "../engine/harness-identity"
-import { Store, type RunWriteOutcome } from "../engine/store"
+import { Store, announcement, type LedgerInput, type RunWriteOutcome } from "../engine/store"
 import { LEGACY_ARCHIVE_REL, LEGACY_GOALS_REL, resolveStoreRoots, storePathKind, type StoreRoots } from "../engine/store-root"
 import { globMatch, targetPaths } from "../engine/write-guard"
 import { executeStoreMigration, migrationPlanDigest, planStoreMigration, StoreMigrationError, type StoreMigrationPlan } from "../engine/store-migration"
@@ -270,8 +270,7 @@ export class GoalApp {
           // No claim survives: the checks were interrupted and their partial
           // results are not evidence. Pause rather than invent a verdict.
           setStatus(live, "paused", "host restarted during verification; resume when ready")
-          this.store.ledger(live.slug, { type: "restart-verify-interrupted", turn: live.turn })
-          this.persist(live)
+          this.persist(live, { announce: [{ type: "restart-verify-interrupted", turn: live.turn }] })
           return
         }
         if (live.status === "waiting" && live.wait && live.wait.until > Date.now())
@@ -349,13 +348,11 @@ export class GoalApp {
         })
         const recoveredAccept = this.recoveredAmendmentRuns.has(state.runId) && state.status === "paused" && intact && !!disk && disk.lock === state.lock
         if (decision.action === "resume" || recoveredAccept) {
-          this.store.ledger(slug, { type: "recovered", status: "resumed", reason: recoveredAccept ? "an owner-accepted amendment was committed before the restart" : decision.reason })
-          this.store.writeRun(state)
+          this.journal(slug, this.store.writeRun(state), [{ type: "recovered", status: "resumed", reason: recoveredAccept ? "an owner-accepted amendment was committed before the restart" : decision.reason }])
           this.pendingResumes.push(state)
         } else if (decision.action === "pause") {
           setStatus(state, "paused", `host restarted; ${decision.reason}`)
-          this.store.ledger(slug, { type: "recovered", status: "paused", code: decision.code, reason: decision.reason })
-          this.store.writeRun(state)
+          this.journal(slug, this.store.writeRun(state), [{ type: "recovered", status: "paused", code: decision.code, reason: decision.reason }])
         }
       }
       // T072: EVERY goal on disk — terminal ones included — is mirrored in
@@ -658,10 +655,13 @@ export class GoalApp {
     ].join(" ")
   }
 
-  private persist(state: RunState, options: { replace?: boolean } = {}): RunWriteOutcome {
+  /** T233: `announce` names the ledger events of this transition; they are
+   * appended only after run.json holds it (see `announcement`). */
+  private persist(state: RunState, options: { replace?: boolean; announce?: LedgerInput[] } = {}): RunWriteOutcome {
     account(state)
     if (!isActive(state.status)) state.activity = undefined // T053: no stale tracer on stopped/terminal states
-    const outcome = this.store.writeRun(state, options)
+    const outcome = this.store.writeRun(state, options.replace ? { replace: true } : {})
+    this.journal(state.slug, outcome, options.announce)
     if (!outcome.written) {
       // T172: a newer VALID run.json exists (an owner repair, or a successor
       // run). The store left the disk bytes untouched and journalled the
@@ -676,6 +676,11 @@ export class GoalApp {
     this.registry.update(this.rootReal, state.slug, { title: state.title, status: state.status, ...(state.runId ? { runId: state.runId } : {}), ...(state.lock ? { lock: state.lock } : {}), ...(state.priority ? { priority: state.priority } : {}), updatedAt: Date.now() })
     this.emitUpdate(state)
     return outcome
+  }
+
+  /** T233: append a transition's events after its run.json write. */
+  private journal(slug: string, outcome: RunWriteOutcome, events: LedgerInput[] = []) {
+    for (const event of events) this.store.ledger(slug, announcement(event, outcome.written))
   }
 
   private factsOf(sessionID: string): SessionFacts {
@@ -2244,17 +2249,17 @@ export class GoalApp {
       this.store.evidence(slug, state.runId, "contract", { lock, text })
       await Bun.write(join(this.store.locate(slug), "evidence", state.runId, "contract.yaml"), text)
       this.runs.set(sessionID, state)
-      this.store.ledger(slug, { type: "start", runId: state.runId, sessionID, source, lock, commit: state.base.commit, ...(state.parentSessionID ? { parentSessionID: state.parentSessionID } : {}), ...(state.harness ? { harness: state.harness } : {}), ...(options.decisionId ? { decisionId: options.decisionId } : {}) })
+      const started: LedgerInput[] = [{ type: "start", runId: state.runId, sessionID, source, lock, commit: state.base.commit, ...(state.parentSessionID ? { parentSessionID: state.parentSessionID } : {}), ...(state.harness ? { harness: state.harness } : {}), ...(options.decisionId ? { decisionId: options.decisionId } : {}) }]
       // T027 / v0.5.0: record the CLEO linkage and health (CLI-only). A project
       // with no CLEO CLI records nothing and behaves EXACTLY as before; a project
       // with the CLI gets an honest state, and nothing is ever installed here.
       const health = await cleoHealth(this.root, defaultRunner)
       if (health.state !== "cli-absent") {
         const link = cleoLinkEvent(await cleoFacts(this.root, defaultRunner))
-        if (link) this.store.ledger(slug, link)
-        this.store.ledger(slug, { type: "cleo-health", state: health.state, ...(health.cli.version ? { version: health.cli.version } : {}), ...(health.projectId ? { projectId: health.projectId } : {}) })
+        if (link) started.push(link)
+        started.push({ type: "cleo-health", state: health.state, ...(health.cli.version ? { version: health.cli.version } : {}), ...(health.projectId ? { projectId: health.projectId } : {}) })
       }
-      this.persist(state, { replace: true })
+      this.persist(state, { replace: true, announce: started })
       this.noticeM(sessionID, M.goalStarted(contract.title))
       if (!this.factsOf(sessionID).busy) await this.admit(state, "kickoff")
       return `Goal "${contract.title}" started (run ${state.runId}). The host drives the loop from here: work toward the outcome, record progress with goal_progress, and call goal_claim when every criterion holds.`
@@ -2281,8 +2286,7 @@ export class GoalApp {
 
     if (!confirmed) {
       state.amendments.push({ change: summary, rationale: "proposed; awaiting /goal amend confirm", at: Date.now(), status: "proposed" })
-      this.store.ledger(state.slug, { type: "amend-proposed", turn: state.turn, summary })
-      this.persist(state)
+      this.persist(state, { announce: [{ type: "amend-proposed", turn: state.turn, summary }] })
       this.decide(state.sessionID, state.slug, "amend-proposed", M.amendProposed(summary))
       return `Proposed amendment: ${summary}\nReview the diff, then run /goal amend confirm to re-lock (generation ${state.amendments.filter((a) => a.status === "accepted").length + 1}).`
     }
@@ -2299,8 +2303,7 @@ export class GoalApp {
     this.store.writeContractSnapshot(state.slug, state.runId, nextLock, read.text)
     // the in-memory contract cache must serve the amended contract from the next request on
     this.loaded.set(state.slug, { contract: next, lock: nextLock, text: read.text })
-    this.store.ledger(state.slug, { type: "amended", turn: state.turn, generation, oldLock, newLock: nextLock, summary })
-    this.persist(state)
+    this.persist(state, { announce: [{ type: "amended", turn: state.turn, generation, oldLock, newLock: nextLock, summary }] })
     this.emitUpdate(state)
     this.invalidateOldDecision(state)
     this.noticeM(state.sessionID, M.amended(generation, summary))
@@ -2321,9 +2324,10 @@ export class GoalApp {
     if (!this.contractOf(live)) return false
     live.wait = undefined
     setStatus(live, "running", "owner accepted an amendment")
-    this.store.ledger(live.slug, { type: "resumed", by: "owner amendment", decisionId, lock: live.lock, turn: live.turn })
-    this.store.ledger(live.slug, { type: "amendment-resumed", decisionId, lock: live.lock, turn: live.turn })
-    this.persist(live)
+    this.persist(live, { announce: [
+      { type: "resumed", by: "owner amendment", decisionId, lock: live.lock, turn: live.turn },
+      { type: "amendment-resumed", decisionId, lock: live.lock, turn: live.turn },
+    ] })
     await this.admit(live, "resume")
     return true
   }
@@ -2455,6 +2459,7 @@ export class GoalApp {
     const consumed = new Set<string>()
     if (!planned.length || !replies.length) return consumed
     let touched = false
+    const returned: LedgerInput[] = []
     for (const reply of replies) {
       const workstream = planned.find((candidate) => {
         const current = state.workstreams?.[candidate.id]
@@ -2476,7 +2481,7 @@ export class GoalApp {
         [workstream.id]: { ...current, status: verdict.ok ? "accepted" : "rejected", at: reply.at, ...(verdict.reason ? { reason: verdict.reason } : { reason: undefined }), ...(verdict.ok ? { atoms: verdict.atoms } : {}) },
       }
       touched = true
-      this.store.ledger(state.slug, {
+      returned.push({
         type: "workstream-return",
         id: workstream.id,
         task: workstream.task,
@@ -2490,7 +2495,7 @@ export class GoalApp {
         M.workstreamReturned(workstream.id, workstream.task, reply.from, verdict.ok, verdict.reason),
       )
     }
-    if (touched) this.persist(state)
+    if (touched) this.persist(state, { announce: returned })
     return consumed
   }
 
@@ -2743,8 +2748,7 @@ export class GoalApp {
     }
     this.notes.set(state.sessionID, note)
     state.compacted = false
-    this.store.ledger(state.slug, { type: "admit", kind, turn: state.turn, messageID: state.pending.messageID })
-    this.persist(state)
+    this.persist(state, { announce: [{ type: "admit", kind, turn: state.turn, messageID: state.pending.messageID }] })
     // T169: dispatch declared workstreams once, before the turn starts.
     void this.dispatchWorkstreams(state, contract).catch((error) =>
       this.store.ledger(state.slug, { type: "workstream-dispatch-error", error: String(error).slice(0, 300) }),
@@ -2772,7 +2776,7 @@ export class GoalApp {
       // provider errors retry forever (observed turns 10–36 in dogfood).
     } catch (error) {
       state.counters.failures += 1
-      this.store.ledger(state.slug, { type: "admit-failed", turn: state.turn, error: String(error) })
+      this.persist(state, { announce: [{ type: "admit-failed", turn: state.turn, error: String(error) }] })
       if (state.counters.failures >= this.options.maxPromptFailures) {
         setStatus(state, "paused", `could not send a continuation: ${String(error).slice(0, 200)}`)
         this.noticeM(state.sessionID, M.pausedAdmissionError(state.reason ?? "admission failed"))
@@ -3024,8 +3028,7 @@ export class GoalApp {
         return this.serial(() => {
           if (isTerminal(state.status)) return
           setStatus(state, "aborted", "session deleted")
-          this.store.ledger(state.slug, { type: "aborted", reason: "session deleted" })
-          this.persist(state)
+          this.persist(state, { announce: [{ type: "aborted", reason: "session deleted" }] })
         })
     }
   }
@@ -3039,17 +3042,15 @@ export class GoalApp {
     if (isActive(state.status)) {
       if (contract?.autonomy.on_user_message === "pause") {
         setStatus(state, "paused", "owner sent a message")
-        this.store.ledger(state.slug, { type: "paused", reason: "owner message" })
+        this.persist(state, { announce: [{ type: "paused", reason: "owner message" }] })
         this.noticeM(state.sessionID, M.pausedUserMessage())
       } else {
         state.steers += 1
-        this.store.ledger(state.slug, { type: "steer", text: String(data.item?.payload?.text ?? "").slice(0, 1000) })
+        this.persist(state, { announce: [{ type: "steer", text: String(data.item?.payload?.text ?? "").slice(0, 1000) }] })
       }
-      this.persist(state)
     } else if (state.status === "paused" && state.reason?.startsWith("interrupted") && contract?.autonomy.on_interrupt === "resume-on-message") {
       setStatus(state, "running")
-      this.store.ledger(state.slug, { type: "resumed", by: "owner message" })
-      this.persist(state)
+      this.persist(state, { announce: [{ type: "resumed", by: "owner message" }] })
     }
   }
 
@@ -3080,8 +3081,10 @@ export class GoalApp {
     let progress = changed || turnFacts.stepsChanged || turnFacts.progressRecorded
     if (changed && this.options.liveChecks) progress = (await this.liveChecks(state, contract)) || progress
     state.counters.noProgress = progress ? 0 : state.counters.noProgress + 1
-    this.store.ledger(state.slug, { type: "turn", turn: state.turn, kind, tools: turnFacts.tools, activity: turnFacts.tools > 0, changed, progress, noProgress: state.counters.noProgress })
     state.turnFacts = { tools: 0, goalCalls: 0, stepsChanged: false, progressRecorded: false }
+    // T233: the turn's counters reach run.json before its ledger line; the
+    // stall check below reads that line back.
+    this.persist(state, { announce: [{ type: "turn", turn: state.turn, kind, tools: turnFacts.tools, activity: turnFacts.tools > 0, changed, progress, noProgress: state.counters.noProgress }] })
 
     // v0.6.0: the DECISION is the extracted pure function (src/engine/loop.ts).
     // This method only APPLIES its side effects, which are unchanged - the
@@ -3123,7 +3126,7 @@ export class GoalApp {
       case "admit":
         if (action.tail === "wrapup") {
           state.wrapup = true
-          this.store.ledger(state.slug, { type: "wrapup", ratio: use.ratio, backstop })
+          this.persist(state, { announce: [{ type: "wrapup", ratio: use.ratio, backstop }] })
           return this.admit(state, "wrapup")
         }
         return this.admit(state, action.tail)
@@ -3135,11 +3138,12 @@ export class GoalApp {
           return this.schedule(state, action.delayMs, action.tail)
         }
         if (stalled) {
-          this.store.ledger(state.slug, { type: "stall", turns: stallTurns, activity: active, reason: stallReason, policy: contract.autonomy.on_stall })
           state.counters.noProgress = 0
-          this.store.ledger(state.slug, { type: "stall-report", turns: stallTurns, action: "continued", policy: contract.autonomy.on_stall })
+          this.persist(state, { announce: [
+            { type: "stall", turns: stallTurns, activity: active, reason: stallReason, policy: contract.autonomy.on_stall },
+            { type: "stall-report", turns: stallTurns, action: "continued", policy: contract.autonomy.on_stall },
+          ] })
           this.noticeM(state.sessionID, M.stallReported(stallTurns))
-          this.persist(state)
           return this.schedule(state, action.delayMs, action.tail)
         }
         state.wait = undefined
@@ -3150,13 +3154,13 @@ export class GoalApp {
         switch (action.code) {
           case "blocked":
             setStatus(state, "blocked", action.reason)
-            this.store.ledger(state.slug, { type: "blocked", blocker: state.blocker })
+            this.persist(state, { announce: [{ type: "blocked", blocker: state.blocker }] })
             this.decide(state.sessionID, state.slug, "blocked", M.blocked(String(state.blocker?.key), String(state.blocker?.reason), state.blocker?.needs), { blocker: state.blocker })
             await this.transcript(state.sessionID, `◎ blocked on ${state.blocker?.key}: ${state.blocker?.reason}${state.blocker?.needs ? ` (needs ${state.blocker.needs})` : ""}. Only the owner can resolve this; stop working around it and wait.`)
             return this.persist(state)
           case "wrapup":
             setStatus(state, "budget_limited", action.reason)
-            this.store.ledger(state.slug, { type: "budget_limited" })
+            this.persist(state, { announce: [{ type: "budget_limited" }] })
             this.decide(state.sessionID, state.slug, "budget_limited", M.budgetStopped(contract.title))
             await this.transcript(state.sessionID, `◎ budget used (${contract.title}). The owner decides: raise the budget in goal.yaml and amend, or abort. Do not start new work.`)
             await this.summarize(state, contract)
@@ -3169,17 +3173,18 @@ export class GoalApp {
             return this.persist(state)
           case "backstop":
             setStatus(state, "backstop_limited", action.reason)
-            this.store.ledger(state.slug, { type: "backstop_limited", turns: state.turn, backstopTurns: this.options.backstopTurns })
+            this.persist(state, { announce: [{ type: "backstop_limited", turns: state.turn, backstopTurns: this.options.backstopTurns }] })
             this.decide(state.sessionID, state.slug, "backstop_limited", M.backstopStopped(contract.title, this.options.backstopTurns))
             await this.transcript(state.sessionID, `◎ turn backstop reached (${contract.title}): no contract budget was set. The owner decides: set budget.turns in goal.yaml and amend, or abort. Do not start new work.`)
             await this.summarize(state, contract)
             return this.persist(state)
           case "stalled":
-            this.store.ledger(state.slug, { type: "stall", turns: stallTurns, activity: active, reason: stallReason, policy: contract.autonomy.on_stall })
             setStatus(state, "paused", action.reason)
-            this.store.ledger(state.slug, { type: "paused", reason: state.reason, activity: active })
             this.noticeM(state.sessionID, M.pausedStalled(state.reason ?? "stalled", contract.autonomy.on_stall))
-            return this.persist(state)
+            return this.persist(state, { announce: [
+              { type: "stall", turns: stallTurns, activity: active, reason: stallReason, policy: contract.autonomy.on_stall },
+              { type: "paused", reason: state.reason, activity: active },
+            ] })
         }
       }
     }
@@ -3205,7 +3210,7 @@ export class GoalApp {
     state.pending = undefined
     this.notes.delete(state.sessionID)
     state.counters.failures += 1
-    this.store.ledger(state.slug, { type: "turn-failed", error: message, failures: state.counters.failures })
+    const failed: LedgerInput = { type: "turn-failed", error: message, failures: state.counters.failures }
     let reason: string | undefined
     if (/\bmodel\b[^\n]*(?:unavailable|not found|not available|does not exist|disabled)/i.test(message)) reason = `model unavailable: ${message}`
     else if (/quota|insufficient|billing|credit|usage limit/i.test(message)) reason = `provider usage limit: ${message}`
@@ -3213,7 +3218,7 @@ export class GoalApp {
     else if (/auth|unauthorized|forbidden|api key/i.test(message)) reason = `provider auth error: ${message}`
     else {
       if (state.counters.failures < this.options.maxPromptFailures) {
-        this.persist(state)
+        this.persist(state, { announce: [failed] })
         return this.schedule(state, 5000 * 2 ** state.counters.failures, "continue")
       }
       reason = `repeated errors: ${message}`
@@ -3221,9 +3226,8 @@ export class GoalApp {
     clearTimeout(this.timers.get(state.sessionID))
     this.timers.delete(state.sessionID)
     setStatus(state, "paused", reason.slice(0, 300))
-    this.store.ledger(state.slug, { type: "paused", reason })
     this.noticeM(state.sessionID, M.pausedInterrupted(reason))
-    this.persist(state)
+    this.persist(state, { announce: [failed, { type: "paused", reason }] })
   }
 
   /** S8: Esc → reason "user"; a dismissed question → form.cancelled then "shutdown". */
@@ -3241,9 +3245,8 @@ export class GoalApp {
             : `interrupted: ${reason}`
     clearTimeout(this.timers.get(state.sessionID))
     setStatus(state, "paused", why)
-    this.store.ledger(state.slug, { type: "paused", reason: why })
     this.noticeM(state.sessionID, M.pausedStalled(why))
-    this.persist(state)
+    this.persist(state, { announce: [{ type: "paused", reason: why }] })
   }
 
   // ───────────────────────────── verification
@@ -3254,8 +3257,7 @@ export class GoalApp {
     state.wait = undefined
     setStatus(state, "verifying", source === "claim" ? "checking your claim" : "owner requested verification")
     state.activity = { kind: "verifying", since: Date.now() }
-    this.store.ledger(state.slug, { type: "verify-start", source, turn: state.turn })
-    this.persist(state)
+    this.persist(state, { announce: [{ type: "verify-start", source, turn: state.turn }] })
     this.noticeM(state.sessionID, M.verifying())
     const text = existsSync(this.store.contractPath(state.slug)) ? readFileSync(this.store.contractPath(state.slug), "utf8") : ""
     // The host records its own serving artifact before checks start. The
@@ -3291,7 +3293,7 @@ export class GoalApp {
     // object). Name it in the ledger whether or not this round re-proved it, so
     // the history shows the old pass was retired instead of silently replaced.
     const demoted = new Map((outcome.demotions ?? []).map((d) => [d.criterion, d] as const))
-    for (const d of outcome.demotions ?? []) this.store.ledger(state.slug, { type: "criterion-stale", criterion: d.criterion, path: d.path, was: d.was, now: d.now, turn: state.turn })
+    const verdictEvents: LedgerInput[] = (outcome.demotions ?? []).map((d) => ({ type: "criterion-stale", criterion: d.criterion, path: d.path, was: d.was, now: d.now, turn: state.turn }))
     for (const r of outcome.results) {
       const prev = state.criteria[r.id] ?? { status: "unknown" as const, rejections: 0 }
       const claimed = source === "claim" && !r.pass && r.by !== "human"
@@ -3318,14 +3320,15 @@ export class GoalApp {
     this.store.evidence(state.slug, state.runId, `verify-turn-${state.turn}-${now}`, { source, claim: state.claim ?? null, outcome: { ...outcome, results: outcome.results.map((r) => ({ ...r, raw: undefined })) } })
     state.verdict = { at: now, turn: state.turn, passed: outcome.passed, lines: outcome.lines }
     state.claim = undefined
-    this.store.ledger(state.slug, { type: "verdict", passed: outcome.passed, lines: outcome.lines.slice(0, 10) })
+    verdictEvents.push({ type: "verdict", passed: outcome.passed, lines: outcome.lines.slice(0, 10) })
+    this.persist(state, { announce: verdictEvents })
 
     // T179: a disputed criterion is a question for the owner, not a verdict the
     // worker can fix. Stop the loop and present the exact disagreement.
     const disputed = outcome.results.filter((r) => r.by === "disputed" && this.required(contract).has(r.id)).map((r) => r.id)
     if (disputed.length) {
       setStatus(state, "needs_review", `host and verifier disagree on ${disputed.join(", ")}`)
-      this.store.ledger(state.slug, { type: "disputed", criteria: disputed, turn: state.turn })
+      this.persist(state, { announce: [{ type: "disputed", criteria: disputed, turn: state.turn }] })
       this.decide(state.sessionID, state.slug, "needs_review", M.disputed(disputed), { criteria: disputed })
       await this.summarize(state, contract)
       return this.persist(state)
@@ -3333,7 +3336,6 @@ export class GoalApp {
 
     if (outcome.passed) {
       setStatus(state, "complete", "all required criteria verified")
-      this.store.ledger(state.slug, { type: "complete", turn: state.turn })
       // T072: the terminal write happens BEFORE the reporting layer. The
       // complete state used to reach disk only inside summarize()'s try —
       // a reporting failure stranded the run as a zombie "running" on disk,
@@ -3341,7 +3343,7 @@ export class GoalApp {
       // had actually finished: the stale paused/20-of-22 card. persist() also
       // pushes the final `updated` event, so a live TUI converges even if it
       // never sees another transition.
-      this.persist(state)
+      this.persist(state, { announce: [{ type: "complete", turn: state.turn }] })
       // v0.5.0: automatic at goal completion — a contract that names CLEO tasks
       // records genuine per-gate evidence and completes them through the cleo CLI
       // only. A refusal is journalled and shown verbatim; a closure is never faked.
@@ -3760,10 +3762,9 @@ export class GoalApp {
         // T207: a session that ran this goal stays its worker after it moves.
         target.workers = [...new Set([...(target.workers ?? []), from])].filter((s) => s !== sessionID)
         this.runs.set(sessionID, target)
-        this.store.ledger(target.slug, { type: "attached", from, to: sessionID, by: "owner" })
+        this.persist(target, { announce: [{ type: "attached", from, to: sessionID, by: "owner" }] })
         this.noticeM(sessionID, M.attached(target.title, target.status))
         await this.transcript(sessionID, `◎ owner attached the goal "${target.title}" (${target.status}) to this session. It continues here from now on — re-read the contract and run.json before acting.`)
-        this.persist(target)
         this.emitUpdate(target)
         return { ok: true, message: `Goal "${target.slug}" attached to this session (${target.status}).` }
       }
@@ -3839,8 +3840,7 @@ export class GoalApp {
           // a later resume's turn-end resurrect the stale wait and strand the run.
           state.wait = undefined
           setStatus(state, "paused", "paused by you")
-          this.store.ledger(state.slug, { type: "paused", reason: "owner" })
-          this.persist(state)
+          this.persist(state, { announce: [{ type: "paused", reason: "owner" }] })
           await this.transcript(state.sessionID, `◎ owner paused the goal (${state.title}). Stand by; the owner resumes it with /goal resume.`)
           return { ok: true, message: `Goal paused: ${state.title} — /goal resume · /goal abort` }
         case "resume": {
@@ -3860,8 +3860,7 @@ export class GoalApp {
           state.wrapup = false
           setStatus(state, "running")
           state.fingerprint = fingerprint(this.executionRoot(contract))
-          this.store.ledger(state.slug, { type: "resumed", by: "owner" })
-          this.persist(state)
+          this.persist(state, { announce: [{ type: "resumed", by: "owner" }] })
           await this.transcript(state.sessionID, `◎ owner resumed the goal. Re-read the contract and the current repository state, then continue from the first unfinished step.`)
           // While a turn is still busy the end-of-turn continuation admits
           // exactly once; otherwise kick off now.
@@ -3871,8 +3870,7 @@ export class GoalApp {
         case "abort":
           clearTimeout(this.timers.get(state.sessionID))
           setStatus(state, "aborted", "aborted by you")
-          this.store.ledger(state.slug, { type: "aborted", reason: "owner" })
-          this.persist(state)
+          this.persist(state, { announce: [{ type: "aborted", reason: "owner" }] })
           await this.transcript(state.sessionID, `◎ owner aborted the goal (${state.title}). Stop working on it; the ledger and evidence stay on disk.`)
           return { ok: true, message: `Goal aborted: ${state.title} — /goal archive (history intact) · /goal new <next>` }
         case "amend": {
@@ -3907,7 +3905,7 @@ export class GoalApp {
           state.base = { ...state.base, commit }
           // The receipt names both sides and the owner: the ledger is the
           // audit trail, so the move is provable later without inferring it.
-          this.store.ledger(state.slug, {
+          this.persist(state, { announce: [{
             type: "baseline-rebase",
             by: "owner",
             actorSessionID: sessionID,
@@ -3917,8 +3915,7 @@ export class GoalApp {
             to: commit,
             requested,
             status: state.status,
-          })
-          this.persist(state)
+          }] })
           this.noticeM(state.sessionID, M.baselineRebased(state.slug, from, commit))
           await this.transcript(
             state.sessionID,
@@ -3944,8 +3941,7 @@ export class GoalApp {
           const blob = blobAt(root, commit, path)
           if (!blob) return { ok: false, message: `${path.slice(0, 120)} does not exist at ${commit.slice(0, 12)}; bless a commit that contains it. Nothing changed.` }
           state.blessed = [...(state.blessed ?? []).filter((b) => b.path !== path), { path, commit, blob, at: Date.now() }]
-          this.store.ledger(state.slug, { type: "protected-bless", by: "owner", actorSessionID: sessionID, runId: state.runId, lock: state.lock, path, commit, blob, requested, status: state.status })
-          this.persist(state)
+          this.persist(state, { announce: [{ type: "protected-bless", by: "owner", actorSessionID: sessionID, runId: state.runId, lock: state.lock, path, commit, blob, requested, status: state.status }] })
           this.noticeM(state.sessionID, M.protectedBlessed(state.slug, path, commit))
           await this.transcript(state.sessionID, `◎ owner blessed the protected path ${path} at ${commit.slice(0, 12)}. It is accepted while it holds exactly those bytes; never edit it yourself. Any later change is still caught.`)
           return { ok: true, message: `Blessed ${path} at ${commit.slice(0, 12)} for ${state.slug}. It is exempt while it matches that commit; any later edit is caught again. The contract and its protect list are unchanged.` }
@@ -3973,14 +3969,14 @@ export class GoalApp {
           const criterion = contract?.criteria.find((c) => c.id === id)
           if (!criterion) return { ok: false, message: `Unknown criterion "${id}".` }
           state.criteria[criterion.id] = { status: action === "approve" ? "pass" : "fail", by: "human", at: Date.now(), detail: action === "approve" ? "approved by the owner" : `rejected by the owner: ${(arg ?? "").slice(id.length).trim() || "no reason given"}`, rejections: 0 }
-          this.store.ledger(state.slug, { type: action, criterion: criterion.id, actorSessionID: sessionID })
+          const judged: LedgerInput = { type: action, criterion: criterion.id, actorSessionID: sessionID }
           if (state.status === "needs_review" && action === "approve" && contract) {
-            this.persist(state)
+            this.persist(state, { announce: [judged] })
             await this.transcript(state.sessionID, `◎ owner approved ${criterion.id} (final — never re-checked). ${criterion.statement}`)
             await this.verify(state, contract, "owner")
             return { ok: true, message: `${criterion.id} approved; goal is ${state.status} — /goal verify · /goal status` }
           }
-          this.persist(state)
+          this.persist(state, { announce: [judged] })
           await this.transcript(
             state.sessionID,
             action === "approve"
@@ -4951,8 +4947,7 @@ export class GoalApp {
             // T108: a recorded progress note is host-visible work, so it counts
             // as progress for the stall detector.
             state.turnFacts.progressRecorded = true
-            this.store.ledger(state.slug, { type: "progress", turn: state.turn, step: args.step, done: !!args.step_done, note: state.progress.note, next: state.progress.next })
-            this.persist(state)
+            this.persist(state, { announce: [{ type: "progress", turn: state.turn, step: args.step, done: !!args.step_done, note: state.progress.note, next: state.progress.next }] })
             return { ok: true, recorded: true, status: state.status, slug: state.slug, runId: state.runId, message: "Recorded. Plan progress does not approve completion criteria." }
           }),
       ),
@@ -4975,8 +4970,7 @@ export class GoalApp {
             if (missing.length) throw new Error(`Give evidence for every essential criterion; missing: ${missing.join(", ")}`)
             state.claim = { at: Date.now(), turn: state.turn, summary: String(args.summary).slice(0, 2000), evidence }
             for (const id of Object.keys(evidence)) if (state.criteria[id] && state.criteria[id]!.status !== "pass") state.criteria[id]!.status = "claimed"
-            this.store.ledger(state.slug, { type: "claim", turn: state.turn, summary: state.claim.summary })
-            this.persist(state)
+            this.persist(state, { announce: [{ type: "claim", turn: state.turn, summary: state.claim.summary }] })
             return "Claim recorded. End your turn now; the host will verify it and either complete the goal or return a verdict."
           }),
       ),
@@ -4997,8 +4991,7 @@ export class GoalApp {
             const key = String(args.key).toLowerCase().replace(/[^a-z0-9-]+/g, "-").slice(0, 80)
             const same = state.blocker?.key === key && state.blocker.lastTurn >= state.turn - 1
             state.blocker = { key, count: same ? state.blocker!.count + (state.blocker!.lastTurn === state.turn ? 0 : 1) : 1, reason: String(args.reason).slice(0, 500), ...(args.needs ? { needs: String(args.needs) } : {}), lastTurn: state.turn }
-            this.store.ledger(state.slug, { type: "block", key, count: state.blocker.count, reason: state.blocker.reason })
-            this.persist(state)
+            this.persist(state, { announce: [{ type: "block", key, count: state.blocker.count, reason: state.blocker.reason }] })
             return state.blocker.count >= this.options.blockerRepeats
               ? "Blocker confirmed. The goal will stop and ask the owner when this turn ends."
               : `Blocker noted (${state.blocker.count}/${this.options.blockerRepeats}). Continue with any work that does not depend on it.`
@@ -5020,9 +5013,8 @@ export class GoalApp {
             const state = guard(context, "flag")
             state.flags.push({ ...(args.criterion ? { criterion: String(args.criterion).toUpperCase() } : {}), kind: String(args.kind), reason: String(args.reason).slice(0, 800), at: Date.now() })
             setStatus(state, "needs_review", `${args.criterion ? `${String(args.criterion).toUpperCase()} ` : ""}flagged ${args.kind}: ${String(args.reason).slice(0, 160)}`)
-            this.store.ledger(state.slug, { type: "flag", ...state.flags.at(-1) })
+            this.persist(state, { announce: [{ type: "flag", ...state.flags.at(-1) }] })
             this.noticeM(state.sessionID, M.needsReview(state.reason ?? "criterion failed repeatedly"))
-            this.persist(state)
             return "Flag recorded; the goal is stopped for the owner's review. End your turn."
           }),
       ),
@@ -5042,8 +5034,7 @@ export class GoalApp {
             const seconds = Math.max(10, Math.min(3000, Number(args.seconds) || 60))
             state.wait = { until: Date.now() + seconds * 1000, reason: String(args.reason).slice(0, 300) }
             state.activity = { kind: "waiting", since: Date.now(), until: state.wait.until, detail: state.wait.reason }
-            this.store.ledger(state.slug, { type: "wait", seconds, reason: state.wait.reason })
-            this.persist(state)
+            this.persist(state, { announce: [{ type: "wait", seconds, reason: state.wait.reason }] })
             this.noticeM(state.sessionID, M.goalWait(seconds, state.wait.reason))
             return `The goal will resume in ${seconds}s. End your turn now.`
           }),
