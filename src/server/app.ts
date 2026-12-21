@@ -29,8 +29,9 @@ import { selectedReviewChoice, reviewExpired } from "../engine/owner-reviews"
 import { DecisionStore, decisionChoices, shouldReaskDecision, type DecisionKind, type DecisionRequest, type DecisionTarget } from "../engine/decisions"
 import { inventoryDigest, projectInventory } from "../engine/inventory"
 import { admissionNote } from "../engine/similarity"
-import { triageKickoff, type TriageAssessment, type TriageGoal } from "../engine/kickoff-triage"
-import { INTERVIEW_MODES, INTERVIEW_TOPICS, decideInterviewMode, planInterview, type GoalAnswers, type InterviewMode, type InterviewTopic } from "../engine/interview"
+import type { TriageAssessment } from "../engine/kickoff-triage"
+import { INTERVIEW_MODES, INTERVIEW_TOPICS, decideInterviewMode } from "../engine/interview"
+import { interviewPlan, kickoffTriage, triageRefusal, type InterviewDeps } from "../engine/kickoff-admission"
 import { goalHelp } from "./help"
 import { buildGoalView, listText, statusText, targetOf, timelineOf } from "./view"
 import { decide } from "../engine/loop"
@@ -705,136 +706,21 @@ export class GoalApp {
     this.noticeM(request.sessionID, M.launchActivity(request.slug, activity.detail))
   }
 
-  /** T167: the same project inventory `goal_inventory` reports, reduced to the
-   *  fields kickoff triage needs. Read fresh at every kickoff: a goal created
-   *  since the last launch must be able to stop a duplicate. */
-  private kickoffTriage(slug: string, contract: Contract, options: { includeDrafts?: boolean } = {}): TriageAssessment {
-    const goals: TriageGoal[] = this.list().map((g) => ({
-      slug: g.slug,
-      title: g.title,
-      status: g.status,
-      ...(g.intent ? { intent: g.intent } : {}),
-      ...(g.outcome ? { outcome: g.outcome } : {}),
-      ...(g.runId ? { runId: g.runId } : {}),
-      ...(g.lock ? { lock: g.lock } : {}),
-      ...(g.sessionID ? { sessionID: g.sessionID } : {}),
-      ...(g.archived ? { archived: true } : {}),
-      ...(g.valid === false ? { valid: false } : {}),
-      ...(g.issues ? { issues: g.issues } : {}),
-    }))
-    // The candidate's own folder is excluded: launching a draft is not a
-    // duplicate of itself. A `supersedes` pointer is an owner replacement.
-    return triageKickoff(
-      { slug, title: contract.title, intent: contract.intent.verbatim, outcome: contract.outcome, ...(contract.supersedes ? { supersedes: contract.supersedes } : {}) },
-      goals,
-      options,
-    )
-  }
+  private kickoffTriage(slug: string, contract: Contract, options: { includeDrafts?: boolean } = {}): TriageAssessment { return kickoffTriage(this.list(), slug, contract, options) }
 
-  /** T168: the existing goal's answers, as the shared interview sees them.
-   *  Only an explicitly stated field counts: a parser default is not an owner
-   *  decision, so `verification`, `budget` and `autonomy` are read from the raw
-   *  text while criteria/protect/non-goals/escalation come from the contract. */
-  private interviewAnswers(slug: string): GoalAnswers | undefined {
-    const row = this.list().find((g) => !g.archived && g.slug === slug)
-    if (!row) return undefined
-    const read = this.store.readContract(slug)
-    const run = row.runId ? runOf(this.reads, slug, row.runId) : undefined
-    const contract = run ? this.contractOf(run) ?? read?.contract : read?.contract
-    const text = read?.text ?? ""
-    const explicit = (key: string) => new RegExp(`^${key}:`, "m").test(text)
+  private get interviewDeps(): InterviewDeps {
     return {
-      slug,
-      status: row.status,
-      ...(row.runId ? { runId: row.runId } : {}),
-      ...(row.lock ? { lock: row.lock } : {}),
-      ...(contract ? {
-        intent: contract.intent.verbatim,
-        outcome: contract.outcome,
-        criteria: contract.criteria.length,
-        ...(explicit("verification") ? { evidence: contract.verification.mode } : {}),
-        protect: contract.protect,
-        invariants: contract.invariants.length,
-        nonGoals: contract.non_goals,
-        escalation: contract.stop.escalate_when,
-        autonomy: explicit("autonomy"),
-        budget: explicit("budget"),
-        ...(contract.priority ? { priority: contract.priority } : {}),
-      } : {}),
-      ...(row.issues?.length ? { issues: row.issues } : {}),
+      list: () => this.list(),
+      readContract: (slug) => this.store.readContract(slug),
+      runOf: (slug, runId) => runOf(this.reads, slug, runId),
+      contractOf: (state) => this.contractOf(state),
+      ledger: (slug, event) => { this.store.ledger(slug, event) },
     }
   }
 
-  /** T168: ONE question/decision engine for new, continue and optimize. It is
-   *  read-only: it decides the mode (T167 triage and/or the owner's explicit
-   *  choice), resolves what an existing contract already answers, and returns
-   *  only the open decisions plus the one supported next step. It never writes
-   *  a contract — a live change still goes through goal_propose_amendment. */
-  private interview(_sessionID: string, args: {
-    mode?: InterviewMode
-    slug?: string
-    title?: string
-    intent?: string
-    outcome?: string
-    change?: { text?: string; topics?: string[] }
-    contradicts?: string[]
-  }) {
-    const isTopic = (value: string): value is InterviewTopic => (INTERVIEW_TOPICS as readonly string[]).includes(value)
-    const slug = args.slug?.trim() || undefined
-    const goal = slug ? this.interviewAnswers(slug) : undefined
-    const intent = args.intent?.trim() || undefined
-    const outcome = args.outcome?.trim() || undefined
-    const change = args.change
-      ? { ...(args.change.text?.trim() ? { text: args.change.text.trim() } : {}), ...(Array.isArray(args.change.topics) ? { topics: args.change.topics.filter(isTopic) } : {}) }
-      : undefined
-    const contradicts = (args.contradicts ?? []).filter(isTopic)
-    // A triage is only meaningful with candidate text to compare; the existing
-    // target itself is excluded, exactly as goal_prepare_launch does.
-    let triage: TriageAssessment | undefined
-    if (intent || outcome) {
-      const goals: TriageGoal[] = this.list().filter((g) => !g.archived).map((g) => ({
-        slug: g.slug, title: g.title, status: g.status,
-        ...(g.intent ? { intent: g.intent } : {}), ...(g.outcome ? { outcome: g.outcome } : {}),
-        ...(g.runId ? { runId: g.runId } : {}), ...(g.lock ? { lock: g.lock } : {}),
-        ...(g.sessionID ? { sessionID: g.sessionID } : {}),
-        ...(g.valid === false ? { valid: false } : {}), ...(g.issues ? { issues: g.issues } : {}),
-      }))
-      triage = triageKickoff({
-        ...(slug ? { slug } : {}),
-        title: args.title?.trim() || goal?.outcome || intent || slug || "goal",
-        intent: intent ?? "",
-        outcome: outcome ?? "",
-      }, goals)
-    }
-    const hasLiveGoal = this.list().some((g) => !g.archived && g.slug !== goal?.slug && !isTerminal(g.status as Status) && g.status !== "draft")
-    const plan = planInterview({
-      ...(intent ? { intent } : {}),
-      ...(args.title?.trim() ? { title: args.title.trim() } : {}),
-      ...(outcome ? { outcome } : {}),
-      ...(goal ? { goal } : {}),
-      ...(triage ? { triage } : {}),
-      ...(args.mode ? { requested: args.mode } : {}),
-      ...(change ? { change } : {}),
-      ...(contradicts.length ? { contradicts } : {}),
-      hasLiveGoal,
-    })
-    // Never create a goal folder from a read-only plan: ledger only on a goal
-    // that exists (or one the triage already resolved).
-    const logged = goal?.slug ?? plan.target?.slug
-    if (logged)
-      this.store.ledger(logged, {
-        type: "interview-plan", mode: plan.mode, action: plan.action, allowed: plan.allowed,
-        open: plan.open.map((s) => s.topic), ...(plan.target ? { target: plan.target } : {}),
-      })
-    return plan
-  }
+  private interview(args: Parameters<typeof interviewPlan>[1]) { return interviewPlan(this.interviewDeps, args) }
 
-  /** One honest refusal naming the decision, the affected goal/run/lock and
-   *  the fact that no run was created. */
-  private triageRefusal(assessment: TriageAssessment): string {
-    const mode = decideInterviewMode({ triage: assessment, requested: "new" })
-    return `Launch refused (kickoff triage: ${assessment.decision}). ${assessment.reason} The shared interview resolves this as mode ${mode.mode}; a parallel goal for the same work is refused. No new run was created.`
-  }
+  private triageRefusal(assessment: TriageAssessment): string { return triageRefusal(assessment) }
 
   /** Preparation is not execution or consent. The complete target/hash/mode
    * is persisted before asking so a lost model/tool result cannot lose the
@@ -4448,7 +4334,7 @@ export class GoalApp {
           change: { type: "object", additionalProperties: false, properties: { text: { type: "string", maxLength: 4000 }, topics: { type: "array", items: { type: "string", enum: [...INTERVIEW_TOPICS] } } }, description: "Optimize only: the requested change and the decisions it touches; only those reopen." },
           contradicts: { type: "array", items: { type: "string", enum: [...INTERVIEW_TOPICS] }, description: "Answers the owner's words now contradict; reopen exactly these." },
         },
-      }, async (args, context) => this.interview(context.sessionID, args)),
+      }, async (args) => this.interview(args)),
       tool("prepare_launch", "Validate and stage an exact goal contract for native owner review and same/fresh-session launch. Runs the project goal inventory + intent/outcome triage first and refuses a duplicate as continue/repair/consolidate with the existing goal/run/lock named; only genuinely new work reaches owner review. The host executes the owner's choice directly, including after reload or an interrupted question result. Preparation is not permission to start or approve yourself.", { properties: { slug: { type: "string", pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$", maxLength: 64 }, fresh: { type: "boolean" } }, required: ["slug"] }, async (args, context) => this.prepareLaunch(context.sessionID, String(args.slug), args.fresh === true)),
       tool("provenance", "Report the actual server PID, location, installed Git revision and loaded server/UI/skill artifact hashes for this goal session. Never substitute an unscoped shared-service or newest-cache lookup for this evidence.", { properties: {} }, async (_args, context) => ({ ...await this.provenance(context.sessionID) })),
       // T188: read-only on purpose. A migration relocates owner-owned history;
