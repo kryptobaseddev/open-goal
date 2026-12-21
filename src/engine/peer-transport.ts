@@ -7,8 +7,17 @@
 
 import type { PeerChannel, PeerReply } from "./peer-announce"
 
+/** The host's process spawn (rule 11: engine code holds no runtime global). It
+ *  runs argv with stdout piped and stderr ignored; the server provides it. */
+export type PeerSpawn = (argv: string[]) => {
+  stdout: ReadableStream<Uint8Array>
+  exited: Promise<number>
+  kill(): void
+}
+
 export type PeerTransportOptions = {
   bin: string
+  spawn: PeerSpawn
   identity: string
   cli: string
   timeoutMs?: number
@@ -33,7 +42,7 @@ export function createPeerChannel(options: PeerTransportOptions): PeerChannel {
   const timeoutMs = options.timeoutMs ?? 10_000
   const run = async (args: string[]): Promise<{ stdout: string; exit: number }> =>
     new Promise((resolve) => {
-      const child = Bun.spawn([options.bin, ...args], { stdout: "pipe", stderr: "ignore" })
+      const child = options.spawn([options.bin, ...args])
       const timer = setTimeout(() => child.kill(), timeoutMs)
       Promise.all([new Response(child.stdout).text(), child.exited])
         .then(([stdout, exit]) => resolve({ stdout, exit: Number(exit) }))

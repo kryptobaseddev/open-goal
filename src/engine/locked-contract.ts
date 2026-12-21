@@ -1,7 +1,7 @@
 // The locked-contract reads: load a goal's contract into the engine's cache,
 // resolve the contract a run is locked to, and detect a disk goal.yaml that
 // diverges from it. Pure apart from the store and evidence reads: no host
-// effect, no Bun. Moved out of app.ts unchanged (T219, slice 3 of
+// effect, no Bun runtime call. Moved out of app.ts unchanged (T219, slice 3 of
 // docs/research/app-split-plan.md).
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
