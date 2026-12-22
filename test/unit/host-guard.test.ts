@@ -135,11 +135,21 @@ describe("HostGuard (T197 round 3)", () => {
 
   test("LOW 6 (round 8): case folds per path component, from the components whose directory ignores case", () => {
     // /Top ignores case; its sub-mount /Top/Data does not.
-    const exists = (p: string) => p === "/tOP"
+    const exists = (p: string) => ["/tOP", "/Top", "/Top/Data", "/Top/Data/store"].includes(p)
     const guard = new HostGuard("/Top/Data/store", {}, exists)
     expect(!!guard.check("shell", sh("printf x > /TOP/Data/store/r.json"), "/")).toBe(true)
     expect(guard.check("shell", sh("printf x > /Top/DATA/store/r.json"), "/")).toBeUndefined()
     expect(!!guard.check("shell", sh("printf x > /Top/Data/store/r.json"), "/")).toBe(true)
+  })
+
+  test("T273: a part that is not there yet folds as the directory above it does", () => {
+    // /Top ignores case, /Top/Data does not; neither holds the guarded file yet.
+    const exists = (p: string) => ["/tOP", "/Top", "/Top/Data"].includes(p)
+    const guard = new HostGuard("/Top/Data/store", {}, exists, ["/Top/lineage.json", "/Top/Data/lineage.json"])
+    expect(guard.check("shell", sh("printf x > /Top/LINEAGE.JSON"), "/")).toContain("the goal lineage store")
+    expect(guard.check("shell", sh("printf x > /Top/lineage.json"), "/")).toContain("the goal lineage store")
+    expect(guard.check("shell", sh("printf x > /Top/Data/LINEAGE.JSON"), "/")).toBeUndefined()
+    expect(guard.check("shell", sh("printf x > /Top/Data/lineage.json"), "/")).toContain("the goal lineage store")
   })
 
   test("every spelling of the host store is refused; ordinary writes pass", () => {
@@ -301,6 +311,24 @@ describe("HostGuard with one file guarded (T214)", () => {
     expect(guard.covers(join(dirname(file), "other.json"), project)).toBe(false) // only the file itself is inside it
     expect(guard.covers(dirname(file), project, true)).toBe(true) // its directory reaches it, as a parent reaches the store
     expect(guard.covers(dirname(file), project)).toBe(false) // …and is not refused for a cd or a read
+  })
+
+  test("T273: a glob in the file's directory reaches it when it can name it, so a copy moved aside stays removable, in the default and the XDG_DATA_HOME layouts", () => {
+    const { root, home, data, project, file, guard } = withLineage()
+    // the XDG_DATA_HOME layout: the file beside the goal host's own store, both under data/opencode
+    const xdgFile = join(data, "opencode", "goal-lineage.json")
+    writeFileSync(xdgFile, "{}\n")
+    const xdg = new HostGuard(join(data, "opencode", "open-goal"), { HOME: home, XDG_DATA_HOME: data }, undefined, [xdgFile])
+    for (const [layout, g, dir] of [["default", guard, "~/.local/share/opencode"], ["default", guard, dirname(file)], ["xdg", xdg, join(data, "opencode")]] as const) {
+      expect(g.check("shell", sh(`rm -f ${dir}/goal-*`), project)).toContain("the goal lineage store")
+      for (const command of [`rm -f ${dir}/goal-*`, `rm -f ${dir}/*.json`, `rm -f ${dir}/goal-lineage.jso?`, `rm -f ${dir}/[g]oal-lineage.json`, `mv ${dir}/* /tmp/x`, `rm -rf ${dir}/../*`])
+        expect({ layout, command, refused: g.check("shell", sh(command), project) ?? "" }).toEqual({ layout, command, refused: expect.stringMatching(/the goal lineage store|the goal host/) })
+      for (const command of [`rm -f ${dir}/goal-lineage.json.corrupt-*`, `rm -f ${dir}/*.corrupt-*`, `rm -f ${dir}/goal-registry.*`, `rm -f ${dir}/goal-lineage.json/*`])
+        expect({ layout, command, refused: g.check("shell", sh(command), project) }).toEqual({ layout, command, refused: undefined })
+    }
+    // the host's own directory keeps its rule: a glob that can name it reaches it
+    expect(xdg.check("shell", sh(`rm -rf ${data}/opencode/open-*`), project)).toContain("belongs to the goal host")
+    expect(xdg.check("shell", sh(`rm -rf ${root}/*/opencode`), project)).toContain("belongs to the goal host")
   })
 
   test("the store keeps its rule, the file keeps its own, and neither borrows the other's", () => {

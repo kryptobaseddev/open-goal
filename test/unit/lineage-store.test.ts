@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
-import { DEFAULT_LINEAGE_PATH, LineageStore, applyLineage, lineageAtSight, lineageKey, lineageOf, sameLineage, withLineage } from "../../src/engine/lineage-store"
+import { LINEAGE_LOCK_STALE_MS, LineageStore, lineagePath, applyLineage, lineageAtSight, lineageKey, lineageOf, sameLineage, withLineage } from "../../src/engine/lineage-store"
 import { initialRun, type Handoff, type RunState } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
 import { shellWriteTargets, targetPaths } from "../../src/engine/write-guard"
@@ -168,6 +168,75 @@ describe("the lineage store", () => {
     expect(JSON.parse(readFileSync(file, "utf8")).projects["/p"].runs.demo.run_1).toEqual(seen())
   })
 
+  test("T263: concurrent writers in separate processes, each holding the O_EXCL lock around its read-merge-write, never drop an entry", async () => {
+    const dir = temp("ocgoal-lineage-lock-")
+    const file = join(dir, "goal-lineage.json")
+    const script = join(dir, "writer.ts")
+    writeFileSync(script, `import { LineageStore } from ${JSON.stringify(join(import.meta.dir, "..", "..", "src", "engine", "lineage-store.ts"))}
+const [file, who] = process.argv.slice(2)
+const store = new LineageStore(file, () => {})
+let kept = 0
+for (let i = 0; i < 25; i++) if (store.witness("/p", { slug: "demo", runId: \`run_\${who}_\${i}\`, sessionID: "ses_" + who, witnessedAt: i, witnessedBy: process.pid })) kept++
+process.stdout.write(String(kept))
+`)
+    const writers = Array.from({ length: 6 }, (_, who) => Bun.spawn(["bun", script, file, String(who)], { stdout: "pipe", stderr: "pipe" }))
+    const kept = await Promise.all(writers.map(async (proc) => { await proc.exited; return Number(await new Response(proc.stdout).text()) }))
+    expect(kept).toEqual([25, 25, 25, 25, 25, 25])
+    const runs = JSON.parse(readFileSync(file, "utf8")).projects["/p"].runs.demo
+    expect(Object.keys(runs).length).toBe(150) // every writer's every entry
+    expect(existsSync(`${file}.lock`)).toBe(false) // released
+  }, 60000)
+
+  test("T263: a lock left by a writer that died holding it is broken once it is stale; the write then lands", () => {
+    const file = join(temp("ocgoal-lineage-lock-"), "goal-lineage.json")
+    writeFileSync(`${file}.lock`, "")
+    const old = (Date.now() - 2 * LINEAGE_LOCK_STALE_MS) / 1000
+    utimesSync(`${file}.lock`, old, old)
+    const store = new LineageStore(file, () => {})
+    const started = Date.now()
+    expect(store.witness("/p", seen())).toBe(true)
+    expect(Date.now() - started).toBeLessThan(LINEAGE_LOCK_STALE_MS)
+    expect(JSON.parse(readFileSync(file, "utf8")).projects["/p"].runs.demo.run_1).toEqual(seen())
+    expect(existsSync(`${file}.lock`)).toBe(false)
+  })
+
+  test("T263: a valid file of a version this engine does not know is left as it is, logged, and not written; a later good read lets it write again", () => {
+    const dir = temp("ocgoal-lineage-store-")
+    const file = join(dir, "goal-lineage.json")
+    const newer = `${JSON.stringify({ version: 2, projects: { "/q": { kept: "by a newer engine" } } })}\n`
+    writeFileSync(file, newer)
+    const lines: string[] = []
+    const store = new LineageStore(file, (line) => lines.push(line))
+    expect(store.witness("/p", seen())).toBe(false)
+    expect(store.witness("/p", seen({ workers: ["ses_worker", "ses_a"] }))).toBe(false)
+    expect(readFileSync(file, "utf8")).toBe(newer) // read only: never written over
+    expect(readdirSync(dir).filter((name) => name.includes(".corrupt-"))).toEqual([]) // and not moved aside
+    expect(lines.filter((line) => /is version 2, which this engine does not know; it is left as it is and not written/.test(line))).toHaveLength(1) // logged once for that file
+    expect(store.get("/p", "demo", "run_1")).toEqual(seen({ workers: ["ses_worker", "ses_a"] })) // this engine still knows what it witnessed
+    writeFileSync(file, JSON.stringify({ version: 1, projects: {} }))
+    expect(store.witness("/p", seen())).toBe(true)
+    expect(JSON.parse(readFileSync(file, "utf8")).projects["/p"].runs.demo.run_1).toEqual(seen())
+  })
+
+  test("T263: a file that could not be moved aside stops writes only until a later good read", () => {
+    const dir = temp("ocgoal-lineage-store-")
+    const file = join(dir, "goal-lineage.json")
+    writeFileSync(file, "{ not json")
+    chmodSync(dir, 0o500)
+    const store = new LineageStore(file, () => {})
+    try {
+      expect(store.get("/p", "demo", "run_1")).toBeUndefined() // read while it cannot be moved aside
+      expect(store.witness("/p", seen())).toBe(false)
+    } finally {
+      chmodSync(dir, 0o700)
+    }
+    expect(store.witness("/p", seen())).toBe(false) // the same unreadable file: still not written over
+    expect(readFileSync(file, "utf8")).toBe("{ not json")
+    writeFileSync(file, JSON.stringify({ version: 1, projects: {} }))
+    expect(store.witness("/p", seen())).toBe(true)
+    expect(JSON.parse(readFileSync(file, "utf8")).projects["/p"].runs.demo.run_1).toEqual(seen())
+  })
+
   test("the returned entry is a copy: what the engine does with it never edits the cache", () => {
     const store = new LineageStore(join(temp("ocgoal-lineage-store-"), "goal-lineage.json"))
     store.witness("/p", seen({ handoff }))
@@ -178,16 +247,23 @@ describe("the lineage store", () => {
   })
 
   test("the file lives beside the goal registry, an environment variable moves it, and covers names it however a tool spelled it", () => {
-    expect(DEFAULT_LINEAGE_PATH).toBe(join(process.env.HOME ?? "", ".local", "share", "opencode", "goal-lineage.json"))
+    expect(lineagePath({ HOME: process.env.HOME })).toBe(join(homedir(), ".local", "share", "opencode", "goal-lineage.json"))
+    // T273: in OpenCode's data directory, which XDG_DATA_HOME moves, as it moves the goal host's own store
+    expect(lineagePath({ XDG_DATA_HOME: "/xdg/data" })).toBe("/xdg/data/opencode/goal-lineage.json")
     // restored, never deleted: every bin a later test in this run spawns inherits this process's environment (test/isolate.ts)
     const moved = join(temp("ocgoal-lineage-store-"), "lineage.json")
-    const before = process.env.OCGOAL_LINEAGE
-    process.env.OCGOAL_LINEAGE = moved
+    const before = { lineage: process.env.OCGOAL_LINEAGE, xdg: process.env.XDG_DATA_HOME }
     try {
+      delete process.env.OCGOAL_LINEAGE
+      process.env.XDG_DATA_HOME = "/xdg/data"
+      expect(new LineageStore().path).toBe("/xdg/data/opencode/goal-lineage.json")
+      process.env.OCGOAL_LINEAGE = moved
       expect(new LineageStore().path).toBe(moved)
     } finally {
-      if (before === undefined) delete process.env.OCGOAL_LINEAGE
-      else process.env.OCGOAL_LINEAGE = before
+      if (before.lineage === undefined) delete process.env.OCGOAL_LINEAGE
+      else process.env.OCGOAL_LINEAGE = before.lineage
+      if (before.xdg === undefined) delete process.env.XDG_DATA_HOME
+      else process.env.XDG_DATA_HOME = before.xdg
     }
     const store = new LineageStore(join(process.env.HOME ?? "", ".local", "share", "opencode", "goal-lineage.json"))
     expect(store.covers(store.path)).toBe(true)

@@ -71,6 +71,25 @@ function lexical(p: string): string {
   }
 }
 
+/** One glob path part as a pattern for a name, or undefined when it cannot be read (it then matches anything). */
+function globPart(part: string, fold: boolean): RegExp | undefined {
+  let out = ""
+  for (let i = 0; i < part.length; i++) {
+    const c = part[i]!
+    if (c === "*") out += ".*"
+    else if (c === "?") out += "."
+    else if (c === "[") {
+      const end = part.indexOf("]", i + 2)
+      if (end < 0) return undefined
+      const body = part.slice(i + 1, end)
+      out += `[${/^[!^]/.test(body) ? `^${body.slice(1)}` : body}]`.replace(/\\/g, "\\\\")
+      i = end
+    } else if (c === "{" || c === "}") return undefined
+    else out += c.replace(/[.+^$()|\\]/g, "\\$&")
+  }
+  try { return new RegExp(`^${out}$`, fold ? "i" : "") } catch { return undefined }
+}
+
 const swapCase = (s: string) => s.replace(/[a-z]/gi, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase()))
 /** Whether the volume holding `dir` (which exists) ignores letter case. */
 export function caseInsensitive(dir: string): boolean {
@@ -143,7 +162,7 @@ export type ShellTargets = { targets: string[]; unresolved: string[]; points?: s
  *  and every argument of a command that is not read-only (including the value
  *  of `--opt=value`, `of=value` and `-oVALUE`). `unresolved` holds the ones
  *  that cannot be resolved statically. */
-export function shellTargets(command: string, cwd: string, env: GuardEnv, depth = 0, reaches?: (dir: string) => string | undefined): ShellTargets {
+export function shellTargets(command: string, cwd: string, env: GuardEnv, depth = 0, reaches?: (dir: string, pattern: string) => string | undefined): ShellTargets {
   const result: ShellTargets = { targets: [], unresolved: [], points: [], copies: [] }
   const words = shellWords(command)
   if (!words) return { ...result, unresolved: [command] }
@@ -158,14 +177,16 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
       if (expanded === undefined || (!isAbsolute(expanded) && !base)) return undefined
       return isAbsolute(expanded) ? expanded : `${base}/${expanded}`
     }
-    // A glob or bracket (round 6): only its literal directory decides. It is a
-    // target only when that directory can reach the store (the store is in it,
-    // or it is in the store); otherwise it is ordinary text, not a target.
+    // A glob or bracket (round 6): its literal directory and the pattern below
+    // it decide. It is a target only when that directory can reach a guarded
+    // path (it is in the store, or the pattern can name the way down to it,
+    // T273); otherwise it is ordinary text, not a target.
     const lit = word.slice(0, glob.index)
-    const dir = lit.includes("/") ? lit.slice(0, lit.lastIndexOf("/") + 1) : "."
+    const cut = lit.includes("/") ? lit.lastIndexOf("/") + 1 : 0
+    const dir = cut ? lit.slice(0, cut) : "."
     const expanded = expandStatic(dir, env, trustEnv)
     if (expanded === undefined || (!isAbsolute(expanded) && !base)) return undefined
-    return reaches!(resolve(base ?? "/", expanded)) ?? null
+    return reaches!(resolve(base ?? "/", expanded), word.slice(cut)) ?? null
   }
   const add = (word: string, write = true) => {
     const candidates = [word]
@@ -305,9 +326,18 @@ export class HostGuard {
   private root(path: string, file: boolean, what: string): Root {
     const dir = realOrParent(path)
     const parts = dir.split("/").filter(Boolean)
+    // A part that is not there (the lineage file before its first write) folds
+    // as the nearest existing directory above it does, T273.
+    let missing: boolean | undefined
     const folds = parts.map((name, i) => {
+      if (missing !== undefined) return missing
       const swapped = swapCase(name)
-      return swapped !== name && this.exists(`/${[...parts.slice(0, i), swapped].join("/")}`)
+      if (swapped !== name && this.exists(`/${[...parts.slice(0, i), swapped].join("/")}`)) return true
+      if (this.exists(`/${parts.slice(0, i + 1).join("/")}`)) return false
+      const parent = `/${parts.slice(0, i).join("/")}`
+      const upper = swapCase(parent)
+      missing = upper !== parent && this.exists(upper)
+      return missing
     })
     return { dir, parts, folds, file, what }
   }
@@ -322,9 +352,24 @@ export class HostGuard {
     }
     return p.length >= root.parts.length ? "in" : "above"
   }
-  /** The guarded directory a canonical path stands to, inside or above it; a file is never one. */
-  private reach(real: string): string | undefined {
-    for (const root of this.roots) if (!root.file && this.relation(real, root)) return root.dir
+  /** The guarded path a glob reaches: `real` is its literal directory and
+   *  `pattern` the rest. A directory inside the store reaches it. A directory
+   *  above a guarded path reaches it when each part of the pattern can name
+   *  the next part on the way down to it, matched by name (T273), so
+   *  goal-lineage.json.corrupt-* beside the lineage file is not the file, and
+   *  a pattern deeper than a file names nothing in it. */
+  private reach(real: string, pattern = ""): string | undefined {
+    const depth = real.split("/").filter(Boolean).length
+    const parts = pattern.split("/").filter(Boolean)
+    for (const root of this.roots) {
+      const r = this.relation(real, root)
+      if (!r || (r === "in" && root.file)) continue
+      if (r === "in") return root.dir
+      if (parts.includes("**")) return root.dir
+      const below = root.parts.slice(depth)
+      if (root.file && parts.length > below.length) continue
+      if (parts.every((part, i) => i >= below.length || (globPart(part, root.folds[depth + i]!)?.test(below[i]!) ?? true))) return root.dir
+    }
     return undefined
   }
   /** The guarded path a path as written relative to `cwd` lands in. With
@@ -354,7 +399,7 @@ export class HostGuard {
       const workdir = typeof input?.workdir === "string" ? resolve(cwd, input.workdir) : cwd
       const inside = this.guarded(workdir, cwd, false)
       if (inside) return `${refuse(inside)} (the command would run inside it)`
-      const found = shellTargets(command, workdir, this.env, 0, (dir) => this.reach(realOrParent(dir)))
+      const found = shellTargets(command, workdir, this.env, 0, (dir, pattern) => this.reach(realOrParent(dir), pattern))
       const hit = found.targets.map((t) => this.guarded(t, cwd, true)).find(Boolean) ?? found.points!.map((t) => this.guarded(t, cwd, false)).find(Boolean)
       if (hit) return refuse(hit)
       // What a copy creates, or the parent a copy form only names.

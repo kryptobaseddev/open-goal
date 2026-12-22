@@ -2567,8 +2567,17 @@ export class GoalApp {
   private lineageAtSight(state: RunState): Lineage | undefined {
     const sight = sightOf(this.lineage, this.lineageProject, state)
     if (sight.refused) {
-      // another run of this goal is already witnessed: this record is not adopted, and that entry stays
-      this.store.ledger(state.slug, { type: "lineage-adoption-refused", source: "record", sight: "first", runId: state.runId, lock: state.lock, heldRuns: sight.refused, reason: "the store already holds another run of this goal" })
+      // another run of this goal is already witnessed: this record is not adopted, and that entry stays.
+      // T263: what the record claimed, and was dropped, is journaled so the owner can see what was lost.
+      const { parentSessionID, workers, handoff } = lineageOf(state)
+      this.store.ledger(state.slug, {
+        type: "lineage-adoption-refused", source: "record", sight: "first", runId: state.runId, lock: state.lock, heldRuns: sight.refused, reason: "the store already holds another run of this goal",
+        dropped: {
+          ...(parentSessionID ? { parentSessionID } : {}),
+          ...(workers?.length ? { workers: [...workers] } : {}),
+          ...(handoff ? { handoff: { fromSessionID: handoff.fromSessionID, toSessionID: handoff.toSessionID } } : {}),
+        },
+      })
       return undefined
     }
     if (sight.adopted) {

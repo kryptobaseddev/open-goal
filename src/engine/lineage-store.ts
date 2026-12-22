@@ -28,9 +28,10 @@
 // (ADR-097 O1). The tool write guard denies OpenCode's tools this path
 // (src/engine/write-guard.ts).
 import { basename, dirname, join, resolve } from "node:path"
-import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs"
+import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { randomUUID } from "node:crypto"
 import { homedir } from "node:os"
+import { opencodeDataDir } from "./attribution-store"
 import type { Handoff, RunState } from "./state"
 
 /** The lines of a run that say who launched it and who worked it. Nothing empty is kept. */
@@ -41,8 +42,15 @@ export type Witnessed = Lineage & { slug: string; lock?: string; witnessedAt: nu
 
 export type LineageData = { version: 1; projects: Record<string, { runs: Record<string, Record<string, Witnessed>>; updatedAt: number }> }
 
-/** Beside the goal registry (src/engine/registry.ts). An environment variable may move it, and tests move this one too. */
-export const DEFAULT_LINEAGE_PATH = join(homedir(), ".local", "share", "opencode", "goal-lineage.json")
+/** In OpenCode's data directory (XDG_DATA_HOME/opencode, as OpenCode resolves it, T273), beside the
+ *  goal registry (src/engine/registry.ts). OCGOAL_LINEAGE may move it, and tests move this one too. */
+export const lineagePath = (env: Record<string, string | undefined> = process.env) => join(opencodeDataDir(env), "goal-lineage.json")
+
+/** T263: how long a lock file may stand before it is taken as left by a writer that died holding it. */
+export const LINEAGE_LOCK_STALE_MS = 5000
+
+/** Wait, synchronously: the store's callers are synchronous. */
+const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 
 /** A record or a witnessed entry: whatever can carry the lineage lines. */
 type LineageBearer = Pick<RunState, "runId" | "sessionID" | "parentSessionID" | "workers" | "handoff">
@@ -141,14 +149,15 @@ export function lineageKey(root: string): string {
 export class LineageStore {
   /** The last file read, by its modification time, size and inode: two engines may write one file. */
   private cached?: { stamp: string; data: LineageData }
-  /** The file as last found unreadable, by its generation, so it is moved aside once and not on every read. */
+  /** The file as last found unreadable (or of a version this engine does not know), by its generation, so it
+   *  is moved aside or logged once and not on every read. Cleared by a later good read (T263). */
   private corrupt?: { stamp: string; aside: boolean }
   /** What this engine witnessed during its life, by project, goal and run. Used whenever the file holds
    *  no entry, so a corrupt or unwritable file never costs a lead its sign-off while this engine lives. */
   private readonly remembered = new Map<string, Witnessed>()
 
   constructor(
-    readonly path = process.env.OCGOAL_LINEAGE ?? DEFAULT_LINEAGE_PATH,
+    readonly path = process.env.OCGOAL_LINEAGE ?? lineagePath(),
     private readonly log: (line: string) => void = (line) => process.stderr.write(`${line}\n`),
   ) {}
 
@@ -172,21 +181,29 @@ export class LineageStore {
     const stamp = this.stamp()
     if (!stamp) {
       this.cached = undefined
+      this.corrupt = undefined
       return { version: 1, projects: {} }
     }
     if (this.cached?.stamp === stamp) return this.cached.data
     let data: LineageData = { version: 1, projects: {} }
     let readable = false
+    let version: unknown
     try {
       const value = JSON.parse(readFileSync(this.path, "utf8"))
       if (value?.version === 1 && value.projects && typeof value.projects === "object") {
         data = value as LineageData
         readable = true
-      }
+      } else if (value && typeof value === "object" && !Array.isArray(value) && value.version !== undefined && value.version !== 1) version = value.version
     } catch {
       readable = false
     }
-    if (!readable) {
+    if (readable) this.corrupt = undefined
+    else if (version !== undefined) {
+      // T263: a valid file of a version this engine does not know (a newer engine's) is not corrupt:
+      // it is left where it is, read as holding nothing, and never written over.
+      this.corrupt = { stamp, aside: false }
+      this.log(`[goal] the lineage store ${this.path} is version ${JSON.stringify(version).slice(0, 40)}, which this engine does not know; it is left as it is and not written. Only what this engine witnessed is used.`)
+    } else {
       const aside = `${this.path}.corrupt-${Date.now()}`
       let moved = false
       try {
@@ -264,6 +281,47 @@ export class LineageStore {
    *  moved aside, or could not be written. */
   witness(projectRoot: string, seen: Witnessed): boolean {
     this.remembered.set(this.key(projectRoot, seen.slug, seen.runId), structuredClone(seen))
+    const lock = this.lock()
+    if (!lock) return false
+    try {
+      return this.merge(projectRoot, seen)
+    } finally {
+      lock()
+    }
+  }
+
+  /** T263: hold `<path>.lock`, created exclusively (O_EXCL), around a read-merge-write, so two writers
+   *  never both merge onto one generation and drop the other's entry. A lock older than
+   *  LINEAGE_LOCK_STALE_MS was left by a writer that died holding it, and is broken. Resolves the
+   *  release, or undefined when the lock cannot be taken (an unwritable directory, or a lock that
+   *  keeps being renewed). */
+  private lock(): (() => void) | undefined {
+    const path = `${this.path}.lock`
+    const deadline = Date.now() + 2 * LINEAGE_LOCK_STALE_MS
+    try {
+      mkdirSync(dirname(this.path), { recursive: true })
+    } catch {
+      return undefined
+    }
+    while (Date.now() < deadline) {
+      try {
+        closeSync(openSync(path, "wx", 0o600))
+        return () => { try { unlinkSync(path) } catch {} }
+      } catch (error) {
+        if ((error as { code?: string }).code !== "EEXIST") return undefined
+      }
+      try {
+        if (Date.now() - statSync(path).mtimeMs > LINEAGE_LOCK_STALE_MS) { unlinkSync(path); continue }
+      } catch {
+        continue // released, or broken by another writer, in between
+      }
+      pause(5)
+    }
+    return undefined
+  }
+
+  private merge(projectRoot: string, seen: Witnessed): boolean {
+    this.readFile() // a later good read clears what an earlier bad one found
     if (this.corrupt && !this.corrupt.aside) return false
     // Read, merge and write under one file generation: a write that lands
     // between is merged again rather than lost. Whether the entry is already
