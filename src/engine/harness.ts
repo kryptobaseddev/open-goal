@@ -58,6 +58,14 @@ export type HarnessCapabilities = {
   readonly transcript: boolean
   /** The harness reports its own version. */
   readonly version: boolean
+  /**
+   * T213: the owner can approve a criterion through a channel the worker cannot
+   * write. OpenCode has it: the write guard keeps the store from the agent's
+   * tools, and the engine honours only the approvals it watched the owner give
+   * (T214). A tick harness has none yet; T246 turns it on here, and the start
+   * reads this declaration and nothing else.
+   */
+  readonly humanApproval: boolean
 }
 
 /** The identity a run records. Optional and additive: old runs never had one. */
@@ -168,6 +176,7 @@ export const OPENCODE_CAPABILITIES: HarnessCapabilities = {
   steering: true,
   transcript: false,
   version: true,
+  humanApproval: true,
 }
 
 export const OPENCODE_ADAPTER: HarnessAdapter = {
@@ -203,6 +212,7 @@ export const TICK_CAPABILITIES: HarnessCapabilities = {
   steering: false,
   transcript: true,
   version: false,
+  humanApproval: false,
 }
 
 /**

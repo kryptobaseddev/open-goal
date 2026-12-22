@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A goal can be started on any harness that can run it (T213).** `cleo-goal start <slug> --session <id>` starts a validated goal through the runtime, outside OpenCode, and never by a hand-written run record: the run is bound to the session that will do the work and named with the harness that produces it. **The runtime's bin and the in-process engine admit a start through one path**: the contract, the kickoff triage over the project's inventory, one live goal per session and one live run per goal, in memory and on disk, supersession, the workspace, the rehearsal of every command check, and a run row written before anything that announces it. A start after a finished run replaces that run; a refused write is a refused start, never a reported one. Every refusal comes before the one step that does work, supersession, so a refused start leaves the project as it found it. A start refuses, by name and with the way out, a goal the harness cannot run: one that needs the independent verifier, an owner's approval the worker cannot forge, or a loop the harness cannot keep. The command records who asked and through which surface, and enforces nothing about it: `cleo goal start` is the owner's surface, where a worker is refused. A Stop on a harness that has no honest way to approve a human criterion does not continue such a goal, and says why once per run. **The tick drives the newest live run only:** while such a goal is the newest live run in the project, an older goal that this harness could run is not driven by a Stop either. A Stop from any session in the project can still drive a run started for another: the tick is not yet bound to its session.
+
 ## 0.13.2 — 2026-12-21
 
 Owner decisions hold, goals can run with no human, and the contract runtime can come from `@cleocode/core`.

@@ -25,12 +25,13 @@ import { join } from "node:path"
 import type { Contract } from "../contract/types"
 import { renderTailNote } from "../contract/provider"
 import type { TailKind } from "../contract/render"
+import { missingCapabilities, unsupportedCapability } from "./capabilities"
 import { budgetUse, setStatus, TERMINAL as TERMINAL_STATUSES, type RunState } from "./state"
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
 import { recordTurn } from "./tick-record"
 import { tickAdapter, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
 import { resolveStoreRoots } from "./store-root"
-import { announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "./store"
+import { announceAfterWrite, type LedgerEvent, type LedgerInput, type RunWriteOutcome } from "./store"
 import type { VerifyOutcome } from "../verify/pipeline"
 
 /** The plugin's own defaults, so a tick agrees with the adapter unless overridden. */
@@ -47,6 +48,8 @@ export type TickStore = {
   writeRun: (state: RunState) => RunWriteOutcome | void
   readContract: (slug: string) => { contract?: Contract; text: string } | undefined
   ledger: (slug: string, event: Record<string, unknown> & { type: string }) => void
+  /** The run's most recent ledger events, newest last; absent where a caller keeps none. */
+  recent?: (slug: string, limit: number) => LedgerEvent[]
   evidence: (slug: string, runId: string, name: string, data: unknown) => string
 }
 
@@ -285,6 +288,29 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     return { stdout: HOLD, log, harness }
   }
   const contract = read.contract
+
+  // ── 0. ASK whether this harness can give the goal what only the owner can.
+  // T213: a contract says what it needs from its harness, and the start refuses
+  // a goal this harness cannot run. That closes one way round; this closes the
+  // other: a goal started where it could run (OpenCode) and continued by a Stop
+  // here, where its human criterion cannot be met honestly, since a worker on
+  // this harness has no approval it cannot forge. The other two needs are
+  // already refused or failed closed further down, each with a reason the agent
+  // sees: a harness without a loop refuses by name (T211), and a verifier
+  // criterion is failed closed at verification rather than pretended to (T147).
+  // Keyed on the declared capability, never on a harness name. Nothing is
+  // recorded and the run is left as it is; the reason is said in the ledger and
+  // in the log, and the session is held.
+  const unmet = missingCapabilities(adapter, contract).filter((need) => need.capability === "humanApproval")
+  if (unmet.length) {
+    // A Stop arrives many times for a held run; the reason is said once per
+    // run and lock, and the log says it every time.
+    const said = deps.store.recent?.(live.slug, 1000).some((e) => e.type === "capability-unsupported" && e.runId === live.runId && e.lock === live.lock)
+    if (!said)
+      deps.store.ledger(live.slug, { type: "capability-unsupported", runId: live.runId, lock: live.lock, harness: identity.name, needs: unmet.map((need) => ({ capability: need.capability, neededBy: need.neededBy, remedy: need.remedy })), source: "tick" })
+    log.push(`goal ${live.slug}: not driven from ${identity.name} - ${unsupportedCapability(adapter, unmet[0]!)}`)
+    return { stdout: HOLD, log, harness }
+  }
 
   // T212: a run still `verifying` is one an earlier tick left behind. It wrote
   // the status and then died before it could write a verdict, which is what the

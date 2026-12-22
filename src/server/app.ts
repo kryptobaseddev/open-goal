@@ -11,7 +11,7 @@ import type { TailKind } from "../contract/render"
 import type { Contract } from "../contract/types"
 import { isHostCheck } from "../contract/types"
 import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageAction } from "../rpc"
-import { account, initialRun, isActive, isTerminal, modelCan, ownerCan, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
+import { account, isActive, isTerminal, modelCan, ownerCan, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
 import { Store, announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "../engine/store"
 import { storePathKind } from "../engine/store-root"
 import { globMatch, targetPaths } from "../engine/write-guard"
@@ -40,6 +40,7 @@ import { staleDecision } from "../engine/stale-decisions"
 import { cleoFacts, cleoHealth, cleoHealthReport, cleoLinkEvent, CLEO_INIT_COMMAND, CLEO_INSTALL_COMMAND } from "../engine/cleo-link"
 import { bridgeReport, suggestLinkedTasks } from "../engine/cleo-bridge"
 import { cleoRollupReport, type CleoRollup } from "../engine/cleo-rollup"
+import { admitStart, commitStart, type StartPorts } from "../engine/start"
 import { OPENCODE_ADAPTER, type HarnessAdapter } from "../engine/harness"
 import { buildPostGoalSummary } from "../summary/build"
 import { completionAudit } from "../summary/audit"
@@ -60,9 +61,9 @@ import { flagCriterion, recordClaim, recordProgress, reportBlocker, scheduleWait
 const askedDecisionIds = new Set<string>()
 
 import { ascendingId, runId as newRunId } from "../util/ids"
-import { blobAt, filesBetween, fingerprint, gitDigest, headCommit, matchesAny, resolveCommit, topLevel } from "../util/git"
+import { blobAt, filesBetween, fingerprint, gitDigest, matchesAny, resolveCommit } from "../util/git"
 import { actRefusal, goalLineage, isParentAct, isSensitive, parentOf, standingOf, type Standing } from "../engine/authority"
-import { runHostCheck, verifyClaim, type VerifierVerdict } from "../verify/pipeline"
+import { verifyClaim, type VerifierVerdict } from "../verify/pipeline"
 import { compactTranscript, contractVerifierModel, exchangeEmpty, parseFallbackVerdicts, verdictsFromTranscript, verifierCause } from "../verify/verifier-transcript"
 import { demotionReason } from "../verify/evidence"
 import { captureEnvironment, compareEnvironment, environmentLine } from "../verify/environment"
@@ -1265,134 +1266,72 @@ export class GoalApp {
   /** The start path without the queue lock — callable from inside ownerAct,
    *  which already holds it (the queue is not reentrant). */
   private async startGoalLocked(sessionID: string, slug: string, source: "command" | "tool", options: StartOptions = {}): Promise<string> {
-    {
-      const current = this.runs.get(sessionID)
-      if (current && !isTerminal(current.status)) return current.slug === slug
-        ? `Launch refused: the existing run ${current.runId} for "${current.slug}" is ${current.status}; no new run was started and the existing run is unchanged. Continue or manage that goal in the Composer; do not abort it just to retry launch.`
-        : `Launch refused: this session owns "${current.slug}" (${current.status}); that run is unchanged. Manage it or request a fresh-session launch for "${slug}" rather than aborting a working goal.`
-      for (const other of this.runs.values())
-        // T203: callers read this result by its prefix — `Goal "` means "a run
-        // was created" (resolveLaunch, startClean, the picker's start act and
-        // /goal start). A refusal therefore begins with `Refused`.
-        if (other.slug === slug && !isTerminal(other.status) && other.sessionID !== sessionID) return `Refused: goal "${slug}" is already ${other.status} in another session (${other.sessionID}).`
-      const loaded = this.load(slug)
-      if ("error" in loaded) return loaded.error
-      const { contract, lock, text } = loaded
-      if (options.expectedLock && lock !== options.expectedLock) return "Refused: contract changed after launch review; review the new locked bytes before starting."
-      // T167: the same inventory comparison that gates goal_prepare_launch
-      // also gates every direct start (owner command, owner chat, CLEO
-      // continuation), so a duplicate cannot slip past the review by name.
-      // A `supersedes` pointer excludes its predecessor: that is replacement.
-      // A draft is not work in flight: starting THIS named goal is the owner's
-      // route, so other drafts (alternatives) do not block it.
-      const assessment = this.kickoffTriage(slug, contract, { includeDrafts: false })
-      this.store.ledger(slug, { type: "kickoff-triage", surface: `start:${source}`, decision: assessment.decision, mode: decideInterviewMode({ triage: assessment }).mode, sessionID, ...(assessment.targets.length ? { targets: assessment.targets } : {}) })
-      if (assessment.decision !== "new") return this.triageRefusal(assessment)
-      // T031: the supersession admission rule — a supersedes pointer must
-      // resolve, match the predecessor's lock, and the predecessor must be
-      // terminal (or the owner explicitly acknowledges superseding mid-flight).
-      if (contract.supersedes) {
-        const [oldSlug, lockPrefix] = contract.supersedes.split("@") as [string, string]
-        const predecessorRun = this.store.readRun(oldSlug)
-        const predecessorArchived = !predecessorRun && this.store.archivedSlugs().includes(oldSlug)
-        if (!predecessorRun && !predecessorArchived) return `Refused: supersedes points at "${oldSlug}", but no such goal exists here (live or archived).`
-        const predecessorLock = predecessorRun?.lock ?? ""
-        if (predecessorRun && !predecessorLock.startsWith(lockPrefix!)) return `Refused: supersedes references ${oldSlug}@${lockPrefix}, but its run lock is ${predecessorLock.slice(0, 12)}… — the predecessor changed since the pointer was written; update the pointer.`
-        if (predecessorRun && !isTerminal(predecessorRun.status) && !options.acknowledgeSupersede) {
-          // T050: superseding a live predecessor is an explicit owner decision
-          this.decide(sessionID, slug, "supersede-ack", M.supersedeAck(slug, oldSlug, predecessorRun.status), { predecessor: oldSlug })
-          return `Refused: "${oldSlug}" is still ${predecessorRun.status}. Superseding a live predecessor forks the audit trail — abort it first, or start with /goal start ${slug} acknowledge-supersede to record your explicit acknowledgment.`
-        }
-        // flip the predecessor terminal, archive it (demote never delete), ledger both sides
-        if (predecessorRun) {
-          const liveState = [...this.runs.values()].find((s) => s.slug === oldSlug)
-          if (liveState) {
-            clearTimeout(this.timers.get(liveState.sessionID))
-            setStatus(liveState, "superseded", `superseded by ${slug}`)
-            this.runs.delete(liveState.sessionID)
-          } else setStatus(predecessorRun, "superseded", `superseded by ${slug}`)
-          const finalState = liveState ?? predecessorRun
-          this.journal(oldSlug, this.store.writeRun(finalState), [{ type: "superseded-by", by: slug, atLock: lock, acknowledged: !!options.acknowledgeSupersede }])
-          this.registry.update(this.rootReal, oldSlug, { title: finalState.title, status: "superseded", ...(finalState.runId ? { runId: finalState.runId } : {}), archived: true, updatedAt: Date.now() })
-          this.store.archive(oldSlug)
-        } else {
-          this.store.ledger(oldSlug, { type: "superseded-by", by: slug, atLock: lock, acknowledged: !!options.acknowledgeSupersede, note: "predecessor was already archived" })
-        }
-        this.store.ledger(slug, { type: "supersession", of: oldSlug, atLock: lockPrefix, acknowledged: !!options.acknowledgeSupersede })
-      }
-      // T036: start-time rehearsal — run every command check once BEFORE
-      // locking. A check whose text cannot run at all refuses the start; a
-      // legitimate red check is recorded as the baseline (a bug-fix goal
-      // SHOULD start red). The unrunnable signature is the shell's own
-      // failure (exit 126/127 or a zsh:/bash: diagnostic) — never a tool's
-      // stderr, so `grep missing-file` stays a valid red baseline.
-      const commandChecks = [...contract.criteria, ...contract.invariants].filter((c) => c.check.kind === "command")
-      // T100: resolve the exact-run execution workspace. Checks, the protect base
-      // and the fingerprint all depend on git, so a workspace that is not itself a
-      // git work-tree root inside the project refuses the start.
-      const exec = this.executionRoot(contract)
-      if (exec !== this.root && canonical(topLevel(exec) ?? "") !== canonical(exec))
-        return `Refused to start "${slug}": workspace "${contract.workspace}" is not a git work-tree root inside the project. Use a linked worktree (e.g. .worktrees/<slug>) or omit workspace. Fix the contract and /goal start again.`
-      const rehearsal: Array<{ id: string; pass: boolean; unrunnable: boolean; ms: number; detail: string }> = []
-      this.launchActivity(options.decisionId, { phase: "rehearsal", since: Date.now(), detail: `Rehearsing ${commandChecks.length} command checks before run creation.`, completed: 0, total: commandChecks.length })
-      for (const c of commandChecks) {
-        const started = Date.now()
-        this.launchActivity(options.decisionId, { phase: "check", since: started, detail: `Rehearsing ${c.id} (${rehearsal.length + 1}/${commandChecks.length}); no run yet.`, checkId: c.id, completed: rehearsal.length, total: commandChecks.length })
-        const result = await runHostCheck(c.check, exec, headCommit(exec))
-        if (this.disposed) return "Launch admission interrupted by host reload; no run created. Inspect the receipt and prepare a new review."
-        const last = Array.isArray(result.raw) ? (result.raw as unknown[]).at(-1) as { exit?: number; stderr?: string } | undefined : undefined
-        const unrunnable = Number(last?.exit) === 126 || Number(last?.exit) === 127 || /\b(zsh|bash|sh|dash):(\d+:)?\s.*(permission denied|command not found|no such file or directory)/i.test(String(last?.stderr ?? ""))
-        rehearsal.push({ id: c.id, pass: result.pass, unrunnable, ms: Date.now() - started, detail: result.detail.slice(0, 400) })
-        this.launchActivity(options.decisionId, { phase: "rehearsal", since: Date.now(), detail: `Rehearsed ${c.id}: ${unrunnable ? "unrunnable" : result.pass ? "pass" : "red baseline"} (${rehearsal.length}/${commandChecks.length}).`, completed: rehearsal.length, total: commandChecks.length })
-        if (unrunnable) {
-          this.store.ledger(slug, { type: "rehearsal-refused", id: c.id, exit: last?.exit, detail: result.detail.split("\n").slice(0, 3).join(" | ").slice(0, 300) })
-          const diagnostic = String(last?.stderr ?? "").split("\n").find((l) => /permission denied|command not found|no such file/i.test(l)) ?? `exit ${last?.exit}`
-          return `Refused to start "${slug}": the check command for ${c.id} cannot run — ${diagnostic.trim()}. Command checks must be runnable from the project root; keep each on ONE line (YAML folded scalars keep newlines before indented lines) and rehearse the stored command. Fix goal.yaml and /goal start again.`
-        }
-      }
-      if (this.disposed) return "Launch admission interrupted by host reload; no run created."
-      if (options.expectedLock) {
-        const current = this.load(slug)
-        if ("error" in current || current.lock !== options.expectedLock) return "Refused: contract changed during launch rehearsal; no run created. Prepare a new review."
-      }
-      // The seam names the producer: the adapter knows its own identity and the
-      // serving version, so the run and the adapter can never disagree.
-      const state = initialRun(contract, { sessionID, runId: newRunId(), lock, commit: headCommit(exec), harness: this.adapter.identity({ version: this.packageVersion }) })
-      // T169: a declared workstream belongs to the run from the start — pending
-      // until its brief is sent. No workstream means the run is unchanged.
-      const plannedWorkstreams = planWorkstreams(contract)
-      if (plannedWorkstreams.length)
-        state.workstreams = Object.fromEntries(plannedWorkstreams.map((workstream) => [workstream.id, { id: workstream.id, task: workstream.task, worker: workstream.worker, status: "pending" as const }]))
-      if (options.handoff) state.handoff = options.handoff
-      // T207: the parent is the session the host saw invoke this fresh start;
-      // a session that starts its own goal in place is its worker, not parent.
-      if (options.handoff?.fromSessionID && options.handoff.fromSessionID !== sessionID) state.parentSessionID = options.handoff.fromSessionID
-      state.fingerprint = fingerprint(exec)
-      if (rehearsal.length) {
-        this.store.evidence(slug, state.runId, "rehearsal", { at: Date.now(), results: rehearsal })
-        this.store.ledger(slug, { type: "rehearsal", turn: 0, baseline: rehearsal.map((r) => ({ id: r.id, pass: r.pass })) })
-      }
-      // v0.8.0 D1: a fresh launch carries a handoff built from what the host
-      // already knows, so the new session does not have to rediscover it.
-      if (options.handoff) this.writeHandoff(state, contract, options.handoff, exec, rehearsal)
-      this.store.evidence(slug, state.runId, "contract", { lock, text })
-      await Bun.write(join(this.store.locate(slug), "evidence", state.runId, "contract.yaml"), text)
-      this.runs.set(sessionID, state)
-      const started: LedgerInput[] = [{ type: "start", runId: state.runId, sessionID, source, lock, commit: state.base.commit, ...(state.parentSessionID ? { parentSessionID: state.parentSessionID } : {}), ...(state.harness ? { harness: state.harness } : {}), ...(options.decisionId ? { decisionId: options.decisionId } : {}) }]
-      // T027 / v0.5.0: record the CLEO linkage and health (CLI-only). A project
-      // with no CLEO CLI records nothing and behaves EXACTLY as before; a project
-      // with the CLI gets an honest state, and nothing is ever installed here.
-      const health = await cleoHealth(this.root, defaultRunner)
-      if (health.state !== "cli-absent") {
-        const link = cleoLinkEvent(await cleoFacts(this.root, defaultRunner))
-        if (link) started.push(link)
-        started.push({ type: "cleo-health", state: health.state, ...(health.cli.version ? { version: health.cli.version } : {}), ...(health.projectId ? { projectId: health.projectId } : {}) })
-      }
-      this.persist(state, { replace: true, announce: started })
-      this.noticeM(sessionID, M.goalStarted(contract.title))
-      if (!this.factsOf(sessionID).busy) await this.admit(state, "kickoff")
-      return `Goal "${contract.title}" started (run ${state.runId}). The host drives the loop from here: work toward the outcome, record progress with goal_progress, and call goal_claim when every criterion holds.`
+    // T213: admission is shared with the runtime's bin (src/engine/start.ts):
+    // every check is made there, in the same order, for both callers, and the
+    // run's row is written before anything that announces it. Each side used to
+    // check only its own view of the store. What stays here is this engine's
+    // richer kickoff on the admitted run: workstreams, the handoff, the CLEO
+    // linkage and the kickoff prompt.
+    const ports: StartPorts = { root: this.root, runs: this.runs, store: this.store, cache: this.loaded, launches: () => this.launches.all() }
+    const admitted = await admitStart(ports, {
+      slug,
+      sessionID,
+      source,
+      adapter: { capabilities: this.adapter.capabilities, identity: () => this.adapter.identity({ version: this.packageVersion }) },
+      expectedLock: options.expectedLock,
+      acknowledgeSupersede: options.acknowledgeSupersede,
+      onPredecessorSuperseded: (predecessor) => {
+        clearTimeout(this.timers.get(predecessor.sessionID))
+        this.runs.delete(predecessor.sessionID)
+        this.registry.update(this.rootReal, predecessor.slug, { title: predecessor.title, status: "superseded", ...(predecessor.runId ? { runId: predecessor.runId } : {}), archived: true, updatedAt: Date.now() })
+      },
+      interrupted: () => this.disposed,
+      onProgress: (progress) => this.launchActivity(options.decisionId, progress),
+    })
+    if (!admitted.ok) {
+      // T050: superseding a live predecessor is an explicit owner decision
+      if (admitted.supersedeAck)
+        this.decide(sessionID, slug, "supersede-ack", M.supersedeAck(slug, admitted.supersedeAck.predecessor, admitted.supersedeAck.status), { predecessor: admitted.supersedeAck.predecessor })
+      return admitted.reason
     }
+    const { state, contract, exec, rehearsal } = admitted
+    // T169: a declared workstream belongs to the run from the start — pending
+    // until its brief is sent. No workstream means the run is unchanged.
+    const plannedWorkstreams = planWorkstreams(contract)
+    if (plannedWorkstreams.length)
+      state.workstreams = Object.fromEntries(plannedWorkstreams.map((workstream) => [workstream.id, { id: workstream.id, task: workstream.task, worker: workstream.worker, status: "pending" as const }]))
+    if (options.handoff) state.handoff = options.handoff
+    // T207: the parent is the session the host saw invoke this fresh start;
+    // a session that starts its own goal in place is its worker, not parent.
+    if (options.handoff?.fromSessionID && options.handoff.fromSessionID !== sessionID) state.parentSessionID = options.handoff.fromSessionID
+    // v0.8.0 D1: a fresh launch carries a handoff built from what the host
+    // already knows, so the new session does not have to rediscover it.
+    if (options.handoff) this.writeHandoff(state, contract, options.handoff, exec, rehearsal)
+    // T027 / v0.5.0: record the CLEO linkage and health (CLI-only). A project
+    // with no CLEO CLI records nothing and behaves EXACTLY as before; a project
+    // with the CLI gets an honest state, and nothing is ever installed here.
+    const events: LedgerInput[] = []
+    const health = await cleoHealth(this.root, defaultRunner)
+    if (health.state !== "cli-absent") {
+      const link = cleoLinkEvent(await cleoFacts(this.root, defaultRunner))
+      if (link) events.push(link)
+      events.push({ type: "cleo-health", state: health.state, ...(health.cli.version ? { version: health.cli.version } : {}), ...(health.projectId ? { projectId: health.projectId } : {}) })
+    }
+    const committed = commitStart(ports, admitted, { sessionID, source }, { ...(options.decisionId ? { startFields: { decisionId: options.decisionId } } : {}), events })
+    if (!committed.ok) return committed.reason
+    this.runs.set(sessionID, state)
+    this.reflect(state)
+    this.noticeM(sessionID, M.goalStarted(contract.title))
+    if (!this.factsOf(sessionID).busy) await this.admit(state, "kickoff")
+    return `Goal "${contract.title}" started (run ${state.runId}). The host drives the loop from here: work toward the outcome, record progress with goal_progress, and call goal_claim when every criterion holds.`
+  }
+
+  /** What persist does after a write it did not make: the run is accounted, indexed and shown. */
+  private reflect(state: RunState): void {
+    account(state)
+    if (!isActive(state.status)) state.activity = undefined // T053: no stale tracer on stopped/terminal states
+    this.registry.update(this.rootReal, state.slug, { title: state.title, status: state.status, ...(state.runId ? { runId: state.runId } : {}), ...(state.lock ? { lock: state.lock } : {}), ...(state.priority ? { priority: state.priority } : {}), updatedAt: Date.now() })
+    this.emitUpdate(state)
   }
 
   /**
