@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { GoalRpc } from "../../src/rpc"
 import { artifactDiscrepancies, captureArtifactHashes, hashArtifact, isArtifactPath, type ArtifactHashes, type RuntimeProvenance } from "../../src/verify/artifact"
+import { script, text } from "./goal.helpers"
 import { startHost, until } from "./harness"
 
 const project = join(import.meta.dir, "../..")
@@ -32,7 +33,9 @@ async function inspectInstalled(spec: string) {
   delete process.env.CLEO_SESSION_ID
   delete process.env.CLEO_AGENT_ID
   process.env.CLEO_HEAVY_COMMAND_HOOK = "off"
-  const host = await startHost({ plugins: [spec], git: true, script: () => ({ text: "ok" }) })
+  // T255: the worker asks goal_status once, on STATUS_PROBE.
+  const worker = script((_req, turn) => (turn.trigger.includes("STATUS_PROBE") && turn.results === 0 ? { toolCalls: [{ name: "goal_status", args: {} }] } : { text: "ok" }))
+  const host = await startHost({ plugins: [spec], git: true, script: worker })
   try {
     const entry: any = await until(async () => {
       const listed: any = await host.client.plugin.list({ location: host.location } as any)
@@ -48,6 +51,20 @@ async function inspectInstalled(spec: string) {
     // Verify the exact package path the running instance reported, never
     // the newest cache directory (which may be another install entirely).
     expect(captureArtifactHashes(observed.packageRoot)).toEqual(observed.artifacts)
+    // T255: core is an optional peer, never installed with the artifact, so the
+    // bundled copy serves and goal_status (the tool result) says why.
+    const session: any = await host.client.session.create({ location: host.location, agent: "build", model: { providerID: "fixture", id: "test" } } as any)
+    await host.client.session.prompt({ sessionID: session.id, text: "STATUS_PROBE" } as any)
+    const status = await until(() => {
+      for (const request of host.fixture.requests) {
+        const results = request.messages.filter((m) => m.role === "tool").map((m) => text(m)).join("\n")
+        if (results.includes("No goal is running")) return results
+      }
+      return undefined
+    }, 60000)
+    expect(status).toContain('"contractProvider": "bundled"')
+    expect(status).toContain('"reason": "not-installed"')
+    expect((await rpc.snapshot({ sessionID: session.id }, { location: host.location })).engine).toMatchObject({ contractProvider: "bundled", contractFallback: { reason: "not-installed" } })
     return observed
   } finally { await host.stop() }
 }

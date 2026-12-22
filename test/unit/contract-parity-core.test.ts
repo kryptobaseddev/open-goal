@@ -26,10 +26,28 @@ else {
   else core = loaded
 }
 
-if (unavailable?.reason === "not-installed" && !process.env.CI) {
-  test.skip("contract parity with @cleocode/core: SKIPPED, @cleocode/core is not installed (bun install) and CLEOCODE_CORE_DIR is unset", () => {})
+// T255: "not installed" is the loader's reading; skip only when the package
+// does not resolve from the repo root either (a hoisted copy counts) and no
+// node_modules/@cleocode/core directory exists, outside CI, and say so on stderr
+// as well as in the skipped test's name. A core that is on disk but does not
+// load (no package.json, a broken hoisted install) fails below like any other
+// load failure.
+const coreResolves = (() => {
+  try {
+    Bun.resolveSync("@cleocode/core/package.json", repo)
+    return true
+  } catch {
+    return false
+  }
+})()
+const corePresent = coreResolves || existsSync(join(repo, "node_modules/@cleocode/core"))
+const inCI = Boolean(process.env.CI || process.env.GITHUB_ACTIONS)
+if (unavailable?.reason === "not-installed" && !corePresent && !inCI) {
+  const why = `contract parity with @cleocode/core: SKIPPED, @cleocode/core@${pinned} is not installed (run bun install) and CLEOCODE_CORE_DIR is unset`
+  console.warn(`[contract-parity-core] ${why}`)
+  test.skip(why, () => {})
 } else if (unavailable) {
-  // T252: core is a devDependency; in CI (or when an installed core is broken) a missing core fails the job, never skips it.
+  // T252: core is a devDependency; in CI, when core is on disk, or when an installed core is broken, a missing core fails the job, never skips it.
   test("contract parity with @cleocode/core: the pinned devDependency loads", () => {
     throw new Error(`@cleocode/core@${pinned} did not load, so goal/v1 parity was not checked: ${JSON.stringify(unavailable)}`)
   })

@@ -15,23 +15,21 @@ import { until } from "./harness"
 
 const pkg = JSON.parse(readFileSync(join(import.meta.dir, "../../package.json"), "utf8")) as { version: string; devDependencies: Record<string, string> }
 
-// T252: @cleocode/core is an exact-pinned devDependency, so a checkout with dev
-// dependencies serves it; without it the bundled copy serves and says why.
-const coreInstalled = (() => {
-  try {
-    import.meta.resolve("@cleocode/core/goal")
-    return true
-  } catch {
-    return false
-  }
-})()
-const expectedProvider = coreInstalled ? `cleocode-core@${pkg.devDependencies["@cleocode/core"]}` : "bundled"
-const expectedFallback = coreInstalled ? undefined : { reason: "not-installed" }
+// T252/T255: these hosts load the plugin from this checkout, whose exact-pinned
+// @cleocode/core devDependency is installed (bun install), so core serves. That
+// mode is asserted explicitly, never adapted to what happens to be installed: a
+// checkout without core fails here. The bundled mode (core absent) is asserted
+// on the installed artifact in release-artifact.test.ts.
+const expectedProvider = `cleocode-core@${pkg.devDependencies["@cleocode/core"]}`
+const expectedFallback = undefined
 const expectProviderIn = (toolResult: string) => {
   expect(toolResult).toContain(`"contractProvider": "${expectedProvider}"`)
-  if (coreInstalled) expect(toolResult).not.toContain('"contractFallback"')
-  else expect(toolResult).toContain('"reason": "not-installed"')
+  expect(toolResult).not.toContain('"contractFallback"')
 }
+
+test("the checkout mode has its pinned @cleocode/core devDependency installed", () => {
+  expect(() => import.meta.resolve("@cleocode/core/goal")).not.toThrow()
+})
 
 const OPENCODE_CAPABILITIES = ["start", "continuation", "events", "tools", "forms", "verifier", "tui", "steering", "version", "humanApproval"]
 
