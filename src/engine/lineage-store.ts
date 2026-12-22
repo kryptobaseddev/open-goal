@@ -28,7 +28,7 @@
 // (ADR-097 O1). The tool write guard denies OpenCode's tools this path
 // (src/engine/write-guard.ts).
 import { basename, dirname, join, resolve } from "node:path"
-import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { closeSync, linkSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { opencodeDataDir } from "./attribution-store"
@@ -46,8 +46,58 @@ export type LineageData = { version: 1; projects: Record<string, { runs: Record<
  *  goal registry (src/engine/registry.ts). OCGOAL_LINEAGE may move it, and tests move this one too. */
 export const lineagePath = (env: Record<string, string | undefined> = process.env) => join(opencodeDataDir(env), "goal-lineage.json")
 
-/** T263: how long a lock file may stand before it is taken as left by a writer that died holding it. */
+/** T263: how long a lock file that names no owner may stand before it is taken as left by a writer that died creating it. */
 export const LINEAGE_LOCK_STALE_MS = 5000
+
+/** The owner a lock file names, or undefined when it names none (unreadable, or not yet written). */
+function ownerOf(raw: string): { pid: number; startedAt: number; token: string } | undefined {
+  try {
+    const owner = JSON.parse(raw)
+    return typeof owner?.pid === "number" && typeof owner.token === "string" ? owner : undefined
+  } catch {
+    return undefined
+  }
+}
+const lockOwner = (path: string) => { try { return ownerOf(readFileSync(path, "utf8")) } catch { return undefined } }
+
+/** Whether a process is alive: signal 0 is delivered nowhere, only checked. */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as { code?: string }).code === "EPERM"
+  }
+}
+
+/** T263: break a lock left by a writer that is gone. The lock is judged by what it names; it is
+ *  then moved to a name of this breaker's own, which only one breaker can do. If what was moved is
+ *  not the lock that was judged (a live writer took the name in between), it is put back, unless
+ *  the name was taken again: that writer then finds it lost the lock before it publishes. */
+export function breakStale(path: string, judged: () => void = () => {}): void {
+  let raw: string
+  let age: number
+  try {
+    raw = readFileSync(path, "utf8")
+    age = Date.now() - statSync(path).mtimeMs
+  } catch {
+    return // released in between
+  }
+  const owner = ownerOf(raw)
+  // This process never holds a lock between calls, so its own pid names one left behind.
+  if (owner ? owner.pid !== process.pid && alive(owner.pid) : age <= LINEAGE_LOCK_STALE_MS) return
+  judged() // a test's seam: the lock judged stale is replaced before the break
+  const aside = `${path}.broken-${process.pid}-${randomUUID()}`
+  try {
+    renameSync(path, aside)
+  } catch {
+    return // another breaker won
+  }
+  try {
+    if (readFileSync(aside, "utf8") !== raw) linkSync(aside, path)
+  } catch {}
+  try { unlinkSync(aside) } catch {}
+}
 
 /** Wait, synchronously: the store's callers are synchronous. */
 const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
@@ -281,46 +331,57 @@ export class LineageStore {
    *  moved aside, or could not be written. */
   witness(projectRoot: string, seen: Witnessed): boolean {
     this.remembered.set(this.key(projectRoot, seen.slug, seen.runId), structuredClone(seen))
-    const lock = this.lock()
-    if (!lock) return false
-    try {
-      return this.merge(projectRoot, seen)
-    } finally {
-      lock()
+    // A writer that finds, before it publishes, that its lock was taken from it takes it again and merges again.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const lock = this.lock()
+      if (!lock) return false
+      try {
+        const kept = this.merge(projectRoot, seen, lock.owns)
+        if (kept !== "lost") return kept
+      } finally {
+        lock.release()
+      }
     }
+    return false
   }
 
-  /** T263: hold `<path>.lock`, created exclusively (O_EXCL), around a read-merge-write, so two writers
-   *  never both merge onto one generation and drop the other's entry. A lock older than
-   *  LINEAGE_LOCK_STALE_MS was left by a writer that died holding it, and is broken. Resolves the
-   *  release, or undefined when the lock cannot be taken (an unwritable directory, or a lock that
-   *  keeps being renewed). */
-  private lock(): (() => void) | undefined {
+  /** T263: hold `<path>.lock` around a read-merge-write, so two writers never both merge onto one
+   *  generation and drop the other's entry. The lock is created exclusively (O_EXCL) and names its
+   *  owner: pid, start time and a token of its own. A lock whose owner is a live process is never
+   *  broken; one whose owner is gone (or that names none and is older than LINEAGE_LOCK_STALE_MS) is
+   *  broken by renaming it to a name of the breaker's own, which only one breaker can do, and put
+   *  back if what was moved was not the lock judged stale. Resolves `owns` (whether the lock is still
+   *  this writer's) and `release` (removes it only while it is), or undefined when it cannot be
+   *  taken (an unwritable directory, or a live owner that holds it past the wait). */
+  private lock(): { owns: () => boolean; release: () => void } | undefined {
     const path = `${this.path}.lock`
+    const token = randomUUID()
     const deadline = Date.now() + 2 * LINEAGE_LOCK_STALE_MS
     try {
       mkdirSync(dirname(this.path), { recursive: true })
     } catch {
       return undefined
     }
+    const owns = () => lockOwner(path)?.token === token
     while (Date.now() < deadline) {
       try {
-        closeSync(openSync(path, "wx", 0o600))
-        return () => { try { unlinkSync(path) } catch {} }
+        const fd = openSync(path, "wx", 0o600)
+        try {
+          writeSync(fd, JSON.stringify({ pid: process.pid, startedAt: Date.now(), token }))
+        } finally {
+          closeSync(fd)
+        }
+        return { owns, release: () => { if (owns()) try { unlinkSync(path) } catch {} } }
       } catch (error) {
         if ((error as { code?: string }).code !== "EEXIST") return undefined
       }
-      try {
-        if (Date.now() - statSync(path).mtimeMs > LINEAGE_LOCK_STALE_MS) { unlinkSync(path); continue }
-      } catch {
-        continue // released, or broken by another writer, in between
-      }
+      breakStale(path)
       pause(5)
     }
     return undefined
   }
 
-  private merge(projectRoot: string, seen: Witnessed): boolean {
+  private merge(projectRoot: string, seen: Witnessed, owns: () => boolean): boolean | "lost" {
     this.readFile() // a later good read clears what an earlier bad one found
     if (this.corrupt && !this.corrupt.aside) return false
     // Read, merge and write under one file generation: a write that lands
@@ -337,18 +398,25 @@ export class LineageStore {
         projects: { ...data.projects, [projectRoot]: { runs: { ...project.runs, [seen.slug]: { ...(project.runs[seen.slug] ?? {}), [seen.runId]: seen } }, updatedAt: seen.witnessedAt } },
       }
       if (this.stamp() !== this.cached?.stamp) continue
+      this.held()
+      if (!owns()) return "lost" // the lock was taken from this writer: publish nothing under it
       try {
         this.write(next)
       } catch {
         return false
       }
       this.cached = undefined
-      // read back: another engine's rename may have replaced the file under ours
+      // read back: another writer's rename may have replaced the file under ours
       const after = this.readFile().projects[projectRoot]?.runs[seen.slug]?.[seen.runId]
+      // and the lock still this writer's throughout: else a writer that took it may have merged without ours
+      if (!owns()) return "lost"
       if (after && sameLineage(after, seen)) return true
     }
-    return false
+    return "lost"
   }
+
+  /** Called with the lock held, before the merged file is published. A test's seam: a slow or paused writer. */
+  protected held(): void {}
 
   /** Whether a path, as a tool named it, is this store's file: what no agent tool may write. */
   covers(path: string): boolean {

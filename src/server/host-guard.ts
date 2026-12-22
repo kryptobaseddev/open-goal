@@ -29,7 +29,7 @@
 // earlier in the same command and then written through (the guard resolves
 // paths before the command runs), and cd -P .. out of a symlinked sibling
 // directory. A dangling symlink is followed (round 12), so it is not.
-import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from "node:fs"
+import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { targetPaths } from "../engine/write-guard"
 
@@ -71,23 +71,40 @@ function lexical(p: string): string {
   }
 }
 
-/** One glob path part as a pattern for a name, or undefined when it cannot be read (it then matches anything). */
+/** One glob path part of only * and ? as a pattern for a name, or undefined when it holds anything
+ *  else a shell may expand (a class or a brace): it then matches anything. */
 function globPart(part: string, fold: boolean): RegExp | undefined {
-  let out = ""
-  for (let i = 0; i < part.length; i++) {
-    const c = part[i]!
-    if (c === "*") out += ".*"
-    else if (c === "?") out += "."
-    else if (c === "[") {
-      const end = part.indexOf("]", i + 2)
-      if (end < 0) return undefined
-      const body = part.slice(i + 1, end)
-      out += `[${/^[!^]/.test(body) ? `^${body.slice(1)}` : body}]`.replace(/\\/g, "\\\\")
-      i = end
-    } else if (c === "{" || c === "}") return undefined
-    else out += c.replace(/[.+^$()|\\]/g, "\\$&")
-  }
+  if (/[[\]{}]/.test(part)) return undefined
+  const out = part.replace(/[.+^$()|\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")
   try { return new RegExp(`^${out}$`, fold ? "i" : "") } catch { return undefined }
+}
+
+/** Whether a glob below `dir` can match a symlink at any of its levels, as the shell would expand
+ *  it now (names compared ignoring case, so it errs toward a match). Too many entries to look at
+ *  counts as a match. */
+function globLinks(dir: string, parts: string[]): boolean {
+  let dirs = [dir]
+  let seen = 0
+  for (const part of parts) {
+    const name = globPart(part, true)
+    const next: string[] = []
+    for (const d of dirs) {
+      let names: string[] = []
+      try { names = readdirSync(d) } catch { continue }
+      for (const entry of names) {
+        if (++seen > 10000) return true
+        if (name && !name.test(entry)) continue
+        const at = join(d, entry)
+        try {
+          if (lstatSync(at).isSymbolicLink()) return true
+          if (statSync(at).isDirectory()) next.push(at)
+        } catch {}
+      }
+    }
+    if (!next.length) return false
+    dirs = next
+  }
+  return false
 }
 
 const swapCase = (s: string) => s.replace(/[a-z]/gi, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase()))
@@ -357,15 +374,20 @@ export class HostGuard {
    *  above a guarded path reaches it when each part of the pattern can name
    *  the next part on the way down to it, matched by name (T273), so
    *  goal-lineage.json.corrupt-* beside the lineage file is not the file, and
-   *  a pattern deeper than a file names nothing in it. */
+   *  a pattern deeper than a file names nothing in it. What the match cannot
+   *  read for sure fails closed. */
   private reach(real: string, pattern = ""): string | undefined {
     const depth = real.split("/").filter(Boolean).length
     const parts = pattern.split("/").filter(Boolean)
+    // Fail closed, as before T273 (round 2 review): a pattern the name match cannot read for sure
+    // (a character class, a brace, which may hold a slash, a "." or ".." part, "**"), or one that
+    // can match a symlink, reaches every guarded path its directory is above.
+    let opaque: boolean | undefined
+    const unsure = () => (opaque ??= /[[\]{}]/.test(pattern) || parts.some((p) => p === "." || p === ".." || p === "**") || globLinks(real, parts))
     for (const root of this.roots) {
       const r = this.relation(real, root)
       if (!r || (r === "in" && root.file)) continue
-      if (r === "in") return root.dir
-      if (parts.includes("**")) return root.dir
+      if (r === "in" || unsure()) return root.dir
       const below = root.parts.slice(depth)
       if (root.file && parts.length > below.length) continue
       if (parts.every((part, i) => i >= below.length || (globPart(part, root.folds[depth + i]!)?.test(below[i]!) ?? true))) return root.dir

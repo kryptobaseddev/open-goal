@@ -331,6 +331,28 @@ describe("HostGuard with one file guarded (T214)", () => {
     expect(xdg.check("shell", sh(`rm -rf ${root}/*/opencode`), project)).toContain("belongs to the goal host")
   })
 
+  test("T273 (review round 2): a pattern the name match cannot read for sure, or that can match a symlink, fails closed", () => {
+    const { root, data, project } = withLineage()
+    const xdgFile = join(data, "opencode", "goal-lineage.json")
+    writeFileSync(xdgFile, "{}\n")
+    writeFileSync(`${xdgFile}.corrupt-1`, "{ not json")
+    const guard = new HostGuard(join(data, "opencode", "open-goal"), { HOME: join(root, "home"), XDG_DATA_HOME: data }, undefined, [xdgFile])
+    symlinkSync(join(data, "opencode"), join(root, "lnk-x"))
+    symlinkSync(xdgFile, join(data, "opencode", "lnk-l"))
+    for (const command of [
+      `rm -f ${data}/opencode/[[:alpha:]]oal-lineage.json`,
+      `rm -rf ${data}/opencode/[[:alpha:]]pen-goal`,
+      `rm -rf ${data}/{foo/bar,opencode/open-goal}`,
+      `rm -rf ${data}/openc*/../opencode/open-goal`,
+      `rm -rf ${data}/openc*/./open-goal`,
+      `rm -rf ${root}/lnk-*/open-goal`,
+      `printf x > ${data}/opencode/lnk-*`,
+    ]) expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+    // a copy moved aside is still not the file, with the links beside it
+    for (const command of [`rm -f ${data}/opencode/goal-lineage.json.corrupt-*`, `rm -f ${data}/opencode/*.corrupt-*`])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+  })
+
   test("the store keeps its rule, the file keeps its own, and neither borrows the other's", () => {
     const { data, project, file, guard } = withLineage()
     const store = join(data, "opencode", "open-goal")

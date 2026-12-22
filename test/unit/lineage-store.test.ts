@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
-import { LINEAGE_LOCK_STALE_MS, LineageStore, lineagePath, applyLineage, lineageAtSight, lineageKey, lineageOf, sameLineage, withLineage } from "../../src/engine/lineage-store"
+import { LINEAGE_LOCK_STALE_MS, LineageStore, breakStale, lineagePath, applyLineage, lineageAtSight, lineageKey, lineageOf, sameLineage, withLineage } from "../../src/engine/lineage-store"
 import { initialRun, type Handoff, type RunState } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
 import { shellWriteTargets, targetPaths } from "../../src/engine/write-guard"
@@ -187,8 +187,79 @@ process.stdout.write(String(kept))
     expect(existsSync(`${file}.lock`)).toBe(false) // released
   }, 60000)
 
-  test("T263: a lock left by a writer that died holding it is broken once it is stale; the write then lands", () => {
-    const file = join(temp("ocgoal-lineage-lock-"), "goal-lineage.json")
+  /** A writer in its own process: witnesses run_<who>, holding the lock `hold` ms before it publishes, and says whether another writer was inside the lock with it. */
+  function writer(dir: string) {
+    const script = join(dir, "held-writer.ts")
+    writeFileSync(script, `import { closeSync, openSync, unlinkSync } from "node:fs"
+import { LineageStore } from ${JSON.stringify(join(import.meta.dir, "..", "..", "src", "engine", "lineage-store.ts"))}
+const [file, who, hold] = process.argv.slice(2)
+let overlap = false
+class Held extends LineageStore {
+  protected override held(): void {
+    const inside = file + ".inside"
+    try { closeSync(openSync(inside, "wx")) } catch { overlap = true }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(hold))
+    try { unlinkSync(inside) } catch {}
+  }
+}
+const kept = new Held(file, () => {}).witness("/p", { slug: "demo", runId: "run_" + who, sessionID: "ses_" + who, witnessedAt: 1, witnessedBy: process.pid })
+process.stdout.write(JSON.stringify({ kept, overlap }))
+`)
+    return (file: string, who: string, hold: number) => Bun.spawn(["bun", script, file, who, String(hold)], { stdout: "pipe", stderr: "pipe" })
+  }
+  const outcome = async (proc: ReturnType<ReturnType<typeof writer>>) => { await proc.exited; return JSON.parse(await new Response(proc.stdout).text()) as { kept: boolean; overlap: boolean } }
+  /** A lock left by a writer that is gone: it names a pid that has exited, and is old. */
+  const deadLock = (file: string) => {
+    const gone = Bun.spawnSync(["true"]).pid
+    writeFileSync(`${file}.lock`, JSON.stringify({ pid: gone, startedAt: 1, token: "gone" }))
+    const old = (Date.now() - 2 * LINEAGE_LOCK_STALE_MS) / 1000
+    utimesSync(`${file}.lock`, old, old)
+  }
+
+  test("T263 (review round 2): eight writers on one stale lock, each holding it 20 ms: only one breaks it, none is inside with another, none loses an entry", async () => {
+    const dir = temp("ocgoal-lineage-break-")
+    const spawn = writer(dir)
+    for (let round = 0; round < 60; round++) {
+      const file = join(dir, `round-${round}.json`)
+      deadLock(file)
+      const results = await Promise.all(Array.from({ length: 8 }, (_, who) => outcome(spawn(file, String(who), 20))))
+      expect({ round, results }).toEqual({ round, results: Array.from({ length: 8 }, () => ({ kept: true, overlap: false })) })
+      expect({ round, runs: Object.keys(JSON.parse(readFileSync(file, "utf8")).projects["/p"].runs.demo).sort() }).toEqual({ round, runs: Array.from({ length: 8 }, (_, who) => `run_${who}`).sort() })
+      expect(existsSync(`${file}.lock`)).toBe(false)
+    }
+  }, 120000)
+
+  test("T263 (review round 2): a breaker that judged a lock stale never removes the live lock that took its place", () => {
+    const file = join(temp("ocgoal-lineage-break-"), "goal-lineage.json")
+    deadLock(file)
+    const live = JSON.stringify({ pid: process.ppid, startedAt: Date.now(), token: "live" }) // a writer that is alive
+    // between the judgement and the break, the stale lock was broken by another and a live writer took the name
+    breakStale(`${file}.lock`, () => writeFileSync(`${file}.lock`, live))
+    expect(readFileSync(`${file}.lock`, "utf8")).toBe(live)
+    breakStale(`${file}.lock`) // judged now: its owner is alive, so it is never broken
+    expect(readFileSync(`${file}.lock`, "utf8")).toBe(live)
+    expect(readdirSync(dirname(file)).filter((name) => name.includes(".broken-"))).toEqual([])
+  })
+
+  test("T263 (review round 2): a live writer paused past the stale timeout keeps its lock; the other waits, and both entries are kept", async () => {
+    const dir = temp("ocgoal-lineage-paused-")
+    const spawn = writer(dir)
+    const file = join(dir, "goal-lineage.json")
+    const paused = spawn(file, "A", LINEAGE_LOCK_STALE_MS + 1500)
+    while (!existsSync(`${file}.inside`)) await Bun.sleep(10) // A holds the lock
+    const results = await Promise.all([outcome(paused), outcome(spawn(file, "B", 0))])
+    expect(results).toEqual([{ kept: true, overlap: false }, { kept: true, overlap: false }])
+    expect(Object.keys(JSON.parse(readFileSync(file, "utf8")).projects["/p"].runs.demo).sort()).toEqual(["run_A", "run_B"])
+  }, 60000)
+
+  test("T263: a lock that names a writer that is gone is broken; one left unnamed is broken once it is stale; the write then lands", () => {
+    const dir = temp("ocgoal-lineage-lock-")
+    const named = join(dir, "named.json")
+    deadLock(named)
+    expect(new LineageStore(named, () => {}).witness("/p", seen())).toBe(true)
+    expect(existsSync(`${named}.lock`)).toBe(false)
+    expect(readdirSync(dir).filter((name) => name.includes(".broken-"))).toEqual([])
+    const file = join(dir, "goal-lineage.json")
     writeFileSync(`${file}.lock`, "")
     const old = (Date.now() - 2 * LINEAGE_LOCK_STALE_MS) / 1000
     utimesSync(`${file}.lock`, old, old)
