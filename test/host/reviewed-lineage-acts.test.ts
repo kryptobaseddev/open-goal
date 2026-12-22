@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { goalHost, ledger, newSession, run, script, turnOf, waitStatus } from "./goal.helpers"
@@ -72,6 +72,39 @@ const G = "git -c user.name=agent -c user.email=a@a"
 type Host = Awaited<ReturnType<typeof goalHost>>
 const find = (host: Host, pick: (e: any) => boolean) => until(async () => (await ledger(host, "child")).find(pick), 60000)
   .catch(async (error) => { throw new Error(`${error}; ledger tail: ${JSON.stringify((await ledger(host, "child")).slice(-6)).slice(-2500)}`) })
+
+// T264 (CLEO D001: leads start goals through `cleo goal start`, which runs
+// `ocg start`): a goal started by the runtime's bin, with a delegated bless.
+const BIN_CHILD = `schema: goal/v1
+id: child
+title: A goal started through the bin, with a delegated bless
+intent: {verbatim: a lead outside the lineage accepts a reviewed oracle change on a run the bin started}
+outcome: the delegated bless is judged by the GitHub proof, whoever started the run
+non_goals: [production changes]
+criteria:
+  - id: C1
+    statement: one.txt exists
+    check: {kind: file, path: one.txt}
+protect: ["oracle.txt"]
+autonomy: {delegate: [bless]}
+verification: {mode: host}
+`
+const BIN = join(import.meta.dir, "..", "..", "cli", "ocg.ts")
+/** The runtime's bin, with the host's own data dir (so it writes the host's record) and its own HOME. */
+async function ocg(host: Host, args: string[]) {
+  const home = join(host.root, "home")
+  const env: Record<string, string | undefined> = { ...(process.env as Record<string, string>), HOME: home, XDG_DATA_HOME: join(host.root, "data"), CLEO_HOOK_PROVIDER: "claude-code" }
+  delete env.OCGOAL_LINEAGE // the host's lineage store is the default under its HOME, as for a real call
+  const proc = Bun.spawn(["bun", BIN, ...args], { cwd: host.project, stdin: "ignore", stdout: "pipe", stderr: "pipe", env })
+  const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
+  return { stdout, stderr, code: Number(code) }
+}
+/** The host's record for a run, outside the worktree. */
+const hostRecord = (host: Host, runId: string): any => {
+  const base = join(host.root, "data", "opencode", "open-goal", "delegation")
+  const file = existsSync(base) ? readdirSync(base).map((d) => join(base, d, "runs", `${runId}.json`)).find((f) => existsSync(f)) : undefined
+  return file ? JSON.parse(readFileSync(file, "utf8")) : undefined
+}
 
 async function reviewed(oracle = "oracle.txt", delegate = "") {
   const remote = mkdtempSync(join(tmpdir(), "ocg-remote-"))
@@ -245,6 +278,53 @@ describe("lineage acts over a reviewed protected change (T216)", () => {
       expect((await run(c.host, "child")).base.commit).toBe(sha)
     } finally {
       await c.stop()
+    }
+  }, 300000)
+
+  test("T264: a delegated bless on a run started through ocg start passes the delegation rule when the GitHub proof exists", async () => {
+    const remote = mkdtempSync(join(tmpdir(), "ocg-remote-"))
+    const bare = join(remote, "widgets.git")
+    Bun.spawnSync(["git", "init", "--bare", "-q", "-b", "main", bare])
+    const io: { target?: Record<string, unknown>; action?: string; arg?: string; cmd?: string } = {}
+    const worker = script((_req, turn) => {
+      if (turn.trigger.includes("ACT_NOW") && turn.results === 0) return { toolCalls: [{ name: "goal_manage", args: { action: io.action, target: io.target, ...(io.arg ? { arg: io.arg } : {}) } }] }
+      if (turn.trigger.includes("SHELL_NOW") && turn.results === 0) return { toolCalls: [{ name: "shell", args: { command: io.cmd } }] }
+      return { text: "Nothing else to do." }
+    })
+    const host = await goalHost(worker, { ".opencode/goals/child/goal.yaml": BIN_CHILD, "one.txt": "one\n", "oracle.txt": "v1\n", ".bin/gh": GH, ".bin/cleo": CLEO, ".bin/git": GIT(bare) },
+      { env: { PATH: `.bin:${process.env.PATH}`, OPEN_GOAL_PROOF_PATH: ".bin" }, executable: [".bin/gh", ".bin/cleo", ".bin/git"] })
+    const bin = (name: string, body: unknown) => writeFileSync(join(host.project, ".bin", name), JSON.stringify(body))
+    try {
+      git(host.project, "remote", "add", "origin", "https://github.com/acme/widgets.git")
+      const started = await ocg(host, ["start", "child", "--session", "ses_claude"])
+      expect(started.code, started.stderr).toBe(0)
+      const child = await run(host, "child")
+      // The bin wrote the same host record the in-process start writes: start commit, pinned origin, prefix.
+      expect(hostRecord(host, child.runId)).toMatchObject({ startCommit: child.base.commit, remote: "https://github.com/acme/widgets.git", prefix: "" })
+
+      // A session outside the lineage commits a protected change, which lands on GitHub's main through PR #7 with an outside verdict.
+      const outside = await newSession(host)
+      io.cmd = `printf 'v2 reviewed\\n' > oracle.txt && ${G} commit -qam "oracle fix"`
+      await host.client.session.prompt({ sessionID: outside, text: "SHELL_NOW commit" } as any)
+      await until(() => host.fixture.requests.some((r) => JSON.stringify(r.messages).includes("SHELL_NOW commit") && turnOf(r).results > 0) || undefined, 60000)
+      const sha = git(host.project, "rev-parse", "HEAD")
+      expect(sha).not.toBe(child.base.commit)
+      Bun.spawnSync(["git", "push", "-q", bare, `${sha}:refs/heads/main`, `${sha}:refs/pull/7/head`], { cwd: host.project, env })
+      bin("head-7.json", { headRefOid: sha })
+      bin(`pulls-${sha}.json`, [{ number: 7, merged_at: "2026-12-21T00:00:00Z", base: { ref: "main" }, merge_commit_sha: sha, body: "Fix the oracle\n\nCloses: T900 AC1" }])
+      bin("check.json", { success: true, data: { prNumber: 7, ready: true, checks: [{ taskId: "T900", headSha: sha, met: ["AC1"], gaps: [] }] } })
+      bin("log.json", { success: true, data: { entries: [{ operation: "review.verdict", taskId: "T900", details: { prNumber: 7, verdict: "met", headSha: sha, ac: "AC1", reviewer: { sessionId: "ses_20261221_reviewer", agentId: "independent-reviewer" } } }] } })
+
+      Object.assign(io, { target: { key: `live:child:${child.runId}`, lock: child.lock, runId: child.runId, sessionID: "ses_claude" }, action: "bless", arg: `oracle.txt ${sha}` })
+      await host.client.session.prompt({ sessionID: outside, text: "ACT_NOW bless" } as any)
+      const blessed = await find(host, (e) => e.type === "protected-bless")
+      expect(blessed).toMatchObject({ by: "delegate", path: "oracle.txt", commit: sha, actorSessionID: outside, delegation: { class: "bless", entry: "autonomy.delegate", to: sha } })
+      expect(blessed.delegation.commits).toEqual([expect.objectContaining({ sha, verdict: "outside", pr: 7 })])
+      expect((await ledger(host, "child")).some((e) => e.type === "lineage-refused")).toBe(false)
+      expect((await run(host, "child")).blessed).toEqual([expect.objectContaining({ path: "oracle.txt", commit: sha })])
+    } finally {
+      await host.stop()
+      rmSync(remote, { recursive: true, force: true })
     }
   }, 300000)
 })

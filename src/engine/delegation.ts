@@ -43,7 +43,7 @@
 // process's start environment, and a later swap of a binary is caught by the
 // hash. What the host trusted at start is not re-judged.
 //
-// The host's local commit attribution (src/server/attribution-store.ts) is
+// The host's local commit attribution (src/engine/attribution-store.ts) is
 // audit only: it journals which session's turn made which commits
 // (commits-attributed) and widens the lineage a reviewer must stand outside
 // of; it never grants an act.

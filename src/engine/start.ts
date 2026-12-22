@@ -65,6 +65,8 @@ export type StartPorts = {
   launches?: () => LaunchRequest[]
   /** T214: records that the engine witnessed the run a commit writes, so who launched it and who works it is the engine's own record from the first moment of the run. */
   witness?: (state: RunState) => void
+  /** T264: writes the run's delegation host record (start commit, origin, prefix; src/engine/attribution-store.ts writeStartRecord) once its row is written, so a delegated act can be judged on a run either caller started. */
+  hostRecord?: (state: RunState, exec: string) => void
 }
 
 export type StartRequest = {
@@ -337,6 +339,7 @@ export function commitStart(ports: StartPorts, admitted: StartAdmitted, request:
   if (!written) return { ok: false, code: "E_WRITE_REFUSED", reason: `Refused: the run record for "${state.slug}" on disk is a newer generation than this start; nothing was started. Inspect it, or reload, and start again.` }
   // T214: with the row, the engine's own record of who launched this run and who works it.
   ports.witness?.(state)
+  ports.hostRecord?.(state, admitted.exec)
   // The contract exactly as it was locked, for the audit (src/engine/locked-contract.ts reads it).
   store.evidence(state.slug, state.runId, "contract", { lock, text })
   const snapshot = join(store.locate(state.slug), "evidence", state.runId, "contract.yaml")
