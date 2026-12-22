@@ -1,4 +1,5 @@
-# T214: no test ever writes the machine's real goal lineage store. The preload
+# T214/T265: no test ever writes the machine's real goal lineage store or goal
+# registry. The preload
 # points every bin a test spawns at a temporary one; a server keeps its own
 # temporary HOME (test/host/harness.ts).
 [test]
