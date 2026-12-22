@@ -9931,14 +9931,14 @@ var spawnFailure = (error) => error.code === "ENOENT" ? "not found on PATH" : er
 function processTable(env = process.env, procRoot = "/proc", timeoutMs = 1000) {
   const why = [];
   const started = Date.now();
-  const table = spawnSync2("ps", ["-axo", "pid=,ppid=,pgid="], { encoding: "utf8", timeout: timeoutMs, env });
+  const table = spawnSync2("ps", ["-axo", "pid=,ppid=,pgid=,lstart="], { encoding: "utf8", timeout: timeoutMs, env });
   if (table.status === 0 && typeof table.stdout === "string") {
     const out = new Map;
     for (const line of table.stdout.split(`
 `)) {
-      const row = /^\s*(\d+)\s+(\d+)\s+(\d+)\s*$/.exec(line);
+      const row = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S.*?)\s*$/.exec(line);
       if (row)
-        out.set(Number(row[1]), { ppid: Number(row[2]), pgid: Number(row[3]) });
+        out.set(Number(row[1]), { ppid: Number(row[2]), pgid: Number(row[3]), start: row[4] });
     }
     if (out.size)
       return out;
@@ -9960,19 +9960,24 @@ function processTable(env = process.env, procRoot = "/proc", timeoutMs = 1000) {
   } catch (error) {
     why.push(`${procRoot}: unreadable (${error.code ?? String(error)})`);
   }
-  const out = new Map;
+  let out = new Map;
   for (const entry of entries) {
+    if (Date.now() - started > timeoutMs) {
+      why.push(`${procRoot}: not read within ${timeoutMs} ms`);
+      out = new Map;
+      break;
+    }
     if (!/^\d+$/.test(entry))
       continue;
     try {
       const stat = readFileSync7(join8(procRoot, entry, "stat"), "utf8");
       const fields = stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/);
-      out.set(Number(entry), { ppid: Number(fields[1]), pgid: Number(fields[2]) });
+      out.set(Number(entry), { ppid: Number(fields[1]), pgid: Number(fields[2]), start: fields[19] ?? "" });
     } catch {}
   }
   if (out.size)
     return out;
-  if (entries.length)
+  if (why.at(-1)?.includes("not read within")) {} else if (entries.length)
     why.push(`${procRoot}: no process entry could be read`);
   else if (why.length === 1)
     why.push(`${procRoot}: no process entries`);
@@ -9989,72 +9994,111 @@ function processTable(env = process.env, procRoot = "/proc", timeoutMs = 1000) {
 }
 function descendants(roots, table) {
   const childrenOf = new Map;
-  for (const [child, { ppid }] of table)
-    childrenOf.set(ppid, [...childrenOf.get(ppid) ?? [], child]);
-  const out = [];
-  const walk = (at) => {
+  for (const [child, { ppid }] of table) {
+    const siblings = childrenOf.get(ppid);
+    if (siblings)
+      siblings.push(child);
+    else
+      childrenOf.set(ppid, [child]);
+  }
+  const depth = new Map;
+  const isRoot = new Set(roots);
+  const queue = roots.map((root) => [root, 0]);
+  for (let i = 0;i < queue.length; i++) {
+    const [at, d] = queue[i];
     for (const child of childrenOf.get(at) ?? []) {
-      walk(child);
-      out.push(child);
+      if (depth.has(child) || isRoot.has(child))
+        continue;
+      depth.set(child, d + 1);
+      queue.push([child, d + 1]);
     }
-  };
-  for (const root of roots)
-    walk(root);
-  return out;
+  }
+  return depth;
 }
 function strays(table, self = process.pid) {
   const group = table.get(self)?.pgid;
   if (group === undefined)
     return [];
-  const ancestors = new Set;
-  for (let at = self;at !== undefined && at > 1 && !ancestors.has(at); at = table.get(at)?.ppid)
-    ancestors.add(at);
+  const walk = new Set;
+  for (let at = self;; ) {
+    const row = table.get(at);
+    if (row === undefined || walk.has(at))
+      return [];
+    walk.add(at);
+    if (row.ppid === 0 || row.ppid === 1)
+      break;
+    at = row.ppid;
+  }
   const out = [];
   for (const [pid, { ppid, pgid }] of table)
-    if (ppid === 1 && pgid === group && !ancestors.has(pid))
+    if (ppid === 1 && pgid === group && pid !== group && !walk.has(pid))
       out.push(pid);
   return out;
 }
 var FREEZE_PASSES = 10;
 var FREEZE_BUDGET_MS = 500;
-function killTree(child) {
+var VERIFY_RESERVE_MS = 150;
+function killTree(child, ports = {}) {
   const shell = child.pid;
   if (shell === undefined)
     return;
+  const read = ports.read ?? ((ms) => processTable(undefined, undefined, ms));
+  const send = ports.send ?? ((pid, how) => void process.kill(pid, how));
   const reaped = () => child.exitCode !== null || child.signalCode !== null;
   const signal = (pid, how) => {
     try {
-      process.kill(pid, how);
-    } catch {}
+      send(pid, how);
+      return true;
+    } catch {
+      return false;
+    }
   };
   if (!reaped())
     signal(shell, "SIGSTOP");
-  const deadline = Date.now() + FREEZE_BUDGET_MS;
-  const seen = new Set;
-  const frozen = [];
+  const started = Date.now();
+  const tried = new Set;
+  const frozen = new Map;
   try {
     for (let pass = 0;pass < FREEZE_PASSES; pass++) {
-      const left = deadline - Date.now();
+      const left = started + FREEZE_BUDGET_MS - VERIFY_RESERVE_MS - Date.now();
       if (left <= 0)
         break;
-      const table = processTable(undefined, undefined, left);
+      const table = read(left);
       if (!table)
         break;
-      let found = false;
-      const orphans = strays(table);
-      for (const pid of [...descendants(reaped() ? orphans : [shell, ...orphans], table), ...orphans]) {
-        if (seen.has(pid))
-          continue;
-        seen.add(pid);
-        frozen.push(pid);
-        signal(pid, "SIGSTOP");
-        found = true;
+      for (const [pid, at] of frozen) {
+        const now = table.get(pid);
+        if (now !== undefined && now.start === at.row.start)
+          frozen.set(pid, { ...at, row: now, settled: true });
       }
-      if (!found)
+      const orphans = strays(table, ports.self);
+      const found = descendants(reaped() ? orphans : [shell, ...orphans], table);
+      for (const pid of orphans)
+        found.set(pid, 0);
+      let fresh = false;
+      for (const [pid, depth] of found) {
+        const row = table.get(pid);
+        if (row === undefined || tried.has(pid))
+          continue;
+        tried.add(pid);
+        if (signal(pid, "SIGSTOP")) {
+          frozen.set(pid, { row, depth, settled: false });
+          fresh = true;
+        }
+      }
+      if (!fresh)
         break;
     }
   } finally {
-    for (const pid of frozen.reverse())
+    const now = frozen.size ? read(Math.max(1, started + FREEZE_BUDGET_MS - Date.now())) : undefined;
+    if (frozen.size && !now)
+      console.error(`runShell: the process table could not be read again before the kill; ${frozen.size} stopped process(es) the command started are left stopped rather than risk killing a reused pid`);
+    const same = (pid, { row, settled }) => {
+      const at = now?.get(pid);
+      return at !== undefined && at.start === row.start && (!settled || at.pgid === row.pgid);
+    };
+    const deepestFirst = [...frozen].filter(([pid, at]) => same(pid, at)).sort((a, b) => b[1].depth - a[1].depth);
+    for (const [pid] of deepestFirst)
       signal(pid, "SIGKILL");
     if (!reaped())
       signal(shell, "SIGKILL");
