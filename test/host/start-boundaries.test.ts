@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
 
@@ -69,7 +70,11 @@ describe("the start's two callers see one store (T213)", () => {
 })
 
 describe("a Stop on a harness that cannot finish the goal does not continue it (T213)", () => {
-  test("a goal with a human criterion, started on OpenCode, is left exactly as it is by a Claude Stop", async () => {
+  // T214: a run OpenCode produced is never driven by a tick at all, so this Stop
+  // is neither held nor driven: for it there is no goal here. What a Claude
+  // Stop does with a human-criterion goal it would otherwise drive, a run with
+  // no producer recorded, is test/host/tick-forged-approval.test.ts.
+  test("a goal with a human criterion, started on OpenCode, is left exactly as it is by a Claude Stop: the tick does not drive it, and says whose it is", async () => {
     const worker = script((_req, turn) => {
       if (turn.trigger.includes("goal started") && turn.results === 0)
         return { toolCalls: [{ name: "goal_claim", args: { summary: "demo asks the owner to review the marker", evidence: { C1: "owner reviews the marker" } } }] }
@@ -81,18 +86,21 @@ describe("a Stop on a harness that cannot finish the goal does not continue it (
       await host.client.session.command({ sessionID, name: "goal", text: "start demo" } as any)
       const review = await waitStatus(host, ["needs_review"], 30000)
       expect(review.harness).toMatchObject({ name: "opencode" })
+      const runFile = join(host.project, ".opencode", "goals", "demo", "run.json")
+      const before = readFileSync(runFile, "utf8")
 
       // a Claude Stop in the same project, through the real bin
       const ticked = ocg(host.project, ["tick"], JSON.stringify({ hook_event_name: "Stop", session_id: "ses_claude", cwd: host.project }))
       expect(ticked.code).toBe(0)
-      expect(JSON.parse(ticked.stdout)).toEqual({ final: false }) // held, not driven
-      expect(ticked.stderr).toContain("not driven from claude - Claude Code cannot run this goal: criterion C1 needs an approval from the owner that the worker cannot forge")
+      expect(ticked.stdout).toBe("") // for this Stop there is no goal
+      expect(ticked.stderr).toContain("demo is driven by OpenCode")
 
+      // exactly as it was: the record byte for byte, and nothing journaled against it
+      expect(readFileSync(runFile, "utf8")).toBe(before)
       const after = await run(host)
       expect(after).toMatchObject({ status: "needs_review", turn: review.turn, sessionID })
       expect(after.criteria.C1.status).not.toBe("pass")
-      const said = (await ledger(host)).find((e) => e.type === "capability-unsupported")
-      expect(said).toMatchObject({ runId: review.runId, harness: "claude", needs: [{ capability: "humanApproval", neededBy: ["C1"] }], source: "tick" })
+      expect((await ledger(host)).some((e) => e.type === "capability-unsupported")).toBe(false)
     } finally {
       await host.stop()
     }

@@ -3,7 +3,7 @@
 // verification. Spike findings referenced as S1-S9 live in docs/spikes.md.
 import { createHash, randomUUID } from "node:crypto"
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
-import { dirname, join, relative, resolve, sep } from "node:path"
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { Plugin } from "@opencode/plugin"
 import { contractProviderStatus, formatIssues, loadContractProvider, renderSystemBlock, renderTailNote, triggerText } from "../contract/provider"
@@ -41,7 +41,7 @@ import { cleoFacts, cleoHealth, cleoHealthReport, cleoLinkEvent, CLEO_INIT_COMMA
 import { bridgeReport, suggestLinkedTasks } from "../engine/cleo-bridge"
 import { cleoRollupReport, type CleoRollup } from "../engine/cleo-rollup"
 import { admitStart, commitStart, type StartPorts } from "../engine/start"
-import { OPENCODE_ADAPTER, type HarnessAdapter } from "../engine/harness"
+import { OPENCODE_ADAPTER, hasWriteGuard, type HarnessAdapter } from "../engine/harness"
 import { buildPostGoalSummary } from "../summary/build"
 import { completionAudit } from "../summary/audit"
 import { M, ownerTargetRefusal, renderMessage, type EngineMessage } from "./messages"
@@ -68,6 +68,7 @@ import { HostGuard } from "./host-guard"
 import { githubProof, proofPrefix, proofTools, type ProofTools, type ReviewLineage } from "./github-proof"
 import { actRefusal, goalLineage, isParentAct, isSensitive, parentOf, standingOf, type ActFacts, type Standing } from "../engine/authority"
 import { delegationDecision, isDelegable, repoPath, reviewedDecision, type CommitFacts } from "../engine/delegation"
+import { LineageStore, lineageAtSight as sightOf, lineageKey, lineageOf, type Lineage } from "../engine/lineage-store"
 import { verifyClaim, type VerifierVerdict } from "../verify/pipeline"
 import { compactTranscript, contractVerifierModel, exchangeEmpty, parseFallbackVerdicts, verdictsFromTranscript, verifierCause } from "../verify/verifier-transcript"
 import { demotionReason } from "../verify/evidence"
@@ -144,6 +145,12 @@ export class GoalApp {
   private readonly amendmentReviews: AmendmentStore
   private readonly decisions: DecisionStore
   private runs = new Map<string, RunState>()
+  /** T214: the lineage this engine observed, kept outside the project (src/engine/lineage-store.ts). */
+  private readonly lineage = new LineageStore()
+  /** The project's key in the lineage store: its real path. */
+  private lineageProject = ""
+  /** T214: goal and run of every run whose lineage this engine witnessed or rebuilt from its store. */
+  private readonly witnessed = new Set<string>()
   private loaded: ContractCache = new Map()
   private notes = new Map<string, string>()
   private facts = new Map<string, SessionFacts>()
@@ -200,6 +207,14 @@ export class GoalApp {
   private startupRecovered = false
   /** Runs a clean restart decided to resume; admitted after setup completes. */
   private pendingResumes: RunState[] = []
+  /**
+   * T214: what this process saw the owner decide on each criterion of a run,
+   * by run and lock. It is the only approval verification honours: the store
+   * can be written by a worker on a harness without a write guard, so a file
+   * is not proof on its own. It lives in memory and does not survive a
+   * restart, after which the owner is asked again.
+   */
+  private readonly ownerReceipts = new Map<string, Map<string, "approve" | "reject">>()
   /** Runs whose owner-accepted amendment was committed during startup recovery. */
   private recoveredAmendmentRuns = new Set<string>()
   /** v0.8.0 C4/C5, T169: workstreams, peer polling, continue-work, handoff. */
@@ -212,8 +227,11 @@ export class GoalApp {
     this.rootReal = canonical(this.root)
     this.attr = new AttributionStore(this.root, opencodeDataDir(process.env))
     this.proofTools = proofTools(process.env, this.root, join(this.attr.home, "proof-home"))
-    this.hostGuard = new HostGuard(this.attr.home, { HOME: process.env.HOME, XDG_DATA_HOME: process.env.XDG_DATA_HOME })
+    this.hostGuard = new HostGuard(this.attr.home, { HOME: process.env.HOME, XDG_DATA_HOME: process.env.XDG_DATA_HOME }, undefined, [this.lineage.path])
+    this.lineageProject = lineageKey(this.root)
     this.store = new Store(this.root)
+    // T214: every record read from disk carries the lines this engine witnessed for its run, and none of its own.
+    this.store.lineageOf = (run) => this.witnessedOf(run)
     // T185: owner-state sidecars resolve through the same store the project's
     // runs use; the other root stays a read source for a pre-flip record.
     this.launches = new LaunchStore(ownerStatePath(this.root, this.store.roots, ".owner-launches.json"), ownerStateReadPaths(this.root, this.store.roots, ".owner-launches.json").slice(1))
@@ -232,6 +250,7 @@ export class GoalApp {
       timers: this.timers,
       disposed: () => this.disposed,
       startClean: (fromSessionID, slug, options) => this.startClean(fromSessionID, slug, options),
+      witnessLineage: (state) => this.witnessLineage(state),
       list: () => this.list(),
       run: defaultRunner,
       spawnPeer: (argv) => Bun.spawn(argv, { stdout: "pipe", stderr: "ignore" }),
@@ -325,6 +344,21 @@ export class GoalApp {
     this.startupRecovered = true
   }
 
+  /** T214: the receipts of one run and contract, as the owner's acts were bound to them. */
+  private receiptKey(state: Pick<RunState, "runId" | "lock">): string {
+    return `${state.runId}\n${state.lock}`
+  }
+
+  /** T214: this process saw the owner give its word on a criterion. The
+   *  receipt is kept here, once, wherever an approve or a reject is applied
+   *  (typed command, native form, TUI, a parent's act); a human pass recorded
+   *  in the run counts only with it. */
+  private rememberOwnerWord(state: RunState, criterion: string, action: "approve" | "reject"): void {
+    const receipts = this.ownerReceipts.get(this.receiptKey(state)) ?? new Map()
+    receipts.set(criterion, action)
+    this.ownerReceipts.set(this.receiptKey(state), receipts)
+  }
+
   /**
    * v0.8.0 C1: a clean restart's runs resume without an owner decision. The
    * work is deferred until setup is complete (admitting during setup would wait
@@ -347,7 +381,8 @@ export class GoalApp {
           return
         }
         this.store.ledger(live.slug, { type: "restart-resume", runId: live.runId, lock: live.lock, status: live.status, turn: live.turn })
-        // A claim that was mid-verification is re-verified, never skipped.
+        // A claim that was mid-verification is re-verified, never skipped. Its
+        // recorded human passes were retired at recovery (T214): none is honoured.
         if (live.claim) return this.verify(live, contract, "claim")
         if (live.status === "verifying") {
           // No claim survives: the checks were interrupted and their partial
@@ -418,7 +453,7 @@ export class GoalApp {
   /** The startup recovery port: the shared run map, resume queue and review
    *  store are passed by reference, never copied. */
   private recoveryHost(): RecoveryHost {
-    return { store: this.store, runs: this.runs, amendmentReviews: this.amendmentReviews, recoveredAmendmentRuns: this.recoveredAmendmentRuns, pendingResumes: this.pendingResumes, notice: (sessionID, message) => this.noticeM(sessionID, message) }
+    return { store: this.store, runs: this.runs, amendmentReviews: this.amendmentReviews, recoveredAmendmentRuns: this.recoveredAmendmentRuns, pendingResumes: this.pendingResumes, lineageOf: (state) => this.lineageAtSight(state), notice: (sessionID, message) => this.noticeM(sessionID, message) }
   }
 
   // ───────────────────────────── T173: disk-backed reads
@@ -1360,7 +1395,7 @@ export class GoalApp {
     // check only its own view of the store. What stays here is this engine's
     // richer kickoff on the admitted run: workstreams, the handoff, the CLEO
     // linkage and the kickoff prompt.
-    const ports: StartPorts = { root: this.root, runs: this.runs, store: this.store, cache: this.loaded, launches: () => this.launches.all() }
+    const ports: StartPorts = { root: this.root, runs: this.runs, store: this.store, cache: this.loaded, launches: () => this.launches.all(), witness: (state) => this.witnessLineage(state) }
     const admitted = await admitStart(ports, {
       slug,
       sessionID,
@@ -1878,6 +1913,11 @@ export class GoalApp {
     const outcome = await verifyClaim(contract, state, {
       root: this.executionRoot(contract),
       contractText: text,
+      // T214: a recorded human pass counts only with the approval the engine journaled for it, and only because this engine's adapter keeps the store from the worker.
+      ledger: () => this.store.all(state.slug),
+      guarded: hasWriteGuard(this.adapter.identity()),
+      // T214: and only an approval this process saw the owner give.
+      receipts: (criterion) => this.ownerReceipts.get(this.receiptKey(state))?.get(criterion),
       shell: (command, cwd, timeout) => runShell(command, cwd, timeout, { OCGOAL_CHECK_CONTEXT: checkContext }),
       // The seam declares whether an independent verifier child can run here. A
       // harness without one never reaches this line with a verifier criterion:
@@ -1903,6 +1943,7 @@ export class GoalApp {
     // the history shows the old pass was retired instead of silently replaced.
     const demoted = new Map((outcome.demotions ?? []).map((d) => [d.criterion, d] as const))
     const verdictEvents: LedgerInput[] = (outcome.demotions ?? []).map((d) => ({ type: "criterion-stale", criterion: d.criterion, path: d.path, was: d.was, now: d.now, turn: state.turn }))
+    const retired: string[] = []
     for (const r of outcome.results) {
       const prev = state.criteria[r.id] ?? { status: "unknown" as const, rejections: 0 }
       const claimed = source === "claim" && !r.pass && r.by !== "human"
@@ -1910,7 +1951,14 @@ export class GoalApp {
       // T179: a disagreement between the two honest machines is its own state.
       // T178: a demoted proof whose fresh verdict did not re-prove stays stale —
       // never a `fail` that hides the real reason, and never the old `pass`.
-      const status = r.pass ? "pass" : r.by === "human" ? prev.status : r.by === "disputed" ? "disputed" : stale ? "stale" : "fail"
+      // T214: a recorded human pass that verification would not honour is retired
+      // to `unknown`, never left standing as a pass the board would show. That is
+      // also where a pass recorded before a restart, or written from outside, is
+      // retired: this process saw no approval for it, and nothing at startup
+      // touches run records, so a second server cannot wipe the first's real ones.
+      const refused = !r.pass && r.by === "human" && prev.by === "human" && prev.status === "pass"
+      if (refused) retired.push(r.id)
+      const status = r.pass ? "pass" : r.by === "human" ? (refused ? "unknown" : prev.status) : r.by === "disputed" ? "disputed" : stale ? "stale" : "fail"
       const detail =
         r.by === "disputed" && r.dispute
           ? `${r.detail}; host passed: ${r.dispute.host.split("\n")[0]}`
@@ -1930,6 +1978,7 @@ export class GoalApp {
     state.verdict = { at: now, turn: state.turn, passed: outcome.passed, lines: outcome.lines }
     state.claim = undefined
     verdictEvents.push({ type: "verdict", passed: outcome.passed, lines: outcome.lines.slice(0, 10) })
+    if (retired.length) verdictEvents.push({ type: "criterion-reapproval-needed", criteria: retired, why: "recorded without an approval this engine process saw the owner give" })
     this.persist(state, { announce: verdictEvents })
 
     // T179: a disputed criterion is a question for the owner, not a verdict the
@@ -2267,8 +2316,21 @@ export class GoalApp {
 
   /** T207: where the acting session stands in the goal's spawn lineage, from
    *  host-recorded parents and the session's own parentID chain. "unknown"
-   *  when that chain cannot be read: a sensitive act then fails closed. */
+   *  when that chain cannot be read: a sensitive act then fails closed.
+   *
+   *  T214: the lineage is the engine's own record and nothing else. A run
+   *  record on disk can be written from outside OpenCode, and its lines say
+   *  who may act: a forged `parentSessionID` used to turn another session into
+   *  the goal's parent, whose approval was then journaled. So the lines of
+   *  every record are those this engine witnessed (src/engine/lineage-store.ts),
+   *  and only a run it witnessed takes part in a lineage at all. A run it
+   *  witnessed nowhere has no parent here: the standing is unknown. The run
+   *  need not be held in memory, though: one started through the bin after
+   *  startup, or by another engine, is read from disk, and that read has
+   *  already given it the store's lines. What is judged is the record as
+   *  resolved, not whether this engine holds it. */
   private async standingIn(state: RunState, sessionID: string): Promise<Standing | "unknown"> {
+    if (!this.witnessed.has(this.witnessKey(state))) return "unknown"
     const chain = [sessionID]
     for (let id = sessionID, hops = 0; hops < 16; hops++) {
       let info: any
@@ -2280,7 +2342,7 @@ export class GoalApp {
       chain.push(parent)
       id = parent
     }
-    return standingOf(goalLineage(state, this.knownRuns()), chain)
+    return standingOf(goalLineage(state, this.knownRuns().filter((run) => this.witnessed.has(this.witnessKey(run)))), chain)
   }
 
   /** Every run the host knows: disk, with the live in-memory copies winning. */
@@ -2509,6 +2571,74 @@ export class GoalApp {
     return { ok: true, message: `Owner acts for ${state.slug} offered as a form (${choices.length} acts); nothing executes until one is chosen.`, ...(decisionId ? { decisionId } : {}) }
   }
 
+  /** T214: a run's key among the witnessed: its goal and its run. */
+  private witnessKey(state: RunState): string { return `${state.slug}\u0000${state.runId}` }
+
+  /**
+   * T214: what this engine witnessed of a run's lineage, or undefined when it
+   * witnessed nothing (src/engine/lineage-store.ts). This is the gate every
+   * record passes as it enters memory from disk: the lines that say who
+   * launched a run and who worked it are the engine's own, never a record's,
+   * because a record can be written from outside OpenCode. A run with nothing
+   * witnessed has no parent here.
+   */
+  private witnessedOf(state: RunState): Lineage | undefined {
+    const seen = this.lineage.get(this.lineageProject, state.slug, state.runId)
+    if (!seen) return undefined
+    this.witnessed.add(this.witnessKey(state))
+    return lineageOf(seen)
+  }
+
+  /**
+   * T214: the lineage a run loaded at startup carries. What this engine
+   * witnessed for it, or, on first sight, the record's own, adopted and
+   * journaled: the store holds nothing for a run started before it existed or
+   * arrived by disk from another machine, and a lead that drives existing
+   * goals keeps its standing. From then on the store is authoritative, and a
+   * later edit of the record changes nothing. A forgery planted before first
+   * sight is the accepted limit.
+   */
+  private lineageAtSight(state: RunState): Lineage | undefined {
+    const sight = sightOf(this.lineage, this.lineageProject, state)
+    if (sight.refused) {
+      // another run of this goal is already witnessed: this record is not adopted, and that entry stays
+      this.store.ledger(state.slug, { type: "lineage-adoption-refused", source: "record", sight: "first", runId: state.runId, lock: state.lock, heldRuns: sight.refused, reason: "the store already holds another run of this goal" })
+      return undefined
+    }
+    if (sight.adopted) {
+      const { parentSessionID, workers, handoff } = sight.lineage ?? {}
+      this.store.ledger(state.slug, {
+        type: "lineage-adopted", source: "record", sight: "first", kept: sight.kept, runId: state.runId, lock: state.lock,
+        ...(parentSessionID ? { parentSessionID } : {}),
+        ...(workers?.length ? { workers: [...workers] } : {}),
+        ...(handoff ? { handoff: { fromSessionID: handoff.fromSessionID, toSessionID: handoff.toSessionID } } : {}),
+      })
+    }
+    this.witnessed.add(this.witnessKey(state))
+    return sight.lineage
+  }
+
+  /** T214: record what the engine just observed of a run: a fresh start, an
+   *  attach, a handoff. The engine is the lineage store's only writer. */
+  private witnessLineage(state: RunState): void {
+    this.witnessed.add(this.witnessKey(state))
+    try {
+      this.lineage.witness(this.lineageProject, { slug: state.slug, ...lineageOf(state), ...(state.lock ? { lock: state.lock } : {}), witnessedAt: Date.now(), witnessedBy: process.pid })
+    } catch (error) {
+      // The held record keeps its lines for as long as this engine lives. If
+      // the file stays unwritten, the run has no lineage after a restart and a
+      // parent act on it is refused until the lead re-links it: it fails closed.
+      console.error(`[goal] lineage store not written for ${state.slug}: ${String(error).slice(0, 200)}`)
+    }
+  }
+
+  /** T214: why a session's standing toward a run is unknown, with the way out. */
+  private unknownStanding(run: RunState, action: string): string {
+    return this.witnessed.has(this.witnessKey(run))
+      ? `Refused: the acting session's ancestry could not be read, so its standing toward goal "${run.slug}" is unknown. Act from a session the host can read. Nothing changed.`
+      : `Refused: this server holds no lineage for goal "${run.slug}": its record was not adopted (the ledger says why), so no session is its recorded parent here. The owner runs /goal ${action} ${run.slug} from the composer. Nothing changed.`
+  }
+
   /** T207: the facts actRefusal judges, read from the contract and git. */
   private actFacts(state: RunState, contract: Contract | undefined, action: string, arg: string | undefined, standing: Standing): ActFacts {
     const parent = parentOf(state)
@@ -2555,6 +2685,7 @@ export class GoalApp {
       revertPolicyChange: (state) => this.revertPolicyChange(state),
       reviewAmendment: (sessionID, request) => this.reviewAmendment(sessionID, request),
       startAmendmentInterview: (sessionID, slug) => this.goalIntent(sessionID, `amend the check for goal ${slug}; interview me about the change, then stage a validated diff with goal_propose_amendment. Do not edit the live contract or infer acceptance.`),
+      ownerWord: (state, criterion, action) => this.rememberOwnerWord(state, criterion, action),
     }
   }
 
@@ -2637,6 +2768,7 @@ export class GoalApp {
         // T207: a session that ran this goal stays its worker after it moves.
         target.workers = [...new Set([...(target.workers ?? []), from])].filter((s) => s !== sessionID)
         this.runs.set(sessionID, target)
+        this.witnessLineage(target)
         this.persist(target, { announce: [{ type: "attached", from, to: sessionID, by: "owner" }] })
         this.noticeM(sessionID, M.attached(target.title, target.status))
         await this.transcript(sessionID, `◎ owner attached the goal "${target.title}" (${target.status}) to this session. It continues here from now on — re-read the contract and run.json before acting.`)
@@ -2648,6 +2780,9 @@ export class GoalApp {
       // T173: an owner action may have resolved the generation from disk (a
       // hot-load never witnessed it). Mirror it only now, after the action's
       // own guards, so the continuation and hooks share one object.
+      // T214: a record resolved from disk already carries the engine's own
+      // lineage lines and none of its own (Store.readRun), so a forged parent
+      // is neither believed nor written back by this act.
       if (state && !adopt(this.runs, state) && this.runs.get(state.sessionID)?.runId !== state.runId)
         return { ok: false, message: `Session ${state.sessionID} already owns a different live goal; nothing executed.` }
       if (!state) {
@@ -2688,9 +2823,7 @@ export class GoalApp {
       let delegation: Record<string, unknown> | undefined
       if (isSensitive(action) && !act.decided && !typed && !unknownCriterion) {
         const facts = standing === "unknown" ? undefined : this.actFacts(run, contract, action, arg, standing)
-        let refusal = !facts
-          ? `Refused: the acting session's ancestry could not be read, so its standing toward goal "${run.slug}" is unknown. Act from a session the host can read. Nothing changed.`
-          : actRefusal(facts)
+        let refusal = !facts ? this.unknownStanding(run, action) : actRefusal(facts)
         let judged: unknown
         const lineageLead = (standing === "parent" || standing === "ancestor") && !!facts?.protectedChange
         const lead = standing === "outside" || lineageLead
@@ -3204,7 +3337,9 @@ export class GoalApp {
       // (autonomy.delegate) through this tool; ownerActLocked checks the range.
       const delegate = forceReview && !asParent && standing === "outside" && isDelegable(action) && !!this.contractOf(state)?.autonomy.delegate?.includes(action)
       if (forceReview && isSensitive(action) && !asParent && !delegate) {
-        const refusal = standing === "worker" || standing === "descendant" ? actRefusal({ action, standing, slug: state.slug, ...(parentOf(state) ? { parent: parentOf(state) } : {}) }) : undefined
+        const refusal = standing === "worker" || standing === "descendant"
+          ? actRefusal({ action, standing, slug: state.slug, ...(parentOf(state) ? { parent: parentOf(state) } : {}) })
+          : standing === "unknown" ? this.unknownStanding(state, action) : undefined
         this.store.ledger(state.slug, { type: "lineage-refused", action, actorSessionID: sessionID, ...(extra.agent ? { agent: extra.agent } : {}), standing, source: "tool", authority: "guardrail", runId: state.runId, lock: state.lock })
         return { ok: false, actionExecuted: false, message: refusal ?? `A ${action} through goal_manage is reserved to the goal's recorded parent session (the session that launched it fresh) or a lead above it; this session is neither. The owner runs /goal ${action} … ${state.slug} from a session outside the goal's lineage. Nothing changed.` }
       }
@@ -3387,8 +3522,11 @@ export class GoalApp {
           throw new Error("Goal mode defers questions to the owner during a run. Make the most reasonable reversible choice and note it as an assumption in goal_progress, or call goal_block if this truly needs the owner.")
         // T037/T150: the goal folder and protected paths. (T197: the host's
         // record and GitHub mirror live outside the worktree; HostGuard below.)
-        const paths = targetPaths(event.tool, event.input, [this.store.roots.goalsRel, this.store.roots.legacy.goalsRel])
+        const paths = targetPaths(event.tool, event.input, [this.store.roots.goalsRel, this.store.roots.legacy.goalsRel], [this.lineage.path])
         for (const p of paths) {
+          // T214: the lineage store is outside the project and written only by the engine.
+          if (this.lineage.covers(p.startsWith("~") ? p : isAbsolute(p) ? p : resolve(this.root, p)))
+            throw new Error("The goal lineage store is written only by the engine: who launched and worked a goal is the engine's record, not a file to edit. Nothing changed.")
           const rel = relative(this.root, resolve(this.root, p))
           if (rel === ".." || rel.startsWith("../")) continue
           // T037/T150: the goal folder stays untouchable for the whole life of

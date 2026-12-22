@@ -10,6 +10,9 @@ import { changedSince, isRepo, matchesAny, storeExcludePaths, worktreeBlob } fro
 import { runShell, tail, type ShellResult } from "../util/shell"
 import { bindingNote, captureFileDigests, demotionReason, inside, staleBindings, type StaleBinding } from "./evidence"
 
+/** T214: the rows of a run's ledger that can decide a recorded human pass. */
+export type LedgerRow = { type: string; criterion?: string; runId?: string }
+
 /**
  * T179: both sides of a host/verifier disagreement, kept verbatim. The old
  * code replaced the host result with a verifier fail, so the verdict could not
@@ -148,7 +151,7 @@ export function checkQuotes(root: string, verdict: VerifierVerdict): { ok: boole
   return { ok: true }
 }
 
-export async function verifyClaim(contract: Contract, state: RunState, deps: { root: string; contractText: string; verifier?: VerifierRun; shell?: typeof runShell; onProgress?: (activity: RunState["activity"]) => void; environment?: string[]; loadCore?: () => Promise<ContractProvider> }): Promise<VerifyOutcome> {
+export async function verifyClaim(contract: Contract, state: RunState, deps: { root: string; contractText: string; verifier?: VerifierRun; shell?: typeof runShell; onProgress?: (activity: RunState["activity"]) => void; environment?: string[]; loadCore?: () => Promise<ContractProvider>; /** T214: whether the store is out of the worker's reach where this verification runs. The caller declares it from its own adapter, never from the run record: that is in the same file a worker on an unguarded harness can write. Absent means no guard. */ guarded?: boolean; /** T214: the run's ledger, oldest first. The last owner word on a criterion within THIS run decides whether its recorded human pass counts. */ ledger?: () => LedgerRow[]; /** T214: what THIS PROCESS saw the owner decide on a criterion of this run: the typed command, the form, the TUI or a parent's act, each journaled as it was given. The only approval verification honours. Absent means none can be shown. */ receipts?: (criterionId: string) => "approve" | "reject" | undefined }): Promise<VerifyOutcome> {
   const { root } = deps
   const integrity: string[] = []
   const lock = await checkLock(deps.contractText, state.lock, deps.loadCore)
@@ -185,7 +188,39 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
   // T057: an owner-approved criterion is final against HOST re-checks too —
   // a stale check (the live C15 needle case) must never stomp an explicit
   // sign-off. The owner outranks every automated re-verification.
-  const ownerFinal = (id: string) => state.criteria[id]?.status === "pass" && state.criteria[id]?.by === "human"
+  // T214: a pass recorded by a human is honoured only with a receipt the engine
+  // journaled for it, and only where the worker cannot write the store. Without
+  // that a worker on a harness with no write guard could grant itself a pass by
+  // writing run.json, and the host would take it as the owner's word. The caller
+  // says whether the worker can write the store: the run's own `harness` field
+  // cannot say it, because that field is in the same file.
+  const guarded = deps.guarded === true
+  const signedOff = (id: string) => state.criteria[id]?.status === "pass" && state.criteria[id]?.by === "human"
+  // The ledger is the audit: the owner's last word on a criterion within THIS
+  // run. The scan starts at this run's start event, however long the ledger, and
+  // a word that names another run is not this run's.
+  const events = deps.ledger?.() ?? []
+  const start = events.findIndex((e) => e.type === "start" && e.runId === state.runId)
+  const mine = start < 0 ? [] : events.slice(start)
+  const lastWord = (id: string) => mine.findLast((e) => (e.type === "approve" || e.type === "reject") && e.criterion === id && (e.runId === undefined || e.runId === state.runId))
+  // T214: and an approval counts only when THIS process saw the owner give it.
+  // Both files above can be written by a worker on another harness that shares
+  // the project and has no write guard, so they are not proof on their own: a
+  // forged pass with a forged approve line, verified once on OpenCode, used to
+  // complete the goal. A process that has just restarted holds no receipt, so a
+  // pass recorded before it is not honoured and the owner is asked again.
+  const seen = (id: string) => deps.receipts?.(id)
+  const ownerFinal = (id: string) => signedOff(id) && guarded && seen(id) === "approve" && lastWord(id)?.type === "approve"
+  /** Why a recorded human pass is not honoured; undefined when it is honoured, or when none is recorded. */
+  const notHonoured = (id: string): string | undefined => {
+    if (!signedOff(id) || ownerFinal(id)) return undefined
+    if (!guarded) return "a human pass is not honoured on this path: it has no write guard, so the record could be the worker's own. Sign it off on OpenCode, or with a phase-C signature."
+    const word = lastWord(id)
+    if (seen(id) === "reject" || word?.type === "reject") return "a human pass is not honoured: the owner's last recorded decision on this criterion in this run is a rejection"
+    if (!word) return "a human pass is not honoured without a journaled approval of this criterion in this run"
+    if (seen(id) === undefined) return "a human pass is not honoured without an approval this engine process saw the owner give: it was recorded before a restart, or written by someone else. Approve it again."
+    return undefined
+  }
   const checkable = [...contract.criteria, ...contract.invariants].filter((c) => isHostCheck(c.check))
   for (const [index, c] of checkable.entries()) {
     if (ownerFinal(c.id)) {
@@ -254,10 +289,10 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
     }
   }
 
-  const needsHuman = contract.criteria.filter((c) => c.check.kind === "human" && !(state.criteria[c.id]?.status === "pass" && state.criteria[c.id]?.by === "human")).map((c) => c.id)
+  const needsHuman = contract.criteria.filter((c) => c.check.kind === "human" && !ownerFinal(c.id)).map((c) => c.id)
   for (const c of contract.criteria.filter((c) => c.check.kind === "human")) {
-    const s = state.criteria[c.id]
-    results.push({ id: c.id, pass: s?.status === "pass" && s.by === "human", by: "human", detail: s?.status === "pass" ? "approved by the owner" : "awaiting owner sign-off" })
+    // T214: a recorded pass counts only when it is honoured; otherwise the line says why.
+    results.push({ id: c.id, pass: ownerFinal(c.id), by: "human", detail: ownerFinal(c.id) ? "approved by the owner" : (notHonoured(c.id) ?? "awaiting owner sign-off") })
   }
 
   const required = new Set([...contract.criteria.filter((c) => c.essential).map((c) => c.id), ...contract.invariants.map((c) => c.id)])

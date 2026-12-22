@@ -137,6 +137,30 @@ describe("recoverRunState", () => {
 })
 
 describe("recoverRuns", () => {
+  test("T214: a record's own lines about who launched and worked it are not the engine's; only what the engine witnessed survives recovery", () => {
+    const { store, host, goal, runJson } = fixture()
+    const state = goal("alpha")
+    runJson("alpha", JSON.stringify({ ...state, parentSessionID: "ses_forged", workers: ["ses_forged"], handoff: { fromSessionID: "ses_forged", toSessionID: "ses_forged" } }))
+    host.lineageOf = () => undefined // the engine's gate, with nothing witnessed for this run
+    recoverRuns(host)
+    const held = host.runs.get("ses_a")!
+    expect(held).toMatchObject({ slug: "alpha", runId: "run_1" })
+    expect("parentSessionID" in held).toBe(false)
+    expect("workers" in held).toBe(false)
+    expect("handoff" in held).toBe(false)
+    expect(host.pendingResumes[0]).toBe(held)
+    // and the recovery's own write lands the engine's record, not the forgery
+    expect(store.readRunRaw("alpha")!.text).not.toContain("ses_forged")
+
+    const witnessed = fixture()
+    const again = witnessed.goal("beta")
+    witnessed.runJson("beta", JSON.stringify({ ...again, parentSessionID: "ses_forged" }))
+    witnessed.host.lineageOf = (record) => (record.slug === "beta" ? { runId: record.runId, sessionID: record.sessionID, parentSessionID: "ses_lead" } : undefined)
+    recoverRuns(witnessed.host)
+    expect(witnessed.host.runs.get("ses_a")).toMatchObject({ slug: "beta", parentSessionID: "ses_lead" })
+    expect(witnessed.store.readRunRaw("beta")!.text).toContain("ses_lead")
+  })
+
   test("an intact active run with an unchanged lock resumes: journalled, written and queued", () => {
     const { store, host, goal, runJson, ledger, reviewReads } = fixture()
     const state = goal("alpha")

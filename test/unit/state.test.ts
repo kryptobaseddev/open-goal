@@ -107,6 +107,10 @@ criteria:
     const outcome = await verifyClaim(parsed.contract, st, {
       root: join(import.meta.dir, "../.."),
       contractText: base,
+      // T214: the owner's approval of C1 was journaled by the engine
+      guarded: true,
+      ledger: () => [{ type: "start", runId: st.runId }, { type: "approve", criterion: "C1", runId: st.runId }],
+      receipts: (criterion: string) => (criterion === "C1" ? "approve" : undefined), // T214: this process saw it
       verifier: async (input) => {
         calls.push(...input.criteria.map((c) => c.id))
         return { verdicts: [], by: "verifier", error: "verifier did not call goal_verdict" }

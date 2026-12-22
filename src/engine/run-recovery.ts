@@ -12,6 +12,7 @@ import type { AmendmentStore } from "./amendments"
 import { isHarnessIdentity } from "./harness-identity"
 import { restartDecision } from "./interrupt-policy"
 import { initialRun, isActive, isTerminal, setStatus, type RunState } from "./state"
+import { applyLineage, type Lineage } from "./lineage-store"
 import { announceAfterWrite, type Store } from "./store"
 
 export type RecoveryHost = {
@@ -24,6 +25,8 @@ export type RecoveryHost = {
   recoveredAmendmentRuns: Set<string>
   /** Runs a clean restart decided to resume; admitted after setup completes. */
   pendingResumes: RunState[]
+  /** T214: the lineage lines a record loaded here may carry into the engine: what it witnessed for its run, or nothing. */
+  lineageOf?: (run: RunState) => Lineage | undefined
   notice(sessionID: string | undefined, message: EngineMessage): void
 }
 
@@ -39,6 +42,8 @@ export function recoverRuns(host: RecoveryHost) {
     let state = recovered.state
     const intact = recovered.intact
     if (!state) continue
+    // T214: who launched and worked it is the engine's own record, never this one's.
+    if (host.lineageOf) applyLineage(state, host.lineageOf(state))
     // T232: an owner-accepted amendment commits its run PAUSED (the live path
     // resumes it in the same act). When the host died after the write-ahead,
     // recoverAmendmentCommits redoes the commit at startup and names the run in

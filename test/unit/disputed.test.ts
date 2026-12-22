@@ -45,6 +45,12 @@ const contract = () => {
   return parsed.contract
 }
 const state = (c: ReturnType<typeof contract>) => initialRun(c, { sessionID: "ses_x", runId: "r1", lock: lockOf(TEXT), now: 1 })
+/** T214: the verification deps of a run whose owner approvals the engine journaled, on a harness with the write guard. */
+const journaled = (st: { runId: string }, ...approved: string[]) => ({
+  guarded: true,
+  ledger: () => [{ type: "start", runId: st.runId }, ...approved.map((criterion) => ({ type: "approve", criterion, runId: st.runId }))],
+  receipts: (criterion: string) => (approved.includes(criterion) ? "approve" : undefined), // T214: this process saw these
+})
 
 const provenC3: VerifierVerdict = { id: "C3", verdict: "proven", reason: "read it", evidence: [{ path: "status.txt", quote: LINE }] }
 const deniedC1: VerifierVerdict = { id: "C1", verdict: "not_proven", reason: "existence alone does not prove the statement", evidence: [] }
@@ -95,6 +101,7 @@ describe("strict mode: a host pass the verifier denies is disputed, not a silent
       root: root(),
       contractText: TEXT,
       shell: async () => ({ exit: 0, stdout: "", stderr: "", ms: 1, timedOut: false }),
+      ...journaled(st, "C1"),
       verifier: async (input) => {
         asked.push(...input.criteria.map((x) => x.id))
         return { verdicts: [provenC3], by: "verifier" }

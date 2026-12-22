@@ -7,6 +7,7 @@ import { dirname, join } from "node:path"
 import type { ParseResult } from "../contract/parse"
 import { parseContract } from "../contract/provider"
 import type { RunState, RunWriter } from "./state"
+import { type Lineage, withLineage } from "./lineage-store"
 import type { AmendmentRequest } from "./amendments"
 import { resolveStoreRoots, type StoreRoots } from "./store-root"
 
@@ -170,10 +171,21 @@ export class Store {
     return { text, duplicates: duplicateJsonKeys(text) }
   }
 
+  /**
+   * T214: the lineage lines a record read from disk may carry into the
+   * engine: what the engine witnessed for its run (src/engine/lineage-store.ts),
+   * or nothing. A record can be written from outside OpenCode, by a worker on
+   * a harness that shares the project and has no write guard, so its own lines
+   * are never returned; everything else is as read. Unset where no lineage is
+   * judged (the bin), which reads the record as written.
+   */
+  lineageOf?: (run: RunState) => Lineage | undefined
+
   readRun(slug: string, options: { archived?: boolean } = {}): RunState | undefined {
     const raw = this.readRunRaw(slug, options)
     if (!raw || raw.duplicates.length) return undefined
-    return parseRunText(raw.text)
+    const run = parseRunText(raw.text)
+    return run && this.lineageOf ? withLineage(run, this.lineageOf(run)) : run
   }
 
   /** Keep the exact bytes a corrupt run.json had, beside the run. */
@@ -353,6 +365,11 @@ export class Store {
       }
     }
     return out
+  }
+
+  /** The whole ledger, oldest first. T214: a proof is read from the run's own start event, however long the ledger is. */
+  all(slug: string): LedgerEvent[] {
+    return this.recent(slug, Number.MAX_SAFE_INTEGER)
   }
 
   ledger(slug: string, event: LedgerInput, options: { archived?: boolean } = {}) {
