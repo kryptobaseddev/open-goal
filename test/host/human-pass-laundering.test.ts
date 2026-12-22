@@ -43,6 +43,9 @@ async function awaitingOwner() {
   const command = (text: string) => host.client.session.command({ sessionID: sid, name: "goal", text } as any)
   await command("start demo")
   const review = await waitStatus(host, ["needs_review"], 30000)
+  // T284: the stop's summary line follows its last run.json write. A forgery
+  // written before it was overwritten by that write (run 51136263791).
+  await waitLedger(host, "demo", (events) => events.some((e) => e.type === "summary" && e.status === "needs_review"))
   const dir = join(host.project, ".opencode", "goals", "demo")
   return {
     host,
