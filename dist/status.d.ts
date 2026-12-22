@@ -12,8 +12,13 @@ export type HarnessIdentity = { name: HarnessName; version: string | null; capab
 export type CleoGate = "implemented" | "testsPassed" | "qaPassed"
 
 /** One CLEO evidence atom; the rollup reads `kind` and, for `satisfies`, `targetAcAlias`. */
-export type CleoEvidenceAtom = { kind?: string; targetAcAlias?: string; [key: string]: unknown }
-/** A task as CLEO's full record carries it (`cleo show <id> --full`), trimmed to what the rollup reads. */
+export type CleoEvidenceAtom = { kind?: string; targetAcAlias?: string }
+
+/**
+ * A task as CLEO's full record carries it (`cleo show <id> --full`), trimmed to what
+ * the rollup reads. No index signature and null where CLEO has null, so CLEO's own
+ * Task and TaskRecord assign to it as they are.
+ */
 export type CleoTaskRecord = {
   id?: string
   title?: string
@@ -21,17 +26,18 @@ export type CleoTaskRecord = {
   /** Only the count matters: row N is `AC<N>`. */
   acceptance?: unknown[]
   verification?: {
-    gates?: Partial<Record<CleoGate, boolean>>
+    gates?: Partial<Record<CleoGate, boolean | null>>
     evidence?: Partial<Record<CleoGate, { atoms?: CleoEvidenceAtom[] }>>
-    [key: string]: unknown
-  }
-  [key: string]: unknown
+  } | null
 }
-/** One row of `cleo saga members <saga>` (data.members[]). */
-export type CleoSagaMember = { epicId: string; [key: string]: unknown }
-/** CLEO's `cleo saga rollup <saga>` aggregate (data); no `total` means no aggregate. */
-export type CleoSagaCounts = { total: number; done?: number; active?: number; blocked?: number; pending?: number; completionPct?: number; [key: string]: unknown }
-type Read<T> = T | undefined | Promise<T | undefined>
+
+/** One row of `cleo saga members <saga>` (`data.members[]`). */
+export type CleoSagaMember = { epicId: string }
+
+/** CLEO's `cleo saga rollup <saga>` aggregate (`data`); no `total` means no aggregate. */
+export type CleoSagaCounts = { total: number; done?: number; active?: number; blocked?: number; pending?: number; completionPct?: number }
+
+type Read<T> = T | null | undefined | Promise<T | null | undefined>
 /** T292: the typed reads the rollup needs; a method that throws or returns undefined is listed in `unread`. */
 export type CleoReader = {
   /**
