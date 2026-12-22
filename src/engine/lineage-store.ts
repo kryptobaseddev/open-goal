@@ -29,6 +29,7 @@
 // (src/engine/write-guard.ts).
 import { basename, dirname, join, resolve } from "node:path"
 import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
+import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { opencodeDataDir } from "./attribution-store"
@@ -81,12 +82,43 @@ function claim(path: string, token: string): boolean {
   return true
 }
 
+/** ps reports a start time to the second: a process started this close after a lock was taken may be its owner. */
+const START_TOLERANCE_MS = 2000
+const starts = new Map<number, { start: number | undefined; at: number }>()
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/** When the process with `pid` started, in epoch ms, from `ps -o lstart=` (macOS and Linux), or
+ *  undefined when it cannot be read. Kept a second, so a writer waiting on a lock does not run ps
+ *  on every poll. */
+export function processStart(pid: number): number | undefined {
+  const known = starts.get(pid)
+  if (known && Date.now() - known.at < 1000) return known.start
+  let start: number | undefined
+  try {
+    // In UTC and the C locale, so the text is read the same everywhere: "Tue Dec 22 20:52:09 2026".
+    const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, TZ: "UTC", LC_ALL: "C" } })
+    const at = /([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})\s+(\d{4})\s*$/.exec(out.trim())
+    const month = at ? MONTHS.indexOf(at[1]!) : -1
+    start = at && month >= 0 ? Date.UTC(Number(at[6]), month, Number(at[2]), Number(at[3]), Number(at[4]), Number(at[5])) : undefined
+  } catch {
+    start = undefined
+  }
+  starts.set(pid, { start, at: Date.now() })
+  return start
+}
+
 /** Whether a lock file (as read: `raw`) was left by an owner that is gone: the process it names is
- *  not alive, or it names none and is older than LINEAGE_LOCK_STALE_MS. A live owner's never is. */
+ *  not alive, or the live process with that pid started after the lock was taken (the pid was
+ *  reused), or it names none and is older than LINEAGE_LOCK_STALE_MS. A live owner's never is. When
+ *  a start time cannot be read, liveness alone decides. */
 function left(raw: string, path: string): boolean {
   const owner = ownerOf(raw)
   // This process never holds a lock between calls, so its own pid names one left behind.
-  if (owner) return owner.pid === process.pid || !alive(owner.pid)
+  if (owner) {
+    if (owner.pid === process.pid || !alive(owner.pid)) return true
+    const start = typeof owner.startedAt === "number" ? processStart(owner.pid) : undefined
+    return start !== undefined && start > owner.startedAt + START_TOLERANCE_MS
+  }
   try {
     return Date.now() - statSync(path).mtimeMs > LINEAGE_LOCK_STALE_MS
   } catch {

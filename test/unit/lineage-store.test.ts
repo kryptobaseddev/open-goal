@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
-import { LINEAGE_LOCK_STALE_MS, LineageStore, breakStale, lineagePath, applyLineage, lineageAtSight, lineageKey, lineageOf, sameLineage, withLineage } from "../../src/engine/lineage-store"
+import { LINEAGE_LOCK_STALE_MS, LineageStore, breakStale, lineagePath, processStart, applyLineage, lineageAtSight, lineageKey, lineageOf, sameLineage, withLineage } from "../../src/engine/lineage-store"
 import { initialRun, type Handoff, type RunState } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
 import { shellWriteTargets, targetPaths } from "../../src/engine/write-guard"
@@ -234,7 +234,7 @@ process.stdout.write(JSON.stringify({ kept, overlap }))
     const lock = `${file}.lock`
     deadLock(file)
     const old = (Date.now() - 2 * LINEAGE_LOCK_STALE_MS) / 1000
-    writeFileSync(`${lock}.break`, JSON.stringify({ pid: process.ppid, startedAt: 1, token: "breaker" })) // a live breaker is judging it now, however long it takes
+    writeFileSync(`${lock}.break`, JSON.stringify({ pid: process.ppid, startedAt: Date.now(), token: "breaker" })) // a live breaker is judging it now, however long it takes
     utimesSync(`${lock}.break`, old, old)
     breakStale(lock)
     breakStale(lock)
@@ -246,10 +246,45 @@ process.stdout.write(JSON.stringify({ kept, overlap }))
     expect(existsSync(lock)).toBe(false)
     expect(existsSync(`${lock}.break`)).toBe(false)
     // a live owner's lock is never broken, however old
-    writeFileSync(lock, JSON.stringify({ pid: process.ppid, startedAt: 1, token: "live" }))
+    writeFileSync(lock, JSON.stringify({ pid: process.ppid, startedAt: Date.now(), token: "live" }))
     utimesSync(lock, old, old)
     breakStale(lock)
     expect(existsSync(lock)).toBe(true)
+  })
+
+  test("T263 (review round 3): a lock or break whose pid now names a live process started after it was taken is left by a writer that is gone, and is broken", async () => {
+    const child = Bun.spawn(["sleep", "60"], { stdout: "ignore", stderr: "ignore" })
+    try {
+      const started = processStart(child.pid)
+      expect(typeof started).toBe("number") // read from ps
+      expect(Math.abs(started! - Date.now())).toBeLessThan(10000)
+      const file = join(temp("ocgoal-lineage-reuse-"), "goal-lineage.json")
+      const lock = `${file}.lock`
+      const named = (startedAt: number) => JSON.stringify({ pid: child.pid, startedAt, token: "t" })
+      // the child's pid, recorded before the child existed: a dead owner whose pid was reused
+      writeFileSync(lock, named(Date.now() - 60000))
+      breakStale(lock)
+      expect(existsSync(lock)).toBe(false)
+      // the same live pid, recorded after it started: its owner, never broken
+      writeFileSync(lock, named(Date.now()))
+      breakStale(lock)
+      expect(existsSync(lock)).toBe(true)
+      // a break left by that dead owner is cleared, and the lock behind it, broken
+      writeFileSync(lock, named(Date.now() - 60000))
+      writeFileSync(`${lock}.break`, named(Date.now() - 60000))
+      breakStale(lock)
+      expect(existsSync(`${lock}.break`)).toBe(false)
+      breakStale(lock)
+      expect(existsSync(lock)).toBe(false)
+      // and a writer takes the lock at once instead of waiting it out
+      writeFileSync(lock, named(Date.now() - 60000))
+      const begun = Date.now()
+      expect(new LineageStore(file, () => {}).witness("/p", seen())).toBe(true)
+      expect(Date.now() - begun).toBeLessThan(LINEAGE_LOCK_STALE_MS)
+    } finally {
+      child.kill()
+      await child.exited
+    }
   })
 
   test("T263 (review round 2): a live writer paused past the stale timeout keeps its lock; the other waits, and both entries are kept", async () => {
