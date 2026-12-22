@@ -28,7 +28,7 @@ import type { TailKind } from "../contract/render"
 import { missingCapabilities, unsupportedCapability } from "./capabilities"
 import { budgetUse, setStatus, TERMINAL as TERMINAL_STATUSES, type RunState } from "./state"
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
-import { recordTurn } from "./tick-record"
+import { type RecordInputs, recordTurn } from "./tick-record"
 import { tickAdapter, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
 import { resolveStoreRoots } from "./store-root"
 import { announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "./store"
@@ -63,6 +63,8 @@ export type TickDeps = {
   /** The dispatcher's environment. Defaults to the real one. */
   env?: Record<string, string | undefined>
   readTranscript?: (path: string) => string | undefined
+  /** T270: the incremental transcript reader; see RecordInputs. */
+  readTranscriptFrom?: RecordInputs["readTranscriptFrom"]
   limits?: LoopLimits
   cooldownMs?: number
   now?: number
@@ -334,7 +336,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   }
 
   // ── 1. RECORD the turn, through OCG's own store, in the adapter's own shape.
-  const record = recordTurn(live, contract, { fingerprint: deps.fingerprint ?? (() => undefined), ...(deps.payload ? { payload: deps.payload } : {}), ...(deps.readTranscript ? { readTranscript: deps.readTranscript } : {}), now })
+  const record = recordTurn(live, contract, { fingerprint: deps.fingerprint ?? (() => undefined), ...(deps.payload ? { payload: deps.payload } : {}), ...(deps.readTranscript ? { readTranscript: deps.readTranscript } : {}), ...(deps.readTranscriptFrom ? { readTranscriptFrom: deps.readTranscriptFrom } : {}), now })
   // ── 1a. DECLARE the harness that produced this run, once. CLEO's dispatcher
   // names it (`CLEO_HOOK_PROVIDER`); absent or unrecognised is `unknown`, never a
   // guess from the payload. A run already carries its producer, so it is never

@@ -1,8 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { recordTurn } from "../../src/engine/tick-record"
+import { readTranscriptFrom, recordTurn } from "../../src/engine/tick-record"
 import { tick, type TickStore } from "../../src/engine/tick"
 import { initialRun, type RunState } from "../../src/engine/state"
 import { parseContract } from "../../src/contract/parse"
@@ -237,5 +237,124 @@ describe("the recording against an absent or unreadable store (v0.7.0)", () => {
       }),
     })
     expect(writes).toEqual([]) // no fabricated state, no half-write
+  })
+})
+
+// ── T270: the tick parses only the bytes appended since the run's cursor, and
+// its totals always equal a full parse of the file as it is now.
+
+describe("incremental transcript reading (T270)", () => {
+  const tdir = mkdtempSync(join(tmpdir(), "ocg-transcript-"))
+  dirs.push(tdir)
+  let n = 0
+  const fresh = () => join(tdir, `t${n++}.jsonl`)
+  const payloadFor = (path: string) => JSON.stringify({ transcript_path: path })
+
+  // A seeded generator, so a failing split is reproducible.
+  const rng = (seed: number) => () => {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return seed / 2147483648
+  }
+  const lineKinds = [
+    () => JSON.stringify(userMsg),
+    () => JSON.stringify(toolUse("shell")),
+    () => JSON.stringify(toolUse("goal_progress")),
+    () => JSON.stringify({ role: "user", content: [{ type: "tool", name: "écrire ✓ 日本" }] }),
+    () => "{not json",
+    () => "",
+    () => JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "multi-byte ✓ 日本語 🚀" }] } }),
+  ]
+  const body = (r: () => number, lines: number) => Array.from({ length: lines }, () => lineKinds[Math.floor(r() * lineKinds.length)]!()).join("\n")
+
+  const full = (path: string) => recordTurn(state(), contract, { fingerprint: () => "fp", payload: payloadFor(path), readTranscript: (p) => readFileSync(p, "utf8") }).mined
+  /** The incremental reader, recording what offset each read started at and how many bytes it returned. */
+  const spy = () => {
+    const reads: Array<{ offset: number; bytes: number }> = []
+    const read = (p: string, offset: number) => {
+      const got = readTranscriptFrom(p, offset)
+      reads.push({ offset, bytes: got?.bytes.length ?? -1 })
+      return got
+    }
+    return { reads, read }
+  }
+  const tickOn = (s: RunState, path: string, read: (p: string, o: number) => ReturnType<typeof readTranscriptFrom>) =>
+    recordTurn(s, contract, { fingerprint: () => "fp", payload: payloadFor(path), readTranscriptFrom: read }).mined
+
+  test("random append splits (byte-level, mid-line and mid-character) match a full parse at every tick and read only new bytes", () => {
+    for (let seed = 1; seed <= 40; seed++) {
+      const r = rng(seed)
+      const bytes = Buffer.from(body(r, 5 + Math.floor(r() * 60)) + (r() < 0.5 ? "\n" : ""))
+      const path = fresh()
+      writeFileSync(path, "")
+      const s = state()
+      const { reads, read } = spy()
+      let at = 0
+      while (at < bytes.length) {
+        const next = Math.min(bytes.length, at + 1 + Math.floor(r() * 400))
+        appendFileSync(path, bytes.subarray(at, next))
+        at = next
+        const before = s.transcript?.offset ?? 0
+        const mined = tickOn(s, path, read)
+        expect(mined).toEqual(full(path)!)
+        // one read, from the stored offset: nothing before it is re-read
+        expect(reads.at(-1)!.offset).toBe(before)
+        expect(reads.at(-1)!.bytes).toBe(at - before)
+        // the cursor stops at a line end
+        expect(s.transcript!.offset === 0 || bytes[s.transcript!.offset - 1] === 10).toBe(true)
+      }
+      expect(reads.length).toBeGreaterThan(0)
+    }
+  })
+
+  test("a TRUNCATED transcript (size below the offset) falls back to a full read", () => {
+    const path = fresh()
+    writeFileSync(path, `${transcript([userMsg, toolUse("shell"), toolUse("goal_progress"), toolUse("write")])}\n`)
+    const s = state()
+    const { reads, read } = spy()
+    tickOn(s, path, read)
+    truncateSync(path, 10) // same inode, shorter than the cursor
+    appendFileSync(path, `\n${transcript([toolUse("shell")])}\n`)
+    expect(readFileSync(path).length).toBeLessThan(s.transcript!.offset)
+    const mined = tickOn(s, path, read)
+    expect(mined).toEqual(full(path)!)
+    expect(mined).toMatchObject({ toolCalls: 1, ownerMessages: 0, progressCall: false })
+    expect(reads.at(-1)!.offset).toBe(0)
+  })
+
+  test("a ROTATED transcript (another inode, even a longer one) falls back to a full read", () => {
+    const path = fresh()
+    writeFileSync(path, `${transcript([toolUse("goal_progress")])}\n`)
+    const s = state()
+    const { reads, read } = spy()
+    tickOn(s, path, read)
+    const next = fresh()
+    writeFileSync(next, `${transcript([userMsg, toolUse("shell"), toolUse("shell"), toolUse("write")])}\n`)
+    renameSync(next, path)
+    const mined = tickOn(s, path, read)
+    expect(mined).toEqual(full(path)!)
+    expect(mined).toMatchObject({ toolCalls: 3, ownerMessages: 1, progressCall: false })
+    expect(reads.at(-1)!.offset).toBe(0)
+  })
+
+  test("an OLD run (no cursor), a cursor missing its totals, or one for another transcript reads from the start", () => {
+    const path = fresh()
+    writeFileSync(path, `${transcript([userMsg, toolUse("goal_progress")])}\n`)
+    const want = full(path)!
+    for (const cursor of [undefined, { path, ino: 1, offset: 5 } as any, { path: "/elsewhere", ino: 1, offset: 5, toolCalls: 9, ownerMessages: 9, progressCall: false }]) {
+      const s = state(cursor ? { transcript: cursor } : {})
+      const { reads, read } = spy()
+      expect(tickOn(s, path, read)).toEqual(want)
+      expect(reads.map((x) => x.offset)).toEqual([0])
+      expect(s.transcript).toMatchObject({ path, offset: readFileSync(path).length, toolCalls: 1, ownerMessages: 1, progressCall: true })
+    }
+  })
+
+  test("an unreadable transcript is stated and leaves the cursor as it was", () => {
+    const cursor = { path: "/gone", ino: 1, offset: 5, toolCalls: 1, ownerMessages: 1, progressCall: false }
+    const s = state({ transcript: cursor })
+    const record = recordTurn(s, contract, { fingerprint: () => "fp", payload: payloadFor("/gone"), readTranscriptFrom })
+    expect(record.mined).toBeUndefined()
+    expect(record.couldNotSee.join(" ")).toContain("/gone")
+    expect(s.transcript).toEqual(cursor)
   })
 })

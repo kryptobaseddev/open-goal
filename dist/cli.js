@@ -9665,6 +9665,77 @@ function continuationTail(action) {
 }
 
 // src/engine/tick-record.ts
+import { closeSync as closeSync3, fstatSync, openSync as openSync3, readSync } from "node:fs";
+function readTranscriptFrom(path, offset) {
+  let fd;
+  try {
+    fd = openSync3(path, "r");
+    const { size, ino } = fstatSync(fd);
+    const bytes = new Uint8Array(Math.max(0, size - offset));
+    let got = 0;
+    while (got < bytes.length) {
+      const n = readSync(fd, bytes, got, bytes.length - got, offset + got);
+      if (n === 0)
+        break;
+      got += n;
+    }
+    return { bytes: bytes.subarray(0, got), size, ino };
+  } catch {
+    return;
+  } finally {
+    if (fd !== undefined)
+      closeSync3(fd);
+  }
+}
+function countLines(text, totals) {
+  for (const line of text.split(`
+`)) {
+    const trimmed = line.trim();
+    if (!trimmed)
+      continue;
+    let entry;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    const parts = Array.isArray(entry?.content) ? entry.content : Array.isArray(entry?.message?.content) ? entry.message.content : [];
+    if (String(entry?.type ?? entry?.role ?? entry?.message?.role ?? "") === "user")
+      totals.ownerMessages += 1;
+    for (const part of parts) {
+      if (part?.type !== "tool_use" && part?.type !== "tool")
+        continue;
+      totals.toolCalls += 1;
+      if (PROGRESS_TOOLS.test(String(part?.name ?? "")))
+        totals.progressCall = true;
+    }
+  }
+}
+var decoder = new TextDecoder;
+function usableCursor(cursor, path) {
+  if (!cursor || cursor.path !== path)
+    return;
+  const ok = Number.isSafeInteger(cursor.offset) && cursor.offset >= 0 && Number.isFinite(cursor.ino) && Number.isSafeInteger(cursor.toolCalls) && Number.isSafeInteger(cursor.ownerMessages) && typeof cursor.progressCall === "boolean";
+  return ok ? cursor : undefined;
+}
+function minedIncrementally(state, path, read) {
+  const cursor = usableCursor(state.transcript, path);
+  let from = cursor?.offset ?? 0;
+  let got = read(path, from);
+  if (got && from > 0 && (got.ino !== cursor.ino || got.size < from)) {
+    from = 0;
+    got = read(path, 0);
+  }
+  if (!got)
+    return;
+  const totals = from > 0 ? { toolCalls: cursor.toolCalls, ownerMessages: cursor.ownerMessages, progressCall: cursor.progressCall } : { toolCalls: 0, ownerMessages: 0, progressCall: false };
+  const complete = got.bytes.lastIndexOf(10) + 1;
+  countLines(decoder.decode(got.bytes.subarray(0, complete)), totals);
+  state.transcript = { path, ino: got.ino, offset: from + complete, ...totals };
+  if (complete < got.bytes.length)
+    countLines(decoder.decode(got.bytes.subarray(complete)), totals);
+  return totals;
+}
 var PROGRESS_TOOLS = /goal_progress|progress|goal-status/i;
 function recordTurn(state, _contract, inputs) {
   const couldNotSee = [];
@@ -9693,42 +9764,28 @@ function recordTurn(state, _contract, inputs) {
     }
     if (!transcriptPath) {
       couldNotSee.push("the agent's tool calls and progress call (the Stop payload named no transcript)");
-    } else if (!inputs.readTranscript) {
+    } else if (!inputs.readTranscript && !inputs.readTranscriptFrom) {
       couldNotSee.push("the transcript (this build cannot read one)");
     } else {
-      let text;
+      let totals;
       try {
-        text = inputs.readTranscript(transcriptPath);
-      } catch {
-        text = undefined;
-      }
-      if (text === undefined) {
-        couldNotSee.push(`the transcript at ${transcriptPath} (absent or unreadable)`);
-      } else {
-        let toolCalls = 0;
-        let ownerMessages = 0;
-        for (const line of text.split(`
-`)) {
-          const trimmed = line.trim();
-          if (!trimmed)
-            continue;
-          let entry;
-          try {
-            entry = JSON.parse(trimmed);
-          } catch {
-            continue;
-          }
-          const parts = Array.isArray(entry?.content) ? entry.content : Array.isArray(entry?.message?.content) ? entry.message.content : [];
-          if (String(entry?.type ?? entry?.role ?? entry?.message?.role ?? "") === "user")
-            ownerMessages += 1;
-          for (const part of parts) {
-            if (part?.type !== "tool_use" && part?.type !== "tool")
-              continue;
-            toolCalls += 1;
-            if (PROGRESS_TOOLS.test(String(part?.name ?? "")))
-              progressCall = true;
+        if (inputs.readTranscriptFrom)
+          totals = minedIncrementally(state, transcriptPath, inputs.readTranscriptFrom);
+        else {
+          const text = inputs.readTranscript(transcriptPath);
+          if (text !== undefined) {
+            totals = { toolCalls: 0, ownerMessages: 0, progressCall: false };
+            countLines(text, totals);
           }
         }
+      } catch {
+        totals = undefined;
+      }
+      if (totals === undefined) {
+        couldNotSee.push(`the transcript at ${transcriptPath} (absent or unreadable)`);
+      } else {
+        const { toolCalls, ownerMessages } = totals;
+        progressCall = totals.progressCall;
         mined = { transcriptPath, toolCalls, ownerMessages, progressCall };
         if (toolCalls === 0 && ownerMessages === 0)
           couldNotSee.push("any content in the transcript (it parsed but held no tool calls or messages)");
@@ -9947,7 +10004,7 @@ async function tick(deps) {
   }
   const record = recordTurn(live, contract, { fingerprint: deps.fingerprint ?? (() => {
     return;
-  }), ...deps.payload ? { payload: deps.payload } : {}, ...deps.readTranscript ? { readTranscript: deps.readTranscript } : {}, now });
+  }), ...deps.payload ? { payload: deps.payload } : {}, ...deps.readTranscript ? { readTranscript: deps.readTranscript } : {}, ...deps.readTranscriptFrom ? { readTranscriptFrom: deps.readTranscriptFrom } : {}, now });
   const recorded = [];
   if (!live.harness) {
     live.harness = identity;
@@ -11517,13 +11574,7 @@ var result = await tick({
   payload,
   deadlineAt: tickDeadlineAt(process.env),
   recentEvents: (slug, n) => store.recent(slug, n),
-  readTranscript: (path) => {
-    try {
-      return readFileSync12(path, "utf8");
-    } catch {
-      return;
-    }
-  },
+  readTranscriptFrom,
   verify: (state, contract, contractText, budget) => verifyClaim(contract, state, { root, contractText, shell: boundedShell(runShell, budget.remainingMs) })
 }).catch((error) => {
   console.error(`ocg tick: failed (${error instanceof Error ? error.message : String(error)}); holding the session`);

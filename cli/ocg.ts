@@ -31,6 +31,7 @@ import { cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
 import { fingerprint } from "../src/util/git"
 import { Store } from "../src/engine/store"
 import { tick, tickDeadlineAt } from "../src/engine/tick"
+import { readTranscriptFrom } from "../src/engine/tick-record"
 import { verifyClaim } from "../src/verify/pipeline"
 import { boundedShell, runShell } from "../src/util/shell"
 import { executeStoreMigration, planStoreMigration } from "../src/engine/store-migration"
@@ -262,13 +263,8 @@ const result = await tick({
   deadlineAt: tickDeadlineAt(process.env),
   // T212: lets the tick tell a verification an earlier tick left dead from one still running elsewhere.
   recentEvents: (slug, n) => store.recent(slug, n),
-  readTranscript: (path: string) => {
-    try {
-      return readFileSync(path, "utf8")
-    } catch {
-      return undefined
-    }
-  },
+  // T270: only the bytes appended since the run's stored cursor are parsed.
+  readTranscriptFrom,
   // Host checks only: a contract that asks for the independent verifier child is
   // the adapter's mechanism, and the tick does not claim to run one.
   // T212: each check gets only the time this tick has left before the dispatcher kills it.
