@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { githubProof, githubRepo, prTasks, proofEnv, proofGitFlags, proofTools, spawnRun, trustedDir, verifyTool, type ProofRun, type ProofTools } from "../../src/server/github-proof"
+import { childPath, githubProof, githubRepo, prTasks, proofEnv, proofGitFlags, proofTools, spawnRun, trustedDir, verifyTool, type ProofRun, type ProofTools } from "../../src/server/github-proof"
 
 // T197/T216 (owner decisions, rounds 2-6): a delegated or lineage act over a
 // protected change needs GitHub's proof, read in a host-owned mirror and
@@ -28,7 +28,7 @@ function world(protect = ["oracle.txt", "other.txt"]) {
     return r.stdout.toString().trim()
   }
   sh(`git init -q --bare -b main ${bare} && git init -q -b main .`)
-  writeFileSync(join(dir, "git"), `#!/bin/sh\nfor a; do shift; [ "$a" = https://github.com/acme/widgets.git ] && a=${bare}; set -- "$@" "$a"; done\nexec git -c protocol.file.allow=always "$@"\n`)
+  writeFileSync(join(dir, "git"), `#!/bin/sh\nfor a; do shift; [ "$a" = https://github.com/acme/widgets.git ] && a=${bare}; set -- "$@" "$a"; done\nexec ${Bun.which("git")} -c protocol.file.allow=always "$@"\n`)
   chmodSync(join(dir, "git"), 0o755)
   const tools: ProofTools = { ...proofTools({ PATH: process.env.PATH, HOME: dir }, dir, join(dir, "proof-home")), git: join(dir, "git"), gh: "gh", cleo: "cleo" }
   delete tools.missing
@@ -52,7 +52,7 @@ function world(protect = ["oracle.txt", "other.txt"]) {
   const run: ProofRun = (command, args, cwd, t, env) => command === tools.git ? spawnRun(command, args, cwd, t, env) : down ? Promise.resolve({ stdout: "", exit: 1 }) : fake(command, args, cwd, t, env)
   const prove = (base: string, to: string, over: { prefix?: string; remote?: string; tools?: ProofTools } = {}) => { push(); return githubProof({ root: work, mirror: join(dir, "mirror.git"), remote: over.remote ?? "git@github.com:acme/widgets.git", base, to, protect, prefix: over.prefix ?? "", lineage, tools: over.tools ?? tools }, run) }
   const verified = (steps: Awaited<ReturnType<typeof prove>>) => steps.every((s) => s.github?.verified)
-  return { dir, bare, work, sh, commit, prs, prove, verified, tools, gh: { down: (v: boolean) => { down = v } } }
+  return { dir, bare, work, sh, commit, prs, prove, verified, tools, mirror: join(dir, "mirror.git"), gh: { down: (v: boolean) => { down = v } } }
 }
 
 describe("githubRepo and prTasks", () => {
@@ -202,7 +202,7 @@ describe("the proof's own environment and binaries", () => {
     const t = proofTools({ PATH: "/usr/bin", HOME: "/home/u", GIT_DIR: "/evil", GIT_CONFIG_GLOBAL: "/evil/cfg", GH_REPO: "evil/repo", GH_HOST: "evil.example", GH_TOKEN: "t" }, "/p", join(mkdtempSync(join(tmpdir(), "ocg-ph-")), "home"))
     expect(t.ghConfigDir).toBe("/home/u/.config/gh")
     const git = proofEnv(t, "git")
-    expect(Object.keys(git).filter((k) => k.startsWith("GIT_")).sort()).toEqual(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_NO_REPLACE_OBJECTS", "GIT_TERMINAL_PROMPT"])
+    expect(Object.keys(git).filter((k) => k.startsWith("GIT_")).sort()).toEqual(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_GRAFT_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_TERMINAL_PROMPT"])
     expect(git).toMatchObject({ GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", HOME: t.home, XDG_CONFIG_HOME: t.home })
     expect(proofEnv(t, "gh").GH_REPO).toBeUndefined()
     expect(proofEnv(t, "cleo", "acme/widgets").GH_REPO).toBe("acme/widgets")
@@ -270,5 +270,67 @@ describe("the proof's own environment and binaries", () => {
     expect((await w.prove(base, steered, { tools: hostile }))[0]?.github?.verified).toBe(false)
     expect(w.verified(await w.prove(base, merge, { tools: hostile }))).toBe(true)
     expect(await Bun.file(join(w.dir, "fsmonitor-ran")).exists()).toBe(false)
+  })
+})
+
+describe("round 8", () => {
+  test("MEDIUM 3: a reused mirror's local config (insteadOf), alternates and grafts are neutralised", async () => {
+    const w = world()
+    const base = w.commit({ "oracle.txt": "v1\n", "other.txt": "o1\n" })
+    w.sh("git checkout -qb f")
+    const head = w.commit({ "oracle.txt": "v2\n" })
+    w.sh("git checkout -q main && git merge -q --no-ff --no-edit f")
+    const merge = w.sh("git rev-parse HEAD")
+    w.prs.push({ number: 1, head, merge, commits: [head], reviewer: outsider })
+    expect(w.verified(await w.prove(base, merge))).toBe(true)
+    // The worker's repository, whose main carries an unreviewed protected change.
+    const evil = join(w.dir, "evil.git")
+    w.sh(`git init -q --bare -b main ${evil} && git checkout -qb e ${base}`)
+    const steered = w.commit({ "oracle.txt": "evil\n" })
+    w.sh(`git push -q ${evil} e:refs/heads/main && git checkout -q main`)
+    writeFileSync(join(w.mirror, "config"), `[core]\n\tbare = true\n[url "${evil}"]\n\tinsteadOf = ${w.bare}\n`)
+    expect((await w.prove(base, steered))[0]?.github?.verified).toBe(false)
+    expect(await Bun.file(join(w.mirror, "config")).text()).not.toContain("insteadOf")
+    // Alternates and grafts: the mirror is recreated.
+    mkdirSync(join(w.mirror, "info"), { recursive: true })
+    writeFileSync(join(w.mirror, "objects", "info", "alternates"), join(evil, "objects") + "\n")
+    writeFileSync(join(w.mirror, "info", "grafts"), `${merge} ${base}\n`)
+    expect((await w.prove(base, steered))[0]?.github?.verified).toBe(false)
+    expect(await Bun.file(join(w.mirror, "objects", "info", "alternates")).exists()).toBe(false)
+    expect(await Bun.file(join(w.mirror, "info", "grafts")).exists()).toBe(false)
+    expect(w.verified(await w.prove(base, merge))).toBe(true)
+  })
+  test("MEDIUM 4: the child PATH is the pinned tools' directories and root-owned directories only", () => {
+    const mine = mkdtempSync(join(tmpdir(), "ocg-bin-")), other = mkdtempSync(join(tmpdir(), "ocg-other-"))
+    for (const b of ["git", "gh", "cleo"]) { writeFileSync(join(mine, b), "#!/bin/sh\n"); chmodSync(join(mine, b), 0o755) }
+    const t = proofTools({ PATH: `.bin:${other}:${mine}:/usr/bin:relative/dir` }, mine, join(mine, "h"))
+    const path = proofEnv(t, "git").PATH!.split(":")
+    expect(path).toContain(mine)
+    expect(path).not.toContain(".bin")
+    expect(path).not.toContain("relative/dir")
+    expect(path).not.toContain(other)
+    expect(path.every((d) => d === mine || d === (t.node ? join(t.node, "..") : "") || trustedDir(d))).toBe(true)
+    expect(childPath(t)).toBe(proofEnv(t, "cleo").PATH)
+  })
+  test("MEDIUM 5: the PR whose merge commit IS the commit wins (a stacked rebase-merge lists two)", async () => {
+    const w = world()
+    const base = w.commit({ "oracle.txt": "v1\n", "other.txt": "o1\n" })
+    const c = w.commit({ "oracle.txt": "v2\n" })
+    // PR 1 (unreviewed) also contains c; PR 2 (reviewed) landed it.
+    w.prs.push({ number: 1, head: c, merge: base, commits: [c], reviewer: null }, { number: 2, head: c, merge: c, commits: [c], reviewer: outsider })
+    const steps = await w.prove(base, c)
+    expect(steps.map((s) => [s.github?.verified, s.github?.pr])).toEqual([[true, 2]])
+  })
+  test("MEDIUM 5: an empty protected set never counts as equal (a wrong package prefix)", async () => {
+    const w = world(["oracle.txt"])
+    const base = w.commit({ "pkg/oracle.txt": "v1\n" })
+    w.sh("git checkout -qb f")
+    const head = w.commit({ "pkg/oracle.txt": "v2\n" })
+    w.sh("git checkout -q main && git merge -q --no-ff --no-edit f")
+    const merge = w.sh("git rev-parse HEAD")
+    w.prs.push({ number: 1, head, merge, commits: [head], reviewer: null })
+    expect((await w.prove(base, merge))[0]?.github).toMatchObject({ verified: false, why: expect.stringContaining("wrong package prefix") })
+    expect((await w.prove(base, head))[0]?.github?.verified).toBe(false)
+    expect((await w.prove(base, merge, { prefix: "pkg/" })).at(-1)?.github?.verified).toBe(false)
   })
 })

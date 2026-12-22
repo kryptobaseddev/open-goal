@@ -8,8 +8,10 @@
 // workdir. Every target is canonicalised (~, $HOME, $XDG_DATA_HOME expanded
 // from the host's own environment pinned at start; resolved against the cwd;
 // realpath of the target or of its nearest existing ancestor, so a symlink,
-// /var vs /private/var and ".." all collapse; case-folded on a
-// case-insensitive volume). A target that cannot be resolved statically
+// /var vs /private/var and ".." all collapse; case-folded per path component
+// where that directory ignores case). A write, move or remove whose target
+// is an ANCESTOR of the store is refused too (round 8: ln -s, mv or rm of a
+// parent reaches it); a cd, workdir or VAR= value only when it is in the store. A target that cannot be resolved statically
 // (command substitution, another variable, a glob, eval, an inline
 // interpreter write) is refused when the command's words name a guarded
 // spelling.
@@ -19,8 +21,23 @@ import { targetPaths } from "../engine/write-guard"
 
 export type GuardEnv = { HOME?: string; XDG_DATA_HOME?: string }
 
-/** The real path of `p`, or of its nearest existing ancestor joined with the rest. */
+/** The real path of `p`, or of its nearest existing ancestor joined with the
+ *  rest. ".." is resolved physically, as the kernel does (round 8): link/..
+ *  is the parent of the link's target, not the directory holding the link. */
 export function realOrParent(p: string): string {
+  let at = "/"
+  const parts = (isAbsolute(p) ? p : resolve(p)).split("/").filter((s) => s && s !== ".")
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!
+    if (part === "..") { at = dirname(at); continue }
+    const next = join(at, part)
+    try { at = realpathSync.native(next) } catch { return lexical(join(next, ...parts.slice(i + 1))) }
+  }
+  return at
+}
+
+/** The nearest existing ancestor's real path joined with the rest (lexical ".."). */
+function lexical(p: string): string {
   const rest: string[] = []
   let cur = resolve(p)
   for (;;) {
@@ -71,9 +88,10 @@ export function shellWords(command: string): string[] | undefined {
     }
     if (c === "\\") { cur += command[i + 1] ?? ""; i += 2; continue }
     if (/\s/.test(c)) { if (c === "\n") { push(); out.push(";") } else push(); i++; continue }
-    const op = /^(?:&&|\|\||;;|[0-9]*>>|[0-9]*>\||&>>|&>|[0-9]*>&?|<<<|<<|<|\||;|&|\(|\))/.exec(command.slice(i))
+    // Every redirection form (round 8): &>>, &>, N>>, N>|, N<>, N>&, N<&, N>, <<<, <<, <.
+    const op = /^(?:&&|\|\||;;|&>>|&>|[0-9]*>>|[0-9]*>\||[0-9]*<>|[0-9]*>&|[0-9]*<&|[0-9]*>|<<<|<<|<|\||;|&|\(|\))/.exec(command.slice(i))
     if (op && (op[0].length > 1 || !/[0-9]/.test(c) || !cur)) {
-      if (/^[0-9]+$/.test(cur) && /^>/.test(op[0])) cur = ""
+      if (/^[0-9]+$/.test(cur) && /^[<>]/.test(op[0])) cur = ""
       push(); out.push(op[0].replace(/^[0-9]+/, "")); i += op[0].length; continue
     }
     cur += c; i++
@@ -92,7 +110,10 @@ const KEYWORDS = new Set(["do", "then", "else", "elif", "if", "while", "until", 
 const PREFIXES = new Set(["sudo", "env", "command", "nohup", "exec", "time", "builtin", "nice", "stdbuf", "timeout"])
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/
 
-export type ShellTargets = { targets: string[]; unresolved: string[] }
+/** `targets`: paths a command writes, moves or removes (refused when the
+ *  store is in them, they are in it, or they are it); `points`: paths it
+ *  only points at (cd, workdir, VAR= values), refused when in the store. */
+export type ShellTargets = { targets: string[]; unresolved: string[]; points?: string[] }
 
 /** The paths a shell command may write or point a tool at, resolved against
  *  `cwd`: every redirection target, every environment assignment's value,
@@ -100,7 +121,7 @@ export type ShellTargets = { targets: string[]; unresolved: string[] }
  *  of `--opt=value`, `of=value` and `-oVALUE`). `unresolved` holds the ones
  *  that cannot be resolved statically. */
 export function shellTargets(command: string, cwd: string, env: GuardEnv, depth = 0, reaches?: (dir: string) => string | undefined): ShellTargets {
-  const result: ShellTargets = { targets: [], unresolved: [] }
+  const result: ShellTargets = { targets: [], unresolved: [], points: [] }
   const words = shellWords(command)
   if (!words) return { ...result, unresolved: [command] }
   // An assignment to HOME or XDG_DATA_HOME makes their later expansion untrusted.
@@ -112,7 +133,7 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
     if (!glob) {
       const expanded = expandStatic(word, env, trustEnv)
       if (expanded === undefined || (!isAbsolute(expanded) && !base)) return undefined
-      return resolve(base ?? "/", expanded)
+      return isAbsolute(expanded) ? expanded : `${base}/${expanded}`
     }
     // A glob or bracket (round 6): only its literal directory decides. It is a
     // target only when that directory can reach the store (the store is in it,
@@ -123,7 +144,7 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
     if (expanded === undefined || (!isAbsolute(expanded) && !base)) return undefined
     return reaches!(resolve(base ?? "/", expanded)) ?? null
   }
-  const add = (word: string) => {
+  const add = (word: string, write = true) => {
     const candidates = [word]
     const eq = word.indexOf("=")
     if (eq > 0) candidates.push(word.slice(eq + 1))
@@ -131,25 +152,25 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
     for (const c of candidates) {
       const r = one(c)
       if (r === undefined) { result.unresolved.push(word); return }
-      if (r) result.targets.push(r)
+      if (r) (write ? result.targets : result.points!).push(r)
     }
   }
   let cmd: string[] = []
   const flush = () => {
     let w = cmd
     cmd = []
-    const assign = () => { while (w.length && (KEYWORDS.has(w[0]!) || ASSIGNMENT.test(w[0]!))) { if (ASSIGNMENT.test(w[0]!)) add(w[0]!); w = w.slice(1) } }
+    const assign = () => { while (w.length && (KEYWORDS.has(w[0]!) || ASSIGNMENT.test(w[0]!))) { if (ASSIGNMENT.test(w[0]!)) add(w[0]!, false); w = w.slice(1) } }
     assign()
     while (w.length && PREFIXES.has(w[0]!)) {
       w = w.slice(1)
-      while (w.length && (w[0]!.startsWith("-") || ASSIGNMENT.test(w[0]!) || /^[0-9]+[smhd]?$/.test(w[0]!))) { if (ASSIGNMENT.test(w[0]!)) add(w[0]!); w = w.slice(1) }
+      while (w.length && (w[0]!.startsWith("-") || ASSIGNMENT.test(w[0]!) || /^[0-9]+[smhd]?$/.test(w[0]!))) { if (ASSIGNMENT.test(w[0]!)) add(w[0]!, false); w = w.slice(1) }
     }
     const name = (w[0] ?? "").split("/").pop() ?? ""
     const args = w.slice(1)
     if (!name) return
     if (name === "cd" || name === "pushd" || name === "popd") {
       const dir = args.find((a) => !a.startsWith("-"))
-      if (dir !== undefined) add(dir)
+      if (dir !== undefined) add(dir, false)
       const expanded = dir === undefined ? env.HOME : expandStatic(dir, env, trustEnv)
       base = expanded !== undefined && base ? resolve(base, expanded) : expanded !== undefined && isAbsolute(expanded) ? expanded : undefined
       if (name === "popd") base = undefined
@@ -159,8 +180,8 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
       const i = args.indexOf("-c")
       if (i >= 0 && args[i + 1] !== undefined && depth < 3) {
         const inner = shellTargets(args[i + 1]!, base ?? cwd, env, depth + 1, reaches)
-        if (!base) result.unresolved.push(...inner.targets)
-        else result.targets.push(...inner.targets)
+        if (!base) result.unresolved.push(...inner.targets, ...inner.points!)
+        else { result.targets.push(...inner.targets); result.points!.push(...inner.points!) }
         result.unresolved.push(...inner.unresolved)
       } else if (args.some((a) => !a.startsWith("-"))) result.unresolved.push(`${name} ${args.join(" ")}`)
       return
@@ -173,13 +194,14 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
   for (let i = 0; i < words.length; i++) {
     const w = words[i]!
     if (SEPARATORS.has(w)) { flush(); continue }
-    if (/^(?:>>|>\||>|&>|&>>)$/.test(w)) { const t = words[i + 1]; if (t !== undefined && !SEPARATORS.has(t)) { add(t); i++ }; continue }
-    if (w === ">&" || w === "<" || w === "<<" || w === "<<<") { i++; continue }
+    // A writing redirection's target (a duplicated fd number or "-" is not a path).
+    if (/^(?:>>|>\||>|&>|&>>|<>|>&|<&)$/.test(w)) { const t = words[i + 1]; if (t !== undefined && !SEPARATORS.has(t)) { add(t, true); i++ }; continue }
+    if (w === "<" || w === "<<" || w === "<<<") { i++; continue }
     if (w.includes("$(") || w.includes("`")) {
       // A substitution can run anything; recurse on what can be read of it.
       const inner = /\$\((.*)\)/.exec(w)?.[1] ?? w.replace(/`/g, "")
       const nested = shellTargets(inner, base ?? cwd, env, depth + 1, reaches)
-      result.targets.push(...nested.targets); result.unresolved.push(...nested.unresolved)
+      result.targets.push(...nested.targets); result.points!.push(...nested.points!); result.unresolved.push(...nested.unresolved)
     }
     cmd.push(w)
   }
@@ -190,19 +212,38 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
 /** The host's own store, pinned at start; `check` refuses any tool write into it. */
 export class HostGuard {
   private dir: string
-  private fold: boolean
+  /** The store's path components, and for each whether its directory looks
+   *  names up ignoring case (round 8: per component, so a case-sensitive
+   *  mount under a case-insensitive one, or the reverse, is compared right). */
+  private parts: string[]
+  private folds: boolean[]
   private sensitive = /open-?goal|xdg|\.local\/share|delegation/i
-  constructor(readonly hostHome: string, readonly env: GuardEnv) {
+  constructor(readonly hostHome: string, readonly env: GuardEnv, exists: (p: string) => boolean = existsSync) {
     this.dir = realOrParent(hostHome)
-    this.fold = caseInsensitive(this.dir)
+    this.parts = this.dir.split("/").filter(Boolean)
+    this.folds = this.parts.map((name, i) => {
+      const swapped = swapCase(name)
+      return swapped !== name && exists(`/${[...this.parts.slice(0, i), swapped].join("/")}`)
+    })
   }
 
-  private norm(p: string) { return this.fold ? p.toLowerCase() : p }
-  /** Whether a path, as written relative to `cwd`, lands in the host store. */
-  covers(p: string, cwd: string): boolean {
-    const real = this.norm(realOrParent(resolve(cwd, p)))
-    const n = this.norm(this.dir)
-    return real === n || real.startsWith(`${n}/`)
+  /** Where a canonical path stands to the store: "in" (it or inside it), "above" (an ancestor of it), or undefined. */
+  private relation(real: string): "in" | "above" | undefined {
+    const p = real.split("/").filter(Boolean)
+    const n = Math.min(p.length, this.parts.length)
+    for (let i = 0; i < n; i++) {
+      const a = p[i]!, b = this.parts[i]!
+      if (this.folds[i] ? a.toLowerCase() !== b.toLowerCase() : a !== b) return undefined
+    }
+    return p.length >= this.parts.length ? "in" : "above"
+  }
+  /** Whether a path, as written relative to `cwd`, lands in the host store
+   *  (with `above`, also whether it is an ancestor of it: writing, moving or
+   *  removing a parent reaches the store). Resolved by realpath, a missing
+   *  tail through its nearest existing parent. */
+  covers(p: string, cwd: string, above = false): boolean {
+    const r = this.relation(realOrParent(isAbsolute(p) ? p : `${cwd}/${p}`))
+    return r === "in" || (above && r === "above")
   }
 
   /** The refusal for one tool call, or undefined. */
@@ -213,11 +254,8 @@ export class HostGuard {
       if (!command) return undefined
       const workdir = typeof input?.workdir === "string" ? resolve(cwd, input.workdir) : cwd
       if (this.covers(workdir, cwd)) return `${refuse} (the command would run inside it)`
-      const found = shellTargets(command, workdir, this.env, 0, (dir) => {
-        const real = this.norm(realOrParent(dir)), store = this.norm(this.dir)
-        return real === store || real.startsWith(`${store}/`) || store.startsWith(real === "/" ? "/" : `${real}/`) ? this.dir : undefined
-      })
-      if (found.targets.some((t) => this.covers(t, cwd))) return refuse
+      const found = shellTargets(command, workdir, this.env, 0, (dir) => this.relation(realOrParent(dir)) ? this.dir : undefined)
+      if (found.targets.some((t) => this.covers(t, cwd, true)) || found.points!.some((t) => this.covers(t, cwd))) return refuse
       // Read the words as the shell will (quotes and escapes gone), so a split
       // spelling like open''-goal still counts.
       if (found.unresolved.length && this.sensitive.test((shellWords(command) ?? [command]).join(" ")))
@@ -226,8 +264,8 @@ export class HostGuard {
     }
     // A tool path is literal (no shell expansion); a leading ~ is read as home too.
     for (const p of targetPaths(tool, input, [])) {
-      if (this.covers(p, cwd)) return refuse
-      if (/^~(?=\/|$)/.test(p) && this.env.HOME && this.covers(this.env.HOME + p.slice(1), cwd)) return refuse
+      if (this.covers(p, cwd, true)) return refuse
+      if (/^~(?=\/|$)/.test(p) && this.env.HOME && this.covers(this.env.HOME + p.slice(1), cwd, true)) return refuse
     }
     return undefined
   }

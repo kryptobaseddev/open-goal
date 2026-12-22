@@ -47,7 +47,7 @@ export class AttributionStore {
     try {
       const raw = JSON.parse(readFileSync(this.runFile(runId), "utf8"))
       if (typeof raw?.startCommit !== "string" || !raw.startCommit || typeof raw.attribution !== "object" || !Array.isArray(raw.openTurns)) return undefined
-      return { startCommit: raw.startCommit, attribution: raw.attribution, openTurns: raw.openTurns.filter((s: unknown) => typeof s === "string"), ...(typeof raw.remote === "string" && raw.remote ? { remote: raw.remote } : {}), ...(typeof raw.prefix === "string" && raw.prefix ? { prefix: raw.prefix } : {}) }
+      return { startCommit: raw.startCommit, attribution: raw.attribution, openTurns: raw.openTurns.filter((s: unknown) => typeof s === "string"), ...(typeof raw.remote === "string" && raw.remote ? { remote: raw.remote } : {}), ...(typeof raw.prefix === "string" ? { prefix: raw.prefix } : {}) }
     } catch {
       return undefined
     }

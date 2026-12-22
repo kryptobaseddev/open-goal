@@ -19,6 +19,34 @@ function setup() {
 const sh = (command: string) => ({ command })
 
 describe("HostGuard (T197 round 3)", () => {
+  test("HIGH 1 (round 8): every redirection form is a write target", () => {
+    const { data, project, guard } = setup()
+    const store = `${data}/opencode/open-goal/delegation`
+    for (const op of [">&", "&>", "&>>", "2>", "2>>", "1<>", "<>", ">|", "2>|", ">", ">>"])
+      for (const command of [`printf x ${op} ${store}/r.json`, `printf x ${op}${store}/r.json`])
+        expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+    for (const command of ["printf x 2>&1", "printf x >&2", "printf x 2>&-", "cat < in.txt", `cat < ${store}/r.json`])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+  })
+
+  test("HIGH 2 (round 8): a write, move or remove of an ancestor of the store is refused; pointing at one is not", () => {
+    const { root, data, project, guard } = setup()
+    for (const command of [`ln -s ${data}/opencode p && printf x > p/open-goal/x`, `ln -s ${data} p`, `mv ${data}/opencode /tmp/x`, `rm -rf ${data}`, `rm -rf ${root}`, "rm -rf link/..", `cp -r /tmp/x ${data}/opencode`])
+      expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+    expect(guard.check("write", { path: `${data}/opencode` }, project)).toContain("belongs to the goal host")
+    for (const command of [`cd ${data} && ls`, `ls ${data}`, "rm -rf node_modules", `mv a.txt ${root}/b.txt`])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+  })
+
+  test("LOW 6 (round 8): case folds per path component, from the components whose directory ignores case", () => {
+    // /Top ignores case; its sub-mount /Top/Data does not.
+    const exists = (p: string) => p === "/tOP"
+    const guard = new HostGuard("/Top/Data/store", {}, exists)
+    expect(!!guard.check("shell", sh("printf x > /TOP/Data/store/r.json"), "/")).toBe(true)
+    expect(guard.check("shell", sh("printf x > /Top/DATA/store/r.json"), "/")).toBeUndefined()
+    expect(!!guard.check("shell", sh("printf x > /Top/Data/store/r.json"), "/")).toBe(true)
+  })
+
   test("every spelling of the host store is refused; ordinary writes pass", () => {
     const { data, project, guard } = setup()
     const real = realpathSync(join(data, "opencode", "open-goal"))
@@ -66,7 +94,8 @@ describe("HostGuard (T197 round 3)", () => {
 
   test("shellTargets: redirections, every argument of a command that is not read-only, assignment values", () => {
     const t = shellTargets("printf a > x 2>&1 && cat r && dd of=z && GIT_DIR=/m git log", "/p", {})
-    expect(t.targets).toEqual(["/p/x", "/p/of=z", "/p/z", "/p/GIT_DIR=/m", "/m", "/p/log"])
+    expect(t.targets).toEqual(["/p/x", "/p/of=z", "/p/z", "/p/log"])
+    expect(t.points).toEqual(["/p/GIT_DIR=/m", "/m"])
     expect(t.unresolved).toEqual([])
   })
 

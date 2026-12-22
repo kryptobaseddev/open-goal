@@ -9908,7 +9908,9 @@ async function tick(deps) {
 import { existsSync as existsSync9, readFileSync as readFileSync9 } from "node:fs";
 
 // src/util/shell.ts
-import { spawn as spawn3 } from "node:child_process";
+import { spawn as spawn3, spawnSync as spawnSync2 } from "node:child_process";
+import { readdirSync as readdirSync4, readFileSync as readFileSync7 } from "node:fs";
+import { join as join8 } from "node:path";
 var LIMIT = 64 * 1024;
 var clip = (out) => out.length > LIMIT ? `${out.slice(0, LIMIT / 4)}
 …[truncated ${out.length - LIMIT / 2} chars]…

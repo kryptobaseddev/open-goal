@@ -63,7 +63,11 @@
 //      attributed to a lineage session. A lineage agent reviewing under an
 //      unrelated CLEO identity it never committed with is not recognised;
 //   3. accepted (above): the verdict half reads .cleo/, which a same-user
-//      worker can write. Detected and audited, not prevented.
+//      worker can write. Detected and audited, not prevented. In the same
+//      class (round 8): a pinned binary is hashed and then executed, so a
+//      same-user swap in the instant between the two is not caught (a
+//      hash-then-exec TOCTOU window); and only the cleo entry file is hashed,
+//      not the JavaScript it imports, nor node beyond its start-time pin.
 //
 // Pure on purpose; pinned by test/unit/delegation.test.ts.
 import { posix } from "node:path"

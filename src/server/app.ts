@@ -1429,7 +1429,7 @@ export class GoalApp {
       const state = initialRun(contract, { sessionID, runId: newRunId(), lock, commit: headCommit(exec), harness: this.adapter.identity({ version: this.packageVersion }) })
       // T197: the commit the run started from (only its ancestors predate the
       // run) and its origin, in host storage outside the worktree.
-      if (state.base.commit) { const remote = remoteUrl(exec), prefix = showPrefix(exec); this.attr.write(state.runId, { startCommit: state.base.commit, attribution: {}, openTurns: [], ...(remote ? { remote } : {}), ...(prefix ? { prefix } : {}) }) }
+      if (state.base.commit) { const remote = remoteUrl(exec), prefix = showPrefix(exec); this.attr.write(state.runId, { startCommit: state.base.commit, attribution: {}, openTurns: [], ...(remote ? { remote } : {}), ...(prefix !== undefined ? { prefix } : {}) }) }
       // T169: a declared workstream belongs to the run from the start — pending
       // until its brief is sent. No workstream means the run is unchanged.
       const plannedWorkstreams = planWorkstreams(contract)
@@ -2408,7 +2408,12 @@ export class GoalApp {
    *  worktree's commits only widen the lineage a reviewer must stand outside. */
   private async withGithubProof(state: RunState, contract: Contract, record: AttributionRecord | undefined, range: { from?: string; to?: string; protectedChange?: boolean; commits: CommitFacts[] }): Promise<CommitFacts[]> {
     if (!range.protectedChange || !range.from || !range.to) return []
-    return githubProof({ root: this.executionRoot(contract), mirror: this.attr.mirror, remote: record?.remote, base: range.from, to: range.to, protect: contract.protect, prefix: record?.prefix ?? "", lineage: this.reviewLineage(state, contract, record, range.commits), tools: this.proofTools })
+    // A run that recorded no package prefix is proven at the repository top
+    // only when it runs there; in a subdirectory it is refused (round 8).
+    const root = this.executionRoot(contract)
+    const prefix = record?.prefix ?? (showPrefix(root) === "" ? "" : undefined)
+    if (prefix === undefined) return [{ sha: range.to, trailers: "", github: { verified: false, why: "the run recorded no package prefix when it started, and it runs in a subdirectory, so GitHub's tree cannot be matched to its protected paths" } }]
+    return githubProof({ root, mirror: this.attr.mirror, remote: record?.remote, base: range.from, to: range.to, protect: contract.protect, prefix, lineage: this.reviewLineage(state, contract, record, range.commits), tools: this.proofTools })
   }
 
   /** T197: the protected-path commits a delegated act covers: base..target for

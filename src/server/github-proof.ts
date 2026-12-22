@@ -17,8 +17,8 @@
 // by realpath and sha256, re-verified before every proof process. Every failure (gh, network, git, cleo) is unknown,
 // and unknown is never a proof.
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs"
-import { isAbsolute, join, resolve } from "node:path"
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { dirname, isAbsolute, join, resolve } from "node:path"
 import type { CommitFacts, GithubProof } from "../engine/delegation"
 import { matchesAny } from "../util/git"
 
@@ -44,7 +44,7 @@ export const spawnRun: ProofRun = (command, args, cwd, timeoutMs, env) =>
  *  HOME for git, and gh's config dir. `pins` holds each binary's realpath and
  *  sha256 taken at start (re-verified before every proof process). `missing`
  *  names a binary that was not found; the proof then refuses. */
-export type ProofTools = { git: string; gh: string; cleo: string; env: Record<string, string>; home: string; ghConfigDir: string; pins?: Record<string, { real: string; sha256: string }>; missing?: string[] }
+export type ProofTools = { git: string; gh: string; cleo: string; node?: string; env: Record<string, string>; home: string; ghConfigDir: string; pins?: Record<string, { real: string; sha256: string }>; missing?: string[] }
 
 /** A directory a binary is preferred from: absolute, root-owned, and not
  *  writable by group or others. */
@@ -85,7 +85,12 @@ export function proofTools(hostEnv: Record<string, string | undefined>, root: st
   }
   const ghConfigDir = hostEnv.GH_CONFIG_DIR || join(hostEnv.XDG_CONFIG_HOME || join(hostEnv.HOME ?? "", ".config"), "gh")
   try { mkdirSync(home, { recursive: true }) } catch {}
-  return { git: which("git"), gh: which("gh"), cleo: which("cleo"), env, home, ghConfigDir, pins, ...(missing.length ? { missing } : {}) }
+  const tools: ProofTools = { git: which("git"), gh: which("gh"), cleo: which("cleo"), env, home, ghConfigDir, pins, ...(missing.length ? { missing } : {}) }
+  // node runs cleo: pinned like the others when found, never required.
+  const node = which("node")
+  if (isAbsolute(node)) tools.node = node
+  else missing.pop()
+  return tools
 }
 
 /** Why a pinned binary may no longer run: its realpath or its sha256 differs
@@ -104,9 +109,19 @@ export function verifyTool(tools: ProofTools, command: string): string | undefin
 /** The environment of one proof process. git: no system or global config,
  *  HOME and XDG_CONFIG_HOME in the empty host dir. gh and cleo: the host's gh
  *  config; cleo (which calls gh) gets the pinned repository. */
+/** The child PATH: the directories of the pinned binaries (and of node, which
+ *  runs cleo), then the root-owned directories of the host's PATH. */
+export function childPath(tools: ProofTools): string {
+  const dirs = [tools.git, tools.gh, tools.cleo, ...(tools.node ? [tools.node] : [])].filter(isAbsolute).map(dirname)
+  for (const d of (tools.env.PATH ?? "").split(":")) if (trustedDir(d)) dirs.push(d)
+  return [...new Set(dirs)].join(":")
+}
+
 export function proofEnv(tools: ProofTools, kind: "git" | "gh" | "cleo", repo?: string): Record<string, string> {
-  const env: Record<string, string> = { ...tools.env, GH_CONFIG_DIR: tools.ghConfigDir, GH_PROMPT_DISABLED: "1" }
-  if (kind === "git") Object.assign(env, { GIT_NO_REPLACE_OBJECTS: "1", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", HOME: tools.home, XDG_CONFIG_HOME: tools.home, GIT_TERMINAL_PROMPT: "0" })
+  // PATH (round 8): only the pinned tools' own directories and the host
+  // PATH's root-owned directories; never a relative or other inherited entry.
+  const env: Record<string, string> = { ...tools.env, PATH: childPath(tools), GH_CONFIG_DIR: tools.ghConfigDir, GH_PROMPT_DISABLED: "1" }
+  if (kind === "git") Object.assign(env, { GIT_GRAFT_FILE: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", HOME: tools.home, XDG_CONFIG_HOME: tools.home, GIT_TERMINAL_PROMPT: "0" })
   if (kind === "cleo" && repo) env.GH_REPO = repo
   return env
 }
@@ -138,6 +153,9 @@ export type ReviewLineage = {
   /** CLEO session ids and agent handles known to act for the lineage. */
   cleo: ReadonlySet<string>
 }
+
+const MIRROR_TAINT = ["objects/info/alternates", "objects/info/http-alternates", "info/grafts", "shallow"]
+const MIRROR_CONFIG = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n"
 
 /** The protected set of a commit: every path under `prefix` matching a
  *  protect glob (relative to the prefix), with its object id. Read in the
@@ -201,8 +219,17 @@ async function proveWith(input: Parameters<typeof githubProof>[0], run: ProofRun
   const meta = await gh(["api", "--hostname", "github.com", `repos/${repo}`])
   const branch = meta.exit === 0 ? json(meta.stdout)?.default_branch : undefined
   if (typeof branch !== "string" || !branch || branch.startsWith("-")) return fail(to, `unknown: gh could not read ${repo}'s default branch`)
-  try { if (!existsSync(input.mirror)) mkdirSync(input.mirror, { recursive: true }) } catch { return fail(to, "unknown: the host mirror could not be created") }
+  // A reused mirror (round 8) is only objects and refs: one with alternates,
+  // grafts or a shallow file is recreated, and its config is rewritten to a
+  // fixed bare config on every proof, so no insteadOf or other local setting
+  // survives. GIT_GRAFT_FILE=/dev/null and no system or global config too.
+  try {
+    if (MIRROR_TAINT.some((p) => existsSync(join(input.mirror, p)))) rmSync(input.mirror, { recursive: true, force: true })
+    if (!existsSync(input.mirror)) mkdirSync(input.mirror, { recursive: true })
+  } catch { return fail(to, "unknown: the host mirror could not be created") }
   if (!existsSync(`${input.mirror}/HEAD`) && (await git(["init", "--bare", "-q", input.mirror])).exit !== 0) return fail(to, "unknown: the host mirror could not be initialised")
+  try { writeFileSync(join(input.mirror, "config"), MIRROR_CONFIG) } catch { return fail(to, "unknown: the host mirror's config could not be reset") }
+  if (MIRROR_TAINT.some((p) => existsSync(join(input.mirror, p)))) return fail(to, "unknown: the host mirror carries alternates or grafts")
   const fetched = await git(["fetch", "--no-tags", "-q", "--end-of-options", url, `+refs/heads/${branch}:refs/heads/${branch}`], 180_000)
   if (fetched.exit !== 0) return fail(to, `unknown: ${repo}'s ${branch} could not be fetched`)
   const lineage = { sessions: input.lineage.sessions, cleo: new Set(input.lineage.cleo) }
@@ -219,8 +246,11 @@ async function proveWith(input: Parameters<typeof githubProof>[0], run: ProofRun
     if (pulls.has(sha)) return pulls.get(sha)
     const listed = await gh(["api", "--hostname", "github.com", `repos/${repo}/commits/${sha}/pulls`])
     const all = listed.exit === 0 ? json(listed.stdout) : undefined
+    // The PR that landed this commit (its merge commit) wins over one that
+    // merely contains it (a stacked rebase-merge lists both).
+    const merged = Array.isArray(all) ? all.filter((p: any) => p?.merged_at && p?.base?.ref === branch && Number.isInteger(p?.number) && /^[0-9a-f]{40,64}$/.test(String(p?.merge_commit_sha ?? ""))) : []
     const pr = !Array.isArray(all) ? `unknown: gh could not list the pull requests of ${sha.slice(0, 12)}`
-      : all.find((p: any) => p?.merged_at && p?.base?.ref === branch && Number.isInteger(p?.number) && /^[0-9a-f]{40,64}$/.test(String(p?.merge_commit_sha ?? ""))) ?? `no merged PR into ${branch} carries it`
+      : merged.find((p: any) => p.merge_commit_sha === sha) ?? merged[0] ?? `no merged PR into ${branch} carries it`
     pulls.set(sha, pr)
     return pr
   }
@@ -232,6 +262,9 @@ async function proveWith(input: Parameters<typeof githubProof>[0], run: ProofRun
     }
     return reviews.get(pr.number)!
   }
+  // An empty protected set never counts as equal (round 8): a wrong package
+  // prefix would make every set empty.
+  const same = (a: string | undefined, b: string | undefined) => a !== undefined && a !== "" && a === b
   const baseSet = await setOf(base)
   if (baseSet === undefined) return fail(to, `the run's baseline ${base.slice(0, 12)} is not on ${repo}'s default branch ${branch}, so GitHub's history cannot prove what changed since it`)
   let start = to
@@ -244,7 +277,7 @@ async function proveWith(input: Parameters<typeof githubProof>[0], run: ProofRun
     if (!(await onBranch(merged))) return fail(to, `unknown: PR #${pr.number}'s merge commit ${merged.slice(0, 12)} is not on ${branch}`, pr.number)
     const mine = await setOf(to)
     if (mine === undefined) return fail(to, `unknown: ${to.slice(0, 12)} could not be read from ${repo}`, pr.number)
-    if (mine !== (await setOf(merged))) return fail(to, `its protected set is not the one PR #${pr.number} merged on ${branch} at ${merged.slice(0, 12)}`, pr.number)
+    if (!same(mine, await setOf(merged))) return fail(to, `its protected set is not the one PR #${pr.number} merged on ${branch} at ${merged.slice(0, 12)}`, pr.number)
     start = merged
   }
   const chain = await git(["rev-list", "--first-parent", "-n", "201", "--end-of-options", start])
@@ -255,7 +288,7 @@ async function proveWith(input: Parameters<typeof githubProof>[0], run: ProofRun
     const c = shas[i]!
     const here = await setOf(c)
     if (here === undefined) return fail(c, `unknown: ${c.slice(0, 12)} could not be read`)
-    if (here === baseSet) return steps
+    if (c === base || same(here, baseSet)) return steps.length ? steps : fail(to, `GitHub's ${branch} shows no change to the protected set since the baseline, though the worktree does (wrong package prefix?)`)
     const parent = shas[i + 1]
     if (!parent) return fail(c, i >= 200 ? "unknown: more than 200 steps since the baseline's protected set" : `${branch}'s history never returns to the baseline's protected set`)
     if ((await setOf(parent)) === here) continue
