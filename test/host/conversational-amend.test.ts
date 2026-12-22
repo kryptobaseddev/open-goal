@@ -76,7 +76,8 @@ test("natural-language amendment stages a validated diff; exact acceptance alone
     expect(await host.readProject(".opencode/goals/amend-demo/goal.yaml")).toBe(changed)
     expect(after.amendments.filter((a: any) => a.status === "accepted")).toHaveLength(1)
     expect((await ledger(host, "amend-demo")).filter((e) => e.type === "amended")).toHaveLength(1)
-    await host.client.location.reload()
+    // T254: read only after the new engine finished its startup recovery.
+    await reloadRecovered(host)
     expect((await run(host, "amend-demo")).lock).toBe(after.lock)
     expect((await ledger(host, "amend-demo")).filter((e) => e.type === "amended")).toHaveLength(1)
     await host.client.session.prompt({ sessionID, text: "TRY_ORACLE while amended and live" } as any)

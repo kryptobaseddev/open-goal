@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
-import { goalHost, ledger, newSession, run, script, waitStatus, PLUGIN } from "./goal.helpers"
-import { until, type ChatRequest, type Reply } from "./harness"
+import { goalHost, ledger, newSession, reloadRecovered, run, script, waitStatus, PLUGIN } from "./goal.helpers"
+import type { ChatRequest, Reply } from "./harness"
 
 // T179 — strict mode asks the verifier to confirm criteria the host already
 // passed. When the two disagree, the old code replaced the host result with a
@@ -60,18 +60,6 @@ const verifier = (): Reply => {
 
 const plugin = (options: Record<string, unknown>) => ({ package: process.env.OCGOAL_GIT_SPEC ?? PLUGIN, options }) as unknown as string
 
-const reload = async (host: Awaited<ReturnType<typeof goalHost>>) => {
-  await host.client.location.reload()
-  await until(async () => {
-    try {
-      await host.client.plugin.list({ location: host.location } as never)
-      return true
-    } catch {
-      return false
-    }
-  }, 30000)
-}
-
 test("a host pass the verifier denies is a disputed criterion that stops the run, survives a reload, and the owner can resolve", async () => {
   verifierRounds = 0
   const host = await goalHost(script(worker as never, verifier), { ".opencode/goals/demo/goal.yaml": GOAL }, { plugin: plugin({ verifierTimeoutMs: 15000, verifierMinRoundMs: 1000, verifierGraceMs: 1000 }) })
@@ -99,7 +87,8 @@ test("a host pass the verifier denies is a disputed criterion that stops the run
     expect((await ledger(host)).some((e) => e.type === "disputed" && (e.criteria as string[] | undefined)?.includes("C1"))).toBe(true)
 
     // 3. the dispute SURVIVES a reload (a run.json field, not process memory)
-    await reload(host)
+    // T254: the old engine answers plugin.list too; read from the new one.
+    await reloadRecovered(host)
     const afterReload = await run(host)
     expect(afterReload.status).toBe("needs_review")
     expect(afterReload.criteria.C1).toMatchObject({ status: "disputed", by: "disputed" })

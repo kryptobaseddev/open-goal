@@ -136,7 +136,8 @@ test("expired reviews remain expired across reload and cannot mint a launch", as
     await Bun.write(path, JSON.stringify(data))
     await (host.client.session.form as any).reply({ sessionID, formID: form.id, answer: startAnswer(form) })
     await until(async () => JSON.parse(await host.readProject(".opencode/goals/.owner-launches.json")).requests[pending.id]?.status === "expired", 10000)
-    await host.client.location.reload()
+    // T254: recovery has had its chance to (wrongly) mint the expired launch.
+    await reloadRecovered(host)
     expect(await run(host).catch(() => undefined)).toBeUndefined()
   } finally { await host.stop() }
 }, 30000)
@@ -155,7 +156,8 @@ test("completed launch consent is not executed again after replay or reload", as
     })
     expect(request.fresh).toBe(true)
     await (host.client.session.form as any).reply({ sessionID, formID: form.id, answer }).catch(() => {})
-    await host.client.location.reload()
+    // T254: recovery has had its chance to (wrongly) re-execute the consent.
+    await reloadRecovered(host)
     const after = await run(host)
     expect(after.runId).toBe(started.runId)
     expect(after.sessionID).toBe(started.sessionID)

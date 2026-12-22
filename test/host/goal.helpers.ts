@@ -188,10 +188,11 @@ export async function commandNotice(host: Awaited<ReturnType<typeof goalHost>>, 
 }
 
 /** A location reload re-runs plugin setup; `reload()` resolves before the
- *  new surface exists, so callers wait for it before the next rpc call. */
+ *  new surface exists, so callers wait for it before the next rpc call.
+ *  T254: the old engine's surface answers too, so wait for the new engine's
+ *  finished startup recovery (reloadRecovered), not only for an answer. */
 export async function reloadHost(host: Awaited<ReturnType<typeof goalHost>>) {
-  await host.client.location.reload()
-  await goalSurfaceReady(host, 30000)
+  await reloadRecovered(host)
 }
 
 export async function newSession(host: Awaited<ReturnType<typeof goalHost>>) {

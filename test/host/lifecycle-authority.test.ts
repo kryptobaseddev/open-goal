@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { GoalRpc } from "../../src/rpc"
-import { goalHost, ledger, newSession, run, script, text, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, reloadRecovered, run, script, text, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 test("a natural-language resume request stages exact owner consent; the worker cannot resume or approve itself", async () => {
@@ -41,7 +41,8 @@ test("a natural-language resume request stages exact owner consent; the worker c
     expect((await run(host)).status).toBe("paused")
     expect((await ledger(host)).filter((e) => e.type === "resumed")).toHaveLength(0)
     expect((await ledger(host)).filter((e) => e.type === "approve")).toHaveLength(0)
-    await host.client.location.reload()
+    // T254: read only after the new engine finished its startup recovery.
+    await reloadRecovered(host)
     expect((await run(host)).status).toBe("paused")
     expect((await ledger(host)).filter((e) => e.type === "resumed")).toHaveLength(0)
   } finally { await host.stop() }

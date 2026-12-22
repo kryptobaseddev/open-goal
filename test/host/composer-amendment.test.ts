@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { parseContract } from "../../src/contract/parse"
 import { join } from "node:path"
-import { goalHost, ledger, newSession, PLUGIN, run, script, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, PLUGIN, reloadRecovered, run, script, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 const yaml = `schema: goal/v1
@@ -176,7 +176,8 @@ test("actual Composer acceptance re-locks once, preserves unchanged proof and sp
     expect(consumed).toMatchObject({ decisionId: request.id, lock, nextLock: request.nextLock, action: "accept" })
     const context: any[] = await host.client.session.context({ sessionID } as any)
     expect(context.find((m) => m.id === consumed.ownerMessageID)).toMatchObject({ type: "user", text: "I accept the amendment" })
-    await host.client.location.reload()
+    // T254: replay the acceptance to the new engine, after its recovery.
+    await reloadRecovered(host)
     await host.client.session.prompt({ sessionID, text: "I accept the amendment" } as any)
     await host.client.session.wait({ sessionID } as any)
     expect((await ledger(host, "chat-amend")).filter((e) => e.type === "amended")).toHaveLength(1)

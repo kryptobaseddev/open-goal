@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { join } from "node:path"
 import { GoalRpc } from "../../src/rpc"
-import { DEMO_GOAL, goalEngine, goalHost, goalRecovered, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { DEMO_GOAL, goalEngine, goalHost, goalRecovered, ledger, newSession, reloadRecovered, run, script, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 function launchHost(files: Record<string, string> = {}) {
@@ -130,7 +130,8 @@ test("slow approved rehearsal is visible before run creation and two bound appro
       return p.status === "succeeded" ? p : undefined
     })
     expect(settled.activity).toBeUndefined()
-    await host.client.location.reload()
+    // T254: read only after the new engine finished its startup recovery.
+    await reloadRecovered(host)
     expect((await run(host)).runId).toBe(started.runId)
   } finally { await Bun.write(join(host.project, "rehearsal-release"), "cleanup"); await host.stop() }
 }, 60000)

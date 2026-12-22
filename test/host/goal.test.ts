@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { toolNames, until } from "./harness"
-import { goalHost, ledger, newSession, run, script, text, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, reloadRecovered, run, script, text, waitStatus } from "./goal.helpers"
 
 const evidence = { C1: "wrote done.txt", C2: "grep finds status: ok", C3: "the file states it" }
 
@@ -163,8 +163,9 @@ describe("goal loop on a real OpenCode 2 host", () => {
       const sessionID = await newSession(host)
       await host.client.session.command({ sessionID, name: "goal", text: "start demo" } as any)
       await waitStatus(host, ["waiting"], 20000)
-      await host.client.location.reload()
-      await host.client.plugin.list({ location: host.location } as any)
+      // T254: the old engine still serves "waiting" until the reload reaches
+      // the plugin, so the not-paused read waits for the new engine first.
+      await reloadRecovered(host)
       // v0.8.0 C1: unchanged lock + intact run → resumed, not paused.
       const resumed = await until(async () => {
         const state = await run(host)
