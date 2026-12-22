@@ -11231,25 +11231,40 @@ async function admitStart(ports, request) {
     if ("error" in again || again.lock !== request.expectedLock)
       return refuse("Refused: contract changed during launch rehearsal; no run created. Prepare a new review.");
   }
+  const state = initialRun(contract, { sessionID, runId: runId(), lock, commit: headCommit(exec), harness: request.adapter.identity() });
+  state.fingerprint = fingerprint(exec);
   if (supersession) {
     const { oldSlug, lockPrefix, predecessorRun } = supersession;
+    const changed = (what) => refuse(`Refused: "${oldSlug}", which this goal supersedes, ${what} while the start was rehearsed; nothing was superseded and no run was created. Inspect "${oldSlug}" and /goal start ${slug} again.`);
+    const now = store.readRun(oldSlug);
     if (predecessorRun) {
-      const liveState = [...runs.values()].find((s) => s.slug === oldSlug);
+      if (!now)
+        return changed(store.archivedSlugs().includes(oldSlug) ? "was archived" : "disappeared");
+      if (now.runId !== predecessorRun.runId)
+        return changed(`was restarted (run ${now.runId})`);
+      if (!now.lock.startsWith(lockPrefix))
+        return changed("was amended");
+      if (isTerminal(predecessorRun.status) && !isTerminal(now.status))
+        return changed(`is ${now.status} again`);
+      if (!isTerminal(now.status) && !request.acknowledgeSupersede)
+        return changed(`is ${now.status}`);
+      const liveState = [...runs.values()].find((r) => r.slug === oldSlug);
+      const next = setStatus({ ...liveState ?? now }, "superseded", `superseded by ${slug}`);
+      if (!store.writeRun(next).written)
+        return changed("advanced");
+      store.ledger(oldSlug, { type: "superseded-by", by: slug, atLock: lock, acknowledged: !!request.acknowledgeSupersede });
       if (liveState) {
-        setStatus(liveState, "superseded", `superseded by ${slug}`);
+        Object.assign(liveState, next);
         request.onPredecessorSuperseded?.(liveState);
-      } else
-        setStatus(predecessorRun, "superseded", `superseded by ${slug}`);
-      const finalState = liveState ?? predecessorRun;
-      announceAfterWrite((event) => store.ledger(oldSlug, event), store.writeRun(finalState).written, [{ type: "superseded-by", by: slug, atLock: lock, acknowledged: !!request.acknowledgeSupersede }]);
+      }
       store.archive(oldSlug);
     } else {
+      if (now)
+        return changed("came back live");
       store.ledger(oldSlug, { type: "superseded-by", by: slug, atLock: lock, acknowledged: !!request.acknowledgeSupersede, note: "predecessor was already archived" });
     }
     store.ledger(slug, { type: "supersession", of: oldSlug, atLock: lockPrefix, acknowledged: !!request.acknowledgeSupersede });
   }
-  const state = initialRun(contract, { sessionID, runId: runId(), lock, commit: headCommit(exec), harness: request.adapter.identity() });
-  state.fingerprint = fingerprint(exec);
   return { ok: true, contract, lock, text, exec, state, rehearsal };
 }
 function commitStart(ports, admitted, request, extra = {}) {

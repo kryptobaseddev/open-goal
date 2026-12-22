@@ -245,6 +245,59 @@ describe("what admission refuses, before anything is written (T213)", () => {
       expect(p.journal("g").some((e) => e.type === "supersession")).toBe(false)
     })
 
+  // T258: the rehearsal awaits, and the predecessor can change meanwhile. A stubbed rehearsal changes it.
+  const redShell = (during: () => void) => async () => {
+    during()
+    return { exit: 1, stdout: "", stderr: "", ms: 1, timedOut: false }
+  }
+  const predecessor = (p: ReturnType<typeof project>, status: RunState["status"] = "complete") => {
+    const other = { intent: "the predecessor's own words", outcome: "the predecessor's own end state" }
+    p.writeGoal("a", goal(FILE, "", "host", other).replace("id: g", "id: a"))
+    const a = p.runOnDisk("a", { status, sessionID: "ses_a" })
+    p.writeGoal("g", goal(RED, `supersedes: a@${a.lock.slice(0, 12)}\n`))
+    return a
+  }
+  const superseded = (events: Array<{ type: string }>) => events.some((e) => e.type === "superseded-by" || e.type === "supersession")
+
+  test("a predecessor archived by another start during the rehearsal: refused, and no zombie folder is written (T258)", async () => {
+    const p = project()
+    predecessor(p)
+    const refused = await ask(p.ports(), { shell: redShell(() => p.store.archive("a")) })
+    expect(refusal(refused)).toBe('Refused: "a", which this goal supersedes, was archived while the start was rehearsed; nothing was superseded and no run was created. Inspect "a" and /goal start g again.')
+    expect(existsSync(join(p.root, ".opencode", "goals", "a"))).toBe(false)
+    expect(p.store.readRun("a", { archived: true })).toMatchObject({ status: "complete" })
+    expect(existsSync(join(p.store.archivedPath("a"), "ledger.jsonl"))).toBe(false) // nothing journaled against it
+    expect(superseded(p.journal("g"))).toBe(false)
+  })
+
+  test("a predecessor restarted during the rehearsal: refused, and the new run is neither superseded nor archived (T258)", async () => {
+    const p = project()
+    predecessor(p)
+    const refused = await ask(p.ports(), { shell: redShell(() => p.runOnDisk("a", { runId: "run_again", status: "running", sessionID: "ses_a2" })) })
+    expect(refusal(refused)).toContain('"a", which this goal supersedes, was restarted (run run_again) while the start was rehearsed')
+    expect(p.store.readRun("a")).toMatchObject({ runId: "run_again", status: "running" })
+    expect(p.store.archivedSlugs()).not.toContain("a")
+    expect(superseded(p.journal("a"))).toBe(false)
+    expect(superseded(p.journal("g"))).toBe(false)
+  })
+
+  test("a live predecessor that advanced on disk during the rehearsal: the refused write archives nothing, and the caller keeps its run (T258)", async () => {
+    const p = project()
+    const a = predecessor(p, "running")
+    const ports = p.ports()
+    ports.runs.set("ses_a", { ...a })
+    const dropped: string[] = []
+    const advance = () => void p.store.writeRun({ ...p.store.readRun("a")!, turn: 5 })
+    const refused = await ask(ports, { acknowledgeSupersede: true, shell: redShell(advance), onPredecessorSuperseded: (r) => void dropped.push(r.slug) })
+    expect(refusal(refused)).toContain('"a", which this goal supersedes, advanced while the start was rehearsed')
+    expect(p.store.readRun("a")).toMatchObject({ runId: a.runId, status: "running", turn: 5 })
+    expect(p.store.archivedSlugs()).not.toContain("a")
+    expect(ports.runs.get("ses_a")!.status).toBe("running")
+    expect(dropped).toEqual([])
+    expect(superseded(p.journal("a"))).toBe(false)
+    expect(superseded(p.journal("g"))).toBe(false)
+  })
+
   test("a supersedes pointer to nothing, to a changed lock, and to a live predecessor without the owner's acknowledgement", async () => {
     const p = project()
     const other = { intent: "the predecessor's own words", outcome: "the predecessor's own end state" }
