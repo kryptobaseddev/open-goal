@@ -29,7 +29,7 @@ import pkg from "../package.json"
 import { InstallError, installProject, PACKAGE_NAME } from "../src/cli/install"
 import { cleoRunner } from "../src/cli/cleo-runner"
 import { assertOutsideStores, canonicalJson, exportGoals, verifyBundle } from "../src/cli/export"
-import { readGoalStatus, statusRollupInput } from "../src/cli/status"
+import { readStatus, statusRollupInput } from "../src/cli/status"
 import { cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
 import { measuredFingerprint } from "../src/util/git"
 import { hasWriteGuard, tickAdapter } from "../src/engine/harness"
@@ -163,9 +163,9 @@ if (sub === "status") {
   // T266: with a slug, that one goal in the stable open-goal.status/v1 schema, read-only.
   if (statusSlug !== undefined) {
     if (statusArgs.length > 1) answer({ ok: false, code: "E_STATUS", reason: `status takes --json and at most one slug; unexpected: ${statusArgs.slice(1).join(" ")}` }, 1)
-    let state: Awaited<ReturnType<typeof readGoalStatus>>
+    let state: Awaited<ReturnType<typeof readStatus>>
     try {
-      state = await readGoalStatus({ root, slug: statusSlug, env: process.env })
+      state = await readStatus(root, { slug: statusSlug, env: process.env })
     } catch (error) {
       // a bad slug or a corrupt run record by its own code; anything else (I/O, the ledger) is E_INTERNAL
       answer({ ok: false, code: error instanceof GoalStateError ? error.code : "E_INTERNAL", reason: why(error) }, 1)
@@ -174,7 +174,7 @@ if (sub === "status") {
   }
   try {
     // T290: the same reader CLEO imports from @cleocode/goal/status.
-    process.stdout.write(`${JSON.stringify(await readGoalStatus({ root, env: process.env }))}\n`)
+    process.stdout.write(`${JSON.stringify(await readStatus(root, { env: process.env }))}\n`)
     process.exit(0)
   } catch (error) {
     process.stdout.write(`${JSON.stringify({ schemaVersion: 1, error: why(error) })}\n`)

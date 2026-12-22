@@ -42,7 +42,7 @@ if (/\bBun\.|\b(from\s*|import\(\s*)["'](bun:|bun["']|@opencode\/|@opentui\/)/.t
 const outputs = {
   "cli.js": contents,
   "status.js": status,
-  "status.d.ts": 'export { readGoalStatus, GoalStateError, GOAL_STATE_SCHEMA, STATUS_SCHEMA_VERSION } from "../src/cli/status"\nexport type { ReadGoalStatusOptions, GoalStatusJson, GoalStateJson, GoalHold } from "../src/cli/status"\n',
+  "status.d.ts": 'export { readStatus, GoalStateError, GOAL_STATE_SCHEMA, STATUS_SCHEMA_VERSION } from "../src/cli/status"\nexport type { ReadStatusOptions, GoalRuntimeStatus, GoalStatusJson, GoalStateJson, GoalHold } from "../src/cli/status"\n',
 }
 if (process.argv.includes("--check")) {
   for (const [name, text] of Object.entries(outputs))

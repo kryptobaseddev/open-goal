@@ -13,7 +13,7 @@ import { Store } from "../../src/engine/store"
 // the two must print the same object, with and without a slug.
 
 const ROOT = join(import.meta.dir, "..", "..")
-const { readGoalStatus } = (await import(join(ROOT, "dist", "status.js"))) as typeof import("../../src/cli/status")
+const { readStatus } = (await import(join(ROOT, "dist", "status.js"))) as typeof import("../../src/cli/status")
 const scratch = mkdtempSync(join(tmpdir(), "ocgoal-status-reader-"))
 afterAll(() => rmSync(scratch, { recursive: true, force: true }))
 
@@ -44,19 +44,19 @@ const cli = (...args: string[]) => {
   return { exit: r.status, json: JSON.parse(r.stdout) }
 }
 
-describe("readGoalStatus matches ocg status --json", () => {
+describe("readStatus matches ocg status --json", () => {
   test("no slug: the live goal, schemaVersion 1", async () => {
     const printed = cli()
     expect(printed.exit).toBe(0)
     expect(printed.json).toMatchObject({ schemaVersion: 1, goal: "demo", runId: "r1", proven: 1 })
-    expect(JSON.parse(JSON.stringify(await readGoalStatus({ root, env })))).toEqual(printed.json)
+    expect(JSON.parse(JSON.stringify(await readStatus(root, { env })))).toEqual(printed.json)
   })
 
   test("a slug: open-goal.status/v1 for a live, a draft and a missing goal", async () => {
     for (const slug of ["demo", "draft", "nowhere"]) {
       const printed = cli(slug)
       expect(printed.exit).toBe(0)
-      expect(JSON.parse(JSON.stringify(await readGoalStatus({ root, slug, env })))).toEqual(printed.json)
+      expect(JSON.parse(JSON.stringify(await readStatus(root, { slug, env })))).toEqual(printed.json)
     }
     expect(cli("demo").json).toMatchObject({ schema: "open-goal.status/v1", state: "live", lastTick: { turn: 1 }, holds: [{ kind: "blocker" }] })
   })
@@ -64,7 +64,7 @@ describe("readGoalStatus matches ocg status --json", () => {
   test("a slug that is not a goal id: the function throws the code the bin prints", async () => {
     const printed = cli("-bad")
     expect(printed.exit).toBe(1)
-    const thrown = await readGoalStatus({ root, slug: "-bad", env }).catch((e: unknown) => e)
+    const thrown = await readStatus(root, { slug: "-bad", env }).catch((e: unknown) => e)
     expect(printed.json).toEqual({ ok: false, code: (thrown as { code: string }).code, reason: (thrown as Error).message })
   })
 
