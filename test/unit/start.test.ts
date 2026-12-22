@@ -52,10 +52,7 @@ function project(slug = "g", text = goal(FILE)) {
   writeFileSync(join(root, ".opencode", "goals", slug, "goal.yaml"), text)
   const store = new Store(root)
   /** Ports with a `runs` map the test can fill, as the in-process engine fills its own. */
-  const ports = () => {
-    const runs = new Map<string, RunState>()
-    return { root, runs, store, cache: new Map() }
-  }
+  const ports = (runs = new Map<string, RunState>()): StartPorts => ({ root, runs, store, cache: new Map() })
   const writeGoal = (name: string, body: string) => {
     mkdirSync(join(root, ".opencode", "goals", name), { recursive: true })
     writeFileSync(join(root, ".opencode", "goals", name, "goal.yaml"), body)
@@ -149,9 +146,10 @@ describe("what admission refuses, before anything is written (T213)", () => {
   test("a session that already owns a live run, in what the caller holds", async () => {
     const p = project("g", goal(FILE))
     p.writeGoal("h", goal(FILE).replace("id: g", "id: h"))
-    const ports = p.ports()
+    const runs = new Map<string, RunState>()
+    const ports = p.ports(runs)
     const live = { ...initialRun(p.store.readContract("h")!.contract!, { sessionID: "ses_worker", runId: "r_h", lock: "l", now: 1 }) }
-    ports.runs.set("ses_worker", live)
+    runs.set("ses_worker", live)
     const refused = await ask(ports)
     expect(refused.ok).toBe(false)
     if (refused.ok) return
@@ -284,8 +282,9 @@ describe("what admission refuses, before anything is written (T213)", () => {
   test("a live predecessor that advanced on disk during the rehearsal: the refused write archives nothing, and the caller keeps its run (T258)", async () => {
     const p = project()
     const a = predecessor(p, "running")
-    const ports = p.ports()
-    ports.runs.set("ses_a", { ...a })
+    const runs = new Map<string, RunState>()
+    const ports = p.ports(runs)
+    runs.set("ses_a", { ...a })
     const dropped: string[] = []
     const advance = () => void p.store.writeRun({ ...p.store.readRun("a")!, turn: 5 })
     const refused = await ask(ports, { acknowledgeSupersede: true, shell: redShell(advance), onPredecessorSuperseded: (r) => void dropped.push(r.slug) })
@@ -323,8 +322,9 @@ describe("what admission refuses, before anything is written (T213)", () => {
     const p = project()
     p.writeGoal("a", goal(FILE).replace("id: g", "id: a"))
     const a = p.runOnDisk("a", { status: "running", sessionID: "ses_a" })
-    const ports = p.ports()
-    ports.runs.set("ses_a", { ...a, sessionID: "ses_a" })
+    const runs = new Map<string, RunState>()
+    const ports = p.ports(runs)
+    runs.set("ses_a", { ...a, sessionID: "ses_a" })
     const dropped: string[] = []
     p.writeGoal("g", goal(FILE, `supersedes: a@${a.lock.slice(0, 12)}\n`))
     const admitted = await admitStart(ports, { slug: "g", sessionID: "ses_worker", source: "command", adapter: adapterFor("claude"), acknowledgeSupersede: true, onPredecessorSuperseded: (predecessor) => void dropped.push(predecessor.slug) })
@@ -370,6 +370,27 @@ describe("what admission refuses, before anything is written (T213)", () => {
     expect(gone.ok).toBe(false)
     if (gone.ok) return
     expect(gone.reason).toContain("interrupted by host reload")
+  })
+})
+
+describe("the commit witnesses the run it writes (T214)", () => {
+  test("once the row is on disk and before anything announces it; a refused commit witnesses nothing", async () => {
+    const p = project()
+    const admitted = await ask(p.ports())
+    expect(admitted.ok).toBe(true)
+    if (!admitted.ok) return
+    const seen: Array<{ slug: string; runId: string; rowOnDisk: boolean; announced: number }> = []
+    const ports = p.ports()
+    ports.witness = (state) =>
+      seen.push({ slug: state.slug, runId: state.runId, rowOnDisk: existsSync(join(p.root, ".opencode", "goals", state.slug, "run.json")), announced: p.ledger(state.slug).filter((e) => e.type === "start").length })
+    // a refused commit first: another live start landed in between, and nothing is witnessed
+    p.runOnDisk("g", { sessionID: "ses_claude" })
+    expect(commitStart(ports, admitted, { sessionID: "ses_worker", source: "command" }).ok).toBe(false)
+    expect(seen).toEqual([])
+    // that run finished: the same admitted start now replaces its row, and is witnessed once, after the row and before the start line
+    p.runOnDisk("g", { sessionID: "ses_claude", status: "complete" })
+    expect(commitStart(ports, admitted, { sessionID: "ses_worker", source: "command" })).toEqual({ ok: true })
+    expect(seen).toEqual([{ slug: "g", runId: admitted.state.runId, rowOnDisk: true, announced: 0 }])
   })
 })
 

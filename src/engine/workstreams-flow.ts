@@ -38,6 +38,8 @@ export type WorkstreamHost = {
   timers: Map<string, ReturnType<typeof setTimeout>>
   disposed(): boolean
   startClean(fromSessionID: string, slug: string, options: Record<string, never>): Promise<string>
+  /** T214: record what the engine just observed of a run's lineage: who it was handed to. */
+  witnessLineage?(state: RunState): void
   /** The project inventory — called each time it is read, never cached. */
   list(): GoalSummary[]
   /** The cleo runner (src/server/cleo-host.ts `defaultRunner`). */
@@ -429,6 +431,7 @@ export class WorkstreamsFlow {
       writeFileSync(join(this.host.store.locate(state.slug), "handoff.md"), `${doc.markdown}\n`)
       writeFileSync(join(this.host.store.locate(state.slug), "handoff.json"), `${JSON.stringify({ schema: doc.schema, generatedAt: doc.generatedAt, ...doc.data }, null, 2)}\n`)
       state.handoff = { ...handoff, file: "handoff.md" }
+      this.host.witnessLineage?.(state)
       this.host.store.ledger(state.slug, { type: "handoff-written", file: "handoff.md", prior: prior?.slug ?? null })
     } catch (error) {
       this.host.store.ledger(state.slug, { type: "handoff-failed", error: String(error).slice(0, 300) })

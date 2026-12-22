@@ -48,6 +48,8 @@ export type OwnerActionHost = {
   reviewAmendment(sessionID: string, request: AmendmentRequest): Promise<string>
   /** Sends the composer amendment-interview prompt for the goal (an OpenCode prompt). */
   startAmendmentInterview(sessionID: string, slug: string): Promise<unknown>
+  /** T214: the host keeps the receipt of an owner's word on a criterion, keyed to its run. Verification honours a recorded human pass only with the receipt this process saw kept. */
+  ownerWord?(state: RunState, criterion: string, action: "approve" | "reject"): void
 }
 
 /** The guards every owner act passes before its separation-of-duties check:
@@ -213,7 +215,9 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
       const criterion = contract?.criteria.find((c) => c.id === id)
       if (!criterion) return { ok: false, message: `Unknown criterion "${id}".` }
       state.criteria[criterion.id] = { status: action === "approve" ? "pass" : "fail", by: "human", at: Date.now(), detail: action === "approve" ? "approved by the owner" : `rejected by the owner: ${(arg ?? "").slice(id.length).trim() || "no reason given"}`, rejections: 0 }
-      const judged: LedgerInput = { type: action, criterion: criterion.id, actorSessionID: sessionID }
+      // T214: the event names its run, and this process saw the owner decide. That, not the files, is what verification honours.
+      const judged: LedgerInput = { type: action, criterion: criterion.id, actorSessionID: sessionID, runId: state.runId }
+      host.ownerWord?.(state, criterion.id, action)
       if (state.status === "needs_review" && action === "approve" && contract) {
         host.persist(state, { announce: [judged] })
         await host.transcript(state.sessionID, `◎ owner approved ${criterion.id} (final — never re-checked). ${criterion.statement}`)

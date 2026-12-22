@@ -279,64 +279,98 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
   return result
 }
 
-/** The host's own store, pinned at start; `check` refuses any tool write into it. */
+/** One path only the host may write. Its ancestors are guarded with it, for
+ *  a write, move or removal of a parent reaches it, and so is any copy form
+ *  that only names a parent. The store is a directory: everything inside it
+ *  is guarded. A file is guarded itself alone, so a copy of it left beside it
+ *  (a corrupt file moved aside) can still be removed. */
+type Root = { dir: string; parts: string[]; folds: boolean[]; file: boolean; what: string }
+
+/** The host's own paths, pinned at start; `check` refuses any tool write into them. */
 export class HostGuard {
-  private dir: string
-  /** The store's path components, and for each whether its directory looks
-   *  names up ignoring case (round 8: per component, so a case-sensitive
-   *  mount under a case-insensitive one, or the reverse, is compared right). */
-  private parts: string[]
-  private folds: boolean[]
+  private roots: Root[]
+  private readonly exists: (p: string) => boolean
   private sensitive = /open-?goal|xdg|\.local\/share|delegation/i
-  constructor(readonly hostHome: string, readonly env: GuardEnv, exists: (p: string) => boolean = existsSync) {
-    this.dir = realOrParent(hostHome)
-    this.parts = this.dir.split("/").filter(Boolean)
-    this.folds = this.parts.map((name, i) => {
-      const swapped = swapCase(name)
-      return swapped !== name && exists(`/${[...this.parts.slice(0, i), swapped].join("/")}`)
-    })
+  constructor(
+    readonly hostHome: string,
+    readonly env: GuardEnv,
+    exists: (p: string) => boolean = existsSync,
+    /** T214: single files only the host may write, each guarded exactly; the first is always the store. */
+    files: readonly string[] = [],
+  ) {
+    this.exists = exists
+    this.roots = [this.root(hostHome, false, "the goal host (its delegation record and GitHub mirror)"), ...files.map((file) => this.root(file, true, "the goal lineage store, which is written only by the engine"))]
   }
 
-  /** Where a canonical path stands to the store: "in" (it or inside it), "above" (an ancestor of it), or undefined. */
-  private relation(real: string): "in" | "above" | undefined {
-    const p = real.split("/").filter(Boolean)
-    const n = Math.min(p.length, this.parts.length)
-    for (let i = 0; i < n; i++) {
-      const a = p[i]!, b = this.parts[i]!
-      if (this.folds[i] ? a.toLowerCase() !== b.toLowerCase() : a !== b) return undefined
-    }
-    return p.length >= this.parts.length ? "in" : "above"
+  private root(path: string, file: boolean, what: string): Root {
+    const dir = realOrParent(path)
+    const parts = dir.split("/").filter(Boolean)
+    const folds = parts.map((name, i) => {
+      const swapped = swapCase(name)
+      return swapped !== name && this.exists(`/${[...parts.slice(0, i), swapped].join("/")}`)
+    })
+    return { dir, parts, folds, file, what }
   }
-  /** Whether a path, as written relative to `cwd`, lands in the host store
-   *  (with `above`, also whether it is an ancestor of it: writing, moving or
-   *  removing a parent reaches the store). Resolved by realpath, a missing
-   *  tail through its nearest existing parent. */
+
+  /** Where a canonical path stands to a guarded path: "in" (it or inside it), "above" (an ancestor of it), or undefined. */
+  private relation(real: string, root: Root): "in" | "above" | undefined {
+    const p = real.split("/").filter(Boolean)
+    const n = Math.min(p.length, root.parts.length)
+    for (let i = 0; i < n; i++) {
+      const a = p[i]!, b = root.parts[i]!
+      if (root.folds[i]! ? a.toLowerCase() !== b.toLowerCase() : a !== b) return undefined
+    }
+    return p.length >= root.parts.length ? "in" : "above"
+  }
+  /** The guarded directory a canonical path stands to, inside or above it; a file is never one. */
+  private reach(real: string): string | undefined {
+    for (const root of this.roots) if (!root.file && this.relation(real, root)) return root.dir
+    return undefined
+  }
+  /** The guarded path a path as written relative to `cwd` lands in. With
+   *  `above`, an ancestor counts too (writing, moving or removing a parent
+   *  reaches it). A file is landed in only by itself. Resolved by realpath, a
+   *  missing tail through its nearest existing parent. */
+  private guarded(p: string, cwd: string, above: boolean): Root | undefined {
+    const real = realOrParent(isAbsolute(p) ? p : `${cwd}/${p}`)
+    for (const root of this.roots) {
+      const r = this.relation(real, root)
+      if (r === "in" || (above && r === "above")) return root
+    }
+    return undefined
+  }
+  /** Whether a path, as written relative to `cwd`, lands in a guarded path;
+   *  with `above`, also whether it is an ancestor of the store. */
   covers(p: string, cwd: string, above = false): boolean {
-    const r = this.relation(realOrParent(isAbsolute(p) ? p : `${cwd}/${p}`))
-    return r === "in" || (above && r === "above")
+    return this.guarded(p, cwd, above) !== undefined
   }
 
   /** The refusal for one tool call, or undefined. */
   check(tool: string, input: any, cwd: string): string | undefined {
-    const refuse = "That path belongs to the goal host (its delegation record and GitHub mirror). No agent may write it, by any spelling."
+    const refuse = (root: Root) => `That path belongs to ${root.what}. No agent may write it, by any spelling.`
     if (tool === "shell" || tool === "bash" || tool === "execute") {
       const command = typeof input?.command === "string" ? input.command : ""
       if (!command) return undefined
       const workdir = typeof input?.workdir === "string" ? resolve(cwd, input.workdir) : cwd
-      if (this.covers(workdir, cwd)) return `${refuse} (the command would run inside it)`
-      const found = shellTargets(command, workdir, this.env, 0, (dir) => this.relation(realOrParent(dir)) ? this.dir : undefined)
-      if (found.targets.some((t) => this.covers(t, cwd, true)) || found.points!.some((t) => this.covers(t, cwd))) return refuse
-      if (found.copies!.some((t) => this.covers(t, cwd, true))) return `${refuse} (copy into a parent of the goal store: use a plain file copy or a path outside it)`
+      const inside = this.guarded(workdir, cwd, false)
+      if (inside) return `${refuse(inside)} (the command would run inside it)`
+      const found = shellTargets(command, workdir, this.env, 0, (dir) => this.reach(realOrParent(dir)))
+      const hit = found.targets.map((t) => this.guarded(t, cwd, true)).find(Boolean) ?? found.points!.map((t) => this.guarded(t, cwd, false)).find(Boolean)
+      if (hit) return refuse(hit)
+      // What a copy creates, or the parent a copy form only names.
+      const copied = found.copies!.find((t) => this.guarded(t, cwd, true))
+      const copy = copied === undefined ? undefined : this.guarded(copied, cwd, true)!
+      if (copy) return copy.file ? (this.guarded(copied!, cwd, false) ? `${refuse(copy)} (the copy would replace it)` : `${refuse(copy)} (a copy into its directory: use a plain file copy)`) : `${refuse(copy)} (copy into a parent of the goal store: use a plain file copy or a path outside it)`
       // Read the words as the shell will (quotes and escapes gone), so a split
       // spelling like open''-goal still counts.
       if (found.unresolved.length && this.sensitive.test((shellWords(command) ?? [command]).join(" ")))
-        return `${refuse} This command writes a target the host cannot resolve before it runs (${found.unresolved.slice(0, 2).join(", ").slice(0, 120)}); write it with a plain path.`
+        return `${refuse(this.roots[0]!)} This command writes a target the host cannot resolve before it runs (${found.unresolved.slice(0, 2).join(", ").slice(0, 120)}); write it with a plain path.`
       return undefined
     }
     // A tool path is literal (no shell expansion); a leading ~ is read as home too.
     for (const p of targetPaths(tool, input, [])) {
-      if (this.covers(p, cwd, true)) return refuse
-      if (/^~(?=\/|$)/.test(p) && this.env.HOME && this.covers(this.env.HOME + p.slice(1), cwd, true)) return refuse
+      const root = this.guarded(p, cwd, true) ?? (/^~(?=\/|$)/.test(p) && this.env.HOME ? this.guarded(this.env.HOME + p.slice(1), cwd, true) : undefined)
+      if (root) return refuse(root)
     }
     return undefined
   }

@@ -16,6 +16,9 @@ import {
 } from "../../src/engine/harness"
 import { GoalApp } from "../../src/server/app"
 
+// T214: an engine in this process witnesses lineage to a file under the real HOME. Never the real one from a test.
+process.env.OCGOAL_LINEAGE ??= join(mkdtempSync(join(tmpdir(), "ocgoal-lineage-")), "lineage.json")
+
 // v0.10.0 C1 - one HarnessAdapter interface, implemented by the OpenCode
 // in-process path and the CLEO tick. These tests hold the interface and its
 // capability model to their own claim: a declared capability must have a surface
