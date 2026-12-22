@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { parents } from "../../src/util/shell"
+import { armNoTableWarning, killTree, NO_TABLE_WARNING_EVERY_MS, type ProcessRow, parents, processTable, strays } from "../../src/util/shell"
 
 // T212 — the process table a timeout relies on to end what a command started.
 // `ps` is not everywhere (a slim image, BusyBox), and a reader that quietly
@@ -64,19 +64,220 @@ describe("the process table: ps, then /proc, then an honest warning", () => {
     )
   })
 
-  test("where neither can be read it returns nothing and says so exactly once per process", async () => {
+  /** What `parents` says on stderr while `run` runs. */
+  function saidDuring(run: () => void): string[] {
     const said: string[] = []
     const original = console.error
     console.error = (line: string) => void said.push(line)
     try {
-      ;(await import("../../src/util/shell")).armNoTableWarning()
-      expect(parents({ PATH: "/nonexistent" }, join("/nonexistent", "proc"))).toBeUndefined()
-      expect(parents({ PATH: "/nonexistent" }, join("/nonexistent", "proc"))).toBeUndefined()
-      expect(parents({ PATH: "/nonexistent" }, join("/nonexistent", "proc"))).toBeUndefined()
+      run()
     } finally {
       console.error = original
     }
-    expect(said.filter((line) => line.includes("no process table"))).toHaveLength(1)
+    return said.filter((line) => line.includes("no process table"))
+  }
+
+  /** A directory holding only a `ps` that runs `body`, to stand on the PATH. */
+  function fakePs(body: string): string {
+    const bin = mkdtempSync(join(tmpdir(), "og-ps-"))
+    dirs.push(bin)
+    writeFileSync(join(bin, "ps"), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+    return bin
+  }
+
+  const NO_PROC = join("/nonexistent", "proc")
+
+  // T253 round 2: a frozen pid is killed up to the budget later. Killed and
+  // reaped by someone else meanwhile, its pid may be another process's.
+  test("killTree kills only what it froze and what is still the same process: a pid whose start time changed, or whose SIGSTOP found it gone, is never killed", () => {
+    const self = 50
+    const row = (ppid: number, start: string): ProcessRow => ({ ppid, pgid: 500, start })
+    const before = new Map([
+      [1, { ppid: 0, pgid: 1, start: "boot" }],
+      [self, row(1, "s")],
+      [100, row(self, "sh")],
+      [101, row(100, "A")],
+      [102, row(101, "B")],
+      [103, row(100, "C")],
+    ])
+    // 101 was killed by someone else and its pid reused; 103 had exited before its SIGSTOP.
+    const after = new Map([...before, [101, row(100, "Z")]])
+    let reads = 0
+    const sent: string[] = []
+    const original = console.error
+    console.error = () => {}
+    try {
+      killTree(
+        { pid: 100, exitCode: null, signalCode: null },
+        {
+          self,
+          read: () => (reads++ === 0 ? before : after),
+          send: (pid, how) => {
+            if (pid === 103 && how === "SIGSTOP") throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" })
+            sent.push(`${how} ${pid}`)
+          },
+        },
+      )
+    } finally {
+      console.error = original
+    }
+    const kills = sent.filter((line) => line.startsWith("SIGKILL"))
+    // deepest first by depth, the shell last; never 101 (reused) or 103 (gone before the freeze)
+    expect(kills).toEqual(["SIGKILL 102", "SIGKILL 100"])
+    // 101 is resumed, not left stopped; 103 was never frozen, so it is not signalled again
+    expect(sent.filter((line) => line.startsWith("SIGCONT"))).toEqual(["SIGCONT 101"])
+  })
+
+  /** Runs killTree over `tables` (one per read, the last repeated) and returns what it sent. */
+  function killOver(tables: Array<Map<number, ProcessRow>>, self = 50): string[] {
+    let reads = 0
+    const sent: string[] = []
+    const original = console.error
+    console.error = () => {}
+    try {
+      killTree({ pid: 100, exitCode: null, signalCode: null }, { self, read: () => tables[Math.min(reads++, tables.length - 1)], send: (pid, how) => void sent.push(`${how} ${pid}`) })
+    } finally {
+      console.error = original
+    }
+    return sent
+  }
+
+  test("killTree kills several survivors deepest first by depth, and the shell last", () => {
+    const row = (ppid: number, start: string): ProcessRow => ({ ppid, pgid: 500, start })
+    // 100 (shell) -> 101 -> 102 -> 104, and 100 -> 103; listed shallow-first to rule out reverse listing order
+    const table = new Map([
+      [1, { ppid: 0, pgid: 1, start: "boot" }],
+      [50, row(1, "s")],
+      [100, row(50, "sh")],
+      [103, row(100, "D")],
+      [101, row(100, "A")],
+      [102, row(101, "B")],
+      [104, row(102, "C")],
+    ])
+    const kills = killOver([table]).filter((line) => line.startsWith("SIGKILL"))
+    expect(kills.slice(0, 2)).toEqual(["SIGKILL 104", "SIGKILL 102"])
+    expect(new Set(kills.slice(2, 4))).toEqual(new Set(["SIGKILL 101", "SIGKILL 103"]))
+    expect(kills.at(-1)).toBe("SIGKILL 100")
+    expect(kills).toHaveLength(5)
+  })
+
+  test("killTree does not kill a frozen pid whose group changed by the kill; it resumes it", () => {
+    const row = (ppid: number, pgid: number, start: string): ProcessRow => ({ ppid, pgid, start })
+    const before = new Map([
+      [1, row(0, 1, "boot")],
+      [50, row(1, 500, "s")],
+      [100, row(50, 500, "sh")],
+      [101, row(100, 500, "A")],
+    ])
+    // recorded after the stop with group 500; by the read before the kill, same start time but group 777
+    const after = new Map([...before, [101, row(100, 777, "A")]])
+    const sent = killOver([before, before, after])
+    expect(sent.filter((line) => line.startsWith("SIGKILL"))).toEqual(["SIGKILL 100"])
+    expect(sent.filter((line) => line.startsWith("SIGCONT"))).toEqual(["SIGCONT 101"])
+  })
+
+  test("killTree resumes what it froze and kills only the shell when the table cannot be read again before the kill", () => {
+    const self = 50
+    const table = new Map([
+      [1, { ppid: 0, pgid: 1, start: "boot" }],
+      [self, { ppid: 1, pgid: 500, start: "s" }],
+      [100, { ppid: self, pgid: 500, start: "sh" }],
+      [101, { ppid: 100, pgid: 500, start: "A" }],
+    ])
+    let reads = 0
+    const sent: string[] = []
+    const said: string[] = []
+    const original = console.error
+    console.error = (line: string) => void said.push(line)
+    try {
+      killTree({ pid: 100, exitCode: null, signalCode: null }, { self, read: () => (reads++ < 2 ? table : undefined), send: (pid, how) => void sent.push(`${how} ${pid}`) })
+    } finally {
+      console.error = original
+    }
+    // never left stopped for good: what was frozen is resumed, and only the shell is killed
+    expect(sent.filter((line) => line.startsWith("SIGCONT"))).toEqual(["SIGCONT 101"])
+    expect(sent.filter((line) => line.startsWith("SIGKILL"))).toEqual(["SIGKILL 100"])
+    expect(said.some((line) => line.includes("resumed (SIGCONT), not killed"))).toBe(true)
+  })
+
+  // T253: "no process table could be read" said nothing of which source failed,
+  // or why, and only once per process: a server that hit it once was silent
+  // for good after.
+  test("where neither can be read it returns nothing, and says which source failed and why", () => {
+    armNoTableWarning()
+    const said = saidDuring(() => expect(parents({ PATH: "/nonexistent" }, NO_PROC)).toBeUndefined())
+    expect(said).toHaveLength(1)
+    expect(said[0]).toContain("ps: not found on PATH")
+    expect(said[0]).toContain(`${NO_PROC}: unreadable (ENOENT)`)
+  })
+
+  test("a ps that fails is named with its exit status, and one that hangs with its timeout", () => {
+    armNoTableWarning()
+    const failed = saidDuring(() => expect(parents({ PATH: fakePs("echo 'ps: bad option' >&2; exit 3") }, NO_PROC)).toBeUndefined())
+    expect(failed[0]).toContain("ps: exit 3 (ps: bad option)")
+    armNoTableWarning()
+    const hung = saidDuring(() => expect(parents({ PATH: fakePs("exec /bin/sleep 5") }, NO_PROC, 300)).toBeUndefined())
+    expect(hung[0]).toContain("ps: timed out after 300 ms")
+  })
+
+  test("the warning is rate-limited, not once per process: said again after the interval, with the count it did not say", () => {
+    let now = 1_000_000
+    armNoTableWarning(() => now)
+    const said = saidDuring(() => {
+      for (let i = 0; i < 3; i++) parents({ PATH: "/nonexistent" }, NO_PROC)
+      now += NO_TABLE_WARNING_EVERY_MS
+      parents({ PATH: "/nonexistent" }, NO_PROC)
+    })
+    expect(said).toHaveLength(2)
+    expect(said[1]).toContain("[2 more failed read(s) since the last warning]")
+    armNoTableWarning()
+  })
+
+  // T253: a shell that exits early leaves its children adopted by PID 1, where
+  // no walk down from the shell finds them.
+  test("strays: this group's processes adopted by PID 1, never this process, its ancestors, or another group's", () => {
+    const table = new Map([
+      [1, { ppid: 0, pgid: 1, start: "" }],
+      [10, { ppid: 1, pgid: 10, start: "" }], // the tick's group leader, adopted when the dispatcher died: an ancestor
+      [20, { ppid: 10, pgid: 10, start: "" }], // this process
+      [30, { ppid: 1, pgid: 10, start: "" }], // left behind by an early-exiting shell
+      [31, { ppid: 30, pgid: 10, start: "" }], // its child: not adopted, found by the walk down from 30
+      [40, { ppid: 1, pgid: 40, start: "" }], // another group's orphan
+      [50, { ppid: 20, pgid: 10, start: "" }], // a live child of this process
+    ])
+    expect(strays(table, 20)).toEqual([30])
+    expect(strays(table, 99)).toEqual([])
+  })
+
+  test("strays: never the group's leader, even when it is not on the walk up from this process", () => {
+    // This process was itself re-parented to PID 1; its group's leader, started by the dispatcher, was adopted too.
+    const table = new Map([
+      [1, { ppid: 0, pgid: 1, start: "" }],
+      [10, { ppid: 1, pgid: 10, start: "" }],
+      [20, { ppid: 1, pgid: 10, start: "" }],
+      [30, { ppid: 1, pgid: 10, start: "" }],
+    ])
+    expect(strays(table, 20)).toEqual([30])
+  })
+
+  test("strays: none when the walk up from this process breaks, as when an ancestor exited mid-read", () => {
+    const table = new Map([
+      [1, { ppid: 0, pgid: 1, start: "" }],
+      [10, { ppid: 1, pgid: 10, start: "" }], // the group's leader
+      // 15, this process's parent, exited between the listing and its read: no row
+      [20, { ppid: 15, pgid: 10, start: "" }],
+      [30, { ppid: 1, pgid: 10, start: "" }],
+    ])
+    expect(strays(table, 20)).toEqual([])
+  })
+
+  test("the proc fallback reads the group from field 5 and the start time from field 22 of stat, after the command name", () => {
+    // proc(5): pid (comm) state ppid pgrp session tty_nr tpgid flags minflt cminflt majflt cmajflt utime stime cutime cstime priority nice num_threads itrealvalue starttime ...
+    const root = mkdtempSync(join(tmpdir(), "og-proc-"))
+    dirs.push(root)
+    mkdirSync(join(root, "70"))
+    writeFileSync(join(root, "70", "stat"), "70 (a (b) c) S 60 55 55 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 1 0 987654 1000 200 18446744073709551615\n")
+    expect(processTable({ PATH: "/nonexistent" }, root)).toEqual(new Map([[70, { ppid: 60, pgid: 55, start: "987654" }]]))
   })
 
   test("the freeze that uses the table has a budget well inside the tick's write margin", async () => {
