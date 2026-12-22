@@ -129,10 +129,13 @@ if (sub === "--version" || sub === "-v" || sub === "version") {
 }
 
 // T239: the goal/v1 contract runtime is @cleocode/core/goal when installed, else bundled.
-await loadContractProvider().catch((error: unknown) => {
-  if (jsonOnce) answer(startRefusal("E_INTERNAL", why(error)).body, 1)
-  throw error
-})
+// T272 (owner decision D002): the Stop-hook tick and `status` are hot paths, so
+// they keep the bundled copy and never import @cleocode/core.
+if (sub !== "tick" && sub !== "status")
+  await loadContractProvider().catch((error: unknown) => {
+    if (jsonOnce) answer(startRefusal("E_INTERNAL", why(error)).body, 1)
+    throw error
+  })
 
 if (sub === "status") {
   if (!argv.includes("--json")) usage()
