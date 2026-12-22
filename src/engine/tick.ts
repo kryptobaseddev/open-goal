@@ -28,7 +28,7 @@ import type { TailKind } from "../contract/render"
 import { missingCapabilities, unsupportedCapability } from "./capabilities"
 import { budgetUse, isTerminal, newestRun, setStatus, type RunState } from "./state"
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
-import { type RecordInputs, recordTurn } from "./tick-record"
+import { type RecordInputs, recordTurn, unseenFingerprint } from "./tick-record"
 import { tickAdapter, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
 import { resolveStoreRoots } from "./store-root"
 import { announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "./store"
@@ -382,7 +382,8 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     progressRecorded: record.progress,
     stepsChanged: false,
     activeStalled: false,
-    stallReason: `stalled: no change the host could see for ${live.counters.noProgress} turns`,
+    // T289: a fingerprint that could not be taken is named, so a repo that stays over 64 MiB says why it stalls.
+    stallReason: `stalled: no change the host could see for ${live.counters.noProgress} turns${unseenFingerprint(record.couldNotSee)}`,
     onStall: contract.autonomy.on_stall,
     budgetRatio: budgetUse(live, contract).ratio,
     backstop: false,

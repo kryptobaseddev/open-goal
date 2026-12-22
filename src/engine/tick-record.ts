@@ -20,6 +20,7 @@ import { createHash } from "node:crypto"
 import { closeSync, fstatSync, openSync, readSync } from "node:fs"
 import type { Contract } from "../contract/types"
 import type { RunState, TranscriptCursor } from "./state"
+import { GitOutputOverflow } from "../util/git"
 
 /** What a Stop-time observer can see, injected so the recorder is testable. */
 export type RecordInputs = {
@@ -173,6 +174,12 @@ export type TurnRecord = {
   couldNotSee: string[]
 }
 
+/** T289: " (could not see <the fingerprint gap>)" for a stall reason, or "" when the fingerprint was taken. */
+export const unseenFingerprint = (couldNotSee: readonly string[]): string => {
+  const gap = couldNotSee.find((g) => g.startsWith("the repository fingerprint"))
+  return gap ? ` (could not see ${gap})` : ""
+}
+
 /** The names a progress call may appear under in a transcript. */
 const PROGRESS_TOOLS = /goal_progress|progress|goal-status/i
 
@@ -190,8 +197,8 @@ export async function recordTurn(state: RunState, _contract: Contract, inputs: R
     const fp = await inputs.fingerprint()
     changed = fp !== undefined && fp !== state.fingerprint
     state.fingerprint = fp
-  } catch {
-    couldNotSee.push("the repository fingerprint (it could not be taken)")
+  } catch (error) {
+    couldNotSee.push(error instanceof GitOutputOverflow ? error.gap : "the repository fingerprint (it could not be taken)")
   }
 
   // A claim already on the run is honoured: it is the agent's own statement.

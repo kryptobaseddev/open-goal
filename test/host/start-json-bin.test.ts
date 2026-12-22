@@ -147,7 +147,7 @@ describe.skipIf(!Bun.which("node"))("node dist/cli.js start --json (T266)", () =
     expect(bad.code).toBe(1)
     expect(one(bad.stdout)).toMatchObject({ ok: false, code: "E_STATUS" })
     // T289: start's value flags are not status flags; each is a bad slug, never the legacy live-goal answer.
-    for (const args of [["status", "--json", "--session"], ["status", "--json", "--session", "ordered"], ["status", "--json", "--actor=x"]]) {
+    for (const args of [["status", "--json", "--session"], ["status", "--json", "--session", "ordered"], ["status", "--json", "--actor=x"], ["status", "--json", "ordered", "--session", "x"], ["status", "ordered", "--json", "--actor=x"], ["status", "--json", "ordered", "extra"]]) {
       const flagged = await bin(p.root, args)
       expect(flagged.code).toBe(1)
       expect(one(flagged.stdout)).toMatchObject({ ok: false, code: "E_STATUS" })

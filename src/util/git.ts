@@ -41,7 +41,12 @@ function git(cwd: string, args: string[]): { ok: boolean; out: string; code: num
  *  it. A hash of the first 64 MiB moves whenever the cut does (the sync reader
  *  cut elsewhere), so a fingerprint that needs this output is unknown, which
  *  never counts as progress, instead of a hash of a prefix. */
-export class GitOutputOverflow extends Error {}
+export class GitOutputOverflow extends Error {
+  /** How a turn record and a stall reason name it (T289): a repo that stays over the cap says why it stalls. */
+  get gap(): string {
+    return `the repository fingerprint (${this.message}, so no change in it can be measured)`
+  }
+}
 
 /** T268: `git` without blocking the event loop — the same argv and encoding as
  *  the sync form, so a fingerprint built from it is byte-identical. T289: output
@@ -158,14 +163,15 @@ export async function worktreeSignature(cwd: string, concurrency = 8, top?: stri
  *  taken, so no progress) when any git output it needs is over 64 MiB. */
 export async function fingerprint(cwd: string): Promise<string | undefined> {
   try {
-    return await fingerprintOf(cwd)
+    return await measuredFingerprint(cwd)
   } catch (error) {
     if (error instanceof GitOutputOverflow) return undefined
     throw error
   }
 }
 
-async function fingerprintOf(cwd: string): Promise<string | undefined> {
+/** T289: `fingerprint` that rejects with GitOutputOverflow instead of answering undefined, for a turn that names why it could not see. */
+export async function measuredFingerprint(cwd: string): Promise<string | undefined> {
   // T267: one rev-parse prints all three facts, a line each: inside-work-tree,
   // the work-tree root, then HEAD (the sha, or "HEAD" verbatim when unborn, as
   // the separate call printed). It stops at the first failing option, so fewer

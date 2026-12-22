@@ -31,7 +31,7 @@ import { cleoRunner } from "../src/cli/cleo-runner"
 import { assertOutsideStores, canonicalJson, exportGoals, verifyBundle } from "../src/cli/export"
 import { goalStatus, statusRollupInput } from "../src/cli/status"
 import { cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
-import { fingerprint } from "../src/util/git"
+import { measuredFingerprint } from "../src/util/git"
 import { hasWriteGuard, tickAdapter } from "../src/engine/harness"
 import { lockProviderOf } from "../src/engine/locked-contract"
 import { Store } from "../src/engine/store"
@@ -68,14 +68,15 @@ const positionals = (accept: (arg: string) => boolean): string[] => {
   const out: string[] = []
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i]!
-    // T289: only start takes value flags; status takes none, so `--session` there is its (bad) slug.
-    if (sub === "start" && valueFlags.has(arg)) i++
+    if (valueFlags.has(arg)) i++
     else if (accept(arg)) out.push(arg)
   }
   return out
 }
 // status takes no flag but --json, so anything else is its slug (a "-bad" slug is refused as one).
-const statusSlug = sub === "status" ? positionals((a) => a !== "--json")[0] : undefined
+// T289: and at most one: any further argument (a start flag before or after the slug) is E_STATUS, never ignored.
+const statusArgs = sub === "status" ? argv.slice(1).filter((a) => a !== "--json") : []
+const statusSlug = statusArgs[0]
 const jsonOnce = argv.includes("--json") && (sub === "start" || statusSlug !== undefined)
 let answered = false
 function answer(body: unknown, exit: number): never {
@@ -161,6 +162,7 @@ if (sub === "status") {
   if (!argv.includes("--json")) usage()
   // T266: with a slug, that one goal in the stable open-goal.status/v1 schema, read-only.
   if (statusSlug !== undefined) {
+    if (statusArgs.length > 1) answer({ ok: false, code: "E_STATUS", reason: `status takes --json and at most one slug; unexpected: ${statusArgs.slice(1).join(" ")}` }, 1)
     let state: ReturnType<typeof goalState>
     try {
       state = goalState(store, statusSlug)
@@ -368,7 +370,7 @@ if (payload.trim()) console.error(`ocg tick: received ${payload.length} bytes of
 const result = await tick({
   root,
   store,
-  fingerprint: () => fingerprint(root),
+  fingerprint: () => measuredFingerprint(root),
   payload,
   // T212: the dispatcher's deadline, counted from this process's start, since
   // loading this module and reading stdin ran on the dispatcher's clock too.

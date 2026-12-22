@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
@@ -114,4 +114,41 @@ describe("turn application (T224)", () => {
       })
     }
   }
+  test("T289: a fingerprint over 64 MiB is no change, keeps the last fingerprint, and the stall reason names it", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ocgoal-turn-overflow-"))
+    roots.push(root)
+    const env = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" }
+    writeFileSync(join(root, "big.txt"), "small\n")
+    for (const args of [["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "init"]]) Bun.spawnSync(["git", ...args], { cwd: root, env, stdout: "pipe", stderr: "pipe" })
+    writeFileSync(join(root, "big.txt"), `${"x".repeat(99)}\n`.repeat(700_000)) // about 70 MB of diff
+    const state = initialRun(contract, { sessionID: "ses", runId: "r1", lock: "x".repeat(64) })
+    setStatus(state, "running")
+    state.turn = 4
+    state.fingerprint = "fp-A"
+    state.counters.noProgress = DEFAULTS.stallTurns - 1
+    state.turnFacts = { tools: 0, goalCalls: 0, stepsChanged: false, progressRecorded: false }
+    const effects: unknown[] = []
+    const host: LoopHost = {
+      options: { ...DEFAULTS, liveChecks: false },
+      store: { recent: () => [] },
+      notes: new Map(),
+      timers: new Map(),
+      factsOf: () => ({ busy: false, forms: new Set(), deferred: [] }) as SessionFacts,
+      contractOf: () => contract,
+      executionRoot: () => root,
+      persist: (s, options) => { effects.push(["persist", s.status, s.reason, options?.announce]); return { written: true, revision: effects.length } as any },
+      notice: (sessionID, message) => { effects.push(["notice", sessionID, message]) },
+      transcript: async (sessionID, text) => { effects.push(["transcript", sessionID, text]) },
+      decide: (sessionID, slug, kind, message, extra) => { effects.push(["decide", sessionID, slug, kind, message, extra]) },
+      summarize: async () => { effects.push(["summarize"]) },
+      admit: async (_s, kind) => { effects.push(["admit", kind]) },
+      schedule: (_s, delayMs, kind) => { effects.push(["schedule", delayMs, kind]) },
+      verify: async () => { effects.push(["verify"]) },
+    }
+    await onTurnEnd(host, state)
+    expect(state.fingerprint).toBe("fp-A")
+    expect(state.counters.noProgress).toBe(DEFAULTS.stallTurns)
+    expect(effects[0]).toMatchObject(["persist", "running", undefined, [{ type: "turn", changed: false, progress: false }]])
+    expect(JSON.stringify(effects)).toContain(`stalled: no change the host could see for ${DEFAULTS.stallTurns} turns (could not see the repository fingerprint (git diff printed more than 64 MiB in ${root}, so no change in it can be measured))`)
+  }, 60000)
 })
