@@ -9713,27 +9713,49 @@ function continuationTail(action) {
 }
 
 // src/engine/tick-record.ts
+import { createHash as createHash4 } from "node:crypto";
 import { closeSync as closeSync3, fstatSync, openSync as openSync3, readSync } from "node:fs";
-function readTranscriptFrom(path, offset) {
+var ANCHOR = 4096;
+function readAt(fd, length, position) {
+  const out = new Uint8Array(Math.max(0, length));
+  let got = 0;
+  while (got < out.length) {
+    const n = readSync(fd, out, got, out.length - got, position + got);
+    if (n === 0)
+      break;
+    got += n;
+  }
+  return out.subarray(0, got);
+}
+function readTranscriptFrom(path, offset, ino) {
   let fd;
   try {
     fd = openSync3(path, "r");
-    const { size, ino } = fstatSync(fd);
-    const bytes = new Uint8Array(Math.max(0, size - offset));
-    let got = 0;
-    while (got < bytes.length) {
-      const n = readSync(fd, bytes, got, bytes.length - got, offset + got);
-      if (n === 0)
-        break;
-      got += n;
+    const stat = fstatSync(fd);
+    let from = ino !== undefined && stat.ino !== ino || stat.size < offset ? 0 : offset;
+    let start = Math.max(0, from - ANCHOR);
+    let buf = readAt(fd, stat.size - start, start);
+    if (from > 0 && buf.length < stat.size - start) {
+      from = start = 0;
+      buf = readAt(fd, fstatSync(fd).size, 0);
     }
-    return { bytes: bytes.subarray(0, got), size, ino };
+    const head = start === 0 ? buf.subarray(0, ANCHOR) : readAt(fd, ANCHOR, 0);
+    return { bytes: buf.subarray(from - start), from, ino: stat.ino, before: buf.subarray(0, from - start), head };
   } catch {
     return;
   } finally {
     if (fd !== undefined)
       closeSync3(fd);
   }
+}
+function anchorAt(head, offset, ...tail) {
+  const hash = createHash4("sha256").update(head.subarray(0, Math.min(ANCHOR, offset)));
+  let skip = tail.reduce((n, part) => n + part.length, 0) - Math.min(ANCHOR, offset);
+  for (const part of tail) {
+    hash.update(part.subarray(Math.min(part.length, Math.max(0, skip))));
+    skip -= part.length;
+  }
+  return hash.digest("hex");
 }
 function countLines(text, totals) {
   for (const line of text.split(`
@@ -9768,18 +9790,17 @@ function usableCursor(cursor, path) {
 }
 function minedIncrementally(state, path, read) {
   const cursor = usableCursor(state.transcript, path);
-  let from = cursor?.offset ?? 0;
-  let got = read(path, from);
-  if (got && from > 0 && (got.ino !== cursor.ino || got.size < from)) {
-    from = 0;
+  let got = read(path, typeof cursor?.anchor === "string" ? cursor.offset : 0, cursor?.ino);
+  if (got && got.from > 0 && anchorAt(got.head, got.from, got.before) !== cursor.anchor)
     got = read(path, 0);
-  }
   if (!got)
     return;
+  const { from } = got;
   const totals = from > 0 ? { toolCalls: cursor.toolCalls, ownerMessages: cursor.ownerMessages, progressCall: cursor.progressCall } : { toolCalls: 0, ownerMessages: 0, progressCall: false };
   const complete = got.bytes.lastIndexOf(10) + 1;
-  countLines(decoder.decode(got.bytes.subarray(0, complete)), totals);
-  state.transcript = { path, ino: got.ino, offset: from + complete, ...totals };
+  const line = got.bytes.subarray(0, complete);
+  countLines(decoder.decode(line), totals);
+  state.transcript = { path, ino: got.ino, offset: from + complete, anchor: anchorAt(got.head, from + complete, got.before, line), ...totals };
   if (complete < got.bytes.length)
     countLines(decoder.decode(got.bytes.subarray(complete)), totals);
   return totals;
@@ -10431,7 +10452,7 @@ var tail = (text, lines = 12, chars = 1200) => {
 };
 
 // src/verify/evidence.ts
-import { createHash as createHash4 } from "node:crypto";
+import { createHash as createHash5 } from "node:crypto";
 import { existsSync as existsSync8, readFileSync as readFileSync8 } from "node:fs";
 import { isAbsolute as isAbsolute3, join as join9, normalize as normalize2, relative as relative3 } from "node:path";
 function inside3(root, path) {
@@ -10439,7 +10460,7 @@ function inside3(root, path) {
   const rel = relative3(root, full);
   return rel && !rel.startsWith("..") && !isAbsolute3(rel) ? full : rel === "" ? full : undefined;
 }
-var digestOf = (bytes) => createHash4("sha256").update(bytes).digest("hex");
+var digestOf = (bytes) => createHash5("sha256").update(bytes).digest("hex");
 var UNREADABLE = "unreadable";
 function captureFileDigests(root, paths) {
   const out = {};
@@ -10728,12 +10749,12 @@ async function verifyClaim(contract, state, deps) {
 }
 
 // src/engine/store-migration.ts
-import { createHash as createHash5 } from "node:crypto";
+import { createHash as createHash6 } from "node:crypto";
 import { cpSync, existsSync as existsSync10, mkdirSync as mkdirSync3, readdirSync as readdirSync5, readFileSync as readFileSync10, rmSync, statSync as statSync3 } from "node:fs";
 import { dirname as dirname5, join as join10 } from "node:path";
 class StoreMigrationError extends Error {
 }
-var sha2562 = (text) => createHash5("sha256").update(text).digest("hex");
+var sha2562 = (text) => createHash6("sha256").update(text).digest("hex");
 function walkGoalDir(dir) {
   const entries = [];
   const symlinks = [];

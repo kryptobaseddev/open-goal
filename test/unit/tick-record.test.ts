@@ -1,5 +1,6 @@
-import { afterAll, describe, expect, test } from "bun:test"
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync } from "node:fs"
+import { afterAll, describe, expect, spyOn, test } from "bun:test"
+import * as fs from "node:fs"
+import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { readTranscriptFrom, recordTurn } from "../../src/engine/tick-record"
@@ -271,17 +272,17 @@ describe("incremental transcript reading (T270)", () => {
   const body = (r: () => number, lines: number) => Array.from({ length: lines }, () => lineKinds[Math.floor(r() * lineKinds.length)]!()).join("\n")
 
   const full = async (path: string) => (await recordTurn(state(), contract, { fingerprint: () => "fp", payload: payloadFor(path), readTranscript: (p) => readFileSync(p, "utf8") })).mined
-  /** The incremental reader, recording what offset each read started at and how many bytes it returned. */
+  /** The incremental reader, recording what offset each read actually started at and how many bytes it returned. */
   const spy = () => {
     const reads: Array<{ offset: number; bytes: number }> = []
-    const read = (p: string, offset: number) => {
-      const got = readTranscriptFrom(p, offset)
-      reads.push({ offset, bytes: got?.bytes.length ?? -1 })
+    const read = (p: string, offset: number, ino?: number) => {
+      const got = readTranscriptFrom(p, offset, ino)
+      reads.push({ offset: got?.from ?? offset, bytes: got?.bytes.length ?? -1 })
       return got
     }
     return { reads, read }
   }
-  const tickOn = (s: RunState, path: string, read: (p: string, o: number) => ReturnType<typeof readTranscriptFrom>) =>
+  const tickOn = (s: RunState, path: string, read: (p: string, o: number, ino?: number) => ReturnType<typeof readTranscriptFrom>) =>
     recordTurn(s, contract, { fingerprint: () => "fp", payload: payloadFor(path), readTranscriptFrom: read }).then((r) => r.mined)
 
   test("random append splits (byte-level, mid-line and mid-character) match a full parse at every tick and read only new bytes", async () => {
@@ -338,19 +339,127 @@ describe("incremental transcript reading (T270)", () => {
     expect(mined).toEqual((await full(path))!)
     expect(mined).toMatchObject({ toolCalls: 3, ownerMessages: 1, progressCall: false })
     expect(reads.at(-1)!.offset).toBe(0)
+    expect(reads.length).toBe(2) // the inode is checked before any byte is read: no wasted read from the old offset
   })
 
   test("an OLD run (no cursor), a cursor missing its totals, or one for another transcript reads from the start", async () => {
     const path = fresh()
     writeFileSync(path, `${transcript([userMsg, toolUse("goal_progress")])}\n`)
     const want = (await full(path))!
-    for (const cursor of [undefined, { path, ino: 1, offset: 5 } as any, { path: "/elsewhere", ino: 1, offset: 5, toolCalls: 9, ownerMessages: 9, progressCall: false }]) {
+    const noAnchor = { path, ino: fs.statSync(path).ino, offset: 5, toolCalls: 9, ownerMessages: 9, progressCall: false }
+    for (const cursor of [undefined, { path, ino: 1, offset: 5 } as any, { path: "/elsewhere", ino: 1, offset: 5, toolCalls: 9, ownerMessages: 9, progressCall: false }, noAnchor]) {
       const s = state(cursor ? { transcript: cursor } : {})
       const { reads, read } = spy()
       expect(await tickOn(s, path, read)).toEqual(want)
       expect(reads.map((x) => x.offset)).toEqual([0])
-      expect(s.transcript).toMatchObject({ path, offset: readFileSync(path).length, toolCalls: 1, ownerMessages: 1, progressCall: true })
+      expect(s.transcript).toMatchObject({ path, offset: readFileSync(path).length, anchor: expect.any(String), toolCalls: 1, ownerMessages: 1, progressCall: true })
     }
+  })
+
+  // A prefix longer than the head anchor, so only the tail anchor can tell the files apart.
+  const longPrefix = `${transcript(Array.from({ length: 120 }, () => toolUse("shell")))}\n`
+
+  test("a COPYTRUNCATE rotation that grows back past the offset falls back to a full read", async () => {
+    const path = fresh()
+    writeFileSync(path, `${longPrefix}${transcript([userMsg, toolUse("goal_progress")])}\n`)
+    const s = state()
+    const { reads, read } = spy()
+    await tickOn(s, path, read)
+    const ino = s.transcript!.ino
+    copyFileSync(path, `${path}.1`)
+    truncateSync(path, 0) // copytruncate: same inode, emptied, then written again
+    appendFileSync(path, `${transcript(Array.from({ length: 200 }, () => toolUse("write")))}\n`)
+    expect(fs.statSync(path).ino).toBe(ino)
+    expect(readFileSync(path).length).toBeGreaterThan(s.transcript!.offset)
+    const mined = await tickOn(s, path, read)
+    expect(mined).toEqual((await full(path))!)
+    expect(mined).toMatchObject({ toolCalls: 200, ownerMessages: 0, progressCall: false })
+    expect(reads.at(-1)!.offset).toBe(0)
+  })
+
+  test("a same-inode truncate that REGROWS past the offset (same first 4 KB, the offset now mid-character) falls back to a full read", async () => {
+    const path = fresh()
+    writeFileSync(path, `${longPrefix}${transcript([userMsg, toolUse("goal_progress")])}\n`)
+    const s = state()
+    const { reads, read } = spy()
+    await tickOn(s, path, read)
+    const offset = s.transcript!.offset
+    truncateSync(path, longPrefix.length)
+    appendFileSync(path, `${transcript([{ type: "assistant", message: { content: [{ type: "text", text: "日本語".repeat(40) }] } }, toolUse("write"), userMsg])}\n`)
+    expect(readFileSync(path).length).toBeGreaterThan(offset)
+    expect(readFileSync(path)[offset - 1]).not.toBe(10) // an incremental read would split a line
+    const mined = await tickOn(s, path, read)
+    expect(mined).toEqual((await full(path))!)
+    expect(mined).toMatchObject({ toolCalls: 121, ownerMessages: 1, progressCall: false })
+    expect(reads.at(-1)!.offset).toBe(0)
+  })
+
+  test("a SHORT read (the file shrank after its size was taken) falls back to a full read", async () => {
+    const path = fresh()
+    writeFileSync(path, `${longPrefix}${transcript([userMsg, toolUse("goal_progress")])}\n`)
+    const s = state()
+    const { reads, read } = spy()
+    await tickOn(s, path, read)
+    appendFileSync(path, `${transcript([toolUse("write")])}\n`)
+    const realFstat = fs.fstatSync
+    // the file is truncated right after its size was taken, so the read hits its end early
+    const fstat = spyOn(fs, "fstatSync").mockImplementationOnce(((fd: number) => {
+      const taken = realFstat(fd)
+      truncateSync(path, longPrefix.length)
+      return taken
+    }) as typeof fs.fstatSync)
+    let mined: Awaited<ReturnType<typeof full>>
+    try {
+      mined = await tickOn(s, path, read)
+    } finally {
+      fstat.mockRestore()
+    }
+    expect(mined).toEqual((await full(path))!)
+    expect(mined).toMatchObject({ toolCalls: 120, ownerMessages: 0, progressCall: false })
+    expect(reads.at(-1)!.offset).toBe(0)
+    expect(s.transcript!.offset).toBe(readFileSync(path).length)
+
+    // the reader itself, without the anchor check behind it: a short read is read again from 0
+    appendFileSync(path, `${transcript([toolUse("write")])}\n`)
+    const shrinkTo = readFileSync(path).length - 10
+    const fstat2 = spyOn(fs, "fstatSync").mockImplementationOnce(((fd: number) => {
+      const taken = realFstat(fd)
+      truncateSync(path, shrinkTo)
+      return taken
+    }) as typeof fs.fstatSync)
+    let got: ReturnType<typeof readTranscriptFrom>
+    try {
+      got = readTranscriptFrom(path, s.transcript!.offset, s.transcript!.ino)
+    } finally {
+      fstat2.mockRestore()
+    }
+    expect(got!.from).toBe(0)
+    expect(Buffer.from(got!.bytes).equals(readFileSync(path))).toBe(true)
+  })
+
+  test("the cursor survives a tick() round-trip through the store, and the next tick reads only new bytes", async () => {
+    const path = fresh()
+    writeFileSync(path, `${transcript([userMsg, toolUse("shell")])}\n`)
+    let saved = JSON.stringify(state({ turn: 3, status: "running" }))
+    const store = storeOf({
+      readRun: () => JSON.parse(saved),
+      writeRun: (s) => {
+        saved = JSON.stringify(s)
+      },
+    })
+    const { reads, read } = spy()
+    const root = goalProject()
+    await tick({ root, store, fingerprint: () => "fp", payload: payloadFor(path), readTranscriptFrom: read, now: 10 })
+    const first = JSON.parse(saved).transcript
+    expect(first).toMatchObject({ path, offset: readFileSync(path).length, anchor: expect.any(String), toolCalls: 1, ownerMessages: 1 })
+    appendFileSync(path, `${transcript([toolUse("goal_progress"), toolUse("write")])}\n`)
+    await tick({ root, store, fingerprint: () => "fp", payload: payloadFor(path), readTranscriptFrom: read, now: 20 })
+    const want = (await full(path))!
+    expect(JSON.parse(saved).transcript).toMatchObject({ offset: readFileSync(path).length, toolCalls: want.toolCalls, ownerMessages: want.ownerMessages, progressCall: want.progressCall })
+    expect(reads).toEqual([
+      { offset: 0, bytes: first.offset },
+      { offset: first.offset, bytes: readFileSync(path).length - first.offset },
+    ])
   })
 
   test("an unreadable transcript is stated and leaves the cursor as it was", async () => {
