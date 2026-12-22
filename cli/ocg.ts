@@ -33,6 +33,7 @@ import { goalStatus, statusRollupInput } from "../src/cli/status"
 import { cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
 import { fingerprint } from "../src/util/git"
 import { hasWriteGuard, tickAdapter } from "../src/engine/harness"
+import { startProviderOf } from "../src/engine/locked-contract"
 import { Store } from "../src/engine/store"
 import { tick, tickDeadlineAt } from "../src/engine/tick"
 import { readTranscriptFrom } from "../src/engine/tick-record"
@@ -365,6 +366,7 @@ const result = await tick({
       shell: boundedShell(runShell, budget.remainingMs),
       ledger: () => store.all(state.slug),
       guarded: hasWriteGuard(tickAdapter(process.env).identity()),
+      startProvider: () => startProviderOf(store, state),
     }),
 }).catch((error: unknown) => {
   // A crash is never the answer. Empty stdout means "no live goal" to the

@@ -151,15 +151,18 @@ export function checkQuotes(root: string, verdict: VerifierVerdict): { ok: boole
   return { ok: true }
 }
 
-export async function verifyClaim(contract: Contract, state: RunState, deps: { root: string; contractText: string; verifier?: VerifierRun; shell?: typeof runShell; onProgress?: (activity: RunState["activity"]) => void; environment?: string[]; loadCore?: () => Promise<ContractProvider>; /** T214: whether the store is out of the worker's reach where this verification runs. The caller declares it from its own adapter, never from the run record: that is in the same file a worker on an unguarded harness can write. Absent means no guard. */ guarded?: boolean; /** T214: the run's ledger, oldest first. The last owner word on a criterion within THIS run decides whether its recorded human pass counts. */ ledger?: () => LedgerRow[]; /** T214: what THIS PROCESS saw the owner decide on a criterion of this run: the typed command, the form, the TUI or a parent's act, each journaled as it was given. The only approval verification honours. Absent means none can be shown. */ receipts?: (criterionId: string) => "approve" | "reject" | undefined }): Promise<VerifyOutcome> {
+export async function verifyClaim(contract: Contract, state: RunState, deps: { root: string; contractText: string; verifier?: VerifierRun; shell?: typeof runShell; onProgress?: (activity: RunState["activity"]) => void; environment?: string[]; loadCore?: () => Promise<ContractProvider>; /** T214: whether the store is out of the worker's reach where this verification runs. The caller declares it from its own adapter, never from the run record: that is in the same file a worker on an unguarded harness can write. Absent means no guard. */ guarded?: boolean; /** T214: the run's ledger, oldest first. The last owner word on a criterion within THIS run decides whether its recorded human pass counts. */ ledger?: () => LedgerRow[]; /** T214: what THIS PROCESS saw the owner decide on a criterion of this run: the typed command, the form, the TUI or a parent's act, each journaled as it was given. The only approval verification honours. Absent means none can be shown. */ receipts?: (criterionId: string) => "approve" | "reject" | undefined ; startProvider?: () => string | undefined }): Promise<VerifyOutcome> {
   const { root } = deps
   const integrity: string[] = []
   const lock = await checkLock(deps.contractText, state.lock, deps.loadCore)
+  // T279: with core missing or broken only one provider could check. When the
+  // start ledger names another provider (a core), its lock algorithm may differ,
+  // so the mismatch is not proof of an edit; otherwise it is a changed contract.
+  const started = !lock.ok && lock.sole ? deps.startProvider?.() : undefined
   if (!lock.ok)
     integrity.push(
-      lock.sole
-        ? // T279: with core missing or broken only one provider could check, so a lock written by another provider's algorithm is not proof of an edit.
-          `the run's lock could not be reproduced by the installed contract provider (${lock.sole}; @cleocode/core/goal did not load): the run was started under a provider whose lock algorithm differs, or the contract was edited. Reinstall the @cleocode/core that started the run; otherwise the owner re-locks with /goal amend confirm or aborts and starts fresh; a worker must never edit .opencode/goals/.`
+      started && started !== lock.sole
+        ? `the run's lock could not be reproduced by the installed contract provider (${lock.sole}): the run was started under ${started}, which did not load here, and its lock algorithm may differ, or the contract was edited. Reinstall ${started.replace(/^cleocode-core@/, "@cleocode/core@")}; otherwise the owner re-locks with /goal amend confirm or aborts and starts fresh; a worker must never edit .opencode/goals/.`
         : "goal.yaml changed since the run started: the contract is sha256-locked for this run. The owner re-locks an amended contract with /goal amend confirm (audit-trailed, generation-bound) or aborts and starts fresh; a worker must never edit .opencode/goals/.",
     )
   if (contract.protect.length) {

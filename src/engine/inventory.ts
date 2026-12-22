@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 import type { Contract } from "../contract/types"
-import { parseContract } from "../contract/provider"
+import { checkLockSettled, parseContract } from "../contract/provider"
 import type { GoalSummary } from "../rpc"
 import { isActive, isTerminal, type RunState } from "./state"
 import { Store } from "./store"
@@ -96,7 +96,8 @@ export function projectInventory(store: Store, live: Iterable<RunState> = [], op
       let contract: Contract | undefined = read?.contract
       // The locked generation, not an unaccepted disk edit, defines the
       // started goal's title, oracle count, plan and relationship metadata.
-      if (run && read?.lock !== run.lock) {
+      // T279: a lock only the other contract provider reproduces is skew, not a differing disk contract.
+      if (run && !(read && checkLockSettled(read.text, run.lock).ok)) {
         contract = undefined
         for (const name of [`contract-${run.lock}.yaml`, "contract.yaml"]) {
           try {

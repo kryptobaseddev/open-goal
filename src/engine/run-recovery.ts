@@ -6,7 +6,7 @@
 // unchanged (T219, slice 3 of docs/research/app-split-plan.md).
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
-import { parseContract } from "../contract/provider"
+import { checkLockSettled, parseContract } from "../contract/provider"
 import { M, type EngineMessage } from "../server/messages"
 import type { AmendmentStore } from "./amendments"
 import { isHarnessIdentity } from "./harness-identity"
@@ -53,12 +53,14 @@ export function recoverRuns(host: RecoveryHost) {
     // Every other paused run stays the owner's to resume.
     const acceptedBeforeRestart = state.status === "paused" && host.recoveredAmendmentRuns.has(state.runId)
     if (isActive(state.status) || acceptedBeforeRestart) {
-      let disk: { lock: string } | undefined
+      let disk: { lock: string; text: string } | undefined
       try { disk = host.store.readContract(slug) } catch { disk = undefined }
+      // T279: a lock only the other contract provider reproduces is skew, not an edit.
+      const diskLock = disk && checkLockSettled(disk.text, state.lock).ok ? state.lock : disk?.lock
       const decision = restartDecision({
         status: acceptedBeforeRestart ? "running" : state.status,
         lock: state.lock,
-        ...(disk ? { diskLock: disk.lock } : {}),
+        ...(diskLock ? { diskLock } : {}),
         runIntact: intact,
         interruptedWrite: host.amendmentReviews.all().some((p) => p.slug === slug && p.runId === state!.runId && p.status === "executing"),
       })

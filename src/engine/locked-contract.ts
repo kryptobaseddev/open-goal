@@ -14,7 +14,7 @@ export type LoadedContract = { contract: Contract; lock: string; text: string }
 /** The engine's per-slug contract cache, passed by reference. */
 export type ContractCache = Map<string, LoadedContract>
 /** The store reads the contract rules take. */
-export type ContractStoreReader = Pick<Store, "readContract" | "locate" | "roots" | "ledger">
+export type ContractStoreReader = Pick<Store, "readContract" | "locate" | "roots" | "ledger" | "recent">
 
 export function loadContract(store: ContractStoreReader, cache: ContractCache, slug: string): LoadedContract | { error: string } {
   const read = store.readContract(slug)
@@ -69,14 +69,22 @@ export function lockedContract(store: ContractStoreReader, cache: ContractCache,
 
 /** T279: the text reproduces the run's lock under either contract provider
  *  (checkLock); a lock only the other provider reproduces is skew, journalled
- *  once per run like the verification does (RunState.lockSkew). */
+ *  once per run: RunState.lockSkew, or the ledger when the row was not saved. */
 function reproduces(store: ContractStoreReader, state: RunState, text: string): boolean {
   const check = checkLockSettled(text, state.lock)
-  if (check.skew && state.lockSkew !== check.skew.core) {
-    state.lockSkew = check.skew.core
-    store.ledger(state.slug, { type: "contract-lock-skew", runId: state.runId, ...check.skew, source: "engine" })
+  const core = check.skew?.core
+  if (check.skew && state.lockSkew !== core) {
+    state.lockSkew = core
+    if (!store.recent(state.slug, 5000).some((e) => e.type === "contract-lock-skew" && e.runId === state.runId && e.core === core))
+      store.ledger(state.slug, { type: "contract-lock-skew", runId: state.runId, ...check.skew, source: "engine" })
   }
   return check.ok
+}
+
+/** T279: the contract provider the start ledger event names for this run (T276), if any. */
+export function startProviderOf(store: Pick<Store, "recent">, state: Pick<RunState, "slug" | "runId">): string | undefined {
+  const start = store.recent(state.slug, 5000).findLast((e) => e.type === "start" && e.runId === state.runId)
+  return typeof start?.contractProvider === "string" ? start.contractProvider : undefined
 }
 
 /** The exact supported recovery call for a divergent generation. */
