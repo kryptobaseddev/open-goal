@@ -100,6 +100,34 @@ await readStatus(projectRoot, { slug: "g" }) // GoalStateJson: what `ocg status 
 
 It is read-only. `opts.env` (default `process.env`) is where `OCGOAL_CLEO_BIN` names the cleo CLI for the rollup, which still spawns `cleo`, in `projectRoot`, only when the contract has a `cleo:` block. Where the bin prints an error line, the function throws instead: a `GoalStateError` whose `code` is `E_STATUS` or `E_STATE_CORRUPT`, or the underlying error (the bin's `E_INTERNAL`).
 
+`opts.cleo` (T292) is a typed reader that answers the rollup's CLEO reads in-process, so a goal with a `cleo:` block spawns nothing and no CLI grammar is parsed. It is a `CleoReader`; it and its shapes are exported types of `@cleocode/goal/status`. Each method returns the value or a promise of it:
+
+| method | returns | the default reader runs |
+|---|---|---|
+| `task(id)` | `CleoTaskRecord`: `{id, title, status, acceptance, verification: {gates, evidence: {<gate>: {atoms: CleoEvidenceAtom[]}}}}`; for a saga or epic only `title` and `status` are read; `verification` and each gate may be `null`, so CLEO's own `Task` and `TaskRecord` assign as they are | `cleo show <id>` → `data.task` |
+| `tasks?(ids)` (optional) | `CleoTaskRecord[]`, full records of the declared tasks outside the epics, in one read | `cleo show <id>... --full` → `data.tasks` for two or more ids, `data.task` for one |
+| `children(epicId)` | `CleoTaskRecord[]`, every direct child as a full record | `cleo list --parent <epicId> --full --limit 0` → `data.tasks` |
+| `sagaMembers(sagaId)` | `CleoSagaMember[]`: `{epicId}` | `cleo saga members <sagaId>` → `data.members` |
+| `rollup(sagaId)` | `CleoSagaCounts`: `{total, done, active, blocked, pending, completionPct}` | `cleo saga rollup <sagaId>` → `data` |
+
+The rollup calls `sagaMembers`, `rollup` and `task` for a declared `saga`; `task` and `children` per epic (the declared ones, else the saga's members); and, for the declared tasks outside those epics, one `tasks(ids)` when the reader has it, else `task(id)` per id (with full records). A task's `acceptance` counts rows (row N is `AC<N>`), a gate is proven when `verification.gates[gate] === true`, and an AC when a `satisfies` atom names it in `targetAcAlias`. A method that throws or returns `undefined` or `null` is never guessed at: it is listed in `cleo.unread` (`cleo task(T1) failed: <message>`, `cleo tasks(T1, T2) returned nothing`) and its node is left absent; `null` rows in a list are no task, and ids that `tasks(ids)` gives no record for are named (`cleo tasks(T1, T2) returned no record for T2`).
+
+Without `opts.cleo` (and always in the bin) the default reader spawns `cleo` (`OCGOAL_CLEO_BIN`) with exactly the argv above, the same spawns as before T292 (one batched `show` for the loose tasks; a single loose task, which CLEO answers as `data.task`, is now read rather than dropped), and unwraps each LAFS envelope: `exit 0` with one JSON object `{"success": true, "data": {...}}` on stdout. A non-zero exit, `"success": false`, unusable JSON or a spawn failure is listed in `unread` as before, e.g. `cleo saga rollup T1 → exit 1: <error.message>`.
+
+```js
+import { readStatus } from "@cleocode/goal/status"
+
+await readStatus(projectRoot, {
+  cleo: {
+    task: (id) => store.task(id),
+    tasks: (ids) => store.tasks(ids),
+    children: (epicId) => store.children(epicId),
+    sagaMembers: (sagaId) => store.sagaMembers(sagaId),
+    rollup: (sagaId) => store.sagaRollup(sagaId),
+  },
+})
+```
+
 Timing on this repository's own store (Node 26.12.1, Apple silicon, median of 10, no `cleo:` rollup): in-process `readStatus(projectRoot)` 3.9 ms against 135 ms for a spawned `node dist/cli.js status --json`; with a slug 0.2 ms against 114 ms. Importing the module once costs about 7 ms.
 
 ## Quick start

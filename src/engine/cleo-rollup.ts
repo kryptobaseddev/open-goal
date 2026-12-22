@@ -163,48 +163,126 @@ export function proofTotals(tasks: CleoTaskProof[]): CleoProofTotals {
   return totals
 }
 
-/** A read function that records every refusal verbatim instead of throwing. */
-function reader(runCleo: CleoRun, unread: string[]) {
-  return async (argv: string[]): Promise<any | undefined> => {
+/** A failed CLI read, already worded as the `unread` line (`cleo <argv> → exit N: …`). */
+export class CleoReadError extends Error {}
+
+/** One CLEO evidence atom; the rollup reads `kind` and, for `satisfies`, `targetAcAlias`. */
+export type CleoEvidenceAtom = { kind?: string; targetAcAlias?: string }
+
+/**
+ * A task as CLEO's full record carries it (`cleo show <id> --full`), trimmed to what
+ * the rollup reads. No index signature and null where CLEO has null, so CLEO's own
+ * Task and TaskRecord assign to it as they are.
+ */
+export type CleoTaskRecord = {
+  id?: string
+  title?: string
+  status?: string
+  /** Only the count matters: row N is `AC<N>`. */
+  acceptance?: unknown[]
+  verification?: {
+    gates?: Partial<Record<CleoGate, boolean | null>>
+    evidence?: Partial<Record<CleoGate, { atoms?: CleoEvidenceAtom[] }>>
+  } | null
+}
+
+/** One row of `cleo saga members <saga>` (`data.members[]`). */
+export type CleoSagaMember = { epicId: string }
+
+/** CLEO's `cleo saga rollup <saga>` aggregate (`data`); no `total` means no aggregate. */
+export type CleoSagaCounts = { total: number; done?: number; active?: number; blocked?: number; pending?: number; completionPct?: number }
+
+type Read<T> = T | null | undefined | Promise<T | null | undefined>
+
+/**
+ * T292 — the typed reads the rollup needs, so a caller that holds CLEO's data
+ * (CLEO itself, in-process) answers them without a CLI grammar. A method that
+ * throws or returns undefined is listed in `unread` like a failed CLI read.
+ */
+export type CleoReader = {
+  /**
+   * One task's record. For a saga or an epic only `title` and `status` are read; for a
+   * declared task outside the epics (when `tasks` is absent) the full record.
+   */
+  task(id: string): Read<CleoTaskRecord>
+  /** Optional batch: the full records of the declared tasks outside the epics, in one read. */
+  tasks?(ids: string[]): Read<CleoTaskRecord[]>
+  /** Every direct child of an epic, as full records. */
+  children(epicId: string): Read<CleoTaskRecord[]>
+  sagaMembers(sagaId: string): Read<CleoSagaMember[]>
+  rollup(sagaId: string): Read<CleoSagaCounts>
+}
+
+/**
+ * The default reader: the cleo CLI through `runCleo`, each answer unwrapped from
+ * its LAFS envelope. A refusal, unusable JSON or a spawn failure throws a
+ * CleoReadError worded as the `unread` line.
+ */
+export function cleoReader(runCleo: CleoRun): CleoReader {
+  const read = async (argv: string[]): Promise<Record<string, any>> => {
+    let out: { stdout: string; exit: number }
     try {
-      const { stdout, exit } = await runCleo(argv)
-      if (exit !== 0) {
-        unread.push(`cleo ${argv.join(" ")} → exit ${exit}: ${cleoRefusal(stdout)}`)
-        return undefined
-      }
-      const parsed = envelope(stdout)
-      if (!parsed) unread.push(`cleo ${argv.join(" ")} returned no usable JSON`)
-      return parsed
+      out = await runCleo(argv)
     } catch (error) {
-      unread.push(`cleo ${argv.join(" ")} failed: ${why(error)}`)
-      return undefined
+      throw new CleoReadError(`cleo ${argv.join(" ")} failed: ${why(error)}`)
     }
+    if (out.exit !== 0) throw new CleoReadError(`cleo ${argv.join(" ")} → exit ${out.exit}: ${cleoRefusal(out.stdout)}`)
+    const parsed = envelope(out.stdout)
+    if (!parsed) throw new CleoReadError(`cleo ${argv.join(" ")} returned no usable JSON`)
+    return asRecord(parsed.data)
+  }
+  return {
+    task: async (id) => asRecord((await read(["show", id])).task),
+    // One id answers `data.task`, two or more `data.tasks`.
+    tasks: async (ids) => {
+      const data = await read(["show", ...ids, "--full"])
+      return (Array.isArray(data.tasks) ? data.tasks : data.task ? [data.task] : []) as CleoTaskRecord[]
+    },
+    children: async (epicId) => rows((await read(["list", "--parent", epicId, "--full", "--limit", "0"])).tasks) as CleoTaskRecord[],
+    sagaMembers: async (sagaId) => rows((await read(["saga", "members", sagaId])).members) as CleoSagaMember[],
+    rollup: async (sagaId) => (await read(["saga", "rollup", sagaId])) as CleoSagaCounts,
   }
 }
 
 const rows = (value: unknown): unknown[] => (Array.isArray(value) ? value : [])
+/** The records of a list, without null or non-object entries (no phantom task). */
+const present = (value: unknown): CleoTaskRecord[] => rows(value).filter((row) => typeof row === "object" && row !== null) as CleoTaskRecord[]
+
 
 /**
- * Read the rollup for a goal's targets. ONE read per epic (`show` + `list`) plus
- * one `show` for any declared task outside those epics; a `saga` adds `members`
- * and `rollup`. Nothing is written, and any failed read appears in `unread`.
+ * Read the rollup for a goal's targets. Per epic one `task` + one `children`;
+ * the declared tasks outside those epics in one `tasks` (else one `task` each);
+ * a `saga` adds `sagaMembers`, `rollup` and its own `task`. Nothing is written, and any failed read appears
+ * in `unread`.
  */
-export async function readRollup(targets: CleoRollupTargets, runCleo: CleoRun, goal: GoalCriterionRollup[] = []): Promise<CleoRollup> {
+export async function readRollup(targets: CleoRollupTargets, cleo: CleoReader, goal: GoalCriterionRollup[] = []): Promise<CleoRollup> {
   const unread: string[] = []
-  const read = reader(runCleo, unread)
+  const ask = async <T>(label: string, read: () => Read<T>): Promise<T | undefined> => {
+    try {
+      const value = await read()
+      if (value === undefined || value === null) {
+        unread.push(`cleo ${label} returned nothing`)
+        return undefined
+      }
+      return value
+    } catch (error) {
+      unread.push(error instanceof CleoReadError ? error.message : `cleo ${label} failed: ${why(error)}`)
+      return undefined
+    }
+  }
 
   const memberIds: string[] = []
   let cleoSaga: CleoSagaRollup["cleo"]
   let sagaTitle: string | undefined
   let sagaStatus: string | undefined
-  if (targets.saga) {
-    const members = await read(["saga", "members", targets.saga])
-    for (const row of rows(members?.data?.members)) {
+  const saga = targets.saga
+  if (saga) {
+    const members = await ask(`sagaMembers(${saga})`, () => cleo.sagaMembers(saga))
+    for (const row of rows(members)) {
       const id = asRecord(row).epicId
       if (typeof id === "string" && id) memberIds.push(id)
     }
-    const rollup = await read(["saga", "rollup", targets.saga])
-    const data = asRecord(rollup?.data)
+    const data = asRecord(await ask(`rollup(${saga})`, () => cleo.rollup(saga)))
     if (typeof data.total === "number")
       cleoSaga = {
         total: Number(data.total),
@@ -214,8 +292,7 @@ export async function readRollup(targets: CleoRollupTargets, runCleo: CleoRun, g
         pending: Number(data.pending ?? 0),
         completionPct: Number(data.completionPct ?? 0),
       }
-    const shown = await read(["show", targets.saga])
-    const task = asRecord(shown?.data?.task)
+    const task = asRecord(await ask(`task(${saga})`, () => cleo.task(saga)))
     if (typeof task.title === "string") sagaTitle = task.title
     if (typeof task.status === "string") sagaStatus = task.status
   }
@@ -224,10 +301,8 @@ export async function readRollup(targets: CleoRollupTargets, runCleo: CleoRun, g
   const seen = new Set<string>()
   const epicIds = targets.epics.length ? targets.epics : memberIds
   for (const epicId of epicIds) {
-    const shown = await read(["show", epicId])
-    const epicTask = asRecord(shown?.data?.task)
-    const listed = await read(["list", "--parent", epicId, "--full", "--limit", "0"])
-    const tasks = rows(listed?.data?.tasks).map(taskProof)
+    const epicTask = asRecord(await ask(`task(${epicId})`, () => cleo.task(epicId)))
+    const tasks = present(await ask(`children(${epicId})`, () => cleo.children(epicId))).map(taskProof)
     for (const task of tasks) seen.add(task.id)
     epics.push({
       id: epicId,
@@ -239,11 +314,21 @@ export async function readRollup(targets: CleoRollupTargets, runCleo: CleoRun, g
   }
 
   const missing = targets.tasks.filter((id) => !seen.has(id))
-  let loose: CleoTaskProof[] = []
-  if (missing.length) {
-    const shown = await read(["show", ...missing, "--full"])
-    loose = rows(shown?.data?.tasks).map(taskProof)
-  }
+  const loose: CleoTaskProof[] = []
+  if (missing.length && cleo.tasks) {
+    const label = `tasks(${missing.join(", ")})`
+    const records = await ask(label, () => cleo.tasks!(missing))
+    if (records) {
+      loose.push(...present(records).map(taskProof))
+      const got = new Set(loose.map((task) => task.id))
+      const absent = missing.filter((id) => !got.has(id))
+      if (absent.length) unread.push(`cleo ${label} returned no record for ${absent.join(", ")}`)
+    }
+  } else
+    for (const id of missing) {
+      const task = await ask(`task(${id})`, () => cleo.task(id))
+      if (task !== undefined) loose.push(taskProof(task))
+    }
 
   const sagaProof = proofTotals(epics.flatMap((epic) => epic.tasks))
   const totals = proofTotals([...epics.flatMap((epic) => epic.tasks), ...loose])

@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { cleoRollupReport, cleoRollupSummary, proofTotals, readRollup, taskProof, type CleoRollupTargets } from "../../src/engine/cleo-rollup"
+import { cleoReader, cleoRollupReport, cleoRollupSummary, proofTotals, readRollup, taskProof, type CleoReader, type CleoRollupTargets } from "../../src/engine/cleo-rollup"
 import type { CleoRun } from "../../src/engine/cleo-bridge"
 import { goalStatus, statusRollupInput } from "../../src/cli/status"
 import { parseContract } from "../../src/contract/parse"
@@ -67,7 +68,7 @@ const TARGETS: CleoRollupTargets = { saga: "T900", epics: ["T910"], tasks: ["T91
 describe("the read-only CLEO evidence rollup (T171 C3)", () => {
   test("proven vs unproven is derived from evidence, not from status or a note", async () => {
     const { run } = fakeCli()
-    const rollup = await readRollup(TARGETS, run, [
+    const rollup = await readRollup(TARGETS, cleoReader(run), [
       { id: "C1", statement: "the rollup exists", status: "pass", essential: true, proves: ["T911#AC1"] },
     ])
     expect(rollup.unread).toEqual([])
@@ -86,7 +87,7 @@ describe("the read-only CLEO evidence rollup (T171 C3)", () => {
 
   test("the report and the compact status summary name proof, open ACs and the criterion map", async () => {
     const { run } = fakeCli()
-    const rollup = await readRollup(TARGETS, run, [{ id: "C1", statement: "the rollup exists", status: "pass", essential: true, proves: ["T911#AC1"] }])
+    const rollup = await readRollup(TARGETS, cleoReader(run), [{ id: "C1", statement: "the rollup exists", status: "pass", essential: true, proves: ["T911#AC1"] }])
     const report = cleoRollupReport(rollup)
     expect(report).toContain("read-only")
     expect(report).toContain("saga T900 Evidence saga (pending)")
@@ -108,13 +109,75 @@ describe("the read-only CLEO evidence rollup (T171 C3)", () => {
       "saga members T900": { stdout: JSON.stringify({ success: false, error: { message: "saga T900 has no members" } }), exit: 1 },
       "saga rollup T900": { stdout: JSON.stringify({ success: false, error: { message: "saga T900 not found" } }), exit: 1 },
     })
-    const rollup = await readRollup({ saga: "T900", epics: [], tasks: [] }, run)
+    const rollup = await readRollup({ saga: "T900", epics: [], tasks: [] }, cleoReader(run))
     expect(rollup.epics).toEqual([])
     expect(rollup.saga).toMatchObject({ id: "T900", proof: { tasks: 0, proven: 0, unproven: 0 } })
     expect(rollup.saga?.cleo).toBeUndefined()
     expect(rollup.unread.join("\n")).toContain("saga T900 has no members")
     expect(rollup.unread.join("\n")).toContain("saga T900 not found")
     expect(cleoRollupSummary(rollup)).toContain("2 CLEO read(s) unavailable")
+  })
+
+  test("T292: a typed reader that throws or answers nothing is listed in unread, and its node is absent", async () => {
+    const reader: CleoReader = {
+      task: (id) => (id === "T910" ? { id, title: "Rollup epic", status: "pending" } : undefined),
+      children: () => {
+        throw new Error("store is locked")
+      },
+      sagaMembers: async () => [{ epicId: "T910" }],
+      rollup: async () => undefined,
+    }
+    const rollup = await readRollup({ saga: "T900", epics: [], tasks: ["T920"] }, reader)
+    expect(rollup.unread).toEqual(["cleo rollup(T900) returned nothing", "cleo task(T900) returned nothing", "cleo children(T910) failed: store is locked", "cleo task(T920) returned nothing"])
+    expect(rollup.saga).toMatchObject({ id: "T900", epics: [{ id: "T910", title: "Rollup epic", tasks: [] }] })
+    expect(rollup.saga?.cleo).toBeUndefined()
+    expect(rollup.tasks).toEqual([])
+
+    // with the optional batch, loose tasks are one tasks() read, never task() each
+    const batched = await readRollup({ epics: [], tasks: ["T920", "T921"] }, {
+      ...reader,
+      task: () => {
+        throw new Error("task() must not be called for loose tasks when tasks() exists")
+      },
+      tasks: () => {
+        throw new Error("store is locked")
+      },
+    })
+    expect(batched.unread).toEqual(["cleo tasks(T920, T921) failed: store is locked"])
+  })
+
+  test("T292: one loose task is read from the real single-id `show <id> --full` envelope (data.task, not data.tasks)", async () => {
+    // test/fixtures/cleo-show-single-full.json is `cleo show T290 --full` verbatim (cleo 2026.12.18)
+    const real = readFileSync(join(import.meta.dir, "..", "fixtures", "cleo-show-single-full.json"), "utf8")
+    const { run, calls } = fakeCli({ "show T290 --full": { stdout: real, exit: 0 } })
+    const rollup = await readRollup({ epics: [], tasks: ["T290"] }, cleoReader(run))
+    expect(calls).toEqual([["show", "T290", "--full"]])
+    expect(rollup.unread).toEqual([])
+    expect(rollup.tasks).toMatchObject([{ id: "T290", proven: false, acs: { total: 2, proven: 0 } }])
+    expect(rollup.totals.tasks).toBe(1)
+  })
+
+  test("T292: null answers are listed like undefined, null rows are no task, and a short tasks() names the missing ids", async () => {
+    const reader: CleoReader = {
+      task: () => null,
+      children: () => [null as never, { id: "T911", title: "kept", status: "pending", verification: null }],
+      sagaMembers: () => null,
+      rollup: () => null,
+      tasks: (ids) => [{ id: ids[0], title: "one", status: "done", verification: { gates: { implemented: null } } }],
+    }
+    const rollup = await readRollup({ saga: "T900", epics: ["T910"], tasks: ["T911", "T920", "T921"] }, reader)
+    expect(rollup.unread).toEqual([
+      "cleo sagaMembers(T900) returned nothing",
+      "cleo rollup(T900) returned nothing",
+      "cleo task(T900) returned nothing",
+      "cleo task(T910) returned nothing",
+      "cleo tasks(T920, T921) returned no record for T921",
+    ])
+    expect(rollup.epics[0]!.tasks.map((t) => t.id)).toEqual(["T911"])
+    expect(rollup.tasks.map((t) => t.id)).toEqual(["T920"])
+    const none = await readRollup({ epics: [], tasks: ["T920"] }, { ...reader, tasks: () => null })
+    expect(none.unread).toEqual(["cleo tasks(T920) returned nothing"])
+    expect(none.tasks).toEqual([])
   })
 
   test("a done status with no satisfies atom is closed but NOT proven at AC level", () => {

@@ -5,6 +5,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type * as Api from "../../src/cli/status-api"
 import type * as Src from "../../src/cli/status"
+// CLEO's own record types (the @cleocode/core devDependency's @cleocode/contracts).
+import type { Task, TaskRecord } from "@cleocode/contracts"
 
 // T290: dist/status.d.ts is the hand-kept src/cli/status-api.d.ts, self-contained
 // so a NodeNext consumer resolves it. The pins below fail `bun run typecheck` when
@@ -21,7 +23,46 @@ export const pins: [
   Equal<InstanceType<typeof Api.GoalStateError>, InstanceType<typeof Src.GoalStateError>>,
   Equal<typeof Api.GOAL_STATE_SCHEMA, typeof Src.GOAL_STATE_SCHEMA>,
   Equal<typeof Api.STATUS_SCHEMA_VERSION, typeof Src.STATUS_SCHEMA_VERSION>,
-] = [true, true, true, true, true, true, true, true, true]
+  Equal<Api.CleoReader, Src.CleoReader>,
+  Equal<Api.CleoTaskRecord, Src.CleoTaskRecord>,
+  Equal<Api.CleoEvidenceAtom, Src.CleoEvidenceAtom>,
+  Equal<Api.CleoSagaMember, Src.CleoSagaMember>,
+  Equal<Api.CleoSagaCounts, Src.CleoSagaCounts>,
+  Equal<Api.CleoRollup, Src.CleoRollup>,
+] = [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]
+
+// T292: what CLEO holds in-process must assign to the reader's shapes as it is
+// (verification and gates may be null; plain interfaces, no index signatures).
+interface PlainCounts {
+  total: number
+  done: number
+  active: number
+  blocked: number
+  pending: number
+  completionPct: number
+}
+interface PlainMember {
+  epicId: string
+  addedAt: string
+}
+export function assigns(task: Task, record: TaskRecord, counts: PlainCounts, member: PlainMember) {
+  const fromTask: Api.CleoTaskRecord = task
+  const fromRecord: Api.CleoTaskRecord = record
+  const nullVerification: Api.CleoTaskRecord = { ...record, verification: null }
+  const srcTask: Src.CleoTaskRecord = task
+  const srcRecord: Src.CleoTaskRecord = record
+  const sagaCounts: Api.CleoSagaCounts = counts
+  const srcCounts: Src.CleoSagaCounts = counts
+  const sagaMember: Api.CleoSagaMember = member
+  const reader: Api.CleoReader = {
+    task: async () => task,
+    tasks: () => [record],
+    children: () => [task, record],
+    sagaMembers: () => [member],
+    rollup: () => counts,
+  }
+  return [fromTask, fromRecord, nullVerification, srcTask, srcRecord, sagaCounts, srcCounts, sagaMember, reader]
+}
 
 const ROOT = join(import.meta.dir, "..", "..")
 const scratch = mkdtempSync(join(tmpdir(), "ocgoal-status-types-"))

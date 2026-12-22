@@ -30,7 +30,7 @@ import { InstallError, installProject, PACKAGE_NAME } from "../src/cli/install"
 import { cleoRunner } from "../src/cli/cleo-runner"
 import { assertOutsideStores, canonicalJson, exportGoals, verifyBundle } from "../src/cli/export"
 import { readStatus, statusRollupInput } from "../src/cli/status"
-import { cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
+import { cleoReader, cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
 import { measuredFingerprint } from "../src/util/git"
 import { hasWriteGuard, tickAdapter } from "../src/engine/harness"
 import { lockProviderOf } from "../src/engine/locked-contract"
@@ -189,7 +189,7 @@ if (sub === "rollup") {
     process.stdout.write("No CLEO rollup: the live goal's contract has no cleo saga/epics/tasks.\n")
     process.exit(0)
   }
-  const rollup = await readRollup(input.targets, cleoRunner(), input.goal)
+  const rollup = await readRollup(input.targets, cleoReader(cleoRunner()), input.goal)
   process.stdout.write(argv.includes("--json") ? `${JSON.stringify(rollup)}\n` : `${cleoRollupReport(rollup)}\n`)
   process.exit(0)
 }

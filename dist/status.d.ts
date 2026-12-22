@@ -11,6 +11,48 @@ export type HarnessName = "opencode" | "claude" | "codex" | "hermes" | "kimi" | 
 export type HarnessIdentity = { name: HarnessName; version: string | null; capabilities: string[] | null; continuationLimit?: number }
 export type CleoGate = "implemented" | "testsPassed" | "qaPassed"
 
+/** One CLEO evidence atom; the rollup reads `kind` and, for `satisfies`, `targetAcAlias`. */
+export type CleoEvidenceAtom = { kind?: string; targetAcAlias?: string }
+
+/**
+ * A task as CLEO's full record carries it (`cleo show <id> --full`), trimmed to what
+ * the rollup reads. No index signature and null where CLEO has null, so CLEO's own
+ * Task and TaskRecord assign to it as they are.
+ */
+export type CleoTaskRecord = {
+  id?: string
+  title?: string
+  status?: string
+  /** Only the count matters: row N is `AC<N>`. */
+  acceptance?: unknown[]
+  verification?: {
+    gates?: Partial<Record<CleoGate, boolean | null>>
+    evidence?: Partial<Record<CleoGate, { atoms?: CleoEvidenceAtom[] }>>
+  } | null
+}
+
+/** One row of `cleo saga members <saga>` (`data.members[]`). */
+export type CleoSagaMember = { epicId: string }
+
+/** CLEO's `cleo saga rollup <saga>` aggregate (`data`); no `total` means no aggregate. */
+export type CleoSagaCounts = { total: number; done?: number; active?: number; blocked?: number; pending?: number; completionPct?: number }
+
+type Read<T> = T | null | undefined | Promise<T | null | undefined>
+/** T292: the typed reads the rollup needs; a method that throws or returns undefined is listed in `unread`. */
+export type CleoReader = {
+  /**
+   * One task's record. For a saga or an epic only `title` and `status` are read; for a
+   * declared task outside the epics (when `tasks` is absent) the full record.
+   */
+  task(id: string): Read<CleoTaskRecord>
+  /** Optional batch: the full records of the declared tasks outside the epics, in one read. */
+  tasks?(ids: string[]): Read<CleoTaskRecord[]>
+  /** Every direct child of an epic, as full records. */
+  children(epicId: string): Read<CleoTaskRecord[]>
+  sagaMembers(sagaId: string): Read<CleoSagaMember[]>
+  rollup(sagaId: string): Read<CleoSagaCounts>
+}
+
 export type GoalCriterionRollup = { id: string; statement: string; status: CriterionStatus; essential: boolean; proves: string[] }
 export type CleoTaskProof = {
   id: string
@@ -98,7 +140,8 @@ export declare class GoalStateError extends Error {
   constructor(code: "E_STATUS" | "E_STATE_CORRUPT", message: string)
 }
 
-export type ReadStatusOptions = { slug?: string; env?: Readonly<Record<string, string | undefined>> }
+/** T292: cleo answers the rollup's reads in-process; without it the cleo CLI is spawned. */
+export type ReadStatusOptions = { slug?: string; env?: Readonly<Record<string, string | undefined>>; cleo?: CleoReader }
 
 /**
  * The object `ocg status --json [<slug>]` prints, read in-process and read-only.
