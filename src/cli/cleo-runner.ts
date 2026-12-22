@@ -4,8 +4,8 @@
 import { spawn } from "node:child_process"
 import type { CleoRun } from "../engine/cleo-bridge"
 
-/** Spawn the cleo CLI with a hard timeout; every failure resolves with a non-zero exit. */
-export function cleoRunner(command = process.env.OCGOAL_CLEO_BIN ?? "cleo", timeoutMs = 15000): CleoRun {
+/** Spawn the cleo CLI with a hard timeout, in cwd (T290: the project's root, never the caller's directory); every failure resolves with a non-zero exit. */
+export function cleoRunner(command = process.env.OCGOAL_CLEO_BIN ?? "cleo", timeoutMs = 15000, cwd?: string): CleoRun {
   return (argv) =>
     new Promise((resolve) => {
       let stdout = ""
@@ -16,7 +16,7 @@ export function cleoRunner(command = process.env.OCGOAL_CLEO_BIN ?? "cleo", time
         clearTimeout(timer)
         resolve({ stdout, exit })
       }
-      const child = spawn(command, argv, { stdio: ["ignore", "pipe", "ignore"] })
+      const child = spawn(command, argv, { stdio: ["ignore", "pipe", "ignore"], ...(cwd ? { cwd } : {}) })
       const timer = setTimeout(() => child.kill(), timeoutMs)
       child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
         if (stdout.length < 16 * 1024 * 1024) stdout += chunk

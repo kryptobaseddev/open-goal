@@ -1,0 +1,109 @@
+// T290: the declarations of @cleocode/goal/status (dist/status.js), self-contained:
+// they import nothing, so a consumer under any moduleResolution (NodeNext
+// included) gets these exact types and nothing from src/. Hand-kept; build:cli
+// copies this file to dist/status.d.ts, and test/unit/status-api-types.test.ts
+// fails typecheck when a type here drifts from src/cli/status.ts.
+
+export type Status = "running" | "waiting" | "verifying" | "paused" | "blocked" | "needs_review" | "budget_limited" | "backstop_limited" | "complete" | "failed" | "aborted" | "superseded"
+export type CriterionStatus = "unknown" | "pass" | "fail" | "claimed" | "stale" | "disputed"
+export type StartProvenance = { actor?: string; onBehalfOf?: string; delegation?: string; source?: string; agent?: string }
+export type HarnessName = "opencode" | "claude" | "codex" | "hermes" | "kimi" | "unknown"
+export type HarnessIdentity = { name: HarnessName; version: string | null; capabilities: string[] | null; continuationLimit?: number }
+export type CleoGate = "implemented" | "testsPassed" | "qaPassed"
+
+export type GoalCriterionRollup = { id: string; statement: string; status: CriterionStatus; essential: boolean; proves: string[] }
+export type CleoTaskProof = {
+  id: string
+  title: string
+  status: string
+  proven: boolean
+  gates: Record<CleoGate, boolean>
+  unprovenGates: CleoGate[]
+  evidenceAtoms: number
+  acs: { total: number; proven: number; open: string[] }
+}
+export type CleoProofTotals = { tasks: number; proven: number; unproven: number; closed: number; acs: { total: number; proven: number; unproven: number } }
+export type CleoEpicRollup = { id: string; title?: string; status?: string; tasks: CleoTaskProof[]; proof: CleoProofTotals }
+export type CleoSagaRollup = {
+  id: string
+  title?: string
+  status?: string
+  cleo?: { total: number; done: number; active: number; blocked: number; pending: number; completionPct: number }
+  epics: CleoEpicRollup[]
+  proof: CleoProofTotals
+}
+export type CleoRollup = {
+  schemaVersion: 1
+  source: "cleo-cli"
+  goal: GoalCriterionRollup[]
+  saga: CleoSagaRollup | null
+  epics: CleoEpicRollup[]
+  tasks: CleoTaskProof[]
+  totals: CleoProofTotals
+  unread: string[]
+}
+
+export declare const STATUS_SCHEMA_VERSION = 1
+export type StatusCriterion = { id: string; statement: string; status: CriterionStatus; essential: boolean; invariant: boolean; by: string | null; detail: string | null }
+
+/** What `ocg status --json` prints (no slug): the live goal, else the newest finished one, else status "none". */
+export type GoalStatusJson = {
+  schemaVersion: typeof STATUS_SCHEMA_VERSION
+  goal: string | null
+  runId: string | null
+  title: string
+  status: Status | "none"
+  priority?: "low" | "medium" | "high"
+  harness?: HarnessIdentity
+  turn: number
+  reason: string | null
+  criteria: StatusCriterion[]
+  proven: number
+  total: number
+  cleo?: CleoRollup
+  workstreams?: Array<{ id: string; title: string; task: string; worker: string; done_when: string; status: string; reason?: string; at?: number }>
+  workstreamsProven?: { total: number; accepted: number; rejected: number; pending: number; proven: boolean }
+  budget: { ratio: number; parts: Array<{ name: string; used: number; limit: number }> }
+  verdict: { passed: boolean; lines: string[]; turn: number } | null
+  blocker: { key: string; count: number; reason: string } | null
+  updatedAt: number
+}
+/** The schemaVersion 1 object `ocg status --json` prints (no slug), as CLEO names it. */
+export type GoalRuntimeStatus = GoalStatusJson
+
+export declare const GOAL_STATE_SCHEMA = "open-goal.status/v1"
+export type GoalHold =
+  | { kind: "blocker"; reason: string; count: number; needs: string | null }
+  | { kind: "wait"; reason: string; until: number }
+  | { kind: "pending"; reason: string; since: number }
+/** What `ocg status --json <slug>` prints: one goal in open-goal.status/v1. */
+export type GoalStateJson = {
+  schema: typeof GOAL_STATE_SCHEMA
+  slug: string
+  state: "live" | "finished" | "missing"
+  status: Status | "draft" | null
+  runId: string | null
+  lock: string | null
+  harness: string | null
+  turn: number | null
+  lastTick: { at: number; turn: number } | null
+  holds: GoalHold[]
+  updatedAt: number | null
+  provenance?: StartProvenance
+}
+
+/** A status read with no honest answer: E_STATUS (not a goal id) or E_STATE_CORRUPT (an unreadable run.json). */
+export declare class GoalStateError extends Error {
+  readonly code: "E_STATUS" | "E_STATE_CORRUPT"
+  constructor(code: "E_STATUS" | "E_STATE_CORRUPT", message: string)
+}
+
+export type ReadStatusOptions = { slug?: string; env?: Readonly<Record<string, string | undefined>> }
+
+/**
+ * The object `ocg status --json [<slug>]` prints, read in-process and read-only.
+ * The CLEO rollup's `cleo` runs in projectRoot. Throws GoalStateError or an I/O error.
+ */
+export declare function readStatus(projectRoot: string, opts: ReadStatusOptions & { slug: string }): Promise<GoalStateJson>
+export declare function readStatus(projectRoot: string, opts?: ReadStatusOptions & { slug?: undefined }): Promise<GoalRuntimeStatus>
+export declare function readStatus(projectRoot: string, opts?: ReadStatusOptions): Promise<GoalRuntimeStatus | GoalStateJson>

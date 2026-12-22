@@ -89,7 +89,7 @@ The goal/v1 contract comes from the optional peer `@cleocode/core` when it is in
 
 #### In-process: `@cleocode/goal/status` (for CLEO)
 
-CLEO can read the same objects without spawning the bin. `@cleocode/goal/status` is `dist/status.js`, a plain-Node ESM file (no Bun, no OpenCode imports, never loads `@cleocode/core`) with types in `dist/status.d.ts`. `ocg status --json` calls this function too, so the two cannot drift:
+CLEO can read the same objects without spawning the bin. `@cleocode/goal/status` is `dist/status.js`, a plain-Node ESM file (no Bun, no OpenCode imports, never loads `@cleocode/core`) with self-contained types in `dist/status.d.ts` (no imports, so they resolve under `moduleResolution: NodeNext`). `ocg status --json` calls this function too, so the two cannot drift:
 
 ```js
 import { readStatus, GoalStateError } from "@cleocode/goal/status"
@@ -98,7 +98,7 @@ await readStatus(projectRoot)                // GoalRuntimeStatus: what `ocg sta
 await readStatus(projectRoot, { slug: "g" }) // GoalStateJson: what `ocg status --json g` prints (open-goal.status/v1)
 ```
 
-It is read-only. `opts.env` (default `process.env`) is where `OCGOAL_CLEO_BIN` names the cleo CLI for the rollup, which still spawns `cleo` only when the contract has a `cleo:` block. Where the bin prints an error line, the function throws instead: a `GoalStateError` whose `code` is `E_STATUS` or `E_STATE_CORRUPT`, or the underlying error (the bin's `E_INTERNAL`).
+It is read-only. `opts.env` (default `process.env`) is where `OCGOAL_CLEO_BIN` names the cleo CLI for the rollup, which still spawns `cleo`, in `projectRoot`, only when the contract has a `cleo:` block. Where the bin prints an error line, the function throws instead: a `GoalStateError` whose `code` is `E_STATUS` or `E_STATE_CORRUPT`, or the underlying error (the bin's `E_INTERNAL`).
 
 Timing on this repository's own store (Node 26.12.1, Apple silicon, median of 10, no `cleo:` rollup): in-process `readStatus(projectRoot)` 3.9 ms against 135 ms for a spawned `node dist/cli.js status --json`; with a slug 0.2 ms against 114 ms. Importing the module once costs about 7 ms.
 

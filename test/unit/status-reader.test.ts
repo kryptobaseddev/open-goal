@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import pkg from "../../package.json"
@@ -72,4 +72,38 @@ describe("readStatus matches ocg status --json", () => {
     expect(pkg.exports).toMatchObject({ ".": "./server.ts", "./server": "./server.ts", "./tui": "./dist/tui.js", "./rpc": "./rpc.ts", "./status": { types: "./dist/status.d.ts", default: "./dist/status.js" } })
     for (const path of ["dist/status.js", "dist/status.d.ts"]) expect(existsSync(join(ROOT, path))).toBe(true)
   })
+})
+
+// T290 review: the rollup's cleo runs in projectRoot, never in the caller's directory.
+test("with a cleo: block, the rollup's cleo runs in projectRoot whatever the process cwd, as the bin's does", async () => {
+  const rolled = join(scratch, "rolled")
+  const store = new Store(rolled)
+  const text = `${CONTRACT("demo")}cleo:\n  tasks: [T171]\n`
+  mkdirSync(store.dir("demo"), { recursive: true })
+  writeFileSync(store.contractPath("demo"), text)
+  const parsed = parseContract(text, { slug: "demo" })
+  store.writeRun(initialRun(parsed.contract!, { sessionID: "ses_x", runId: "r1", lock: parsed.lock, now: 1000 }))
+  const bin = join(scratch, "fake-bin")
+  mkdirSync(bin, { recursive: true })
+  const log = join(scratch, "cleo-cwd.log")
+  writeFileSync(join(bin, "cleo"), `#!/bin/sh\npwd -P >> "${log}"\necho '{"success":true,"data":{"task":{"id":"T171","title":"t","status":"pending"}}}'\n`)
+  chmodSync(join(bin, "cleo"), 0o755)
+  const elsewhere = join(scratch, "elsewhere")
+  mkdirSync(elsewhere, { recursive: true })
+  const saved = { cwd: process.cwd(), path: process.env.PATH }
+  process.env.PATH = `${bin}:${saved.path}`
+  process.chdir(elsewhere)
+  let status: Awaited<ReturnType<typeof readStatus>>
+  try {
+    status = await readStatus(rolled, { env: {} })
+  } finally {
+    process.chdir(saved.cwd)
+    process.env.PATH = saved.path
+  }
+  const calls = readFileSync(log, "utf8").trim().split("\n")
+  expect(calls.length).toBeGreaterThan(0)
+  expect(new Set(calls)).toEqual(new Set([realpathSync(rolled)]))
+  expect(status.cleo).toMatchObject({ schemaVersion: 1, source: "cleo-cli" })
+  const printed = spawnSync("node", [join(ROOT, "dist", "cli.js"), "status", "--json"], { cwd: rolled, env: { ...env, PATH: `${bin}:${saved.path}` }, encoding: "utf8" })
+  expect(JSON.parse(printed.stdout).cleo).toEqual(JSON.parse(JSON.stringify(status.cleo)))
 })

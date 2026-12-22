@@ -42,7 +42,8 @@ if (/\bBun\.|\b(from\s*|import\(\s*)["'](bun:|bun["']|@opencode\/|@opentui\/)/.t
 const outputs = {
   "cli.js": contents,
   "status.js": status,
-  "status.d.ts": 'export { readStatus, GoalStateError, GOAL_STATE_SCHEMA, STATUS_SCHEMA_VERSION } from "../src/cli/status"\nexport type { ReadStatusOptions, GoalRuntimeStatus, GoalStatusJson, GoalStateJson, GoalHold } from "../src/cli/status"\n',
+  // Hand-kept and self-contained (no imports), so NodeNext consumers resolve it: test/unit/status-api-types.test.ts pins it to the source.
+  "status.d.ts": await readFile(join(root, "src/cli/status-api.d.ts"), "utf8"),
 }
 if (process.argv.includes("--check")) {
   for (const [name, text] of Object.entries(outputs))

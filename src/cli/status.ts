@@ -186,6 +186,6 @@ export async function readStatus(projectRoot: string, { slug, env = process.env 
   if (slug !== undefined) return goalState(store, slug)
   // T171: no cleo block means no CLI spawn and the exact shape callers already rely on.
   const input = statusRollupInput(store)
-  const cleo = input ? await readRollup(input.targets, cleoRunner(env.OCGOAL_CLEO_BIN ?? "cleo"), input.goal) : undefined
+  const cleo = input ? await readRollup(input.targets, cleoRunner(env.OCGOAL_CLEO_BIN ?? "cleo", undefined, projectRoot), input.goal) : undefined
   return goalStatus(store, Date.now(), cleo ? { cleo } : {})
 }
