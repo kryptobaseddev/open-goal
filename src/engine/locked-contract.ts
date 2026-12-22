@@ -5,7 +5,7 @@
 // docs/research/app-split-plan.md).
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
-import { formatIssues, parseContract } from "../contract/provider"
+import { checkLockSettled, formatIssues, parseContract } from "../contract/provider"
 import type { Contract } from "../contract/types"
 import type { RunState } from "./state"
 import type { Store } from "./store"
@@ -14,7 +14,7 @@ export type LoadedContract = { contract: Contract; lock: string; text: string }
 /** The engine's per-slug contract cache, passed by reference. */
 export type ContractCache = Map<string, LoadedContract>
 /** The store reads the contract rules take. */
-export type ContractStoreReader = Pick<Store, "readContract" | "locate" | "roots">
+export type ContractStoreReader = Pick<Store, "readContract" | "locate" | "roots" | "ledger">
 
 export function loadContract(store: ContractStoreReader, cache: ContractCache, slug: string): LoadedContract | { error: string } {
   const read = store.readContract(slug)
@@ -43,8 +43,8 @@ export function lockedContract(store: ContractStoreReader, cache: ContractCache,
   // The locked contract is the one the run started with; if the file changed,
   // keep using the locked copy from the evidence of the run start.
   const locked = store.readContract(state.slug)
-  if (locked?.contract && locked.lock === state.lock) {
-    cache.set(state.slug, { contract: locked.contract, lock: locked.lock, text: locked.text })
+  if (locked?.contract && reproduces(store, state, locked.text)) {
+    cache.set(state.slug, { contract: locked.contract, lock: state.lock, text: locked.text })
     return locked.contract
   }
   const currentSnapshot = join(store.locate(state.slug), "evidence", state.runId, `contract-${state.lock}.yaml`)
@@ -52,18 +52,31 @@ export function lockedContract(store: ContractStoreReader, cache: ContractCache,
   if (existsSync(snapshot)) {
     const raw = readFileSync(snapshot, "utf8")
     const parsed = parseContract(raw, { slug: state.slug })
-    if (parsed.contract && parsed.lock === state.lock) return parsed.contract
+    const ok = reproduces(store, state, raw)
+    if (parsed.contract && ok) return parsed.contract
     // T124/B: the locked snapshot may predate a validator tightening (D10),
     // so the strict parse fails on metadata such as `budget.rationale`. This
     // snapshot is only ever the PRIOR side of a recovery diff — the contract
     // that runs is always parsed strictly — so fall back to the tolerant
     // loader, which accepts unknown `budget.*` keys and nothing else.
-    if (parsed.lock === state.lock) {
+    if (ok) {
       const tolerant = priorContract(raw, state.slug)
       if (tolerant) return tolerant
     }
   }
   return undefined
+}
+
+/** T279: the text reproduces the run's lock under either contract provider
+ *  (checkLock); a lock only the other provider reproduces is skew, journalled
+ *  once per run like the verification does (RunState.lockSkew). */
+function reproduces(store: ContractStoreReader, state: RunState, text: string): boolean {
+  const check = checkLockSettled(text, state.lock)
+  if (check.skew && state.lockSkew !== check.skew.core) {
+    state.lockSkew = check.skew.core
+    store.ledger(state.slug, { type: "contract-lock-skew", runId: state.runId, ...check.skew, source: "engine" })
+  }
+  return check.ok
 }
 
 /** The exact supported recovery call for a divergent generation. */
@@ -79,7 +92,7 @@ export function divergenceOf(store: Pick<Store, "readContract">, state: RunState
   // Differing bytes are a divergence even when the disk copy does not parse:
   // recovery must at least be reachable so it can name an invalid edit
   // instead of reporting "nothing to recover" while staging refuses.
-  if (!disk || disk.lock === state.lock) return undefined
+  if (!disk || checkLockSettled(disk.text, state.lock).ok) return undefined
   return { diskLock: disk.lock, diskText: disk.text }
 }
 
