@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Registry } from "../../src/engine/registry"
+import { DEFAULT_REGISTRY_PATH, Registry } from "../../src/engine/registry"
 
 // T026 — the derived machine-level goal registry (council 20261003T162655Z-800c52ca):
 // update-driven and scan-driven content must be identical for the same
@@ -41,6 +41,18 @@ function freshRegistry(): { registry: Registry; path: string } {
   const path = join(dir, "registry.json")
   return { registry: new Registry(path), path }
 }
+
+// T265: the bunfig preload (test/isolate.ts) pins OCGOAL_REGISTRY, so neither
+// this process nor a child it spawns ever resolves the real registry.
+describe("test isolation (T265)", () => {
+  test("a test process never resolves the real goal registry path", () => {
+    expect(new Registry().path).not.toBe(DEFAULT_REGISTRY_PATH)
+    expect(new Registry().path.startsWith(tmpdir())).toBe(true)
+    const child = Bun.spawnSync(["bun", "-e", `import { Registry } from ${JSON.stringify(join(import.meta.dir, "../../src/engine/registry.ts"))}; console.log(new Registry().path)`], { env: process.env })
+    expect(child.exitCode).toBe(0)
+    expect(child.stdout.toString().trim()).toBe(new Registry().path)
+  })
+})
 
 describe("goal registry (T026)", () => {
   test("updates on transitions, skips no-op writes, and lists across projects", () => {

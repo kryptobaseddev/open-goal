@@ -10,3 +10,10 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 process.env.OCGOAL_LINEAGE ??= join(mkdtempSync(join(tmpdir(), "ocgoal-lineage-")), "goal-lineage.json")
+
+// T265: the goal registry (src/engine/registry.ts) too, unconditionally: a
+// registry path set in the developer's shell may be the real one. Every engine
+// this process builds, every bin it spawns and every host server (which
+// inherits this environment) writes a temporary registry; a test that wants a
+// file of its own names it (test/host/goal.helpers.ts does, per host).
+process.env.OCGOAL_REGISTRY = join(mkdtempSync(join(tmpdir(), "ocgoal-registry-")), "goal-registry.json")
