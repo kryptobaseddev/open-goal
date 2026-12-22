@@ -10,6 +10,7 @@ import { createHash } from "node:crypto"
 import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, type Stats } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { LEGACY_ARCHIVE_REL, LEGACY_GOALS_REL, resolveStoreRoots } from "../engine/store-root"
+import { why } from "../util/why"
 
 export const EXPORT_SCHEMA_VERSION = 1
 export const EXPORT_FORMAT = "cleo-goal-export"
@@ -221,7 +222,7 @@ export function verifyBundle(root: string, text: string): VerifyResult {
     const disk =
       error instanceof NonRegularEntryError
         ? error.entries.map((e) => ({ where: e.path, reason: `${e.kind} on disk is not a regular file; the export refuses it` }))
-        : [{ where: "disk", reason: error instanceof Error ? error.message : String(error) }]
+        : [{ where: "disk", reason: why(error) }]
     return { ok: false, goals: bundle.goals.length, mismatches: [...mismatches, ...disk] }
   }
   const index = (goals: ExportGoal[]) => new Map(goals.map((g) => [goalKey(g), g]))

@@ -3,7 +3,7 @@
 // a field change here is a schemaVersion bump.
 import { parseContract } from "../contract/provider"
 import type { Contract } from "../contract/types"
-import { budgetUse, isTerminal, type CriterionStatus, type RunState, type Status } from "../engine/state"
+import { budgetUse, newestRun, type CriterionStatus, type RunState, type Status } from "../engine/state"
 import type { HarnessIdentity } from "../engine/harness-identity"
 import { aggregate, workstreamRows } from "../engine/workstreams"
 import type { Store } from "../engine/store"
@@ -76,12 +76,8 @@ const NONE: GoalStatusJson = {
 
 /** The run to report: the newest live run, else the newest finished one. */
 export function selectRun(store: Store): RunState | undefined {
-  const runs = store
-    .slugs()
-    .map((slug) => store.readRun(slug))
-    .filter((run): run is RunState => Boolean(run))
-    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
-  return runs.find((run) => !isTerminal(run.status)) ?? runs[0]
+  const runs = store.slugs().map((slug) => store.readRun(slug))
+  return newestRun(runs) ?? newestRun(runs, false)
 }
 
 /** The contract generation the run locked (the disk copy may have moved on). */

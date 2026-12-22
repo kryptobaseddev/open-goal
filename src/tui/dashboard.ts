@@ -9,6 +9,7 @@
 import type { GoalSummary, GoalView, StorePaths, TimelineEntry } from "../rpc"
 import { bar, elapsed, endStateCopy, fit, fmtTokens, goalFolder, type Line, type Tone } from "./format"
 import { tracerLines } from "./tracer"
+import { isTerminal } from "../engine/state"
 
 
 export type DashboardTab = "now" | "progress" | "decisions" | "goals"
@@ -182,16 +183,13 @@ export function quickActRows(view: GoalView): ActionRow[] {
     rows.push({ label: "Abort the goal", description: "stop at the budget", act: "abort" })
   } else if (view.status === "backstop_limited") {
     rows.push({ label: "Abort the goal", description: "stop at the turn backstop", act: "abort" })
-  } else if (isTerminalStatus(view.status)) {
+  } else if (isTerminal(view.status)) {
     rows.push({ label: "Archive the goal", description: "demote to goals-archive/ (history intact)", act: "archive" })
     rows.push({ label: "Start the next goal", description: "open the write-goal interview", act: "start-next" })
   }
   rows.push({ label: "Pause/Resume/Verify are also one keystroke away", description: "/goal pause · /goal resume · /goal verify — or the palette (ctrl+p → Goal)" })
   return rows
 }
-
-const TERMINAL_STATUSES = new Set(["complete", "failed", "aborted", "superseded"])
-const isTerminalStatus = (s: string) => TERMINAL_STATUSES.has(s)
 
 /** (E) only human-relevant events surface in the UI — raw turn/admit noise stays in the ledger file. */
 export const humanizedEvents = (view: GoalView, n: number): TimelineEntry[] => {

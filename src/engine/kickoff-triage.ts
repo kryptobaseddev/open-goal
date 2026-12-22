@@ -20,6 +20,7 @@
 //   existing goal to run, so other drafts are alternatives, not blockers.
 
 import { similarity } from "./similarity"
+import { isTerminal } from "./state"
 
 export const TRIAGE_DECISIONS = ["continue", "repair", "consolidate", "new"] as const
 export type TriageDecision = (typeof TRIAGE_DECISIONS)[number]
@@ -64,7 +65,6 @@ export type TriageAssessment = {
 }
 
 const ACTIVE = new Set(["running", "waiting", "verifying"])
-const TERMINAL = new Set(["complete", "failed", "aborted", "superseded"])
 
 /** Stable identity for a refusal: the slug, run and lock the owner must act on. */
 export function describeTriageTarget(target: TriageTarget): string {
@@ -124,8 +124,8 @@ export function triageKickoff(
     // when a NEW goal is being admitted, a matching draft is the cheaper route
     // and must be surfaced instead of duplicated.
     .filter((match) => options.includeDrafts !== false || match.goal.status !== "draft")
-  const blocking = matches.filter((match) => !TERMINAL.has(match.goal.status))
-  const terminal = matches.filter((match) => TERMINAL.has(match.goal.status))
+  const blocking = matches.filter((match) => !isTerminal(match.goal.status))
+  const terminal = matches.filter((match) => isTerminal(match.goal.status))
 
   const reasonForHistory = terminal.length
     ? ` ${terminal.length === 1 ? "One finished generation" : `${terminal.length} finished generations`} (${terminal.map((m) => `"${m.goal.slug}"`).join(", ")}) overlap${terminal.length === 1 ? "s" : ""}, but finished work does not block a new attempt.`

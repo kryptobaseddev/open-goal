@@ -12,7 +12,7 @@ import {
   type FlowId,
   type FlowRecord,
   type ReleaseIdentity,
-} from "../../src/engine/dogfood-record"
+} from "../../scripts/dogfood-record"
 
 // v0.5.1 - the exact-release dogfood record and its readable export (CLEO T102).
 // The point of these tests is the HONESTY rule: a flow that was a fixture, a

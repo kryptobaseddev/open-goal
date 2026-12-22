@@ -5,7 +5,7 @@
 // (updated on every persist); zero model cost. Snapshot-tested so the
 // wording cannot drift silently.
 import type { GoalView } from "../rpc"
-import { fit, fmtDuration, type Line, type Tone } from "./format"
+import { fit, fmtDuration, type Line } from "./format"
 
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
@@ -16,8 +16,6 @@ export const fmtCountdown = (ms: number) => {
   const m = Math.floor(s / 60)
   return `${m}m ${String(s % 60).padStart(2, "0")}s`
 }
-
-export type TracerTone = Tone
 
 /** The animated frame for a running activity (ticks once per second via the TUI clock). */
 export const spinFrame = (now: number) => SPINNER[Math.floor(now / 120) % SPINNER.length]!

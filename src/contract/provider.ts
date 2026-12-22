@@ -13,6 +13,7 @@ import pkg from "../../package.json"
 import { formatIssues as bundledFormat, lockOf as bundledLock, type ParseOptions, type ParseResult, parseContract as bundledParse } from "./parse"
 import { renderSystemBlock as bundledRender, renderTailNote, triggerText } from "./render"
 import type { Contract, Issue } from "./types"
+import { why } from "../util/why"
 
 /** The `@cleocode/core/goal` seam version this runtime speaks (core's GOAL_API_VERSION). */
 export const CORE_GOAL_API_VERSION = 1
@@ -67,7 +68,6 @@ export function coreMismatch(mod: unknown): Extract<ContractFallback, { reason: 
   return { reason: "api-mismatch", foundVersion: typeof found === "number" ? found : found == null ? null : summarize(String(found), 40), missing }
 }
 
-const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
 const NOT_FOUND = new Set(["ERR_MODULE_NOT_FOUND", "MODULE_NOT_FOUND"])
 const SUMMARY_MAX = 200
 // T245: a path starts at a known root (POSIX /, home ~/, X:\ or X:/, UNC \\server
@@ -122,7 +122,7 @@ export function summarize(text: string, max = SUMMARY_MAX, env: Record<string, s
 export function loadError(error: unknown): Extract<ContractFallback, { reason: "load-error" }> {
   const code = (error as { code?: unknown } | undefined)?.code
   const name = error instanceof Error ? error.name : typeof error
-  return { reason: "load-error", code: typeof code === "string" ? summarize(code, 40) : summarize(name, 40), summary: summarize(message(error)) }
+  return { reason: "load-error", code: typeof code === "string" ? summarize(code, 40) : summarize(name, 40), summary: summarize(why(error)) }
 }
 
 // T257: a goal/v1 core older than 2026.12.18 passes coreMismatch but drops
@@ -204,7 +204,7 @@ export const loadCore = async (specifier = CORE_GOAL): Promise<ContractProvider 
     entry = import.meta.resolve(specifier)
   } catch (error) {
     const code = (error as { code?: unknown } | undefined)?.code
-    if ((typeof code === "string" && NOT_FOUND.has(code)) || /cannot find (module|package)/i.test(message(error))) return { reason: "not-installed" }
+    if ((typeof code === "string" && NOT_FOUND.has(code)) || /cannot find (module|package)/i.test(why(error))) return { reason: "not-installed" }
     throw error
   }
   const mod: unknown = await import(specifier)

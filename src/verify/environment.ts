@@ -4,7 +4,7 @@
 // nothing about it. This snapshot makes the drift visible by name.
 //
 // Pure compare + one capture; no writes.
-import { existsSync, readFileSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { spawnSync } from "node:child_process"
 
@@ -71,16 +71,4 @@ export function compareEnvironment(previous: EnvironmentSnapshot | undefined, ne
 
 export function environmentLine(diff: EnvironmentDiff): string[] {
   return diff.changed ? [`ENVIRONMENT changed since the last verdict: ${diff.lines.join("; ")}`] : []
-}
-
-/** Read-only helper used by the CLI status view; never writes. */
-export function readPackageVersion(root: string): string | undefined {
-  const path = join(root, "package.json")
-  if (!existsSync(path)) return undefined
-  try {
-    const pkg = JSON.parse(readFileSync(path, "utf8")) as { version?: string }
-    return pkg.version ? String(pkg.version) : undefined
-  } catch {
-    return undefined
-  }
 }

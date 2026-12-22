@@ -35,6 +35,8 @@ import { fingerprint } from "../src/util/git"
 import { hasWriteGuard, tickAdapter } from "../src/engine/harness"
 import { startProviderOf } from "../src/engine/locked-contract"
 import { Store } from "../src/engine/store"
+import { newestRun } from "../src/engine/state"
+import { why } from "../src/util/why"
 import { tick, tickDeadlineAt } from "../src/engine/tick"
 import { readTranscriptFrom } from "../src/engine/tick-record"
 import { verifyClaim } from "../src/verify/pipeline"
@@ -84,7 +86,6 @@ function answer(body: unknown, exit: number): never {
   }
   process.exit(exit)
 }
-const why = (error: unknown) => (error instanceof Error ? error.message : String(error))
 let interrupted = false
 if (jsonOnce) {
   const fail = (code: StartJsonCode, reason: string) => {
@@ -163,7 +164,7 @@ if (sub === "status") {
     process.stdout.write(`${JSON.stringify(goalStatus(store, Date.now(), cleo ? { cleo } : {}))}\n`)
     process.exit(0)
   } catch (error) {
-    process.stdout.write(`${JSON.stringify({ schemaVersion: 1, error: error instanceof Error ? error.message : String(error) })}\n`)
+    process.stdout.write(`${JSON.stringify({ schemaVersion: 1, error: why(error) })}\n`)
     process.exit(1)
   }
 }
@@ -191,7 +192,7 @@ if (sub === "export") {
     try {
       text = readFileSync(verify, "utf8")
     } catch (error) {
-      console.error(`ocg export --verify: cannot read ${verify}: ${error instanceof Error ? error.message : String(error)}`)
+      console.error(`ocg export --verify: cannot read ${verify}: ${why(error)}`)
       process.exit(1)
     }
     const result = verifyBundle(root, text)
@@ -210,7 +211,7 @@ if (sub === "export") {
     }
     process.exit(0)
   } catch (error) {
-    console.error(`ocg export: ${error instanceof Error ? error.message : String(error)}`)
+    console.error(`ocg export: ${why(error)}`)
     process.exit(1)
   }
 }
@@ -227,7 +228,7 @@ if (sub === "migrate") {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     process.exit(0)
   } catch (error) {
-    console.error(`ocg migrate: ${error instanceof Error ? error.message : String(error)}`)
+    console.error(`ocg migrate: ${why(error)}`)
     process.exit(1)
   }
 }
@@ -241,7 +242,7 @@ if (sub === "install") {
     process.stdout.write(json ? `${JSON.stringify(result)}\n` : `${result.action}: ${result.spec} in ${result.file}\n`)
     process.exit(0)
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
+    const message = why(error)
     if (!(error instanceof InstallError)) console.error(`cleo-goal install: ${message}`)
     process.stdout.write(json ? `${JSON.stringify({ schemaVersion: 1, error: message })}\n` : `error: ${message}\n`)
     process.exit(1)
@@ -312,11 +313,7 @@ if (sub === "claim") {
     const eq = pair.indexOf("=")
     if (eq > 0) evidence[pair.slice(0, eq)] = pair.slice(eq + 1)
   }
-  const live = store
-    .slugs()
-    .map((slug) => store.readRun(slug))
-    .filter((state): state is NonNullable<typeof state> => Boolean(state) && !["complete", "failed", "aborted", "superseded"].includes(state!.status))
-    .sort((a, b) => (b!.updatedAt ?? 0) - (a!.updatedAt ?? 0))[0]
+  const live = newestRun(store.slugs().map((slug) => store.readRun(slug)))
   if (!live) {
     console.error("no live goal here; nothing to claim")
     process.exit(1)
@@ -373,7 +370,7 @@ const result = await tick({
   // A crash is never the answer. Empty stdout means "no live goal" to the
   // dispatcher, which would silently drop the run; holding keeps the session
   // alive and the reason goes to stderr where it belongs.
-  console.error(`ocg tick: failed (${error instanceof Error ? error.message : String(error)}); holding the session`)
+  console.error(`ocg tick: failed (${why(error)}); holding the session`)
   return { stdout: JSON.stringify({ final: false }), log: [] }
 })
 for (const line of result.log) console.error(line) // logs ONLY on stderr

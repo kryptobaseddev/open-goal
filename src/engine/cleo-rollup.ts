@@ -20,6 +20,7 @@
 import { cleoRefusal, type CleoRun } from "./cleo-bridge"
 import type { CriterionStatus } from "./state"
 import { CLEO_GATES, type CleoGate } from "../contract/types"
+import { why } from "../util/why"
 
 /** Where a goal's work lands: the saga it rolls into, its epics and its tasks. */
 export type CleoRollupTargets = { saga?: string; epics: string[]; tasks: string[] }
@@ -175,7 +176,7 @@ function reader(runCleo: CleoRun, unread: string[]) {
       if (!parsed) unread.push(`cleo ${argv.join(" ")} returned no usable JSON`)
       return parsed
     } catch (error) {
-      unread.push(`cleo ${argv.join(" ")} failed: ${error instanceof Error ? error.message : String(error)}`)
+      unread.push(`cleo ${argv.join(" ")} failed: ${why(error)}`)
       return undefined
     }
   }

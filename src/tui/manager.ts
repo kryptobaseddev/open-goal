@@ -1,8 +1,8 @@
 import type { GoalSummary, GoalTarget, LaunchView, ManageAction } from "../rpc"
 import { priorityWeight } from "../contract/types"
 import type { Tone } from "./format"
+import { isTerminal } from "../engine/state"
 
-const terminal = new Set(["complete", "failed", "aborted", "superseded"])
 export const goalKey = (goal: GoalSummary) => goal.key ?? `${goal.archived ? "archive" : "live"}:${goal.slug}:${goal.runId ?? "draft"}`
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" })
 const columns = (text: string) => Bun.stringWidth(text, { ambiguousIsNarrow: false })
@@ -27,7 +27,7 @@ export const targetOf = (goal: GoalSummary): GoalTarget => ({ key: goalKey(goal)
 /** Admission is visible progress, not a fabricated running/proven state. */
 export function launchStatusText(launch?: LaunchView, current?: Pick<GoalSummary, "slug" | "sessionID" | "lock" | "runId" | "status"> | null): string | undefined {
   if (!launch || launch.status === "succeeded") return undefined
-  if (current?.runId && current.sessionID === launch.sessionID && current.slug === launch.slug && current.lock === launch.lock && !terminal.has(current.status))
+  if (current?.runId && current.sessionID === launch.sessionID && current.slug === launch.slug && current.lock === launch.lock && !isTerminal(current.status))
     return `Goal ${current.slug} · ${current.status} · last launch attempt ${launch.status}; existing run unchanged`
   if (launch.status === "executing") return `Starting ${launch.slug} · ${launch.activity?.detail ?? "owner-approved admission"} · no run yet`
   if (launch.status === "pending" || launch.status === "interrupted") return `Launch review ${launch.slug} · pending in Composer · nothing started`
@@ -40,9 +40,9 @@ export function managerActions(goal: GoalSummary, actorSessionID: string, actorH
   if (goal.valid !== false && !goal.archived && goal.runId) {
     if (["running", "waiting", "verifying"].includes(goal.status)) rows.push({ label: "Pause selected goal", description: "Stop only this goal's loop", action: "pause" })
     if (["paused", "blocked", "needs_review"].includes(goal.status)) rows.push({ label: "Resume selected goal", description: "Continue this stopped run", action: "resume" })
-    if (!terminal.has(goal.status) && goal.status !== "verifying") rows.push({ label: "Verify selected goal", description: "Run its declared host checks and verifier", action: "verify" })
+    if (!isTerminal(goal.status) && goal.status !== "verifying") rows.push({ label: "Verify selected goal", description: "Run its declared host checks and verifier", action: "verify" })
     if (goal.attachable && !actorHasGoal && goal.sessionID !== actorSessionID) rows.push({ label: "Attach selected goal here", description: "Move its ownership; preserve history and progress", action: "attach" })
-    if (!terminal.has(goal.status)) rows.push({ label: "Abort selected goal", description: "Requires a native confirmation; preserves history", action: "abort" })
+    if (!isTerminal(goal.status)) rows.push({ label: "Abort selected goal", description: "Requires a native confirmation; preserves history", action: "abort" })
     else rows.push({ label: "Archive selected goal", description: "Requires a native confirmation; preserves history", action: "archive" })
   }
   rows.push({ label: "Back to all goals", description: "Collapse details without changing sessions", action: "back" })
@@ -71,7 +71,7 @@ export function orderedGoals(goals: readonly GoalSummary[], sessionID: string): 
 }
 
 export function sidebarCards(goals: readonly GoalSummary[], sessionID: string, width = 40, maxLines = 12) {
-  const active = orderedGoals(goals.filter((g) => !g.archived && !g.terminal && !terminal.has(g.status)), sessionID)
+  const active = orderedGoals(goals.filter((g) => !g.archived && !g.terminal && !isTerminal(g.status)), sessionID)
   // Header + (one gap, two selectable lines, progress, optional handoff
   // slug/session pointer) per card; reserve for the largest card shape.
   // reserve a final SELECTABLE manager pointer whenever anything overflows.

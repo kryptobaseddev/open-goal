@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto"
 import { parse as parseYamlPortable } from "yaml"
 import { type AdrDecision, adrIssues, loadAdrDecisions } from "./adr-guard"
+import { why } from "../util/why"
 import {
   AMEND_CLASSES,
   AUTONOMY_LEVEL_POLICY,
@@ -233,7 +234,7 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
   try {
     raw = parseYaml(text)
   } catch (error) {
-    issues.push({ level: "error", path: "", message: `not valid YAML: ${error instanceof Error ? error.message : String(error)}${yamlHint(text)}` })
+    issues.push({ level: "error", path: "", message: `not valid YAML: ${why(error)}${yamlHint(text)}` })
     return { issues, lock }
   }
   if (!isRecord(raw)) {

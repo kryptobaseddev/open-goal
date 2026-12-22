@@ -19,7 +19,6 @@ export type VerifierCheck = { kind: "verifier"; ask: string }
 export type HumanCheck = { kind: "human"; ask: string }
 
 export type Check = CommandCheck | FileCheck | ContainsCheck | AbsentCheck | DiffCheck | VerifierCheck | HumanCheck
-export type CheckKind = Check["kind"]
 
 export const HOST_KINDS = ["command", "file", "contains", "absent", "diff"] as const
 export const CHECK_KINDS = [...HOST_KINDS, "verifier", "human"] as const

@@ -7,7 +7,7 @@ import {
   type FlowRecord,
   type FlowRun,
   type ReleaseIdentity,
-} from "../../src/engine/dogfood-record"
+} from "../../scripts/dogfood-record"
 
 // v0.5.1 - the consolidated exact-release workflow (CLEO T102).
 // One bounded workflow runs the five native flows, records ONE shape and writes
