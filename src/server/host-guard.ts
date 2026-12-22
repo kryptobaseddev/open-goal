@@ -72,9 +72,9 @@ function lexical(p: string): string {
 }
 
 /** One glob path part of only * and ? as a pattern for a name, or undefined when it holds anything
- *  else a shell may expand (a class, a brace, or a zsh or extglob alternation group): it then matches anything. */
+ *  else a shell may expand (a class or a brace): it then matches anything. */
 function globPart(part: string, fold: boolean): RegExp | undefined {
-  if (/[[\]{}()]/.test(part)) return undefined
+  if (/[[\]{}]/.test(part)) return undefined
   const out = part.replace(/[.+^$()|\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")
   try { return new RegExp(`^${out}$`, fold ? "i" : "") } catch { return undefined }
 }
@@ -145,21 +145,6 @@ export function shellWords(command: string): string[] | undefined {
       cur += s; quoted = true; i = j + 1; continue
     }
     if (c === "\\") { cur += command[i + 1] ?? ""; i += 2; continue }
-    // T291: a group glued to a word (open-(goal|x), extglob @(a|b), +(…), !(…), *(…), ?(…)) or
-    // standing as an argument (zsh's (a|b)) is a glob alternation, part of the word, not a
-    // subshell. $( and VAR=( keep their meaning; an empty () is a function definition.
-    if (c === "(") {
-      const prev = out[out.length - 1]
-      const glued = cur !== "" && !/[$=]$/.test(cur)
-      const arg = cur === "" && prev !== undefined && !SEPARATORS.has(prev) && !KEYWORDS.has(prev) && !/^[<>&]/.test(prev)
-      if (glued || arg) {
-        let depth = 0
-        let j = i
-        for (; j < command.length; j++) { if (command[j] === "(") depth++; else if (command[j] === ")" && --depth === 0) break }
-        if (j >= command.length) return undefined
-        if (j > i + 1) { cur += command.slice(i, j + 1); i = j + 1; continue }
-      }
-    }
     if (/\s/.test(c)) { if (c === "\n") { push(); out.push(";") } else push(); i++; continue }
     // Every redirection form (round 8): &>>, &>, N>>, N>|, N<>, N>&, N<&, N>, <<<, <<, <.
     const op = /^(?:&&|\|\||;;|&>>|&>|[0-9]*>>|[0-9]*>\||[0-9]*<>|[0-9]*>&|[0-9]*<&|[0-9]*>|<<<|<<|<|\||;|&|\(|\))/.exec(command.slice(i))
@@ -170,6 +155,58 @@ export function shellWords(command: string): string[] | undefined {
     cur += c; i++
   }
   push()
+  return out
+}
+
+/** The end of a parenthesised group opened at `open` (an index of "("), quotes and escapes skipped, or undefined. */
+function groupEnd(command: string, open: number): number | undefined {
+  let depth = 0
+  for (let i = open; i < command.length; i++) {
+    const c = command[i]!
+    if (c === "\\") { i++; continue }
+    if (c === "'") { const end = command.indexOf("'", i + 1); if (end < 0) return undefined; i = end; continue }
+    if (c === '"') { let j = i + 1; for (; j < command.length && command[j] !== '"'; j++) if (command[j] === "\\") j++; if (j >= command.length) return undefined; i = j; continue }
+    if (c === "(") depth++
+    else if (c === ")" && --depth === 0) return i
+  }
+  return undefined
+}
+/** Whether text holds a "|" outside quotes and escapes. */
+const hasBar = (text: string) => /\|/.test(text.replace(/\\.|'[^']*'|"(?:\\.|[^"\\])*"/g, ""))
+const GROUP_KEYWORDS = /^(?:if|then|else|elif|fi|do|done|while|until|for|in|case|esac|function|time|coproc|repeat|select|exec|nohup|command|builtin|sudo|env|-p|[0-9]+|!|\{|\})$/
+
+/** T291: the static text before each zsh or extglob glob group in a command (open-(goal|x), @(a|b),
+ *  +(…), !(…), *(…), ?(…), zsh's (a|b) as an argument), read from the raw command with quotes and
+ *  escapes skipped when matching its parentheses. A group glued to a word counts; one standing
+ *  alone counts when it holds a "|" and follows an argument, never a keyword. $( and =( are not
+ *  groups, nor is an empty (). This only feeds a refusal: the command is still parsed as before. */
+export function globGroups(command: string): string[] {
+  const out: string[] = []
+  let start = 0
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!
+    if (c === "\\") { i++; continue }
+    if (c === "'") { const end = command.indexOf("'", i + 1); if (end < 0) break; i = end; continue }
+    if (c === '"') { let j = i + 1; for (; j < command.length && command[j] !== '"'; j++) if (command[j] === "\\") j++; i = j; continue }
+    if (c === "(") {
+      const end = groupEnd(command, i)
+      const prev = command[i - 1]
+      if (end !== undefined && end > i + 1 && prev !== "$" && prev !== "=") {
+        const at = i > start && /[@+!*?]/.test(prev ?? "") ? i - 1 : i
+        const prefix = command.slice(start, at)
+        const before = command.slice(0, start).trimEnd()
+        const last = before.split(/\s+/).pop() ?? ""
+        const glued = prefix !== "" && !GROUP_KEYWORDS.test(prefix)
+        const alone = prefix === "" && before !== "" && !/[;&|(){}<>]$/.test(before) && !GROUP_KEYWORDS.test(last) && hasBar(command.slice(i + 1, end))
+        if (glued || alone || (at < i && hasBar(command.slice(i + 1, end)))) out.push(prefix)
+        i = end
+        continue
+      }
+      start = i + 1
+      continue
+    }
+    if (/[\s;&|<>)]/.test(c)) start = i + 1
+  }
   return out
 }
 
@@ -203,7 +240,7 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
   let base: string | undefined = cwd
   const one = (word: string): string | undefined | null => {
     if (word === "/dev/null" || word === "-" || /^\/dev\/(?:std(?:out|err)|fd\/[0-9]+|tty)$/.test(word) || /^&?[0-9]+$/.test(word) || word === "") return null
-    const glob = reaches && !/[$`]/.test(word) ? /[*?[\]{}(]/.exec(word) : null
+    const glob = reaches && !/[$`]/.test(word) ? /[*?[\]{}]/.exec(word) : null
     if (!glob) {
       const expanded = expandStatic(word, env, trustEnv)
       if (expanded === undefined || (!isAbsolute(expanded) && !base)) return undefined
@@ -395,11 +432,10 @@ export class HostGuard {
     const depth = real.split("/").filter(Boolean).length
     const parts = pattern.split("/").filter(Boolean)
     // Fail closed, as before T273 (round 2 review): a pattern the name match cannot read for sure
-    // (a character class, a brace, which may hold a slash, a zsh or extglob alternation group
-    // such as (a|b) or @(a|b), T291, a "." or ".." part, "**"), or one that can match a symlink,
-    // reaches every guarded path its directory is above.
+    // (a character class, a brace, which may hold a slash, a "." or ".." part, "**"), or one that
+    // can match a symlink, reaches every guarded path its directory is above.
     let opaque: boolean | undefined
-    const unsure = () => (opaque ??= /[[\]{}()]/.test(pattern) || parts.some((p) => p === "." || p === ".." || p === "**") || globLinks(real, parts))
+    const unsure = () => (opaque ??= /[[\]{}]/.test(pattern) || parts.some((p) => p === "." || p === ".." || p === "**") || globLinks(real, parts))
     for (const root of this.roots) {
       const r = this.relation(real, root)
       if (!r || (r === "in" && root.file)) continue
@@ -448,6 +484,22 @@ export class HostGuard {
       // spelling like open''-goal still counts.
       if (found.unresolved.length && this.sensitive.test((shellWords(command) ?? [command]).join(" ")))
         return `${refuse(this.roots[0]!)} This command writes a target the host cannot resolve before it runs (${found.unresolved.slice(0, 2).join(", ").slice(0, 120)}); write it with a plain path.`
+      // T291: a separate pass that only refuses. A zsh or extglob group (open-(goal|x), @(a|b))
+      // is read above as a subshell, so its word is judged here: its static directory, resolved
+      // against the workdir and every directory the command points at, may not be in or above a
+      // guarded path. A directory that cannot be read statically fails closed on a guarded spelling.
+      const trustEnv = !/(?:^|[\s;&|(])(?:export\s+)?(?:HOME|XDG_DATA_HOME)=/.test(command)
+      for (const prefix of globGroups(command)) {
+        const words = shellWords(prefix)
+        const lit = words?.join("")
+        const dir = lit === undefined ? undefined : lit.includes("/") ? lit.slice(0, lit.lastIndexOf("/") + 1) : "."
+        const expanded = dir === undefined || /[()]/.test(dir) ? undefined : expandStatic(dir, this.env, trustEnv)
+        const bases = expanded === undefined ? [] : isAbsolute(expanded) ? [expanded] : [workdir, ...found.points!].map((b) => resolve(b, expanded))
+        const root = bases.map((b) => { const real = realOrParent(b); return this.roots.find((r) => { const at = this.relation(real, r); return at === "above" || (at === "in" && !r.file) }) }).find(Boolean)
+        const glob = "a zsh or extglob alternation glob near it; name the path plainly"
+        if (root) return `${refuse(root)} (${glob})`
+        if (expanded === undefined && this.sensitive.test((shellWords(command) ?? [command]).join(" "))) return `${refuse(this.roots[0]!)} (${glob})`
+      }
       return undefined
     }
     // A tool path is literal (no shell expansion); a leading ~ is read as home too.

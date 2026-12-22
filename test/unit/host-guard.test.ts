@@ -353,13 +353,32 @@ describe("HostGuard with one file guarded (T214)", () => {
       expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
   })
 
-  test("T291: a zsh or extglob alternation near a guarded path fails closed; a copy moved aside stays removable", () => {
-    const { home, data, project } = withLineage()
+  test("T291: a zsh or extglob alternation near a guarded path fails closed; subshells are still read as subshells; a copy moved aside stays removable", () => {
+    const { home, data, project, guard: homeGuard } = withLineage()
     const xdgFile = join(data, "opencode", "goal-lineage.json")
     writeFileSync(xdgFile, "{}\n")
     writeFileSync(`${xdgFile}.corrupt-1`, "{ not json")
     const guard = new HostGuard(join(data, "opencode", "open-goal"), { HOME: home, XDG_DATA_HOME: data }, undefined, [xdgFile])
     const dir = join(data, "opencode")
+    const STORE = join(dir, "open-goal")
+    const refused = (g: HostGuard, command: string) => ({ command, refused: !!g.check("shell", sh(command), project) })
+    // the subshell forms main refuses stay refused
+    for (const command of [
+      `time (rm -rf ${STORE})`,
+      `time -p (rm -rf ${STORE})`,
+      `!(rm -rf ${STORE})`,
+      `if true;then(rm -rf ${STORE});fi`,
+      `if(rm -rf ${STORE});then :;fi`,
+      `while(rm -rf ${STORE});do :;done`,
+      `until(rm -rf ${STORE});do :;done`,
+      `for x in 1;do(rm -rf ${STORE});done`,
+      `if false;then :;else(rm -rf ${STORE});fi`,
+      `ls ( ) { rm -rf ${STORE}; }; ls`,
+      `coproc (rm -rf ${STORE})`,
+      `repeat 2 (rm -rf ${STORE})`,
+      `ls @(\\(|a) ; rm -rf ${STORE}; echo \\)`,
+    ]) expect(refused(guard, command)).toEqual({ command, refused: true })
+    // the alternation forms
     for (const command of [
       `rm -rf ${dir}/open-(goal|x)`,
       `rm -rf ${dir}/@(open-goal|x)`,
@@ -372,7 +391,10 @@ describe("HostGuard with one file guarded (T214)", () => {
       `rm -rf ${data}/open(code|x)/open-goal`,
       `cd ${dir} && rm -f (goal-lineage.json|x)`,
       `printf x > ${dir}/goal-lineage.(json)`,
-    ]) expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+    ]) expect(refused(guard, command)).toEqual({ command, refused: true })
+    for (const command of ["rm -rf $HOME/.local/share/opencode/open-(goal|x)", 'rm -rf "$HOME/.local/share/opencode"/(goal-lineage.json|x)', "rm -f ~/.local/share/opencode/@(goal-lineage.json|x)"])
+      expect(refused(homeGuard, command)).toEqual({ command, refused: true })
+    // harmless: a copy moved aside, project-local globs and groups, functions, subshells, prose
     for (const command of [
       `rm -f ${dir}/goal-lineage.json.corrupt-*`,
       `rm -f ${dir}/*.corrupt-*`,
@@ -380,6 +402,13 @@ describe("HostGuard with one file guarded (T214)", () => {
       "rm -f tmp/open-(goal|x).log",
       "f() { ls; }",
       "(cd tmp && ls)",
+      "(ls | grep x)",
+      "time (ls)",
+      "if true;then(echo hi);fi",
+      "echo $(pwd) && diff <(ls|sort) notes.txt",
+      "cat <<EOF\nopen-goal (the plugin\nEOF",
+      'git commit -m "open-goal (the plugin)"',
+      "ls # open-goal (the plugin",
     ]) expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
   })
 
