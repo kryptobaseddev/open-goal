@@ -69,18 +69,49 @@ export function coreMismatch(mod: unknown): Extract<ContractFallback, { reason: 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
 const NOT_FOUND = new Set(["ERR_MODULE_NOT_FOUND", "MODULE_NOT_FOUND"])
 const SUMMARY_MAX = 200
-// An absolute POSIX, Windows or file: path, or a home-relative one.
-const PATH = /(?<![\w@.~-])(?:file:\/\/)?(?:[A-Za-z]:[\\/]|\/|~[\\/])[^\s'"`()<>,;]+/g
+// T245: a path starts at a known root (POSIX /, home ~/, X:\ or X:/, UNC \\server
+// or \\wsl.localhost, file://, file://host/share) and is redacted up to a terminator,
+// never split on a space or a parenthesis: a quoted path ends at the closing
+// quote of the same kind that no word character follows ("/Users/O'Brien/x.js",
+// 'C:\Program Files (x86)\a b.js'); an unquoted one at a :<digits> line suffix
+// or the end of the line. Both are linear: every attempt that matches a root
+// succeeds, so no start is rescanned.
+const ROOT = String.raw`(?:file:\/\/|[A-Za-z]:[\\/]|\\\\|\/|~[\\/])(?=\S)`
+const QUOTED = new RegExp(String.raw`(['"\`])(${ROOT}[^\r\n]*?)(\1(?!\w)|(?=[\r\n]|$))`, "g")
+const PATH = new RegExp(String.raw`(?<![\w@.~-])${ROOT}[^\r\n]*?(?=:\d|[\r\n]|$)`, "g")
+const ENV_MIN = 6
+// T245: the package after the LAST /node_modules/, found by lastIndexOf and an
+// anchored pattern; an unanchored /.*\/node_modules\// backtracks quadratically
+// on a long line, and paths now run to the end of the line.
+const PACKAGE = /^(?:@[^/\s]+\/)?[^/\s]+/
+const owner = (path: string) => {
+  const slashed = path.replace(/\\/g, "/")
+  const at = slashed.lastIndexOf("/node_modules/")
+  return (at < 0 ? undefined : PACKAGE.exec(slashed.slice(at + "/node_modules/".length))?.[0]) ?? "<path>"
+}
+const b64 = (value: string) => Buffer.from(value, "utf8").toString("base64")
+/** A value as it may appear in a message: raw, URL-encoded, base64 or base64url (padded or not). */
+const forms = (value: string) => {
+  const base = b64(value)
+  const url = base.replace(/\+/g, "-").replace(/\//g, "_")
+  return [value, encodeURIComponent(value), encodeURI(value), base, base.replace(/=+$/, ""), url, url.replace(/=+$/, "")]
+}
 
 /**
  * T242: what a worker may see of a load failure. Every path is replaced by the
  * package that owns it (the segment after its last node_modules) or <path>,
- * so no host directory leaks; the result is capped. The full message goes
- * only to the host log.
+ * so no host directory leaks; T245: then every environment value longer than
+ * six characters that still appears, raw, URL-encoded or base64, is replaced
+ * by a plain <env> (naming the variable would tell a worker which host
+ * variables exist). The result is capped. The full message goes only to the
+ * host log.
  */
-export function summarize(text: string, max = SUMMARY_MAX): string {
-  const clean = text
-    .replace(PATH, (path) => path.replace(/\\/g, "/").match(/.*\/node_modules\/((?:@[^/]+\/)?[^/]+)/)?.[1] ?? "<path>")
+export function summarize(text: string, max = SUMMARY_MAX, env: Record<string, string | undefined> = process.env): string {
+  let clean = text.replace(QUOTED, (_, quote: string, path: string, close: string) => `${quote}${owner(path)}${close}`).replace(PATH, owner)
+  const values = new Set<string>()
+  for (const value of Object.values(env)) if (typeof value === "string" && value.length > ENV_MIN) for (const form of forms(value)) if (form.length > ENV_MIN) values.add(form)
+  for (const value of [...values].sort((x, y) => y.length - x.length)) if (clean.includes(value)) clean = clean.split(value).join("<env>")
+  clean = clean
     .replace(/\s+/g, " ")
     .trim()
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean

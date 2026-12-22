@@ -8571,9 +8571,35 @@ function coreMismatch(mod) {
 var message = (error) => error instanceof Error ? error.message : String(error);
 var NOT_FOUND = new Set(["ERR_MODULE_NOT_FOUND", "MODULE_NOT_FOUND"]);
 var SUMMARY_MAX = 200;
-var PATH = /(?<![\w@.~-])(?:file:\/\/)?(?:[A-Za-z]:[\\/]|\/|~[\\/])[^\s'"`()<>,;]+/g;
-function summarize(text, max = SUMMARY_MAX) {
-  const clean = text.replace(PATH, (path) => path.replace(/\\/g, "/").match(/.*\/node_modules\/((?:@[^/]+\/)?[^/]+)/)?.[1] ?? "<path>").replace(/\s+/g, " ").trim();
+var ROOT = String.raw`(?:file:\/\/|[A-Za-z]:[\\/]|\\\\|\/|~[\\/])(?=\S)`;
+var QUOTED = new RegExp(String.raw`(['"\`])(${ROOT}[^\r\n]*?)(\1(?!\w)|(?=[\r\n]|$))`, "g");
+var PATH = new RegExp(String.raw`(?<![\w@.~-])${ROOT}[^\r\n]*?(?=:\d|[\r\n]|$)`, "g");
+var ENV_MIN = 6;
+var PACKAGE = /^(?:@[^/\s]+\/)?[^/\s]+/;
+var owner = (path) => {
+  const slashed = path.replace(/\\/g, "/");
+  const at = slashed.lastIndexOf("/node_modules/");
+  return (at < 0 ? undefined : PACKAGE.exec(slashed.slice(at + "/node_modules/".length))?.[0]) ?? "<path>";
+};
+var b64 = (value) => Buffer.from(value, "utf8").toString("base64");
+var forms = (value) => {
+  const base = b64(value);
+  const url = base.replace(/\+/g, "-").replace(/\//g, "_");
+  return [value, encodeURIComponent(value), encodeURI(value), base, base.replace(/=+$/, ""), url, url.replace(/=+$/, "")];
+};
+function summarize(text, max = SUMMARY_MAX, env = process.env) {
+  let clean = text.replace(QUOTED, (_, quote, path, close) => `${quote}${owner(path)}${close}`).replace(PATH, owner);
+  const values = new Set;
+  for (const value of Object.values(env))
+    if (typeof value === "string" && value.length > ENV_MIN) {
+      for (const form of forms(value))
+        if (form.length > ENV_MIN)
+          values.add(form);
+    }
+  for (const value of [...values].sort((x, y) => y.length - x.length))
+    if (clean.includes(value))
+      clean = clean.split(value).join("<env>");
+  clean = clean.replace(/\s+/g, " ").trim();
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
 }
 function loadError(error) {
