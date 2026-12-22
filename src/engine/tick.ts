@@ -55,7 +55,7 @@ export type TickDeps = {
   root: string
   store: TickStore
   /** The repository fingerprint now (git), or undefined when it cannot be taken. */
-  fingerprint?: () => string | undefined
+  fingerprint?: () => string | undefined | Promise<string | undefined>
   /** Run the claim verification. Absent means the tick cannot finish a goal. The budget (T212) bounds its host checks. */
   verify?: (state: RunState, contract: Contract, contractText: string, budget: TickBudget) => Promise<VerifyOutcome>
   /** The raw harness Stop payload, when the harness passed one. */
@@ -336,7 +336,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   }
 
   // ── 1. RECORD the turn, through OCG's own store, in the adapter's own shape.
-  const record = recordTurn(live, contract, { fingerprint: deps.fingerprint ?? (() => undefined), ...(deps.payload ? { payload: deps.payload } : {}), ...(deps.readTranscript ? { readTranscript: deps.readTranscript } : {}), ...(deps.readTranscriptFrom ? { readTranscriptFrom: deps.readTranscriptFrom } : {}), now })
+  const record = await recordTurn(live, contract, { fingerprint: deps.fingerprint ?? (() => undefined), ...(deps.payload ? { payload: deps.payload } : {}), ...(deps.readTranscript ? { readTranscript: deps.readTranscript } : {}), ...(deps.readTranscriptFrom ? { readTranscriptFrom: deps.readTranscriptFrom } : {}), now })
   // ── 1a. DECLARE the harness that produced this run, once. CLEO's dispatcher
   // names it (`CLEO_HOOK_PROVIDER`); absent or unrecognised is `unknown`, never a
   // guess from the payload. A run already carries its producer, so it is never

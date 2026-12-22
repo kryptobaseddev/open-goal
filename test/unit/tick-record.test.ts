@@ -24,9 +24,9 @@ const toolUse = (name: string) => ({ type: "assistant", message: { content: [{ t
 const userMsg = { type: "user", message: { content: [{ type: "text", text: "hi" }] } }
 
 describe("recording a turn at Stop time (v0.7.0)", () => {
-  test("the turn increments and the fingerprint move counts as progress", () => {
+  test("the turn increments and the fingerprint move counts as progress", async () => {
     const s = state({ turn: 2, fingerprint: "fp-A" })
-    const record = recordTurn(s, contract, { fingerprint: () => "fp-B", now: 5 })
+    const record = await recordTurn(s, contract, { fingerprint: () => "fp-B", now: 5 })
     expect(record.turn).toBe(3)
     expect(s.turn).toBe(3)
     expect(record.changed).toBe(true)
@@ -36,17 +36,17 @@ describe("recording a turn at Stop time (v0.7.0)", () => {
     expect(s.pending).toBeUndefined()
   })
 
-  test("a fingerprint that did not move is not progress, and the counter advances", () => {
+  test("a fingerprint that did not move is not progress, and the counter advances", async () => {
     const s = state({ fingerprint: "fp-A", counters: { noProgress: 2, failures: 0 } })
-    const record = recordTurn(s, contract, { fingerprint: () => "fp-A", now: 5 })
+    const record = await recordTurn(s, contract, { fingerprint: () => "fp-A", now: 5 })
     expect(record.changed).toBe(false)
     expect(record.progress).toBe(false)
     expect(s.counters.noProgress).toBe(3)
   })
 
-  test("a fingerprint that cannot be taken is stated, not treated as no progress by accident", () => {
+  test("a fingerprint that cannot be taken is stated, not treated as no progress by accident", async () => {
     const s = state({ fingerprint: "fp-A" })
-    const record = recordTurn(s, contract, {
+    const record = await recordTurn(s, contract, {
       fingerprint: () => {
         throw new Error("git unavailable")
       },
@@ -54,18 +54,22 @@ describe("recording a turn at Stop time (v0.7.0)", () => {
     })
     expect(record.couldNotSee.join(" ")).toContain("fingerprint")
     expect(record.changed).toBe(false)
+    // T268: the real fingerprint is async; a rejected one degrades the same way.
+    const rejected = await recordTurn(state({ fingerprint: "fp-A" }), contract, { fingerprint: () => Promise.reject(new Error("git unavailable")), now: 5 })
+    expect(rejected.couldNotSee.join(" ")).toContain("fingerprint")
+    expect(rejected.changed).toBe(false)
   })
 
-  test("a claim already on the run is honoured", () => {
+  test("a claim already on the run is honoured", async () => {
     const s = state({ claim: { at: 1, turn: 2, summary: "done", evidence: {} } })
-    const record = recordTurn(s, contract, { fingerprint: () => "fp", now: 5 })
+    const record = await recordTurn(s, contract, { fingerprint: () => "fp", now: 5 })
     expect(record.claimHonoured).toBe(true)
   })
 
-  test("a payload naming a readable transcript is MINED for tool calls and a progress call", () => {
+  test("a payload naming a readable transcript is MINED for tool calls and a progress call", async () => {
     const s = state()
     const body = transcript([userMsg, toolUse("shell"), toolUse("goal_progress"), toolUse("write")])
-    const record = recordTurn(s, contract, {
+    const record = await recordTurn(s, contract, {
       fingerprint: () => "fp",
       payload: JSON.stringify({ hook_event_name: "Stop", transcript_path: "/tmp/t.jsonl" }),
       readTranscript: () => body,
@@ -77,9 +81,9 @@ describe("recording a turn at Stop time (v0.7.0)", () => {
     expect(s.turnFacts.progressRecorded).toBe(true)
   })
 
-  test("a transcript WITHOUT a progress call does not fabricate one", () => {
+  test("a transcript WITHOUT a progress call does not fabricate one", async () => {
     const s = state({ fingerprint: "fp", counters: { noProgress: 1, failures: 0 } })
-    const record = recordTurn(s, contract, {
+    const record = await recordTurn(s, contract, {
       fingerprint: () => "fp",
       payload: JSON.stringify({ transcript_path: "/tmp/t.jsonl" }),
       readTranscript: () => transcript([userMsg, toolUse("shell")]),
@@ -90,17 +94,17 @@ describe("recording a turn at Stop time (v0.7.0)", () => {
     expect(s.counters.noProgress).toBe(2)
   })
 
-  test("degradations are NAMED: no payload, a non-JSON payload, no transcript named, an unreadable transcript", () => {
-    const noPayload = recordTurn(state(), contract, { fingerprint: () => "fp" })
+  test("degradations are NAMED: no payload, a non-JSON payload, no transcript named, an unreadable transcript", async () => {
+    const noPayload = await recordTurn(state(), contract, { fingerprint: () => "fp" })
     expect(noPayload.couldNotSee.join(" ")).toContain("no Stop payload")
 
-    const badPayload = recordTurn(state(), contract, { fingerprint: () => "fp", payload: "not json" })
+    const badPayload = await recordTurn(state(), contract, { fingerprint: () => "fp", payload: "not json" })
     expect(badPayload.couldNotSee.join(" ")).toContain("not JSON")
 
-    const noPath = recordTurn(state(), contract, { fingerprint: () => "fp", payload: JSON.stringify({ hook_event_name: "Stop" }) })
+    const noPath = await recordTurn(state(), contract, { fingerprint: () => "fp", payload: JSON.stringify({ hook_event_name: "Stop" }) })
     expect(noPath.couldNotSee.join(" ")).toContain("named no transcript")
 
-    const unreadable = recordTurn(state(), contract, { fingerprint: () => "fp", payload: JSON.stringify({ transcript_path: "/gone" }), readTranscript: () => undefined })
+    const unreadable = await recordTurn(state(), contract, { fingerprint: () => "fp", payload: JSON.stringify({ transcript_path: "/gone" }), readTranscript: () => undefined })
     expect(unreadable.couldNotSee.join(" ")).toContain("/gone")
     expect(unreadable.mined).toBeUndefined()
 
@@ -109,8 +113,8 @@ describe("recording a turn at Stop time (v0.7.0)", () => {
     expect(unreadable.turn).toBe(3)
   })
 
-  test("an empty but readable transcript is stated rather than counted as work", () => {
-    const record = recordTurn(state(), contract, { fingerprint: () => "fp", payload: JSON.stringify({ transcript_path: "/tmp/empty" }), readTranscript: () => "" })
+  test("an empty but readable transcript is stated rather than counted as work", async () => {
+    const record = await recordTurn(state(), contract, { fingerprint: () => "fp", payload: JSON.stringify({ transcript_path: "/tmp/empty" }), readTranscript: () => "" })
     expect(record.mined).toMatchObject({ toolCalls: 0, ownerMessages: 0 })
     expect(record.couldNotSee.join(" ")).toContain("no tool calls or messages")
   })
@@ -266,7 +270,7 @@ describe("incremental transcript reading (T270)", () => {
   ]
   const body = (r: () => number, lines: number) => Array.from({ length: lines }, () => lineKinds[Math.floor(r() * lineKinds.length)]!()).join("\n")
 
-  const full = (path: string) => recordTurn(state(), contract, { fingerprint: () => "fp", payload: payloadFor(path), readTranscript: (p) => readFileSync(p, "utf8") }).mined
+  const full = async (path: string) => (await recordTurn(state(), contract, { fingerprint: () => "fp", payload: payloadFor(path), readTranscript: (p) => readFileSync(p, "utf8") })).mined
   /** The incremental reader, recording what offset each read started at and how many bytes it returned. */
   const spy = () => {
     const reads: Array<{ offset: number; bytes: number }> = []
@@ -278,9 +282,9 @@ describe("incremental transcript reading (T270)", () => {
     return { reads, read }
   }
   const tickOn = (s: RunState, path: string, read: (p: string, o: number) => ReturnType<typeof readTranscriptFrom>) =>
-    recordTurn(s, contract, { fingerprint: () => "fp", payload: payloadFor(path), readTranscriptFrom: read }).mined
+    recordTurn(s, contract, { fingerprint: () => "fp", payload: payloadFor(path), readTranscriptFrom: read }).then((r) => r.mined)
 
-  test("random append splits (byte-level, mid-line and mid-character) match a full parse at every tick and read only new bytes", () => {
+  test("random append splits (byte-level, mid-line and mid-character) match a full parse at every tick and read only new bytes", async () => {
     for (let seed = 1; seed <= 40; seed++) {
       const r = rng(seed)
       const bytes = Buffer.from(body(r, 5 + Math.floor(r() * 60)) + (r() < 0.5 ? "\n" : ""))
@@ -294,8 +298,8 @@ describe("incremental transcript reading (T270)", () => {
         appendFileSync(path, bytes.subarray(at, next))
         at = next
         const before = s.transcript?.offset ?? 0
-        const mined = tickOn(s, path, read)
-        expect(mined).toEqual(full(path)!)
+        const mined = await tickOn(s, path, read)
+        expect(mined).toEqual((await full(path))!)
         // one read, from the stored offset: nothing before it is re-read
         expect(reads.at(-1)!.offset).toBe(before)
         expect(reads.at(-1)!.bytes).toBe(at - before)
@@ -306,53 +310,53 @@ describe("incremental transcript reading (T270)", () => {
     }
   })
 
-  test("a TRUNCATED transcript (size below the offset) falls back to a full read", () => {
+  test("a TRUNCATED transcript (size below the offset) falls back to a full read", async () => {
     const path = fresh()
     writeFileSync(path, `${transcript([userMsg, toolUse("shell"), toolUse("goal_progress"), toolUse("write")])}\n`)
     const s = state()
     const { reads, read } = spy()
-    tickOn(s, path, read)
+    await tickOn(s, path, read)
     truncateSync(path, 10) // same inode, shorter than the cursor
     appendFileSync(path, `\n${transcript([toolUse("shell")])}\n`)
     expect(readFileSync(path).length).toBeLessThan(s.transcript!.offset)
-    const mined = tickOn(s, path, read)
-    expect(mined).toEqual(full(path)!)
+    const mined = await tickOn(s, path, read)
+    expect(mined).toEqual((await full(path))!)
     expect(mined).toMatchObject({ toolCalls: 1, ownerMessages: 0, progressCall: false })
     expect(reads.at(-1)!.offset).toBe(0)
   })
 
-  test("a ROTATED transcript (another inode, even a longer one) falls back to a full read", () => {
+  test("a ROTATED transcript (another inode, even a longer one) falls back to a full read", async () => {
     const path = fresh()
     writeFileSync(path, `${transcript([toolUse("goal_progress")])}\n`)
     const s = state()
     const { reads, read } = spy()
-    tickOn(s, path, read)
+    await tickOn(s, path, read)
     const next = fresh()
     writeFileSync(next, `${transcript([userMsg, toolUse("shell"), toolUse("shell"), toolUse("write")])}\n`)
     renameSync(next, path)
-    const mined = tickOn(s, path, read)
-    expect(mined).toEqual(full(path)!)
+    const mined = await tickOn(s, path, read)
+    expect(mined).toEqual((await full(path))!)
     expect(mined).toMatchObject({ toolCalls: 3, ownerMessages: 1, progressCall: false })
     expect(reads.at(-1)!.offset).toBe(0)
   })
 
-  test("an OLD run (no cursor), a cursor missing its totals, or one for another transcript reads from the start", () => {
+  test("an OLD run (no cursor), a cursor missing its totals, or one for another transcript reads from the start", async () => {
     const path = fresh()
     writeFileSync(path, `${transcript([userMsg, toolUse("goal_progress")])}\n`)
-    const want = full(path)!
+    const want = (await full(path))!
     for (const cursor of [undefined, { path, ino: 1, offset: 5 } as any, { path: "/elsewhere", ino: 1, offset: 5, toolCalls: 9, ownerMessages: 9, progressCall: false }]) {
       const s = state(cursor ? { transcript: cursor } : {})
       const { reads, read } = spy()
-      expect(tickOn(s, path, read)).toEqual(want)
+      expect(await tickOn(s, path, read)).toEqual(want)
       expect(reads.map((x) => x.offset)).toEqual([0])
       expect(s.transcript).toMatchObject({ path, offset: readFileSync(path).length, toolCalls: 1, ownerMessages: 1, progressCall: true })
     }
   })
 
-  test("an unreadable transcript is stated and leaves the cursor as it was", () => {
+  test("an unreadable transcript is stated and leaves the cursor as it was", async () => {
     const cursor = { path: "/gone", ino: 1, offset: 5, toolCalls: 1, ownerMessages: 1, progressCall: false }
     const s = state({ transcript: cursor })
-    const record = recordTurn(s, contract, { fingerprint: () => "fp", payload: payloadFor("/gone"), readTranscriptFrom })
+    const record = await recordTurn(s, contract, { fingerprint: () => "fp", payload: payloadFor("/gone"), readTranscriptFrom })
     expect(record.mined).toBeUndefined()
     expect(record.couldNotSee.join(" ")).toContain("/gone")
     expect(s.transcript).toEqual(cursor)

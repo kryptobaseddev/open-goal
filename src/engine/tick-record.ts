@@ -23,7 +23,7 @@ import type { RunState, TranscriptCursor } from "./state"
 /** What a Stop-time observer can see, injected so the recorder is testable. */
 export type RecordInputs = {
   /** The repository fingerprint now (git), or undefined when it cannot be taken. */
-  fingerprint: () => string | undefined
+  fingerprint: () => string | undefined | Promise<string | undefined>
   /** The raw harness Stop payload, if the harness passed one. */
   payload?: string
   /** Read a transcript the payload points at. Absent/unreadable is fine. */
@@ -135,14 +135,14 @@ const PROGRESS_TOOLS = /goal_progress|progress|goal-status/i
  * Record one turn on `state` (mutating it) and return what was recorded.
  * A missing payload, transcript or fingerprint is a degradation, never an error.
  */
-export function recordTurn(state: RunState, _contract: Contract, inputs: RecordInputs): TurnRecord {
+export async function recordTurn(state: RunState, _contract: Contract, inputs: RecordInputs): Promise<TurnRecord> {
   const couldNotSee: string[] = []
   state.turn = (state.turn ?? 0) + 1
 
   // The fingerprint is the only progress the observer can measure itself.
   let changed = false
   try {
-    const fp = inputs.fingerprint()
+    const fp = await inputs.fingerprint()
     changed = fp !== undefined && fp !== state.fingerprint
     state.fingerprint = fp
   } catch {

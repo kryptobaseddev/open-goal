@@ -37,6 +37,46 @@ function git(cwd: string, args: string[]): { ok: boolean; out: string; code: num
   return { ok: result.status === 0, out: result.stdout ?? "", code: result.status }
 }
 
+/** T268: `git` without blocking the event loop — the same argv, encoding and
+ *  output cap as the sync form, so a fingerprint built from it is byte-identical. */
+function gitAsync(cwd: string, args: string[]): Promise<{ ok: boolean; out: string; code: number | null }> {
+  const max = 64 * 1024 * 1024
+  return new Promise((resolve) => {
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn("git", ["--no-replace-objects", "-c", "core.quotePath=false", ...args], { cwd, stdio: ["ignore", "pipe", "pipe"] })
+    } catch {
+      return resolve({ ok: false, out: "", code: null })
+    }
+    const chunks: Buffer[] = []
+    let size = 0
+    child.stdout!.on("data", (chunk: Buffer) => {
+      if (size > max) return
+      size += chunk.length
+      if (size <= max) return void chunks.push(chunk)
+      chunks.push(chunk.subarray(0, chunk.length - (size - max)))
+      child.kill()
+    })
+    child.stderr!.resume()
+    child.on("error", () => resolve({ ok: false, out: Buffer.concat(chunks).toString("utf8"), code: null }))
+    child.on("close", (code) => resolve({ ok: code === 0 && size <= max, out: Buffer.concat(chunks).toString("utf8"), code }))
+  })
+}
+
+/** T268: `fn` over `items` with at most `limit` in flight; results keep input order. */
+async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++
+      out[i] = await fn(items[i]!)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker))
+  return out
+}
+
 export const isRepo = (cwd: string) => git(cwd, ["rev-parse", "--is-inside-work-tree"]).out.trim() === "true"
 
 /** T100: the working-tree root for `cwd` (the linked worktree's own root when
@@ -65,10 +105,9 @@ export const resolveCommit = (cwd: string, rev: string): string | undefined => {
 /** Hash of one worktree's staged/unstaged diff plus untracked file sizes and
  *  mtimes, excluding every goal store root (T182: goal-state writes are not
  *  progress, whichever layout the project resolved). */
-function treeState(cwd: string): string {
+async function treeState(cwd: string): Promise<string> {
   const exclude = storePathspecs(cwd)
-  const diff = git(cwd, ["diff", "HEAD", "--no-color", "--", ".", ...exclude]).out
-  const untracked = git(cwd, ["ls-files", "--others", "--exclude-standard", "--", ".", ...exclude]).out
+  const [diff, untracked] = (await Promise.all([gitAsync(cwd, ["diff", "HEAD", "--no-color", "--", ".", ...exclude]), gitAsync(cwd, ["ls-files", "--others", "--exclude-standard", "--", ".", ...exclude])])).map((r) => r.out)
   const contents = untracked
     .split("\n")
     .filter(Boolean)
@@ -89,39 +128,41 @@ function treeState(cwd: string): string {
  *  stall auto-pause. `git worktree list --porcelain` names every worktree; the
  *  signature now carries HEAD/branch AND the dirty state of each linked
  *  worktree, so uncommitted work counts as progress too, not only commits.
- *  The cwd worktree is skipped because `fingerprint` hashes it separately. */
-export function worktreeSignature(cwd: string): string {
-  const self = topLevel(cwd) ?? cwd
-  const blocks = git(cwd, ["worktree", "list", "--porcelain"]).out.split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean)
-  return blocks
-    .map((block) => {
-      const lines = block.split("\n").map((line) => line.trim()).filter(Boolean)
-      const path = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length)
-      if (!path) return block
-      if (path === self) return block
-      return `${block}\n${treeState(path)}`
-    })
-    .join("\n\n")
+ *  The cwd worktree is skipped because `fingerprint` hashes it separately.
+ *  T268: async, and the worktrees are read `concurrency` at a time (1 is the
+ *  old sequential order); the joined text is identical either way. */
+export async function worktreeSignature(cwd: string, concurrency = 8): Promise<string> {
+  const [top, list] = await Promise.all([gitAsync(cwd, ["rev-parse", "--show-toplevel"]), gitAsync(cwd, ["worktree", "list", "--porcelain"])])
+  const self = top.ok ? top.out.trim() : cwd
+  const blocks = list.out.split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean)
+  const signed = await mapLimit(blocks, concurrency, async (block) => {
+    const lines = block.split("\n").map((line) => line.trim()).filter(Boolean)
+    const path = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length)
+    if (!path) return block
+    if (path === self) return block
+    return `${block}\n${await treeState(path)}`
+  })
+  return signed.join("\n\n")
 }
 
 /** Hash of HEAD + staged/unstaged diff + untracked file list + every linked
  *  worktree's HEAD and dirty state, excluding goal state. */
-export function fingerprint(cwd: string): string | undefined {
-  if (!isRepo(cwd)) return undefined
-  const head = git(cwd, ["rev-parse", "HEAD"]).out
-  return createHash("sha256").update(head).update(treeState(cwd)).update(worktreeSignature(cwd)).digest("hex").slice(0, 20)
+export async function fingerprint(cwd: string): Promise<string | undefined> {
+  if ((await gitAsync(cwd, ["rev-parse", "--is-inside-work-tree"])).out.trim() !== "true") return undefined
+  const [head, tree, worktrees] = await Promise.all([gitAsync(cwd, ["rev-parse", "HEAD"]), treeState(cwd), worktreeSignature(cwd)])
+  return createHash("sha256").update(head.out).update(tree).update(worktrees).digest("hex").slice(0, 20)
 }
 
 /** T109: a bounded, host-computed git history digest. The verifier child has only
  * read/glob/grep (no shell), so a criterion that asks about commit history was
  * unanswerable and burned the round budget. The host supplies this text; the
  * verifier judges from it and from the copy the host saves under evidence/. */
-export function gitDigest(cwd: string, limit = 20): string {
+export async function gitDigest(cwd: string, limit = 20): Promise<string> {
   if (!isRepo(cwd)) return "(not a git repository)"
   const head = git(cwd, ["rev-parse", "HEAD"]).out.trim()
   const branch = git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]).out.trim()
   const log = git(cwd, ["log", "-n", String(limit), "--no-color", "--pretty=format:%h %ad %s", "--date=short"]).out.trim()
-  const trees = worktreeSignature(cwd)
+  const trees = await worktreeSignature(cwd)
   return [`HEAD ${head}`, `branch ${branch}`, log, trees ? `linked worktrees:\n${trees}` : ""].filter(Boolean).join("\n")
 }
 

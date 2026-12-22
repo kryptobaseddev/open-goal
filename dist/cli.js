@@ -9111,6 +9111,43 @@ function git(cwd, args) {
   const result = spawnSync("git", ["--no-replace-objects", "-c", "core.quotePath=false", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 });
   return { ok: result.status === 0, out: result.stdout ?? "", code: result.status };
 }
+function gitAsync(cwd, args) {
+  const max = 64 * 1024 * 1024;
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn2("git", ["--no-replace-objects", "-c", "core.quotePath=false", ...args], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    } catch {
+      return resolve({ ok: false, out: "", code: null });
+    }
+    const chunks = [];
+    let size = 0;
+    child.stdout.on("data", (chunk) => {
+      if (size > max)
+        return;
+      size += chunk.length;
+      if (size <= max)
+        return void chunks.push(chunk);
+      chunks.push(chunk.subarray(0, chunk.length - (size - max)));
+      child.kill();
+    });
+    child.stderr.resume();
+    child.on("error", () => resolve({ ok: false, out: Buffer.concat(chunks).toString("utf8"), code: null }));
+    child.on("close", (code) => resolve({ ok: code === 0 && size <= max, out: Buffer.concat(chunks).toString("utf8"), code }));
+  });
+}
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+  return out;
+}
 var isRepo = (cwd) => git(cwd, ["rev-parse", "--is-inside-work-tree"]).out.trim() === "true";
 var topLevel = (cwd) => {
   const r = git(cwd, ["rev-parse", "--show-toplevel"]);
@@ -9120,10 +9157,9 @@ var headCommit = (cwd) => {
   const r = git(cwd, ["rev-parse", "HEAD"]);
   return r.ok ? r.out.trim() : undefined;
 };
-function treeState(cwd) {
+async function treeState(cwd) {
   const exclude = storePathspecs(cwd);
-  const diff = git(cwd, ["diff", "HEAD", "--no-color", "--", ".", ...exclude]).out;
-  const untracked = git(cwd, ["ls-files", "--others", "--exclude-standard", "--", ".", ...exclude]).out;
+  const [diff, untracked] = (await Promise.all([gitAsync(cwd, ["diff", "HEAD", "--no-color", "--", ".", ...exclude]), gitAsync(cwd, ["ls-files", "--others", "--exclude-standard", "--", ".", ...exclude])])).map((r) => r.out);
   const contents = untracked.split(`
 `).filter(Boolean).slice(0, 500).map((file) => {
     try {
@@ -9136,10 +9172,11 @@ function treeState(cwd) {
   return createHash3("sha256").update(diff).update(contents.join(`
 `)).digest("hex").slice(0, 20);
 }
-function worktreeSignature(cwd) {
-  const self = topLevel(cwd) ?? cwd;
-  const blocks = git(cwd, ["worktree", "list", "--porcelain"]).out.split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean);
-  return blocks.map((block) => {
+async function worktreeSignature(cwd, concurrency = 8) {
+  const [top, list] = await Promise.all([gitAsync(cwd, ["rev-parse", "--show-toplevel"]), gitAsync(cwd, ["worktree", "list", "--porcelain"])]);
+  const self = top.ok ? top.out.trim() : cwd;
+  const blocks = list.out.split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean);
+  const signed = await mapLimit(blocks, concurrency, async (block) => {
     const lines = block.split(`
 `).map((line) => line.trim()).filter(Boolean);
     const path = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length);
@@ -9148,16 +9185,17 @@ function worktreeSignature(cwd) {
     if (path === self)
       return block;
     return `${block}
-${treeState(path)}`;
-  }).join(`
+${await treeState(path)}`;
+  });
+  return signed.join(`
 
 `);
 }
-function fingerprint(cwd) {
-  if (!isRepo(cwd))
+async function fingerprint(cwd) {
+  if ((await gitAsync(cwd, ["rev-parse", "--is-inside-work-tree"])).out.trim() !== "true")
     return;
-  const head = git(cwd, ["rev-parse", "HEAD"]).out;
-  return createHash3("sha256").update(head).update(treeState(cwd)).update(worktreeSignature(cwd)).digest("hex").slice(0, 20);
+  const [head, tree, worktrees] = await Promise.all([gitAsync(cwd, ["rev-parse", "HEAD"]), treeState(cwd), worktreeSignature(cwd)]);
+  return createHash3("sha256").update(head.out).update(tree).update(worktrees).digest("hex").slice(0, 20);
 }
 var worktreeBlob = (cwd, path) => {
   if (path.startsWith("-") || !existsSync5(join6(cwd, path)))
@@ -9737,12 +9775,12 @@ function minedIncrementally(state, path, read) {
   return totals;
 }
 var PROGRESS_TOOLS = /goal_progress|progress|goal-status/i;
-function recordTurn(state, _contract, inputs) {
+async function recordTurn(state, _contract, inputs) {
   const couldNotSee = [];
   state.turn = (state.turn ?? 0) + 1;
   let changed = false;
   try {
-    const fp = inputs.fingerprint();
+    const fp = await inputs.fingerprint();
     changed = fp !== undefined && fp !== state.fingerprint;
     state.fingerprint = fp;
   } catch {
@@ -10002,7 +10040,7 @@ async function tick(deps) {
     if (!write(live, [{ type: "verify-interrupted", turn: live.turn, since }]))
       return { stdout: HOLD, log, harness };
   }
-  const record = recordTurn(live, contract, { fingerprint: deps.fingerprint ?? (() => {
+  const record = await recordTurn(live, contract, { fingerprint: deps.fingerprint ?? (() => {
     return;
   }), ...deps.payload ? { payload: deps.payload } : {}, ...deps.readTranscript ? { readTranscript: deps.readTranscript } : {}, ...deps.readTranscriptFrom ? { readTranscriptFrom: deps.readTranscriptFrom } : {}, now });
   const recorded = [];
@@ -11285,6 +11323,7 @@ async function admitStart(ports, request) {
       return refuse("E_REHEARSAL", `Refused to start "${slug}": the check command for ${c.id} cannot run — ${diagnostic.trim()}. Command checks must be runnable from the project root; keep each on ONE line (YAML folded scalars keep newlines before indented lines) and rehearse the stored command. Fix goal.yaml and /goal start again.`);
     }
   }
+  const startFingerprint = await fingerprint(exec);
   if (request.interrupted?.())
     return refuse("E_INTERRUPTED", "Launch admission interrupted by host reload; no run created. Inspect the receipt and prepare a new review.");
   if (request.expectedLock) {
@@ -11293,7 +11332,7 @@ async function admitStart(ports, request) {
       return refuse("E_LOCK", "Refused: contract changed during launch rehearsal; no run created. Prepare a new review.");
   }
   const state = initialRun(contract, { sessionID, runId: runId(), lock, commit: headCommit(exec), harness: request.adapter.identity() });
-  state.fingerprint = fingerprint(exec);
+  state.fingerprint = startFingerprint;
   if (supersession) {
     const { oldSlug, lockPrefix, predecessorRun } = supersession;
     const changed = (what) => refuse("E_SUPERSEDES", `Refused: "${oldSlug}", which this goal supersedes, ${what} while the start was rehearsed; nothing was superseded and no run was created. Inspect "${oldSlug}" and /goal start ${slug} again.`);

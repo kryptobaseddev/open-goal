@@ -2054,7 +2054,7 @@ export class GoalApp {
     // commit history was unanswerable and burned the round budget. The host
     // supplies a digest in the prompt AND saves a quotable copy inside the
     // project, so the verifier needs no shell and no external path.
-    const digest = gitDigest(this.root)
+    const digest = await gitDigest(this.root)
     let digestRel: string | undefined
     try {
       digestRel = relative(this.root, this.store.evidence(state.slug, state.runId, `git-history-turn-${state.turn}-${Date.now()}`, { schema: "opencode-goal/git-history/v1", digest }))
