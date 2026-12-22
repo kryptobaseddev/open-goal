@@ -146,7 +146,8 @@ test("a dismissed/reloaded review is re-presented with its exact decision identi
     // T234/T236: the re-presented form is awaited under the reload helper's ceiling.
     const restored: any = await reloadRecovered(host, async () => {
       const forms: any[] = await (host.client.session.form as any).list({ sessionID })
-      return forms.find((f) => JSON.stringify(f).includes(decision.decisionId))
+      // T254: never the pre-reload form, which names the same decision.
+      return forms.find((f) => f.id !== form.id && JSON.stringify(f).includes(decision.decisionId))
     })
     expect(restored.id).not.toBe(form.id)
     const field = restored.fields.find((f: any) => f.options?.some((o: any) => o.label === "Approve C4 (triggers verify)"))

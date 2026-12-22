@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { toolNames, until, type ChatRequest } from "./harness"
-import { goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, reloadRecovered, run, script, waitStatus } from "./goal.helpers"
 import { parseContract } from "../../src/contract/parse"
 import { initialRun, setStatus } from "../../src/engine/state"
 
@@ -62,13 +62,6 @@ const goalNames = (request: ChatRequest) => toolNames(request).filter((n) => n.s
 /** goal_status answers with a GoalView; goal_inventory with {goals:[…]}. */
 const isStatusView = (text: string) => text.includes('"target"') && text.includes('"criteria"')
 
-const reload = async (host: Awaited<ReturnType<typeof goalHost>>) => {
-  await host.client.location.reload()
-  await until(async () => {
-    try { await host.client.plugin.list({ location: host.location } as any); return true } catch { return false }
-  }, 30000)
-}
-
 /** Idle session and a run.json that stopped changing (two equal reads). */
 const settle = async (host: Awaited<ReturnType<typeof goalHost>>, sessionID: string) => {
   await host.client.session.wait({ sessionID } as any)
@@ -110,7 +103,8 @@ test("a hot-load mid-session keeps exactly one complete goal surface and reads t
     const runBytes = await host.readProject(".opencode/goals/demo/run.json")
 
     // ── the hot-load ──
-    await reload(host)
+    // T254: the old engine answers plugin.list too; probe the new one.
+    await reloadRecovered(host)
     const mark = host.fixture.requests.length
     await host.client.session.prompt({ sessionID, text: READ_PROBE } as any)
     await waitProbeRequest(host, mark)

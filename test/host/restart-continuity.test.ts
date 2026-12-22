@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { join } from "node:path"
-import { goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, reloadRecovered, run, script, waitLedger, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 // v0.8.0 C1 — a host restart is not an owner decision.
@@ -18,13 +18,9 @@ const worker = script((_req, turn) => {
   return { text: "Holding while the host restarts." }
 })
 
-const reload = async (host: Awaited<ReturnType<typeof goalHost>>) => {
-  await host.client.location.reload()
-  // The plugin's setup (and recover()) runs again; wait until it answers.
-  await until(async () => {
-    try { await host.client.plugin.list({ location: host.location } as any); return true } catch { return false }
-  }, 30000)
-}
+// The plugin's setup (and recover()) runs again. T254: the old engine answers
+// plugin.list too, so wait for the new engine's finished startup recovery.
+const reload = (host: Awaited<ReturnType<typeof goalHost>>) => reloadRecovered(host)
 
 test("a clean restart resumes the run by itself; a changed contract and an interrupted write still pause", async () => {
   const host = await goalHost(worker)
@@ -59,7 +55,8 @@ test("a clean restart resumes the run by itself; a changed contract and an inter
     }, 20000)
     expect(paused.reason).toContain("contract on disk")
     expect(paused.reason).toContain(parked.lock.slice(0, 12))
-    expect((await ledger(host)).some((e) => e.type === "recovered" && e.status === "paused" && e.code === "diverged")).toBe(true)
+    // T254: the recovery is ledgered after the run.json write polled above.
+    await waitLedger(host, "demo", (events) => events.some((e) => e.type === "recovered" && e.status === "paused" && e.code === "diverged"))
 
     // ── an interrupted run.json write: repair, then pause ──
     // T198: the recovering engine can still persist the paused run just after
@@ -82,7 +79,7 @@ test("a clean restart resumes the run by itself; a changed contract and an inter
       return current?.status === "paused" && /repaired|corrupt/i.test(String(current.reason ?? "")) ? current : undefined
     }, 20000)
     expect(repaired.reason).toMatch(/repaired|corrupt/i)
-    expect((await ledger(host)).some((e) => e.type === "run-state-repaired")).toBe(true)
+    await waitLedger(host, "demo", (events) => events.some((e) => e.type === "run-state-repaired"))
   } finally {
     await host.stop()
   }

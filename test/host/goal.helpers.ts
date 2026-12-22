@@ -188,10 +188,11 @@ export async function commandNotice(host: Awaited<ReturnType<typeof goalHost>>, 
 }
 
 /** A location reload re-runs plugin setup; `reload()` resolves before the
- *  new surface exists, so callers wait for it before the next rpc call. */
+ *  new surface exists, so callers wait for it before the next rpc call.
+ *  T254: the old engine's surface answers too, so wait for the new engine's
+ *  finished startup recovery (reloadRecovered), not only for an answer. */
 export async function reloadHost(host: Awaited<ReturnType<typeof goalHost>>) {
-  await host.client.location.reload()
-  await goalSurfaceReady(host, 30000)
+  await reloadRecovered(host)
 }
 
 export async function newSession(host: Awaited<ReturnType<typeof goalHost>>) {
@@ -228,7 +229,21 @@ export async function run(host: Awaited<ReturnType<typeof goalHost>>, slug = "de
 export async function ledger(host: Awaited<ReturnType<typeof goalHost>>, slug = "demo") {
   for (const base of goalBases(host, slug)) {
     try {
-      return (await host.readProject(`${base}/ledger.jsonl`)).trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+      // T254: the store appends whole lines, but a read can land mid-append
+      // (seen in the 30x loop as a parse failure reported as "no ledger").
+      // Complete lines parse strictly; an unterminated tail counts when it is
+      // whole JSON, and only a torn tail's SyntaxError is ignored.
+      const lines = (await host.readProject(`${base}/ledger.jsonl`)).split("\n")
+      const tail = lines.pop() ?? ""
+      const events = lines.filter(Boolean).map((l) => JSON.parse(l))
+      if (tail.trim()) {
+        try {
+          events.push(JSON.parse(tail))
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error
+        }
+      }
+      return events
     } catch {
       // try the other store
     }

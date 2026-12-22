@@ -6906,7 +6906,7 @@ var require_public_api = __commonJS(function(exports) {
 });
 
 // cli/ocg.ts
-import { readFileSync as readFileSync11, writeFileSync as writeFileSync2 } from "node:fs";
+import { readFileSync as readFileSync12, writeFileSync as writeFileSync3 } from "node:fs";
 // package.json
 var package_default = {
   name: "@cleocode/goal",
@@ -8362,6 +8362,37 @@ var ACTIVE = ["running", "waiting", "verifying"];
 var TERMINAL = ["complete", "failed", "aborted", "superseded"];
 var isActive = (s) => ACTIVE.includes(s);
 var isTerminal = (s) => TERMINAL.includes(s);
+function initialRun(contract, args) {
+  const now = args.now ?? Date.now();
+  return {
+    version: 1,
+    slug: contract.id,
+    title: contract.title,
+    ...contract.priority ? { priority: contract.priority } : {},
+    ...args.harness ? { harness: args.harness } : {},
+    sessionID: args.sessionID,
+    runId: args.runId,
+    lock: args.lock,
+    revision: 0,
+    status: "running",
+    createdAt: now,
+    updatedAt: now,
+    turn: 0,
+    activeMs: 0,
+    activeSince: now,
+    usage: { tokens: 0, cost: 0, baseTokens: null, baseCost: null },
+    base: args.commit ? { commit: args.commit } : {},
+    counters: { noProgress: 0, failures: 0 },
+    wrapup: false,
+    criteria: Object.fromEntries([...contract.criteria, ...contract.invariants].map((c) => [c.id, { status: "unknown", rejections: 0 }])),
+    steps: Object.fromEntries(contract.plan.map((s, i) => [s.id, i === 0 ? "active" : "pending"])),
+    turnFacts: { tools: 0, goalCalls: 0, stepsChanged: false, progressRecorded: false },
+    steers: 0,
+    compacted: false,
+    flags: [],
+    amendments: []
+  };
+}
 function account(state, now = Date.now()) {
   if (state.activeSince !== null) {
     state.activeMs += Math.max(0, now - state.activeSince);
@@ -8670,6 +8701,7 @@ function loadContractProvider(load = () => loadCore(), log = hostLog) {
 }
 var parseContract2 = (text, options) => current.impl.parseContract(text, options);
 var lockOf2 = (text) => current.impl.lockOf(text);
+var formatIssues2 = (issues) => current.impl.formatIssues(issues);
 
 // src/engine/workstreams.ts
 function planWorkstreams(contract) {
@@ -9034,6 +9066,10 @@ function git(cwd, args) {
 var isRepo = (cwd) => git(cwd, ["rev-parse", "--is-inside-work-tree"]).out.trim() === "true";
 var topLevel = (cwd) => {
   const r = git(cwd, ["rev-parse", "--show-toplevel"]);
+  return r.ok ? r.out.trim() : undefined;
+};
+var headCommit = (cwd) => {
+  const r = git(cwd, ["rev-parse", "HEAD"]);
   return r.ok ? r.out.trim() : undefined;
 };
 function treeState(cwd) {
@@ -9487,6 +9523,58 @@ function duplicateJsonKeys(text) {
 // src/engine/tick.ts
 import { existsSync as existsSync7 } from "node:fs";
 
+// src/engine/capabilities.ts
+var HARNESS_LABEL = {
+  opencode: "OpenCode",
+  claude: "Claude Code",
+  codex: "Codex",
+  kimi: "Kimi Code",
+  hermes: "Hermes",
+  unknown: "This harness"
+};
+var DESCRIBE = {
+  continuation: "a way to keep the agent working after a turn ends",
+  verifier: "the independent verifier",
+  humanApproval: "an approval from the owner that the worker cannot forge"
+};
+function requiredCapabilities(contract) {
+  const all = [...contract.criteria, ...contract.invariants];
+  const asking = (kind) => all.filter((c) => c.check.kind === kind).map((c) => c.id);
+  const needs = [];
+  const verifier = asking("verifier");
+  const strict = contract.verification.mode === "strict" && all.some((c) => isHostCheck(c.check));
+  if (verifier.length || strict)
+    needs.push({
+      capability: "verifier",
+      neededBy: [...verifier, ...strict ? ["verification mode strict"] : []],
+      remedy: verifier.length ? `Run it on a harness that provides the independent verifier, or make ${verifier.join(", ")} a host check with verification mode host.` : `Run it on a harness that provides the independent verifier, or use verification mode host.`
+    });
+  const human = asking("human");
+  if (human.length)
+    needs.push({
+      capability: "humanApproval",
+      neededBy: human,
+      remedy: `Run it where the owner's approval cannot be forged, or make ${human.join(", ")} a host check.`
+    });
+  needs.push({ capability: "continuation", neededBy: ["every goal"], remedy: "Run it on a harness that keeps an agent working turn after turn." });
+  return needs;
+}
+function missingCapabilities(adapter, contract) {
+  return requiredCapabilities(contract).filter((need) => !adapter.capabilities[need.capability]);
+}
+function asksFor(neededBy) {
+  const isId = (id) => /^C\d+$/.test(id);
+  const ids = neededBy.filter(isId);
+  if (ids.length === neededBy.length)
+    return ids.length === 1 ? { text: `criterion ${ids[0]}`, several: false } : { text: `criteria ${ids.join(", ")}`, several: true };
+  return { text: neededBy.map((id) => isId(id) ? `criterion ${id}` : id).join("; "), several: neededBy.length > 1 };
+}
+function unsupportedCapability(adapter, need) {
+  const identity = adapter.identity();
+  const asks = asksFor(need.neededBy);
+  return `${HARNESS_LABEL[identity.name]} cannot run this goal: ${asks.text} ${asks.several ? "need" : "needs"} ${DESCRIBE[need.capability]}, which this harness does not provide here. ${need.remedy}`;
+}
+
 // src/engine/loop.ts
 function decide(state, signals, limits) {
   if (signals.turn !== "succeeded")
@@ -9635,7 +9723,8 @@ var TICK_CAPABILITIES = {
   tui: false,
   steering: false,
   transcript: true,
-  version: false
+  version: false,
+  humanApproval: false
 };
 var KIMI_STOP_RETRIGGER_LIMIT = 1;
 var KIMI_TICK_CAPABILITIES = { ...TICK_CAPABILITIES, continuation: false };
@@ -9786,6 +9875,14 @@ async function tick(deps) {
     return { stdout: HOLD, log, harness };
   }
   const contract = read.contract;
+  const unmet = missingCapabilities(adapter, contract).filter((need) => need.capability === "humanApproval");
+  if (unmet.length) {
+    const said = deps.store.recent?.(live.slug, 1000).some((e) => e.type === "capability-unsupported" && e.runId === live.runId && e.lock === live.lock);
+    if (!said)
+      deps.store.ledger(live.slug, { type: "capability-unsupported", runId: live.runId, lock: live.lock, harness: identity.name, needs: unmet.map((need) => ({ capability: need.capability, neededBy: need.neededBy, remedy: need.remedy })), source: "tick" });
+    log.push(`goal ${live.slug}: not driven from ${identity.name} - ${unsupportedCapability(adapter, unmet[0])}`);
+    return { stdout: HOLD, log, harness };
+  }
   const lastVerifyStart = deps.recentEvents?.(live.slug, 500).findLast((e) => e.type === "verify-start");
   if (live.status === "verifying" && lastVerifyStart?.by === "tick" && now - (live.updatedAt ?? 0) > TICK_STALE_VERIFY_MS) {
     const since = live.updatedAt ?? 0;
@@ -10599,6 +10696,543 @@ function executeStoreMigration(store, target, options = {}) {
   };
 }
 
+// src/engine/start.ts
+import { mkdirSync as mkdirSync4, realpathSync as realpathSync4, writeFileSync as writeFileSync2 } from "node:fs";
+import { dirname as dirname7, join as join13, resolve as resolve4 } from "node:path";
+
+// src/util/ids.ts
+var CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+var lastTimestamp = 0;
+var counter = 0;
+function ascendingId(prefix, timestamp = Date.now()) {
+  if (timestamp !== lastTimestamp) {
+    lastTimestamp = timestamp;
+    counter = 0;
+  }
+  counter++;
+  const value = BigInt(timestamp) * 0x1000n + BigInt(counter);
+  const time = Array.from({ length: 6 }, (_, i) => Number(value >> BigInt(40 - 8 * i) & 0xffn).toString(16).padStart(2, "0")).join("");
+  const bytes = crypto.getRandomValues(new Uint8Array(14));
+  return `${prefix}_${time}${Array.from(bytes, (b) => CHARS[b % 62]).join("")}`;
+}
+var runId = () => ascendingId("run").slice(4, 16);
+
+// src/engine/similarity.ts
+var STOP2 = new Set([
+  "the",
+  "a",
+  "an",
+  "to",
+  "for",
+  "of",
+  "and",
+  "or",
+  "in",
+  "on",
+  "at",
+  "is",
+  "are",
+  "be",
+  "it",
+  "its",
+  "this",
+  "that",
+  "with",
+  "as",
+  "by",
+  "from",
+  "you",
+  "we",
+  "our",
+  "your",
+  "make",
+  "get",
+  "set",
+  "up"
+]);
+function tokenize(text) {
+  return text.toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length > 2 && !STOP2.has(t));
+}
+function similarity(a, b) {
+  const A = new Set(tokenize(a));
+  const B = new Set(tokenize(b));
+  if (!A.size || !B.size)
+    return 0;
+  let shared = 0;
+  for (const t of A)
+    if (B.has(t))
+      shared += 1;
+  return shared / (A.size + B.size - shared);
+}
+
+// src/engine/kickoff-triage.ts
+var DEFAULT_OVERLAP = 0.6;
+var ACTIVE2 = new Set(["running", "waiting", "verifying"]);
+var TERMINAL2 = new Set(["complete", "failed", "aborted", "superseded"]);
+function describeTriageTarget(target) {
+  const run = target.runId ? `run ${target.runId}` : "no run yet";
+  const lock = target.lock ? `lock ${target.lock}` : "no lock";
+  return `"${target.slug}" (${run}, ${lock}, status ${target.status})`;
+}
+function targetOf(goal) {
+  return {
+    slug: goal.slug,
+    status: goal.status,
+    ...goal.runId ? { runId: goal.runId } : {},
+    ...goal.lock ? { lock: goal.lock } : {}
+  };
+}
+function overlapScore(candidate, goal) {
+  const intent = similarity(candidate.intent, goal.intent ?? "");
+  const outcome = similarity(candidate.outcome, goal.outcome ?? "");
+  const byContract = Math.max(intent, outcome);
+  if (byContract > 0)
+    return byContract;
+  if (!goal.intent && !goal.outcome)
+    return similarity(candidate.title, goal.title);
+  return 0;
+}
+function invalid(goal) {
+  return goal.valid === false || Array.isArray(goal.issues) && goal.issues.length > 0;
+}
+function overlapping(candidate, goals, threshold) {
+  const candidateSlug = candidate.slug?.trim().toLowerCase();
+  const superseded = candidate.supersedes?.split("@")[0]?.trim().toLowerCase();
+  return goals.filter((goal) => !goal.archived).filter((goal) => ![candidateSlug, superseded].includes(goal.slug.trim().toLowerCase())).map((goal) => ({ goal, score: overlapScore(candidate, goal) })).filter((match) => match.score >= threshold).sort((a, b) => b.score - a.score || a.goal.slug.localeCompare(b.goal.slug));
+}
+function triageKickoff(candidate, goals, options = {}) {
+  const threshold = options.threshold ?? DEFAULT_OVERLAP;
+  const matches = overlapping(candidate, goals, threshold).filter((match) => options.includeDrafts !== false || match.goal.status !== "draft");
+  const blocking = matches.filter((match) => !TERMINAL2.has(match.goal.status));
+  const terminal = matches.filter((match) => TERMINAL2.has(match.goal.status));
+  const reasonForHistory = terminal.length ? ` ${terminal.length === 1 ? "One finished generation" : `${terminal.length} finished generations`} (${terminal.map((m) => `"${m.goal.slug}"`).join(", ")}) overlap${terminal.length === 1 ? "s" : ""}, but finished work does not block a new attempt.` : "";
+  if (!blocking.length)
+    return {
+      decision: "new",
+      targets: [],
+      reason: `No existing goal in this project overlaps this work; it is not a duplicate.${reasonForHistory}`
+    };
+  const targets = blocking.map((match) => targetOf(match.goal));
+  if (targets.length > 1)
+    return {
+      decision: "consolidate",
+      target: targets[0],
+      targets,
+      reason: `More than one existing goal covers this work: ${targets.map(describeTriageTarget).join("; ")}. Consolidate them before creating another goal.`
+    };
+  const goal = blocking[0].goal;
+  const target = targets[0];
+  if (invalid(goal))
+    return {
+      decision: "repair",
+      target,
+      targets,
+      reason: `Existing goal ${describeTriageTarget(target)} covers this work but needs repair (${goal.issues?.join("; ") || "its contract or run is invalid"}); repair it instead of creating a duplicate.`
+    };
+  if (ACTIVE2.has(goal.status))
+    return {
+      decision: "continue",
+      target,
+      targets,
+      reason: `Existing goal ${describeTriageTarget(target)} is already running this work; continue it instead of creating a duplicate.`
+    };
+  if (goal.status === "draft")
+    return {
+      decision: "continue",
+      target,
+      targets,
+      reason: `Existing draft ${describeTriageTarget(target)} already covers this work; review and launch it instead of writing a duplicate.`
+    };
+  return {
+    decision: "repair",
+    target,
+    targets,
+    reason: `Existing goal ${describeTriageTarget(target)} covers this work but its run is ${goal.status}; repair or resume it instead of creating a duplicate.`
+  };
+}
+
+// src/engine/interview.ts
+function targetOfGoal(goal) {
+  if (!goal)
+    return;
+  return {
+    slug: goal.slug,
+    status: goal.status,
+    ...goal.runId ? { runId: goal.runId } : {},
+    ...goal.lock ? { lock: goal.lock } : {}
+  };
+}
+var describe = (target) => describeTriageTarget(target);
+function decideInterviewMode(input) {
+  const triage = input.triage;
+  const named = targetOfGoal(input.goal);
+  const triageTargets = triage && triage.decision !== "new" ? triage.targets : [];
+  const target = named ?? triageTargets[0];
+  if (input.requested === "optimize") {
+    if (!target)
+      return {
+        mode: "optimize",
+        allowed: false,
+        targets: [],
+        reason: "There is no existing goal to optimize. Optimizing changes an existing goal by staging an amendment on its own run; it never writes a second goal. Name the goal to change, or write a new goal."
+      };
+    return {
+      mode: "optimize",
+      allowed: true,
+      target,
+      targets: triageTargets.length ? triageTargets : [target],
+      reason: triageTargets.length > 1 ? `More than one existing goal covers this work (${triageTargets.map(describe).join("; ")}). Consolidate them by choosing one target and staging the amendment on its exact run/lock; never write another goal.` : `Change ${describe(target)} by staging an amendment on its exact run/lock; the owner accepts and goal.yaml stays unchanged until then.`
+    };
+  }
+  if (input.requested === "continue") {
+    if (!target)
+      return {
+        mode: "continue",
+        allowed: false,
+        targets: [],
+        reason: "There is no existing goal to continue. Name the goal to resume, or write a new goal."
+      };
+    return {
+      mode: "continue",
+      allowed: true,
+      target,
+      targets: [target],
+      reason: `Continue ${describe(target)} in its own run. A second goal for the same work is not created.`
+    };
+  }
+  if (!triage) {
+    if (named)
+      return {
+        mode: "continue",
+        allowed: true,
+        target: named,
+        targets: [named],
+        reason: `The owner named existing goal ${describe(named)}; continue it instead of writing a second goal.`
+      };
+    return { mode: "new", allowed: true, targets: [], reason: "No existing goal was considered; this is a new goal." };
+  }
+  if (triage.decision === "new") {
+    if (input.requested !== "new" && named)
+      return {
+        mode: "continue",
+        allowed: true,
+        target: named,
+        targets: [named],
+        reason: `The owner named existing goal ${describe(named)}; continue it instead of writing a second goal.`
+      };
+    return { mode: "new", allowed: true, targets: [], reason: triage.reason };
+  }
+  const mode = triage.decision === "consolidate" ? "optimize" : "continue";
+  return {
+    mode,
+    allowed: input.requested !== "new",
+    target: triageTargets[0],
+    targets: triageTargets,
+    reason: input.requested === "new" ? `This is not new work. ${triage.reason} The shared interview resolves it to mode ${mode}; a parallel goal for the same work is refused.` : triage.reason
+  };
+}
+
+// src/engine/kickoff-admission.ts
+function kickoffTriage(summaries, slug, contract, options = {}) {
+  const goals = summaries.map((g) => ({
+    slug: g.slug,
+    title: g.title,
+    status: g.status,
+    ...g.intent ? { intent: g.intent } : {},
+    ...g.outcome ? { outcome: g.outcome } : {},
+    ...g.runId ? { runId: g.runId } : {},
+    ...g.lock ? { lock: g.lock } : {},
+    ...g.sessionID ? { sessionID: g.sessionID } : {},
+    ...g.archived ? { archived: true } : {},
+    ...g.valid === false ? { valid: false } : {},
+    ...g.issues ? { issues: g.issues } : {}
+  }));
+  return triageKickoff({ slug, title: contract.title, intent: contract.intent.verbatim, outcome: contract.outcome, ...contract.supersedes ? { supersedes: contract.supersedes } : {} }, goals, options);
+}
+function triageRefusal(assessment) {
+  const mode = decideInterviewMode({ triage: assessment, requested: "new" });
+  return `Launch refused (kickoff triage: ${assessment.decision}). ${assessment.reason} The shared interview resolves this as mode ${mode.mode}; a parallel goal for the same work is refused. No new run was created.`;
+}
+
+// src/engine/inventory.ts
+import { existsSync as existsSync11, readFileSync as readFileSync11, statSync as statSync4 } from "node:fs";
+import { join as join12 } from "node:path";
+
+// src/engine/registry.ts
+import { homedir as homedir2, tmpdir } from "node:os";
+import { dirname as dirname6, join as join11 } from "node:path";
+var byPriorityThenRecency = (a, b) => {
+  const wa = a.priority === "high" ? 3 : a.priority === "medium" ? 2 : a.priority === "low" ? 1 : 0;
+  const wb = b.priority === "high" ? 3 : b.priority === "medium" ? 2 : b.priority === "low" ? 1 : 0;
+  return wb - wa || (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+};
+var DEFAULT_REGISTRY_PATH = join11(homedir2(), ".local", "share", "opencode", "goal-registry.json");
+
+// src/engine/launches.ts
+function launchView(p) {
+  return {
+    decisionId: p.id,
+    slug: p.slug,
+    sessionID: p.sessionID,
+    lock: p.lock,
+    fresh: p.fresh,
+    status: p.status,
+    expiresAt: p.expiresAt,
+    ...p.result ? { result: p.result } : {},
+    ...p.activity ? { activity: p.activity } : {},
+    updatedAt: p.updatedAt ?? p.createdAt
+  };
+}
+
+// src/engine/inventory.ts
+var readableRun = (value) => !!value && typeof value.slug === "string" && typeof value.runId === "string" && typeof value.lock === "string" && typeof value.sessionID === "string" && typeof value.status === "string" && !!value.criteria && typeof value.criteria === "object" && !Array.isArray(value.criteria) && !!value.steps && typeof value.steps === "object";
+function preferredRun(disk, memory) {
+  if (!disk)
+    return memory;
+  if (!memory)
+    return disk;
+  if (disk.runId === memory.runId && disk.lock === memory.lock) {
+    return Number(disk.updatedAt ?? 0) > Number(memory.updatedAt ?? 0) ? disk : memory;
+  }
+  if (!isTerminal(memory.status) && isTerminal(disk.status))
+    return memory;
+  return disk;
+}
+function projectInventory(store, live = [], options = {}) {
+  const liveBySlug = new Map([...live].filter(readableRun).map((s) => [s.slug, s]));
+  const rows = [];
+  for (const archived of [false, true]) {
+    for (const slug of archived ? store.archivedSlugs() : store.slugs()) {
+      const dir = archived ? store.archivedPath(slug) : store.dir(slug);
+      const issues = [];
+      let read = undefined;
+      try {
+        read = store.readContract(slug, { archived });
+      } catch {
+        issues.push("Contract could not be read");
+      }
+      for (const i of read?.issues ?? [])
+        if (i.level === "error")
+          issues.push(`${i.path}: ${i.message}`);
+      const saved = !archived ? preferredRun(store.readRun(slug), liveBySlug.get(slug)) : store.readRun(slug, { archived: true });
+      const run = readableRun(saved) ? saved : undefined;
+      if (existsSync11(join12(dir, "run.json")) && !run)
+        issues.push("Run state is unreadable; status/progress/session cannot be inferred");
+      let contract = read?.contract;
+      if (run && read?.lock !== run.lock) {
+        contract = undefined;
+        for (const name of [`contract-${run.lock}.yaml`, "contract.yaml"]) {
+          try {
+            const locked = parseContract2(readFileSync11(join12(dir, "evidence", run.runId, name), "utf8"), { slug });
+            if (locked.contract && locked.lock === run.lock) {
+              contract = locked.contract;
+              break;
+            }
+          } catch {}
+        }
+        issues.push("Disk contract differs from the locked generation");
+      }
+      const states = run ? Object.values(run.criteria).filter((c) => c && typeof c === "object") : [];
+      const status = run?.status ?? (existsSync11(join12(dir, "run.json")) ? "unknown" : "draft");
+      const terminal = run ? isTerminal(run.status) : false;
+      let updatedAt = run?.updatedAt ?? 0;
+      if (!run)
+        try {
+          updatedAt = statSync4(join12(dir, "goal.yaml")).mtimeMs;
+        } catch {}
+      const key = `${archived ? "archive" : "live"}:${slug}:${run?.runId ?? read?.lock ?? "invalid"}`;
+      const launch = !archived ? options.launches?.filter((p) => p.slug === slug).sort((a, b) => Number(b.status === "executing") - Number(a.status === "executing") || b.createdAt - a.createdAt)[0] : undefined;
+      rows.push({
+        key,
+        slug,
+        title: run?.title ?? contract?.title ?? slug,
+        status,
+        archived,
+        terminal,
+        attachable: !archived && !!run && !terminal && !isActive(run.status),
+        valid: !!contract && !issues.length,
+        updatedAt,
+        proven: states.filter((c) => c.status === "pass").length,
+        total: run ? states.length : contract ? contract.criteria.length + contract.invariants.length : 0,
+        ...run ? { sessionID: run.sessionID, runId: run.runId, lock: run.lock, turn: run.turn, ...run.progress ? { progress: { ...run.progress } } : {} } : read?.lock ? { lock: read.lock } : {},
+        ...run?.handoff ? { handoff: { ...run.handoff } } : {},
+        ...launch ? { launch: launchView(launch) } : {},
+        ...run?.priority ?? contract?.priority ? { priority: run?.priority ?? contract?.priority } : {},
+        ...contract ? { intent: contract.intent.verbatim, outcome: contract.outcome, meta: contract.meta, ...contract.supersedes ? { supersedes: contract.supersedes } : {}, ...contract.execution.agent ? { configuredAgent: contract.execution.agent } : {}, steps: contract.plan.map((s) => ({ id: s.id, title: s.title, status: run?.steps[s.id] ?? "pending" })) } : {},
+        sessionState: run || existsSync11(join12(dir, "run.json")) ? "unknown" : "unassigned",
+        ...issues.length ? { issues } : {},
+        ...options.detailsForKey === key && contract ? { details: { criteria: [...contract.criteria.map((c) => ({ ...c, invariant: false })), ...contract.invariants.map((c) => ({ ...c, invariant: true }))].map((c) => {
+          const state = run?.criteria[c.id];
+          return { id: c.id, statement: c.statement, essential: c.essential, invariant: c.invariant, kind: c.check.kind, status: state?.status ?? "unknown", ...state?.by ? { by: state.by } : {}, ...state?.detail ? { detail: state.detail } : {} };
+        }), constraints: contract.constraints, nonGoals: contract.non_goals } } : {}
+      });
+    }
+  }
+  return rows.sort(byPriorityThenRecency);
+}
+
+// src/engine/locked-contract.ts
+function loadContract(store, cache, slug) {
+  const read = store.readContract(slug);
+  if (!read)
+    return { error: `no goal named "${slug}" (expected ${store.roots.goalsRel}/${slug}/goal.yaml)` };
+  if (!read.contract)
+    return { error: `goal.yaml for "${slug}" is invalid:
+${formatIssues2(read.issues)}` };
+  const value = { contract: read.contract, lock: read.lock, text: read.text };
+  cache.set(slug, value);
+  return value;
+}
+
+// src/engine/start.ts
+var SLUG_SHAPE = /^[a-z0-9][a-z0-9-]*$/;
+var canonical2 = (p) => {
+  try {
+    return realpathSync4(p);
+  } catch {
+    return p;
+  }
+};
+var unrunnableSignature = (result) => {
+  const last = Array.isArray(result.raw) ? result.raw.at(-1) : undefined;
+  const unrunnable = Number(last?.exit) === 126 || Number(last?.exit) === 127 || /\b(zsh|bash|sh|dash):(\d+:)?\s.*(permission denied|command not found|no such file or directory)/i.test(String(last?.stderr ?? ""));
+  return { unrunnable, exit: last?.exit, stderr: String(last?.stderr ?? "") };
+};
+async function admitStart(ports, request) {
+  const { slug, sessionID, store, runs } = { ...request, store: ports.store, runs: ports.runs };
+  const refuse = (reason, supersedeAck) => ({ ok: false, reason, ...supersedeAck ? { supersedeAck } : {} });
+  if (!SLUG_SHAPE.test(slug))
+    return refuse(`Refused: "${slug}" is not a goal id. Use lower-case letters, digits and dashes, starting with a letter or a digit.`);
+  const current = runs.get(sessionID);
+  if (current && !isTerminal(current.status))
+    return refuse(current.slug === slug ? `Launch refused: the existing run ${current.runId} for "${current.slug}" is ${current.status}; no new run was started and the existing run is unchanged. Continue or manage that goal in the Composer; do not abort it just to retry launch.` : `Launch refused: this session owns "${current.slug}" (${current.status}); that run is unchanged. Manage it or request a fresh-session launch for "${slug}" rather than aborting a working goal.`);
+  const live = (slug) => {
+    for (const run of runs.values())
+      if (run.slug === slug && !isTerminal(run.status))
+        return run;
+    const disk = store.readRun(slug);
+    return disk && !isTerminal(disk.status) ? disk : undefined;
+  };
+  for (const other of store.slugs()) {
+    const onDisk = store.readRun(other);
+    if (onDisk && !isTerminal(onDisk.status) && onDisk.sessionID === sessionID && onDisk !== current)
+      return refuse(`Launch refused: this session already owns "${onDisk.slug}" (${onDisk.status}), a run started outside this engine; no new run was started and that run is unchanged.`);
+  }
+  const elsewhere = live(slug);
+  if (elsewhere && elsewhere.sessionID !== sessionID)
+    return refuse(`Refused: goal "${slug}" is already ${elsewhere.status} in another session (${elsewhere.sessionID}).`);
+  const loaded = loadContract(store, ports.cache, slug);
+  if ("error" in loaded)
+    return refuse(loaded.error);
+  const { contract, lock, text } = loaded;
+  if (request.expectedLock && lock !== request.expectedLock)
+    return refuse("Refused: contract changed after launch review; review the new locked bytes before starting.");
+  const assessment = kickoffTriage(projectInventory(store, runs.values(), ports.launches ? { launches: ports.launches() } : {}), slug, contract, { includeDrafts: false });
+  store.ledger(slug, { type: "kickoff-triage", surface: `start:${request.source}`, decision: assessment.decision, mode: decideInterviewMode({ triage: assessment }).mode, sessionID, ...assessment.targets.length ? { targets: assessment.targets } : {} });
+  if (assessment.decision !== "new")
+    return refuse(triageRefusal(assessment));
+  for (const need of missingCapabilities(request.adapter, contract)) {
+    store.ledger(slug, { type: "capability-unsupported", lock, harness: request.adapter.identity().name, capability: need.capability, neededBy: need.neededBy, remedy: need.remedy });
+    return refuse(unsupportedCapability(request.adapter, need));
+  }
+  if (contract.supersedes) {
+    const [oldSlug, lockPrefix] = contract.supersedes.split("@");
+    const predecessorRun = store.readRun(oldSlug);
+    const predecessorArchived = !predecessorRun && store.archivedSlugs().includes(oldSlug);
+    if (!predecessorRun && !predecessorArchived)
+      return refuse(`Refused: supersedes points at "${oldSlug}", but no such goal exists here (live or archived).`);
+    const predecessorLock = predecessorRun?.lock ?? "";
+    if (predecessorRun && !predecessorLock.startsWith(lockPrefix))
+      return refuse(`Refused: supersedes references ${oldSlug}@${lockPrefix}, but its run lock is ${predecessorLock.slice(0, 12)}… — the predecessor changed since the pointer was written; update the pointer.`);
+    if (predecessorRun && !isTerminal(predecessorRun.status) && !request.acknowledgeSupersede)
+      return refuse(`Refused: "${oldSlug}" is still ${predecessorRun.status}. Superseding a live predecessor forks the audit trail — abort it first, or start with /goal start ${slug} acknowledge-supersede to record your explicit acknowledgment.`, { predecessor: oldSlug, status: predecessorRun.status });
+    if (predecessorRun) {
+      const liveState = [...runs.values()].find((s) => s.slug === oldSlug);
+      if (liveState) {
+        setStatus(liveState, "superseded", `superseded by ${slug}`);
+        request.onPredecessorSuperseded?.(liveState);
+      } else
+        setStatus(predecessorRun, "superseded", `superseded by ${slug}`);
+      const finalState = liveState ?? predecessorRun;
+      announceAfterWrite((event) => store.ledger(oldSlug, event), store.writeRun(finalState).written, [{ type: "superseded-by", by: slug, atLock: lock, acknowledged: !!request.acknowledgeSupersede }]);
+      store.archive(oldSlug);
+    } else {
+      store.ledger(oldSlug, { type: "superseded-by", by: slug, atLock: lock, acknowledged: !!request.acknowledgeSupersede, note: "predecessor was already archived" });
+    }
+    store.ledger(slug, { type: "supersession", of: oldSlug, atLock: lockPrefix, acknowledged: !!request.acknowledgeSupersede });
+  }
+  const commandChecks = [...contract.criteria, ...contract.invariants].filter((c) => c.check.kind === "command");
+  const workspace = contract.workspace?.trim();
+  const exec = workspace && workspace !== "." ? resolve4(ports.root, workspace) : ports.root;
+  if (exec !== ports.root && canonical2(topLevel(exec) ?? "") !== canonical2(exec))
+    return refuse(`Refused to start "${slug}": workspace "${contract.workspace}" is not a git work-tree root inside the project. Use a linked worktree (e.g. .worktrees/<slug>) or omit workspace. Fix the contract and /goal start again.`);
+  const rehearsal = [];
+  const shell = request.shell ?? runShell;
+  request.onProgress?.({ phase: "rehearsal", since: request.now?.() ?? Date.now(), detail: `Rehearsing ${commandChecks.length} command checks before run creation.`, completed: 0, total: commandChecks.length });
+  for (const c of commandChecks) {
+    const started = request.now?.() ?? Date.now();
+    request.onProgress?.({ phase: "check", since: started, detail: `Rehearsing ${c.id} (${rehearsal.length + 1}/${commandChecks.length}); no run yet.`, checkId: c.id, completed: rehearsal.length, total: commandChecks.length });
+    const result = await runHostCheck(c.check, exec, headCommit(exec), shell);
+    if (request.interrupted?.())
+      return refuse("Launch admission interrupted by host reload; no run created. Inspect the receipt and prepare a new review.");
+    const signature = unrunnableSignature(result);
+    rehearsal.push({ id: c.id, pass: result.pass, unrunnable: signature.unrunnable, ms: (request.now?.() ?? Date.now()) - started, detail: result.detail.slice(0, 400) });
+    request.onProgress?.({ phase: "rehearsal", since: request.now?.() ?? Date.now(), detail: `Rehearsed ${c.id}: ${signature.unrunnable ? "unrunnable" : result.pass ? "pass" : "red baseline"} (${rehearsal.length}/${commandChecks.length}).`, completed: rehearsal.length, total: commandChecks.length });
+    if (signature.unrunnable) {
+      store.ledger(slug, { type: "rehearsal-refused", id: c.id, exit: signature.exit, detail: result.detail.split(`
+`).slice(0, 3).join(" | ").slice(0, 300) });
+      const diagnostic = signature.stderr.split(`
+`).find((l) => /permission denied|command not found|no such file/i.test(l)) ?? `exit ${signature.exit}`;
+      return refuse(`Refused to start "${slug}": the check command for ${c.id} cannot run — ${diagnostic.trim()}. Command checks must be runnable from the project root; keep each on ONE line (YAML folded scalars keep newlines before indented lines) and rehearse the stored command. Fix goal.yaml and /goal start again.`);
+    }
+  }
+  if (request.interrupted?.())
+    return refuse("Launch admission interrupted by host reload; no run created. Inspect the receipt and prepare a new review.");
+  if (request.expectedLock) {
+    const again = loadContract(store, ports.cache, slug);
+    if ("error" in again || again.lock !== request.expectedLock)
+      return refuse("Refused: contract changed during launch rehearsal; no run created. Prepare a new review.");
+  }
+  const state = initialRun(contract, { sessionID, runId: runId(), lock, commit: headCommit(exec), harness: request.adapter.identity() });
+  state.fingerprint = fingerprint(exec);
+  return { ok: true, contract, lock, text, exec, state, rehearsal };
+}
+function commitStart(ports, admitted, request, extra = {}) {
+  const { state, lock, text, rehearsal } = admitted;
+  const { store } = ports;
+  const existing = store.readRun(state.slug);
+  if (existing && !isTerminal(existing.status))
+    return { ok: false, reason: `Refused: goal "${state.slug}" is already ${existing.status} in another session (${existing.sessionID}); no new run was started and that run is unchanged.` };
+  const written = store.writeRun(state, existing ? { replace: true } : {}).written;
+  if (!written)
+    return { ok: false, reason: `Refused: the run record for "${state.slug}" on disk is a newer generation than this start; nothing was started. Inspect it, or reload, and start again.` };
+  store.evidence(state.slug, state.runId, "contract", { lock, text });
+  const snapshot = join13(store.locate(state.slug), "evidence", state.runId, "contract.yaml");
+  mkdirSync4(dirname7(snapshot), { recursive: true });
+  writeFileSync2(snapshot, text);
+  if (rehearsal.length) {
+    store.evidence(state.slug, state.runId, "rehearsal", { at: Date.now(), results: rehearsal });
+    store.ledger(state.slug, { type: "rehearsal", turn: 0, baseline: rehearsal.map((r) => ({ id: r.id, pass: r.pass })) });
+  }
+  const start = {
+    type: "start",
+    runId: state.runId,
+    sessionID: request.sessionID,
+    source: request.source,
+    lock,
+    commit: state.base.commit,
+    ...state.parentSessionID ? { parentSessionID: state.parentSessionID } : {},
+    ...state.harness ? { harness: state.harness } : {},
+    ...request.actor?.sessionID ? { actorSessionID: request.actor.sessionID } : {},
+    ...request.actor?.agent ? { agent: request.actor.agent } : {},
+    authority: "guardrail",
+    ...extra.startFields
+  };
+  for (const event of [start, ...extra.events ?? []])
+    store.ledger(state.slug, event);
+  return { ok: true };
+}
+
 // cli/ocg.ts
 var argv = process.argv.slice(2);
 var sub = argv[0];
@@ -10618,7 +11252,8 @@ var USAGE = [
   "       cleo-goal migrate [--confirm]   (dry run by default; copies legacy goals into the active store)",
   "       cleo-goal tick   (reads the harness Stop JSON on stdin; writes JSON on stdout)",
   "usage: ocg tick   (alias; same contract)",
-  "       cleo-goal claim --summary <text> [--evidence C1=<note> ...]"
+  "       cleo-goal claim --summary <text> [--evidence C1=<note> ...]",
+  "       cleo-goal start <slug> --session <harness session id> [--actor <cleo session id>] [--agent <name>]   (start a validated goal on this harness)"
 ];
 var usage = () => {
   for (const line of USAGE)
@@ -10668,7 +11303,7 @@ if (sub === "export") {
       usage();
     let text;
     try {
-      text = readFileSync11(verify, "utf8");
+      text = readFileSync12(verify, "utf8");
     } catch (error) {
       console.error(`ocg export --verify: cannot read ${verify}: ${error instanceof Error ? error.message : String(error)}`);
       process.exit(1);
@@ -10686,7 +11321,7 @@ if (sub === "export") {
       process.stdout.write(text);
     else {
       const target = assertOutsideStores(root, out);
-      writeFileSync2(target, text);
+      writeFileSync3(target, text);
       const bundle = JSON.parse(text);
       process.stdout.write(`${JSON.stringify({ ok: true, out: target, goals: bundle.goals.length, bytes: Buffer.byteLength(text) })}
 `);
@@ -10730,6 +11365,35 @@ if (sub === "install") {
 `);
     process.exit(1);
   }
+}
+if (sub === "start") {
+  let refuse = function(reason) {
+    console.error(`ocg start: ${reason}`);
+    process.stdout.write(`${JSON.stringify({ ok: false, slug, reason })}
+`);
+    process.exit(1);
+  };
+  const slug = argv[1];
+  const sessionID = flag("--session");
+  if (!slug || slug.startsWith("-") || !sessionID) {
+    console.error("usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <cleo session id>] [--agent <name>]");
+    process.exit(2);
+  }
+  const adapter = tickAdapter(process.env);
+  if (adapter.identity().name === "unknown")
+    console.error('ocg start: warning: CLEO_HOOK_PROVIDER is not set or is not recognised, so the run will record its harness as "unknown". Set it to claude-code or codex, as `cleo goal install` does.');
+  const actor = { sessionID: flag("--actor") ?? process.env.CLEO_SESSION_ID, agent: flag("--agent") ?? process.env.CLEO_AGENT_ID };
+  const ports = { root, runs: new Map, store, cache: new Map };
+  const admitted = await admitStart(ports, { slug, sessionID, source: "command", adapter, actor });
+  if (!admitted.ok)
+    refuse(admitted.reason);
+  const committed = commitStart(ports, admitted, { sessionID, source: "command", actor });
+  if (!committed.ok)
+    refuse(committed.reason);
+  console.error(`ocg start: started ${slug} (run ${admitted.state.runId}) for session ${sessionID} on ${adapter.identity().name}`);
+  process.stdout.write(`${JSON.stringify({ ok: true, slug, runId: admitted.state.runId, sessionID, harness: adapter.identity().name, lock: admitted.lock })}
+`);
+  process.exit(0);
 }
 if (sub === "claim") {
   const summary = flag("--summary") ?? "";
@@ -10781,7 +11445,7 @@ var result = await tick({
   recentEvents: (slug, n) => store.recent(slug, n),
   readTranscript: (path) => {
     try {
-      return readFileSync11(path, "utf8");
+      return readFileSync12(path, "utf8");
     } catch {
       return;
     }

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { join } from "node:path"
 import { Store } from "../../src/engine/store"
-import { goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, reloadRecovered, run, script, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 // T172 — the reported failure: a dying engine's final run.json write landed
@@ -76,7 +76,8 @@ test("T172: a dying engine's final write cannot undo an owner repair, and the li
 
     // The live engine reloads, observes the repaired generation and persists
     // normally: forward progress is never blocked for a writer that is current.
-    await host.client.location.reload()
+    // T254: resume on the new engine, after its startup recovery.
+    await reloadRecovered(host)
     await host.client.session.command({ sessionID: owner, name: "goal", text: "resume demo" } as never)
     const live = await until(async () => {
       const now = await run(host)
