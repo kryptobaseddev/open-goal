@@ -231,9 +231,19 @@ export async function ledger(host: Awaited<ReturnType<typeof goalHost>>, slug = 
     try {
       // T254: the store appends whole lines, but a read can land mid-append
       // (seen in the 30x loop as a parse failure reported as "no ledger").
-      // The ledger is what its complete lines say; the torn tail is not yet in it.
-      const text = await host.readProject(`${base}/ledger.jsonl`)
-      return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((l) => JSON.parse(l))
+      // Complete lines parse strictly; an unterminated tail counts when it is
+      // whole JSON, and only a torn tail's SyntaxError is ignored.
+      const lines = (await host.readProject(`${base}/ledger.jsonl`)).split("\n")
+      const tail = lines.pop() ?? ""
+      const events = lines.filter(Boolean).map((l) => JSON.parse(l))
+      if (tail.trim()) {
+        try {
+          events.push(JSON.parse(tail))
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error
+        }
+      }
+      return events
     } catch {
       // try the other store
     }

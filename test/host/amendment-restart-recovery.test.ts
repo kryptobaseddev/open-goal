@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { chmodSync } from "node:fs"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
-import { DEMO_GOAL, goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { DEMO_GOAL, goalHost, ledger, newSession, reloadRecovered, run, script, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 // T232 — an owner-accepted amendment whose commit lands only after a host
@@ -30,12 +30,9 @@ const amended = goal.replace("title: Amendment restart recovery", "title: Amendm
 const lock = parseContract(goal).lock
 const REASON = "an owner-accepted amendment was committed before the restart"
 
-const reload = async (host: Awaited<ReturnType<typeof goalHost>>) => {
-  await host.client.location.reload()
-  await until(async () => {
-    try { await host.client.plugin.list({ location: host.location } as any); return true } catch { return false }
-  }, 30000)
-}
+// T254: the old engine answers plugin.list too; wait for the new engine's
+// finished startup recovery, which settles any deferred restart resume.
+const reload = (host: Awaited<ReturnType<typeof goalHost>>) => reloadRecovered(host)
 
 test("an owner-accepted amendment committed during restart recovery resumes the paused run", async () => {
   const host = await goalHost(script((_req, turn) => {
@@ -153,7 +150,6 @@ async function expectStaysPausedAfterRestart(ctx: Awaited<ReturnType<typeof laun
   await reload(host)
   await until(async () => (await reviews()).find((r) => r.id === receiptId && r.status === "succeeded"), 20000)
   const after = await until(async () => { const r = await run(host); return r.lock === nextLock ? r : undefined }, 20000)
-  await Bun.sleep(1500) // let the deferred restart resume run, if it (wrongly) would
   expect((await run(host)).status).toBe("paused")
   expect(after.runId).toBe(ctx.initial.runId)
   const since = (await ledger(host)).filter((e) => (e.t as number) >= mark)
