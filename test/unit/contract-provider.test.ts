@@ -39,13 +39,27 @@ afterEach(() => resetContractProvider())
 
 describe("contract provider (T239)", () => {
   test("without @cleocode/core installed the bundled copy serves", async () => {
-    const provider = await loadContractProvider()
+    // T252: core is now a devDependency, so absence goes through the real loader with a specifier nothing provides.
+    const provider = await loadContractProvider(() => loadCore("@cleocode/t242-fixture-core-not-installed/goal"))
     expect(provider).toBe(BUNDLED_PROVIDER)
     expect(contractProvider()).toBe("bundled")
     expect(lockOf("x")).toBe(BUNDLED_PROVIDER.impl.lockOf("x"))
     // T242: a missing peer is the normal case, recorded but not an error.
     expect(contractFallback()).toEqual({ reason: "not-installed" })
     expect(contractProviderStatus()).toEqual({ contractProvider: "bundled", contractFallback: { reason: "not-installed" } })
+  })
+
+  test("with the pinned @cleocode/core installed, the real loader selects it and goal_status names it (T252)", async () => {
+    const pkg = require("../../package.json") as { devDependencies: Record<string, string> }
+    const pinned = pkg.devDependencies["@cleocode/core"]
+    expect(pinned).toBe("2026.12.15")
+    const provider = await loadContractProvider()
+    expect(provider.name).toBe(`cleocode-core@${pinned}`)
+    expect(contractProvider()).toBe("cleocode-core@2026.12.15")
+    expect(contractFallback()).toBeUndefined()
+    // The fields goal_status and the snapshot spread.
+    expect(contractProviderStatus()).toEqual({ contractProvider: "cleocode-core@2026.12.15" })
+    expect(lockOf("schema: goal/v1\n")).toBe(BUNDLED_PROVIDER.impl.lockOf("schema: goal/v1\n"))
   })
 
   test("before the load settles no fallback reason is claimed (T242)", () => {
