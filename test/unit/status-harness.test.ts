@@ -40,7 +40,8 @@ describe("cleo-goal status --json reports the recorded harness (C2)", () => {
     const { store } = project("present", "present")
     const status = goalStatus(store, 2000)
     expect(status.schemaVersion).toBe(1)
-    expect(status.harness).toEqual({ name: "opencode", version: "0.9.5", capabilities: ["start", "continuation", "events", "tools", "forms", "verifier", "tui", "steering", "version"] })
+    // T213: humanApproval is the surface declared on OpenCode (the write guard, and receipts the engine keeps); the list is what the adapter declares.
+    expect(status.harness).toEqual({ name: "opencode", version: "0.9.5", capabilities: ["start", "continuation", "events", "tools", "forms", "verifier", "tui", "steering", "version", "humanApproval"] })
     // the pre-existing contract is untouched
     expect(status).toMatchObject({ goal: "demo", runId: "r1", status: "running", title: "Demo goal" })
   })

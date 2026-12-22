@@ -36,6 +36,8 @@ import { boundedShell, runShell } from "../src/util/shell"
 import { executeStoreMigration, planStoreMigration } from "../src/engine/store-migration"
 import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
 import { loadContractProvider } from "../src/contract/provider"
+import { tickAdapter } from "../src/engine/harness"
+import { admitStart, commitStart, type StartPorts } from "../src/engine/start"
 
 const argv = process.argv.slice(2)
 const sub = argv[0]
@@ -56,6 +58,7 @@ const USAGE = [
   "       cleo-goal tick   (reads the harness Stop JSON on stdin; writes JSON on stdout)",
   "usage: ocg tick   (alias; same contract)",
   "       cleo-goal claim --summary <text> [--evidence C1=<note> ...]",
+  "       cleo-goal start <slug> --session <harness session id> [--actor <cleo session id>] [--agent <name>]   (start a validated goal on this harness)",
 ]
 const usage = (): never => {
   for (const line of USAGE) console.error(line)
@@ -164,6 +167,45 @@ if (sub === "install") {
     process.stdout.write(json ? `${JSON.stringify({ schemaVersion: 1, error: message })}\n` : `error: ${message}\n`)
     process.exit(1)
   }
+}
+
+// T213: start a validated goal through the runtime, on any harness that can run
+// it, never by hand-writing run.json. This is the same admission the in-process
+// engine uses (src/engine/start.ts): the contract, one live goal per session
+// and per goal on disk and in memory, supersession, what the harness can
+// provide, the workspace and the rehearsal, and then a row written before
+// anything announces it. The owner surface is `cleo goal start` (cleocode),
+// which is where the acting session's standing is known and a worker is
+// refused; this bin records who asked and through which surface, and enforces
+// nothing about it (design note O1: audited, not enforced).
+if (sub === "start") {
+  const slug = argv[1]
+  const sessionID = flag("--session")
+  if (!slug || slug.startsWith("-") || !sessionID) {
+    console.error("usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <cleo session id>] [--agent <name>]")
+    process.exit(2)
+  }
+  // A refusal here is never journaled as a start: admission has journaled what
+  // it refused by name, and a refused write has written nothing.
+  function refuse(reason: string): never {
+    console.error(`ocg start: ${reason}`)
+    process.stdout.write(`${JSON.stringify({ ok: false, slug, reason })}\n`)
+    process.exit(1)
+  }
+  const adapter = tickAdapter(process.env)
+  // T213: say so when the harness is not known. The run records its harness
+  // as "unknown", and nothing later could tell who made it.
+  if (adapter.identity().name === "unknown")
+    console.error('ocg start: warning: CLEO_HOOK_PROVIDER is not set or is not recognised, so the run will record its harness as "unknown". Set it to claude-code or codex, as `cleo goal install` does.')
+  const actor = { sessionID: flag("--actor") ?? process.env.CLEO_SESSION_ID, agent: flag("--agent") ?? process.env.CLEO_AGENT_ID }
+  const ports: StartPorts = { root, runs: new Map(), store, cache: new Map() }
+  const admitted = await admitStart(ports, { slug, sessionID, source: "command", adapter, actor })
+  if (!admitted.ok) refuse(admitted.reason)
+  const committed = commitStart(ports, admitted, { sessionID, source: "command", actor })
+  if (!committed.ok) refuse(committed.reason)
+  console.error(`ocg start: started ${slug} (run ${admitted.state.runId}) for session ${sessionID} on ${adapter.identity().name}`)
+  process.stdout.write(`${JSON.stringify({ ok: true, slug, runId: admitted.state.runId, sessionID, harness: adapter.identity().name, lock: admitted.lock })}\n`)
+  process.exit(0)
 }
 
 if (sub === "claim") {

@@ -4,7 +4,9 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
 import { CLEO_HOOK_PROVIDER, dispatcherIdentity, harnessFromHookProvider, opencodeIdentity, type HarnessIdentity } from "../../src/engine/harness-identity"
+import type { LedgerEvent } from "../../src/engine/store"
 import { initialRun, type RunState } from "../../src/engine/state"
+import { adapterFor, type HarnessAdapter, type HarnessCapabilities } from "../../src/engine/harness"
 import { tick, type TickStore } from "../../src/engine/tick"
 
 // C3 — the Stop-dispatched tick records the harness CLEO declares in
@@ -115,5 +117,65 @@ describe("the dispatcher names the harness (C3)", () => {
     expect(dispatcherIdentity({})).toEqual({ name: "unknown", version: null, capabilities: null } satisfies HarnessIdentity)
     expect(dispatcherIdentity({ [CLEO_HOOK_PROVIDER]: "codex" })).toEqual({ name: "codex", version: null, capabilities: null })
     expect(opencodeIdentity("1.2.3")).toMatchObject({ name: "opencode", version: "1.2.3" })
+  })
+})
+
+// T213: the start refuses a goal this harness cannot run. That closes one way
+// round; this closes the other. A goal started where it could run (OpenCode)
+// and continued by a Stop here would have its human criterion "passed" by a
+// worker on a harness that has no approval it cannot forge.
+describe("a Stop on a harness that cannot run the goal never drives it (T213)", () => {
+  const NEEDING = parseContract(GOAL.replace("check: {kind: file, path: proof.txt}", 'check: {kind: human, ask: "Did the owner review it?"}'), { slug: SLUG }).contract!
+  const stop = JSON.stringify({ hook_event_name: "Stop", session_id: "ses_x" })
+  function storeWith(contract: typeof NEEDING, state: RunState) {
+    const h = storeOf(state)
+    h.store.readContract = (slug) => (h.runs.has(slug) ? { contract, text: GOAL } : undefined)
+    return h
+  }
+
+  test("a goal with a human criterion, produced on OpenCode, is left exactly as it is by a Claude Stop, and the reason is said", async () => {
+    const h = storeWith(NEEDING, run({ harness: opencodeIdentity("0.13.2") }))
+    const before = JSON.stringify(h.runs.get(SLUG))
+    const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "claude-code" }, payload: stop })
+    expect(JSON.parse(result.stdout)).toEqual({ final: false }) // held, not driven
+    expect(result.log.join(" ")).toContain("not driven from claude - Claude Code cannot run this goal: criterion C1 needs an approval from the owner that the worker cannot forge, which this harness does not provide here.")
+    expect(h.events).toMatchObject([{ type: "capability-unsupported", runId: "r1", harness: "claude", needs: [{ capability: "humanApproval", neededBy: ["C1"] }], source: "tick" }])
+    expect(h.events).toHaveLength(1) // the turn was not recorded
+    expect(JSON.stringify(h.runs.get(SLUG))).toBe(before)
+  })
+
+  test("the reason is said once per run and lock, however many Stops arrive; the log says it every time", async () => {
+    const h = storeWith(NEEDING, run({ harness: opencodeIdentity("0.13.2") }))
+    h.store.recent = () => h.events as LedgerEvent[]
+    const arrive = async () => tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "claude-code" }, payload: stop })
+    await arrive()
+    await arrive()
+    await arrive()
+    expect(h.events).toHaveLength(1)
+    expect(h.events[0]).toMatchObject({ type: "capability-unsupported", runId: "r1" })
+  })
+
+  test("the same goal is driven by a harness that declares the surface: the rule reads the capability, not the name", async () => {
+    const gains: HarnessAdapter = { ...adapterFor("claude"), capabilities: { ...adapterFor("claude").capabilities, humanApproval: true } as HarnessCapabilities }
+    const h = storeWith(NEEDING, run({ harness: opencodeIdentity("0.13.2") }))
+    const result = await tick({ root: project(), store: h.store, harness: gains, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "claude-code" }, payload: stop })
+    expect(h.events.some((e) => e.type === "capability-unsupported")).toBe(false)
+    expect(result.log.join(" ")).not.toContain("not driven")
+  })
+
+  test("the other needs are left to the refusals that already handle them: a verifier criterion is not held here", async () => {
+    // T147 fails such a criterion closed at verification, with a reason the agent sees; holding it here would replace that with an unexplained hold. test/unit/harness-matrix.test.ts holds that behaviour.
+    const withVerifier = parseContract(GOAL.replace("check: {kind: file, path: proof.txt}", 'check: {kind: verifier, ask: "is it so?"}'), { slug: SLUG }).contract!
+    const h = storeWith(withVerifier, run({ harness: opencodeIdentity("0.13.2") }))
+    const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "claude-code" }, payload: stop })
+    expect(h.events.some((e) => e.type === "capability-unsupported")).toBe(false)
+    expect(result.log.join(" ")).not.toContain("not driven")
+  })
+
+  test("a goal this harness can run is driven as before", async () => {
+    const h = storeOf(run({ harness: opencodeIdentity("0.13.2") }))
+    const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "claude-code" }, payload: stop })
+    expect(h.events.some((e) => e.type === "capability-unsupported")).toBe(false)
+    expect(result.log.join(" ")).not.toContain("not driven")
   })
 })

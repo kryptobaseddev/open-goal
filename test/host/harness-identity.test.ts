@@ -33,7 +33,7 @@ const expectProviderIn = (toolResult: string) => {
   else expect(toolResult).toContain('"reason": "not-installed"')
 }
 
-const OPENCODE_CAPABILITIES = ["start", "continuation", "events", "tools", "forms", "verifier", "tui", "steering", "version"]
+const OPENCODE_CAPABILITIES = ["start", "continuation", "events", "tools", "forms", "verifier", "tui", "steering", "version", "humanApproval"]
 
 test("a goal started under OpenCode records and exposes its harness identity", async () => {
   const host = await goalHost(
