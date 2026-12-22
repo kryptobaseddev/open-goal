@@ -96,6 +96,10 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
       // T091: a resume is idempotent — an already-running run journals no
       // second receipt and is not admitted twice.
       if (state.status === "running" && !state.wait) return { ok: true, message: `Goal already running: ${state.title} — /goal status · /goal pause` }
+      // T287: the run may have moved while the fingerprint was awaited (an
+      // abort, say). The guard is asked again, so a resume never overwrites it.
+      const moved = ownerCan(state, "resume")
+      if (moved) return { ok: false, message: moved }
       // T091/T092: clear the obsolete wakeup and any leftover wait before
       // resuming. Otherwise the busy turn's end resurrects the stale wait
       // and the run never gets its exactly-one continuation.

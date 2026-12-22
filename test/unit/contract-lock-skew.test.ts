@@ -195,6 +195,23 @@ test("with core missing, the message names the provider that wrote the current l
   expect(said).not.toContain("goal.yaml changed")
 })
 
+test("lockProviderOf stops at the next start row: a later run's amendment to the same lock never names an older run's provider (T287)", () => {
+  const ledger: Array<Record<string, unknown> & { type: string }> = [
+    { type: "start", runId: "r1", lock: "L1", contractProvider: "bundled" },
+    { type: "amended", newLock: "L2", contractProvider: "bundled" },
+    { type: "start", runId: "r2", lock: "L2", contractProvider: "bundled" },
+    { type: "amended", newLock: "L2", contractProvider: "cleocode-core@2099.1.1" },
+  ]
+  const store = { recent: () => ledger } as unknown as Pick<Store, "recent">
+  // r1's own amendment wrote L2; r2's later amendment row is not r1's.
+  expect(lockProviderOf(store, { slug: SLUG, runId: "r1", lock: "L2" })).toBe("bundled")
+  // r2 still finds its own amendment after its start.
+  expect(lockProviderOf(store, { slug: SLUG, runId: "r2", lock: "L2" })).toBe("cleocode-core@2099.1.1")
+  // An r1 lock no r1 amendment wrote falls back to r1's start, never to r2's rows.
+  ledger.splice(1, 1)
+  expect(lockProviderOf(store, { slug: SLUG, runId: "r1", lock: "L2" })).toBe("bundled")
+})
+
 test("restart recovery, served by a skewed core, repairs a corrupt run.json the bundled copy locked instead of reporting it unprovable (T283)", async () => {
   const lock = lockOf(GOAL)
   await stubCore()

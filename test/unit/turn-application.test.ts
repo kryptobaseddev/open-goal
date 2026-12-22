@@ -63,4 +63,55 @@ describe("turn application (T224)", () => {
       ["persist", "blocked", undefined],
     ])
   })
+
+  // T286: summarize() persists a summary stop, journals its summary line, then
+  // awaits its transcript line. A second write after it overwrote whatever
+  // landed during that call (as app.ts verify did before T284). The stop
+  // persists only when no summary was written.
+  for (const code of ["wrapup", "budget", "backstop"] as const) {
+    for (const written of [true, false]) {
+      test(`the ${code} stop writes nothing after a written summary; a failed summary leaves the write to the stop (${written ? "written" : "failed"})`, async () => {
+        const root = mkdtempSync(join(tmpdir(), "ocgoal-turn-application-"))
+        roots.push(root)
+        const stopContract = code === "backstop" ? { ...contract, budget: { ...contract.budget, turns: undefined } } : contract
+        const state = initialRun(stopContract, { sessionID: "ses", runId: "r1", lock: "x".repeat(64) })
+        setStatus(state, "running")
+        state.turn = code === "backstop" ? DEFAULTS.backstopTurns : 40
+        state.wrapup = true
+        state.pending = { kind: code === "wrapup" ? "wrapup" : "continue" } as any
+        const effects: string[] = []
+        let disk = ""
+        const host = {
+          options: { ...DEFAULTS, liveChecks: false },
+          store: { recent: () => [] },
+          notes: new Map(),
+          timers: new Map(),
+          factsOf: () => ({ busy: false, forms: new Set(), deferred: [] }) as SessionFacts,
+          contractOf: () => stopContract,
+          executionRoot: () => root,
+          persist: (s) => { effects.push(`persist ${s.status}`); disk = s.status; return { written: true, revision: effects.length } as any },
+          notice: () => {},
+          transcript: async () => { effects.push("transcript") },
+          decide: () => {},
+          // As GoalApp.summarize: persist the stop, journal its line, then the transcript call, during which another writer edits run.json.
+          summarize: async (s) => {
+            effects.push("summarize")
+            if (!written) return undefined
+            host.persist(s)
+            disk = "forged during the summary transcript"
+            return { headline: "h" }
+          },
+          admit: async () => {},
+          schedule: () => {},
+          verify: async () => {},
+        } as LoopHost
+        await onTurnEnd(host, state)
+        const status = code === "backstop" ? "backstop_limited" : "budget_limited"
+        expect(state.status).toBe(status)
+        expect(effects.slice(effects.indexOf("summarize"))).toEqual(["summarize", `persist ${status}`])
+        // A written summary's write is the stop's last: the edit made during its transcript stands.
+        expect(disk).toBe(written ? "forged during the summary transcript" : status)
+      })
+    }
+  }
 })
