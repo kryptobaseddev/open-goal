@@ -6936,7 +6936,7 @@ var package_default = {
   },
   devDependencies: {
     "@biomejs/biome": "^2.6.4",
-    "@cleocode/core": "2026.12.15",
+    "@cleocode/core": "2026.12.18",
     "@opencode/client": "2.0.22",
     "@opencode/plugin": "2.0.22",
     "@opencode/theme": "2.0.22",
@@ -6984,7 +6984,7 @@ var package_default = {
     "harness"
   ],
   peerDependencies: {
-    "@cleocode/core": ">=2026.12.13"
+    "@cleocode/core": ">=2026.12.18"
   },
   peerDependenciesMeta: {
     "@cleocode/core": {
@@ -8662,31 +8662,29 @@ function loadError(error) {
   const name = error instanceof Error ? error.name : typeof error;
   return { reason: "load-error", code: typeof code === "string" ? summarize(code, 40) : summarize(name, 40), summary: summarize(message(error)) };
 }
-function withDelegate(result, text, options) {
-  if (!result.contract || result.contract.autonomy.delegate !== undefined)
-    return result;
-  const bundled = parseContract(text, options);
-  const errors = bundled.issues.filter((i) => i.path === "autonomy.delegate" && i.level === "error");
-  if (errors.length)
-    return { ...result, contract: undefined, issues: [...result.issues, ...errors] };
-  const delegate = bundled.contract?.autonomy.delegate;
-  return delegate === undefined ? result : { ...result, contract: { ...result.contract, autonomy: { ...result.contract.autonomy, delegate } } };
-}
-function withDelegateLine(block, contract) {
-  const line = delegateLine(contract);
-  const lines = block.split(`
-`);
-  if (!line || lines.includes(line))
-    return block;
-  let at = lines.findIndex((l) => l.startsWith("Contract file: "));
-  if (at < 0)
-    at = lines.indexOf("</goal_contract>");
-  if (at < 0)
-    return `${block}
-${line}`;
-  lines.splice(at, 0, line);
-  return lines.join(`
-`);
+var DELEGATE_PROBE = `schema: goal/v1
+id: delegate-probe
+title: Delegate probe
+intent: {verbatim: probe}
+outcome: autonomy.delegate is parsed
+non_goals: [none]
+criteria:
+  - id: C1
+    statement: probe.txt exists
+    check: {kind: file, path: probe.txt}
+autonomy: {delegate: [bless]}
+verification: {mode: host, max_rejections: 1}
+`;
+function delegateMismatch(mod) {
+  const impl = mod.contract;
+  try {
+    const parsed = impl.parseContract(DELEGATE_PROBE, { decisions: [], projectRoot: process.cwd() });
+    const delegate = parsed.contract?.autonomy.delegate;
+    if (parsed.contract && delegate?.length === 1 && delegate[0] === "bless" && impl.renderSystemBlock(parsed.contract, parsed.lock).split(`
+`).some((l) => l.startsWith("Delegated owner acts (owner-set): bless.")))
+      return;
+  } catch {}
+  return { reason: "api-mismatch", foundVersion: CORE_GOAL_API_VERSION, missing: [], summary: "core lacks autonomy.delegate" };
 }
 function coreProvider(mod, version) {
   if (coreMismatch(mod))
@@ -8695,10 +8693,10 @@ function coreProvider(mod, version) {
   return {
     name: `cleocode-core@${version ?? "unknown"}`,
     impl: {
-      parseContract: (text, options = {}) => withDelegate(impl.parseContract(text, { ...options, projectRoot: options.projectRoot ?? process.cwd() }), text, options),
+      parseContract: (text, options = {}) => impl.parseContract(text, { ...options, projectRoot: options.projectRoot ?? process.cwd() }),
       lockOf: (text) => impl.lockOf(text),
       formatIssues: (issues) => impl.formatIssues(issues),
-      renderSystemBlock: (contract, lock, goalsRel) => withDelegateLine(impl.renderSystemBlock(contract, lock, goalsRel), contract)
+      renderSystemBlock: (contract, lock, goalsRel) => impl.renderSystemBlock(contract, lock, goalsRel)
     }
   };
 }
@@ -8730,7 +8728,7 @@ var loadCore = async (specifier = CORE_GOAL) => {
     throw error;
   }
   const mod = await import(specifier);
-  return coreMismatch(mod) ?? coreProvider(mod, packageVersion(entry));
+  return coreMismatch(mod) ?? delegateMismatch(mod) ?? coreProvider(mod, packageVersion(entry));
 };
 var hostLog = (line) => {
   process.stderr.write(`${line}
@@ -8742,7 +8740,7 @@ function loadContractProvider(load = () => loadCore(), log = hostLog) {
     return loadError(error);
   }).then((result) => {
     if ("reason" in result && result.reason === "api-mismatch")
-      log(`[cleo-goal] @cleocode/core/goal does not speak goal API v${CORE_GOAL_API_VERSION} (found ${result.foundVersion}; missing ${result.missing.join(", ") || "nothing"}); the bundled contract copy serves`);
+      log(`[cleo-goal] @cleocode/core/goal does not speak goal API v${CORE_GOAL_API_VERSION} (found ${result.foundVersion}; missing ${result.missing.join(", ") || "nothing"}${result.summary ? `; ${result.summary}` : ""}); the bundled contract copy serves`);
     fallback = "reason" in result ? result : undefined;
     current = "reason" in result ? BUNDLED_PROVIDER : result;
     return current;

@@ -12,6 +12,7 @@ import {
   contractProviderStatus,
   coreMismatch,
   coreProvider,
+  delegateMismatch,
   loadCore,
   loadError,
   loadContractProvider,
@@ -21,7 +22,6 @@ import {
   resetContractProvider,
   summarize,
   renderSystemBlock,
-  withDelegateLine,
 } from "../../src/contract/provider"
 
 // T239: parse, render and lock resolve through @cleocode/core/goal when it is
@@ -54,17 +54,17 @@ describe("contract provider (T239)", () => {
   test("with the pinned @cleocode/core installed, the real loader selects it and goal_status names it (T252)", async () => {
     const pkg = require("../../package.json") as { devDependencies: Record<string, string> }
     const pinned = pkg.devDependencies["@cleocode/core"]
-    expect(pinned).toBe("2026.12.15")
+    expect(pinned).toBe("2026.12.18")
     const provider = await loadContractProvider()
     expect(provider.name).toBe(`cleocode-core@${pinned}`)
-    expect(contractProvider()).toBe("cleocode-core@2026.12.15")
+    expect(contractProvider()).toBe("cleocode-core@2026.12.18")
     expect(contractFallback()).toBeUndefined()
     // The fields goal_status and the snapshot spread.
-    expect(contractProviderStatus()).toEqual({ contractProvider: "cleocode-core@2026.12.15" })
+    expect(contractProviderStatus()).toEqual({ contractProvider: "cleocode-core@2026.12.18" })
     expect(lockOf("schema: goal/v1\n")).toBe(BUNDLED_PROVIDER.impl.lockOf("schema: goal/v1\n"))
   })
 
-  test("T197: a core-served contract keeps autonomy.delegate, validated by the bundled parser", async () => {
+  test("T197/T257: a core-served contract keeps autonomy.delegate, parsed and rendered by core itself", async () => {
     const provider = await loadContractProvider()
     expect(provider.name).toStartWith("cleocode-core@")
     const yaml = (delegate: string) => `schema: goal/v1
@@ -81,7 +81,7 @@ autonomy: {delegate: ${delegate}}
 verification: {mode: host, max_rejections: 1}
 `
     expect(parseContract(yaml("[rebase]")).contract?.autonomy.delegate).toEqual(["rebase"])
-    // The worker's system block keeps the delegate line, where the bundled renderer puts it.
+    // T257: core renders the delegate line itself, where the bundled renderer puts it.
     const parsed = parseContract(yaml("[rebase]"))
     const block = renderSystemBlock(parsed.contract!, parsed.lock)
     expect(block).toContain("Delegated owner acts (owner-set): rebase.")
@@ -92,16 +92,25 @@ verification: {mode: host, max_rejections: 1}
     expect(bad.issues.some((i) => i.path === "autonomy.delegate" && i.level === "error")).toBe(true)
   })
 
-  test("T197: withDelegateLine matches the exact rendered line, not its header", () => {
-    const contract = { autonomy: { delegate: ["rebase"] } } as any
-    const line = "Delegated owner acts (owner-set): rebase. A lead outside this run may run them through goal_manage, journaled, and over a protected path only when every protected-path commit in it merged on the default branch through a PR with a cleo review verdict from outside this goal's lineage. You are never a delegate: never edit protected paths to get them blessed."
-    const partial = ["<goal_contract>", "Delegated owner acts (owner-set): rebase.", "Contract file: x", "</goal_contract>"].join("\n")
-    const out = withDelegateLine(partial, contract)
-    expect(out.split("\n")).toContain(line)
-    expect(out.split("\n").indexOf(line)).toBe(2)
-    expect(withDelegateLine(out, contract)).toBe(out)
-    // The exact line embedded in a longer line is not a match either.
-    expect(withDelegateLine(`<goal_contract>\nNote: ${line}\nContract file: x`, contract).split("\n")).toContain(line)
+  test("T257: a core that passes the seam check but drops autonomy.delegate falls back to bundled, quietly", async () => {
+    const logged: string[] = []
+    const stub = join(import.meta.dir, "../fixtures/core-no-delegate/goal/api.ts")
+    const provider = await loadContractProvider(() => loadCore(stub), (line) => logged.push(line))
+    expect(provider).toBe(BUNDLED_PROVIDER)
+    expect(contractProvider()).toBe("bundled")
+    expect(contractFallback()).toEqual({ reason: "api-mismatch", foundVersion: 1, missing: [], summary: "core lacks autonomy.delegate" })
+    expect(logged.join("\n")).toContain("core lacks autonomy.delegate")
+    // The stub is a whole goal/v1 seam; only the delegate probe refuses it.
+    const mod = await import(stub)
+    expect(coreMismatch(mod)).toBeUndefined()
+    expect(delegateMismatch(mod)?.summary).toBe("core lacks autonomy.delegate")
+    // Delegation still parses and renders, through the bundled copy.
+    const text = `${await Bun.file(join(import.meta.dir, "../fixtures/delegate.goal.yaml")).text()}`
+    const parsed = parseContract(text)
+    expect(parsed.contract?.autonomy.delegate).toEqual(["rebase", "bless"])
+    expect(renderSystemBlock(parsed.contract!, parsed.lock)).toContain("Delegated owner acts (owner-set): rebase, bless.")
+    // The pinned core passes the probe.
+    expect(delegateMismatch(await import("@cleocode/core/goal"))).toBeUndefined()
   })
 
   test("before the load settles no fallback reason is claimed (T242)", () => {
