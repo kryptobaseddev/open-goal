@@ -54,7 +54,7 @@ export { renderTailNote, triggerText }
 export type ContractFallback =
   | { reason: "not-installed" }
   | { reason: "load-error"; code: string; summary: string }
-  | { reason: "api-mismatch"; foundVersion: number | string | null; missing: string[] }
+  | { reason: "api-mismatch"; foundVersion: number | string | null; missing: string[]; summary?: string }
 
 /** Why the seam module is not a compatible `@cleocode/core/goal`, or undefined when it is. */
 export function coreMismatch(mod: unknown): Extract<ContractFallback, { reason: "api-mismatch" }> | undefined {
@@ -124,6 +124,39 @@ export function loadError(error: unknown): Extract<ContractFallback, { reason: "
   return { reason: "load-error", code: typeof code === "string" ? summarize(code, 40) : summarize(name, 40), summary: summarize(message(error)) }
 }
 
+// T257: a goal/v1 core older than 2026.12.18 passes coreMismatch but drops
+// autonomy.delegate, so a probe contract that delegates bless must come back
+// with it parsed and with the delegate line rendered.
+const DELEGATE_PROBE = `schema: goal/v1
+id: delegate-probe
+title: Delegate probe
+intent: {verbatim: probe}
+outcome: autonomy.delegate is parsed
+non_goals: [none]
+criteria:
+  - id: C1
+    statement: probe.txt exists
+    check: {kind: file, path: probe.txt}
+autonomy: {delegate: [bless]}
+verification: {mode: host, max_rejections: 1}
+`
+
+/**
+ * T257: why a seam that passes coreMismatch still cannot serve: it does not
+ * parse autonomy.delegate or render its line (core before 2026.12.18). The
+ * bundled copy then serves, recorded as an api-mismatch; nothing throws.
+ */
+export function delegateMismatch(mod: unknown): Extract<ContractFallback, { reason: "api-mismatch" }> | undefined {
+  const impl = (mod as { contract: ContractImpl }).contract
+  try {
+    const parsed = impl.parseContract(DELEGATE_PROBE, { decisions: [], projectRoot: process.cwd() })
+    const delegate = parsed.contract?.autonomy.delegate
+    if (parsed.contract && delegate?.length === 1 && delegate[0] === "bless" && impl.renderSystemBlock(parsed.contract, parsed.lock).split("\n").some((l) => l.startsWith("Delegated owner acts (owner-set): bless.")))
+      return undefined
+  } catch {}
+  return { reason: "api-mismatch", foundVersion: CORE_GOAL_API_VERSION, missing: [], summary: "core lacks autonomy.delegate" }
+}
+
 /** The core seam module as a provider, or undefined when it is not a compatible `@cleocode/core/goal`. */
 export function coreProvider(mod: unknown, version: string | undefined): ContractProvider | undefined {
   if (coreMismatch(mod)) return undefined
@@ -174,7 +207,7 @@ export const loadCore = async (specifier = CORE_GOAL): Promise<ContractProvider 
     throw error
   }
   const mod: unknown = await import(specifier)
-  return coreMismatch(mod) ?? (coreProvider(mod, packageVersion(entry)) as ContractProvider)
+  return coreMismatch(mod) ?? delegateMismatch(mod) ?? (coreProvider(mod, packageVersion(entry)) as ContractProvider)
 }
 
 const hostLog = (line: string) => {
@@ -196,7 +229,7 @@ export function loadContractProvider(load: () => Promise<ContractProvider | Cont
     })
     .then((result) => {
       if ("reason" in result && result.reason === "api-mismatch")
-        log(`[cleo-goal] @cleocode/core/goal does not speak goal API v${CORE_GOAL_API_VERSION} (found ${result.foundVersion}; missing ${result.missing.join(", ") || "nothing"}); the bundled contract copy serves`)
+        log(`[cleo-goal] @cleocode/core/goal does not speak goal API v${CORE_GOAL_API_VERSION} (found ${result.foundVersion}; missing ${result.missing.join(", ") || "nothing"}${result.summary ? `; ${result.summary}` : ""}); the bundled contract copy serves`)
       fallback = "reason" in result ? result : undefined
       current = "reason" in result ? BUNDLED_PROVIDER : result
       return current

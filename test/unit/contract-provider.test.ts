@@ -12,6 +12,7 @@ import {
   contractProviderStatus,
   coreMismatch,
   coreProvider,
+  delegateMismatch,
   loadCore,
   loadError,
   loadContractProvider,
@@ -89,6 +90,27 @@ verification: {mode: host, max_rejections: 1}
     const bad = parseContract(yaml("[merge]"))
     expect(bad.contract).toBeUndefined()
     expect(bad.issues.some((i) => i.path === "autonomy.delegate" && i.level === "error")).toBe(true)
+  })
+
+  test("T257: a core that passes the seam check but drops autonomy.delegate falls back to bundled, quietly", async () => {
+    const logged: string[] = []
+    const stub = join(import.meta.dir, "../fixtures/core-no-delegate/goal/api.ts")
+    const provider = await loadContractProvider(() => loadCore(stub), (line) => logged.push(line))
+    expect(provider).toBe(BUNDLED_PROVIDER)
+    expect(contractProvider()).toBe("bundled")
+    expect(contractFallback()).toEqual({ reason: "api-mismatch", foundVersion: 1, missing: [], summary: "core lacks autonomy.delegate" })
+    expect(logged.join("\n")).toContain("core lacks autonomy.delegate")
+    // The stub is a whole goal/v1 seam; only the delegate probe refuses it.
+    const mod = await import(stub)
+    expect(coreMismatch(mod)).toBeUndefined()
+    expect(delegateMismatch(mod)?.summary).toBe("core lacks autonomy.delegate")
+    // Delegation still parses and renders, through the bundled copy.
+    const text = `${await Bun.file(join(import.meta.dir, "../fixtures/delegate.goal.yaml")).text()}`
+    const parsed = parseContract(text)
+    expect(parsed.contract?.autonomy.delegate).toEqual(["rebase", "bless"])
+    expect(renderSystemBlock(parsed.contract!, parsed.lock)).toContain("Delegated owner acts (owner-set): rebase, bless.")
+    // The pinned core passes the probe.
+    expect(delegateMismatch(await import("@cleocode/core/goal"))).toBeUndefined()
   })
 
   test("before the load settles no fallback reason is claimed (T242)", () => {

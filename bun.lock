@@ -20,7 +20,7 @@
         "typescript": "^5.9.3",
       },
       "peerDependencies": {
-        "@cleocode/core": ">=2026.12.13",
+        "@cleocode/core": ">=2026.12.18",
       },
       "optionalPeers": [
         "@cleocode/core",

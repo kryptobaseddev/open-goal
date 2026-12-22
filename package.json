@@ -74,7 +74,7 @@
     "harness"
   ],
   "peerDependencies": {
-    "@cleocode/core": ">=2026.12.13"
+    "@cleocode/core": ">=2026.12.18"
   },
   "peerDependenciesMeta": {
     "@cleocode/core": {
