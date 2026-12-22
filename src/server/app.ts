@@ -381,8 +381,10 @@ export class GoalApp {
           return
         }
         this.store.ledger(live.slug, { type: "restart-resume", runId: live.runId, lock: live.lock, status: live.status, turn: live.turn })
-        // A claim that was mid-verification is re-verified, never skipped. Its
-        // recorded human passes were retired at recovery (T214): none is honoured.
+        // A claim that was mid-verification is re-verified, never skipped. Recovery
+        // leaves its recorded human passes as they are (T214); this verification
+        // honours none that this process saw no approval for, retires each such
+        // pass to unknown and asks the owner again.
         if (live.claim) return this.verify(live, contract, "claim")
         if (live.status === "verifying") {
           // No claim survives: the checks were interrupted and their partial
