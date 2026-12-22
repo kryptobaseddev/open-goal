@@ -161,6 +161,16 @@ describe.skipIf(!Bun.which("node"))("the published bin on plain Node", () => {
     expect(node(["install"], root).status).toBe(2)
   })
 
+  test("T267: an uncaught error in the built bin names its class and the throwing function", () => {
+    const root = project("bin-bad-store")
+    mkdirSync(join(root, ".cleo"))
+    writeFileSync(join(root, ".cleo", "goal-store.json"), "{bad")
+    const run = node(["status"], root)
+    expect(run.status).not.toBe(0)
+    expect(run.stderr).toContain("StoreRootError: .cleo/goal-store.json is not valid JSON")
+    expect(run.stderr).toMatch(/at readStoreConfig \(/)
+  })
+
   test("T208: export --json, --out, --slug and --verify on the goal-export corpus", () => {
     const corpus = join(import.meta.dir, "../fixtures/goal-export/project")
     const golden = readFileSync(join(import.meta.dir, "../fixtures/goal-export/bundle.golden.json"), "utf8")

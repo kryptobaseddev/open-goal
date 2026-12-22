@@ -105,7 +105,7 @@ export const resolveCommit = (cwd: string, rev: string): string | undefined => {
 /** Hash of one worktree's staged/unstaged diff plus untracked file sizes and
  *  mtimes, excluding every goal store root (T182: goal-state writes are not
  *  progress, whichever layout the project resolved). */
-async function treeState(cwd: string): Promise<string> {
+export async function treeState(cwd: string): Promise<string> {
   const exclude = storePathspecs(cwd)
   const [diff, untracked] = (await Promise.all([gitAsync(cwd, ["diff", "HEAD", "--no-color", "--", ".", ...exclude]), gitAsync(cwd, ["ls-files", "--others", "--exclude-standard", "--", ".", ...exclude])])).map((r) => r.out)
   const contents = untracked
@@ -130,10 +130,11 @@ async function treeState(cwd: string): Promise<string> {
  *  worktree, so uncommitted work counts as progress too, not only commits.
  *  The cwd worktree is skipped because `fingerprint` hashes it separately.
  *  T268: async, and the worktrees are read `concurrency` at a time (1 is the
- *  old sequential order); the joined text is identical either way. */
-export async function worktreeSignature(cwd: string, concurrency = 8): Promise<string> {
-  const [top, list] = await Promise.all([gitAsync(cwd, ["rev-parse", "--show-toplevel"]), gitAsync(cwd, ["worktree", "list", "--porcelain"])])
-  const self = top.ok ? top.out.trim() : cwd
+ *  old sequential order); the joined text is identical either way.
+ *  T267: `top` is the cwd's work-tree root when the caller already read it. */
+export async function worktreeSignature(cwd: string, concurrency = 8, top?: string): Promise<string> {
+  const [root, list] = await Promise.all([top === undefined ? gitAsync(cwd, ["rev-parse", "--show-toplevel"]) : undefined, gitAsync(cwd, ["worktree", "list", "--porcelain"])])
+  const self = top ?? (root!.ok ? root!.out.trim() : cwd)
   const blocks = list.out.split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean)
   const signed = await mapLimit(blocks, concurrency, async (block) => {
     const lines = block.split("\n").map((line) => line.trim()).filter(Boolean)
@@ -148,9 +149,17 @@ export async function worktreeSignature(cwd: string, concurrency = 8): Promise<s
 /** Hash of HEAD + staged/unstaged diff + untracked file list + every linked
  *  worktree's HEAD and dirty state, excluding goal state. */
 export async function fingerprint(cwd: string): Promise<string | undefined> {
-  if ((await gitAsync(cwd, ["rev-parse", "--is-inside-work-tree"])).out.trim() !== "true") return undefined
-  const [head, tree, worktrees] = await Promise.all([gitAsync(cwd, ["rev-parse", "HEAD"]), treeState(cwd), worktreeSignature(cwd)])
-  return createHash("sha256").update(head.out).update(tree).update(worktrees).digest("hex").slice(0, 20)
+  // T267: one rev-parse prints all three facts, a line each: inside-work-tree,
+  // the work-tree root, then HEAD (the sha, or "HEAD" verbatim when unborn, as
+  // the separate call printed). It stops at the first failing option, so fewer
+  // than three lines falls back to the separate calls.
+  const lines = (await gitAsync(cwd, ["rev-parse", "--is-inside-work-tree", "--show-toplevel", "HEAD"])).out.split("\n")
+  if (lines[0]?.trim() !== "true") return undefined
+  lines.pop()
+  const head = lines.length >= 3 ? `${lines.pop()}\n` : undefined
+  const top = head === undefined ? undefined : lines.slice(1).join("\n").trim()
+  const [headOut, tree, worktrees] = await Promise.all([head ?? gitAsync(cwd, ["rev-parse", "HEAD"]).then((r) => r.out), treeState(cwd), worktreeSignature(cwd, 8, top)])
+  return createHash("sha256").update(headOut).update(tree).update(worktrees).digest("hex").slice(0, 20)
 }
 
 /** T109: a bounded, host-computed git history digest. The verifier child has only
