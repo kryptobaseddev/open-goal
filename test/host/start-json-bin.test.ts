@@ -1,7 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { Store } from "../../src/engine/store"
 
 // T266 — `cleo goal start` (cleocode T15448) shells out to the published bin
 // and never parses prose: `node dist/cli.js start --json` prints exactly one
@@ -99,5 +100,48 @@ describe.skipIf(!Bun.which("node"))("node dist/cli.js start --json (T266)", () =
     const again = await bin(p.root, ["start", "plain", "--session", "ses_other"], { CLEO_HOOK_PROVIDER: "claude-code" })
     expect(again.code).toBe(1)
     expect(Object.keys(one(again.stdout))).toEqual(["ok", "slug", "reason"])
+  }, 30000)
+
+  test("any flag order; a status slug that is a flag is E_STATUS; finished and archived goals read through the bin", async () => {
+    const p = project("ordered", GOAL("ordered"))
+    const started = await bin(p.root, ["start", "--json", "--session", "ses_worker", "ordered"], { CLEO_HOOK_PROVIDER: "claude-code" })
+    expect(started.code).toBe(0)
+    const body = one(started.stdout)
+    expect(body).toMatchObject({ ok: true, slug: "ordered", harness: "claude" })
+    const bad = await bin(p.root, ["status", "--json", "-bad"])
+    expect(bad.code).toBe(1)
+    expect(one(bad.stdout)).toMatchObject({ ok: false, code: "E_STATUS" })
+    const store = new Store(p.root)
+    const run = store.readRun("ordered")!
+    expect(store.writeRun({ ...run, status: "complete" }).written).toBe(true)
+    const finished = one((await bin(p.root, ["status", "ordered", "--json"])).stdout)
+    expect(finished).toMatchObject({ schema: "open-goal.status/v1", state: "finished", status: "complete", runId: body.runId, holds: [] })
+    store.archive("ordered")
+    expect(one((await bin(p.root, ["status", "--json", "ordered"])).stdout)).toEqual(finished)
+  }, 30000)
+
+  test("E_INTERNAL: a goal-store config that cannot be resolved still answers one JSON line", async () => {
+    const p = project("cfg", GOAL("cfg"))
+    mkdirSync(join(p.root, ".cleo"), { recursive: true })
+    writeFileSync(join(p.root, ".cleo", "goal-store.json"), "{ not json")
+    for (const args of [["start", "cfg", "--session", "ses_worker", "--json"], ["status", "--json", "cfg"]]) {
+      const out = await bin(p.root, args, { CLEO_HOOK_PROVIDER: "claude-code" })
+      expect(out.code).toBe(1)
+      expect(one(out.stdout)).toMatchObject({ ok: false, code: "E_INTERNAL", reason: expect.stringContaining("goal-store.json") })
+    }
+  }, 30000)
+
+  test("E_INTERRUPTED: SIGINT during a slow rehearsal answers one JSON line and starts nothing", async () => {
+    const p = project("slow", GOAL("slow", 'check: {kind: command, run: "sleep 6"}'))
+    const proc = Bun.spawn(["node", DIST, "start", "slow", "--session", "ses_worker", "--json"], { cwd: p.root, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...(process.env as Record<string, string>), CLEO_HOOK_PROVIDER: "claude-code" } })
+    const ledger = join(p.root, ".opencode", "goals", "slow", "ledger.jsonl")
+    // the triage line is journaled just before the rehearsal starts
+    for (let i = 0; i < 100 && !(existsSync(ledger) && readFileSync(ledger, "utf8").includes("kickoff-triage")); i++) await Bun.sleep(50)
+    await Bun.sleep(300)
+    proc.kill("SIGINT")
+    const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
+    expect(code).not.toBe(0)
+    expect(one(stdout)).toMatchObject({ ok: false, code: "E_INTERRUPTED" })
+    expect(existsSync(p.runFile)).toBe(false)
   }, 30000)
 })

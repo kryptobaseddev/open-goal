@@ -70,9 +70,10 @@ Pin a version. A git tag still works as a spec: `github:kryptobaseddev/open-goal
 | `E_SUPERSEDES` | 1 | the `supersedes` pointer does not resolve or match, or its predecessor is live or changed |
 | `E_WORKSPACE` | 1 | the contract's workspace is not a git work-tree root inside the project |
 | `E_REHEARSAL` | 1 | a command check cannot run at all |
-| `E_INTERRUPTED` | 1 | the host went away during admission; no run was created |
+| `E_INTERRUPTED` | 1 | the host went away during admission, or the bin got SIGINT, SIGTERM or SIGHUP; no run was created |
 | `E_WRITE_REFUSED` | 1 | the run record on disk is a newer generation; nothing was started |
-| `E_INTERNAL` | 1 | the bin failed unexpectedly; `reason` says how |
+| `E_INTERNAL` | 1 | the bin failed unexpectedly (an unresolvable `.cleo/goal-store.json`, an uncaught error); `reason` says how |
+| `E_STATUS` | 1 | `status --json <slug>` only: the slug is not a goal id (a flag such as `-bad` included) |
 
 `status --json <slug>` (`open-goal.status/v1`) always carries every key; a field that does not apply is `null`:
 

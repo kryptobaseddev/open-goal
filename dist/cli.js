@@ -6906,7 +6906,7 @@ var require_public_api = __commonJS(function(exports) {
 });
 
 // cli/ocg.ts
-import { readFileSync as readFileSync13, writeFileSync as writeFileSync3 } from "node:fs";
+import { readFileSync as readFileSync13, writeFileSync as writeFileSync3, writeSync as writeSync3 } from "node:fs";
 // package.json
 var package_default = {
   name: "@cleocode/goal",
@@ -11377,9 +11377,9 @@ var START_JSON_CODES = {
   E_SUPERSEDES: { exit: 1, meaning: "the supersedes pointer does not resolve, does not match, or its predecessor is live or changed" },
   E_WORKSPACE: { exit: 1, meaning: "the contract's workspace is not a git work-tree root inside the project" },
   E_REHEARSAL: { exit: 1, meaning: "a command check cannot run at all" },
-  E_INTERRUPTED: { exit: 1, meaning: "the host went away during admission; no run was created" },
+  E_INTERRUPTED: { exit: 1, meaning: "the host went away during admission, or the bin got SIGINT, SIGTERM or SIGHUP; no run was created" },
   E_WRITE_REFUSED: { exit: 1, meaning: "the run record on disk is a newer generation; nothing was started" },
-  E_INTERNAL: { exit: 1, meaning: "the bin failed unexpectedly; the reason says how" }
+  E_INTERNAL: { exit: 1, meaning: "the bin failed unexpectedly (an unresolvable goal-store config, an uncaught error); the reason says how" }
 };
 var startSuccess = (slug, runId, harness, lock) => ({ ok: true, runId, slug, harness, lock });
 function startRefusal(code, reason) {
@@ -11403,8 +11403,8 @@ function ledgerOf(dir) {
     }
   });
 }
-function holdsOf(run) {
-  if (isTerminal(run.status))
+function holdsOf(run, finished) {
+  if (finished)
     return [];
   const holds = [];
   if (run.blocker)
@@ -11428,18 +11428,19 @@ function goalState(store, slug) {
   const dir = active ? store.locate(slug) : store.archivedPath(slug);
   const ledger = ledgerOf(dir);
   const started = ledger.findLastIndex((e) => e.type === "start" && e.runId === run.runId);
-  const tick = ledger.slice(started + 1).filter((e) => e.type === "turn" && e.kind === "tick").at(-1);
+  const tick = started === -1 ? undefined : ledger.slice(started + 1).filter((e) => e.type === "turn" && e.kind === "tick").at(-1);
+  const finished = isTerminal(run.status) || archived !== undefined;
   return {
     schema: GOAL_STATE_SCHEMA,
     slug,
-    state: isTerminal(run.status) || archived ? "finished" : "live",
+    state: finished ? "finished" : "live",
     status: run.status,
     runId: run.runId,
     lock: run.lock,
     harness: run.harness?.name ?? null,
     turn: run.turn,
     lastTick: tick ? { at: tick.t, turn: Number(tick.turn) } : null,
-    holds: holdsOf(run),
+    holds: holdsOf(run, finished),
     updatedAt: run.updatedAt
   };
 }
@@ -11452,7 +11453,53 @@ var flag = (name) => {
   return i === -1 ? undefined : argv[i + 1];
 };
 var root = process.cwd();
-var store = new Store(root);
+var valueFlags = new Set(["--session", "--actor", "--agent"]);
+var positionals = (accept) => {
+  const out = [];
+  for (let i = 1;i < argv.length; i++) {
+    const arg = argv[i];
+    if (valueFlags.has(arg))
+      i++;
+    else if (accept(arg))
+      out.push(arg);
+  }
+  return out;
+};
+var statusSlug = sub === "status" ? positionals((a) => a !== "--json")[0] : undefined;
+var jsonOnce = argv.includes("--json") && (sub === "start" || statusSlug !== undefined);
+var answered = false;
+function answer(body, exit) {
+  if (!answered) {
+    answered = true;
+    writeSync3(1, `${JSON.stringify(body)}
+`);
+  }
+  process.exit(exit);
+}
+var why2 = (error) => error instanceof Error ? error.message : String(error);
+var interrupted = false;
+if (jsonOnce) {
+  const fail = (code, reason) => {
+    console.error(`ocg ${sub}: ${reason}`);
+    answer(startRefusal(code, reason).body, startRefusal(code, reason).exit);
+  };
+  process.on("uncaughtException", (error) => fail("E_INTERNAL", why2(error)));
+  process.on("unhandledRejection", (error) => fail("E_INTERNAL", why2(error)));
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"])
+    process.on(signal, () => {
+      interrupted = true;
+      fail("E_INTERRUPTED", `interrupted by ${signal}; no run was started by this command`);
+    });
+}
+var store = (() => {
+  try {
+    return new Store(root);
+  } catch (error) {
+    if (jsonOnce)
+      answer(startRefusal("E_INTERNAL", why2(error)).body, 1);
+    throw error;
+  }
+})();
 var USAGE = [
   "usage: cleo-goal --version",
   "       cleo-goal status --json [<slug>]   (with a slug: that goal's open-goal.status/v1 state, read-only)",
@@ -11476,21 +11523,22 @@ if (sub === "--version" || sub === "-v" || sub === "version") {
 `);
   process.exit(0);
 }
-await loadContractProvider();
+await loadContractProvider().catch((error) => {
+  if (jsonOnce)
+    answer(startRefusal("E_INTERNAL", why2(error)).body, 1);
+  throw error;
+});
 if (sub === "status") {
   if (!argv.includes("--json"))
     usage();
-  const target = argv.slice(1).find((a) => !a.startsWith("-"));
-  if (target !== undefined) {
+  if (statusSlug !== undefined) {
+    let state;
     try {
-      process.stdout.write(`${JSON.stringify(goalState(store, target))}
-`);
-      process.exit(0);
+      state = goalState(store, statusSlug);
     } catch (error) {
-      process.stdout.write(`${JSON.stringify({ ok: false, code: "E_STATUS", reason: error instanceof Error ? error.message : String(error) })}
-`);
-      process.exit(1);
+      answer({ ok: false, code: "E_STATUS", reason: why2(error) }, 1);
     }
+    answer(state, 0);
   }
   try {
     const input = statusRollupInput(store);
@@ -11593,19 +11641,16 @@ if (sub === "start") {
   let refuse = function(code, reason) {
     console.error(`ocg start: ${reason}`);
     const refusal = startRefusal(code, reason);
-    process.stdout.write(`${JSON.stringify(json ? refusal.body : { ok: false, slug, reason })}
-`);
-    process.exit(json ? refusal.exit : 1);
+    answer(json ? refusal.body : { ok: false, slug, reason }, json ? refusal.exit : 1);
   };
-  const slug = argv[1];
+  const slug = positionals((a) => !a.startsWith("-"))[0];
   const sessionID = flag("--session");
   const json = argv.includes("--json");
   if (!slug || slug.startsWith("-") || !sessionID || sessionID.startsWith("--")) {
     const line = "usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <cleo session id>] [--agent <name>] [--json]";
     console.error(line);
     if (json)
-      process.stdout.write(`${JSON.stringify(startRefusal("E_USAGE", line).body)}
-`);
+      answer(startRefusal("E_USAGE", line).body, 2);
     process.exit(2);
   }
   const adapter = tickAdapter(process.env);
@@ -11614,19 +11659,17 @@ if (sub === "start") {
   const actor = { sessionID: flag("--actor") ?? process.env.CLEO_SESSION_ID, agent: flag("--agent") ?? process.env.CLEO_AGENT_ID };
   const ports = { root, runs: new Map, store, cache: new Map };
   const started = await (async () => {
-    const admitted = await admitStart(ports, { slug, sessionID, source: "command", adapter, actor });
+    const admitted = await admitStart(ports, { slug, sessionID, source: "command", adapter, actor, interrupted: () => interrupted });
     if (!admitted.ok)
       return admitted;
     const committed = commitStart(ports, admitted, { sessionID, source: "command", actor });
     return committed.ok ? admitted : committed;
-  })().catch((error) => ({ ok: false, code: "E_INTERNAL", reason: error instanceof Error ? error.message : String(error) }));
+  })().catch((error) => ({ ok: false, code: "E_INTERNAL", reason: why2(error) }));
   if (!started.ok)
     refuse(started.code, started.reason);
   const harness = adapter.identity().name;
   console.error(`ocg start: started ${slug} (run ${started.state.runId}) for session ${sessionID} on ${harness}`);
-  process.stdout.write(`${JSON.stringify(json ? startSuccess(slug, started.state.runId, harness, started.lock) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock })}
-`);
-  process.exit(0);
+  answer(json ? startSuccess(slug, started.state.runId, harness, started.lock) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock }, 0);
 }
 if (sub === "claim") {
   const summary = flag("--summary") ?? "";

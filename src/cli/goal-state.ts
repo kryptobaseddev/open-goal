@@ -50,8 +50,8 @@ function ledgerOf(dir: string): LedgerEvent[] {
     })
 }
 
-function holdsOf(run: RunState): GoalHold[] {
-  if (isTerminal(run.status)) return []
+function holdsOf(run: RunState, finished: boolean): GoalHold[] {
+  if (finished) return []
   const holds: GoalHold[] = []
   if (run.blocker) holds.push({ kind: "blocker", reason: run.blocker.reason, count: run.blocker.count, needs: run.blocker.needs ?? null })
   if (run.wait) holds.push({ kind: "wait", reason: run.wait.reason, until: run.wait.until })
@@ -76,21 +76,24 @@ export function goalState(store: Store, slug: string): GoalStateJson {
   // A tick's turn line names no run, so only lines after this run's own start count: a restart's ledger keeps its predecessor's.
   const ledger = ledgerOf(dir)
   const started = ledger.findLastIndex((e) => e.type === "start" && e.runId === run.runId)
-  const tick = ledger
+  // No start line for this run: no tick can be shown to be its own.
+  const tick = started === -1 ? undefined : ledger
     .slice(started + 1)
     .filter((e) => e.type === "turn" && e.kind === "tick")
     .at(-1)
+  // An archived run is finished whatever its last status said.
+  const finished = isTerminal(run.status) || archived !== undefined
   return {
     schema: GOAL_STATE_SCHEMA,
     slug,
-    state: isTerminal(run.status) || archived ? "finished" : "live",
+    state: finished ? "finished" : "live",
     status: run.status,
     runId: run.runId,
     lock: run.lock,
     harness: run.harness?.name ?? null,
     turn: run.turn,
     lastTick: tick ? { at: tick.t, turn: Number(tick.turn) } : null,
-    holds: holdsOf(run),
+    holds: holdsOf(run, finished),
     updatedAt: run.updatedAt,
   }
 }

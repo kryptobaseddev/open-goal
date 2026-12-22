@@ -247,6 +247,20 @@ describe("ocg status --json <slug>: open-goal.status/v1, read-only (T266)", () =
     expect(snapshot(p.root)).toBe(before)
   })
 
+  test("a run with no start line of its own shows no tick, and an archived run is finished whatever its status said", () => {
+    const p = project()
+    const contract = p.store.readContract("g")!
+    // a run written with no start event (a predecessor's tick is all the ledger holds)
+    p.store.ledger("g", { type: "turn", turn: 4, kind: "tick", t: 4000 })
+    const run = initialRun(contract.contract!, { sessionID: "ses_x", runId: "run_nostart", lock: contract.lock, now: 1 })
+    run.blocker = { key: "k", count: 1, reason: "stuck", lastTurn: 0 }
+    expect(p.store.writeRun(run).written).toBe(true)
+    expect(goalState(p.store, "g")).toMatchObject({ state: "live", runId: "run_nostart", lastTick: null, holds: [{ kind: "blocker" }] })
+    // archived while still running: finished, and nothing holds it any more
+    p.store.archive("g")
+    expect(goalState(p.store, "g")).toMatchObject({ state: "finished", status: "running", lastTick: null, holds: [] })
+  })
+
   test("a slug that is a path is refused before the store is touched", () => {
     expect(() => goalState(project().store, "../outside")).toThrow("is not a goal id")
   })

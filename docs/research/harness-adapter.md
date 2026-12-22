@@ -285,7 +285,11 @@ prints `{"ok":false,"code","reason"}` and exits non-zero. The code is the kind
 of refusal: each `refuse` in admission and the commit names its
 `StartRefusalCode`, so it never depends on the wording of `reason`. Warnings
 (an unknown harness) and the started line go to stderr only. Without `--json`
-the command answers as it did before. The table lives in
+the command answers as it did before. Under `--json` the bin installs its
+`uncaughtException`, `unhandledRejection` and signal handlers before any store
+or contract work, and every answer goes through one guarded, synchronous write,
+so stdout is one line even when the store root cannot be resolved or the run is
+interrupted. Flags may come in any order around the slug. The table lives in
 `src/cli/start-json.ts` (`START_JSON_CODES`), and
 `test/unit/start-json.test.ts` drives a real refusal of every kind and checks
 that each one maps to a row.
@@ -303,9 +307,10 @@ that each one maps to a row.
 | `E_SUPERSEDES` | 1 | the `supersedes` pointer does not resolve or match, or its predecessor is live or changed |
 | `E_WORKSPACE` | 1 | the contract's workspace is not a git work-tree root inside the project |
 | `E_REHEARSAL` | 1 | a command check cannot run at all |
-| `E_INTERRUPTED` | 1 | the host went away during admission; no run was created |
+| `E_INTERRUPTED` | 1 | the host went away during admission, or the bin got SIGINT, SIGTERM or SIGHUP; no run was created |
 | `E_WRITE_REFUSED` | 1 | the run record on disk is a newer generation; nothing was started |
-| `E_INTERNAL` | 1 | the bin failed unexpectedly; `reason` says how |
+| `E_INTERNAL` | 1 | the bin failed unexpectedly (an unresolvable `.cleo/goal-store.json`, an uncaught error); `reason` says how |
+| `E_STATUS` | 1 | `status --json <slug>` only: the slug is not a goal id (a flag such as `-bad` included) |
 
 **`ocg status --json <slug>`** reads one goal through the engine store and
 writes nothing. It answers in `open-goal.status/v1` with every key present:
