@@ -3,7 +3,7 @@
 // reads through the engine store and writes nothing. A live goal, a finished one
 // (still in the store or archived) and a missing one all answer in the same
 // shape; a field that does not apply is null, never absent.
-import { isTerminal, type RunState, type Status } from "../engine/state"
+import { isTerminal, type RunState, type StartProvenance, type Status } from "../engine/state"
 import type { LedgerEvent, Store } from "../engine/store"
 import { SLUG_SHAPE } from "../engine/start"
 import { existsSync, readFileSync } from "node:fs"
@@ -55,6 +55,8 @@ export type GoalStateJson = {
   lastTick: { at: number; turn: number } | null
   holds: GoalHold[]
   updatedAt: number | null
+  /** T277: additive and optional, the one key that may be absent: the start's provenance, only when the run recorded one. */
+  provenance?: StartProvenance
 }
 
 /** The goal's ledger, from wherever its folder is (active or archived); tolerant of a torn line. */
@@ -118,5 +120,6 @@ export function goalState(store: Store, slug: string): GoalStateJson {
     lastTick: tick ? { at: tick.t, turn: Number(tick.turn) } : null,
     holds: holdsOf(run, finished),
     updatedAt: run.updatedAt,
+    ...(run.provenance ? { provenance: run.provenance } : {}),
   }
 }

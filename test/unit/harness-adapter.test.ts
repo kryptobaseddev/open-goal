@@ -76,12 +76,12 @@ describe("the HarnessAdapter seam (C1)", () => {
     expect(JSON.parse(surface.payload)).toEqual({ decision: "block", reason: "keep going" })
   })
 
-  test("the tick is owner-admitted and host-only; the in-process path starts and verifies", () => {
+  test("the tick is admitted by cleo goal start and host-only; the in-process path starts and verifies", () => {
     expect(OPENCODE_ADAPTER.admission().kind).toBe("in-process")
     expect(OPENCODE_ADAPTER.verification.kind).toBe("verifier-child")
     const owner = tick.admission()
-    expect(owner.kind).toBe("owner-only")
-    if (owner.kind !== "owner-only") throw new Error("unreachable")
+    expect(owner.kind).toBe("cleo-start")
+    if (owner.kind !== "cleo-start") throw new Error("unreachable")
     expect(owner.reason).toContain("CLEO starts the goal")
     expect(tick.verification.kind).toBe("host-only")
   })

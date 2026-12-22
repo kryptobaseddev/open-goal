@@ -52,7 +52,7 @@ Pin a version. A git tag still works as a spec: `github:kryptobaseddev/open-goal
 | `cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]` | adds this plugin to `.opencode/opencode.json`; replies `{schemaVersion, action: installed\|already-present\|updated\|dry-run, file, spec, plugins}`; exit 1 `{schemaVersion, error}`, exit 2 usage |
 | `cleo-goal tick` | the Stop-hook tick CLEO's dispatcher runs: harness Stop JSON on stdin, JSON only on stdout |
 | `cleo-goal claim --summary <text> [--evidence C1=<note> ...]` | records a claim from a harness with no OCG tools |
-| `cleo-goal start <slug> --session <id> [--actor <cleo session>] [--agent <name>] [--json]` | starts a validated goal through the runtime. With `--json`, stdout is exactly one object: `{"ok":true,"runId","slug","harness","lock"}`, or `{"ok":false,"code","reason"}` with a non-zero exit (codes below); warnings go to stderr only |
+| `cleo-goal start <slug> --session <id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--json]` | starts a validated goal through the runtime. The four provenance flags (CLEO decision D001: who started it, for whom, under which delegation, from where) are optional, any order, each a single line of at most 200 characters, else `E_USAGE`; they are recorded verbatim as `provenance` on the run and its `start` ledger line. With `--json`, stdout is exactly one object: `{"ok":true,"runId","slug","harness","lock"}` (plus `"provenance"` when given), or `{"ok":false,"code","reason"}` with a non-zero exit (codes below); warnings go to stderr only |
 | `cleo-goal status --json <slug>` | one goal, read-only, in the stable `open-goal.status/v1` schema below; works for a live, finished (archived included) or missing goal |
 
 The goal/v1 contract comes from the optional peer `@cleocode/core` when it is installed, else from the bundled copy, except on the hot paths: `tick` and `status` (with or without `--json` and a slug) always use the bundled copy and never import `@cleocode/core`, which keeps about 60 ms off each cold run (owner decision D002). `start`, `goal_status`, amendments and the in-process engine still prefer core.
@@ -61,7 +61,7 @@ The goal/v1 contract comes from the optional peer `@cleocode/core` when it is in
 
 | Code | Exit | Meaning |
 |---|---|---|
-| `E_USAGE` | 2 | the slug or `--session` is missing |
+| `E_USAGE` | 2 | the slug or `--session` is missing, or a provenance flag is missing its value, repeated, or not a short single-line string |
 | `E_SLUG` | 1 | the slug is not a goal id (lower-case letters, digits and dashes) |
 | `E_SESSION_BUSY` | 1 | the session already owns a live goal |
 | `E_GOAL_LIVE` | 1 | the goal already has a live run in another session |
@@ -78,7 +78,7 @@ The goal/v1 contract comes from the optional peer `@cleocode/core` when it is in
 | `E_STATUS` | 1 | `status --json <slug>` only: the slug is not a goal id (a flag such as `-bad` included) |
 | `E_STATE_CORRUPT` | 1 | `status --json <slug>` only: the run.json is there but is not a readable run (invalid JSON, repeated keys, not version 1); never reported as missing |
 
-`status --json <slug>` (`open-goal.status/v1`) always carries every key; a field that does not apply is `null`:
+`status --json <slug>` (`open-goal.status/v1`) always carries every key below; a field that does not apply is `null`. One additive, optional key: `provenance` (`{actor?, onBehalfOf?, delegation?, source?}`, T277) is present only when the run's start recorded one:
 
 ```json
 {"schema":"open-goal.status/v1","slug":"g","state":"live","status":"running","runId":"…","lock":"…","harness":"claude","turn":2,

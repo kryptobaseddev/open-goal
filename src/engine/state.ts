@@ -61,6 +61,14 @@ export type Handoff = { fromSessionID: string; toSessionID: string; agent?: stri
  */
 export type TranscriptCursor = { path: string; ino: number; offset: number; anchor?: string; toolCalls: number; ownerMessages: number; progressCall: boolean }
 
+/**
+ * T277 (CLEO decision D001): who started the run, on whose behalf, under which
+ * delegation, and from where, exactly as the starting surface gave them. A lead
+ * or an orchestrator starts a goal with no human step, so the start says who
+ * did it. Recorded, not enforced. Every key is optional.
+ */
+export type StartProvenance = { actor?: string; onBehalfOf?: string; delegation?: string; source?: string }
+
 export type RunState = {
   version: 1
   slug: string
@@ -143,6 +151,8 @@ export type RunState = {
   parentSessionID?: string
   /** T207: sessions this run was attached away from; they stay its workers. */
   workers?: string[]
+  /** T277: the start's provenance. Optional and additive: a run started without it has none. */
+  provenance?: StartProvenance
   /** v0.8.0: peer availability announcements and the candidates they produced. */
   peer?: {
     lastAt?: number

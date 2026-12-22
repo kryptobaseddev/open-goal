@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { goalState, GoalStateError, GOAL_STATE_SCHEMA } from "../../src/cli/goal-state"
-import { START_JSON_CODES, startRefusal, startSuccess } from "../../src/cli/start-json"
+import { parseProvenance, PROVENANCE_MAX, START_JSON_CODES, startRefusal, startSuccess } from "../../src/cli/start-json"
 import { adapterFor } from "../../src/engine/harness"
 import { admitStart, commitStart, type StartPorts, type StartRefusalCode } from "../../src/engine/start"
 import { initialRun, type RunState } from "../../src/engine/state"
@@ -276,5 +276,62 @@ describe("ocg status --json <slug>: open-goal.status/v1, read-only (T266)", () =
     expect(codeFor()).toBe("E_STATE_CORRUPT")
     writeFileSync(join(p.store.dir("g"), "run.json"), '{"version":2}')
     expect(codeFor()).toBe("E_STATE_CORRUPT")
+  })
+})
+
+// T277 (CLEO decision D001): a start says who made it, for whom, under which
+// delegation and from where, verbatim, on the run, its start line, the --json
+// success line and status --json.
+const PROV = { actor: "open-goal-lead", onBehalfOf: "owner", delegation: "D001", source: "cleo goal start" }
+const PROV_ARGS = ["--source", PROV.source, "g", "--delegation", PROV.delegation, "--session", "ses_worker", "--on-behalf-of", PROV.onBehalfOf, "--json", "--actor", PROV.actor]
+
+describe("start provenance (T277)", () => {
+  test("the four flags parse in any order among the others, verbatim; none gives no provenance", () => {
+    expect(parseProvenance(PROV_ARGS)).toEqual({ ok: true, provenance: PROV })
+    expect(parseProvenance(["g", "--session", "s", "--json"])).toEqual({ ok: true })
+    expect(parseProvenance(["--actor", "a b -c"])).toEqual({ ok: true, provenance: { actor: "a b -c" } })
+    expect(parseProvenance(["--source", "x".repeat(PROVENANCE_MAX)]).ok).toBe(true)
+  })
+
+  test("each refusal: a missing value, a flag for a value, a repeat, empty, too long, more than one line, a control character", () => {
+    const refused = (args: string[], says: string) => expect(parseProvenance(args)).toEqual({ ok: false, reason: expect.stringContaining(says) })
+    refused(["--actor"], "--actor needs a value")
+    refused(["--on-behalf-of", "--json"], "--on-behalf-of needs a value")
+    refused(["--delegation", "a", "--delegation", "b"], "--delegation is given more than once")
+    refused(["--source", ""], "--source must be a single line")
+    refused(["--source", "   "], "--source must be a single line")
+    refused(["--actor", "x".repeat(PROVENANCE_MAX + 1)], "--actor must be a single line")
+    refused(["--actor", "a\nb"], "--actor must be a single line")
+    refused(["--delegation", "a\tb"], "--delegation must be a single line")
+    refused(["--source", "a\u0000"], "--source must be a single line")
+  })
+
+  test("commitStart records it on the run and on the start line; the --json success line echoes it last", async () => {
+    const p = project()
+    const admitted = await ask(p.ports())
+    if (!admitted.ok) throw new Error("not admitted")
+    expect(commitStart(p.ports(), admitted, { sessionID: "ses_worker", source: "command", provenance: PROV }).ok).toBe(true)
+    expect(p.store.readRun("g")!.provenance).toEqual(PROV)
+    const start = p.store.recent("g", 100).find((e) => e.type === "start")!
+    expect(start.provenance).toEqual(PROV)
+    expect(Object.keys(startSuccess("g", "run_1", "claude", "abc", PROV))).toEqual(["ok", "runId", "slug", "harness", "lock", "provenance"])
+    expect(startSuccess("g", "run_1", "claude", "abc", PROV).provenance).toEqual(PROV)
+  })
+
+  test("status --json carries it as an additive key, and a start without it records and shows none", async () => {
+    const p = project()
+    const admitted = await ask(p.ports())
+    if (!admitted.ok) throw new Error("not admitted")
+    expect(commitStart(p.ports(), admitted, { sessionID: "ses_worker", source: "command", provenance: { actor: "lead" } }).ok).toBe(true)
+    const state = goalState(p.store, "g")
+    expect(Object.keys(state)).toEqual([...KEYS, "provenance"])
+    expect(state.provenance).toEqual({ actor: "lead" })
+    const q = project()
+    const plain = await ask(q.ports())
+    if (!plain.ok) throw new Error("not admitted")
+    expect(commitStart(q.ports(), plain, { sessionID: "ses_worker", source: "command" }).ok).toBe(true)
+    expect(q.store.readRun("g")!.provenance).toBeUndefined()
+    expect(q.store.recent("g", 100).find((e) => e.type === "start")!.provenance).toBeUndefined()
+    expect(Object.keys(goalState(q.store, "g"))).toEqual(KEYS)
   })
 })

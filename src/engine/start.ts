@@ -34,7 +34,7 @@ import { kickoffTriage, triageRefusal } from "./kickoff-admission"
 import type { LaunchRequest } from "./launches"
 import { projectInventory } from "./inventory"
 import { loadContract, type ContractCache } from "./locked-contract"
-import { initialRun, isTerminal, setStatus, type RunState } from "./state"
+import { initialRun, isTerminal, setStatus, type RunState, type StartProvenance } from "./state"
 import type { LedgerInput, Store } from "./store"
 
 /**
@@ -72,6 +72,8 @@ export type StartRequest = {
   source: StartSurface
   adapter: Pick<HarnessAdapter, "capabilities" | "identity">
   actor?: StartActor
+  /** T277: who started it, for whom, under which delegation, from where; recorded on the run and its start line. */
+  provenance?: StartProvenance
   /** The lock a launch review showed the owner; a contract changed since then refuses the start. */
   expectedLock?: string
   /** The owner's explicit acknowledgement that a live predecessor is superseded. */
@@ -319,12 +321,13 @@ export type StartCommit = { ok: true } | { ok: false; code: Extract<StartRefusal
  * start. A refused write refuses the start outright, before any event is
  * journaled: a start is never reported, or recorded, that did not happen.
  */
-export function commitStart(ports: StartPorts, admitted: StartAdmitted, request: Pick<StartRequest, "sessionID" | "source" | "actor">, extra: StartCommitExtra = {}): StartCommit {
+export function commitStart(ports: StartPorts, admitted: StartAdmitted, request: Pick<StartRequest, "sessionID" | "source" | "actor" | "provenance">, extra: StartCommitExtra = {}): StartCommit {
   const { state, lock, text, rehearsal } = admitted
   const { store } = ports
   // The store is read again here, not trusted from admission: another start
   // may have landed in between.
   const existing = store.readRun(state.slug)
+  if (request.provenance) state.provenance = request.provenance
   if (existing && !isTerminal(existing.status))
     return { ok: false, code: "E_GOAL_LIVE", reason: `Refused: goal "${state.slug}" is already ${existing.status} in another session (${existing.sessionID}); no new run was started and that run is unchanged.` }
   // The row is written before anything that announces it (T233).
@@ -350,6 +353,7 @@ export function commitStart(ports: StartPorts, admitted: StartAdmitted, request:
     ...(state.harness ? { harness: state.harness } : {}),
     ...(request.actor?.sessionID ? { actorSessionID: request.actor.sessionID } : {}),
     ...(request.actor?.agent ? { agent: request.actor.agent } : {}),
+    ...(state.provenance ? { provenance: state.provenance } : {}),
     authority: "guardrail",
     // T276: which contract provider wrote the lock, so a later lock skew is traceable.
     contractProvider: contractProvider(),

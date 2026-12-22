@@ -275,7 +275,7 @@ export class GoalApp {
 
   async start() {
     // The engine exists only where a harness admits goals in-process. The tick
-    // adapter declares `owner-only`, so it can never be handed to this class by
+    // adapter declares `cleo-start`, so it can never be handed to this class by
     // accident and silently run half an engine.
     const admission = this.adapter.admission()
     if (admission.kind !== "in-process") throw new Error(`${this.adapter.name} cannot admit a goal into the in-process engine: ${admission.reason}`)
