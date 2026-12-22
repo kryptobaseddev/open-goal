@@ -11390,6 +11390,25 @@ function startRefusal(code, reason) {
 import { existsSync as existsSync12, readFileSync as readFileSync12 } from "node:fs";
 import { join as join14 } from "node:path";
 var GOAL_STATE_SCHEMA = "open-goal.status/v1";
+
+class GoalStateError extends Error {
+  code;
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+function readTier(store, slug, archived) {
+  const options = archived ? { archived: true } : {};
+  const raw = store.readRunRaw(slug, options);
+  if (!raw)
+    return;
+  const run = store.readRun(slug, options);
+  if (run)
+    return run;
+  const where = archived ? "archived run.json" : "run.json";
+  throw new GoalStateError("E_STATE_CORRUPT", raw.duplicates.length ? `the ${where} for "${slug}" repeats keys (${raw.duplicates.join(", ")}); it is not read as a run` : `the ${where} for "${slug}" is not a readable version-1 run record`);
+}
 function ledgerOf(dir) {
   const path = join14(dir, "ledger.jsonl");
   if (!existsSync12(path))
@@ -11417,9 +11436,9 @@ function holdsOf(run, finished) {
 }
 function goalState(store, slug) {
   if (!SLUG_SHAPE.test(slug))
-    throw new Error(`"${slug}" is not a goal id. Use lower-case letters, digits and dashes, starting with a letter or a digit.`);
-  const active = store.readRun(slug);
-  const archived = active ? undefined : store.readRun(slug, { archived: true });
+    throw new GoalStateError("E_STATUS", `"${slug}" is not a goal id. Use lower-case letters, digits and dashes, starting with a letter or a digit.`);
+  const active = readTier(store, slug, false);
+  const archived = active ? undefined : readTier(store, slug, true);
   const run = active ?? archived;
   if (!run) {
     const draft = store.readContract(slug) !== undefined;
@@ -11536,7 +11555,7 @@ if (sub === "status") {
     try {
       state = goalState(store, statusSlug);
     } catch (error) {
-      answer({ ok: false, code: "E_STATUS", reason: why2(error) }, 1);
+      answer({ ok: false, code: error instanceof GoalStateError ? error.code : "E_INTERNAL", reason: why2(error) }, 1);
     }
     answer(state, 0);
   }

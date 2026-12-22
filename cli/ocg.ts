@@ -43,7 +43,7 @@ import { loadContractProvider } from "../src/contract/provider"
 import { tickAdapter } from "../src/engine/harness"
 import { admitStart, commitStart, type StartPorts } from "../src/engine/start"
 import { startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
-import { goalState } from "../src/cli/goal-state"
+import { goalState, GoalStateError } from "../src/cli/goal-state"
 
 const argv = process.argv.slice(2)
 const sub = argv[0]
@@ -142,7 +142,8 @@ if (sub === "status") {
     try {
       state = goalState(store, statusSlug)
     } catch (error) {
-      answer({ ok: false, code: "E_STATUS", reason: why(error) }, 1)
+      // a bad slug or a corrupt run record by its own code; anything else (I/O, the ledger) is E_INTERNAL
+      answer({ ok: false, code: error instanceof GoalStateError ? error.code : "E_INTERNAL", reason: why(error) }, 1)
     }
     answer(state, 0)
   }

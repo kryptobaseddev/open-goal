@@ -11,6 +11,29 @@ import { join } from "node:path"
 
 export const GOAL_STATE_SCHEMA = "open-goal.status/v1"
 
+/**
+ * A status read that has no honest answer. E_STATUS: the slug is not a goal id.
+ * E_STATE_CORRUPT: a run.json exists but is not a readable run (invalid JSON,
+ * duplicated keys, not version 1), so it is never reported as missing. Any
+ * other failure (an I/O error on the run or its ledger) is the bin's E_INTERNAL.
+ */
+export class GoalStateError extends Error {
+  constructor(readonly code: "E_STATUS" | "E_STATE_CORRUPT", message: string) {
+    super(message)
+  }
+}
+
+/** The run in one tier, or undefined when there is none; a run.json that is there but unreadable throws. */
+function readTier(store: Store, slug: string, archived: boolean): RunState | undefined {
+  const options = archived ? { archived: true } : {}
+  const raw = store.readRunRaw(slug, options)
+  if (!raw) return undefined
+  const run = store.readRun(slug, options)
+  if (run) return run
+  const where = archived ? "archived run.json" : "run.json"
+  throw new GoalStateError("E_STATE_CORRUPT", raw.duplicates.length ? `the ${where} for "${slug}" repeats keys (${raw.duplicates.join(", ")}); it is not read as a run` : `the ${where} for "${slug}" is not a readable version-1 run record`)
+}
+
 /** What holds the run from moving on its own: a blocker, a wait, or a pending continuation. */
 export type GoalHold =
   | { kind: "blocker"; reason: string; count: number; needs: string | null }
@@ -64,9 +87,9 @@ function holdsOf(run: RunState, finished: boolean): GoalHold[] {
  * never be one, so it is refused before the store is touched.
  */
 export function goalState(store: Store, slug: string): GoalStateJson {
-  if (!SLUG_SHAPE.test(slug)) throw new Error(`"${slug}" is not a goal id. Use lower-case letters, digits and dashes, starting with a letter or a digit.`)
-  const active = store.readRun(slug)
-  const archived = active ? undefined : store.readRun(slug, { archived: true })
+  if (!SLUG_SHAPE.test(slug)) throw new GoalStateError("E_STATUS", `"${slug}" is not a goal id. Use lower-case letters, digits and dashes, starting with a letter or a digit.`)
+  const active = readTier(store, slug, false)
+  const archived = active ? undefined : readTier(store, slug, true)
   const run = active ?? archived
   if (!run) {
     const draft = store.readContract(slug) !== undefined

@@ -74,6 +74,7 @@ Pin a version. A git tag still works as a spec: `github:kryptobaseddev/open-goal
 | `E_WRITE_REFUSED` | 1 | the run record on disk is a newer generation; nothing was started |
 | `E_INTERNAL` | 1 | the bin failed unexpectedly (an unresolvable `.cleo/goal-store.json`, an uncaught error); `reason` says how |
 | `E_STATUS` | 1 | `status --json <slug>` only: the slug is not a goal id (a flag such as `-bad` included) |
+| `E_STATE_CORRUPT` | 1 | `status --json <slug>` only: the run.json is there but is not a readable run (invalid JSON, repeated keys, not version 1); never reported as missing |
 
 `status --json <slug>` (`open-goal.status/v1`) always carries every key; a field that does not apply is `null`:
 
@@ -82,7 +83,7 @@ Pin a version. A git tag still works as a spec: `github:kryptobaseddev/open-goal
  "lastTick":{"at":1766400000000,"turn":1},"holds":[{"kind":"blocker","reason":"…","count":2,"needs":null}],"updatedAt":1766400000000}
 ```
 
-`state` is `live` (a run that is not finished), `finished` (a terminal run, in the store or archived) or `missing` (no run; `status` is then `"draft"` when a `goal.yaml` exists, else `null`). `lastTick` is the newest Stop tick of this run. `holds` lists what keeps a live run from moving on its own: `{kind:"blocker",reason,count,needs}`, `{kind:"wait",reason,until}`, `{kind:"pending",reason,since}` (`reason` is the pending continuation). A slug that is not a goal id answers `{"ok":false,"code":"E_STATUS","reason"}` with exit 1.
+`state` is `live` (a run that is not finished), `finished` (a terminal run, in the store or archived) or `missing` (no run; `status` is then `"draft"` when a `goal.yaml` exists, else `null`). `lastTick` is the newest Stop tick of this run. `holds` lists what keeps a live run from moving on its own: `{kind:"blocker",reason,count,needs}`, `{kind:"wait",reason,until}`, `{kind:"pending",reason,since}` (`reason` is the pending continuation). A slug that is not a goal id answers `{"ok":false,"code":"E_STATUS","reason"}` with exit 1, a corrupt run record `E_STATE_CORRUPT`, and an I/O failure on the run or its ledger `E_INTERNAL`.
 
 ## Quick start
 

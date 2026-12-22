@@ -144,4 +144,19 @@ describe.skipIf(!Bun.which("node"))("node dist/cli.js start --json (T266)", () =
     expect(one(stdout)).toMatchObject({ ok: false, code: "E_INTERRUPTED" })
     expect(existsSync(p.runFile)).toBe(false)
   }, 30000)
+
+  test("status: a corrupt run.json is E_STATE_CORRUPT, an unreadable ledger is E_INTERNAL, each exit 1", async () => {
+    const p = project("broken", GOAL("broken"))
+    expect((await bin(p.root, ["start", "broken", "--session", "ses_worker", "--json"], { CLEO_HOOK_PROVIDER: "claude-code" })).code).toBe(0)
+    const ledger = join(p.root, ".opencode", "goals", "broken", "ledger.jsonl")
+    rmSync(ledger)
+    mkdirSync(ledger) // reading it fails with EISDIR: an I/O failure, not a bad slug
+    const io = await bin(p.root, ["status", "--json", "broken"])
+    expect(io.code).toBe(1)
+    expect(one(io.stdout)).toMatchObject({ ok: false, code: "E_INTERNAL" })
+    writeFileSync(p.runFile, "{ torn")
+    const corrupt = await bin(p.root, ["status", "--json", "broken"])
+    expect(corrupt.code).toBe(1)
+    expect(one(corrupt.stdout)).toMatchObject({ ok: false, code: "E_STATE_CORRUPT", reason: expect.stringContaining("run.json") })
+  }, 30000)
 })

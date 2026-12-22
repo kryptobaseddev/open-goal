@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { goalState, GOAL_STATE_SCHEMA } from "../../src/cli/goal-state"
+import { goalState, GoalStateError, GOAL_STATE_SCHEMA } from "../../src/cli/goal-state"
 import { START_JSON_CODES, startRefusal, startSuccess } from "../../src/cli/start-json"
 import { adapterFor } from "../../src/engine/harness"
 import { admitStart, commitStart, type StartPorts, type StartRefusalCode } from "../../src/engine/start"
@@ -261,7 +261,20 @@ describe("ocg status --json <slug>: open-goal.status/v1, read-only (T266)", () =
     expect(goalState(p.store, "g")).toMatchObject({ state: "finished", status: "running", lastTick: null, holds: [] })
   })
 
-  test("a slug that is a path is refused before the store is touched", () => {
-    expect(() => goalState(project().store, "../outside")).toThrow("is not a goal id")
+  test("a slug that is a path is refused before the store is touched, as E_STATUS", () => {
+    const thrown = (() => { try { goalState(project().store, "../outside") } catch (e) { return e } })()
+    expect(thrown).toBeInstanceOf(GoalStateError)
+    expect(thrown).toMatchObject({ code: "E_STATUS", message: expect.stringContaining("is not a goal id") })
+  })
+
+  test("a run.json that is there but unreadable is E_STATE_CORRUPT, never missing or draft", () => {
+    const p = project()
+    const codeFor = () => { try { goalState(p.store, "g"); return "answered" } catch (e) { return e instanceof GoalStateError ? e.code : "other" } }
+    writeFileSync(join(p.store.dir("g"), "run.json"), "{ torn")
+    expect(codeFor()).toBe("E_STATE_CORRUPT")
+    writeFileSync(join(p.store.dir("g"), "run.json"), '{"version":1,"slug":"g","slug":"h"}')
+    expect(codeFor()).toBe("E_STATE_CORRUPT")
+    writeFileSync(join(p.store.dir("g"), "run.json"), '{"version":2}')
+    expect(codeFor()).toBe("E_STATE_CORRUPT")
   })
 })
