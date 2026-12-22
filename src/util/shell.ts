@@ -251,9 +251,10 @@ export type KillTreePorts = {
  * whose start time or group changed (someone else killed it, and its pid was
  * reused), is not killed. The group is compared only once it was seen
  * after the SIGSTOP landed: before that, a process may still have left it
- * (setsid) between the read and the stop. When that read fails, nothing but the shell is
- * killed, and that is said: a process left stopped is better than an
- * unrelated one killed.
+ * (setsid) between the read and the stop. When that read fails, the frozen
+ * set is resumed (SIGCONT, harmless even to a reused pid), only the shell is
+ * killed, and that is said: a survivor is better than an unrelated process
+ * killed, and better than one stopped for good.
  *
  * The freeze has a budget. Each pass's table read gets what is left of it,
  * less a reserve for the read before the kill, and when it runs out, or a
@@ -308,7 +309,11 @@ export function killTree(child: Pick<ChildProcess, "pid" | "exitCode" | "signalC
     }
   } finally {
     const now = frozen.size ? read(Math.max(1, started + FREEZE_BUDGET_MS - Date.now())) : undefined
-    if (frozen.size && !now) console.error(`runShell: the process table could not be read again before the kill; ${frozen.size} stopped process(es) the command started are left stopped rather than risk killing a reused pid`)
+    if (frozen.size && !now) {
+      // Unverified, so not killed; but never left stopped for good. SIGCONT is harmless even to a reused pid.
+      for (const pid of frozen.keys()) signal(pid, "SIGCONT")
+      console.error(`runShell: the process table could not be read again before the kill; ${frozen.size} process(es) the command started were resumed (SIGCONT), not killed, rather than risk killing a reused pid; only the shell is killed`)
+    }
     // The same process: same start time, and the same group once its group was seen settled.
     const same = (pid: number, { row, settled }: { row: ProcessRow; settled: boolean }) => {
       const at = now?.get(pid)

@@ -10091,8 +10091,11 @@ function killTree(child, ports = {}) {
     }
   } finally {
     const now = frozen.size ? read(Math.max(1, started + FREEZE_BUDGET_MS - Date.now())) : undefined;
-    if (frozen.size && !now)
-      console.error(`runShell: the process table could not be read again before the kill; ${frozen.size} stopped process(es) the command started are left stopped rather than risk killing a reused pid`);
+    if (frozen.size && !now) {
+      for (const pid of frozen.keys())
+        signal(pid, "SIGCONT");
+      console.error(`runShell: the process table could not be read again before the kill; ${frozen.size} process(es) the command started were resumed (SIGCONT), not killed, rather than risk killing a reused pid; only the shell is killed`);
+    }
     const same = (pid, { row, settled }) => {
       const at = now?.get(pid);
       return at !== undefined && at.start === row.start && (!settled || at.pgid === row.pgid);

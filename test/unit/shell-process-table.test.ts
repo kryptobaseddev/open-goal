@@ -120,7 +120,7 @@ describe("the process table: ps, then /proc, then an honest warning", () => {
     expect(kills).toEqual(["SIGKILL 102", "SIGKILL 100"])
   })
 
-  test("killTree kills nothing but the shell when the table cannot be read again before the kill", () => {
+  test("killTree resumes what it froze and kills only the shell when the table cannot be read again before the kill", () => {
     const self = 50
     const table = new Map([
       [1, { ppid: 0, pgid: 1, start: "boot" }],
@@ -130,14 +130,18 @@ describe("the process table: ps, then /proc, then an honest warning", () => {
     ])
     let reads = 0
     const sent: string[] = []
+    const said: string[] = []
     const original = console.error
-    console.error = () => {}
+    console.error = (line: string) => void said.push(line)
     try {
       killTree({ pid: 100, exitCode: null, signalCode: null }, { self, read: () => (reads++ < 2 ? table : undefined), send: (pid, how) => void sent.push(`${how} ${pid}`) })
     } finally {
       console.error = original
     }
+    // never left stopped for good: what was frozen is resumed, and only the shell is killed
+    expect(sent.filter((line) => line.startsWith("SIGCONT"))).toEqual(["SIGCONT 101"])
     expect(sent.filter((line) => line.startsWith("SIGKILL"))).toEqual(["SIGKILL 100"])
+    expect(said.some((line) => line.includes("resumed (SIGCONT), not killed"))).toBe(true)
   })
 
   // T253: "no process table could be read" said nothing of which source failed,
