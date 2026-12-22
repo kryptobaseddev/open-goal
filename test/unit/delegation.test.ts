@@ -3,7 +3,7 @@ import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
 import { renderSystemBlock } from "../../src/contract/render"
 import { classifyChange } from "../../src/engine/policy"
-import { delegationDecision, judgeCommit, reviewedDecision, type CommitFacts, type GithubProof } from "../../src/engine/delegation"
+import { delegationDecision, judgeCommit, repoPath, reviewedDecision, type CommitFacts, type GithubProof } from "../../src/engine/delegation"
 
 // T197 — audited delegation of named owner act classes (contract
 // autonomy.delegate) to a non-worker lead, never a worker. A delegated bless
@@ -50,6 +50,15 @@ describe("judgeCommit (T197)", () => {
     expect(judgeCommit(commit("c1", { github: verified }))).toMatchObject({ verdict: "outside", pr: 7, why: expect.stringContaining("reviewer") })
     expect(judgeCommit(commit("c2", { github: { verified: false, why: "unknown: gh could not list" } }))).toMatchObject({ verdict: "unattested", why: "unknown: gh could not list" })
     expect(judgeCommit(commit("c3")).verdict).toBe("unattested")
+  })
+})
+
+describe("repoPath (round 5, LOW)", () => {
+  test("normalizes the bless path; refuses absolute and parent paths", () => {
+    expect(repoPath("dir/./oracle.txt")).toBe("dir/oracle.txt")
+    expect(repoPath("./oracle.txt")).toBe("oracle.txt")
+    expect(repoPath("a//b/../oracle.txt")).toBe("a/oracle.txt")
+    for (const bad of ["", "/etc/passwd", "../x", "a/../../x", ".", "..", "a\\b"]) expect(repoPath(bad)).toBeUndefined()
   })
 })
 

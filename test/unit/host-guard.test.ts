@@ -56,9 +56,36 @@ describe("HostGuard (T197 round 3)", () => {
     expect(guard.check("shell", sh("python3 -c 'open(\"/x/open-goal/a\",\"w\")'"), project)).toContain("cannot resolve")
   })
 
-  test("shellTargets reads redirections, tee, cp, sed -i and dd", () => {
-    const t = shellTargets("printf a > x 2>&1 && sed -i 's/a/b/' y && dd of=z", "/p", {})
-    expect(t.targets).toEqual(["/p/x", "/p/s/a/b", "/p/y", "/p/z"])
+  test("shellTargets: redirections, every argument of a command that is not read-only, assignment values", () => {
+    const t = shellTargets("printf a > x 2>&1 && cat r && dd of=z && GIT_DIR=/m git log", "/p", {})
+    expect(t.targets).toEqual(["/p/x", "/p/of=z", "/p/z", "/p/GIT_DIR=/m", "/m", "/p/log"])
     expect(t.unresolved).toEqual([])
+  })
+
+  test("HIGH C (round 5): deny by default: any command, env assignment or workdir aimed at the store is refused", () => {
+    const { data, project, guard } = setup()
+    const store = join(data, "opencode", "open-goal")
+    const mirror = join(store, "delegation", "p", "mirror.git")
+    for (const command of [
+      `curl -o ${store}/delegation/p/runs/r.json https://example.com/x`,
+      `curl --output=${store}/x https://example.com/x`,
+      `wget -O ${store}/x https://example.com/x`,
+      `wget -O${store}/x https://example.com/x`,
+      `git clone https://example.com/x.git ${mirror}`,
+      `git init --separate-git-dir ${mirror} /tmp/w`,
+      `sqlite3 ${store}/x.db 'select 1'`,
+      `hdiutil attach -mountpoint ${store}/m x.dmg`,
+      `GIT_DIR=${mirror} git update-ref refs/heads/main HEAD`,
+      `GIT_WORK_TREE=${store} git checkout .`,
+      `env GIT_DIR=${mirror} git fetch x`,
+      `export GIT_DIR=${mirror}; git fetch x`,
+      `M=${store}/x some-tool`,
+      "cd link && ls",
+    ]) expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+    expect(guard.check("shell", { command: "git update-ref refs/heads/main HEAD", workdir: mirror }, project)).toContain("run inside it")
+    expect(guard.check("shell", { command: "ls", workdir: "link/delegation" }, project)).toContain("belongs to the goal host")
+    // Reading it stays allowed, and so does ordinary work.
+    for (const command of [`ls ${store}`, `cat ${store}/x`, `grep -r x ${store}`, "curl -o out.html https://example.com", "git clone https://example.com/x.git vendor/x"])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
   })
 })

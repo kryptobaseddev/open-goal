@@ -63,9 +63,9 @@ import { ascendingId, runId as newRunId } from "../util/ids"
 import { blobAt, changedSince, commitObjects, filesBetween, fingerprint, gitDigest, headCommit, matchesAny, isAncestor, notAncestors, numstat, rangeCommits, remoteUrl, resolveCommit, topLevel, worktreeBlob } from "../util/git"
 import { AttributionStore, opencodeDataDir, type AttributionRecord } from "./attribution-store"
 import { HostGuard } from "./host-guard"
-import { githubProofs, type ReviewLineage } from "./github-proof"
+import { githubProofs, proofTools, type ProofTools, type ReviewLineage } from "./github-proof"
 import { actRefusal, goalLineage, isParentAct, isSensitive, parentOf, standingOf, type ActFacts, type Standing } from "../engine/authority"
-import { delegationDecision, isDelegable, reviewedDecision, type CommitFacts } from "../engine/delegation"
+import { delegationDecision, isDelegable, repoPath, reviewedDecision, type CommitFacts } from "../engine/delegation"
 import { runHostCheck, verifyClaim, type VerifierVerdict } from "../verify/pipeline"
 import { compactTranscript, contractVerifierModel, exchangeEmpty, parseFallbackVerdicts, verdictsFromTranscript, verifierCause } from "../verify/verifier-transcript"
 import { demotionReason } from "../verify/evidence"
@@ -151,18 +151,19 @@ export class GoalApp {
   private nativeReviewForms = new Set<string>()
   /** T197: decision forms this process created natively (ctx.session.form). */
   private nativeDecisionForms = new Set<string>()
-  /** T197: turns in flight, with every ref tip of each delegating run's
-   *  execution root when the turn started, so the commits that appear during
-   *  it (on any ref) are attributed to its session. A turn that overlapped
-   *  another is tainted: its commits stay unattributed. Lost on reload, which
-   *  only ever leaves commits unattributed (refused). */
-  /** T197: turns in flight: the commit objects that existed when each began, per root. */
+  /** T197 (audit only): turns in flight, with the commit objects that existed
+   *  in each delegating run's execution root when the turn began, so the
+   *  commits created during it are journaled as its session's. A turn that
+   *  overlapped another is tainted: its commits stay unattributed. Lost on
+   *  reload. No act is ever granted on this record. */
   private openTurns = new Map<string, { objects: Map<string, Set<string>>; tainted: boolean }>()
   /** T197: the host-owned record store (start commit, pinned remote, audit
    *  attribution, mirror), outside the worktree, and the guard over it: both
    *  pinned at start from the host process's own environment. */
   private readonly attr: AttributionStore
   private readonly hostGuard: HostGuard
+  /** T197 round 5: the GitHub proof's binaries, environment and gh config, pinned at start. */
+  private readonly proofTools: ProofTools
   private legacyLaunchForms = new Map<string, { sessionID: string; slug: string; lock: string; fieldKey: string; value: string; label: string }>()
   /** T066: the session's offered-but-unanswered decision, for resolution pairing. */
   private pendingDecisions = new Map<string, { id: string; kind: string; slug: string; at: number; message: EngineMessage }>()
@@ -206,6 +207,7 @@ export class GoalApp {
     this.root = ctx.location.directory
     this.rootReal = canonical(this.root)
     this.attr = new AttributionStore(this.root, opencodeDataDir(process.env))
+    this.proofTools = proofTools(process.env, this.root, join(this.attr.home, "proof-home"))
     this.hostGuard = new HostGuard(this.attr.home, { HOME: process.env.HOME, XDG_DATA_HOME: process.env.XDG_DATA_HOME })
     this.store = new Store(this.root)
     // T185: owner-state sidecars resolve through the same store the project's
@@ -2403,7 +2405,7 @@ export class GoalApp {
   /** T197/T216: attach the GitHub proof to every protected-path commit in range. */
   private async withGithubProof(state: RunState, contract: Contract, record: AttributionRecord | undefined, commits: CommitFacts[]): Promise<CommitFacts[]> {
     if (!commits.length) return commits
-    const proofs = await githubProofs({ root: this.executionRoot(contract), mirror: this.attr.mirror, remote: record?.remote, shas: commits.map((c) => c.sha), lineage: this.reviewLineage(state, contract, record, commits) })
+    const proofs = await githubProofs({ root: this.executionRoot(contract), mirror: this.attr.mirror, remote: record?.remote, commits: commits.map((c) => ({ sha: c.sha, paths: c.paths ?? [] })), lineage: this.reviewLineage(state, contract, record, commits), tools: this.proofTools })
     return commits.map((c) => proofs.has(c.sha) ? { ...c, github: proofs.get(c.sha)! } : c)
   }
 
@@ -2416,17 +2418,19 @@ export class GoalApp {
     const root = this.executionRoot(contract)
     const from = state.base.commit
     const [first = "", second] = (arg ?? "").trim().split(/\s+/)
-    const path = action === "bless" ? first.replace(/^\.\//, "") : undefined
+    const path = action === "bless" ? repoPath(first) : undefined
     const to = resolveCommit(root, (action === "bless" ? second : first) || "HEAD")
     const ends = { ...(from ? { from } : {}), ...(to ? { to } : {}) }
+    if (action === "bless" && !path) return { known: false, why: "the bless path is not a repository-relative path", ...ends, commits: [] }
     if (!from) return { known: false, why: "the run has no baseline", ...ends, commits: [] }
     if (!to) return { known: false, why: "the target is not a commit", ...ends, commits: [] }
     const descends = isAncestor(root, from, to)
     if (descends !== true) return { known: false, why: descends === false ? `${to.slice(0, 12)} does not descend from the baseline ${from.slice(0, 12)}` : "git could not compare the target with the baseline", ...ends, commits: [] }
     const listed = rangeCommits(root, from, to)
     if (!listed) return { known: false, why: "git could not list the commits in the range", ...ends, commits: [] }
-    const commits = listed.filter((c) => path ? c.paths.includes(path) : c.paths.some((p) => matchesAny(p, contract.protect)))
-    return { known: true, ...ends, commits: commits.map((c) => ({ sha: c.sha, trailers: c.trailers })) }
+    const guarded = (p: string) => path ? p === path : matchesAny(p, contract.protect)
+    const commits = listed.filter((c) => c.paths.some(guarded))
+    return { known: true, ...ends, commits: commits.map((c) => ({ sha: c.sha, trailers: c.trailers, paths: c.paths.filter(guarded) })) }
   }
 
   /** T197: protected paths whose ONLY change since the baseline is committed
@@ -2689,9 +2693,11 @@ export class GoalApp {
       const unknownCriterion = (action === "approve" || action === "reject") && !contract?.criteria.some((c) => c.id === verdictId)
       // T197: the contract may delegate rebase and bless to a non-worker lead.
       // A delegated tool act from the parent, a lead above it, or a session
-      // outside the lineage runs when its protected range is outside the
-      // worker run, and is journaled with the delegation it used. The worker
-      // and its descendants are refused by actRefusal before delegation.
+      // outside the lineage runs when every protected-path commit in its range
+      // has the GitHub proof (merged on the pinned default branch through a PR
+      // reviewed from outside the lineage), and is journaled with the
+      // delegation it used. The worker and its descendants are refused by
+      // actRefusal before delegation.
       let delegation: Record<string, unknown> | undefined
       if (isSensitive(action) && !act.decided && !typed && !unknownCriterion) {
         const facts = standing === "unknown" ? undefined : this.actFacts(run, contract, action, arg, standing)
@@ -2838,8 +2844,9 @@ export class GoalApp {
           // again. goal.yaml, its lock and the protect list are not rewritten.
           if (!contract) return { ok: false, message: "contract unavailable" }
           const [rawPath = "", requested = "HEAD"] = (arg ?? "").trim().split(/\s+/)
-          const path = rawPath.replace(/^\.\//, "")
-          if (!path) return { ok: false, message: "Usage: /goal bless <protected path> [commit] — the commit defaults to HEAD." }
+          if (!rawPath) return { ok: false, message: "Usage: /goal bless <protected path> [commit] — the commit defaults to HEAD." }
+          const path = repoPath(rawPath)
+          if (!path) return { ok: false, message: `${rawPath.slice(0, 120)} is not a repository-relative path (no "..", no leading "/"). Nothing changed.` }
           if (!matchesAny(path, contract.protect))
             return { ok: false, message: `${path.slice(0, 120)} is not a protected path of ${state.slug} (protect: ${contract.protect.join(", ") || "none"}). Nothing changed.` }
           const root = this.executionRoot(contract)
@@ -3549,8 +3556,8 @@ export class GoalApp {
           // T075 exception: the ENGINE-initiated decision form (askDecisionForm's
           // prompt) is the owner's ask — the worker's own questions stay deferred.
           throw new Error("Goal mode defers questions to the owner during a run. Make the most reasonable reversible choice and note it as an assumption in goal_progress, or call goal_block if this truly needs the owner.")
-        // T197: the host's attribution record, hooks and mirror live outside the
-        // worktree; no tool call may write them.
+        // T037/T150: the goal folder and protected paths. (T197: the host's
+        // record and GitHub mirror live outside the worktree; HostGuard below.)
         const paths = targetPaths(event.tool, event.input, [this.store.roots.goalsRel, this.store.roots.legacy.goalsRel])
         for (const p of paths) {
           const rel = relative(this.root, resolve(this.root, p))
@@ -3648,7 +3655,7 @@ export class GoalApp {
     }
 
     const tools = [
-      tool("manage", "Request a supported lifecycle operation on the EXACT selected project goal. Use goal_inventory for target key/runId/lock/sessionID (it lists live goals by default; pass terminal:true to see terminal and archived goals, e.g. to archive or inspect one). A current, explicit owner resume/continue message can authorize one resume of that same session/run/lock; the host reads and consumes the original message, never worker-supplied consent. Otherwise a native owner decision is prepared. The goal's recorded PARENT session (the session that launched it fresh), or a lead above it, executes pause/resume/verify/abort/archive/rebase/bless/approve/reject directly, journaled as a parent-act: approve/reject apply only to kind:human criteria, and a bless (or a rebase whose range touches protected paths) is refused to every session in the goal's lineage, the parent included: only the owner's session or a lead outside the lineage accepts a protected change. A tool call from the goal's own worker, or any session spawned below it, is refused rebase/bless/approve/reject on that goal. When the contract's autonomy.delegate names rebase or bless, a non-worker lead (the parent, a lead above it, or a session outside the lineage) runs that act here, journaled with the delegation it used, only when no protected-path commit in its range was made by the goal's worker run. Cannot waive host or verifier checks.", { properties: { action: { type: "string", enum: ["pause", "resume", "verify", "attach", "abort", "archive", "rebase", "bless", "approve", "reject"] }, target: GoalRpc.methods.manage.input.properties.target, commit: { type: "string", maxLength: 200, description: "rebase only: the commit the run's baseline moves to (default HEAD)" }, arg: { type: "string", maxLength: 2000, description: "bless: '<protected path> [commit]'; approve/reject: '<C#> [reason]'" } }, required: ["action", "target"] }, async (args, context) => {
+      tool("manage", "Request a supported lifecycle operation on the EXACT selected project goal. Use goal_inventory for target key/runId/lock/sessionID (it lists live goals by default; pass terminal:true to see terminal and archived goals, e.g. to archive or inspect one). A current, explicit owner resume/continue message can authorize one resume of that same session/run/lock; the host reads and consumes the original message, never worker-supplied consent. Otherwise a native owner decision is prepared. The goal's recorded PARENT session (the session that launched it fresh), or a lead above it, executes pause/resume/verify/abort/archive/rebase/bless/approve/reject directly, journaled as a parent-act: approve/reject apply only to kind:human criteria, and a bless (or a rebase whose range touches protected paths) from a session in the goal's lineage, the parent included, runs only when every protected-path commit in its range merged on the run's pinned GitHub default branch through a PR with a met cleo review verdict, on the PR's GitHub head, from a session outside the lineage; otherwise only the owner's session or a lead outside the lineage accepts a protected change. A tool call from the goal's own worker, or any session spawned below it, is refused rebase/bless/approve/reject on that goal. When the contract's autonomy.delegate names rebase or bless, a non-worker lead (the parent, a lead above it, or a session outside the lineage) runs that act here, journaled with the delegation it used, under that same GitHub proof for every protected-path commit in its range. Cannot waive host or verifier checks.", { properties: { action: { type: "string", enum: ["pause", "resume", "verify", "attach", "abort", "archive", "rebase", "bless", "approve", "reject"] }, target: GoalRpc.methods.manage.input.properties.target, commit: { type: "string", maxLength: 200, description: "rebase only: the commit the run's baseline moves to (default HEAD)" }, arg: { type: "string", maxLength: 2000, description: "bless: '<protected path> [commit]'; approve/reject: '<C#> [reason]'" } }, required: ["action", "target"] }, async (args, context) => {
         // After reload this instance may have missed execution.started. A
         // model tool call proves the turn is still busy; resume must not
         // enqueue a competing kickoff alongside this owner-approved work.

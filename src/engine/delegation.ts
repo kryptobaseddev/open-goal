@@ -9,15 +9,20 @@
 //   - a delegated act over a protected path needs every protected-path commit
 //     in its range proven outside the goal's lineage.
 //
-// What proves it (owner decisions, T197 review rounds 2 and 4): only GitHub,
+// What proves it (owner decisions, T197 review rounds 2, 4 and 5): only GitHub,
 // for a delegated bless AND a delegated rebase, and for T216's lineage bless
 // or rebase. Every protected-path commit in range is reachable from the
-// pinned remote's default branch, freshly fetched into a host-owned mirror,
-// AND arrived through a merged PR that carries a met cleo review verdict, on
-// every criterion of EVERY task it closes (Closes: lines; Refs: never counts),
-// from a session outside the goal's lineage, with gh and cleo pinned to that
-// repository (GH_REPO). A gh, network or cleo failure is unknown, and
-// refused. The owner keeps their own rebase and bless.
+// pinned remote's default branch, freshly fetched over https into a
+// host-owned mirror, AND arrived through a merged PR whose GitHub head the
+// reviewer signed: the commit is that head or below it, or carries exactly the
+// head's protected content (the merge or squash landing it); every criterion
+// of EVERY task the PR closes (Closes: lines; Refs: never counts) has a met
+// cleo review verdict on that head from a session outside the goal's lineage.
+// Every proof process runs with an environment the host builds (no GIT_*, no
+// system or global git config, an empty host-owned HOME, https only, no
+// fsmonitor or hooks; gh with the host's own config and an explicit repo). A
+// gh, network, git or cleo failure is unknown, and refused. The owner keeps
+// their own rebase and bless.
 //
 // The host's local commit attribution (src/server/attribution-store.ts) is
 // audit only: it journals which session's turn made which commits
@@ -25,19 +30,27 @@
 // of; it never grants an act.
 //
 // Residual limits (fail-open cases this cannot see, documented on purpose):
-//   1. a shell write whose target is computed at run time (a variable, a
-//      substitution, a loop) is refused only when its words name a guarded
-//      spelling of the host store; a computed path with no guarded word in it
-//      is not refused. Every literal, symlinked, aliased or $HOME/~/XDG
-//      spelling is refused (src/server/host-guard.ts);
+//   1. the shell guard (src/server/host-guard.ts) denies by default: every
+//      redirection, environment assignment value, workdir, and argument of a
+//      command off a small read-only list is a target, canonicalised by every
+//      literal, symlinked, aliased or $HOME/~/XDG spelling. A target computed
+//      at run time (a variable, a substitution, a loop) is refused only when
+//      the command's words name a guarded spelling; a computed path with no
+//      guarded word in it is not seen;
 //   2. "outside the goal's lineage" for a cleo reviewer is judged against the
 //      identities the host knows for the lineage: its OpenCode session ids,
 //      the Cleo-Session / Cleo-Agent trailers of the protected commits, and
 //      those of commits the host attributed to a lineage session. A lineage
 //      agent reviewing under an unrelated CLEO identity it never committed
-//      with is not recognised.
+//      with is not recognised;
+//   3. the proof's verdict half reads the project's CLEO store (.cleo/),
+//      which a same-user worker can write: a verdict there is audited, not
+//      enforced. Binding every verdict to GitHub's PR head, and every credited
+//      commit to that head, limits what a forged verdict can buy to content a
+//      PR on the pinned repository actually carries.
 //
 // Pure on purpose; pinned by test/unit/delegation.test.ts.
+import { posix } from "node:path"
 import type { RangeCommit } from "../util/git"
 import { DELEGABLE_ACTS, type DelegableAct } from "../contract/types"
 import type { Standing } from "./authority"
@@ -52,8 +65,16 @@ export type GithubProof =
   | { verified: true; pr: number; tasks: string[]; reviewer: { sessionId: string; agentId?: string } }
   | { verified: false; why: string; pr?: number }
 
-/** One protected-path commit in range, with its GitHub proof. */
-export type CommitFacts = Pick<RangeCommit, "sha" | "trailers"> & { github?: GithubProof }
+/** One protected-path commit in range (with the protected paths it changes), and its GitHub proof. */
+export type CommitFacts = Pick<RangeCommit, "sha" | "trailers"> & { paths?: string[]; github?: GithubProof }
+
+/** A repository-relative path as git names it: normalized, never absolute and
+ *  never above the root. undefined for anything else. */
+export function repoPath(raw: string): string | undefined {
+  if (!raw || raw.startsWith("/") || raw.includes("\\")) return undefined
+  const p = posix.normalize(raw).replace(/\/+$/, "")
+  return !p || p === "." || p === ".." || p.startsWith("../") || p.startsWith("/") ? undefined : p
+}
 
 export type CommitJudgement = { sha: string; verdict: "outside" | "unattested"; why: string; pr?: number }
 

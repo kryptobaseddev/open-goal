@@ -36,11 +36,13 @@ ${delegate ? `autonomy: {delegate: ${delegate}}\n` : ""}verification: {mode: hos
 const GH = `#!/bin/sh
 d=$(cd "$(dirname "$0")" && pwd)
 [ -f "$d/gh-down" ] && exit 1
+[ "$2" = --hostname ] && [ "$3" = github.com ] && { a=$1; shift 3; set -- "$a" "$@"; }
 case "$1 $2" in
   "api repos/acme/widgets") echo '{"default_branch":"main"}' ;;
   "api repos/acme/widgets/commits/"*)
     sha=$(printf '%s' "$2" | sed 's#repos/acme/widgets/commits/##; s#/pulls##')
     if [ -f "$d/pulls-$sha.json" ]; then cat "$d/pulls-$sha.json"; else echo '[]'; fi ;;
+  "pr view") [ "$4 $5" = "-R acme/widgets" ] && [ -f "$d/head-$3.json" ] && cat "$d/head-$3.json" || exit 1 ;;
   *) echo "fixture gh: unexpected $*" >&2; exit 2 ;;
 esac
 `
@@ -51,6 +53,15 @@ case "$1 $2" in
   "log --operation") cat "$d/log.json" ;;
   *) echo "fixture cleo: unexpected $*" >&2; exit 2 ;;
 esac
+`
+
+// The host's git, resolved once at start from PATH: the GitHub https URL is
+// served by the local bare repository (a seam on the binary; the proof's own
+// git config stays empty).
+const GIT = (bare: string) => `#!/bin/sh
+real=$(PATH=$(printf %s "$PATH" | sed 's#[^:]*\\.bin:##g') command -v git)
+for a; do shift; [ "$a" = https://github.com/acme/widgets.git ] && a='${bare}'; set -- "$@" "$a"; done
+exec "$real" -c protocol.file.allow=always "$@"
 `
 
 const env = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" }
@@ -64,9 +75,7 @@ async function reviewed(oracle = "oracle.txt", delegate = "") {
   const remote = mkdtempSync(join(tmpdir(), "ocg-remote-"))
   const bare = join(remote, "widgets.git")
   Bun.spawnSync(["git", "init", "--bare", "-q", "-b", "main", bare])
-  const config = join(remote, "gitconfig")
-  writeFileSync(config, `[url "${bare}"]\n\tinsteadOf = https://github.com/acme/widgets.git\n`)
-  const io: { target?: Record<string, unknown>; arg?: string; action?: string; commit?: string; cmd?: string } = {}
+  const io: { target?: Record<string, unknown>; arg?: string; action?: string; commit?: string; cmd?: string; head?: string } = {}
   const worker = script((req, turn) => {
     const all = JSON.stringify(req.messages)
     if (turn.trigger.includes("goal started") && turn.results === 0) {
@@ -78,8 +87,8 @@ async function reviewed(oracle = "oracle.txt", delegate = "") {
     if (turn.trigger.includes("SHELL_NOW") && turn.results === 0) return { toolCalls: [{ name: "shell", args: { command: io.cmd } }] }
     return { text: "Nothing else to do." }
   })
-  const host = await goalHost(worker, { ".opencode/goals/child/goal.yaml": CHILD(oracle, delegate), "one.txt": "one\n", [oracle]: "v1\n", ".bin/gh": GH, ".bin/cleo": CLEO },
-    { env: { PATH: `.bin:${process.env.PATH}`, GIT_CONFIG_GLOBAL: config }, executable: [".bin/gh", ".bin/cleo"] })
+  const host = await goalHost(worker, { ".opencode/goals/child/goal.yaml": CHILD(oracle, delegate), "one.txt": "one\n", [oracle]: "v1\n", ".bin/gh": GH, ".bin/cleo": CLEO, ".bin/git": GIT(bare) },
+    { env: { PATH: `.bin:${process.env.PATH}` }, executable: [".bin/gh", ".bin/cleo", ".bin/git"] })
   // The run records its origin when it starts; only that repository can prove a commit.
   git(host.project, "remote", "add", "origin", "https://github.com/acme/widgets.git")
   const lead = await newSession(host)
@@ -104,12 +113,14 @@ async function reviewed(oracle = "oracle.txt", delegate = "") {
     },
     /** That commit lands on GitHub's main through PR #7. */
     publish: (sha: string) => {
-      Bun.spawnSync(["git", "push", "-q", bare, `${sha}:refs/heads/main`], { cwd: host.project, env })
+      Bun.spawnSync(["git", "push", "-q", bare, `${sha}:refs/heads/main`, `${sha}:refs/pull/7/head`], { cwd: host.project, env })
+      io.head = sha
+      bin("head-7.json", { headRefOid: sha })
       bin(`pulls-${sha}.json`, [{ number: 7, merged_at: "2026-12-21T00:00:00Z", base: { ref: "main" }, body: "Fix the oracle\n\nCloses: T900 AC1" }])
-      bin("check.json", { success: true, data: { prNumber: 7, ready: true, checks: [{ taskId: "T900", headSha: "h7", met: ["AC1"], gaps: [] }] } })
+      bin("check.json", { success: true, data: { prNumber: 7, ready: true, checks: [{ taskId: "T900", headSha: sha, met: ["AC1"], gaps: [] }] } })
     },
     verdicts: (reviewers: Array<{ sessionId: string; agentId?: string }>) =>
-      bin("log.json", { success: true, data: { entries: reviewers.map((reviewer) => ({ operation: "review.verdict", taskId: "T900", details: { prNumber: 7, verdict: "met", headSha: "h7", ac: "AC1", reviewer } })) } }),
+      bin("log.json", { success: true, data: { entries: reviewers.map((reviewer) => ({ operation: "review.verdict", taskId: "T900", details: { prNumber: 7, verdict: "met", headSha: io.head, ac: "AC1", reviewer } })) } }),
     act: async (action: string, extra: { arg?: string; commit?: string }) => {
       Object.assign(io, { target, action, arg: extra.arg, commit: extra.commit })
       const trigger = `ACT_NOW ${action} ${++n}`

@@ -1,14 +1,18 @@
-// T197 (round 3, HIGH 1): the paths only the host may write. The host store
-// (run records with the pinned remote, and the GitHub mirror) feeds the
-// GitHub proof a delegated or lineage act needs, so no agent tool call may
-// write it by ANY spelling: every write target is canonicalised (~, $HOME,
-// $XDG_DATA_HOME expanded from the host's own environment pinned at start;
-// resolved against the cwd; realpath of the target or of its nearest existing
-// ancestor, so a symlink, /var vs /private/var and ".." all collapse;
-// case-folded on a case-insensitive volume). A shell write target that cannot
-// be resolved statically (command substitution, another variable, a glob, a
-// cd, eval, an inline interpreter write) is refused when its words name a
-// guarded spelling.
+// T197 (rounds 3 and 5, HIGH): the paths only the host may write. The host
+// store (run records with the pinned remote, the GitHub mirror and the proof's
+// empty HOME) feeds the GitHub proof a delegated or lineage act needs, so no
+// agent tool call may write it, or point a tool at it, by ANY spelling. Deny by
+// default: every argument of a shell command that is not on a small read-only
+// list counts as a target, and so does every redirection, every environment
+// assignment's value (GIT_DIR=, GIT_WORK_TREE=, any VAR=) and the call's
+// workdir. Every target is canonicalised (~, $HOME, $XDG_DATA_HOME expanded
+// from the host's own environment pinned at start; resolved against the cwd;
+// realpath of the target or of its nearest existing ancestor, so a symlink,
+// /var vs /private/var and ".." all collapse; case-folded on a
+// case-insensitive volume). A target that cannot be resolved statically
+// (command substitution, another variable, a glob, eval, an inline
+// interpreter write) is refused when the command's words name a guarded
+// spelling.
 import { existsSync, realpathSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { targetPaths } from "../engine/write-guard"
@@ -79,17 +83,22 @@ export function shellWords(command: string): string[] | undefined {
 }
 
 const SEPARATORS = new Set([";", "&&", "||", "|", "&", "(", ")", ";;"])
-const WRITE_COMMANDS = new Set(["tee", "mv", "cp", "install", "rm", "truncate", "touch", "chmod", "chown", "chgrp", "ln", "mkdir", "rmdir", "rsync", "unlink", "shred", "sed", "perl", "patch", "tar", "unzip", "ditto", "dd"])
+/** Commands that never write: their path arguments may name the host store (to read it). Everything else is deny by default. */
+const READ_ONLY = new Set(["ls", "cat", "head", "tail", "less", "more", "stat", "wc", "file", "grep", "egrep", "fgrep", "rg", "du", "df", "realpath", "readlink", "basename", "dirname", "test", "[", "echo", "printf", "diff", "cmp", "shasum", "sha256sum", "md5", "md5sum", "jq", "true", "false", "pwd", "which", "type"])
 const INTERPRETERS = /^(?:python3?|node|bun|deno|ruby|perl|php|osascript|awk|gawk)$/
-const OPAQUE = new Set(["eval", "source", ".", "xargs", "find", "exec", "parallel", "watch", "script", "expect"])
+const OPAQUE = new Set(["eval", "source", ".", "xargs", "exec", "parallel", "watch", "script", "expect"])
 const SHELLS = /^(?:sh|bash|zsh|dash|ksh|fish)$/
 const KEYWORDS = new Set(["do", "then", "else", "elif", "if", "while", "until", "!", "{", "}"])
 const PREFIXES = new Set(["sudo", "env", "command", "nohup", "exec", "time", "builtin", "nice", "stdbuf", "timeout"])
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/
 
 export type ShellTargets = { targets: string[]; unresolved: string[] }
 
-/** The paths a shell command may write, resolved against `cwd`, plus the
- *  targets it writes that cannot be resolved statically. */
+/** The paths a shell command may write or point a tool at, resolved against
+ *  `cwd`: every redirection target, every environment assignment's value,
+ *  and every argument of a command that is not read-only (including the value
+ *  of `--opt=value`, `of=value` and `-oVALUE`). `unresolved` holds the ones
+ *  that cannot be resolved statically. */
 export function shellTargets(command: string, cwd: string, env: GuardEnv, depth = 0): ShellTargets {
   const result: ShellTargets = { targets: [], unresolved: [] }
   const words = shellWords(command)
@@ -97,24 +106,39 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
   // An assignment to HOME or XDG_DATA_HOME makes their later expansion untrusted.
   const trustEnv = !/(?:^|[\s;&|(])(?:export\s+)?(?:HOME|XDG_DATA_HOME)=/.test(command)
   let base: string | undefined = cwd
-  const add = (word: string) => {
-    if (word === "/dev/null" || word === "-" || /^\/dev\/(?:std(?:out|err)|fd\/[0-9]+|tty)$/.test(word)) return
-    if (/^&?[0-9]+$/.test(word)) return
+  const one = (word: string): string | undefined | null => {
+    if (word === "/dev/null" || word === "-" || /^\/dev\/(?:std(?:out|err)|fd\/[0-9]+|tty)$/.test(word) || /^&?[0-9]+$/.test(word) || word === "") return null
     const expanded = expandStatic(word, env, trustEnv)
-    if (expanded === undefined || (!isAbsolute(expanded) && !base)) { result.unresolved.push(word); return }
-    result.targets.push(resolve(base ?? "/", expanded))
+    if (expanded === undefined || (!isAbsolute(expanded) && !base)) return undefined
+    return resolve(base ?? "/", expanded)
+  }
+  const add = (word: string) => {
+    const candidates = [word]
+    const eq = word.indexOf("=")
+    if (eq > 0) candidates.push(word.slice(eq + 1))
+    if (/^-[A-Za-z]./.test(word)) candidates.push(word.slice(2))
+    for (const c of candidates) {
+      const r = one(c)
+      if (r === undefined) { result.unresolved.push(word); return }
+      if (r) result.targets.push(r)
+    }
   }
   let cmd: string[] = []
   const flush = () => {
     let w = cmd
-    while (w.length && (KEYWORDS.has(w[0]!) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0]!))) w = w.slice(1)
-    while (w.length && PREFIXES.has(w[0]!)) { w = w.slice(1); while (w.length && (w[0]!.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0]!) || /^[0-9]+[smhd]?$/.test(w[0]!))) w = w.slice(1) }
     cmd = []
+    const assign = () => { while (w.length && (KEYWORDS.has(w[0]!) || ASSIGNMENT.test(w[0]!))) { if (ASSIGNMENT.test(w[0]!)) add(w[0]!); w = w.slice(1) } }
+    assign()
+    while (w.length && PREFIXES.has(w[0]!)) {
+      w = w.slice(1)
+      while (w.length && (w[0]!.startsWith("-") || ASSIGNMENT.test(w[0]!) || /^[0-9]+[smhd]?$/.test(w[0]!))) { if (ASSIGNMENT.test(w[0]!)) add(w[0]!); w = w.slice(1) }
+    }
     const name = (w[0] ?? "").split("/").pop() ?? ""
     const args = w.slice(1)
     if (!name) return
     if (name === "cd" || name === "pushd" || name === "popd") {
       const dir = args.find((a) => !a.startsWith("-"))
+      if (dir !== undefined) add(dir)
       const expanded = dir === undefined ? env.HOME : expandStatic(dir, env, trustEnv)
       base = expanded !== undefined && base ? resolve(base, expanded) : expanded !== undefined && isAbsolute(expanded) ? expanded : undefined
       if (name === "popd") base = undefined
@@ -131,20 +155,15 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
       return
     }
     if (OPAQUE.has(name)) { result.unresolved.push(`${name} ${args.join(" ")}`); return }
-    if (INTERPRETERS.test(name) && /write|open\(|>|unlink|rename|copy|rm|mkdir|chmod|symlink|system|exec|spawn/i.test(args.join(" "))) { result.unresolved.push(`${name} …`); return }
-    // git aimed at another directory (a mirror, say) writes where its words say.
-    if (name === "git") { if (args.some((a) => a === "-C" || a.startsWith("--git-dir") || a.startsWith("--work-tree"))) result.unresolved.push(`git ${args.join(" ")}`); return }
-    if (name === "dd") { for (const a of args) if (a.startsWith("of=")) add(a.slice(3)); return }
-    if (WRITE_COMMANDS.has(name)) {
-      if ((name === "sed" || name === "perl") && !args.some((a) => /^-[a-zA-Z]*i/.test(a))) return
-      for (const a of args) if (!a.startsWith("-")) add(a)
-    }
+    if (INTERPRETERS.test(name) && /write|open\(|>|unlink|rename|copy|rm|mkdir|chmod|symlink|system|exec|spawn/i.test(args.join(" "))) result.unresolved.push(`${name} …`)
+    if (READ_ONLY.has(name)) return
+    for (const a of args) add(a)
   }
   for (let i = 0; i < words.length; i++) {
     const w = words[i]!
     if (SEPARATORS.has(w)) { flush(); continue }
     if (/^(?:>>|>\||>|&>|&>>)$/.test(w)) { const t = words[i + 1]; if (t !== undefined && !SEPARATORS.has(t)) { add(t); i++ }; continue }
-    if (w === ">&") { i++; continue }
+    if (w === ">&" || w === "<" || w === "<<" || w === "<<<") { i++; continue }
     if (w.includes("$(") || w.includes("`")) {
       // A substitution can run anything; recurse on what can be read of it.
       const inner = /\$\((.*)\)/.exec(w)?.[1] ?? w.replace(/`/g, "")
@@ -181,7 +200,9 @@ export class HostGuard {
     if (tool === "shell" || tool === "bash" || tool === "execute") {
       const command = typeof input?.command === "string" ? input.command : ""
       if (!command) return undefined
-      const found = shellTargets(command, typeof input?.workdir === "string" ? resolve(cwd, input.workdir) : cwd, this.env)
+      const workdir = typeof input?.workdir === "string" ? resolve(cwd, input.workdir) : cwd
+      if (this.covers(workdir, cwd)) return `${refuse} (the command would run inside it)`
+      const found = shellTargets(command, workdir, this.env)
       if (found.targets.some((t) => this.covers(t, cwd))) return refuse
       // Read the words as the shell will (quotes and escapes gone), so a split
       // spelling like open''-goal still counts.

@@ -124,7 +124,8 @@ export const AUTONOMY_LEVEL_POLICY: Record<AutonomyLevel, { on_stall: "pause" | 
  * the act through goal_manage, journaled with the delegation it used. The
  * goal's worker, and anything spawned below it, is never a delegate. A
  * delegated bless or protected rebase still needs every protected-path commit
- * in its range to be outside the worker run (src/engine/delegation.ts).
+ * in its range to carry the GitHub proof: merged on the pinned default branch
+ * through a PR reviewed from outside the goal's lineage (src/engine/delegation.ts).
  */
 export type DelegableAct = "rebase" | "bless"
 export const DELEGABLE_ACTS: readonly DelegableAct[] = ["rebase", "bless"]
