@@ -191,7 +191,7 @@ const why = (error: unknown): string => (error instanceof Error ? error.message 
  * crash looks exactly like "no live goal" to the dispatcher (empty stdout), which
  * would silently drop the run. If a record cannot be read we cannot rule out a
  * live goal, so the caller HOLDS rather than printing nothing. */
-function liveRun(store: TickStore, log: string[]): { live?: RunState; unreadable: boolean } {
+function liveRun(store: TickStore, log: string[]): { live?: RunState; unreadable: boolean; foreign?: string[] } {
   let slugs: string[]
   try {
     slugs = store.slugs()
@@ -201,6 +201,7 @@ function liveRun(store: TickStore, log: string[]): { live?: RunState; unreadable
   }
   let live: RunState | undefined
   let unreadable = false
+  const foreign: string[] = []
   for (const slug of slugs) {
     let state: RunState | undefined
     try {
@@ -211,9 +212,17 @@ function liveRun(store: TickStore, log: string[]): { live?: RunState; unreadable
       continue
     }
     if (!state?.slug || TERMINAL_STATUSES.includes(state.status)) continue
+    // T214: a run produced by OpenCode has its own driver, the in-process
+    // engine, which alone holds the record of the owner's approvals. The only
+    // way a tick meets one is another agent's Stop in the same project, and
+    // that agent is not this goal's worker. Nothing is written to its store.
+    if (state.harness?.name === "opencode") {
+      foreign.push(slug)
+      continue
+    }
     if (!live || (state.updatedAt ?? 0) > (live.updatedAt ?? 0)) live = state
   }
-  return { live, unreadable }
+  return { live, unreadable, foreign }
 }
 
 export async function tick(deps: TickDeps): Promise<TickResult> {
@@ -264,7 +273,8 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     log.push("no .opencode/goals or .cleo/goals directory; nothing to tick")
     return { stdout: "", log, harness }
   }
-  const { live, unreadable } = liveRun(deps.store, log)
+  const { live, unreadable, foreign } = liveRun(deps.store, log)
+  for (const slug of foreign ?? []) log.push(`goal ${slug} is driven by OpenCode, which keeps its own record of the owner's approvals; not ticked`)
   if (!live && unreadable) {
     log.push("a run record could not be read; cannot rule out a live goal - holding")
     return { stdout: HOLD, log, harness }
@@ -406,7 +416,11 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       const demoted = new Set((outcome.demotions ?? []).map((d) => d.criterion))
       for (const r of outcome.results) {
         const prev = live.criteria[r.id]
-        const status = r.pass ? "pass" : r.by === "disputed" ? "disputed" : demoted.has(r.id) ? "stale" : "fail"
+        // T214: a recorded human pass that verification would not honour is retired
+        // to `unknown`, as the in-process engine retires it, never left as a pass or
+        // written as a `fail` that would mean the owner rejected it.
+        const refused = !r.pass && r.by === "human" && prev?.by === "human" && prev.status === "pass"
+        const status = r.pass ? "pass" : refused ? "unknown" : r.by === "disputed" ? "disputed" : demoted.has(r.id) ? "stale" : "fail"
         live.criteria[r.id] = { status, by: r.by, at: now, detail: r.detail.slice(0, 600), rejections: prev?.rejections ?? 0, ...(r.evidence ? { evidence: r.evidence } : !r.pass && prev?.evidence ? { evidence: prev.evidence } : {}) }
       }
       live.verdict = { passed: outcome.passed, lines: outcome.lines.slice(0, 20), at: now, turn: live.turn }

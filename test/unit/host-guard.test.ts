@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { HostGuard, caseInsensitive, shellTargets } from "../../src/server/host-guard"
 
 // T197 round 3, HIGH 1: the host store (records with the pinned remote, and
@@ -206,5 +206,98 @@ describe("HostGuard (T197 round 3)", () => {
     // Reading it stays allowed, and so does ordinary work.
     for (const command of [`ls ${store}`, `cat ${store}/x`, `grep -r x ${store}`, "curl -o out.html https://example.com", "git clone https://example.com/x.git vendor/x"])
       expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+  })
+})
+
+// T214: the goal lineage store is one file only the host may write. It is
+// guarded as the store is, except that only the file itself is "inside" it:
+// the copy family is parsed for real, so a restore into its directory under
+// its name is caught, with -t too; a move or removal of its directory is
+// refused; and a corrupt copy moved beside it can still be removed.
+describe("HostGuard with one file guarded (T214)", () => {
+  function withLineage() {
+    const { root, home, data, project } = setup()
+    const file = join(home, ".local", "share", "opencode", "goal-lineage.json")
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, "{}\n")
+    // a backup left by the owner: the plausible restore accident
+    mkdirSync(join(home, "backup"), { recursive: true })
+    writeFileSync(join(project, "notes.txt"), "notes\n") // an ordinary file, for an ordinary copy
+    writeFileSync(join(home, "backup", "goal-lineage.json"), "{}\n")
+    const guard = new HostGuard(join(data, "opencode", "open-goal"), { HOME: home, XDG_DATA_HOME: data }, undefined, [file])
+    // A destination that is neither under the store nor above it. Not a system
+    // temp directory: on some machines that is the ancestor of both trees, and
+    // a copy into an ancestor of the store is the store's own refusal.
+    const elsewhere = join(root, "elsewhere")
+    mkdirSync(elsewhere, { recursive: true })
+    return { root, home, data, project, file, guard, elsewhere }
+  }
+
+  test("every write to the file is refused by its real path, a copy into its directory under its name included, with or without a trailing comment", () => {
+    const { project, file, guard } = withLineage()
+    const refused = (command: string) => guard.check("shell", sh(command), project)
+    for (const command of [
+      `echo '{}' > ${file}`,
+      `echo '{}' >>~/.local/share/opencode/goal-lineage.json`,
+      `tee -a ~/.local/share/opencode/goal-lineage.json`,
+      `rm -f ${file}`,
+      `mv tmp.json ${file}`,
+      `cp /tmp/x ${file}`,
+      `cp /tmp/x ${file} # restore`,
+      `cp ~/backup/goal-lineage.json ~/.local/share/opencode/`,
+      `cp ~/backup/goal-lineage.json ${dirname(file)}/`,
+      `cp -t ~/.local/share/opencode ~/backup/goal-lineage.json`,
+      `cp notes.txt ${file}`,
+      `cd ~/.local/share/opencode && echo '{}' > goal-lineage.json`,
+      // a restore from a backup that is not there any more still names the directory
+      `cp ~/gone/goal-lineage.json ~/.local/share/opencode/`,
+      // the directory itself: moved or removed, the file goes with it
+      `mv ~/.local/share/opencode /tmp/x`,
+      `rm -rf ~/.local/share/opencode`,
+    ]) expect({ command, refused: !!refused(command) }, command).toEqual({ command, refused: true })
+    expect(refused(`cp /tmp/x ${file} # restore`)).toContain("the goal lineage store, which is written only by the engine")
+    expect(refused(`cp ~/backup/goal-lineage.json ~/.local/share/opencode/`)).toContain("the copy would replace it")
+    expect(refused(`cp -t ~/.local/share/opencode ~/backup/goal-lineage.json`)).toContain("a copy into its directory")
+  })
+
+  test("reading it, copying from it, an ordinary file beside it, and removing a copy moved aside are not writes to it", () => {
+    const { project, file, guard, elsewhere } = withLineage()
+    const refused = (command: string) => guard.check("shell", sh(command), project)
+    for (const command of [
+      `cat ${file}`,
+      `grep -c x ${file}`,
+      `cp ${file} ${elsewhere}/lineage-copy.json`,
+      `cp ${file} ${elsewhere}/a && cp ${elsewhere}/b ${elsewhere}/c`,
+      // a copy moved aside, or a backup, is not the file: it can be removed, or moved away
+      `rm -f ${file}.corrupt-1712345678901`,
+      `mv ${file}.corrupt-1712345678901 ${elsewhere}/`,
+      `ls ~/.local/share/opencode`,
+      `cd ~/.local/share/opencode && ls`,
+      `cp notes.txt ~/.local/share/opencode/`,
+      `sed -i '' x goal-lineage.json`,
+    ]) expect({ command, refused: refused(command) }, command).toEqual({ command, refused: undefined })
+  })
+
+  test("the edit and write tools are refused the file, by path or through a leading ~; a copy moved aside is not the file", () => {
+    const { project, file, guard } = withLineage()
+    expect(guard.check("write", { path: file }, project)).toContain("the goal lineage store, which is written only by the engine")
+    expect(guard.check("edit", { path: "~/.local/share/opencode/goal-lineage.json" }, project)).toContain("written only by the engine")
+    expect(guard.check("write", { path: `${file}.corrupt-1` }, project)).toBeUndefined()
+    expect(guard.check("write", { path: "src/app.ts" }, project)).toBeUndefined()
+    expect(guard.covers(file, project)).toBe(true)
+    expect(guard.covers(join(dirname(file), "other.json"), project)).toBe(false) // only the file itself is inside it
+    expect(guard.covers(dirname(file), project, true)).toBe(true) // its directory reaches it, as a parent reaches the store
+    expect(guard.covers(dirname(file), project)).toBe(false) // …and is not refused for a cd or a read
+  })
+
+  test("the store keeps its rule, the file keeps its own, and neither borrows the other's", () => {
+    const { data, project, file, guard } = withLineage()
+    const store = join(data, "opencode", "open-goal")
+    expect(guard.check("write", { path: `${store}/runs/x.json` }, project)).toContain("belongs to the goal host")
+    expect(guard.check("shell", sh(`mv ${data}/opencode /tmp/x`), project)).toContain("belongs to the goal host")
+    expect(guard.check("shell", sh(`mv ${dirname(file)} /tmp/x`), project)).toContain("the goal lineage store")
+    expect(guard.check("shell", sh(`rm -rf ${data}`), project)).toContain("belongs to the goal host")
+    expect(guard.check("write", { path: join(store, "..", "sibling") }, project)).toBeUndefined()
+    expect(guard.check("write", { path: join(dirname(file), "other.json") }, project)).toBeUndefined()
   })
 })

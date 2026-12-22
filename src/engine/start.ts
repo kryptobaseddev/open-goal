@@ -62,6 +62,8 @@ export type StartPorts = {
    * otherwise identical without it.
    */
   launches?: () => LaunchRequest[]
+  /** T214: records that the engine witnessed the run a commit writes, so who launched it and who works it is the engine's own record from the first moment of the run. */
+  witness?: (state: RunState) => void
 }
 
 export type StartRequest = {
@@ -305,6 +307,8 @@ export function commitStart(ports: StartPorts, admitted: StartAdmitted, request:
   // The row is written before anything that announces it (T233).
   const written = store.writeRun(state, existing ? { replace: true } : {}).written
   if (!written) return { ok: false, reason: `Refused: the run record for "${state.slug}" on disk is a newer generation than this start; nothing was started. Inspect it, or reload, and start again.` }
+  // T214: with the row, the engine's own record of who launched this run and who works it.
+  ports.witness?.(state)
   // The contract exactly as it was locked, for the audit (src/engine/locked-contract.ts reads it).
   store.evidence(state.slug, state.runId, "contract", { lock, text })
   const snapshot = join(store.locate(state.slug), "evidence", state.runId, "contract.yaml")

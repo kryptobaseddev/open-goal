@@ -82,6 +82,18 @@ export type HarnessIdentity = {
   continuationLimit?: number
 }
 
+/**
+ * T214: whether a harness keeps the goal store out of the worker's reach with a
+ * tool write guard. Only OpenCode installs one today (`execute.before` denies a
+ * write under the store for every session). It is asked of the adapter that is
+ * EXECUTING, never of a run's recorded producer: that record is in the file a
+ * worker on an unguarded harness can write. When an adapter installs a guard,
+ * declare it here.
+ * @param identity - The executing adapter's identity.
+ * @returns True when a record in the store was written by the engine, not the worker.
+ */
+export const hasWriteGuard = (identity: Pick<HarnessIdentity, "name">): boolean => identity.name === "opencode"
+
 /** Everything an adapter may need to answer who it is. */
 export type IdentityInput = {
   /** The serving package version, when the path knows it. */

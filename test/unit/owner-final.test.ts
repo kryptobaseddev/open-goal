@@ -56,6 +56,13 @@ const spyShell = (ran: string[]) => async (command: string) => {
   return { exit: ok ? 0 : 1, stdout: "", stderr: ok ? "" : "stale needle", ms: 1 }
 }
 
+/** T214: the verification deps of a run whose owner approvals the engine journaled, on a harness with the write guard. */
+const journaled = (st: { runId: string }, ...approved: string[]) => ({
+  guarded: true,
+  ledger: () => [{ type: "start", runId: st.runId }, ...approved.map((criterion) => ({ type: "approve", criterion, runId: st.runId }))],
+  receipts: (criterion: string) => (approved.includes(criterion) ? "approve" : undefined), // T214: this process saw these
+})
+
 describe("owner-final beats host re-checks (T057)", () => {
   test("a HOST-kind criterion passed by:human is skipped by host re-verification and recorded as final", async () => {
     const contract = parsedContract()
@@ -66,6 +73,7 @@ describe("owner-final beats host re-checks (T057)", () => {
     const ran: string[] = []
     const outcome = await verifyClaim(contract, st, {
       root: PKG,
+      ...journaled(st, "C1", "C2"),
       contractText: contractText(),
       shell: spyShell(ran) as any,
     })
@@ -94,6 +102,7 @@ describe("owner-final beats host re-checks (T057)", () => {
     for (const id of ["C1", "C2", "C3"]) st.criteria[id as "C1"] = { status: "pass", by: "human", rejections: 0 }
     const outcome = await verifyClaim(contract, st, {
       root: PKG,
+      ...journaled(st, "C1", "C2", "C3"),
       contractText: contractText(),
       shell: spyShell([]) as any,
     })
@@ -111,6 +120,7 @@ describe("owner-final beats host re-checks (T057)", () => {
     const verifierCriteria: string[] = []
     const outcome = await verifyClaim(contract, st, {
       root: PKG,
+      ...journaled(st, "C1"),
       contractText: contractText("strict"),
       shell: spyShell(ran) as any,
       verifier: async (input) => {
@@ -132,6 +142,7 @@ describe("owner-final beats host re-checks (T057)", () => {
     const ran: string[] = []
     const outcome = await verifyClaim(contract, st, {
       root: PKG,
+      ...journaled(st),
       contractText: contractText(),
       shell: spyShell(ran) as any,
     })

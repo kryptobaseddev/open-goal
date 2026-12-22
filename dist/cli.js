@@ -6906,7 +6906,7 @@ var require_public_api = __commonJS(function(exports) {
 });
 
 // cli/ocg.ts
-import { readFileSync as readFileSync12, writeFileSync as writeFileSync3 } from "node:fs";
+import { readFileSync as readFileSync13, writeFileSync as writeFileSync4 } from "node:fs";
 // package.json
 var package_default = {
   name: "@cleocode/goal",
@@ -9204,9 +9204,271 @@ function globToRegExp(glob) {
 }
 var matchesAny = (file, globs) => globs.some((g) => globToRegExp(g.replace(/^\.\//, "")).test(file));
 
+// src/engine/harness.ts
+var hasWriteGuard = (identity) => identity.name === "opencode";
+function capabilityList(capabilities) {
+  return Object.keys(capabilities).filter((key) => capabilities[key]);
+}
+var CLEO_HOOK_PROVIDER = "CLEO_HOOK_PROVIDER";
+function harnessFromHookProvider(value) {
+  switch ((value ?? "").trim()) {
+    case "claude-code":
+      return "claude";
+    case "codex":
+      return "codex";
+    case "kimi":
+      return "kimi";
+    default:
+      return "unknown";
+  }
+}
+var TICK_CAPABILITIES = {
+  start: false,
+  continuation: true,
+  events: false,
+  tools: false,
+  forms: false,
+  verifier: false,
+  tui: false,
+  steering: false,
+  transcript: true,
+  version: false,
+  humanApproval: false
+};
+var KIMI_STOP_RETRIGGER_LIMIT = 1;
+var KIMI_TICK_CAPABILITIES = { ...TICK_CAPABILITIES, continuation: false };
+var KIMI_NO_CONTINUATION = "Kimi Code's Stop hook can only re-trigger once, so it cannot keep an agent working turn after turn";
+function tickAdapterFor(name) {
+  const tick = {
+    name,
+    capabilities: TICK_CAPABILITIES,
+    identity: () => ({ name, version: null, capabilities: null }),
+    admission: () => ({ kind: "owner-only", reason: "CLEO starts the goal; the Stop dispatcher only continues and verifies it" }),
+    continuation: (tail, reason) => ({ kind: "stop-block", tail, reason, payload: JSON.stringify({ decision: "block", reason }) }),
+    events: () => ({ kind: "stop-only", detail: "the dispatcher sees the turn only when it ends; there is no live event stream" }),
+    forms: null,
+    verification: { kind: "host-only", reason: "the tick has no session to spawn the independent verifier child in" }
+  };
+  if (name !== "kimi")
+    return tick;
+  return {
+    ...tick,
+    capabilities: KIMI_TICK_CAPABILITIES,
+    identity: () => ({
+      name,
+      version: null,
+      capabilities: capabilityList(KIMI_TICK_CAPABILITIES),
+      continuationLimit: KIMI_STOP_RETRIGGER_LIMIT
+    }),
+    continuation: () => ({ kind: "none", reason: KIMI_NO_CONTINUATION })
+  };
+}
+function tickAdapter(env = process.env) {
+  return tickAdapterFor(harnessFromHookProvider(env[CLEO_HOOK_PROVIDER]));
+}
+
 // src/engine/store.ts
-import { appendFileSync, closeSync as closeSync2, existsSync as existsSync6, fsyncSync as fsyncSync2, mkdirSync as mkdirSync2, openSync as openSync2, readFileSync as readFileSync6, readdirSync as readdirSync3, renameSync as renameSync2, unlinkSync, writeFileSync, writeSync as writeSync2 } from "node:fs";
-import { dirname as dirname4, join as join7 } from "node:path";
+import { appendFileSync, closeSync as closeSync2, existsSync as existsSync6, fsyncSync as fsyncSync2, mkdirSync as mkdirSync3, openSync as openSync2, readFileSync as readFileSync7, readdirSync as readdirSync3, renameSync as renameSync3, unlinkSync, writeFileSync as writeFileSync2, writeSync as writeSync2 } from "node:fs";
+import { dirname as dirname5, join as join8 } from "node:path";
+
+// src/engine/lineage-store.ts
+import { basename, dirname as dirname4, join as join7, resolve as resolve4 } from "node:path";
+import { mkdirSync as mkdirSync2, readFileSync as readFileSync6, realpathSync as realpathSync4, renameSync as renameSync2, statSync as statSync3, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { homedir as homedir2 } from "node:os";
+var DEFAULT_LINEAGE_PATH = join7(homedir2(), ".local", "share", "opencode", "goal-lineage.json");
+function lineageOf(state) {
+  return {
+    runId: state.runId,
+    sessionID: state.sessionID,
+    ...state.parentSessionID ? { parentSessionID: state.parentSessionID } : {},
+    ...state.workers?.length ? { workers: [...new Set(state.workers)] } : {},
+    ...state.handoff ? { handoff: state.handoff } : {}
+  };
+}
+var text = (value) => typeof value === "string" && value.length > 0;
+function whole(value, slug, runId) {
+  if (!value || typeof value !== "object")
+    return false;
+  const seen = value;
+  if (seen.slug !== slug || seen.runId !== runId || !text(seen.sessionID))
+    return false;
+  if (seen.parentSessionID !== undefined && !text(seen.parentSessionID))
+    return false;
+  if (seen.workers !== undefined && !(Array.isArray(seen.workers) && seen.workers.every(text)))
+    return false;
+  if (seen.handoff !== undefined && !(seen.handoff && typeof seen.handoff === "object"))
+    return false;
+  return true;
+}
+var lines = (value) => value ? JSON.stringify([value.runId, value.sessionID, value.parentSessionID ?? null, [...new Set(value.workers ?? [])].sort(), value.handoff ? JSON.stringify(value.handoff) : null]) : "[]";
+function sameLineage(a, b) {
+  return lines(a) === lines(b);
+}
+function applyLineage(target, source) {
+  delete target.parentSessionID;
+  delete target.workers;
+  delete target.handoff;
+  if (source?.parentSessionID)
+    target.parentSessionID = source.parentSessionID;
+  if (source?.workers?.length)
+    target.workers = [...source.workers];
+  if (source?.handoff)
+    target.handoff = source.handoff;
+  return target;
+}
+function withLineage(target, source) {
+  return applyLineage({ ...target }, source);
+}
+function witnessStart(root, state, store = new LineageStore) {
+  try {
+    return store.witness(lineageKey(root), { slug: state.slug, ...lineageOf(state), ...state.lock ? { lock: state.lock } : {}, witnessedAt: Date.now(), witnessedBy: process.pid });
+  } catch {
+    return false;
+  }
+}
+function lineageKey(root) {
+  try {
+    return realpathSync4.native(root);
+  } catch {
+    return root;
+  }
+}
+
+class LineageStore {
+  path;
+  log;
+  cached;
+  corrupt;
+  remembered = new Map;
+  constructor(path = process.env.OCGOAL_LINEAGE ?? DEFAULT_LINEAGE_PATH, log = (line) => process.stderr.write(`${line}
+`)) {
+    this.path = path;
+    this.log = log;
+  }
+  stamp() {
+    try {
+      const stat = statSync3(this.path);
+      return `${stat.mtimeMs}:${stat.size}:${stat.ino}`;
+    } catch {
+      return;
+    }
+  }
+  key(projectRoot, slug, runId) {
+    return `${projectRoot}\x00${slug}\x00${runId}`;
+  }
+  readFile() {
+    const stamp = this.stamp();
+    if (!stamp) {
+      this.cached = undefined;
+      return { version: 1, projects: {} };
+    }
+    if (this.cached?.stamp === stamp)
+      return this.cached.data;
+    let data = { version: 1, projects: {} };
+    let readable = false;
+    try {
+      const value = JSON.parse(readFileSync6(this.path, "utf8"));
+      if (value?.version === 1 && value.projects && typeof value.projects === "object") {
+        data = value;
+        readable = true;
+      }
+    } catch {
+      readable = false;
+    }
+    if (!readable) {
+      const aside = `${this.path}.corrupt-${Date.now()}`;
+      let moved = false;
+      try {
+        renameSync2(this.path, aside);
+        moved = true;
+      } catch {
+        moved = false;
+      }
+      this.corrupt = { stamp, aside: moved };
+      this.log(`[goal] the lineage store ${this.path} could not be read; ${moved ? `moved aside as ${aside}` : "and could not be moved aside; it will not be written"}. It is rebuilt from what this engine witnessed.`);
+      data = { version: 1, projects: {} };
+      if (moved && this.remembered.size) {
+        try {
+          this.write(this.withRemembered(data));
+          this.cached = undefined;
+          return this.readFile();
+        } catch {
+          return this.withRemembered(data);
+        }
+      }
+    }
+    this.cached = { stamp, data };
+    return data;
+  }
+  read() {
+    return this.withRemembered(this.readFile());
+  }
+  write(data) {
+    mkdirSync2(dirname4(this.path), { recursive: true });
+    const tmp = join7(dirname4(this.path), `.${basename(this.path)}.${process.pid}-${randomUUID()}.tmp`);
+    writeFileSync(tmp, `${JSON.stringify(data, null, 2)}
+`, { mode: 384 });
+    renameSync2(tmp, this.path);
+    this.wrote();
+  }
+  wrote() {}
+  withRemembered(data) {
+    if (!this.remembered.size)
+      return data;
+    const projects = { ...data.projects };
+    for (const [key, seen] of this.remembered) {
+      const [projectRoot, slug] = key.split("\x00");
+      const project = projects[projectRoot] ?? { runs: {}, updatedAt: 0 };
+      const held = project.runs[slug]?.[seen.runId];
+      if (held && whole(held, slug, seen.runId))
+        continue;
+      projects[projectRoot] = { runs: { ...project.runs, [slug]: { ...project.runs[slug] ?? {}, [seen.runId]: seen } }, updatedAt: Math.max(project.updatedAt, seen.witnessedAt) };
+    }
+    return { version: 1, projects };
+  }
+  get(projectRoot, slug, runId) {
+    const seen = this.read().projects[projectRoot]?.runs[slug]?.[runId];
+    return whole(seen, slug, runId) ? structuredClone(seen) : undefined;
+  }
+  runIdsOf(projectRoot, slug) {
+    return Object.keys(this.read().projects[projectRoot]?.runs[slug] ?? {}).sort();
+  }
+  witness(projectRoot, seen) {
+    this.remembered.set(this.key(projectRoot, seen.slug, seen.runId), structuredClone(seen));
+    if (this.corrupt && !this.corrupt.aside)
+      return false;
+    for (let attempt = 0;attempt < 2; attempt++) {
+      const file = this.readFile();
+      if (file.projects[projectRoot]?.runs[seen.slug]?.[seen.runId] && sameLineage(file.projects[projectRoot].runs[seen.slug][seen.runId], seen))
+        return true;
+      const data = this.withRemembered(file);
+      const project = data.projects[projectRoot] ?? { runs: {}, updatedAt: 0 };
+      const next = {
+        version: 1,
+        projects: { ...data.projects, [projectRoot]: { runs: { ...project.runs, [seen.slug]: { ...project.runs[seen.slug] ?? {}, [seen.runId]: seen } }, updatedAt: seen.witnessedAt } }
+      };
+      if (this.stamp() !== this.cached?.stamp)
+        continue;
+      try {
+        this.write(next);
+      } catch {
+        return false;
+      }
+      this.cached = undefined;
+      const after = this.readFile().projects[projectRoot]?.runs[seen.slug]?.[seen.runId];
+      if (after && sameLineage(after, seen))
+        return true;
+    }
+    return false;
+  }
+  covers(path) {
+    const expanded = path === "~" ? homedir2() : path.startsWith("~/") ? join7(homedir2(), path.slice(2)) : path;
+    return resolve4(expanded) === resolve4(this.path);
+  }
+}
+
+// src/engine/store.ts
 function announceAfterWrite(ledger, written, events = []) {
   if (written)
     for (const event of events)
@@ -9253,28 +9515,28 @@ class Store {
 `));
   }
   dir(slug) {
-    return join7(this.goalsDir, slug);
+    return join8(this.goalsDir, slug);
   }
   locate(slug, options = {}) {
     const base = options.archived ? this.archiveDir : this.goalsDir;
     const legacyBase = options.archived ? this.roots.legacy.archive : this.roots.legacy.goals;
-    const active = join7(base, slug);
+    const active = join8(base, slug);
     if (base === legacyBase)
       return active;
-    if (existsSync6(join7(active, "goal.yaml")) || existsSync6(join7(active, "run.json")))
+    if (existsSync6(join8(active, "goal.yaml")) || existsSync6(join8(active, "run.json")))
       return active;
-    const legacy = join7(legacyBase, slug);
-    if (existsSync6(join7(legacy, "goal.yaml")) || existsSync6(join7(legacy, "run.json")))
+    const legacy = join8(legacyBase, slug);
+    if (existsSync6(join8(legacy, "goal.yaml")) || existsSync6(join8(legacy, "run.json")))
       return legacy;
     return active;
   }
   contractPath(slug) {
-    return join7(this.locate(slug), "goal.yaml");
+    return join8(this.locate(slug), "goal.yaml");
   }
   folderSlugs(dir) {
     if (!existsSync6(dir))
       return [];
-    return readdirSync3(dir, { withFileTypes: true }).filter((d) => d.isDirectory() && existsSync6(join7(dir, d.name, "goal.yaml"))).map((d) => d.name);
+    return readdirSync3(dir, { withFileTypes: true }).filter((d) => d.isDirectory() && existsSync6(join8(dir, d.name, "goal.yaml"))).map((d) => d.name);
   }
   slugs() {
     return [...new Set([...this.folderSlugs(this.goalsDir), ...this.folderSlugs(this.roots.legacy.goals)])].sort();
@@ -9287,36 +9549,38 @@ class Store {
   }
   archive(slug) {
     const from = this.locate(slug);
-    const legacySource = from === join7(this.roots.legacy.goals, slug) && this.roots.legacy.goals !== this.goalsDir;
-    const to = legacySource ? join7(this.roots.legacy.archive, slug) : join7(this.archiveDir, slug);
-    mkdirSync2(dirname4(to), { recursive: true });
-    renameSync2(from, to);
+    const legacySource = from === join8(this.roots.legacy.goals, slug) && this.roots.legacy.goals !== this.goalsDir;
+    const to = legacySource ? join8(this.roots.legacy.archive, slug) : join8(this.archiveDir, slug);
+    mkdirSync3(dirname5(to), { recursive: true });
+    renameSync3(from, to);
   }
   readContract(slug, options = {}) {
-    const path = options.archived ? join7(this.archivedPath(slug), "goal.yaml") : this.contractPath(slug);
+    const path = options.archived ? join8(this.archivedPath(slug), "goal.yaml") : this.contractPath(slug);
     if (!existsSync6(path))
       return;
-    const text = readFileSync6(path, "utf8");
+    const text = readFileSync7(path, "utf8");
     return { ...parseContract2(text, { slug }), text };
   }
   readRunRaw(slug, options = {}) {
-    const path = join7(options.archived ? this.archivedPath(slug) : this.locate(slug), "run.json");
+    const path = join8(options.archived ? this.archivedPath(slug) : this.locate(slug), "run.json");
     if (!existsSync6(path))
       return;
-    const text = readFileSync6(path, "utf8");
+    const text = readFileSync7(path, "utf8");
     return { text, duplicates: duplicateJsonKeys(text) };
   }
+  lineageOf;
   readRun(slug, options = {}) {
     const raw = this.readRunRaw(slug, options);
     if (!raw || raw.duplicates.length)
       return;
-    return parseRunText(raw.text);
+    const run = parseRunText(raw.text);
+    return run && this.lineageOf ? withLineage(run, this.lineageOf(run)) : run;
   }
   keepCorruptRun(slug, text, at = Date.now()) {
     const dir = this.locate(slug);
-    mkdirSync2(dir, { recursive: true });
-    const path = join7(dir, `run.json.corrupt-${at}.json`);
-    writeFileSync(path, text, { mode: 384 });
+    mkdirSync3(dir, { recursive: true });
+    const path = join8(dir, `run.json.corrupt-${at}.json`);
+    writeFileSync2(path, text, { mode: 384 });
     return path;
   }
   writeRun(state, options = {}) {
@@ -9335,8 +9599,8 @@ class Store {
     const now = Date.now();
     const writtenBy = { pid: process.pid, startedAt: this.writerStartedAt, sessionID: state.sessionID };
     const dir = this.locate(slug);
-    mkdirSync2(dir, { recursive: true });
-    const path = join7(dir, "run.json");
+    mkdirSync3(dir, { recursive: true });
+    const path = join8(dir, "run.json");
     const tmp = `${path}.${process.pid}.${now}.tmp`;
     const fd = openSync2(tmp, "w", 384);
     try {
@@ -9353,7 +9617,7 @@ class Store {
       } catch {}
       return this.refuseStale(state, mine, runGeneration(again), again.runId !== state.runId ? "superseded" : "stale");
     }
-    renameSync2(tmp, path);
+    renameSync3(tmp, path);
     state.revision = next;
     state.writtenAt = now;
     state.writtenBy = writtenBy;
@@ -9381,9 +9645,9 @@ class Store {
     return { written: false, journalled, reason, mine, disk };
   }
   writeContractSnapshot(slug, runId, lock, text) {
-    const dir = join7(this.locate(slug), "evidence", runId);
-    mkdirSync2(dir, { recursive: true });
-    const path = join7(dir, `contract-${lock}.yaml`);
+    const dir = join8(this.locate(slug), "evidence", runId);
+    mkdirSync3(dir, { recursive: true });
+    const path = join8(dir, `contract-${lock}.yaml`);
     if (existsSync6(path))
       return;
     this.writeAtomic(path, text);
@@ -9433,9 +9697,9 @@ class Store {
   }
   restoreLocked(slug, runId, lock, discarded) {
     const locked = this.lockedSnapshot(slug, runId, lock);
-    const dir = join7(this.locate(slug), "evidence", runId);
-    mkdirSync2(dir, { recursive: true });
-    const kept = join7(dir, `divergent-${discarded.lock}-${Date.now()}.yaml`);
+    const dir = join8(this.locate(slug), "evidence", runId);
+    mkdirSync3(dir, { recursive: true });
+    const kept = join8(dir, `divergent-${discarded.lock}-${Date.now()}.yaml`);
     this.writeAtomic(kept, discarded.text);
     const current = this.readContract(slug);
     if (!current || current.lock !== discarded.lock)
@@ -9447,9 +9711,9 @@ class Store {
     return this.lockedSnapshot(slug, runId, lock);
   }
   lockedSnapshot(slug, runId, lock) {
-    const keyed = join7(this.locate(slug), "evidence", runId, `contract-${lock}.yaml`);
-    const first = join7(this.locate(slug), "evidence", runId, "contract.yaml");
-    const text = readFileSync6(existsSync6(keyed) ? keyed : first, "utf8");
+    const keyed = join8(this.locate(slug), "evidence", runId, `contract-${lock}.yaml`);
+    const first = join8(this.locate(slug), "evidence", runId, "contract.yaml");
+    const text = readFileSync7(existsSync6(keyed) ? keyed : first, "utf8");
     if (parseContract2(text, { slug }).lock !== lock)
       throw new Error("Prior locked amendment snapshot is unavailable");
     return text;
@@ -9463,13 +9727,13 @@ class Store {
     } finally {
       closeSync2(fd);
     }
-    renameSync2(tmp, path);
+    renameSync3(tmp, path);
   }
   recent(slug, n) {
-    const path = join7(this.locate(slug), "ledger.jsonl");
+    const path = join8(this.locate(slug), "ledger.jsonl");
     if (!existsSync6(path))
       return [];
-    const lines = readFileSync6(path, "utf8").trimEnd().split(`
+    const lines = readFileSync7(path, "utf8").trimEnd().split(`
 `);
     const out = [];
     for (const line of lines.slice(-n)) {
@@ -9479,17 +9743,20 @@ class Store {
     }
     return out;
   }
+  all(slug) {
+    return this.recent(slug, Number.MAX_SAFE_INTEGER);
+  }
   ledger(slug, event, options = {}) {
     const dir = options.archived ? this.archivedPath(slug) : this.locate(slug);
-    mkdirSync2(dir, { recursive: true });
-    appendFileSync(join7(dir, "ledger.jsonl"), `${JSON.stringify({ t: Date.now(), ...event })}
+    mkdirSync3(dir, { recursive: true });
+    appendFileSync(join8(dir, "ledger.jsonl"), `${JSON.stringify({ t: Date.now(), ...event })}
 `, { mode: 384 });
   }
   readLedger(slug, limit = 50) {
-    const path = join7(this.locate(slug), "ledger.jsonl");
+    const path = join8(this.locate(slug), "ledger.jsonl");
     if (!existsSync6(path))
       return [];
-    return readFileSync6(path, "utf8").split(`
+    return readFileSync7(path, "utf8").split(`
 `).filter(Boolean).slice(-limit).flatMap((line) => {
       try {
         return [JSON.parse(line)];
@@ -9499,9 +9766,9 @@ class Store {
     });
   }
   evidence(slug, runId, name, data) {
-    const dir = join7(this.locate(slug), "evidence", runId);
-    mkdirSync2(dir, { recursive: true });
-    const file = join7(dir, `${name}.json`);
+    const dir = join8(this.locate(slug), "evidence", runId);
+    mkdirSync3(dir, { recursive: true });
+    const file = join8(dir, `${name}.json`);
     const fd = openSync2(file, "w", 384);
     try {
       writeSync2(fd, `${JSON.stringify(data, null, 2)}
@@ -9744,68 +10011,6 @@ function recordTurn(state, _contract, inputs) {
   return { turn: state.turn, changed, progress, claimHonoured, ...mined ? { mined } : {}, couldNotSee };
 }
 
-// src/engine/harness.ts
-function capabilityList(capabilities) {
-  return Object.keys(capabilities).filter((key) => capabilities[key]);
-}
-var CLEO_HOOK_PROVIDER = "CLEO_HOOK_PROVIDER";
-function harnessFromHookProvider(value) {
-  switch ((value ?? "").trim()) {
-    case "claude-code":
-      return "claude";
-    case "codex":
-      return "codex";
-    case "kimi":
-      return "kimi";
-    default:
-      return "unknown";
-  }
-}
-var TICK_CAPABILITIES = {
-  start: false,
-  continuation: true,
-  events: false,
-  tools: false,
-  forms: false,
-  verifier: false,
-  tui: false,
-  steering: false,
-  transcript: true,
-  version: false,
-  humanApproval: false
-};
-var KIMI_STOP_RETRIGGER_LIMIT = 1;
-var KIMI_TICK_CAPABILITIES = { ...TICK_CAPABILITIES, continuation: false };
-var KIMI_NO_CONTINUATION = "Kimi Code's Stop hook can only re-trigger once, so it cannot keep an agent working turn after turn";
-function tickAdapterFor(name) {
-  const tick = {
-    name,
-    capabilities: TICK_CAPABILITIES,
-    identity: () => ({ name, version: null, capabilities: null }),
-    admission: () => ({ kind: "owner-only", reason: "CLEO starts the goal; the Stop dispatcher only continues and verifies it" }),
-    continuation: (tail, reason) => ({ kind: "stop-block", tail, reason, payload: JSON.stringify({ decision: "block", reason }) }),
-    events: () => ({ kind: "stop-only", detail: "the dispatcher sees the turn only when it ends; there is no live event stream" }),
-    forms: null,
-    verification: { kind: "host-only", reason: "the tick has no session to spawn the independent verifier child in" }
-  };
-  if (name !== "kimi")
-    return tick;
-  return {
-    ...tick,
-    capabilities: KIMI_TICK_CAPABILITIES,
-    identity: () => ({
-      name,
-      version: null,
-      capabilities: capabilityList(KIMI_TICK_CAPABILITIES),
-      continuationLimit: KIMI_STOP_RETRIGGER_LIMIT
-    }),
-    continuation: () => ({ kind: "none", reason: KIMI_NO_CONTINUATION })
-  };
-}
-function tickAdapter(env = process.env) {
-  return tickAdapterFor(harnessFromHookProvider(env[CLEO_HOOK_PROVIDER]));
-}
-
 // src/engine/tick.ts
 var TICK_LIMITS = { blockerRepeats: 3, stallTurns: 3, recoveryAt: 2, backstopTurns: 200 };
 var TICK_COOLDOWN_MS = 1500;
@@ -9848,6 +10053,7 @@ function liveRun(store, log) {
   }
   let live;
   let unreadable = false;
+  const foreign = [];
   for (const slug of slugs) {
     let state;
     try {
@@ -9859,10 +10065,14 @@ function liveRun(store, log) {
     }
     if (!state?.slug || TERMINAL.includes(state.status))
       continue;
+    if (state.harness?.name === "opencode") {
+      foreign.push(slug);
+      continue;
+    }
     if (!live || (state.updatedAt ?? 0) > (live.updatedAt ?? 0))
       live = state;
   }
-  return { live, unreadable };
+  return { live, unreadable, foreign };
 }
 async function tick(deps) {
   const log = [];
@@ -9901,7 +10111,9 @@ async function tick(deps) {
     log.push("no .opencode/goals or .cleo/goals directory; nothing to tick");
     return { stdout: "", log, harness };
   }
-  const { live, unreadable } = liveRun(deps.store, log);
+  const { live, unreadable, foreign } = liveRun(deps.store, log);
+  for (const slug of foreign ?? [])
+    log.push(`goal ${slug} is driven by OpenCode, which keeps its own record of the owner's approvals; not ticked`);
   if (!live && unreadable) {
     log.push("a run record could not be read; cannot rule out a live goal - holding");
     return { stdout: HOLD, log, harness };
@@ -10007,7 +10219,8 @@ async function tick(deps) {
       const demoted = new Set((outcome.demotions ?? []).map((d) => d.criterion));
       for (const r of outcome.results) {
         const prev = live.criteria[r.id];
-        const status = r.pass ? "pass" : r.by === "disputed" ? "disputed" : demoted.has(r.id) ? "stale" : "fail";
+        const refused = !r.pass && r.by === "human" && prev?.by === "human" && prev.status === "pass";
+        const status = r.pass ? "pass" : refused ? "unknown" : r.by === "disputed" ? "disputed" : demoted.has(r.id) ? "stale" : "fail";
         live.criteria[r.id] = { status, by: r.by, at: now, detail: r.detail.slice(0, 600), rejections: prev?.rejections ?? 0, ...r.evidence ? { evidence: r.evidence } : !r.pass && prev?.evidence ? { evidence: prev.evidence } : {} };
       }
       live.verdict = { passed: outcome.passed, lines: outcome.lines.slice(0, 20), at: now, turn: live.turn };
@@ -10058,12 +10271,12 @@ async function tick(deps) {
 }
 
 // src/verify/pipeline.ts
-import { existsSync as existsSync9, readFileSync as readFileSync9 } from "node:fs";
+import { existsSync as existsSync9, readFileSync as readFileSync10 } from "node:fs";
 
 // src/util/shell.ts
 import { spawn as spawn3, spawnSync as spawnSync2 } from "node:child_process";
-import { readdirSync as readdirSync4, readFileSync as readFileSync7 } from "node:fs";
-import { join as join8 } from "node:path";
+import { readdirSync as readdirSync4, readFileSync as readFileSync8 } from "node:fs";
+import { join as join9 } from "node:path";
 var LIMIT = 64 * 1024;
 var clip = (out) => out.length > LIMIT ? `${out.slice(0, LIMIT / 4)}
 …[truncated ${out.length - LIMIT / 2} chars]…
@@ -10108,7 +10321,7 @@ function readProc(procRoot, deadline, why) {
     if (!/^\d+$/.test(entry))
       continue;
     try {
-      const stat = readFileSync7(join8(procRoot, entry, "stat"), "utf8");
+      const stat = readFileSync8(join9(procRoot, entry, "stat"), "utf8");
       const fields = stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/);
       out.set(Number(entry), { ppid: Number(fields[1]), pgid: Number(fields[2]), start: fields[19] ?? "" });
     } catch {}
@@ -10323,10 +10536,10 @@ var tail = (text, lines = 12, chars = 1200) => {
 
 // src/verify/evidence.ts
 import { createHash as createHash4 } from "node:crypto";
-import { existsSync as existsSync8, readFileSync as readFileSync8 } from "node:fs";
-import { isAbsolute as isAbsolute3, join as join9, normalize as normalize2, relative as relative3 } from "node:path";
+import { existsSync as existsSync8, readFileSync as readFileSync9 } from "node:fs";
+import { isAbsolute as isAbsolute3, join as join10, normalize as normalize2, relative as relative3 } from "node:path";
 function inside3(root, path) {
-  const full = normalize2(isAbsolute3(path) ? path : join9(root, path));
+  const full = normalize2(isAbsolute3(path) ? path : join10(root, path));
   const rel = relative3(root, full);
   return rel && !rel.startsWith("..") && !isAbsolute3(rel) ? full : rel === "" ? full : undefined;
 }
@@ -10343,7 +10556,7 @@ function captureFileDigests(root, paths) {
       continue;
     }
     try {
-      out[path] = digestOf(readFileSync8(full));
+      out[path] = digestOf(readFileSync9(full));
     } catch {
       out[path] = UNREADABLE;
     }
@@ -10407,7 +10620,7 @@ ${result.stderr}` : ""))}`, raw: runs };
       const path = inside3(root, check.path);
       if (!path || !existsSync9(path))
         return { pass: false, detail: `${check.path} not found` };
-      const text = readFileSync9(path, "utf8");
+      const text = readFileSync10(path, "utf8");
       const ok = check.text ? text.includes(check.text) : new RegExp(check.regex, "m").test(text);
       return { pass: ok, detail: ok ? `${check.path} contains the expected ${check.text ? "text" : "pattern"}` : `${check.path} lacks ${check.text ? `"${check.text}"` : `/${check.regex}/`}` };
     }
@@ -10476,7 +10689,7 @@ function checkQuotes(root, verdict) {
       return { ok: false, why: `cited file ${item.path} does not exist` };
     if (!item.quote || collapse(item.quote).length < 8)
       return { ok: false, why: `quote from ${item.path} is too short to check` };
-    const raw = readFileSync9(path, "utf8");
+    const raw = readFileSync10(path, "utf8");
     const hit = (hay, needle) => collapse(hay).includes(collapse(needle));
     if (!hit(raw, item.quote) && !hit(decodeEntities(raw), decodeEntities(item.quote)))
       return { ok: false, why: `quoted text not found in ${item.path} (raw or entity-decoded)` };
@@ -10508,7 +10721,28 @@ async function verifyClaim(contract, state, deps) {
       detail: demotionReason(binding).slice(0, 600)
     };
   }
-  const ownerFinal = (id) => state.criteria[id]?.status === "pass" && state.criteria[id]?.by === "human";
+  const guarded = deps.guarded === true;
+  const signedOff = (id) => state.criteria[id]?.status === "pass" && state.criteria[id]?.by === "human";
+  const events = deps.ledger?.() ?? [];
+  const start = events.findIndex((e) => e.type === "start" && e.runId === state.runId);
+  const mine = start < 0 ? [] : events.slice(start);
+  const lastWord = (id) => mine.findLast((e) => (e.type === "approve" || e.type === "reject") && e.criterion === id && (e.runId === undefined || e.runId === state.runId));
+  const seen = (id) => deps.receipts?.(id);
+  const ownerFinal = (id) => signedOff(id) && guarded && seen(id) === "approve" && lastWord(id)?.type === "approve";
+  const notHonoured = (id) => {
+    if (!signedOff(id) || ownerFinal(id))
+      return;
+    if (!guarded)
+      return "a human pass is not honoured on this path: it has no write guard, so the record could be the worker's own. Sign it off on OpenCode, or with a phase-C signature.";
+    const word = lastWord(id);
+    if (seen(id) === "reject" || word?.type === "reject")
+      return "a human pass is not honoured: the owner's last recorded decision on this criterion in this run is a rejection";
+    if (!word)
+      return "a human pass is not honoured without a journaled approval of this criterion in this run";
+    if (seen(id) === undefined)
+      return "a human pass is not honoured without an approval this engine process saw the owner give: it was recorded before a restart, or written by someone else. Approve it again.";
+    return;
+  };
   const checkable = [...contract.criteria, ...contract.invariants].filter((c) => isHostCheck(c.check));
   for (const [index, c] of checkable.entries()) {
     if (ownerFinal(c.id)) {
@@ -10567,10 +10801,9 @@ async function verifyClaim(contract, state, deps) {
       }
     }
   }
-  const needsHuman = contract.criteria.filter((c) => c.check.kind === "human" && !(state.criteria[c.id]?.status === "pass" && state.criteria[c.id]?.by === "human")).map((c) => c.id);
+  const needsHuman = contract.criteria.filter((c) => c.check.kind === "human" && !ownerFinal(c.id)).map((c) => c.id);
   for (const c of contract.criteria.filter((c) => c.check.kind === "human")) {
-    const s = state.criteria[c.id];
-    results.push({ id: c.id, pass: s?.status === "pass" && s.by === "human", by: "human", detail: s?.status === "pass" ? "approved by the owner" : "awaiting owner sign-off" });
+    results.push({ id: c.id, pass: ownerFinal(c.id), by: "human", detail: ownerFinal(c.id) ? "approved by the owner" : notHonoured(c.id) ?? "awaiting owner sign-off" });
   }
   const required = new Set([...contract.criteria.filter((c) => c.essential).map((c) => c.id), ...contract.invariants.map((c) => c.id)]);
   const failed = results.filter((r) => required.has(r.id) && !r.pass && r.by !== "human");
@@ -10619,8 +10852,8 @@ async function verifyClaim(contract, state, deps) {
 
 // src/engine/store-migration.ts
 import { createHash as createHash5 } from "node:crypto";
-import { cpSync, existsSync as existsSync10, mkdirSync as mkdirSync3, readdirSync as readdirSync5, readFileSync as readFileSync10, rmSync, statSync as statSync3 } from "node:fs";
-import { dirname as dirname5, join as join10 } from "node:path";
+import { cpSync, existsSync as existsSync10, mkdirSync as mkdirSync4, readdirSync as readdirSync5, readFileSync as readFileSync11, rmSync, statSync as statSync4 } from "node:fs";
+import { dirname as dirname6, join as join11 } from "node:path";
 class StoreMigrationError extends Error {
 }
 var sha2562 = (text) => createHash5("sha256").update(text).digest("hex");
@@ -10629,7 +10862,7 @@ function walkGoalDir(dir) {
   const symlinks = [];
   const visit = (abs, rel) => {
     for (const entry of readdirSync5(abs, { withFileTypes: true })) {
-      const childAbs = join10(abs, entry.name);
+      const childAbs = join11(abs, entry.name);
       const childRel = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isSymbolicLink()) {
         symlinks.push(childRel);
@@ -10641,8 +10874,8 @@ function walkGoalDir(dir) {
       }
       if (!entry.isFile())
         continue;
-      const bytes = statSync3(childAbs).size;
-      entries.push({ rel: childRel, bytes, sha256: sha2562(readFileSync10(childAbs)) });
+      const bytes = statSync4(childAbs).size;
+      entries.push({ rel: childRel, bytes, sha256: sha2562(readFileSync11(childAbs)) });
     }
   };
   visit(dir, "");
@@ -10674,12 +10907,12 @@ function planStoreMigration(store, target) {
     const slugs = archived ? store.archivedSlugs() : store.slugs();
     for (const slug of slugs) {
       const from = archived ? store.archivedPath(slug) : store.dir(slug);
-      const to = archived ? join10(target.archive, slug) : join10(target.goals, slug);
+      const to = archived ? join11(target.archive, slug) : join11(target.goals, slug);
       const walk = walkGoalDir(from);
       if (walk.symlinks.length)
         warnings.push(`${archived ? "archive" : "live"}:${slug} contains ${walk.symlinks.length} symlink(s) (${walk.symlinks.slice(0, 3).join(", ")}); the move must rename the folder rather than copy through them`);
       const run = archived ? store.readRun(slug, { archived: true }) : store.readRun(slug);
-      const hasRunFile = existsSync10(join10(from, "run.json"));
+      const hasRunFile = existsSync10(join11(from, "run.json"));
       const status = run?.status ?? (hasRunFile ? "unknown" : "draft");
       const entry = {
         slug,
@@ -10729,7 +10962,7 @@ function executeStoreMigration(store, target, options = {}) {
   const moved = [];
   const skipped = plan.goals.filter((goal) => !goal.migratable).map((goal) => ({ slug: goal.slug, archived: goal.archived, reason: goal.reason ?? "not migratable" }));
   for (const goal of plan.goals.filter((entry) => entry.migratable)) {
-    mkdirSync3(dirname5(goal.to), { recursive: true });
+    mkdirSync4(dirname6(goal.to), { recursive: true });
     cpSync(goal.from, goal.to, { recursive: true, force: false, errorOnExist: true, preserveTimestamps: true });
     const copied = walkGoalDir(goal.to);
     if (copied.digest !== goal.digest || copied.files !== goal.files) {
@@ -10751,8 +10984,8 @@ function executeStoreMigration(store, target, options = {}) {
 }
 
 // src/engine/start.ts
-import { mkdirSync as mkdirSync4, realpathSync as realpathSync4, writeFileSync as writeFileSync2 } from "node:fs";
-import { dirname as dirname7, join as join13, resolve as resolve4 } from "node:path";
+import { mkdirSync as mkdirSync5, realpathSync as realpathSync5, writeFileSync as writeFileSync3 } from "node:fs";
+import { dirname as dirname8, join as join14, resolve as resolve5 } from "node:path";
 
 // src/util/ids.ts
 var CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -11009,18 +11242,18 @@ function triageRefusal(assessment) {
 }
 
 // src/engine/inventory.ts
-import { existsSync as existsSync11, readFileSync as readFileSync11, statSync as statSync4 } from "node:fs";
-import { join as join12 } from "node:path";
+import { existsSync as existsSync11, readFileSync as readFileSync12, statSync as statSync5 } from "node:fs";
+import { join as join13 } from "node:path";
 
 // src/engine/registry.ts
-import { homedir as homedir2, tmpdir } from "node:os";
-import { dirname as dirname6, join as join11 } from "node:path";
+import { homedir as homedir3, tmpdir } from "node:os";
+import { dirname as dirname7, join as join12 } from "node:path";
 var byPriorityThenRecency = (a, b) => {
   const wa = a.priority === "high" ? 3 : a.priority === "medium" ? 2 : a.priority === "low" ? 1 : 0;
   const wb = b.priority === "high" ? 3 : b.priority === "medium" ? 2 : b.priority === "low" ? 1 : 0;
   return wb - wa || (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
 };
-var DEFAULT_REGISTRY_PATH = join11(homedir2(), ".local", "share", "opencode", "goal-registry.json");
+var DEFAULT_REGISTRY_PATH = join12(homedir3(), ".local", "share", "opencode", "goal-registry.json");
 
 // src/engine/launches.ts
 function launchView(p) {
@@ -11070,14 +11303,14 @@ function projectInventory(store, live = [], options = {}) {
           issues.push(`${i.path}: ${i.message}`);
       const saved = !archived ? preferredRun(store.readRun(slug), liveBySlug.get(slug)) : store.readRun(slug, { archived: true });
       const run = readableRun(saved) ? saved : undefined;
-      if (existsSync11(join12(dir, "run.json")) && !run)
+      if (existsSync11(join13(dir, "run.json")) && !run)
         issues.push("Run state is unreadable; status/progress/session cannot be inferred");
       let contract = read?.contract;
       if (run && read?.lock !== run.lock) {
         contract = undefined;
         for (const name of [`contract-${run.lock}.yaml`, "contract.yaml"]) {
           try {
-            const locked = parseContract2(readFileSync11(join12(dir, "evidence", run.runId, name), "utf8"), { slug });
+            const locked = parseContract2(readFileSync12(join13(dir, "evidence", run.runId, name), "utf8"), { slug });
             if (locked.contract && locked.lock === run.lock) {
               contract = locked.contract;
               break;
@@ -11087,12 +11320,12 @@ function projectInventory(store, live = [], options = {}) {
         issues.push("Disk contract differs from the locked generation");
       }
       const states = run ? Object.values(run.criteria).filter((c) => c && typeof c === "object") : [];
-      const status = run?.status ?? (existsSync11(join12(dir, "run.json")) ? "unknown" : "draft");
+      const status = run?.status ?? (existsSync11(join13(dir, "run.json")) ? "unknown" : "draft");
       const terminal = run ? isTerminal(run.status) : false;
       let updatedAt = run?.updatedAt ?? 0;
       if (!run)
         try {
-          updatedAt = statSync4(join12(dir, "goal.yaml")).mtimeMs;
+          updatedAt = statSync5(join13(dir, "goal.yaml")).mtimeMs;
         } catch {}
       const key = `${archived ? "archive" : "live"}:${slug}:${run?.runId ?? read?.lock ?? "invalid"}`;
       const launch = !archived ? options.launches?.filter((p) => p.slug === slug).sort((a, b) => Number(b.status === "executing") - Number(a.status === "executing") || b.createdAt - a.createdAt)[0] : undefined;
@@ -11113,7 +11346,7 @@ function projectInventory(store, live = [], options = {}) {
         ...launch ? { launch: launchView(launch) } : {},
         ...run?.priority ?? contract?.priority ? { priority: run?.priority ?? contract?.priority } : {},
         ...contract ? { intent: contract.intent.verbatim, outcome: contract.outcome, meta: contract.meta, ...contract.supersedes ? { supersedes: contract.supersedes } : {}, ...contract.execution.agent ? { configuredAgent: contract.execution.agent } : {}, steps: contract.plan.map((s) => ({ id: s.id, title: s.title, status: run?.steps[s.id] ?? "pending" })) } : {},
-        sessionState: run || existsSync11(join12(dir, "run.json")) ? "unknown" : "unassigned",
+        sessionState: run || existsSync11(join13(dir, "run.json")) ? "unknown" : "unassigned",
         ...issues.length ? { issues } : {},
         ...options.detailsForKey === key && contract ? { details: { criteria: [...contract.criteria.map((c) => ({ ...c, invariant: false })), ...contract.invariants.map((c) => ({ ...c, invariant: true }))].map((c) => {
           const state = run?.criteria[c.id];
@@ -11142,7 +11375,7 @@ ${formatIssues2(read.issues)}` };
 var SLUG_SHAPE = /^[a-z0-9][a-z0-9-]*$/;
 var canonical2 = (p) => {
   try {
-    return realpathSync4(p);
+    return realpathSync5(p);
   } catch {
     return p;
   }
@@ -11205,7 +11438,7 @@ async function admitStart(ports, request) {
   }
   const commandChecks = [...contract.criteria, ...contract.invariants].filter((c) => c.check.kind === "command");
   const workspace = contract.workspace?.trim();
-  const exec = workspace && workspace !== "." ? resolve4(ports.root, workspace) : ports.root;
+  const exec = workspace && workspace !== "." ? resolve5(ports.root, workspace) : ports.root;
   if (exec !== ports.root && canonical2(topLevel(exec) ?? "") !== canonical2(exec))
     return refuse(`Refused to start "${slug}": workspace "${contract.workspace}" is not a git work-tree root inside the project. Use a linked worktree (e.g. .worktrees/<slug>) or omit workspace. Fix the contract and /goal start again.`);
   const rehearsal = [];
@@ -11280,10 +11513,11 @@ function commitStart(ports, admitted, request, extra = {}) {
   const written = store.writeRun(state, existing ? { replace: true } : {}).written;
   if (!written)
     return { ok: false, reason: `Refused: the run record for "${state.slug}" on disk is a newer generation than this start; nothing was started. Inspect it, or reload, and start again.` };
+  ports.witness?.(state);
   store.evidence(state.slug, state.runId, "contract", { lock, text });
-  const snapshot = join13(store.locate(state.slug), "evidence", state.runId, "contract.yaml");
-  mkdirSync4(dirname7(snapshot), { recursive: true });
-  writeFileSync2(snapshot, text);
+  const snapshot = join14(store.locate(state.slug), "evidence", state.runId, "contract.yaml");
+  mkdirSync5(dirname8(snapshot), { recursive: true });
+  writeFileSync3(snapshot, text);
   if (rehearsal.length) {
     store.evidence(state.slug, state.runId, "rehearsal", { at: Date.now(), results: rehearsal });
     store.ledger(state.slug, { type: "rehearsal", turn: 0, baseline: rehearsal.map((r) => ({ id: r.id, pass: r.pass })) });
@@ -11377,7 +11611,7 @@ if (sub === "export") {
       usage();
     let text;
     try {
-      text = readFileSync12(verify, "utf8");
+      text = readFileSync13(verify, "utf8");
     } catch (error) {
       console.error(`ocg export --verify: cannot read ${verify}: ${error instanceof Error ? error.message : String(error)}`);
       process.exit(1);
@@ -11395,7 +11629,7 @@ if (sub === "export") {
       process.stdout.write(text);
     else {
       const target = assertOutsideStores(root, out);
-      writeFileSync3(target, text);
+      writeFileSync4(target, text);
       const bundle = JSON.parse(text);
       process.stdout.write(`${JSON.stringify({ ok: true, out: target, goals: bundle.goals.length, bytes: Buffer.byteLength(text) })}
 `);
@@ -11457,7 +11691,7 @@ if (sub === "start") {
   if (adapter.identity().name === "unknown")
     console.error('ocg start: warning: CLEO_HOOK_PROVIDER is not set or is not recognised, so the run will record its harness as "unknown". Set it to claude-code or codex, as `cleo goal install` does.');
   const actor = { sessionID: flag("--actor") ?? process.env.CLEO_SESSION_ID, agent: flag("--agent") ?? process.env.CLEO_AGENT_ID };
-  const ports = { root, runs: new Map, store, cache: new Map };
+  const ports = { root, runs: new Map, store, cache: new Map, witness: (state) => void witnessStart(root, state) };
   const admitted = await admitStart(ports, { slug, sessionID, source: "command", adapter, actor });
   if (!admitted.ok)
     refuse(admitted.reason);
@@ -11519,12 +11753,18 @@ var result = await tick({
   recentEvents: (slug, n) => store.recent(slug, n),
   readTranscript: (path) => {
     try {
-      return readFileSync12(path, "utf8");
+      return readFileSync13(path, "utf8");
     } catch {
       return;
     }
   },
-  verify: (state, contract, contractText, budget) => verifyClaim(contract, state, { root, contractText, shell: boundedShell(runShell, budget.remainingMs) })
+  verify: (state, contract, contractText, budget) => verifyClaim(contract, state, {
+    root,
+    contractText,
+    shell: boundedShell(runShell, budget.remainingMs),
+    ledger: () => store.all(state.slug),
+    guarded: hasWriteGuard(tickAdapter(process.env).identity())
+  })
 }).catch((error) => {
   console.error(`ocg tick: failed (${error instanceof Error ? error.message : String(error)}); holding the session`);
   return { stdout: JSON.stringify({ final: false }), log: [] };

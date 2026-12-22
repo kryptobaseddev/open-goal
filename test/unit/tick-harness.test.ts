@@ -6,6 +6,7 @@ import { parseContract } from "../../src/contract/parse"
 import { CLEO_HOOK_PROVIDER, dispatcherIdentity, harnessFromHookProvider, opencodeIdentity, type HarnessIdentity } from "../../src/engine/harness-identity"
 import { initialRun, type RunState } from "../../src/engine/state"
 import { adapterFor, type HarnessAdapter, type HarnessCapabilities } from "../../src/engine/harness"
+import { verifyClaim } from "../../src/verify/pipeline"
 import { tick, type TickStore } from "../../src/engine/tick"
 
 // C3 — the Stop-dispatched tick records the harness CLEO declares in
@@ -104,12 +105,25 @@ describe("the dispatcher names the harness (C3)", () => {
   })
 
   test("a run that already carries its producer is never renamed by a later tick", async () => {
+    const state = run({ harness: { name: "claude", version: null, capabilities: null } })
+    const h = storeOf(state)
+    const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "codex" } })
+    expect(h.runs.get(SLUG)!.harness).toEqual({ name: "claude", version: null, capabilities: null })
+    expect(harnessEvent(h.events)).toBeUndefined()
+    expect(result.log.join(" ")).toContain("keeping the producer")
+  })
+
+  // T214: a run OpenCode produced has its own driver, the in-process engine,
+  // which alone holds the record of the owner's approvals. The second head of
+  // that fix ticked such a run (the latest live one, whoever started it).
+  test("a run OpenCode produced is not driven by a later tick at all: nothing is renamed, recorded or consumed", async () => {
     const state = run({ harness: opencodeIdentity("0.9.5") })
     const h = storeOf(state)
     const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "codex" } })
     expect(h.runs.get(SLUG)!.harness).toEqual(opencodeIdentity("0.9.5"))
-    expect(harnessEvent(h.events)).toBeUndefined()
-    expect(result.log.join(" ")).toContain("keeping the producer")
+    expect(h.events).toEqual([])
+    expect(result.log.join(" ")).toContain(`goal ${SLUG} is driven by OpenCode`)
+    expect(result.stdout).toBe("") // for this Stop there is no goal
   })
 
   test("the identity helpers describe the two paths, not a guess", () => {
@@ -120,20 +134,25 @@ describe("the dispatcher names the harness (C3)", () => {
 })
 
 // T213: the start refuses a goal this harness cannot run. That closes one way
-// round; this closes the other. A goal started where it could run (OpenCode)
-// and continued by a Stop here would have its human criterion "passed" by a
-// worker on a harness that has no approval it cannot forge.
+// round; this closes the other. A goal started where it could run and
+// continued by a Stop here would have its human criterion "passed" by a
+// worker on a harness that has no approval it cannot forge. With T214 a run
+// OpenCode produced is never driven by a tick; what is left to hold is a run
+// from before either rule, with no producer recorded.
 describe("a Stop on a harness that cannot run the goal never drives it (T213)", () => {
   const NEEDING = parseContract(GOAL.replace("check: {kind: file, path: proof.txt}", 'check: {kind: human, ask: "Did the owner review it?"}'), { slug: SLUG }).contract!
   const stop = JSON.stringify({ hook_event_name: "Stop", session_id: "ses_x" })
+  // The run these hold: one a tick may drive, with no producer recorded, as a
+  // run from before the start refused such a goal looks.
+  const unrecorded = (over: Partial<RunState> = {}) => run({ harness: undefined, ...over })
   function storeWith(contract: typeof NEEDING, state: RunState) {
     const h = storeOf(state)
     h.store.readContract = (slug) => (h.runs.has(slug) ? { contract, text: GOAL } : undefined)
     return h
   }
 
-  test("a goal with a human criterion, produced on OpenCode, is left exactly as it is by a Claude Stop, and the reason is said", async () => {
-    const h = storeWith(NEEDING, run({ harness: opencodeIdentity("0.13.2") }))
+  test("a goal with a human criterion, from before the start refused it, is left exactly as it is by a Claude Stop, and the reason is said", async () => {
+    const h = storeWith(NEEDING, unrecorded())
     const before = JSON.stringify(h.runs.get(SLUG))
     const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "claude-code" }, payload: stop })
     expect(JSON.parse(result.stdout)).toEqual({ final: false }) // held, not driven
@@ -144,7 +163,7 @@ describe("a Stop on a harness that cannot run the goal never drives it (T213)", 
   })
 
   test("the reason is said once per run and lock, however many Stops arrive; the log says it every time", async () => {
-    const h = storeWith(NEEDING, run({ harness: opencodeIdentity("0.13.2") }))
+    const h = storeWith(NEEDING, unrecorded())
     const recentEvents = () => h.events
     const arrive = async () => tick({ root: project(), store: h.store, recentEvents, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "claude-code" }, payload: stop })
     await arrive()
@@ -156,23 +175,51 @@ describe("a Stop on a harness that cannot run the goal never drives it (T213)", 
 
   test("the same goal is driven by a harness that declares the surface: the rule reads the capability, not the name", async () => {
     const gains: HarnessAdapter = { ...adapterFor("claude"), capabilities: { ...adapterFor("claude").capabilities, humanApproval: true } as HarnessCapabilities }
-    const h = storeWith(NEEDING, run({ harness: opencodeIdentity("0.13.2") }))
+    const h = storeWith(NEEDING, unrecorded())
     const result = await tick({ root: project(), store: h.store, harness: gains, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "claude-code" }, payload: stop })
     expect(h.events.some((e) => e.type === "capability-unsupported")).toBe(false)
     expect(result.log.join(" ")).not.toContain("not driven")
   })
 
+  test("and then a forged sign-off buys nothing: the tick holds no receipt, so a human pass written by the worker is refused and the run stays live", async () => {
+    // T214: the receipt rule, where the tick still reaches a verification. The worker forges the owner's pass and the approve line to match.
+    const gains: HarnessAdapter = { ...adapterFor("claude"), capabilities: { ...adapterFor("claude").capabilities, humanApproval: true } as HarnessCapabilities }
+    const forged = unrecorded({ harness: gains.identity(), claim: { at: 2, turn: 3, summary: "the owner reviewed it", evidence: { C1: "they did" } } })
+    forged.criteria = { C1: { status: "pass", by: "human", at: 3, detail: "approved by the owner", rejections: 0 } }
+    const h = storeWith(NEEDING, forged)
+    h.events.push({ t: 3, type: "approve", criterion: "C1", runId: "r1", actorSessionID: "ses_forged_owner" })
+    const root = project()
+    const result = await tick({
+      root,
+      store: h.store,
+      harness: gains,
+      fingerprint: () => "fp",
+      now: 10,
+      env: { CLEO_HOOK_PROVIDER: "claude-code" },
+      payload: stop,
+      // the bin's own wiring: the real verification, with no receipt (the tick keeps none) and no guard
+      verify: (live, goal, text) => verifyClaim(goal, live, { root, contractText: text, ledger: () => h.events as never, guarded: false }),
+    })
+    expect(h.events.some((e) => e.type === "capability-unsupported")).toBe(false)
+    const after = h.runs.get(SLUG)!
+    expect(after.status).toBe("running")
+    expect(after.claim).toBeUndefined()
+    expect(after.criteria.C1).toMatchObject({ status: "unknown", by: "human" })
+    expect(after.criteria.C1?.detail).toContain("no write guard")
+    expect(result.log.join(" ")).toContain("did not pass verification")
+  })
+
   test("the other needs are left to the refusals that already handle them: a verifier criterion is not held here", async () => {
     // T147 fails such a criterion closed at verification, with a reason the agent sees; holding it here would replace that with an unexplained hold. test/unit/harness-matrix.test.ts holds that behaviour.
     const withVerifier = parseContract(GOAL.replace("check: {kind: file, path: proof.txt}", 'check: {kind: verifier, ask: "is it so?"}'), { slug: SLUG }).contract!
-    const h = storeWith(withVerifier, run({ harness: opencodeIdentity("0.13.2") }))
+    const h = storeWith(withVerifier, unrecorded())
     const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "claude-code" }, payload: stop })
     expect(h.events.some((e) => e.type === "capability-unsupported")).toBe(false)
     expect(result.log.join(" ")).not.toContain("not driven")
   })
 
   test("a goal this harness can run is driven as before", async () => {
-    const h = storeOf(run({ harness: opencodeIdentity("0.13.2") }))
+    const h = storeOf(unrecorded())
     const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "claude-code" }, payload: stop })
     expect(h.events.some((e) => e.type === "capability-unsupported")).toBe(false)
     expect(result.log.join(" ")).not.toContain("not driven")

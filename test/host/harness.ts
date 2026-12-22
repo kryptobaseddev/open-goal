@@ -124,6 +124,11 @@ export async function startHost(options: HostOptions) {
     OPENCODE_DISABLE_AUTOUPDATE: "1",
   }
   delete env.BUN_BE_BUN
+  // T214: a host's lineage store is its own HOME's, by default. A unit test that
+  // built an engine in this process may have left OCGOAL_LINEAGE set for
+  // itself; a server must never inherit it, or every host in the run would
+  // share one store. A test that wants a file of its own names it in `env`.
+  delete env.OCGOAL_LINEAGE
   Object.assign(env, options.env ?? {})
 
   // T107: never reserve a port by opening and closing a listener — the number

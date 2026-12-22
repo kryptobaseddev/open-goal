@@ -317,11 +317,18 @@ describe("a run left verifying by a dead tick (T212)", () => {
     expect(result.stdout).toContain("the previous verification ended without a verdict")
   })
 
-  test("who produced the run does not decide: a tick may verify any run, and its dead verification is recovered whoever started the run", async () => {
+  // T214 turned the second half of that rule: a run produced by OpenCode is
+  // never driven by a tick, since it has its own engine and that engine's own
+  // record of the owner's approvals. So no tick verification of such a run is
+  // left dead to recover, and a tick leaves it exactly as it finds it.
+  test("a run produced by OpenCode is never driven by a tick: it is neither verified nor recovered by one, and nothing of it is touched", async () => {
     const h = storeOf(verifying({ harness: OPENCODE }), DEMO, [tickStarted])
-    await tick({ root: project(), store: h.store, recentEvents: h.recentEvents, fingerprint: () => "fp", now: stale })
-    expect(h.runs.get(SLUG)!.status).toBe("running")
-    expect(h.events.some((e) => e.type === "verify-interrupted")).toBe(true)
+    const before = JSON.stringify(h.runs.get(SLUG))
+    const result = await tick({ root: project(), store: h.store, recentEvents: h.recentEvents, fingerprint: () => "fp", now: stale })
+    expect(result.stdout).toBe("") // for this Stop there is no goal
+    expect(result.log.join(" ")).toContain(`goal ${SLUG} is driven by OpenCode`)
+    expect(JSON.stringify(h.runs.get(SLUG))).toBe(before)
+    expect(h.events.some((e) => e.type === "verify-interrupted")).toBe(false)
   })
 
   test("is left alone when the verification is not a dead tick's", async () => {

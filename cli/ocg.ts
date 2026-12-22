@@ -29,6 +29,7 @@ import { assertOutsideStores, canonicalJson, exportGoals, verifyBundle } from ".
 import { goalStatus, statusRollupInput } from "../src/cli/status"
 import { cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
 import { fingerprint } from "../src/util/git"
+import { hasWriteGuard, tickAdapter } from "../src/engine/harness"
 import { Store } from "../src/engine/store"
 import { tick, tickDeadlineAt } from "../src/engine/tick"
 import { verifyClaim } from "../src/verify/pipeline"
@@ -36,7 +37,7 @@ import { boundedShell, runShell } from "../src/util/shell"
 import { executeStoreMigration, planStoreMigration } from "../src/engine/store-migration"
 import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
 import { loadContractProvider } from "../src/contract/provider"
-import { tickAdapter } from "../src/engine/harness"
+import { witnessStart } from "../src/engine/lineage-store"
 import { admitStart, commitStart, type StartPorts } from "../src/engine/start"
 
 const argv = process.argv.slice(2)
@@ -198,7 +199,7 @@ if (sub === "start") {
   if (adapter.identity().name === "unknown")
     console.error('ocg start: warning: CLEO_HOOK_PROVIDER is not set or is not recognised, so the run will record its harness as "unknown". Set it to claude-code or codex, as `cleo goal install` does.')
   const actor = { sessionID: flag("--actor") ?? process.env.CLEO_SESSION_ID, agent: flag("--agent") ?? process.env.CLEO_AGENT_ID }
-  const ports: StartPorts = { root, runs: new Map(), store, cache: new Map() }
+  const ports: StartPorts = { root, runs: new Map(), store, cache: new Map(), witness: (state) => void witnessStart(root, state) }
   const admitted = await admitStart(ports, { slug, sessionID, source: "command", adapter, actor })
   if (!admitted.ok) refuse(admitted.reason)
   const committed = commitStart(ports, admitted, { sessionID, source: "command", actor })
@@ -272,7 +273,16 @@ const result = await tick({
   // Host checks only: a contract that asks for the independent verifier child is
   // the adapter's mechanism, and the tick does not claim to run one.
   // T212: each check gets only the time this tick has left before the dispatcher kills it.
-  verify: (state, contract, contractText, budget) => verifyClaim(contract, state, { root, contractText, shell: boundedShell(runShell, budget.remainingMs) }),
+  // T214: a recorded human pass counts only with the approval the engine journaled for it, and only behind a write guard.
+  // The tick has none, whatever a run's record says about its producer.
+  verify: (state, contract, contractText, budget) =>
+    verifyClaim(contract, state, {
+      root,
+      contractText,
+      shell: boundedShell(runShell, budget.remainingMs),
+      ledger: () => store.all(state.slug),
+      guarded: hasWriteGuard(tickAdapter(process.env).identity()),
+    }),
 }).catch((error: unknown) => {
   // A crash is never the answer. Empty stdout means "no live goal" to the
   // dispatcher, which would silently drop the run; holding keeps the session

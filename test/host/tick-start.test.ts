@@ -112,6 +112,17 @@ describe.each(RUNNERS)("ocg start: a goal starts through the runtime (T213, %s)"
     expect(p.run().status).toBe("complete")
   }, 30000)
 
+  test("the run it starts is witnessed in the lineage store, as the in-process engine witnesses its own starts (T214)", async () => {
+    const p = project(GOAL)
+    const store = join(p.root, "lineage-store.json")
+    const started = await ocg(p.root, ["start", SLUG, "--session", "ses_worker"], "", { OCGOAL_LINEAGE: store })
+    expect(started.code).toBe(0)
+    const run = p.run()
+    const data = JSON.parse(readFileSync(store, "utf8")) as { projects: Record<string, { runs: Record<string, Record<string, Record<string, unknown>>> }> }
+    const entries = Object.values(data.projects).flatMap((project) => Object.values(project.runs[SLUG] ?? {}))
+    expect(entries).toEqual([{ slug: SLUG, runId: run.runId, sessionID: "ses_worker", lock: run.lock, witnessedAt: expect.any(Number), witnessedBy: expect.any(Number) }])
+  }, 30000)
+
   test("who asked is taken from the environment when not given, and recorded: audited, not enforced", async () => {
     const p = project(GOAL)
     const started = await ocg(p.root, ["start", SLUG, "--session", "ses_worker"], "", { CLEO_SESSION_ID: "ses_from_env", CLEO_AGENT_ID: "an-agent" })
