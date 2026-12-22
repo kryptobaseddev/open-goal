@@ -1,7 +1,7 @@
 import type { EngineMessage } from "../server/messages"
 import { OwnerReviewStore, type ReviewChoice, type ReviewRequest } from "./owner-reviews"
 
-export type DecisionKind = "needs_review" | "paused-after-verdict" | "blocked" | "budget_limited" | "backstop_limited" | "amend-proposed" | "supersede-ack" | "complete" | "start-picker" | "owner-operation"
+export type DecisionKind = "needs_review" | "paused-after-verdict" | "blocked" | "budget_limited" | "backstop_limited" | "amend-proposed" | "supersede-ack" | "complete" | "start-picker" | "owner-operation" | "protected-change" | "owner-acts"
 export type DecisionTarget = { slug: string; runId?: string; sessionID?: string; lock: string; status: string }
 export type DecisionRequest = ReviewRequest & {
   kind: DecisionKind
@@ -11,6 +11,13 @@ export type DecisionRequest = ReviewRequest & {
   candidates: Record<string, DecisionTarget>
   extra: Record<string, unknown>
 }
+
+/** T197: kinds the host presents as its own native form where the server has
+ *  one (OpenCode 2.6 ctx.session.form), so no model turn has to ask. */
+export const NATIVE_DECISION_KINDS: ReadonlySet<DecisionKind> = new Set(["protected-change", "owner-acts"])
+/** T197: kinds whose choices stay valid while the run moves between running,
+ *  waiting and stopped states; each act checks its own status (ownerCan). */
+export const STATUS_FREE_KINDS: ReadonlySet<DecisionKind> = new Set(["protected-change", "owner-acts"])
 
 export function decisionChoices(request: DecisionRequest): ReviewChoice[] {
   return request.message.choices.map((c, i) => ({ value: String(i), label: c.label, description: `${c.act ? "" : "Guidance only; no operation: "}${c.run}` }))

@@ -20,6 +20,8 @@ import {
   parseContract,
   resetContractProvider,
   summarize,
+  renderSystemBlock,
+  withDelegateLine,
 } from "../../src/contract/provider"
 
 // T239: parse, render and lock resolve through @cleocode/core/goal when it is
@@ -60,6 +62,46 @@ describe("contract provider (T239)", () => {
     // The fields goal_status and the snapshot spread.
     expect(contractProviderStatus()).toEqual({ contractProvider: "cleocode-core@2026.12.15" })
     expect(lockOf("schema: goal/v1\n")).toBe(BUNDLED_PROVIDER.impl.lockOf("schema: goal/v1\n"))
+  })
+
+  test("T197: a core-served contract keeps autonomy.delegate, validated by the bundled parser", async () => {
+    const provider = await loadContractProvider()
+    expect(provider.name).toStartWith("cleocode-core@")
+    const yaml = (delegate: string) => `schema: goal/v1
+id: d
+title: Delegation survives the core provider
+intent: {verbatim: a lead may rebase}
+outcome: the delegate list is read
+non_goals: [none]
+criteria:
+  - id: C1
+    statement: one.txt exists
+    check: {kind: file, path: one.txt}
+autonomy: {delegate: ${delegate}}
+verification: {mode: host, max_rejections: 1}
+`
+    expect(parseContract(yaml("[rebase]")).contract?.autonomy.delegate).toEqual(["rebase"])
+    // The worker's system block keeps the delegate line, where the bundled renderer puts it.
+    const parsed = parseContract(yaml("[rebase]"))
+    const block = renderSystemBlock(parsed.contract!, parsed.lock)
+    expect(block).toContain("Delegated owner acts (owner-set): rebase.")
+    expect(block).toContain("You are never a delegate")
+    expect(block).toBe(BUNDLED_PROVIDER.impl.renderSystemBlock(parsed.contract!, parsed.lock))
+    const bad = parseContract(yaml("[merge]"))
+    expect(bad.contract).toBeUndefined()
+    expect(bad.issues.some((i) => i.path === "autonomy.delegate" && i.level === "error")).toBe(true)
+  })
+
+  test("T197: withDelegateLine matches the exact rendered line, not its header", () => {
+    const contract = { autonomy: { delegate: ["rebase"] } } as any
+    const line = "Delegated owner acts (owner-set): rebase. A lead outside this run may run them through goal_manage, journaled, and over a protected path only when every protected-path commit in it merged on the default branch through a PR with a cleo review verdict from outside this goal's lineage. You are never a delegate: never edit protected paths to get them blessed."
+    const partial = ["<goal_contract>", "Delegated owner acts (owner-set): rebase.", "Contract file: x", "</goal_contract>"].join("\n")
+    const out = withDelegateLine(partial, contract)
+    expect(out.split("\n")).toContain(line)
+    expect(out.split("\n").indexOf(line)).toBe(2)
+    expect(withDelegateLine(out, contract)).toBe(out)
+    // The exact line embedded in a longer line is not a match either.
+    expect(withDelegateLine(`<goal_contract>\nNote: ${line}\nContract file: x`, contract).split("\n")).toContain(line)
   })
 
   test("before the load settles no fallback reason is claimed (T242)", () => {

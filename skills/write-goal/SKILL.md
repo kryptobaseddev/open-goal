@@ -3,8 +3,8 @@ name: write-goal
 description: 'Interview the owner and write a goal contract (a goal.yaml under the project goal store: .cleo/goals by default, .opencode/goals when pinned) that an autonomous goal loop can run until the host proves it done — a "grill me" session through the ask tool that turns a rough intention into an end state, binary criteria with real checks, invariants, protected oracles, non-goals, an optional budget and stop rules, then launches it. The same interview continues or optimizes an existing goal: it asks only the decisions that goal does not already answer, and optimizing stages an amendment on the existing run instead of writing a second goal. Use when the user wants to set up, write, draft, refine, continue or optimize a goal, run something "until it''s done", use goal mode or /goal, make an agent loop on a task unattended, or says "grill me on this", "turn this into a goal", "goal new", "write-goal". In OpenCode, a bare "/goal new" phrasing is command-routed: the plugin attaches this skill explicitly, so no description-based triggering is needed for that phrasing — trigger evals should measure prose phrasings only. Do NOT use for ordinary one-off requests the user did not ask to turn into a goal.'
 license: MIT
 metadata:
-  version: "0.3.1"
-  last_updated: "2026-12-17 21:15:00"
+  version: "0.3.2"
+  last_updated: "2026-12-22 01:40:00"
   author: kryptobaseddev
   tags: "opencode, goal, goal-mode, planning, interview, autonomous-agents"
   # T161: the tools this skill may instruct the worker to call. Validated by
@@ -145,7 +145,18 @@ evidence, never consent. Never restore or edit the YAML by hand.
 Ask about agent autonomy during the interview when the owner wants fewer
 interruptions: `autonomy.amend` lists change classes (`timeout`, `budget`,
 `plan`, `recover`) the agent applies itself, journalled and undoable with
-`/goal revert <slug>`. The owner sets it; the agent can never widen it. Ask
+`/goal revert <slug>`. The owner sets it; the agent can never widen it.
+`autonomy.delegate` (`[rebase, bless]`, either or both) lets a lead session that
+is not the goal's worker, or below it, run that owner act through `goal_manage`,
+journalled as a delegation. A delegated bless or rebase over protected paths
+runs only when the target carries exactly the protected files a merged PR left
+on the remote default branch, and every PR that changed them since the baseline
+carries a cleo review verdict, on its GitHub head, from a session outside the
+goal's lineage (checked fresh with gh and git in a host-owned mirror; a failure
+refuses). Tell the owner plainly: this guards against accidental misbehaviour,
+and only detects and audits (it does not prevent) a worker running as the same
+user forging cleo verdicts in the project's .cleo/ store (ADR-097 O1). Offer it only
+when the owner wants a lead to unblock committed oracle changes with no human. Ask
 whether the verifier must read sibling folders; list them under
 `verification.read` (read-only) instead of letting rounds time out.
 
@@ -199,7 +210,7 @@ stop:
 
 Check kinds: `command` (`run`, `expect: {exit | stdout_contains | stdout_regex}`, `timeout` s, `runs`, `live`) · `file` (`path`, `exists`) · `contains` (`path`, `text`|`regex`) · `absent` (`pattern`, `paths`) · `diff` (`paths` unchanged since start) · `verifier` (`ask`: judged by a read-only verifier that must quote files) · `human` (`ask`: owner sign-off).
 
-Optional blocks: `why`, `scope {in, out}`, `constraints`, `budget {turns, wall: "3h", tokens: "3M", cost_usd}`, `autonomy {questions: defer|allow, on_user_message: steer|pause, on_interrupt: pause|resume-on-message}`, `verification {mode: host|host+verifier|strict, max_rejections}` (default `host+verifier`, 3). The budget keys are exactly `turns`, `wall`, `tokens` and `cost_usd`; any other key (`max_turns`, `max_tokens`, …) is a validation error, and a contract with no `turns` is still capped by a 200-turn backstop (reported as `backstop_limited`, not as an exhausted budget).
+Optional blocks: `why`, `scope {in, out}`, `constraints`, `budget {turns, wall: "3h", tokens: "3M", cost_usd}`, `autonomy {questions: defer|allow, on_user_message: steer|pause, on_interrupt: pause|resume-on-message, amend: [...], delegate: [rebase, bless]}`, `verification {mode: host|host+verifier|strict, max_rejections}` (default `host+verifier`, 3). The budget keys are exactly `turns`, `wall`, `tokens` and `cost_usd`; any other key (`max_turns`, `max_tokens`, …) is a validation error, and a contract with no `turns` is still capped by a 200-turn backstop (reported as `backstop_limited`, not as an exhausted budget).
 
 Rules the validator enforces: `schema: goal/v1`; `id` equals the directory; `intent.verbatim`, `outcome`, ≥1 `non_goals` and ≥1 essential criterion are required; ids are `C1…`, `I1…`, `S1…`, `A1…` and unique; every criterion has a check of a known kind with its required fields; invariants are host-checkable; plan references exist and have no cycles; budgets parse. Warnings: an outcome that reads as an activity ("keep improving…"), vague words without a number ("fast", "robust", "clean"), no host-checkable essential criterion. **Quote any value containing `: `** with single quotes. Keep every `command` check on a **single line**: YAML folded scalars (`>-`) fold equally-indented lines but keep literal newlines before more-indented ones, so a loop body written on its own line becomes a separate shell command at verify time. Rehearse each command check exactly as stored (extract it from the parsed YAML, run it through the login shell) before claiming.
 

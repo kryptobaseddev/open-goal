@@ -117,6 +117,19 @@ export const AUTONOMY_LEVEL_POLICY: Record<AutonomyLevel, { on_stall: "pause" | 
   full: { on_stall: "continue", amend: ["timeout", "budget", "plan", "recover"] },
 }
 
+/**
+ * T197 — owner act classes the contract may delegate to a lead agent
+ * (`autonomy.delegate`). A delegate is a non-worker lead session: the goal's
+ * recorded parent, a lead above it, or a session outside its lineage. It runs
+ * the act through goal_manage, journaled with the delegation it used. The
+ * goal's worker, and anything spawned below it, is never a delegate. A
+ * delegated bless or protected rebase still needs every protected-path commit
+ * in its range to carry the GitHub proof: merged on the pinned default branch
+ * through a PR reviewed from outside the goal's lineage (src/engine/delegation.ts).
+ */
+export type DelegableAct = "rebase" | "bless"
+export const DELEGABLE_ACTS: readonly DelegableAct[] = ["rebase", "bless"]
+
 export type Autonomy = {
   questions: "defer" | "allow"
   on_user_message: "steer" | "pause"
@@ -133,6 +146,8 @@ export type Autonomy = {
   visit_new_projects?: boolean
   /** v0.8.0: an exhausted budget does not stop the loop. Default false. */
   continue_past_budget?: boolean
+  /** T197: owner act classes a non-worker lead may run (absent ⇒ none). */
+  delegate?: DelegableAct[]
 }
 
 export type VerificationMode = "host" | "host+verifier" | "strict"

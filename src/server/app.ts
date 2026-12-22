@@ -25,7 +25,7 @@ import { LaunchStore, launchChoices, launchView, processAlive, type LaunchActivi
 import { amendmentDiff, amendedState } from "../engine/amendment"
 import { AmendmentStore, type AmendmentRequest } from "../engine/amendments"
 import { selectedReviewChoice, reviewExpired } from "../engine/owner-reviews"
-import { DecisionStore, decisionChoices, shouldReaskDecision, type DecisionKind, type DecisionRequest, type DecisionTarget } from "../engine/decisions"
+import { DecisionStore, NATIVE_DECISION_KINDS, STATUS_FREE_KINDS, decisionChoices, shouldReaskDecision, type DecisionKind, type DecisionRequest, type DecisionTarget } from "../engine/decisions"
 import { inventoryDigest, projectInventory } from "../engine/inventory"
 import { admissionNote } from "../engine/similarity"
 import type { TriageAssessment } from "../engine/kickoff-triage"
@@ -61,8 +61,12 @@ import { flagCriterion, recordClaim, recordProgress, reportBlocker, scheduleWait
 const askedDecisionIds = new Set<string>()
 
 import { ascendingId, runId as newRunId } from "../util/ids"
-import { blobAt, filesBetween, fingerprint, gitDigest, matchesAny, resolveCommit } from "../util/git"
-import { actRefusal, goalLineage, isParentAct, isSensitive, parentOf, standingOf, type Standing } from "../engine/authority"
+import { blobAt, changedSince, commitObjects, filesBetween, fingerprint, gitDigest, headCommit, matchesAny, isAncestor, notAncestors, numstat, rangeCommits, remoteUrl, resolveCommit, showPrefix, worktreeBlob } from "../util/git"
+import { AttributionStore, opencodeDataDir, type AttributionRecord } from "./attribution-store"
+import { HostGuard } from "./host-guard"
+import { githubProof, proofPrefix, proofTools, type ProofTools, type ReviewLineage } from "./github-proof"
+import { actRefusal, goalLineage, isParentAct, isSensitive, parentOf, standingOf, type ActFacts, type Standing } from "../engine/authority"
+import { delegationDecision, isDelegable, repoPath, reviewedDecision, type CommitFacts } from "../engine/delegation"
 import { verifyClaim, type VerifierVerdict } from "../verify/pipeline"
 import { compactTranscript, contractVerifierModel, exchangeEmpty, parseFallbackVerdicts, verdictsFromTranscript, verifierCause } from "../verify/verifier-transcript"
 import { demotionReason } from "../verify/evidence"
@@ -146,6 +150,21 @@ export class GoalApp {
    *  ctx.session.form. No tool call holds them, so an owner chat that
    *  supersedes one cancels the form instead of interrupting a turn. */
   private nativeReviewForms = new Set<string>()
+  /** T197: decision forms this process created natively (ctx.session.form). */
+  private nativeDecisionForms = new Set<string>()
+  /** T197 (audit only): turns in flight, with the commit objects that existed
+   *  in each delegating run's execution root when the turn began, so the
+   *  commits created during it are journaled as its session's. A turn that
+   *  overlapped another is tainted: its commits stay unattributed. Lost on
+   *  reload. No act is ever granted on this record. */
+  private openTurns = new Map<string, { objects: Map<string, Set<string>>; tainted: boolean }>()
+  /** T197: the host-owned record store (start commit, pinned remote, audit
+   *  attribution, mirror), outside the worktree, and the guard over it: both
+   *  pinned at start from the host process's own environment. */
+  private readonly attr: AttributionStore
+  private readonly hostGuard: HostGuard
+  /** T197 round 5: the GitHub proof's binaries, environment and gh config, pinned at start. */
+  private readonly proofTools: ProofTools
   private legacyLaunchForms = new Map<string, { sessionID: string; slug: string; lock: string; fieldKey: string; value: string; label: string }>()
   /** T066: the session's offered-but-unanswered decision, for resolution pairing. */
   private pendingDecisions = new Map<string, { id: string; kind: string; slug: string; at: number; message: EngineMessage }>()
@@ -190,6 +209,9 @@ export class GoalApp {
   constructor(private ctx: Context, readonly adapter: HarnessAdapter = OPENCODE_ADAPTER) {
     this.root = ctx.location.directory
     this.rootReal = canonical(this.root)
+    this.attr = new AttributionStore(this.root, opencodeDataDir(process.env))
+    this.proofTools = proofTools(process.env, this.root, join(this.attr.home, "proof-home"))
+    this.hostGuard = new HostGuard(this.attr.home, { HOME: process.env.HOME, XDG_DATA_HOME: process.env.XDG_DATA_HOME })
     this.store = new Store(this.root)
     // T185: owner-state sidecars resolve through the same store the project's
     // runs use; the other root stays a read source for a pre-flip record.
@@ -628,8 +650,19 @@ export class GoalApp {
     return { slug, lock: state?.lock ?? draft?.lock ?? "", status: state?.status ?? "draft", ...(state ? { runId: state.runId, sessionID: state.sessionID } : {}) }
   }
 
-  private decide(sessionID: string | undefined, slug: string, kind: DecisionKind, message: EngineMessage, extra: Record<string, unknown> = {}) {
-    if (!sessionID) { this.noticeM(sessionID, message); return }
+  /** Resolves whether a form was asked (the TUI dialog is offered either way). */
+  private decide(sessionID: string | undefined, slug: string, kind: DecisionKind, message: EngineMessage, extra: Record<string, unknown> = {}): Promise<boolean> {
+    if (!sessionID) { this.noticeM(sessionID, message); return Promise.resolve(false) }
+    // T197: a new decision supersedes the session's open ones (create cancels
+    // them); a native form this host created for one is withdrawn with it.
+    for (const open of this.decisions.all(sessionID)) {
+      if (!["pending", "interrupted"].includes(open.status)) continue
+      // Any form bound to it closes too (a question-tool form included), or it
+      // would hold the session and the new decision would never be asked.
+      this.withdrawDecisionForm(open, { any: true })
+      // Its ask is spent with it, so the new decision's form is not held behind it.
+      if (this.pendingFormDecisions.get(sessionID)?.decisionId === open.id) this.pendingFormDecisions.delete(sessionID)
+    }
     const now = Date.now()
     const target = this.decisionTarget(slug)
     const request = this.decisions.create({ sessionID, slug, kind, lock: target.lock, target,
@@ -655,7 +688,7 @@ export class GoalApp {
     // The sole decision surface is the session's native Composer form.
     // Notifications are not answers and elapsed time is not revocation;
     // exact target/generation, offered values and one-use reservation remain.
-    void this.askDecisionForm(sessionID, slug, kind, decisionId, message)
+    return this.askDecisionForm(sessionID, slug, kind, decisionId, message)
   }
 
   private publishDecision(request: DecisionRequest) {
@@ -720,16 +753,38 @@ export class GoalApp {
    * session is busy or already holding a form — the TUI dialog remains the
    * other surface either way.
    */
-  private async askDecisionForm(sessionID: string | undefined, slug: string, kind: string, decisionId: string, message: EngineMessage) {
-    if (!sessionID) return
+  private async askDecisionForm(sessionID: string | undefined, slug: string, kind: string, decisionId: string, message: EngineMessage): Promise<boolean> {
+    if (!sessionID) return false
     const f = this.factsOf(sessionID)
-    if (f.busy || f.forms.size > 0 || this.pendingFormDecisions.has(sessionID)) return
+    // T197: a host-created native form needs no model turn, so a busy turn does not hold it.
+    const nativeForm = NATIVE_DECISION_KINDS.has(kind as DecisionKind) ? this.nativeFormApi() : undefined
+    const native = typeof nativeForm?.create === "function"
+    if ((f.busy && !native) || f.forms.size > 0 || this.pendingFormDecisions.has(sessionID)) return false
     const actable = message.choices.filter((c) => c.act)
-    if (!actable.length) return // guidance-only: nothing to wire a form to
+    if (!actable.length) return false // guidance-only: nothing to wire a form to
     const request = this.decisions.get(decisionId)
-    if (!request || request.status !== "pending" || request.formID || reviewExpired(request)) return
+    if (!request || request.status !== "pending" || request.formID || reviewExpired(request)) return false
     this.pendingFormDecisions.set(sessionID, { decisionId, kind, slug, choices: message.choices.map((c) => ({ label: c.label, act: c.act, arg: c.arg })), askedAt: Date.now() })
     askedDecisionIds.add(decisionId)
+    if (native) {
+      // T197: the host creates the form itself (OpenCode 2.6), as launch and
+      // amendment reviews do. Each option's value is its label, so typed
+      // commentary never selects an act. 2.0 hosts take the question-tool path.
+      try {
+        const form = await nativeForm.create({ sessionID, title: `Goal ${slug}: owner decision`, metadata: { goalDecisionID: decisionId },
+          fields: [{ key: "action", title: request.question, type: "string", custom: true, options: decisionChoices(request).map((c) => ({ value: c.label, label: c.label, description: c.description })) }] })
+        this.nativeDecisionForms.add(form.id)
+        this.decisions.bind(form)
+        const pending = this.pendingFormDecisions.get(sessionID)
+        if (pending?.decisionId === decisionId) pending.formID = form.id
+        this.store.ledger(slug, { type: "decision-form-asked", decision: decisionId, kind, presentation: "native-form", formID: form.id })
+        return true
+      } catch (error) {
+        this.pendingFormDecisions.delete(sessionID)
+        this.store.ledger(slug, { type: "decision-form-failed", decision: decisionId, error: String(error).slice(0, 300) })
+        return false
+      }
+    }
     const payload = { questions: [{ header: "Goal", question: request.question, options: decisionChoices(request).map((c) => ({ label: c.label, description: c.description })) }] }
     const presentation = newRunId()
     const text = [
@@ -741,9 +796,23 @@ export class GoalApp {
       `Answer with the question tool call only — no other work this turn. The owner's pick dispatches the engine act directly.`,
     ].join("\n")
     this.store.ledger(slug, { type: "decision-form-asked", decision: decisionId, kind, presentation })
-    await this.ctx.session
+    void this.ctx.session
       .prompt({ sessionID, text, resume: true } as any)
       .catch((error) => this.store.ledger(slug, { type: "decision-form-failed", decision: decisionId, error: String(error).slice(0, 300) }))
+    return true
+  }
+
+  /** T197: withdraw the form of a decision that is settled or superseded
+   *  elsewhere, so it never holds the session: the native form this host
+   *  created, or with `any` whatever form is bound to it (a question-tool
+   *  form a superseding decision replaces). */
+  private withdrawDecisionForm(request: Pick<DecisionRequest, "sessionID" | "formID" | "id">, options: { any?: boolean } = {}) {
+    if (!request.formID || (!options.any && !this.nativeDecisionForms.has(request.formID))) return
+    const formID = request.formID
+    this.nativeDecisionForms.delete(formID)
+    this.factsOf(request.sessionID).forms.delete(formID)
+    if (this.pendingFormDecisions.get(request.sessionID)?.decisionId === request.id) this.pendingFormDecisions.delete(request.sessionID)
+    void (this.ctx.session as any).form?.cancel?.({ sessionID: request.sessionID, formID })?.catch?.(() => {})
   }
 
   private async transcript(sessionID: string, text: string) {
@@ -1082,7 +1151,7 @@ export class GoalApp {
     const chosen = selected ? request.message.choices[Number(selected.value)] : undefined
     this.store.ledger(request.slug, { type: "decision-form-answered", decision: request.id, kind: request.kind, picked: chosen?.label ?? "(commentary)", ...(chosen?.act ? { act: chosen.act } : {}) })
     if (chosen?.act) {
-      void this.ownerAct(request.sessionID, chosen.act as any, chosen.arg, "form", request.id).then((result) => {
+      void this.ownerAct(request.sessionID, chosen.act as any, chosen.arg, "form", request.id, "form").then((result) => {
         if (!result.ok) {
           this.store.ledger(request.slug, { type: "decision-form-operation-failed", decision: request.id, action: chosen.act, ok: false, message: result.message })
           this.noticeM(request.sessionID, M.ownerOperationFailed(result.message))
@@ -1091,7 +1160,7 @@ export class GoalApp {
       }).catch((error) => this.noticeM(request.sessionID, M.ownerOperationFailed(String(error))))
     } else {
       const value = request.fieldKey ? answer[request.fieldKey] : undefined
-      if (request.kind === "owner-operation" && chosen?.label === "Cancel operation") {
+      if ((request.kind === "owner-operation" || STATUS_FREE_KINDS.has(request.kind)) && chosen?.label === "Cancel operation") {
         this.decisions.update(request.id, { status: "rejected", result: "Owner cancelled; no operation executed." })
         if (this.pendingDecisions.get(request.sessionID)?.id === request.id) this.pendingDecisions.delete(request.sessionID)
         if (this.pendingFormDecisions.get(request.sessionID)?.decisionId === request.id) this.pendingFormDecisions.delete(request.sessionID)
@@ -1167,7 +1236,7 @@ export class GoalApp {
       this.silenceDecision(request, stale)
       throw new Error(`${stale.reason}. No decision was re-presented; inspect the current goal status or request a fresh review.`)
     }
-    if (current.lock !== request.target.lock || current.runId !== request.target.runId || current.sessionID !== request.target.sessionID || current.status !== request.target.status) throw new Error("The reviewed target changed; old choices cannot be reused. Inspect current goal status.")
+    if (current.lock !== request.target.lock || current.runId !== request.target.runId || current.sessionID !== request.target.sessionID || (!STATUS_FREE_KINDS.has(request.kind) && current.status !== request.target.status)) throw new Error("The reviewed target changed; old choices cannot be reused. Inspect current goal status.")
     // Legacy rejected-criterion forms offered approval without its ID. A
     // failed choice is not consent for a newly inferred argument: replace
     // only the exact stopped target with a fresh criterion-bound question.
@@ -1313,6 +1382,9 @@ export class GoalApp {
       return admitted.reason
     }
     const { state, contract, exec, rehearsal } = admitted
+    // T197: the commit the run started from (only its ancestors predate the
+    // run), its origin and package prefix, in host storage outside the worktree.
+    if (state.base.commit) { const remote = remoteUrl(exec), prefix = showPrefix(exec); this.attr.write(state.runId, { startCommit: state.base.commit, attribution: {}, openTurns: [], ...(remote ? { remote } : {}), ...(prefix !== undefined ? { prefix } : {}) }) }
     // T169: a declared workstream belongs to the run from the start — pending
     // until its brief is sent. No workstream means the run is unchanged.
     const plannedWorkstreams = planWorkstreams(contract)
@@ -1580,7 +1652,8 @@ export class GoalApp {
           await this.unholdAmendmentChat(amendment)
           return
         }
-        const decision = this.decisions.bind(data.form)
+        // T197: a native decision form was bound by its creator already.
+        const decision = this.decisions.bind(data.form) ?? this.decisions.byForm(sid, data.form.id)
         if (decision) {
           const pending = this.pendingFormDecisions.get(sid)
           if (pending?.decisionId === decision.id) pending.formID = data.form.id
@@ -1676,6 +1749,8 @@ export class GoalApp {
       // turn started; an owner chat or read in a paused session is not the run's.
       const run = this.runs.get(sid)
       facts.drives = run ? isActive(run.status) : undefined
+      // T197: serialized like turnEnded, so a start never interleaves an end.
+      void this.serial(() => this.turnStarted(sid))
     }
     if (type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted") {
       this.factsOf(sid).busy = false
@@ -1688,6 +1763,7 @@ export class GoalApp {
       // mid-turn gets its native form now (the decision is still unanswered)
       this.reaskDecisionForm(sid)
     }
+    if (type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted") void this.serial(() => this.turnEnded(sid))
     const state = this.runs.get(sid)
     if (!state) return
     // T198: turns the run did not drive (an owner chat or read while it is
@@ -1919,18 +1995,25 @@ export class GoalApp {
       await this.summarize(state, contract)
       return this.persist(state)
     }
+    // T197: integrity failed only on protected paths changed in committed
+    // history since the baseline (not the worker's edits): offer the owner a
+    // one-click bless of the exact path at the exact commit, or a rebase.
+    const committed = outcome.integrity.length > 0 && outcome.integrity.every((l) => l.startsWith("protected paths were modified"))
+      ? this.committedProtectedChange(state, contract) : undefined
     if (source === "owner") {
       setStatus(state, "paused", "verification did not pass; resume to keep working")
       // T050: an owner-requested verify that fails is a decision point —
       // resume with the verdict in hand, amend the check, or abort.
-      this.decide(state.sessionID, state.slug, "paused-after-verdict", M.pausedAfterVerdict(state.verdict?.lines[0] ?? "see the verdict lines"))
+      if (committed) this.offerProtectedChange(state, committed, [{ label: "Resume goal", run: "/goal resume", act: "resume" }])
+      else this.decide(state.sessionID, state.slug, "paused-after-verdict", M.pausedAfterVerdict(state.verdict?.lines[0] ?? "see the verdict lines"))
       return this.persist(state)
     }
     setStatus(state, "running")
+    if (committed) this.offerProtectedChange(state, committed)
     this.noticeM(state.sessionID, M.claimRejected(state.verdict?.lines?.find((l) => !l.startsWith("INTEGRITY"))?.split("\n")[0] ?? "see the HOST VERDICT lines"))
     // T052: the verdict lands as a transcript notice row the agent reads next
     // turn — persistent, not a toast.
-    await this.transcript(state.sessionID, `◎ HOST VERDICT — did not pass: ${state.verdict?.lines.find((l) => !l.startsWith("INTEGRITY"))?.split("\n")[0] ?? "see the verdict lines"}.\n${state.verdict?.lines.slice(0, 5).join("\n")}\nFix the failed criteria, then goal_claim again.`)
+    await this.transcript(state.sessionID, `◎ HOST VERDICT — did not pass: ${state.verdict?.lines.find((l) => !l.startsWith("INTEGRITY"))?.split("\n")[0] ?? "see the verdict lines"}.\n${state.verdict?.lines.slice(0, 5).join("\n")}\nFix the failed criteria, then goal_claim again.${committed ? `\nThe protected change to ${committed.paths.map((p) => p.path).join(", ")} is committed history, not your edit: the owner was offered a one-click bless. Do not restore or edit those paths; work on the other criteria or goal_wait.` : ""}`)
     await this.admit(state, "verdict")
   }
 
@@ -2122,7 +2205,7 @@ export class GoalApp {
     ].map((p) => p.slug))
   }
 
-  async ownerAct(sessionID: string, action: "pause" | "resume" | "abort" | "verify" | "approve" | "reject" | "amend" | "archive" | "attach" | "start" | "start-next" | "decompose" | "revert" | "rebase" | "bless" | "migrate", arg?: string, via: "form" | "dialog" = "dialog", decisionId?: string, source: "command" | "rpc" = "rpc"): Promise<{ ok: boolean; message: string }> {
+  async ownerAct(sessionID: string, action: "pause" | "resume" | "abort" | "verify" | "approve" | "reject" | "amend" | "archive" | "attach" | "start" | "start-next" | "decompose" | "revert" | "rebase" | "bless" | "migrate", arg?: string, via: "form" | "dialog" = "dialog", decisionId?: string, source: "command" | "rpc" | "form" = "rpc"): Promise<{ ok: boolean; message: string }> {
     return this.serial(async () => {
       const pending = this.pendingDecisions.get(sessionID)
       const request = this.decisions.get(decisionId ?? pending?.id ?? "")
@@ -2134,7 +2217,13 @@ export class GoalApp {
         if (!["pending", "interrupted"].includes(request.status)) return { ok: false, message: "Decision already resolved, expired or executing; nothing executed." }
         const target = action === "start" && arg ? request.candidates[arg] ?? request.target : request.target
         const current = this.decisionTarget(target.slug)
-        if (current.lock !== target.lock || current.runId !== target.runId || current.sessionID !== target.sessionID || current.status !== target.status) {
+        // T197: status-free kinds stay bound to the exact run and lock; each act checks its own status.
+        const statusMoved = !STATUS_FREE_KINDS.has(request.kind) && current.status !== target.status
+        // ...and to the baseline they were offered on: a bless or rebase offered
+        // before the baseline moved must not move it again (or back).
+        const baseMoved = STATUS_FREE_KINDS.has(request.kind) && typeof request.extra.base === "string"
+          && [...this.runs.values()].find((s) => s.runId === target.runId)?.base.commit !== request.extra.base
+        if (current.lock !== target.lock || current.runId !== target.runId || current.sessionID !== target.sessionID || statusMoved || baseMoved) {
           this.decisions.update(request.id, { status: "failed", result: "Decision target changed since review; inspect and request a new decision." })
           return { ok: false, message: "Decision target changed since review; nothing executed." }
         }
@@ -2154,6 +2243,8 @@ export class GoalApp {
         this.decisions.update(reserved.id, { status: result.ok ? "succeeded" : "interrupted", result: result.message })
         this.store.ledger(reserved.slug, { type: result.ok ? "decision-resolved" : "decision-attempt", decision: reserved.id, kind: reserved.kind, action, ...(arg ? { arg } : {}), ok: result.ok, message: result.message }, { archived: result.ok && action === "archive" })
         if (result.ok) {
+          // T197: answered elsewhere (a typed command, the TUI): withdraw its native form.
+          this.withdrawDecisionForm(reserved)
           if (this.pendingDecisions.get(sessionID)?.id === reserved.id) this.pendingDecisions.delete(sessionID)
           if (this.pendingFormDecisions.get(sessionID)?.decisionId === reserved.id) this.pendingFormDecisions.delete(sessionID)
           void this.rpc?.events.emit("decision.resolved", { sessionID, kind: reserved.kind, decisionId: reserved.id, via, message: result.message }).catch(() => {})
@@ -2183,13 +2274,237 @@ export class GoalApp {
       chain.push(parent)
       id = parent
     }
+    return standingOf(goalLineage(state, this.knownRuns()), chain)
+  }
+
+  /** Every run the host knows: disk, with the live in-memory copies winning. */
+  private knownRuns(): RunState[] {
     const disk = this.store.slugs().map((slug) => this.store.readRun(slug)).filter((r): r is RunState => !!r)
-    const runs = [...new Map([...disk, ...this.runs.values()].map((r) => [`${r.slug}:${r.runId}`, r] as const)).values()]
-    return standingOf(goalLineage(state, runs), chain)
+    return [...new Map([...disk, ...this.runs.values()].map((r) => [`${r.slug}:${r.runId}`, r] as const)).values()]
+  }
+
+  /** T197: live runs whose contract delegates an act; only they need commit attribution. */
+  private delegatingRuns(): Array<{ state: RunState; root: string }> {
+    return [...this.runs.values()].flatMap((state) => {
+      if (isTerminal(state.status)) return []
+      const contract = this.contractOf(state)
+      return contract?.autonomy.delegate?.length ? [{ state, root: this.executionRoot(contract) }] : []
+    })
+  }
+
+  /** T197: a turn started. Every turn already in flight (here, or recorded
+   *  by an earlier engine) taints it and is tainted by it; the commit objects
+   *  that exist now are read, so only those created during it are its own. */
+  private async turnStarted(sid: string) {
+    const runs = this.delegatingRuns().map((r) => ({ ...r, record: this.attr.read(r.state.runId) }))
+    if (!runs.length) return
+    const recorded = new Set(runs.flatMap((r) => r.record?.openTurns ?? []))
+    recorded.delete(sid) // a new turn of a session means its earlier one ended
+    const others = new Set([...this.openTurns.keys(), ...recorded])
+    others.delete(sid)
+    for (const [other, turn] of this.openTurns) if (other !== sid) turn.tainted = true
+    const objects = new Map<string, Set<string>>()
+    for (const { root } of runs) if (!objects.has(root)) { const o = await commitObjects(root); if (o) objects.set(root, o) }
+    this.openTurns.set(sid, { objects, tainted: others.size > 0 })
+    for (const { state, record } of runs) if (record) this.attr.write(state.runId, { ...record, openTurns: [...new Set([...record.openTurns, sid])] })
+  }
+
+  /** T197: a turn ended. The commit objects created during it are journaled
+   *  as the worker's when its session stands in the worker lineage, else as
+   *  the lead's when no other turn overlapped it; anything else stays
+   *  unattributed. Audit only: no act is granted on it (it only widens the
+   *  identities a GitHub reviewer must stand outside of). A worker mark is
+   *  never replaced. */
+  private async turnEnded(sid: string) {
+    const turn = this.openTurns.get(sid)
+    this.openTurns.delete(sid)
+    for (const { state, root } of this.delegatingRuns()) {
+      const record = this.attr.read(state.runId)
+      if (!record) continue
+      const wasOpen = record.openTurns.includes(sid)
+      record.openTurns = record.openTurns.filter((s) => s !== sid)
+      const before = turn?.objects.get(root)
+      const now = before ? await commitObjects(root) : undefined
+      const created = before && now ? [...now].filter((sha) => !before.has(sha)) : []
+      if (!created.length) { if (wasOpen) this.attr.write(state.runId, record); continue }
+      const standing = await this.standingIn(state, sid)
+      const worker = standing === "worker" || standing === "descendant"
+      const lead = !worker && !turn!.tainted && standing !== "unknown"
+      const credited = worker || lead ? created : []
+      const as = worker ? "worker" as const : "lead" as const
+      const kept = state.base.commit ? notAncestors(root, Object.keys(record.attribution), state.base.commit) : undefined
+      const attribution = Object.fromEntries(Object.entries(record.attribution).filter(([sha]) => !kept || kept.has(sha)))
+      for (const sha of credited) if (attribution[sha]?.as !== "worker") attribution[sha] = { by: sid, as }
+      this.attr.write(state.runId, { ...record, attribution })
+      const left = created.filter((sha) => !credited.includes(sha))
+      this.store.ledger(state.slug, { type: "commits-attributed", runId: state.runId, sessionID: sid, as: credited.length ? as : "none",
+        ...(left.length ? { unattributed: left.slice(0, 50), why: standing === "unknown" ? "standing unknown" : "another turn overlapped" } : {}),
+        commits: credited.slice(0, 50), count: credited.length })
+    }
+  }
+
+  /** T216: who counts as the goal's lineage for a cleo review verdict: its
+   *  sessions (worker, below it, above it), and the Cleo-Session/Cleo-Agent
+   *  trailers of the protected commits and of every commit the host credited
+   *  to one of those sessions. */
+  private reviewLineage(state: RunState, contract: Contract, record: AttributionRecord | undefined, commits: CommitFacts[]): ReviewLineage {
+    const lineage = goalLineage(state, this.knownRuns())
+    const sessions = new Set([...lineage.workers, ...lineage.descendants, ...lineage.ancestors])
+    const cleo = new Set<string>()
+    const add = (trailers: string) => { for (const m of trailers.matchAll(/^Cleo-(?:Session|Agent):\s*(\S+)/gim)) cleo.add(m[1]!) }
+    for (const c of commits) add(c.trailers)
+    const ours = Object.entries(record?.attribution ?? {}).filter(([, a]) => sessions.has(a.by)).map(([sha]) => sha)
+    const root = this.executionRoot(contract)
+    for (const sha of ours.slice(0, 200)) for (const c of rangeCommits(root, `${sha}^`, sha) ?? []) add(c.trailers)
+    return { sessions, cleo }
+  }
+
+  /** T197/T216: the GitHub proof for the act's target, computed in the host
+   *  mirror (src/server/github-proof.ts): the credited steps, or one refused
+   *  entry. Nothing to prove when the target changes no protected path. The
+   *  worktree's commits only widen the lineage a reviewer must stand outside. */
+  private async withGithubProof(state: RunState, contract: Contract, record: AttributionRecord | undefined, range: { from?: string; to?: string; protectedChange?: boolean; commits: CommitFacts[] }): Promise<CommitFacts[]> {
+    if (!range.protectedChange || !range.from || !range.to) return []
+    // A run that recorded no package prefix is proven at the repository top
+    // only when it runs there; in a subdirectory it is refused (round 8).
+    const root = this.executionRoot(contract)
+    const pinned = proofPrefix(record?.prefix, showPrefix(root))
+    if ("why" in pinned) return [{ sha: range.to, trailers: "", github: { verified: false, why: pinned.why } }]
+    const { prefix } = pinned
+    return githubProof({ root, mirror: this.attr.mirror, remote: record?.remote, base: range.from, to: range.to, protect: contract.protect, prefix, lineage: this.reviewLineage(state, contract, record, range.commits), tools: this.proofTools })
+  }
+
+  /** T197: the protected-path commits a delegated act covers: base..target for
+   *  a rebase, base..commit touching that one path for a bless (merges
+   *  included, diffed against each parent). The range is unknown when git
+   *  cannot list it or the target does not descend from the baseline (a
+   *  rewind), so the act is refused, never waved through on an empty list. */
+  private delegationRange(state: RunState, contract: Contract, action: string, arg: string | undefined): { known: boolean; why?: string; from?: string; to?: string; protectedChange?: boolean; commits: CommitFacts[] } {
+    const root = this.executionRoot(contract)
+    const from = state.base.commit
+    const [first = "", second] = (arg ?? "").trim().split(/\s+/)
+    const path = action === "bless" ? repoPath(first) : undefined
+    const to = resolveCommit(root, (action === "bless" ? second : first) || "HEAD")
+    const ends = { ...(from ? { from } : {}), ...(to ? { to } : {}) }
+    if (action === "bless" && !path) return { known: false, why: "the bless path is not a repository-relative path", ...ends, commits: [] }
+    if (!from) return { known: false, why: "the run has no baseline", ...ends, commits: [] }
+    if (!to) return { known: false, why: "the target is not a commit", ...ends, commits: [] }
+    const descends = isAncestor(root, from, to)
+    if (descends !== true) return { known: false, why: descends === false ? `${to.slice(0, 12)} does not descend from the baseline ${from.slice(0, 12)}` : "git could not compare the target with the baseline", ...ends, commits: [] }
+    const listed = rangeCommits(root, from, to)
+    if (!listed) return { known: false, why: "git could not list the commits in the range", ...ends, commits: [] }
+    const changed = filesBetween(root, from, to)
+    if (!changed) return { known: false, why: "git could not diff the target against the baseline", ...ends, commits: [] }
+    const guarded = (p: string) => path ? p === path : matchesAny(p, contract.protect)
+    return { known: true, ...ends, protectedChange: changed.some(guarded), commits: listed.filter((c) => c.paths.some(guarded)).map((c) => ({ sha: c.sha, trailers: c.trailers })) }
+  }
+
+  /** T197: protected paths whose ONLY change since the baseline is committed
+   *  history (the working copy equals HEAD), with each one's provenance.
+   *  undefined when any changed protected path has an uncommitted edit, was
+   *  deleted, or is untracked: that is the worker's to restore. */
+  private committedProtectedChange(state: RunState, contract: Contract) {
+    if (!contract.protect.length) return undefined
+    const root = this.executionRoot(contract)
+    const base = state.base.commit
+    const head = headCommit(root)
+    if (!base || !head || base === head) return undefined
+    const blessed = (f: string) => !!state.blessed?.some((b) => b.path === f && worktreeBlob(root, f) === b.blob)
+    const touched = changedSince(root, base).filter((f) => matchesAny(f, contract.protect) && !blessed(f))
+    if (!touched.length) return undefined
+    const commits = rangeCommits(root, base, head) ?? []
+    const paths: Array<{ path: string; added: number; removed: number; commits: Array<{ sha: string; author: string; subject: string }> }> = []
+    for (const path of touched.slice(0, 8)) {
+      const atHead = blobAt(root, head, path)
+      if (!atHead || worktreeBlob(root, path) !== atHead || blobAt(root, base, path) === atHead) return undefined
+      paths.push({ path, ...numstat(root, base, head, path), commits: commits.filter((c) => c.paths.includes(path)).map((c) => ({ sha: c.sha, author: c.author, subject: c.subject })) })
+    }
+    return touched.length > 8 ? undefined : { base, head, paths }
+  }
+
+  /** T197: offer the one-click bless/rebase form for a committed protected
+   *  change, once per distinct change; the question names every path, the
+   *  commit and its provenance. */
+  private offerProtectedChange(state: RunState, change: NonNullable<ReturnType<GoalApp["committedProtectedChange"]>>, extra: Array<{ label: string; run: string; act?: string; arg?: string }> = []) {
+    const message = M.protectedCommitted(state.slug, change.base, change.head, change.paths, extra)
+    const same = this.decisions.all(state.sessionID).find((p) => p.kind === "protected-change" && p.slug === state.slug && ["pending", "interrupted"].includes(p.status)
+      && p.target.runId === state.runId && JSON.stringify(p.message.choices) === JSON.stringify(message.choices))
+    if (same) return
+    this.decide(state.sessionID, state.slug, "protected-change", message, { paths: change.paths.map((p) => p.path), commit: change.head, base: change.base })
+  }
+
+  /** T197: after a bless or rebase, close the committed-change reviews it
+   *  answered, and offer a fresh one for any path still left. */
+  private settleProtectedReviews(state: RunState, contract: Contract) {
+    for (const p of this.decisions.all()) {
+      if ((p.kind !== "protected-change" && p.kind !== "owner-acts") || p.slug !== state.slug || !["pending", "interrupted"].includes(p.status)) continue
+      this.decisions.update(p.id, { status: "cancelled", result: "Settled by a bless or rebase of this run; a fresh review covers any path still changed." })
+      this.withdrawDecisionForm(p, { any: true })
+      if (this.pendingDecisions.get(p.sessionID)?.id === p.id) this.pendingDecisions.delete(p.sessionID)
+      this.store.ledger(state.slug, { type: "decision-silenced", decision: p.id, kind: p.kind, code: "settled", reason: "a bless or rebase settled it", actionExecuted: false })
+    }
+    const left = this.committedProtectedChange(state, contract)
+    // After the act's own decision bookkeeping, so the new form is not skipped.
+    if (left) setTimeout(() => { if (!this.disposed) this.offerProtectedChange(state, left) }, 0)
+  }
+
+  /** T197 (AC3): one native form with every owner act that applies to the
+   *  session's goal now (or the goal named by key), each with its context:
+   *  resume, approve/reject per open criterion, bless per committed protected
+   *  path, and rebase. Typed /goal commands and the RPC stay. */
+  async presentOwnerActs(sessionID: string, key?: string): Promise<{ ok: boolean; message: string; decisionId?: string }> {
+    const live = [...this.runs.values()].filter((r) => !isTerminal(r.status))
+    const summary = key ? this.list().find((g) => g.key === key) : undefined
+    if (key && !summary) return { ok: false, message: "That goal is not in this project; nothing was offered." }
+    let state = summary ? runOf(this.reads, summary.slug, summary.runId) : this.stateFor(sessionID)
+    if (!state) {
+      const target = resolveOwnerTarget({ action: "resume", live, owned: this.ownedSlugs(sessionID, live), known: new Set(this.store.slugs()) })
+      if ("state" in target) state = target.state
+    }
+    if (!state || isTerminal(state.status)) return { ok: false, message: "No single live goal to act on from this session; open the form from the goal's session, or pass its key." }
+    const contract = this.contractOf(state)
+    const choices: Array<{ label: string; run: string; act: string; arg?: string }> = []
+    const context = [`Status: ${state.status}${state.reason ? ` (${state.reason})` : ""}; run ${state.runId}; baseline ${state.base.commit?.slice(0, 12) ?? "none"}.`]
+    if (!ownerCan(state, "resume") && state.status !== "budget_limited" && state.status !== "backstop_limited")
+      choices.push({ label: `Resume ${state.slug}`, run: `/goal resume ${state.slug} — continue from ${state.status}`, act: "resume" })
+    for (const c of contract?.criteria ?? []) {
+      const s = state.criteria[c.id]
+      if (s?.status === "pass" || (c.check.kind !== "human" && state.status !== "needs_review")) continue
+      const detail = `${c.check.kind}, ${s?.status ?? "unknown"}: ${c.statement.slice(0, 120)}`
+      choices.push({ label: `Approve ${c.id}`, run: `/goal approve ${c.id} ${state.slug} — ${detail}`, act: "approve", arg: c.id })
+      choices.push({ label: `Reject ${c.id}`, run: `/goal reject ${c.id} ${state.slug} — ${detail}`, act: "reject", arg: c.id })
+    }
+    if (contract && !ownerCan(state, "bless")) {
+      const root = this.executionRoot(contract)
+      const change = this.committedProtectedChange(state, contract)
+      for (const p of change?.paths ?? [])
+        choices.push({ label: `Bless ${p.path} at ${change!.head.slice(0, 12)}`, run: `/goal bless ${state.slug} ${p.path} ${change!.head} — +${p.added} -${p.removed}; ${p.commits.slice(0, 3).map((c) => `${c.sha.slice(0, 12)} ${c.author} "${c.subject.slice(0, 60)}"`).join("; ") || "no single commit"}`, act: "bless", arg: `${p.path} ${change!.head}` })
+      const head = headCommit(root)
+      if (head && head !== state.base.commit) {
+        const protectedFiles = state.base.commit ? filesBetween(root, state.base.commit, head)?.filter((f) => matchesAny(f, contract.protect)) : undefined
+        const scope = !protectedFiles ? ", protected paths unknown (git could not diff the range)" : protectedFiles.length ? `, protected: ${protectedFiles.slice(0, 5).join(", ")}` : ", no protected path in range"
+        choices.push({ label: `Rebase baseline to ${head.slice(0, 12)}`, run: `/goal rebase ${state.slug} ${head} — accepts every change before it${scope}`, act: "rebase", arg: head })
+      }
+    }
+    if (!choices.length) return { ok: false, message: `Nothing for the owner to decide on ${state.slug} (${state.status}); pause, verify and abort stay on the palette.` }
+    const goalKey = this.list().find((g) => g.slug === state!.slug && g.runId === state!.runId && !g.archived)?.key
+    // Bound to the baseline it was offered on: a later bless or rebase settles it.
+    const ask = this.decide(sessionID, state.slug, "owner-acts", M.ownerActs(state.slug, state.title, context.join("\n"), choices), { ...(state.base.commit ? { base: state.base.commit } : {}), ...(goalKey ? { targetKey: goalKey } : {}) })
+    const decisionId = this.pendingDecisions.get(sessionID)?.id // published synchronously by decide
+    const asked = await ask
+    if (!asked && typeof this.nativeFormApi()?.create === "function") {
+      // Never report a form that did not open: the acts would fail silently.
+      if (decisionId) {
+        this.decisions.update(decisionId, { status: "cancelled", result: "No form could open in this session (another form holds it)." })
+        this.pendingDecisions.delete(sessionID)
+      }
+      return { ok: false, message: `No form opened for ${state.slug}: another form holds this session. Answer or dismiss it, then open the owner acts again; nothing executed.` }
+    }
+    return { ok: true, message: `Owner acts for ${state.slug} offered as a form (${choices.length} acts); nothing executes until one is chosen.`, ...(decisionId ? { decisionId } : {}) }
   }
 
   /** T207: the facts actRefusal judges, read from the contract and git. */
-  private actFacts(state: RunState, contract: Contract | undefined, action: string, arg: string | undefined, standing: Standing) {
+  private actFacts(state: RunState, contract: Contract | undefined, action: string, arg: string | undefined, standing: Standing): ActFacts {
     const parent = parentOf(state)
     const facts = { action, standing, slug: state.slug, ...(parent ? { parent } : {}) }
     if (!contract) return facts
@@ -2204,13 +2519,15 @@ export class GoalApp {
       const commit = resolveCommit(root, (arg ?? "").trim() || "HEAD")
       if (!commit) return facts
       const from = state.base.commit
-      const touched = from ? filesBetween(root, from, commit).some((f) => matchesAny(f, contract.protect)) : contract.protect.length > 0
+      // A git error is unknown, and unknown is treated as a protected change.
+      const files = from ? filesBetween(root, from, commit) : undefined
+      const touched = files ? files.some((f) => matchesAny(f, contract.protect)) : contract.protect.length > 0
       return { ...facts, protectedChange: touched }
     }
     return facts
   }
 
-  private async ownerActLocked(sessionID: string, action: Parameters<GoalApp["ownerAct"]>[1], arg?: string, expectedLock?: string, selected?: GoalSummary, act: { decided?: boolean; source?: "command" | "tool" | "rpc"; agent?: string } = {}): Promise<{ ok: boolean; message: string }> {
+  private async ownerActLocked(sessionID: string, action: Parameters<GoalApp["ownerAct"]>[1], arg?: string, expectedLock?: string, selected?: GoalSummary, act: { decided?: boolean; source?: "command" | "tool" | "rpc" | "form"; agent?: string } = {}): Promise<{ ok: boolean; message: string }> {
       // T067: the complete decision's "start the next goal" dispatches the
       // write-goal interview right here — the owner picks the next goal from
       // the dialog instead of typing /goal new.
@@ -2340,12 +2657,45 @@ export class GoalApp {
       const standing = isSensitive(action) || act.source === "tool" ? await this.standingIn(run, sessionID) : "outside"
       const verdictId = (arg ?? "").trim().split(/\s+/)[0]?.toUpperCase()
       const unknownCriterion = (action === "approve" || action === "reject") && !contract?.criteria.some((c) => c.id === verdictId)
+      // T197: the contract may delegate rebase and bless to a non-worker lead.
+      // A delegated tool act from the parent, a lead above it, or a session
+      // outside the lineage runs when every protected-path commit in its range
+      // has the GitHub proof (merged on the pinned default branch through a PR
+      // reviewed from outside the lineage), and is journaled with the
+      // delegation it used. The worker and its descendants are refused by
+      // actRefusal before delegation.
+      let delegation: Record<string, unknown> | undefined
       if (isSensitive(action) && !act.decided && !typed && !unknownCriterion) {
-        const refusal = standing === "unknown"
+        const facts = standing === "unknown" ? undefined : this.actFacts(run, contract, action, arg, standing)
+        let refusal = !facts
           ? `Refused: the acting session's ancestry could not be read, so its standing toward goal "${run.slug}" is unknown. Act from a session the host can read. Nothing changed.`
-          : actRefusal(this.actFacts(run, contract, action, arg, standing))
+          : actRefusal(facts)
+        let judged: unknown
+        const lineageLead = (standing === "parent" || standing === "ancestor") && !!facts?.protectedChange
+        const lead = standing === "outside" || lineageLead
+        const delegated = !!contract && isDelegable(action) && !!contract.autonomy.delegate?.includes(action)
+        let entry = "autonomy.delegate"
+        if (facts && lead && act.source === "tool" && contract && isDelegable(action) && (delegated || lineageLead)) {
+          // T216: a lineage lead with no delegation may still act over a
+          // protected change on the GitHub proof alone (reviewedDecision).
+          const record = this.attr.read(run.runId)
+          const range = this.delegationRange(run, contract, action, arg)
+          const commits = range.known ? await this.withGithubProof(run, contract, record, range) : range.commits
+          const known = { known: range.known, ...(range.why ? { why: range.why } : {}) }
+          const decision = delegated
+            ? delegationDecision({ action, delegate: contract.autonomy.delegate, standing, slug: run.slug, commits, range: known })
+            : reviewedDecision({ action, standing, slug: run.slug, commits, range: known })
+          if (!delegated) entry = "github-review"
+          if (decision?.allowed) {
+            refusal = undefined
+            delegation = { class: action, entry, lock: run.lock, standing, ...(range.from ? { from: range.from } : {}), ...(range.to ? { to: range.to } : {}), commits: decision.judged }
+          } else if (decision) {
+            refusal = decision.reason
+            judged = decision.judged
+          }
+        }
         if (refusal) {
-          this.store.ledger(run.slug, { type: "lineage-refused", action, actorSessionID: sessionID, ...(act.agent ? { agent: act.agent } : {}), standing, source: act.source ?? "rpc", authority: "guardrail", runId: run.runId, lock: run.lock, ...(arg ? { arg } : {}) })
+          this.store.ledger(run.slug, { type: "lineage-refused", action, actorSessionID: sessionID, ...(act.agent ? { agent: act.agent } : {}), standing, source: act.source ?? "rpc", authority: "guardrail", runId: run.runId, lock: run.lock, ...(arg ? { arg } : {}), ...(judged ? { delegation: { class: action, entry, refused: true, commits: judged } } : {}) })
           return { ok: false, message: refusal }
         }
       }
@@ -2353,8 +2703,9 @@ export class GoalApp {
       const parentAct = (ok?: boolean) => {
         const base = { action, actorSessionID: sessionID, ...(act.agent ? { agent: act.agent } : {}), source: act.source ?? "rpc", authority: "guardrail",
           runId: run.runId, lock: run.lock, ...(arg ? { arg } : {}), ...(ok === undefined ? {} : { ok }) }
-        if (standing === "parent" || standing === "ancestor") this.store.ledger(run.slug, { type: "parent-act", ...base, standing, parentOf: run.sessionID })
-        else if (ownerSurface) this.store.ledger(run.slug, { type: "authority-act", ...base, standing: act.source === "command" ? "worker-session-typed" : "worker-session-rpc" })
+        if (standing === "parent" || standing === "ancestor") this.store.ledger(run.slug, { type: "parent-act", ...base, standing, parentOf: run.sessionID, ...(delegation ? { delegation } : {}) })
+        else if (ownerSurface) this.store.ledger(run.slug, { type: "authority-act", ...base, standing: act.source === "command" ? "worker-session-typed" : act.source === "form" ? "worker-session-form" : "worker-session-rpc" })
+        else if (delegation) this.store.ledger(run.slug, { type: "authority-act", ...base, standing: "delegate", delegation })
       }
       // An archive moves the folder, so its receipt is written before the move.
       if (action === "archive") parentAct()
@@ -2434,7 +2785,8 @@ export class GoalApp {
           // audit trail, so the move is provable later without inferring it.
           this.persist(state, { announce: [{
             type: "baseline-rebase",
-            by: "owner",
+            by: delegation ? "delegate" : "owner",
+            ...(delegation ? { delegation } : {}),
             actorSessionID: sessionID,
             runId: state.runId,
             lock: state.lock,
@@ -2458,8 +2810,9 @@ export class GoalApp {
           // again. goal.yaml, its lock and the protect list are not rewritten.
           if (!contract) return { ok: false, message: "contract unavailable" }
           const [rawPath = "", requested = "HEAD"] = (arg ?? "").trim().split(/\s+/)
-          const path = rawPath.replace(/^\.\//, "")
-          if (!path) return { ok: false, message: "Usage: /goal bless <protected path> [commit] — the commit defaults to HEAD." }
+          if (!rawPath) return { ok: false, message: "Usage: /goal bless <protected path> [commit] — the commit defaults to HEAD." }
+          const path = repoPath(rawPath)
+          if (!path) return { ok: false, message: `${rawPath.slice(0, 120)} is not a repository-relative path (no "..", no leading "/"). Nothing changed.` }
           if (!matchesAny(path, contract.protect))
             return { ok: false, message: `${path.slice(0, 120)} is not a protected path of ${state.slug} (protect: ${contract.protect.join(", ") || "none"}). Nothing changed.` }
           const root = this.executionRoot(contract)
@@ -2468,7 +2821,7 @@ export class GoalApp {
           const blob = blobAt(root, commit, path)
           if (!blob) return { ok: false, message: `${path.slice(0, 120)} does not exist at ${commit.slice(0, 12)}; bless a commit that contains it. Nothing changed.` }
           state.blessed = [...(state.blessed ?? []).filter((b) => b.path !== path), { path, commit, blob, at: Date.now() }]
-          this.persist(state, { announce: [{ type: "protected-bless", by: "owner", actorSessionID: sessionID, runId: state.runId, lock: state.lock, path, commit, blob, requested, status: state.status }] })
+          this.persist(state, { announce: [{ type: "protected-bless", by: delegation ? "delegate" : "owner", ...(delegation ? { delegation } : {}), actorSessionID: sessionID, runId: state.runId, lock: state.lock, path, commit, blob, requested, status: state.status }] })
           this.noticeM(state.sessionID, M.protectedBlessed(state.slug, path, commit))
           await this.transcript(state.sessionID, `◎ owner blessed the protected path ${path} at ${commit.slice(0, 12)}. It is accepted while it holds exactly those bytes; never edit it yourself. Any later change is still caught.`)
           return { ok: true, message: `Blessed ${path} at ${commit.slice(0, 12)} for ${state.slug}. It is exempt while it matches that commit; any later edit is caught again. The contract and its protect list are unchanged.` }
@@ -2516,6 +2869,8 @@ export class GoalApp {
       return { ok: false, message: `Unsupported owner action "${action}".` }
       })(run)
       if (action !== "archive") parentAct(result.ok)
+      // T197: a bless or rebase settles the committed-change review it answered.
+      if (result.ok && (action === "bless" || action === "rebase") && contract) this.settleProtectedReviews(run, contract)
       return result
   }
 
@@ -2982,7 +3337,10 @@ export class GoalApp {
       // approve its own work).
       const standing = forceReview && isParentAct(action) ? await this.standingIn(state, sessionID) : "outside"
       const asParent = forceReview && (standing === "parent" || standing === "ancestor")
-      if (forceReview && isSensitive(action) && !asParent) {
+      // T197: a session outside the lineage runs an act the contract delegates
+      // (autonomy.delegate) through this tool; ownerActLocked checks the range.
+      const delegate = forceReview && !asParent && standing === "outside" && isDelegable(action) && !!this.contractOf(state)?.autonomy.delegate?.includes(action)
+      if (forceReview && isSensitive(action) && !asParent && !delegate) {
         const refusal = standing === "worker" || standing === "descendant" ? actRefusal({ action, standing, slug: state.slug, ...(parentOf(state) ? { parent: parentOf(state) } : {}) }) : undefined
         this.store.ledger(state.slug, { type: "lineage-refused", action, actorSessionID: sessionID, ...(extra.agent ? { agent: extra.agent } : {}), standing, source: "tool", authority: "guardrail", runId: state.runId, lock: state.lock })
         return { ok: false, actionExecuted: false, message: refusal ?? `A ${action} through goal_manage is reserved to the goal's recorded parent session (the session that launched it fresh) or a lead above it; this session is neither. The owner runs /goal ${action} … ${state.slug} from a session outside the goal's lineage. Nothing changed.` }
@@ -3015,7 +3373,7 @@ export class GoalApp {
       }
       // T207: the recorded parent (or a lead above it) executes directly, with
       // no human: the same owner transition, journaled as a parent-act.
-      if (asParent) {
+      if (asParent || delegate) {
         const argument = action === "rebase" ? commit : action === "bless" || action === "approve" || action === "reject" ? extra.arg : undefined
         const result = await this.ownerActLocked(sessionID, action, argument, undefined, selected, { source: "tool", ...(extra.agent ? { agent: extra.agent } : {}) })
         this.store.ledger(selected.slug, { type: "manager-action", actorSessionID: sessionID, targetRunId: selected.runId, action, ok: result.ok, message: result.message, as: standing })
@@ -3164,6 +3522,8 @@ export class GoalApp {
           // T075 exception: the ENGINE-initiated decision form (askDecisionForm's
           // prompt) is the owner's ask — the worker's own questions stay deferred.
           throw new Error("Goal mode defers questions to the owner during a run. Make the most reasonable reversible choice and note it as an assumption in goal_progress, or call goal_block if this truly needs the owner.")
+        // T037/T150: the goal folder and protected paths. (T197: the host's
+        // record and GitHub mirror live outside the worktree; HostGuard below.)
         const paths = targetPaths(event.tool, event.input, [this.store.roots.goalsRel, this.store.roots.legacy.goalsRel])
         for (const p of paths) {
           const rel = relative(this.root, resolve(this.root, p))
@@ -3184,6 +3544,10 @@ export class GoalApp {
           if (live.some((s) => this.contractOf(s)?.protect.some((g) => globMatch(rel, g))))
             throw new Error(`${rel} is protected by the goal contract (an oracle the worker may not change). If it is wrong, call goal_flag.`)
         }
+        // T197: the host store (record, pinned remote, mirror), by every
+        // canonical spelling (src/server/host-guard.ts).
+        const hostRefusal = this.hostGuard.check(event.tool, event.input, this.root)
+        if (hostRefusal) throw new Error(hostRefusal)
       }),
     )
   }
@@ -3206,6 +3570,7 @@ export class GoalApp {
         manage: async (input: { sessionID: string; action: ManageAction; target: GoalTarget; commit?: string }) => this.manageGoal(input.sessionID, input.action, input.target, false, input.commit),
         migrate: async (input: { sessionID: string; confirm?: boolean }) => this.migrateStore(input.sessionID, input.confirm === true),
         act: async (input: { sessionID: string; action: any; arg?: string; decisionId?: string }) => this.ownerAct(input.sessionID, input.action, input.arg, "dialog", input.decisionId),
+        acts: async (input: { sessionID: string; key?: string }) => this.serial(() => this.presentOwnerActs(input.sessionID, input.key)),
       })
       this.rpc = registration
       this.registrations.push(registration)
@@ -3256,7 +3621,7 @@ export class GoalApp {
     }
 
     const tools = [
-      tool("manage", "Request a supported lifecycle operation on the EXACT selected project goal. Use goal_inventory for target key/runId/lock/sessionID (it lists live goals by default; pass terminal:true to see terminal and archived goals, e.g. to archive or inspect one). A current, explicit owner resume/continue message can authorize one resume of that same session/run/lock; the host reads and consumes the original message, never worker-supplied consent. Otherwise a native owner decision is prepared. The goal's recorded PARENT session (the session that launched it fresh), or a lead above it, executes pause/resume/verify/abort/archive/rebase/bless/approve/reject directly, journaled as a parent-act: approve/reject apply only to kind:human criteria, and a bless (or a rebase whose range touches protected paths) is refused to every session in the goal's lineage, the parent included: only the owner's session or a lead outside the lineage accepts a protected change. A tool call from the goal's own worker, or any session spawned below it, is refused rebase/bless/approve/reject on that goal. Cannot waive host or verifier checks.", { properties: { action: { type: "string", enum: ["pause", "resume", "verify", "attach", "abort", "archive", "rebase", "bless", "approve", "reject"] }, target: GoalRpc.methods.manage.input.properties.target, commit: { type: "string", maxLength: 200, description: "rebase only: the commit the run's baseline moves to (default HEAD)" }, arg: { type: "string", maxLength: 2000, description: "bless: '<protected path> [commit]'; approve/reject: '<C#> [reason]'" } }, required: ["action", "target"] }, async (args, context) => {
+      tool("manage", "Request a supported lifecycle operation on the EXACT selected project goal. Use goal_inventory for target key/runId/lock/sessionID (it lists live goals by default; pass terminal:true to see terminal and archived goals, e.g. to archive or inspect one). A current, explicit owner resume/continue message can authorize one resume of that same session/run/lock; the host reads and consumes the original message, never worker-supplied consent. Otherwise a native owner decision is prepared. The goal's recorded PARENT session (the session that launched it fresh), or a lead above it, executes pause/resume/verify/abort/archive/rebase/bless/approve/reject directly, journaled as a parent-act: approve/reject apply only to kind:human criteria, and a bless (or a rebase whose range touches protected paths) from a session in the goal's lineage, the parent included, runs only when every protected-path commit in its range merged on the run's pinned GitHub default branch through a PR with a met cleo review verdict, on the PR's GitHub head, from a session outside the lineage; otherwise only the owner's session or a lead outside the lineage accepts a protected change. A tool call from the goal's own worker, or any session spawned below it, is refused rebase/bless/approve/reject on that goal. When the contract's autonomy.delegate names rebase or bless, a non-worker lead (the parent, a lead above it, or a session outside the lineage) runs that act here, journaled with the delegation it used, under that same GitHub proof for every protected-path commit in its range. Cannot waive host or verifier checks.", { properties: { action: { type: "string", enum: ["pause", "resume", "verify", "attach", "abort", "archive", "rebase", "bless", "approve", "reject"] }, target: GoalRpc.methods.manage.input.properties.target, commit: { type: "string", maxLength: 200, description: "rebase only: the commit the run's baseline moves to (default HEAD)" }, arg: { type: "string", maxLength: 2000, description: "bless: '<protected path> [commit]'; approve/reject: '<C#> [reason]'" } }, required: ["action", "target"] }, async (args, context) => {
         // After reload this instance may have missed execution.started. A
         // model tool call proves the turn is still busy; resume must not
         // enqueue a competing kickoff alongside this owner-approved work.

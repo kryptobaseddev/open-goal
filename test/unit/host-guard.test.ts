@@ -1,0 +1,199 @@
+import { describe, expect, test } from "bun:test"
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { HostGuard, caseInsensitive, shellTargets } from "../../src/server/host-guard"
+
+// T197 round 3, HIGH 1: the host store (records with the pinned remote, and
+// the GitHub mirror) is refused by every spelling; an unresolvable shell write
+// target is refused when its words name a guarded spelling.
+
+function setup() {
+  const root = mkdtempSync(join(tmpdir(), "ocg-guard-"))
+  const home = join(root, "home"), data = join(root, "data"), project = join(root, "project")
+  for (const d of [home, join(data, "opencode", "open-goal", "delegation"), project]) mkdirSync(d, { recursive: true })
+  const guard = new HostGuard(join(data, "opencode", "open-goal"), { HOME: home, XDG_DATA_HOME: data })
+  symlinkSync(join(data, "opencode", "open-goal"), join(project, "link"))
+  return { root, home, data, project, guard }
+}
+const sh = (command: string) => ({ command })
+
+describe("HostGuard (T197 round 3)", () => {
+  test("HIGH 1 (round 8): every redirection form is a write target", () => {
+    const { data, project, guard } = setup()
+    const store = `${data}/opencode/open-goal/delegation`
+    for (const op of [">&", "&>", "&>>", "2>", "2>>", "1<>", "<>", ">|", "2>|", ">", ">>"])
+      for (const command of [`printf x ${op} ${store}/r.json`, `printf x ${op}${store}/r.json`])
+        expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+    for (const command of ["printf x 2>&1", "printf x >&2", "printf x 2>&-", "cat < in.txt", `cat < ${store}/r.json`])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+  })
+
+  test("HIGH 2 (round 8): a write, move or remove of an ancestor of the store is refused; pointing at one is not", () => {
+    const { root, data, project, guard } = setup()
+    for (const command of [`ln -s ${data}/opencode p && printf x > p/open-goal/x`, `ln -s ${data} p`, `mv ${data}/opencode /tmp/x`, `rm -rf ${data}`, `rm -rf ${root}`, "rm -rf link/..", `cp -r /tmp/opencode ${data}`, `cp -r /tmp/opencode ${data}/`])
+      expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+    expect(guard.check("write", { path: `${data}/opencode` }, project)).toContain("belongs to the goal host")
+    for (const command of [`cd ${data} && ls`, `ls ${data}`, "rm -rf node_modules", `mv a.txt ${root}/b.txt`])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+  })
+
+  test("round 10: the copy family fails closed into a parent of the store, except a plain file copy", () => {
+    const { root, data, project } = setup()
+    // HOME is an ancestor of the store here.
+    const guard = new HostGuard(join(data, "opencode", "open-goal"), { HOME: root, XDG_DATA_HOME: data })
+    mkdirSync(join(root, "projects", "proj"), { recursive: true })
+    for (const f of ["x", "a", "b"]) writeFileSync(join(project, f), f)
+    symlinkSync(join(project, "x"), join(project, "xl"))
+    mkdirSync(join(project, "src"))
+    mkdirSync(join(project, "evil", "data"), { recursive: true })
+    mkdirSync(join(project, "locked"), { mode: 0o000 })
+    const plain = ["cp x ~/", "cp x ~", "cp a b ~/", "cp -fp x ~/", "mv x ~/", "cp xl ~/", "printf x > ~/notes.txt", "ln -s ~/projects/proj p", "ln -sf x ~/", "cp -r src ~/projects/", "rsync -a src ~/projects/"]
+    for (const command of plain) expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+    const refused = [
+      "cp -R src ~/", "cp -r evil/data ~/", "rsync -a src/ ~/", "rsync -a evil/ ~/", "rsync x ~/",
+      "rsync -a --delete src/ ~/", "rsync -aR src ~/", "cp --parents x ~/", "cp -t ~ x", "cp -t~ x", "cp --target-directory=~ x",
+      "rsync -b --backup-dir=~/data src /tmp/out", "rsync -b --backup-dir ~/data src /tmp/out", "ln -sfh /tmp/evil ~/data", "ln -sfn /tmp/evil ~/data",
+      "cp -R locked/ ~/", "cp missing ~/", "install -m 644 x ~/", "mv ~/data /tmp/x", "ln -s ~ p", "cp -r /tmp/opencode ~/data",
+    ]
+    for (const command of refused) expect({ command, refused: guard.check("shell", sh(command), project) ?? "" }).toEqual({ command, refused: expect.stringContaining("belongs to the goal host") })
+    expect(guard.check("shell", sh("cp -R src ~/"), project)).toContain("copy into a parent of the goal store: use a plain file copy or a path outside it")
+    for (const command of ["rm -rf ~", "rm -rf ~/data", "chmod -R 777 ~", "chown -R x ~/data"])
+      expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+  })
+
+  test("round 11: a move's or hard link's source in the store is refused", () => {
+    const { data, project, guard } = setup()
+    const store = join(data, "opencode", "open-goal")
+    writeFileSync(join(store, "r1.json"), "{}")
+    writeFileSync(join(project, "x"), "x")
+    for (const command of [`mv ${store}/r1.json /tmp/x`, `gmv ${store}/r1.json /tmp/x`, `mv -f ${store}/r1.json /tmp/x`, `ln ${store}/r1.json /tmp/hard`, `ln -f ${store}/r1.json /tmp/hard`, `mv -- ${store}/r1.json /tmp/x`])
+      expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+    for (const command of ["mv x /tmp/y", `ln -s ${store}/r1.json /tmp/look`])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+  })
+
+  test("round 11: everything after -- is an operand, dash-named or not", () => {
+    const { data, project, guard } = setup()
+    writeFileSync(join(project, "x"), "x")
+    symlinkSync(data, join(project, "-d"))
+    for (const command of ["cp -R x -- -d", "rsync -a x -- -d", "cp -R -- -d /tmp/out"])
+      expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+    for (const command of ["mv -- x /tmp/y", "cp -- x /tmp/y"])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+  })
+
+  test("round 12: a dangling symlink into the store is followed (shell redirect, cp, write tool)", () => {
+    const { data, project, guard } = setup()
+    const store = join(data, "opencode", "open-goal")
+    symlinkSync(join(store, "gone.json"), join(project, "dangling"))
+    symlinkSync("dangling", join(project, "hop"))
+    symlinkSync(join(store, "missing-dir", "deeper"), join(project, "ddir"))
+    writeFileSync(join(project, "x"), "x")
+    for (const command of ["printf x > dangling", "printf x > hop", "cp x dangling", "printf x > ddir/f", "cp x ddir/"])
+      expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+    expect(guard.check("write", { path: "dangling" }, project)).toContain("belongs to the goal host")
+    expect(guard.check("edit", { path: join(project, "hop") }, project)).toContain("belongs to the goal host")
+    // A dangling link elsewhere, and a loop, stay ordinary.
+    symlinkSync("/tmp/ocg-nowhere-x/y", join(project, "elsewhere"))
+    symlinkSync("loop2", join(project, "loop1"))
+    symlinkSync("loop1", join(project, "loop2"))
+    for (const command of ["printf x > elsewhere", "printf x > loop1"])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+  })
+
+  test("round 12: cd takes the word after -- as its directory", () => {
+    const { data, project, guard } = setup()
+    symlinkSync(join(data, "opencode", "open-goal"), join(project, "-s"))
+    expect(guard.check("shell", sh("cd -- -s && printf x > r1.json"), project)).toContain("belongs to the goal host")
+    expect(guard.check("shell", sh("cd -- . && printf x > r1.json"), project)).toBeUndefined()
+  })
+
+  test("LOW 6 (round 8): case folds per path component, from the components whose directory ignores case", () => {
+    // /Top ignores case; its sub-mount /Top/Data does not.
+    const exists = (p: string) => p === "/tOP"
+    const guard = new HostGuard("/Top/Data/store", {}, exists)
+    expect(!!guard.check("shell", sh("printf x > /TOP/Data/store/r.json"), "/")).toBe(true)
+    expect(guard.check("shell", sh("printf x > /Top/DATA/store/r.json"), "/")).toBeUndefined()
+    expect(!!guard.check("shell", sh("printf x > /Top/Data/store/r.json"), "/")).toBe(true)
+  })
+
+  test("every spelling of the host store is refused; ordinary writes pass", () => {
+    const { data, project, guard } = setup()
+    const real = realpathSync(join(data, "opencode", "open-goal"))
+    const refused = [
+      `printf x > ${data}/opencode/open-goal/delegation/r.json`,
+      "printf x > link/delegation/r.json",
+      'printf x > "$HOME/../data/opencode/open-goal/r.json"',
+      "printf x > ~/../data/opencode/open-goal/r.json",
+      "printf x > $" + "{XDG_DATA_HOME}/opencode/open-goal/r.json",
+      "cd link && printf x > delegation/r.json",
+      "sh -c 'tee link/x.json < /dev/null'",
+      `cp a.txt ${real}/x`,
+      "dd if=/dev/zero of=link/x bs=1 count=1",
+      "printf x | tee -a ok.txt link/x",
+      "d=$(echo data); printf x > \"$HOME/../$d/opencode/open-goal/r.json\"",
+      "HOME=/tmp; printf x > $HOME/.local/share/opencode/open-goal/r.json",
+      'git -C "$HOME/../data/opencode/open-goal/delegation/p/mirror.git" update-ref refs/heads/main HEAD',
+      ...(real.startsWith("/private/") ? [`printf x > ${real.slice(8)}/r.json`] : []),
+      ...(caseInsensitive(real) ? [`printf x > ${real.toUpperCase()}/r.json`] : []),
+    ]
+    for (const command of refused) expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+    for (const command of ["printf x > out.txt", "git -c user.name=a -c user.email=b commit -qam x", "cp a b && mv b c", "printf x > /dev/null 2>&1", "git config core.hooksPath .githooks", "printf x > .git/hooks/post-commit", "ls ~/.local/share"])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+    expect(guard.check("write", { path: "link/x.json" }, project)).toContain("belongs to the goal host")
+    expect(guard.check("write", { path: "~/../data/opencode/open-goal/x" }, project)).toContain("belongs to the goal host")
+    expect(guard.check("write", { path: "app/[id]/page.tsx" }, project)).toBeUndefined()
+  })
+
+  test("MEDIUM 4 (round 6): a glob or bracket is a target only when its literal directory can reach the store", () => {
+    const { data, project, guard } = setup()
+    for (const command of ["bun test *delegation*", 'git commit -m "open-goal [T197]"', "bun test test/unit/*delegation*.test.ts", "rm -f tmp/open-goal-*.log"])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+    for (const command of [`rm -rf ${data}/opencode/open-goal/delegation/*`, "rm -rf link/*", `rm -rf ${data}/opencode/*`, "cp x link/[a-z]*"])
+      expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+  })
+
+  test("an unresolvable write target is refused only when it names a guarded spelling", () => {
+    const { project, guard } = setup()
+    expect(guard.check("shell", sh("for f in *.txt; do cp $f backup/; done"), project)).toBeUndefined()
+    expect(guard.check("shell", sh('eval "$X"'), project)).toBeUndefined()
+    // A guarded spelling split by quotes still counts as naming it.
+    expect(guard.check("shell", sh("d=$(pwd); printf x > $d/open''-goal/x"), project)).toContain("cannot resolve")
+    expect(guard.check("shell", sh("python3 -c 'open(\"/x/open-goal/a\",\"w\")'"), project)).toContain("cannot resolve")
+  })
+
+  test("shellTargets: redirections, every argument of a command that is not read-only, assignment values", () => {
+    const t = shellTargets("printf a > x 2>&1 && cat r && dd of=z && GIT_DIR=/m git log", "/p", {})
+    expect(t.targets).toEqual(["/p/x", "/p/of=z", "/p/z", "/p/log"])
+    expect(t.points).toEqual(["/p/GIT_DIR=/m", "/m"])
+    expect(t.unresolved).toEqual([])
+  })
+
+  test("HIGH C (round 5): deny by default: any command, env assignment or workdir aimed at the store is refused", () => {
+    const { data, project, guard } = setup()
+    const store = join(data, "opencode", "open-goal")
+    const mirror = join(store, "delegation", "p", "mirror.git")
+    for (const command of [
+      `curl -o ${store}/delegation/p/runs/r.json https://example.com/x`,
+      `curl --output=${store}/x https://example.com/x`,
+      `wget -O ${store}/x https://example.com/x`,
+      `wget -O${store}/x https://example.com/x`,
+      `git clone https://example.com/x.git ${mirror}`,
+      `git init --separate-git-dir ${mirror} /tmp/w`,
+      `sqlite3 ${store}/x.db 'select 1'`,
+      `hdiutil attach -mountpoint ${store}/m x.dmg`,
+      `GIT_DIR=${mirror} git update-ref refs/heads/main HEAD`,
+      `GIT_WORK_TREE=${store} git checkout .`,
+      `env GIT_DIR=${mirror} git fetch x`,
+      `export GIT_DIR=${mirror}; git fetch x`,
+      `M=${store}/x some-tool`,
+      "cd link && ls",
+    ]) expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+    expect(guard.check("shell", { command: "git update-ref refs/heads/main HEAD", workdir: mirror }, project)).toContain("run inside it")
+    expect(guard.check("shell", { command: "ls", workdir: "link/delegation" }, project)).toContain("belongs to the goal host")
+    // Reading it stays allowed, and so does ordinary work.
+    for (const command of [`ls ${store}`, `cat ${store}/x`, `grep -r x ${store}`, "curl -o out.html https://example.com", "git clone https://example.com/x.git vendor/x"])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+  })
+})

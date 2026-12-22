@@ -46,6 +46,10 @@ var GoalRpc = {
       input: { type: "object", properties: { sessionID: { type: "string", minLength: 1, maxLength: 256 }, confirm: { type: "boolean" } }, required: ["sessionID"], additionalProperties: false },
       output: anyObject
     },
+    acts: {
+      input: { type: "object", properties: { sessionID: { type: "string", minLength: 1, maxLength: 256 }, key: { type: "string", minLength: 1, maxLength: 256 } }, required: ["sessionID"], additionalProperties: false },
+      output: anyObject
+    },
     act: {
       input: {
         type: "object",
@@ -72,7 +76,7 @@ var GoalRpc = {
         properties: {
           sessionID: { type: "string" },
           slug: { type: "string" },
-          kind: { type: "string", enum: ["needs_review", "paused-after-verdict", "blocked", "budget_limited", "backstop_limited", "amend-proposed", "supersede-ack", "complete", "start-picker", "owner-operation"] },
+          kind: { type: "string", enum: ["needs_review", "paused-after-verdict", "blocked", "budget_limited", "backstop_limited", "amend-proposed", "supersede-ack", "complete", "start-picker", "owner-operation", "protected-change", "owner-acts"] },
           title: { type: "string" },
           message: { type: "string" },
           question: { type: "string" },
@@ -1864,6 +1868,36 @@ var tui_default = {
               } catch (error) {
                 context.ui.toast.show({
                   title: "Goal review",
+                  message: String(error),
+                  variant: "warning"
+                });
+              }
+            }
+          }, {
+            id: "goal.owner-acts",
+            title: "Goal: Owner acts (form)",
+            group: "Goal",
+            palette: true,
+            enabled: () => !!currentSession(),
+            run: async () => {
+              const sessionID = currentSession();
+              if (!sessionID)
+                return;
+              const location = locationOf(sessionID);
+              try {
+                const result = await rpc.acts({
+                  sessionID
+                }, location ? {
+                  location
+                } : undefined);
+                context.ui.toast.show({
+                  title: "Goal owner acts",
+                  message: result.message,
+                  variant: result.ok ? "info" : "warning"
+                });
+              } catch (error) {
+                context.ui.toast.show({
+                  title: "Goal owner acts",
                   message: String(error),
                   variant: "warning"
                 });

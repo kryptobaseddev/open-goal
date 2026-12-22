@@ -1,6 +1,6 @@
 // Worktree fingerprints: progress is measured by authoritative state change,
 // not by how much the model talked.
-import { spawnSync } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, statSync } from "node:fs"
 import { join } from "node:path"
@@ -26,10 +26,15 @@ export function storeExcludePaths(cwd: string): string[] {
 /** The same set as git pathspec exclusions, for a `--` pathspec list. */
 const storePathspecs = (cwd: string) => storeExcludePaths(cwd).map((rel) => `:(exclude)${rel}`)
 
-function git(cwd: string, args: string[]): { ok: boolean; out: string } {
+function git(cwd: string, args: string[]): { ok: boolean; out: string; code: number | null } {
   // node:child_process so the bin also runs on plain Node (Bun implements it too).
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 })
-  return { ok: result.status === 0, out: result.stdout ?? "" }
+  // core.quotePath=false: paths come back as written (UTF-8), never octal-quoted,
+  // so a non-ASCII protected path still matches its glob.
+  // --no-replace-objects (T197 round 6): every read is of the objects as they
+  // are; a refs/replace entry in the worktree cannot stand in for a commit or
+  // tree (it emptied filesBetween and rangeCommits).
+  const result = spawnSync("git", ["--no-replace-objects", "-c", "core.quotePath=false", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 })
+  return { ok: result.status === 0, out: result.stdout ?? "", code: result.status }
 }
 
 export const isRepo = (cwd: string) => git(cwd, ["rev-parse", "--is-inside-work-tree"]).out.trim() === "true"
@@ -139,8 +144,115 @@ export const worktreeBlob = (cwd: string, path: string): string | undefined => {
 /** T207: the files that differ between two commits, relative to `cwd`.
  *  `--relative` keeps them project-relative (the base protect globs use) when
  *  the project sits below the git root, and drops files outside it. */
-export const filesBetween = (cwd: string, from: string, to: string): string[] =>
-  from.startsWith("-") || to.startsWith("-") ? [] : git(cwd, ["diff", "--name-only", "--relative", from, to, "--"]).out.split("\n").filter(Boolean)
+export function filesBetween(cwd: string, from: string, to: string): string[] | undefined {
+  if (from.startsWith("-") || to.startsWith("-")) return undefined
+  const r = git(cwd, ["diff", "--name-only", "--relative", "--end-of-options", from, to, "--"])
+  return r.ok ? r.out.split("\n").filter(Boolean) : undefined
+}
+
+/** T197: the commits in `from..to` (newest first) with their author, subject,
+ *  raw trailer block and the project-relative files each touched. A merge is
+ *  diffed against EACH parent (`-m`), so every path it introduces is listed,
+ *  an evil merge's included; renames list both names. undefined when git
+ *  fails (an unreadable object, an unknown revision): the range is unknown,
+ *  never empty. */
+export type RangeCommit = { sha: string; author: string; subject: string; trailers: string; paths: string[] }
+export function rangeCommits(cwd: string, from: string, to: string): RangeCommit[] | undefined {
+  if (from.startsWith("-") || to.startsWith("-") || !isRepo(cwd)) return undefined
+  const r = git(cwd, ["log", "--no-color", "-m", "--no-renames", "--relative", "--name-only", "--format=%x1e%H%x1f%an%x1f%s%x1f%(trailers:only,unfold)%x1d", "--end-of-options", `${from}..${to}`, "--"])
+  if (!r.ok) return undefined
+  const bySha = new Map<string, RangeCommit>()
+  for (const chunk of r.out.split("\x1e")) {
+    if (!chunk.trim()) continue
+    const [head = "", files = ""] = chunk.split("\x1d")
+    const [raw = "", author = "", subject = "", trailers = ""] = head.split("\x1f")
+    const sha = raw.trim()
+    if (!sha) continue
+    const paths = files.split("\n").map((f) => f.trim()).filter(Boolean)
+    const seen = bySha.get(sha)
+    if (seen) seen.paths = [...new Set([...seen.paths, ...paths])]
+    else bySha.set(sha, { sha, author, subject, trailers: trailers.trim(), paths })
+  }
+  return [...bySha.values()]
+}
+
+/** T197: whether `ancestor` is reachable from `descendant` (a commit is its
+ *  own ancestor). undefined when git cannot tell. */
+export function isAncestor(cwd: string, ancestor: string, descendant: string): boolean | undefined {
+  if (ancestor.startsWith("-") || descendant.startsWith("-")) return undefined
+  const r = git(cwd, ["merge-base", "--is-ancestor", "--end-of-options", ancestor, descendant])
+  if (r.ok) return true
+  return r.code === 1 ? false : undefined
+}
+
+/** T197: which of `shas` are NOT ancestors of `base` (one rev-list).
+ *  undefined when git fails. */
+export function notAncestors(cwd: string, shas: string[], base: string): Set<string> | undefined {
+  if (!shas.length) return new Set()
+  if (base.startsWith("-") || shas.some((s) => s.startsWith("-"))) return undefined
+  const r = git(cwd, ["rev-list", ...shas, `^${base}`, "--"])
+  if (!r.ok) return undefined
+  const out = new Set(r.out.split("\n").map((s) => s.trim()).filter(Boolean))
+  return new Set(shas.filter((s) => out.has(s)))
+}
+
+/** T197: every commit object in the repository now, packed or loose,
+ *  reachable or not (a commit-tree result, a deleted branch's commits),
+ *  streamed (cat-file --batch-all-objects --unordered; measured on this repo:
+ *  ~90 ms for 5.3k objects, cheaper than rev-list --all --reflog plus
+ *  fsck --unreachable). A commit absent from a turn's starting set was
+ *  created during that turn. undefined, so nothing is credited, when git
+ *  fails, times out, or the repository holds more than `cap` commits. */
+export function commitObjects(cwd: string, cap = 2_000_000, timeoutMs = 120_000): Promise<Set<string> | undefined> {
+  return new Promise((resolve) => {
+    const out = new Set<string>()
+    let rest = ""
+    let done = false
+    const finish = (value: Set<string> | undefined) => { if (!done) { done = true; clearTimeout(timer); resolve(value) } }
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn("git", ["--no-replace-objects", "-c", "core.quotePath=false", "cat-file", "--batch-all-objects", "--unordered", "--batch-check=%(objecttype) %(objectname)"], { cwd, stdio: ["ignore", "pipe", "ignore"] })
+    } catch {
+      return resolve(undefined)
+    }
+    const timer = setTimeout(() => { child.kill(); finish(undefined) }, timeoutMs)
+    child.on("error", () => finish(undefined))
+    child.stdout!.setEncoding("utf8")
+    child.stdout!.on("data", (chunk: string) => {
+      const lines = (rest + chunk).split("\n")
+      rest = lines.pop() ?? ""
+      for (const line of lines) if (line.startsWith("commit ")) out.add(line.slice(7).trim())
+      if (out.size > cap) { child.kill(); finish(undefined) }
+    })
+    child.on("close", (code) => {
+      if (rest.startsWith("commit ")) out.add(rest.slice(7).trim())
+      finish(code === 0 && out.size <= cap ? out : undefined)
+    })
+  })
+}
+
+/** T197: the URL configured for `origin`, as written (url.insteadOf is not
+ *  applied). The GitHub proof only takes owner/repo from it and fetches the
+ *  https URL with its own built environment (src/server/github-proof.ts). */
+export function remoteUrl(cwd: string, remote = "origin"): string | undefined {
+  if (remote.startsWith("-")) return undefined
+  const r = git(cwd, ["config", "--get", `remote.${remote}.url`])
+  return r.ok ? r.out.trim() || undefined : undefined
+}
+
+
+/** T197: the path of `cwd` inside its repository ("" at the top, "pkg/" in a package). */
+export function showPrefix(cwd: string): string | undefined {
+  const r = git(cwd, ["rev-parse", "--show-prefix"])
+  return r.ok ? r.out.trim() : undefined
+}
+
+/** T197: lines added and removed in `path` between two commits. */
+export function numstat(cwd: string, from: string, to: string, path: string): { added: number; removed: number } {
+  if ([from, to, path].some((s) => s.startsWith("-"))) return { added: 0, removed: 0 }
+  const [added = "0", removed = "0"] = git(cwd, ["diff", "--numstat", "--relative", from, to, "--", path]).out.split("\n")[0]?.split("\t") ?? []
+  return { added: Number(added) || 0, removed: Number(removed) || 0 }
+}
 
 /** Files changed relative to `base` (committed, staged, unstaged and untracked),
  *  as paths relative to `cwd`: `--relative` (ls-files already is) so a project

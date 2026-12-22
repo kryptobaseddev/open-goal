@@ -398,7 +398,7 @@ export class WorkstreamsFlow {
         .filter((x): x is { slug: string; run: RunState } => !!x.run && isTerminal(x.run.status) && x.run.sessionID === handoff.fromSessionID)
         .sort((a, b) => (b.run.updatedAt ?? 0) - (a.run.updatedAt ?? 0))[0]
       const branch = this.host.spawnSync(["git", "branch", "--show-current"], exec)
-      const status = this.host.spawnSync(["git", "status", "--porcelain"], exec)
+      const status = this.host.spawnSync(["git", "-c", "core.quotePath=false", "status", "--porcelain"], exec)
       // T187: the store may be `.cleo/goals` (default) or a pinned root, and a
       // legacy run is not dirty state — filter every store the guard owns.
       const storeDirs = [this.host.store.roots.goalsRel, this.host.store.roots.archiveRel, this.host.store.roots.legacy.goalsRel, this.host.store.roots.legacy.archiveRel]

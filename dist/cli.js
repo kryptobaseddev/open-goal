@@ -7749,6 +7749,7 @@ var AUTONOMY_LEVEL_POLICY = {
   standard: { on_stall: "continue", amend: ["timeout", "recover"] },
   full: { on_stall: "continue", amend: ["timeout", "budget", "plan", "recover"] }
 };
+var DELEGABLE_ACTS = ["rebase", "bless"];
 var CLEO_GATES = ["implemented", "testsPassed", "qaPassed"];
 var gateForCheck = (check) => {
   if (check.kind === "command")
@@ -8091,6 +8092,20 @@ function parseContract(text, options = {}) {
           err("autonomy.amend", `unknown change class "${String(value)}"; allowed: ${AMEND_CLASSES.join(", ")}`);
       }
   }
+  const delegate = [];
+  if (autonomyRaw.delegate !== undefined) {
+    if (!Array.isArray(autonomyRaw.delegate))
+      err("autonomy.delegate", `delegate must be a list of ${DELEGABLE_ACTS.join(", ")}`);
+    else
+      for (const value of autonomyRaw.delegate) {
+        const v = str2(value);
+        if (v && DELEGABLE_ACTS.includes(v)) {
+          if (!delegate.includes(v))
+            delegate.push(v);
+        } else
+          err("autonomy.delegate", `unknown owner act class "${String(value)}"; delegable: ${DELEGABLE_ACTS.join(", ")}`);
+      }
+  }
   const ceiling = level ? AUTONOMY_LEVEL_POLICY[level] : undefined;
   for (const c of explicitAmend ?? [])
     if (ceiling && !ceiling.amend.includes(c))
@@ -8107,7 +8122,8 @@ function parseContract(text, options = {}) {
     amend,
     on_stall: onStall,
     ...autonomyRaw.visit_new_projects === true ? { visit_new_projects: true } : {},
-    ...autonomyRaw.continue_past_budget === true ? { continue_past_budget: true } : {}
+    ...autonomyRaw.continue_past_budget === true ? { continue_past_budget: true } : {},
+    ...delegate.length ? { delegate } : {}
   };
   const verificationRaw = isRecord2(raw.verification) ? raw.verification : {};
   const mode = pick("verification.mode", verificationRaw.mode, ["host", "host+verifier", "strict"], "host+verifier");
@@ -8449,6 +8465,11 @@ var describeCheck = (check) => {
 var line = (c) => `- ${c.id}${c.essential ? "" : " (optional)"}: ${c.statement}
     proof: ${describeCheck(c.check)}${c.proves?.length ? `
     proves CLEO: ${c.proves.join(", ")}` : ""}`;
+function delegateLine(contract) {
+  if (!contract.autonomy.delegate?.length)
+    return;
+  return `Delegated owner acts (owner-set): ${contract.autonomy.delegate.join(", ")}. A lead outside this run may run them through goal_manage, journaled, and over a protected path only when every protected-path commit in it merged on the default branch through a PR with a cleo review verdict from outside this goal's lineage. You are never a delegate: never edit protected paths to get them blessed.`;
+}
 function renderSystemBlock(contract, lock, goalsRel = ".opencode/goals") {
   const out = [];
   out.push(`<goal_contract id="${contract.id}" lock="${lock.slice(0, 12)}">`);
@@ -8514,6 +8535,9 @@ function renderSystemBlock(contract, lock, goalsRel = ".opencode/goals") {
     out.push(`Stop and call goal_block when: ${contract.stop.escalate_when.join("; ")}`);
   if (contract.autonomy.level)
     out.push(`Autonomy level (owner-set): ${contract.autonomy.level}. Routine stalls, clean restarts, accepted amendments and verifier retries need no second owner act. Human criteria, outward/destructive acts, real blockers and contract or oracle changes still stop and ask.`);
+  const delegated = delegateLine(contract);
+  if (delegated)
+    out.push(delegated);
   out.push(`Contract file: ${goalsRel}/${contract.id}/goal.yaml`);
   out.push("</goal_contract>");
   out.push("");
@@ -8638,6 +8662,32 @@ function loadError(error) {
   const name = error instanceof Error ? error.name : typeof error;
   return { reason: "load-error", code: typeof code === "string" ? summarize(code, 40) : summarize(name, 40), summary: summarize(message(error)) };
 }
+function withDelegate(result, text, options) {
+  if (!result.contract || result.contract.autonomy.delegate !== undefined)
+    return result;
+  const bundled = parseContract(text, options);
+  const errors = bundled.issues.filter((i) => i.path === "autonomy.delegate" && i.level === "error");
+  if (errors.length)
+    return { ...result, contract: undefined, issues: [...result.issues, ...errors] };
+  const delegate = bundled.contract?.autonomy.delegate;
+  return delegate === undefined ? result : { ...result, contract: { ...result.contract, autonomy: { ...result.contract.autonomy, delegate } } };
+}
+function withDelegateLine(block, contract) {
+  const line = delegateLine(contract);
+  const lines = block.split(`
+`);
+  if (!line || lines.includes(line))
+    return block;
+  let at = lines.findIndex((l) => l.startsWith("Contract file: "));
+  if (at < 0)
+    at = lines.indexOf("</goal_contract>");
+  if (at < 0)
+    return `${block}
+${line}`;
+  lines.splice(at, 0, line);
+  return lines.join(`
+`);
+}
 function coreProvider(mod, version) {
   if (coreMismatch(mod))
     return;
@@ -8645,10 +8695,10 @@ function coreProvider(mod, version) {
   return {
     name: `cleocode-core@${version ?? "unknown"}`,
     impl: {
-      parseContract: (text, options = {}) => impl.parseContract(text, { ...options, projectRoot: options.projectRoot ?? process.cwd() }),
+      parseContract: (text, options = {}) => withDelegate(impl.parseContract(text, { ...options, projectRoot: options.projectRoot ?? process.cwd() }), text, options),
       lockOf: (text) => impl.lockOf(text),
       formatIssues: (issues) => impl.formatIssues(issues),
-      renderSystemBlock: (contract, lock, goalsRel) => impl.renderSystemBlock(contract, lock, goalsRel)
+      renderSystemBlock: (contract, lock, goalsRel) => withDelegateLine(impl.renderSystemBlock(contract, lock, goalsRel), contract)
     }
   };
 }
@@ -9046,7 +9096,7 @@ function cleoRollupReport(rollup) {
 }
 
 // src/util/git.ts
-import { spawnSync } from "node:child_process";
+import { spawn as spawn2, spawnSync } from "node:child_process";
 import { createHash as createHash3 } from "node:crypto";
 import { existsSync as existsSync5, statSync as statSync2 } from "node:fs";
 import { join as join6 } from "node:path";
@@ -9060,8 +9110,8 @@ function storeExcludePaths(cwd) {
 }
 var storePathspecs = (cwd) => storeExcludePaths(cwd).map((rel) => `:(exclude)${rel}`);
 function git(cwd, args) {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 });
-  return { ok: result.status === 0, out: result.stdout ?? "" };
+  const result = spawnSync("git", ["--no-replace-objects", "-c", "core.quotePath=false", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 });
+  return { ok: result.status === 0, out: result.stdout ?? "", code: result.status };
 }
 var isRepo = (cwd) => git(cwd, ["rev-parse", "--is-inside-work-tree"]).out.trim() === "true";
 var topLevel = (cwd) => {
@@ -10013,7 +10063,7 @@ async function tick(deps) {
 import { existsSync as existsSync9, readFileSync as readFileSync9 } from "node:fs";
 
 // src/util/shell.ts
-import { spawn as spawn2, spawnSync as spawnSync2 } from "node:child_process";
+import { spawn as spawn3, spawnSync as spawnSync2 } from "node:child_process";
 import { readdirSync as readdirSync4, readFileSync as readFileSync7 } from "node:fs";
 import { join as join8 } from "node:path";
 var LIMIT = 64 * 1024;
@@ -10222,7 +10272,7 @@ function killTree(child, ports = {}) {
 async function runShell(command, cwd, timeoutSeconds = 300, extraEnv = {}) {
   const shell = process.env.SHELL && process.env.SHELL.startsWith("/") ? process.env.SHELL : "/bin/sh";
   const started = Date.now();
-  const child = spawn2(shell, ["-lc", command], { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...extraEnv, CI: process.env.CI ?? "1" } });
+  const child = spawn3(shell, ["-lc", command], { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...extraEnv, CI: process.env.CI ?? "1" } });
   let stdout = "";
   let stderr = "";
   child.stdout.setEncoding("utf8").on("data", (chunk) => {

@@ -18,6 +18,8 @@ const samples: Record<string, () => EngineMessage> = {
   amended: () => M.amended(2, "C15 needle 0.2.0 → 0.2.2"),
   baselineRebased: () => M.baselineRebased("demo", "a".repeat(40), "b".repeat(40)),
   protectedBlessed: () => M.protectedBlessed("demo", "oracle.txt", "c".repeat(40)),
+  protectedCommitted: () => M.protectedCommitted("demo", "a".repeat(40), "b".repeat(40), [{ path: "oracle.txt", added: 1, removed: 1, commits: [{ sha: "b".repeat(40), author: "owner", subject: "oracle update" }] }]),
+  ownerActs: () => M.ownerActs("demo", "Demo", "Status: needs_review.", [{ label: "Resume demo", run: "/goal resume demo", act: "resume" }]),
   policyApplied: () => M.policyApplied("amendment", "timeout", "criteria changed [C2]", "demo"),
   stallReported: () => M.stallReported(3),
   runStateRepaired: () => M.runStateRepaired("demo", ".opencode/goals/demo/run.json.corrupt-1.json"),

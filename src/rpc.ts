@@ -40,6 +40,12 @@ export const GoalRpc = {
       input: { type: "object", properties: { sessionID: { type: "string", minLength: 1, maxLength: 256 }, confirm: { type: "boolean" } }, required: ["sessionID"], additionalProperties: false },
       output: anyObject,
     },
+    // T197: open a native form listing every owner act that applies to the
+    // session's goal (or the goal named by key), each with its context.
+    acts: {
+      input: { type: "object", properties: { sessionID: { type: "string", minLength: 1, maxLength: 256 }, key: { type: "string", minLength: 1, maxLength: 256 } }, required: ["sessionID"], additionalProperties: false },
+      output: anyObject,
+    },
     act: {
       input: {
         type: "object",
@@ -66,7 +72,7 @@ export const GoalRpc = {
         properties: {
           sessionID: { type: "string" },
           slug: { type: "string" },
-          kind: { type: "string", enum: ["needs_review", "paused-after-verdict", "blocked", "budget_limited", "backstop_limited", "amend-proposed", "supersede-ack", "complete", "start-picker", "owner-operation"] },
+          kind: { type: "string", enum: ["needs_review", "paused-after-verdict", "blocked", "budget_limited", "backstop_limited", "amend-proposed", "supersede-ack", "complete", "start-picker", "owner-operation", "protected-change", "owner-acts"] },
           title: { type: "string" },
           message: { type: "string" },
           question: { type: "string" },
