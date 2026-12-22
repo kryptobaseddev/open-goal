@@ -405,6 +405,11 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       if (!write(live, [{ type: "verify-start", source: "claim", turn: live.turn, by: "tick" }])) return { stdout: HOLD, log, harness }
       // T212: the checks get only the time this tick has left, so a slow one fails by name instead of being cut off with the tick.
       const outcome = await deps.verify(live, contract, read.text, tickBudget(deadlineAt, clock, deadlineMs))
+      // T276: a lock only core reproduces is accepted; name the skew once per run.
+      if (outcome.lockSkew && live.lockSkew !== outcome.lockSkew.core) {
+        live.lockSkew = outcome.lockSkew.core
+        deps.store.ledger(live.slug, { type: "contract-lock-skew", runId: live.runId, ...outcome.lockSkew, source: "tick" })
+      }
       const demoted = new Set((outcome.demotions ?? []).map((d) => d.criterion))
       for (const r of outcome.results) {
         const prev = live.criteria[r.id]

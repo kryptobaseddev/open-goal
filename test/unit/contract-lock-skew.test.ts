@@ -1,0 +1,99 @@
+import { afterAll, afterEach, expect, test } from "bun:test"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { parseContract } from "../../src/contract/parse"
+import { contractProvider, lockOf, loadContractProvider, loadCore, resetContractProvider } from "../../src/contract/provider"
+import { initialRun, type RunState } from "../../src/engine/state"
+import { tick, type TickStore } from "../../src/engine/tick"
+import { verifyClaim } from "../../src/verify/pipeline"
+
+// T276: the tick serves the bundled contract copy (T272), but a run's lock may
+// have been written by a core whose lock algorithm differs. The tick re-checks
+// with core before it rejects a claim, and names the skew once per run.
+const SLUG = "skew"
+const GOAL = `schema: goal/v1\nid: ${SLUG}\ntitle: skew goal\nintent:\n  verbatim: "x"\noutcome: y\nnon_goals: [z]\ncriteria:\n  - id: C1\n    statement: s\n    check: {kind: file, path: proof.txt}\n`
+const contract = parseContract(GOAL, { slug: SLUG }).contract!
+const STUB = join(import.meta.dir, "../fixtures/core-lock-skew/goal/api.ts")
+const stubCore = () => loadContractProvider(() => loadCore(STUB))
+
+const dirs: string[] = []
+afterAll(() => {
+  for (const d of dirs) rmSync(d, { recursive: true, force: true })
+})
+afterEach(() => resetContractProvider())
+
+/** The lock the stub core writes at start, then the tick's bundled copy again. */
+async function stubLock(text: string) {
+  const lock = (await stubCore()).impl.lockOf(text)
+  resetContractProvider()
+  return lock
+}
+
+function harness(lock: string) {
+  const root = mkdtempSync(join(tmpdir(), "ocg-skew-"))
+  dirs.push(root)
+  mkdirSync(join(root, ".opencode", "goals", SLUG), { recursive: true })
+  const runs = new Map<string, RunState>()
+  const events: Array<Record<string, unknown> & { type: string }> = []
+  runs.set(SLUG, { ...initialRun(contract, { sessionID: "ses_x", runId: "r1", lock, now: 1 }), turn: 3 })
+  const store: TickStore = {
+    slugs: () => [...runs.keys()],
+    readRun: (slug) => runs.get(slug),
+    writeRun: (s) => void runs.set(s.slug, { ...s }),
+    readContract: () => ({ contract, text: GOAL }),
+    ledger: (_slug, event) => void events.push(event),
+    evidence: () => "evidence.json",
+  }
+  const claim = () => {
+    const state = runs.get(SLUG)!
+    runs.set(SLUG, { ...state, claim: { at: 1, turn: state.turn, summary: "s", evidence: {} } })
+  }
+  const once = (load: () => ReturnType<typeof stubCore>) =>
+    tick({ root, store, fingerprint: () => "fp", now: 10, verify: (s, c, text) => verifyClaim(c, s, { root, contractText: text, loadCore: load }) })
+  return { root, runs, events, claim, once }
+}
+
+test("a claim on a goal started under a core whose lockOf differs still verifies through the bundled tick; the skew is journalled once (T276)", async () => {
+  const lock = await stubLock(GOAL)
+  expect(lock).not.toBe(lockOf(GOAL))
+  expect(contractProvider()).toBe("bundled")
+  const h = harness(lock)
+  // A failing claim: the lock is accepted, so the verdict is about the check, not integrity.
+  h.claim()
+  await h.once(stubCore)
+  expect(h.runs.get(SLUG)!.status).toBe("running")
+  expect(h.runs.get(SLUG)!.verdict?.lines.join(" ")).not.toContain("goal.yaml changed")
+  // The next claim, again from the bundled copy, passes and completes; no second skew event.
+  resetContractProvider()
+  writeFileSync(join(h.root, "proof.txt"), "ok\n")
+  h.claim()
+  const result = await h.once(stubCore)
+  expect(result.stdout).toBe("")
+  expect(h.runs.get(SLUG)!.status).toBe("complete")
+  const skews = h.events.filter((e) => e.type === "contract-lock-skew")
+  expect(skews).toEqual([{ type: "contract-lock-skew", runId: "r1", lock, bundled: expect.stringMatching(/^bundled@/), core: "cleocode-core@2099.1.1", source: "tick" }])
+})
+
+test("a true contract change is still rejected, by both providers (T276)", async () => {
+  const h = harness(await stubLock(`${GOAL}# before the edit\n`))
+  writeFileSync(join(h.root, "proof.txt"), "ok\n")
+  h.claim()
+  await h.once(stubCore)
+  const state = h.runs.get(SLUG)!
+  expect(state.status).toBe("running")
+  expect(state.verdict?.passed).toBe(false)
+  expect(state.verdict?.lines.join(" ")).toContain("goal.yaml changed")
+  expect(h.events.some((e) => e.type === "contract-lock-skew")).toBe(false)
+})
+
+test("when the locks agree the tick never loads core (T276)", async () => {
+  const h = harness(lockOf(GOAL))
+  writeFileSync(join(h.root, "proof.txt"), "ok\n")
+  h.claim()
+  await h.once(() => {
+    throw new Error("core must not load when the bundled lock matches")
+  })
+  expect(h.runs.get(SLUG)!.status).toBe("complete")
+  expect(contractProvider()).toBe("bundled")
+})

@@ -153,6 +153,8 @@ export type RunState = {
    * run written before this field existed has none and still parses.
    */
   workstreams?: Record<string, import("./workstreams").WorkstreamState>
+  /** T276: the core provider whose lock skew this run has journalled (contract-lock-skew, once per run). */
+  lockSkew?: string
 }
 
 export function initialRun(contract: Contract, args: { sessionID: string; runId: string; lock: string; commit?: string; harness?: HarnessIdentity; now?: number }): RunState {

@@ -8747,9 +8747,19 @@ function loadContractProvider(load = () => loadCore(), log = hostLog) {
   });
   return loading;
 }
+var contractProvider = () => current.name;
 var parseContract2 = (text, options) => current.impl.parseContract(text, options);
-var lockOf2 = (text) => current.impl.lockOf(text);
 var formatIssues2 = (issues) => current.impl.formatIssues(issues);
+async function checkLock(text, lock, load = () => loadContractProvider()) {
+  const served = current;
+  if (served.impl.lockOf(text) === lock)
+    return { ok: true };
+  const other = served === BUNDLED_PROVIDER ? await load() : BUNDLED_PROVIDER;
+  if (other === served || other.impl.lockOf(text) !== lock)
+    return { ok: false };
+  const core = other === BUNDLED_PROVIDER ? served : other;
+  return { ok: true, skew: { lock, bundled: `bundled@${package_default.version}`, core: core.name } };
+}
 
 // src/engine/workstreams.ts
 function planWorkstreams(contract) {
@@ -10099,6 +10109,10 @@ async function tick(deps) {
       if (!write(live, [{ type: "verify-start", source: "claim", turn: live.turn, by: "tick" }]))
         return { stdout: HOLD, log, harness };
       const outcome = await deps.verify(live, contract, read.text, tickBudget(deadlineAt, clock, deadlineMs));
+      if (outcome.lockSkew && live.lockSkew !== outcome.lockSkew.core) {
+        live.lockSkew = outcome.lockSkew.core;
+        deps.store.ledger(live.slug, { type: "contract-lock-skew", runId: live.runId, ...outcome.lockSkew, source: "tick" });
+      }
       const demoted = new Set((outcome.demotions ?? []).map((d) => d.criterion));
       for (const r of outcome.results) {
         const prev = live.criteria[r.id];
@@ -10581,7 +10595,8 @@ function checkQuotes(root, verdict) {
 async function verifyClaim(contract, state, deps) {
   const { root } = deps;
   const integrity = [];
-  if (lockOf2(deps.contractText) !== state.lock)
+  const lock = await checkLock(deps.contractText, state.lock, deps.loadCore);
+  if (!lock.ok)
     integrity.push("goal.yaml changed since the run started: the contract is sha256-locked for this run. The owner re-locks an amended contract with /goal amend confirm (audit-trailed, generation-bound) or aborts and starts fresh; a worker must never edit .opencode/goals/.");
   if (contract.protect.length) {
     const blessed = (f) => !!state.blessed?.some((b) => b.path === f && worktreeBlob(root, f) === b.blob);
@@ -10709,7 +10724,7 @@ async function verifyClaim(contract, state, deps) {
   }
   if (!lines.length)
     lines.push("All required criteria passed.");
-  return { passed, needsHuman, results, integrity, lines, demotions, disputed };
+  return { passed, needsHuman, results, integrity, lines, demotions, disputed, ...lock.skew ? { lockSkew: lock.skew } : {} };
 }
 
 // src/engine/store-migration.ts
@@ -11396,6 +11411,7 @@ function commitStart(ports, admitted, request, extra = {}) {
     ...request.actor?.sessionID ? { actorSessionID: request.actor.sessionID } : {},
     ...request.actor?.agent ? { agent: request.actor.agent } : {},
     authority: "guardrail",
+    contractProvider: contractProvider(),
     ...extra.startFields
   };
   for (const event of [start, ...extra.events ?? []])

@@ -1892,6 +1892,11 @@ export class GoalApp {
       environment: environmentLines,
     })
     state.environment = environment
+    // T276: a lock only the other provider reproduces is accepted; name the skew once per run.
+    if (outcome.lockSkew && state.lockSkew !== outcome.lockSkew.core) {
+      state.lockSkew = outcome.lockSkew.core
+      this.store.ledger(state.slug, { type: "contract-lock-skew", runId: state.runId, ...outcome.lockSkew, source: "engine" })
+    }
     const now = Date.now()
     // T178: the demotion happened inside verifyClaim (the state is the same
     // object). Name it in the ledger whether or not this round re-proved it, so
