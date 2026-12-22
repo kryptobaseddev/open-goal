@@ -54,8 +54,12 @@ export type RunWriter = { pid: number; startedAt: number; sessionID: string }
 
 export type Handoff = { fromSessionID: string; toSessionID: string; agent?: string; model?: { providerID: string; id: string; variant?: string }; fallback?: string; /** v0.8.0: the generated handoff document, relative to the goal folder. */ file?: string }
 
-/** T270: how far a tick has parsed the run's transcript, and the totals up to there. */
-export type TranscriptCursor = { path: string; ino: number; offset: number; toolCalls: number; ownerMessages: number; progressCall: boolean }
+/**
+ * T270: how far a tick has parsed the run's transcript, and the totals up to
+ * there. `anchor` is sha256 of the file's first 4 KB and the 4 KB before
+ * `offset`; a cursor without one (an older run) gets one full read.
+ */
+export type TranscriptCursor = { path: string; ino: number; offset: number; anchor?: string; toolCalls: number; ownerMessages: number; progressCall: boolean }
 
 export type RunState = {
   version: 1
@@ -113,7 +117,7 @@ export type RunState = {
   turnFacts: { tools: number; goalCalls: number; stepsChanged: boolean; progressRecorded: boolean }
   /**
    * T270: the tick's transcript cursor. Optional and additive: a run without
-   * one, or with one missing its totals, gets a full read that writes it.
+   * one, or with one missing its totals or anchor, gets a full read that writes it.
    */
   transcript?: TranscriptCursor
   steers: number
