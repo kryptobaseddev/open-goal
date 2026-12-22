@@ -195,8 +195,15 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
       // After "--" the next word is the directory, dash or not (round 12); a "--"
       // after the directory (cd slink --) does not unset it (T260).
       const end = args.indexOf("--")
-      const first = args.findIndex((a) => !a.startsWith("-"))
+      const first = args.findIndex((a) => a === "-" || !a.startsWith("-"))
       const dir = end >= 0 && (first < 0 || end < first) ? args[end + 1] : first >= 0 ? args[first] : undefined
+      // T262: "cd -" and "cd -- -" go to OLDPWD, which the guard cannot know:
+      // the directory is unknown (as for cd $VAR), never <cwd>/- or HOME.
+      if (dir === "-") {
+        result.unresolved.push(`${name} -`)
+        base = undefined
+        return
+      }
       if (dir !== undefined) add(dir, false)
       const expanded = dir === undefined ? env.HOME : expandStatic(dir, env, trustEnv)
       base = expanded !== undefined && base ? resolve(base, expanded) : expanded !== undefined && isAbsolute(expanded) ? expanded : undefined

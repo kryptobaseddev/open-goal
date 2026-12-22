@@ -147,8 +147,8 @@ verification: {mode: host, max_rejections: 1}
  * bundled copy then serves, recorded as an api-mismatch; nothing throws.
  */
 export function delegateMismatch(mod: unknown): Extract<ContractFallback, { reason: "api-mismatch" }> | undefined {
-  const impl = (mod as { contract: ContractImpl }).contract
   try {
+    const impl = (mod as { contract: ContractImpl }).contract
     const parsed = impl.parseContract(DELEGATE_PROBE, { decisions: [], projectRoot: process.cwd() })
     const delegate = parsed.contract?.autonomy.delegate
     if (parsed.contract && delegate?.length === 1 && delegate[0] === "bless" && impl.renderSystemBlock(parsed.contract, parsed.lock).split("\n").some((l) => l.startsWith("Delegated owner acts (owner-set): bless.")))

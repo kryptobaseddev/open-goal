@@ -8676,8 +8676,8 @@ autonomy: {delegate: [bless]}
 verification: {mode: host, max_rejections: 1}
 `;
 function delegateMismatch(mod) {
-  const impl = mod.contract;
   try {
+    const impl = mod.contract;
     const parsed = impl.parseContract(DELEGATE_PROBE, { decisions: [], projectRoot: process.cwd() });
     const delegate = parsed.contract?.autonomy.delegate;
     if (parsed.contract && delegate?.length === 1 && delegate[0] === "bless" && impl.renderSystemBlock(parsed.contract, parsed.lock).split(`

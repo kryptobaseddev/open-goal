@@ -113,6 +113,11 @@ verification: {mode: host, max_rejections: 1}
     expect(delegateMismatch(await import("@cleocode/core/goal"))).toBeUndefined()
   })
 
+  test("T262: delegateMismatch of a module with no contract is a mismatch, never a throw", () => {
+    for (const mod of [null, undefined, {}, { contract: null }])
+      expect(delegateMismatch(mod)).toEqual({ reason: "api-mismatch", foundVersion: CORE_GOAL_API_VERSION, missing: [], summary: "core lacks autonomy.delegate" })
+  })
+
   test("before the load settles no fallback reason is claimed (T242)", () => {
     expect(contractProviderStatus()).toEqual({ contractProvider: "bundled" })
   })
