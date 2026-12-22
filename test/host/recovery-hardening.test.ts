@@ -3,7 +3,7 @@ import { join } from "node:path"
 import { lockOf, parseContract } from "../../src/contract/parse"
 import { initialRun } from "../../src/engine/state"
 import { GoalRpc } from "../../src/rpc"
-import { DEMO_GOAL, goalHost, ledger, newSession, run, script } from "./goal.helpers"
+import { DEMO_GOAL, goalHost, ledger, newSession, run, script, waitLedger } from "./goal.helpers"
 import { until } from "./harness"
 
 // T124 recovery hardening. Two live agents were bricked today (0.9.4) by the
@@ -83,7 +83,8 @@ test("T124/A: a paused run that exists only on disk can stage the one-key repair
     const repaired = await until(async () => { const r = await run(host); return r.lock === fixedLock ? r : undefined }, 15000)
     expect(repaired.slug).toBe("demo")
     expect(repaired.runId).toBe(RUN)
-    const events = await ledger(host)
+    // T271: "amended" is ledgered after the run.json write that carries the new lock.
+    const events = await waitLedger(host, "demo", (read) => read.some((e) => e.type === "amended"), 15000)
     expect(events.some((e) => e.type === "amendment-staged")).toBe(true)
     expect(events.some((e) => e.type === "amended" && e.newLock === fixedLock)).toBe(true)
     // The refusal the old lookup produced never reached the model.
@@ -110,7 +111,9 @@ test("T124/B: a locked snapshot that predates the validator backs divergence rec
 
     const adopted = await until(async () => { const r = await run(host); return r.lock === diskLock ? r : undefined }, 15000)
     expect(adopted.status).toBe("paused")
-    expect((await ledger(host)).some((e) => e.type === "divergence-adopted" && e.by === "owner" && e.oldLock === invalidLock && e.newLock === diskLock)).toBe(true)
+    // T271: "divergence-adopted" is journalled after the run.json write that carries the new lock.
+    const events = await waitLedger(host, "demo", (read) => read.some((e) => e.type === "divergence-adopted"), 15000)
+    expect(events.some((e) => e.type === "divergence-adopted" && e.by === "owner" && e.oldLock === invalidLock && e.newLock === diskLock)).toBe(true)
     expect(seen.join("\n")).not.toContain("locked contract snapshot is unavailable")
   } finally { await host.stop() }
 }, 60000)
