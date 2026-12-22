@@ -50,14 +50,16 @@ test("an unanswered launch decision survives reload and its fresh-session mode r
     const form = await prepare(host, original)
     const before = JSON.parse(await host.readProject(".opencode/goals/.owner-launches.json"))
     const request: any = Object.values(before.requests).find((p: any) => p.sessionID === original)
-    await reloadRecovered(host) // T234: wait for the new engine's startup recovery, not a bound on its setup
     // Core question-form IDs are ephemeral on reload. Require a real
     // re-presented form for the SAME persisted review nonce/hash/mode, not
-    // a fabricated reply to a form the core no longer has.
-    const restored: any = await until(async () => {
+    // a fabricated reply to a form the core no longer has. T234/T236: it is
+    // awaited under the reload helper's ceiling, after the new engine recovered.
+    const restored: any = await reloadRecovered(host, async () => {
       const forms: any[] = await (host.client.session.form as any).list({ sessionID: original })
-      return forms.find((f) => JSON.stringify(f).includes(request.id))
-    }, 10000).catch(async (error) => {
+      // T254: the pre-reload form names the same request until the core
+      // cancels it; answering that one starts nothing (seen in the 30x loop).
+      return forms.find((f) => f.id !== form.id && JSON.stringify(f).includes(request.id))
+    }).catch(async (error) => {
       const data = JSON.parse(await host.readProject(".opencode/goals/.owner-launches.json"))
       console.error("LAUNCH-RECOVERY-DIAG", JSON.stringify(Object.values(data.requests).map((p: any) => ({ id: p.id, status: p.status, formID: p.formID, fieldKey: p.fieldKey, result: p.result }))))
       console.error("LAUNCH-REQUEST-DIAG", JSON.stringify(host.fixture.requests.filter((r) => r.tools?.length).map((r) => ({ trigger: JSON.stringify(r.messages.filter((m) => m.role === "user").at(-1)?.content).slice(0, 110), tools: r.messages.filter((m) => m.role === "tool").length }))))
@@ -136,7 +138,8 @@ test("expired reviews remain expired across reload and cannot mint a launch", as
     await Bun.write(path, JSON.stringify(data))
     await (host.client.session.form as any).reply({ sessionID, formID: form.id, answer: startAnswer(form) })
     await until(async () => JSON.parse(await host.readProject(".opencode/goals/.owner-launches.json")).requests[pending.id]?.status === "expired", 10000)
-    await host.client.location.reload()
+    // T254: recovery has had its chance to (wrongly) mint the expired launch.
+    await reloadRecovered(host)
     expect(await run(host).catch(() => undefined)).toBeUndefined()
   } finally { await host.stop() }
 }, 30000)
@@ -155,7 +158,8 @@ test("completed launch consent is not executed again after replay or reload", as
     })
     expect(request.fresh).toBe(true)
     await (host.client.session.form as any).reply({ sessionID, formID: form.id, answer }).catch(() => {})
-    await host.client.location.reload()
+    // T254: recovery has had its chance to (wrongly) re-execute the consent.
+    await reloadRecovered(host)
     const after = await run(host)
     expect(after.runId).toBe(started.runId)
     expect(after.sessionID).toBe(started.sessionID)

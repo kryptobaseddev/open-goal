@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { DEMO_GOAL, goalHost, newSession, run, script, waitStatus } from "./goal.helpers"
+import { DEMO_GOAL, goalHost, newSession, reloadRecovered, run, script, waitStatus } from "./goal.helpers"
 import { GoalRpc } from "../../src/rpc"
 import { until } from "./harness"
 
@@ -38,8 +38,9 @@ test("after a reload the session's active goal is the running one, not a complet
     await host.client.session.command({ sessionID: owner, name: "goal", text: "start a-live" } as never)
     const live = await waitStatus(host, ["waiting"], 20000, "a-live")
 
-    // A host reload rebuilds every mirrored run from disk.
-    await host.client.location.reload()
+    // A host reload rebuilds every mirrored run from disk. T254: the old
+    // engine still serves a-live until the reload reaches the plugin.
+    await reloadRecovered(host)
 
     const active = await until(async () => {
       const snapshot: any = await host.client.rpc(GoalRpc).snapshot({ sessionID: owner }).catch(() => undefined)

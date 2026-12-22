@@ -127,16 +127,22 @@ export async function liveNotices(host: Awaited<ReturnType<typeof goalHost>>, se
 }
 
 /** T234: the engine instance serving the goal RPC and whether its deferred
- *  startup recovery (launch, amendment and decision reviews) has settled. */
+ *  startup recovery (launch, amendment and decision reviews, and the clean
+ *  restart's resumes) has settled. T236: throws when the snapshot names no
+ *  engine id, so a waiter can never compare against `undefined`. */
 export async function goalEngine(host: { client: unknown }): Promise<{ id: string; recovered: boolean }> {
-  return ((await (host.client as any).rpc(GoalRpc).snapshot({ sessionID: "engine-probe" })) as any).engine
+  const engine = ((await (host.client as any).rpc(GoalRpc).snapshot({ sessionID: "engine-probe" })) as any)?.engine
+  if (typeof engine?.id !== "string" || !engine.id) throw new Error(`the goal snapshot names no engine id: ${JSON.stringify(engine)}`)
+  return engine
 }
 
 /** T234: wait until an engine other than `before` serves the RPC and has
  *  finished its startup recovery: the deterministic end of a reload's
  *  recovery, rather than a fixed bound on whatever it writes. The bound here
- *  is only a failure ceiling. */
-export async function goalRecovered(host: { client: unknown }, before: string | undefined, timeoutMs = 60000) {
+ *  is only a failure ceiling. T236: `before` is required, so the old engine
+ *  (still serving until the reload reaches the plugin) never matches. */
+export async function goalRecovered(host: { client: unknown }, before: string, timeoutMs = 60000) {
+  if (!before) throw new Error("goalRecovered needs the pre-reload engine id")
   return until(async () => {
     const engine = await goalEngine(host)
     return engine.id !== before && engine.recovered ? engine : undefined
@@ -144,11 +150,22 @@ export async function goalRecovered(host: { client: unknown }, before: string | 
 }
 
 /** T234: reload the location and return once the new engine finished its
- *  startup recovery (see goalRecovered). */
-export async function reloadRecovered(host: Awaited<ReturnType<typeof goalHost>>, timeoutMs = 60000) {
-  const before = (await goalEngine(host).catch(() => undefined))?.id
+ *  startup recovery (see goalRecovered). T236: the pre-reload engine id must
+ *  be readable (a silent `undefined` would let the old engine match), and
+ *  `ready` (what the test needs from the new engine, e.g. a re-presented
+ *  form) is awaited under the same ceiling instead of a bound of its own. */
+export async function reloadRecovered(host: Awaited<ReturnType<typeof goalHost>>, timeoutMs?: number): Promise<{ id: string; recovered: boolean }>
+export async function reloadRecovered<T>(host: Awaited<ReturnType<typeof goalHost>>, ready: () => Promise<T | undefined | false> | T | undefined | false, timeoutMs?: number): Promise<T>
+export async function reloadRecovered(host: Awaited<ReturnType<typeof goalHost>>, readyOrTimeout?: number | (() => unknown), timeoutMs = 60000) {
+  const ready = typeof readyOrTimeout === "function" ? readyOrTimeout : undefined
+  const ceiling = typeof readyOrTimeout === "number" ? readyOrTimeout : timeoutMs
+  const deadline = Date.now() + ceiling
+  const before = await goalEngine(host).catch((error) => {
+    throw new Error(`reloadRecovered: the pre-reload engine id cannot be read (${error}); without it the old engine could match`)
+  })
   await host.client.location.reload()
-  return goalRecovered(host, before, timeoutMs)
+  const engine = await goalRecovered(host, before.id, ceiling)
+  return ready ? until(ready as () => Promise<unknown>, Math.max(1, deadline - Date.now())) : engine
 }
 
 /** T231: send `/goal <text>` and return the first notice matching `match`.
@@ -171,10 +188,11 @@ export async function commandNotice(host: Awaited<ReturnType<typeof goalHost>>, 
 }
 
 /** A location reload re-runs plugin setup; `reload()` resolves before the
- *  new surface exists, so callers wait for it before the next rpc call. */
+ *  new surface exists, so callers wait for it before the next rpc call.
+ *  T254: the old engine's surface answers too, so wait for the new engine's
+ *  finished startup recovery (reloadRecovered), not only for an answer. */
 export async function reloadHost(host: Awaited<ReturnType<typeof goalHost>>) {
-  await host.client.location.reload()
-  await goalSurfaceReady(host, 30000)
+  await reloadRecovered(host)
 }
 
 export async function newSession(host: Awaited<ReturnType<typeof goalHost>>) {
@@ -211,7 +229,21 @@ export async function run(host: Awaited<ReturnType<typeof goalHost>>, slug = "de
 export async function ledger(host: Awaited<ReturnType<typeof goalHost>>, slug = "demo") {
   for (const base of goalBases(host, slug)) {
     try {
-      return (await host.readProject(`${base}/ledger.jsonl`)).trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+      // T254: the store appends whole lines, but a read can land mid-append
+      // (seen in the 30x loop as a parse failure reported as "no ledger").
+      // Complete lines parse strictly; an unterminated tail counts when it is
+      // whole JSON, and only a torn tail's SyntaxError is ignored.
+      const lines = (await host.readProject(`${base}/ledger.jsonl`)).split("\n")
+      const tail = lines.pop() ?? ""
+      const events = lines.filter(Boolean).map((l) => JSON.parse(l))
+      if (tail.trim()) {
+        try {
+          events.push(JSON.parse(tail))
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error
+        }
+      }
+      return events
     } catch {
       // try the other store
     }

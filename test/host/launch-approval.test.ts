@@ -8,7 +8,7 @@
 //   3. diagnosis — the refusal names what was observed (no approval seen vs
 //      label mismatch vs expired) instead of one generic message
 import { test, expect } from "bun:test"
-import { goalHost, newSession, run, script, waitStatus } from "./goal.helpers"
+import { goalHost, newSession, reloadRecovered, run, script, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 /** Drive one turn whose model calls goal_start, and collect its tool result. */
@@ -71,15 +71,8 @@ test("launch approval: prefix labels accepted, restart-durable, diagnosable refu
     const s2 = await newSession(host)
     const form4 = await (host.client.session.form as any).create({ sessionID: s2, ...LAUNCH_FORM("Start goal now") })
     await (host.client.session.form as any).reply({ sessionID: s2, formID: form4.id, answer: { q0: "Start goal now" } })
-    await host.client.location.reload()
-    await until(async () => {
-      try {
-        await host.client.plugin.list({ location: host.location } as any)
-        return true
-      } catch {
-        return false
-      }
-    }, 30000)
+    // T254: the old engine answers plugin.list too; start on the new one.
+    await reloadRecovered(host)
     await goalStartTurn(host, s2, "GOALSTART after-reload")
     const reloaded = await waitStatus(host, ["running"], 30000)
     expect(reloaded.sessionID).toBe(s2)

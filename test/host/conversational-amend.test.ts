@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { parseContract } from "../../src/contract/parse"
-import { goalHost, ledger, reloadRecovered, newSession, run, script, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, reloadRecovered, newSession, run, script, waitLedger, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 const yaml = `schema: goal/v1
@@ -66,17 +66,20 @@ test("natural-language amendment stages a validated diff; exact acceptance alone
     expect(await host.readProject(".opencode/goals/amend-demo/goal.yaml")).toBe(yaml)
     expect((await run(host, "amend-demo")).lock).toBe(before.lock)
     await (host.client.session.form as any).reply({ sessionID, formID: form.id, answer: answer(form, "Accept amendment") })
-    const after = await until(async () => {
-      const state = await run(host, "amend-demo")
-      return state.lock !== before.lock ? state : undefined
-    })
+    // T254: the commit persists the new lock while the run is still paused;
+    // resumeAccepted then persists "running" before announcing
+    // amendment-resumed (seen in the 30x loop), so wait on that announce.
+    await waitLedger(host, "amend-demo", (events) => events.some((e) => e.type === "amendment-resumed"))
+    const after = await run(host, "amend-demo")
+    expect(after.lock).not.toBe(before.lock)
     expect(["running", "waiting"]).toContain(after.status)
     expect(after.criteria.C1).toEqual({ status: "unknown", rejections: 0 })
     expect(after.criteria.C2).toEqual(before.criteria.C2)
     expect(await host.readProject(".opencode/goals/amend-demo/goal.yaml")).toBe(changed)
     expect(after.amendments.filter((a: any) => a.status === "accepted")).toHaveLength(1)
     expect((await ledger(host, "amend-demo")).filter((e) => e.type === "amended")).toHaveLength(1)
-    await host.client.location.reload()
+    // T254: read only after the new engine finished its startup recovery.
+    await reloadRecovered(host)
     expect((await run(host, "amend-demo")).lock).toBe(after.lock)
     expect((await ledger(host, "amend-demo")).filter((e) => e.type === "amended")).toHaveLength(1)
     await host.client.session.prompt({ sessionID, text: "TRY_ORACLE while amended and live" } as any)
@@ -113,11 +116,12 @@ test("pending amendment survives reload with the same diff and target; unrelated
     const unrelated = await (host.client.session.form as any).create({ sessionID, title: "Unrelated preference", fields: [{ key: "a", type: "string", options: [{ label: "Accept amendment", value: "accept" }] }] })
     await (host.client.session.form as any).reply({ sessionID, formID: unrelated.id, answer: { a: "accept" } })
     expect((await run(host, "amend-demo")).lock).toBe(before.lock)
-    await reloadRecovered(host) // T234: wait for the new engine's startup recovery, not a bound on its setup
-    const restored: any = await until(async () => {
+    // T234/T236: the re-presented form is awaited under the reload helper's ceiling.
+    const restored: any = await reloadRecovered(host, async () => {
       const forms: any[] = await (host.client.session.form as any).list({ sessionID })
-      return forms.find((f) => JSON.stringify(f).includes(proposal.id))
-    }, 10000)
+      // T254: never the pre-reload form, which names the same proposal.
+      return forms.find((f) => f.id !== form.id && JSON.stringify(f).includes(proposal.id))
+    })
     expect(JSON.stringify(restored)).toContain(proposal.nextLock)
     expect(JSON.stringify(restored)).toContain("changed [C1]")
     const restoredForms: any[] = await (host.client.session.form as any).list({ sessionID })

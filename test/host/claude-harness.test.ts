@@ -2,8 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { initialRun, type RunState } from "../../src/engine/state"
-import { parseContract } from "../../src/contract/parse"
+import type { RunState } from "../../src/engine/state"
 
 // v0.10.0 (adapter-seam C3) — a REAL Claude project, driven only by CLEO.
 //
@@ -112,15 +111,14 @@ describe.skipIf(!CLEO || !existsSync(DIST))("a real Claude project completes a h
     const hook = stopHook(root) // throws if the dispatcher is not installed
     expect(hook).toContain("cleo-hook") // CLEO's marker, so a later install can find it
 
-    // ── 3. a host-only goal, with a run bound to the Claude session.
+    // ── 3. a host-only goal, started through the runtime and bound to the Claude
+    //       session (T213): never a run record written by hand.
     const goalDir = join(root, ".opencode", "goals", SLUG)
     mkdirSync(goalDir, { recursive: true })
     writeFileSync(join(goalDir, "goal.yaml"), GOAL)
-    const parsed = parseContract(GOAL, { slug: SLUG })
-    const contract = parsed.contract!
-    const commit = spawn(["git", "rev-parse", "HEAD"], root, env).stdout.trim()
-    const state: RunState = initialRun(contract, { sessionID: "ses_claude", runId: "run1", lock: parsed.lock, commit, now: 1_000 })
-    writeFileSync(join(goalDir, "run.json"), JSON.stringify(state, null, 2))
+    const started = spawn([join(bin, "ocg"), "start", SLUG, "--session", "ses_claude"], root, { ...env, CLEO_HOOK_PROVIDER: "claude-code" })
+    expect(started.code).toBe(0)
+    expect(JSON.parse(started.stdout)).toMatchObject({ ok: true, slug: SLUG, sessionID: "ses_claude", harness: "claude" })
     const run = () => JSON.parse(readFileSync(join(goalDir, "run.json"), "utf8")) as RunState
 
     // A real Claude Stop payload. `harness: "codex"` is a claim the payload makes
@@ -135,10 +133,13 @@ describe.skipIf(!CLEO || !existsSync(DIST))("a real Claude project completes a h
     expect(answer.decision).toBe("block")
     expect(answer.reason).toContain(`goal_status turn="1"`)
     expect(run().turn).toBe(1)
-    // The dispatcher declared the harness; the payload did not.
+    // The start declared the harness, once (T213): the dispatcher named it to
+    // `ocg start`, the payload's own claim ("codex") renames nothing, and a run
+    // that already carries its producer is never re-declared by a later tick.
     expect(run().harness).toEqual({ name: "claude", version: null, capabilities: null })
     const ledger = readFileSync(join(goalDir, "ledger.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l))
-    expect(ledger.find((e) => e.type === "harness")).toMatchObject({ name: "claude", source: "tick", capabilities: null })
+    expect(ledger.find((e) => e.type === "start")).toMatchObject({ harness: { name: "claude", version: null, capabilities: null }, sessionID: "ses_claude", source: "command" })
+    expect(ledger.some((e) => e.type === "harness")).toBe(false)
 
     // ── 5. the agent does the goal's work and claims through the CLI (the tick
     // path has no OCG tools; claiming is the agent-side surface).
@@ -211,9 +212,10 @@ describe.skipIf(!CLEO || !existsSync(DIST))("the same boundary on Codex (install
     const goalDir = join(root, ".opencode", "goals", SLUG)
     mkdirSync(goalDir, { recursive: true })
     writeFileSync(join(goalDir, "goal.yaml"), GOAL)
-    const parsed = parseContract(GOAL, { slug: SLUG })
-    const commit = spawn(["git", "rev-parse", "HEAD"], root, env).stdout.trim()
-    writeFileSync(join(goalDir, "run.json"), JSON.stringify(initialRun(parsed.contract!, { sessionID: "ses_codex", runId: "run1", lock: parsed.lock, commit, now: 1_000 }), null, 2))
+    // T213: started through the runtime, bound to the Codex session.
+    const started = spawn([join(bin, "ocg"), "start", SLUG, "--session", "ses_codex"], root, { ...env, CLEO_HOOK_PROVIDER: "codex" })
+    expect(started.code).toBe(0)
+    expect(JSON.parse(started.stdout)).toMatchObject({ ok: true, slug: SLUG, sessionID: "ses_codex", harness: "codex" })
 
     const stop = spawn(["/bin/sh", "-c", command!], root, env, JSON.stringify({ hook_event_name: "Stop", session_id: "ses_codex", cwd: root }))
     expect(stop.code).toBe(0)

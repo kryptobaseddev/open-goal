@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { join } from "node:path"
-import { goalHost, ledger, newSession, run, script } from "./goal.helpers"
+import { goalHost, ledger, newSession, reloadRecovered, run, script } from "./goal.helpers"
 import { until } from "./harness"
 import { GoalRpc } from "../../src/rpc"
 
@@ -53,7 +53,8 @@ test("fresh actual owner chat starts the exact reviewed draft after form expiry,
     await host.client.session.wait({ sessionID })
     expect((await ledger(host)).filter((event) => event.type === "start")).toHaveLength(1)
     expect((await ledger(host)).filter((event) => event.type === "owner-message-consumed")).toHaveLength(1)
-    await host.client.location.reload()
+    // T254: recovery has had its chance to (wrongly) launch again.
+    await reloadRecovered(host)
     expect((await ledger(host)).filter((event) => event.type === "start")).toHaveLength(1)
   } finally { await host.stop() }
 }, 45000)
