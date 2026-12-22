@@ -80,7 +80,15 @@ const ROOT = String.raw`(?:file:\/\/|[A-Za-z]:[\\/]|\\\\|\/|~[\\/])(?=\S)`
 const QUOTED = new RegExp(String.raw`(['"\`])(${ROOT}[^\r\n]*?)(\1(?!\w)|(?=[\r\n]|$))`, "g")
 const PATH = new RegExp(String.raw`(?<![\w@.~-])${ROOT}[^\r\n]*?(?=:\d|[\r\n]|$)`, "g")
 const ENV_MIN = 6
-const owner = (path: string) => path.replace(/\\/g, "/").match(/.*\/node_modules\/((?:@[^/\s]+\/)?[^/\s]+)/)?.[1] ?? "<path>"
+// T245: the package after the LAST /node_modules/, found by lastIndexOf and an
+// anchored pattern; an unanchored /.*\/node_modules\// backtracks quadratically
+// on a long line, and paths now run to the end of the line.
+const PACKAGE = /^(?:@[^/\s]+\/)?[^/\s]+/
+const owner = (path: string) => {
+  const slashed = path.replace(/\\/g, "/")
+  const at = slashed.lastIndexOf("/node_modules/")
+  return (at < 0 ? undefined : PACKAGE.exec(slashed.slice(at + "/node_modules/".length))?.[0]) ?? "<path>"
+}
 const b64 = (value: string) => Buffer.from(value, "utf8").toString("base64")
 /** A value as it may appear in a message: raw, URL-encoded, base64 or base64url (padded or not). */
 const forms = (value: string) => {

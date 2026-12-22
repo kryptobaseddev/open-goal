@@ -8574,7 +8574,12 @@ var ROOT = String.raw`(?:file:\/\/|[A-Za-z]:[\\/]|\\\\|\/|~[\\/])(?=\S)`;
 var QUOTED = new RegExp(String.raw`(['"\`])(${ROOT}[^\r\n]*?)(\1(?!\w)|(?=[\r\n]|$))`, "g");
 var PATH = new RegExp(String.raw`(?<![\w@.~-])${ROOT}[^\r\n]*?(?=:\d|[\r\n]|$)`, "g");
 var ENV_MIN = 6;
-var owner = (path) => path.replace(/\\/g, "/").match(/.*\/node_modules\/((?:@[^/\s]+\/)?[^/\s]+)/)?.[1] ?? "<path>";
+var PACKAGE = /^(?:@[^/\s]+\/)?[^/\s]+/;
+var owner = (path) => {
+  const slashed = path.replace(/\\/g, "/");
+  const at = slashed.lastIndexOf("/node_modules/");
+  return (at < 0 ? undefined : PACKAGE.exec(slashed.slice(at + "/node_modules/".length))?.[0]) ?? "<path>";
+};
 var b64 = (value) => Buffer.from(value, "utf8").toString("base64");
 var forms = (value) => {
   const base = b64(value);

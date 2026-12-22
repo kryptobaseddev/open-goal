@@ -89,8 +89,16 @@ function scan(text: string, fileName = join(src, "probe", "probe.ts"), p: Platfo
   // T245: the one loader use that can be checked: require("literal") called by its bare name.
   const directRequire = (node: ts.Identifier) => node.text === "require" && ts.isCallExpression(node.parent) && node.parent.expression === node && literal(node.parent.arguments[0])
   const visit = (node: ts.Node) => {
-    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier) && NODE_MODULE.test(bare(node.moduleSpecifier.text)) && !node.importClause?.isTypeOnly)
-      found.push(`${at(node)}: import of ${node.moduleSpecifier.text} (createRequire cannot be checked)`)
+    // T245: node:module (createRequire's home) may not be imported, re-exported or import-required at all.
+    const moduleSpecifier = ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly
+      ? node.moduleSpecifier
+      : ts.isExportDeclaration(node) && !node.isTypeOnly
+        ? node.moduleSpecifier
+        : ts.isImportEqualsDeclaration(node) && !node.isTypeOnly && ts.isExternalModuleReference(node.moduleReference)
+          ? node.moduleReference.expression
+          : undefined
+    if (moduleSpecifier && ts.isStringLiteral(moduleSpecifier) && NODE_MODULE.test(bare(moduleSpecifier.text)))
+      found.push(`${at(node)}: import or re-export of ${moduleSpecifier.text} (createRequire cannot be checked)`)
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier) && TARGET.test(node.moduleSpecifier.text)) {      const from = node.moduleSpecifier.text
       const clause = node.importClause
       if (!clause) found.push(`${at(node)}: side-effect import of ${from}`)
@@ -177,6 +185,9 @@ const BYPASSES: Record<string, string> = {
   "a require with a computed specifier": 'const m = require(which)\n',
   "a dynamic import of node:module": 'const { createRequire } = await import("node:module")\n',
   "a require of module": 'const m = require("module")\n',
+  "a star re-export of node:module": 'export * from "node:module"\n',
+  "a named re-export of module": 'export { createRequire as cr } from "module"\n',
+  "an import = require of node:module": 'import m = require("node:module")\n',
   "a specifier with a ?query": 'import { parseContract } from "../contract/parse?fresh=1"\n',
   "a specifier with an extension and #hash": 'const m = await import("../contract/render.ts#x")\n',
 }

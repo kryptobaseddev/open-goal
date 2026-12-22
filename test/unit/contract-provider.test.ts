@@ -103,6 +103,17 @@ describe("contract provider (T239)", () => {
     const env = { T245_TOKEN: secret, T245_SHORT: "abcdef", T245_HOME: "/home/me" }
     for (const form of [secret, encodeURIComponent(secret), Buffer.from(secret).toString("base64"), Buffer.from(secret).toString("base64url")])
       expect(summarize(`auth failed with ${form} (abcdef) at /home/me/x.js`, 200, env)).toBe("auth failed with <env> (abcdef) at <path>")
+    // A standalone home-relative path and a file:/// URL.
+    expect(summarize("read ~/notes/a b.md:4 failed", 200, none)).toBe("read <path>:4 failed")
+    expect(summarize("at file:///opt/run/app dir/y.mjs:9:1", 200, none)).toBe("at <path>:9:1")
+    expect(summarize("~/x.js", 200, none)).toBe("<path>")
+    expect(summarize("file:///opt/z.mjs", 200, none)).toBe("<path>")
+    // Base64 forms that need "=" padding (13 bytes: "==", 14 bytes: "="), padded and unpadded.
+    for (const secret of ["pad-secret-1x", "pad-secret-1x2"]) {
+      const encoded = Buffer.from(secret).toString("base64")
+      expect(encoded).toMatch(/[^=]=$|==$/)
+      for (const form of [encoded, encoded.replace(/=+$/, "")]) expect(summarize(`tok ${form} end`, 200, { T245_PADDED: secret })).toBe("tok <env> end")
+    }
     process.env.T245_PROBE_SECRET = "probe-secret-9f3a"
     try {
       expect(summarize("bad key probe-secret-9f3a")).toBe("bad key <env>")
@@ -185,4 +196,35 @@ describe("contract provider (T239)", () => {
     expect(packageVersion(`file://${join(import.meta.dir, "x.ts")}`, pkg.name)).toBe(pkg.version)
     expect(packageVersion(join(import.meta.dir, "x.ts"), "@cleocode/not-here")).toBeUndefined()
   })
+})
+
+// T245: summarize() runs on host input of any size, so no regex in it may backtrack
+// quadratically: each adversarial 1 MB line redacts in under 200 ms.
+test("summarize stays linear on 1 MB adversarial lines (T245)", () => {
+  const M = 1_000_000
+  const inputs: Record<string, string> = {
+    "a path with no node_modules": `/${"a".repeat(M)}`,
+    "node_modules without a slash": `/${"node_modules".repeat(M / 12)}`,
+    "many node_modules segments": `/x${"/node_modules/@a".repeat(M / 16)}`,
+    "a scope without a slash": `/node_modules/@${"a".repeat(M)}`,
+    "a quote never closed": `'/${"a'".repeat(M / 2)}`,
+    "many quoted roots": "'/".repeat(M / 2),
+    "only slashes": "/".repeat(M),
+    "spaced roots": " /".repeat(M / 2),
+    "line suffixes": ":1/".repeat(M / 3),
+    "UNC roots": "\\\\".repeat(M / 2),
+    "file: roots": "file://".repeat(M / 7),
+    "home roots": "~/".repeat(M / 2),
+    "drive roots": "C:\\".repeat(M / 3),
+    "whitespace runs": " \n\t".repeat(M / 3),
+    "lookbehind misses": "a/".repeat(M / 2),
+    "one path per line": "/a\n".repeat(M / 3),
+    "env hits": "probe-secret-9f3a ".repeat(M / 18),
+  }
+  const env = { T245_A: "probe-secret-9f3a", T245_B: "x".repeat(1000) }
+  for (const [label, input] of Object.entries(inputs)) {
+    const start = performance.now()
+    summarize(input, 200, env)
+    expect({ label, fast: performance.now() - start < 200 }).toEqual({ label, fast: true })
+  }
 })
