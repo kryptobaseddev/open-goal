@@ -6906,7 +6906,7 @@ var require_public_api = __commonJS(function(exports) {
 });
 
 // cli/ocg.ts
-import { readFileSync as readFileSync10, writeFileSync as writeFileSync2 } from "node:fs";
+import { readFileSync as readFileSync11, writeFileSync as writeFileSync2 } from "node:fs";
 // package.json
 var package_default = {
   name: "@cleocode/goal",
@@ -9655,6 +9655,24 @@ function refusalLine(refusal) {
   const why = refusal.limit === 1 ? "its Stop hook re-triggers the agent only once" : refusal.limit === null ? "it declares no continuation" : `its Stop hook re-triggers the agent at most ${refusal.limit} times`;
   return `${refusal.harness} cannot keep an agent working turn after turn (${why}). ${refusal.remedy}`;
 }
+var TICK_DEFAULT_DEADLINE_MS = 30000;
+var TICK_MAX_DEADLINE_MS = 60000;
+var TICK_WRITE_MARGIN_MS = 2000;
+var TICK_STALE_VERIFY_MS = TICK_MAX_DEADLINE_MS * 2;
+function tickDeadlineMs(env = process.env) {
+  return Math.min(Number(env.CLEO_GOAL_TICK_TIMEOUT_MS) || TICK_DEFAULT_DEADLINE_MS, TICK_MAX_DEADLINE_MS);
+}
+var TICK_DEADLINE_AT = "CLEO_GOAL_TICK_DEADLINE_MS";
+function tickDeadlineAt(env = process.env, origin = performance.timeOrigin, now = Date.now()) {
+  const stated = env[TICK_DEADLINE_AT] ? Number(env[TICK_DEADLINE_AT]) : NaN;
+  return Number.isFinite(stated) ? Math.min(Math.max(stated, now), origin + TICK_MAX_DEADLINE_MS) : origin + tickDeadlineMs(env);
+}
+function tickBudget(deadlineAt, clock, deadlineMs) {
+  return {
+    deadlineMs,
+    remainingMs: () => Math.max(0, deadlineAt - TICK_WRITE_MARGIN_MS - clock())
+  };
+}
 var HOLD = JSON.stringify({ final: false });
 var why = (error) => error instanceof Error ? error.message : String(error);
 function liveRun(store, log) {
@@ -9686,6 +9704,9 @@ function liveRun(store, log) {
 async function tick(deps) {
   const log = [];
   const now = deps.now ?? Date.now();
+  const clock = deps.clock ?? (() => Date.now());
+  const deadlineMs = tickDeadlineMs(deps.env);
+  const deadlineAt = deps.deadlineAt ?? clock() + deadlineMs;
   const limits = deps.limits ?? TICK_LIMITS;
   const adapter = deps.harness ?? tickAdapter(deps.env ?? process.env);
   const identity = adapter.identity();
@@ -9739,6 +9760,20 @@ async function tick(deps) {
     return { stdout: HOLD, log, harness };
   }
   const contract = read.contract;
+  const lastVerifyStart = deps.recentEvents?.(live.slug, 500).findLast((e) => e.type === "verify-start");
+  if (live.status === "verifying" && lastVerifyStart?.by === "tick" && now - (live.updatedAt ?? 0) > TICK_STALE_VERIFY_MS) {
+    const since = live.updatedAt ?? 0;
+    setStatus(live, "running", "verification interrupted");
+    live.verdict = {
+      passed: false,
+      lines: ["the previous verification ended without a verdict: the goal tick was stopped before its checks finished. Claim again to verify."],
+      at: now,
+      turn: live.turn
+    };
+    log.push(`goal ${live.slug} was left verifying by an earlier tick; returned to running so it can be claimed again`);
+    if (!write(live, [{ type: "verify-interrupted", turn: live.turn, since }]))
+      return { stdout: HOLD, log, harness };
+  }
   const record = recordTurn(live, contract, { fingerprint: deps.fingerprint ?? (() => {
     return;
   }), ...deps.payload ? { payload: deps.payload } : {}, ...deps.readTranscript ? { readTranscript: deps.readTranscript } : {}, now });
@@ -9795,9 +9830,9 @@ async function tick(deps) {
       }
       live.claim = undefined;
       setStatus(live, "verifying", "tick verification");
-      if (!write(live, [{ type: "verify-start", source: "claim", turn: live.turn }]))
+      if (!write(live, [{ type: "verify-start", source: "claim", turn: live.turn, by: "tick" }]))
         return { stdout: HOLD, log, harness };
-      const outcome = await deps.verify(live, contract, read.text);
+      const outcome = await deps.verify(live, contract, read.text, tickBudget(deadlineAt, clock, deadlineMs));
       const demoted = new Set((outcome.demotions ?? []).map((d) => d.criterion));
       for (const r of outcome.results) {
         const prev = live.criteria[r.id];
@@ -9852,14 +9887,107 @@ async function tick(deps) {
 }
 
 // src/verify/pipeline.ts
-import { existsSync as existsSync9, readFileSync as readFileSync8 } from "node:fs";
+import { existsSync as existsSync9, readFileSync as readFileSync9 } from "node:fs";
 
 // src/util/shell.ts
-import { spawn as spawn2 } from "node:child_process";
+import { spawn as spawn2, spawnSync as spawnSync2 } from "node:child_process";
+import { readdirSync as readdirSync4, readFileSync as readFileSync7 } from "node:fs";
+import { join as join8 } from "node:path";
 var LIMIT = 64 * 1024;
 var clip = (out) => out.length > LIMIT ? `${out.slice(0, LIMIT / 4)}
 …[truncated ${out.length - LIMIT / 2} chars]…
 ${out.slice(-LIMIT / 4)}` : out;
+var warnedNoTable = false;
+function parents(env = process.env, procRoot = "/proc", timeoutMs = 1000) {
+  const table = spawnSync2("ps", ["-axo", "pid=,ppid="], { encoding: "utf8", timeout: timeoutMs, env });
+  if (table.status === 0 && typeof table.stdout === "string") {
+    const out = new Map;
+    for (const line of table.stdout.split(`
+`)) {
+      const row = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+      if (row)
+        out.set(Number(row[1]), Number(row[2]));
+    }
+    if (out.size)
+      return out;
+  }
+  let entries = [];
+  try {
+    entries = readdirSync4(procRoot);
+  } catch {}
+  const out = new Map;
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry))
+      continue;
+    try {
+      const stat = readFileSync7(join8(procRoot, entry, "stat"), "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/);
+      out.set(Number(entry), Number(fields[1]));
+    } catch {}
+  }
+  if (out.size)
+    return out;
+  if (!warnedNoTable) {
+    warnedNoTable = true;
+    console.error("runShell: no process table could be read (neither ps nor /proc); a timed-out command's children are not ended, only the command itself");
+  }
+  return;
+}
+function descendants(pid, parentsOf) {
+  const childrenOf = new Map;
+  for (const [child, parent] of parentsOf)
+    childrenOf.set(parent, [...childrenOf.get(parent) ?? [], child]);
+  const out = [];
+  const walk = (at) => {
+    for (const child of childrenOf.get(at) ?? []) {
+      walk(child);
+      out.push(child);
+    }
+  };
+  walk(pid);
+  return out;
+}
+var FREEZE_PASSES = 10;
+var FREEZE_BUDGET_MS = 500;
+function killTree(child) {
+  const shell = child.pid;
+  if (shell === undefined)
+    return;
+  const signal = (pid, how) => {
+    try {
+      process.kill(pid, how);
+    } catch {}
+  };
+  signal(shell, "SIGSTOP");
+  const deadline = Date.now() + FREEZE_BUDGET_MS;
+  const seen = new Set;
+  const frozen = [];
+  try {
+    for (let pass = 0;pass < FREEZE_PASSES; pass++) {
+      const left = deadline - Date.now();
+      if (left <= 0)
+        break;
+      const table = parents(undefined, undefined, left);
+      if (!table)
+        break;
+      let found = false;
+      for (const pid of descendants(shell, table)) {
+        if (seen.has(pid))
+          continue;
+        seen.add(pid);
+        frozen.push(pid);
+        signal(pid, "SIGSTOP");
+        found = true;
+      }
+      if (!found)
+        break;
+    }
+  } finally {
+    for (const pid of frozen.reverse())
+      signal(pid, "SIGKILL");
+    signal(shell, "SIGKILL");
+  }
+}
 async function runShell(command, cwd, timeoutSeconds = 300, extraEnv = {}) {
   const shell = process.env.SHELL && process.env.SHELL.startsWith("/") ? process.env.SHELL : "/bin/sh";
   const started = Date.now();
@@ -9877,7 +10005,9 @@ async function runShell(command, cwd, timeoutSeconds = 300, extraEnv = {}) {
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
-    child.kill("SIGKILL");
+    killTree(child);
+    child.stdout.destroy();
+    child.stderr.destroy();
   }, Math.max(1, timeoutSeconds) * 1000);
   const exit = await new Promise((resolve) => {
     child.on("error", () => resolve(127));
@@ -9885,6 +10015,19 @@ async function runShell(command, cwd, timeoutSeconds = 300, extraEnv = {}) {
   });
   clearTimeout(timer);
   return { exit: timedOut ? 124 : exit, stdout: clip(stdout), stderr: clip(stderr), timedOut, ms: Date.now() - started };
+}
+var MIN_COMMAND_MS = 1000;
+function boundedShell(shell, remainingMs, clock = Date.now) {
+  const stopped = (started, detail) => ({ exit: -1, stdout: "", stderr: `stopped: ${detail}`, timedOut: false, ms: Math.max(0, clock() - started), stopped: detail });
+  return async (command, cwd, timeoutSeconds = 300, extraEnv = {}) => {
+    const started = clock();
+    const left = remainingMs();
+    if (left < MIN_COMMAND_MS)
+      return stopped(started, "the goal tick's time budget ran out before this check could start");
+    const seconds = Math.min(timeoutSeconds, left / 1000);
+    const result = await shell(command, cwd, seconds, extraEnv);
+    return result.timedOut && seconds < timeoutSeconds ? stopped(started, `the goal tick's time budget ran out while this check was running (it had ${Math.floor(seconds)}s of its ${timeoutSeconds}s)`) : result;
+  };
 }
 var tail = (text, lines = 12, chars = 1200) => {
   const t = text.trimEnd().split(`
@@ -9895,10 +10038,10 @@ var tail = (text, lines = 12, chars = 1200) => {
 
 // src/verify/evidence.ts
 import { createHash as createHash4 } from "node:crypto";
-import { existsSync as existsSync8, readFileSync as readFileSync7 } from "node:fs";
-import { isAbsolute as isAbsolute3, join as join8, normalize as normalize2, relative as relative3 } from "node:path";
+import { existsSync as existsSync8, readFileSync as readFileSync8 } from "node:fs";
+import { isAbsolute as isAbsolute3, join as join9, normalize as normalize2, relative as relative3 } from "node:path";
 function inside3(root, path) {
-  const full = normalize2(isAbsolute3(path) ? path : join8(root, path));
+  const full = normalize2(isAbsolute3(path) ? path : join9(root, path));
   const rel = relative3(root, full);
   return rel && !rel.startsWith("..") && !isAbsolute3(rel) ? full : rel === "" ? full : undefined;
 }
@@ -9915,7 +10058,7 @@ function captureFileDigests(root, paths) {
       continue;
     }
     try {
-      out[path] = digestOf(readFileSync7(full));
+      out[path] = digestOf(readFileSync8(full));
     } catch {
       out[path] = UNREADABLE;
     }
@@ -9979,7 +10122,7 @@ ${result.stderr}` : ""))}`, raw: runs };
       const path = inside3(root, check.path);
       if (!path || !existsSync9(path))
         return { pass: false, detail: `${check.path} not found` };
-      const text = readFileSync8(path, "utf8");
+      const text = readFileSync9(path, "utf8");
       const ok = check.text ? text.includes(check.text) : new RegExp(check.regex, "m").test(text);
       return { pass: ok, detail: ok ? `${check.path} contains the expected ${check.text ? "text" : "pattern"}` : `${check.path} lacks ${check.text ? `"${check.text}"` : `/${check.regex}/`}` };
     }
@@ -9989,10 +10132,12 @@ ${result.stderr}` : ""))}`, raw: runs };
       const excludes = storeExcludePaths(root).map((rel) => quoted(`:(exclude)${rel}`)).join(" ");
       const cmd = isRepo(root) ? `git grep -n -I -E -e ${quoted(check.pattern)} -- ${paths.map(quoted).join(" ")} ${excludes}` : `grep -rnIE --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=goals -e ${quoted(check.pattern)} ${paths.map(quoted).join(" ")}`;
       const result = await shell(cmd, root, 120);
+      if (result.stopped)
+        return { pass: false, detail: result.stopped };
+      if (result.exit < 0 || result.exit > 1)
+        return { pass: false, detail: `search failed (exit ${result.exit}): ${tail(result.stderr, 3)}` };
       const matches = result.stdout.trim().split(`
 `).filter(Boolean);
-      if (result.exit > 1)
-        return { pass: false, detail: `search failed (exit ${result.exit}): ${tail(result.stderr, 3)}` };
       return { pass: matches.length === 0, detail: matches.length ? `${matches.length} match(es) remain, e.g.
 ${matches.slice(0, 5).join(`
 `)}` : "no matches" };
@@ -10006,6 +10151,8 @@ ${matches.slice(0, 5).join(`
   }
 }
 function failure(check, result) {
+  if (result.stopped)
+    return result.stopped;
   if (result.timedOut)
     return `timed out after ${check.timeout ?? 300}s`;
   const e = check.expect ?? { exit: 0 };
@@ -10044,7 +10191,7 @@ function checkQuotes(root, verdict) {
       return { ok: false, why: `cited file ${item.path} does not exist` };
     if (!item.quote || collapse(item.quote).length < 8)
       return { ok: false, why: `quote from ${item.path} is too short to check` };
-    const raw = readFileSync8(path, "utf8");
+    const raw = readFileSync9(path, "utf8");
     const hit = (hay, needle) => collapse(hay).includes(collapse(needle));
     if (!hit(raw, item.quote) && !hit(decodeEntities(raw), decodeEntities(item.quote)))
       return { ok: false, why: `quoted text not found in ${item.path} (raw or entity-decoded)` };
@@ -10187,8 +10334,8 @@ async function verifyClaim(contract, state, deps) {
 
 // src/engine/store-migration.ts
 import { createHash as createHash5 } from "node:crypto";
-import { cpSync, existsSync as existsSync10, mkdirSync as mkdirSync3, readdirSync as readdirSync4, readFileSync as readFileSync9, rmSync, statSync as statSync3 } from "node:fs";
-import { dirname as dirname5, join as join9 } from "node:path";
+import { cpSync, existsSync as existsSync10, mkdirSync as mkdirSync3, readdirSync as readdirSync5, readFileSync as readFileSync10, rmSync, statSync as statSync3 } from "node:fs";
+import { dirname as dirname5, join as join10 } from "node:path";
 class StoreMigrationError extends Error {
 }
 var sha2562 = (text) => createHash5("sha256").update(text).digest("hex");
@@ -10196,8 +10343,8 @@ function walkGoalDir(dir) {
   const entries = [];
   const symlinks = [];
   const visit = (abs, rel) => {
-    for (const entry of readdirSync4(abs, { withFileTypes: true })) {
-      const childAbs = join9(abs, entry.name);
+    for (const entry of readdirSync5(abs, { withFileTypes: true })) {
+      const childAbs = join10(abs, entry.name);
       const childRel = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isSymbolicLink()) {
         symlinks.push(childRel);
@@ -10210,7 +10357,7 @@ function walkGoalDir(dir) {
       if (!entry.isFile())
         continue;
       const bytes = statSync3(childAbs).size;
-      entries.push({ rel: childRel, bytes, sha256: sha2562(readFileSync9(childAbs)) });
+      entries.push({ rel: childRel, bytes, sha256: sha2562(readFileSync10(childAbs)) });
     }
   };
   visit(dir, "");
@@ -10242,12 +10389,12 @@ function planStoreMigration(store, target) {
     const slugs = archived ? store.archivedSlugs() : store.slugs();
     for (const slug of slugs) {
       const from = archived ? store.archivedPath(slug) : store.dir(slug);
-      const to = archived ? join9(target.archive, slug) : join9(target.goals, slug);
+      const to = archived ? join10(target.archive, slug) : join10(target.goals, slug);
       const walk = walkGoalDir(from);
       if (walk.symlinks.length)
         warnings.push(`${archived ? "archive" : "live"}:${slug} contains ${walk.symlinks.length} symlink(s) (${walk.symlinks.slice(0, 3).join(", ")}); the move must rename the folder rather than copy through them`);
       const run = archived ? store.readRun(slug, { archived: true }) : store.readRun(slug);
-      const hasRunFile = existsSync10(join9(from, "run.json"));
+      const hasRunFile = existsSync10(join10(from, "run.json"));
       const status = run?.status ?? (hasRunFile ? "unknown" : "draft");
       const entry = {
         slug,
@@ -10387,7 +10534,7 @@ if (sub === "export") {
       usage();
     let text;
     try {
-      text = readFileSync10(verify, "utf8");
+      text = readFileSync11(verify, "utf8");
     } catch (error) {
       console.error(`ocg export --verify: cannot read ${verify}: ${error instanceof Error ? error.message : String(error)}`);
       process.exit(1);
@@ -10496,14 +10643,16 @@ var result = await tick({
   store,
   fingerprint: () => fingerprint(root),
   payload,
+  deadlineAt: tickDeadlineAt(process.env),
+  recentEvents: (slug, n) => store.recent(slug, n),
   readTranscript: (path) => {
     try {
-      return readFileSync10(path, "utf8");
+      return readFileSync11(path, "utf8");
     } catch {
       return;
     }
   },
-  verify: (state, contract, contractText) => verifyClaim(contract, state, { root, contractText })
+  verify: (state, contract, contractText, budget) => verifyClaim(contract, state, { root, contractText, shell: boundedShell(runShell, budget.remainingMs) })
 }).catch((error) => {
   console.error(`ocg tick: failed (${error instanceof Error ? error.message : String(error)}); holding the session`);
   return { stdout: JSON.stringify({ final: false }), log: [] };

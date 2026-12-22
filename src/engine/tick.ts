@@ -55,8 +55,8 @@ export type TickDeps = {
   store: TickStore
   /** The repository fingerprint now (git), or undefined when it cannot be taken. */
   fingerprint?: () => string | undefined
-  /** Run the claim verification. Absent means the tick cannot finish a goal. */
-  verify?: (state: RunState, contract: Contract, contractText: string) => Promise<VerifyOutcome>
+  /** Run the claim verification. Absent means the tick cannot finish a goal. The budget (T212) bounds its host checks. */
+  verify?: (state: RunState, contract: Contract, contractText: string, budget: TickBudget) => Promise<VerifyOutcome>
   /** The raw harness Stop payload, when the harness passed one. */
   payload?: string
   /** The dispatcher's environment. Defaults to the real one. */
@@ -65,6 +65,19 @@ export type TickDeps = {
   limits?: LoopLimits
   cooldownMs?: number
   now?: number
+  /** Milliseconds, for time actually spent (T212). `now` is the ledger clock and may be fixed in tests. */
+  clock?: () => number
+  /**
+   * T212: the instant, in `clock`'s ms, the dispatcher kills this tick. Defaults
+   * to the rule's duration from this tick's entry; the CLI passes
+   * `tickDeadlineAt`, the process's true deadline.
+   */
+  deadlineAt?: number
+  /**
+   * T212: the last n ledger events of a goal, oldest first. Only a store that
+   * can show them lets the tick recover a run left verifying (see below).
+   */
+  recentEvents?: (slug: string, n: number) => Array<{ type: string; [key: string]: unknown }>
   /** The declared harness. Defaults to the tick adapter for the real environment. */
   harness?: HarnessAdapter
 }
@@ -111,6 +124,63 @@ function refusalLine(refusal: ContinuationRefusal): string {
   return `${refusal.harness} cannot keep an agent working turn after turn (${why}). ${refusal.remedy}`
 }
 
+// T212: CLEO's Stop dispatcher kills the tick at its deadline, 30 s by default
+// and 60 s at most, and treats a killed tick as "no goal". A verification whose
+// host checks outlived that deadline died with the tick and left the run in
+// `verifying` forever: the loop decision ignores that status, and nothing
+// resumed it. The tick therefore learns its deadline by the dispatcher's own
+// rule, bounds every host check by the time that remains, and returns a run it
+// finds stuck in `verifying` to one the agent can continue.
+export const TICK_DEFAULT_DEADLINE_MS = 30_000
+export const TICK_MAX_DEADLINE_MS = 60_000
+/** Time kept after the last check for folding the verdict and writing it. */
+export const TICK_WRITE_MARGIN_MS = 2_000
+/** A run `verifying` for longer than this was left by a tick that died: no tick can still be verifying. */
+export const TICK_STALE_VERIFY_MS = TICK_MAX_DEADLINE_MS * 2
+
+/** The deadline the dispatcher kills this tick at, from its start: the rule stop-dispatch-entry.ts applies. */
+export function tickDeadlineMs(env: Record<string, string | undefined> = process.env): number {
+  return Math.min(Number(env.CLEO_GOAL_TICK_TIMEOUT_MS) || TICK_DEFAULT_DEADLINE_MS, TICK_MAX_DEADLINE_MS)
+}
+
+/** T212: the dispatcher states the instant it will kill this tick, in epoch ms, when it can. */
+export const TICK_DEADLINE_AT = "CLEO_GOAL_TICK_DEADLINE_MS"
+
+/**
+ * T212: the instant the dispatcher kills this tick at, in epoch ms. When the
+ * dispatcher states it (TICK_DEADLINE_AT) that is the answer, kept within the
+ * longest deadline any tick can have: never before now, so a stated instant
+ * that has passed leaves nothing to spend instead of a negative budget, and
+ * never after this process's start plus the cap, so a stated instant far in
+ * the future cannot hand the tick an endless budget. Otherwise it is the
+ * process's own start plus the rule's duration, because loading the module and
+ * reading the Stop payload from stdin run on the dispatcher's clock too. A
+ * tick that started its clock on entry had already spent some of its budget.
+ * @param env - The dispatcher's environment.
+ * @param origin - The process's start, in epoch ms.
+ * @param now - The present, in epoch ms.
+ */
+export function tickDeadlineAt(env: Record<string, string | undefined> = process.env, origin = performance.timeOrigin, now = Date.now()): number {
+  const stated = env[TICK_DEADLINE_AT] ? Number(env[TICK_DEADLINE_AT]) : NaN
+  return Number.isFinite(stated) ? Math.min(Math.max(stated, now), origin + TICK_MAX_DEADLINE_MS) : origin + tickDeadlineMs(env)
+}
+
+/** T212: what a verification may spend. `remainingMs` is read just before each host check. */
+export type TickBudget = {
+  /** The dispatcher's deadline for this tick, in ms. */
+  deadlineMs: number
+  /** Milliseconds left for checks, after the write margin. Never negative. */
+  remainingMs(): number
+}
+
+/** T212: the budget of a tick the dispatcher kills at `deadlineAt` (epoch ms), by `clock`. */
+export function tickBudget(deadlineAt: number, clock: () => number, deadlineMs: number): TickBudget {
+  return {
+    deadlineMs,
+    remainingMs: () => Math.max(0, deadlineAt - TICK_WRITE_MARGIN_MS - clock()),
+  }
+}
+
 const HOLD = JSON.stringify({ final: false })
 const why = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
@@ -148,6 +218,10 @@ function liveRun(store: TickStore, log: string[]): { live?: RunState; unreadable
 export async function tick(deps: TickDeps): Promise<TickResult> {
   const log: string[] = []
   const now = deps.now ?? Date.now()
+  const clock = deps.clock ?? (() => Date.now())
+  // T212: the dispatcher's deadline for this tick. Every host check is bounded by it.
+  const deadlineMs = tickDeadlineMs(deps.env)
+  const deadlineAt = deps.deadlineAt ?? clock() + deadlineMs
   const limits = deps.limits ?? TICK_LIMITS
   // The one seam: the tick is the CLEO Stop-dispatch adapter, and its identity is
   // whatever the dispatcher declared. It is read once, before any decision, so a
@@ -211,6 +285,29 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     return { stdout: HOLD, log, harness }
   }
   const contract = read.contract
+
+  // T212: a run still `verifying` is one an earlier tick left behind. It wrote
+  // the status and then died before it could write a verdict, which is what the
+  // dispatcher's kill at the deadline does. Only a verification a TICK started
+  // qualifies: the run's last `verify-start` was written by a tick. An owner's
+  // Verify in the OpenCode server, for a run another harness produced, verifies
+  // for as long as it needs and is left alone, whatever the run's producer and
+  // the run's own files say. And only once no tick could still be verifying.
+  // The claim was consumed, so the run goes back to `running` with a verdict
+  // that says what happened, and the agent claims again.
+  const lastVerifyStart = deps.recentEvents?.(live.slug, 500).findLast((e) => e.type === "verify-start")
+  if (live.status === "verifying" && lastVerifyStart?.by === "tick" && now - (live.updatedAt ?? 0) > TICK_STALE_VERIFY_MS) {
+    const since = live.updatedAt ?? 0
+    setStatus(live, "running", "verification interrupted")
+    live.verdict = {
+      passed: false,
+      lines: ["the previous verification ended without a verdict: the goal tick was stopped before its checks finished. Claim again to verify."],
+      at: now,
+      turn: live.turn,
+    }
+    log.push(`goal ${live.slug} was left verifying by an earlier tick; returned to running so it can be claimed again`)
+    if (!write(live, [{ type: "verify-interrupted", turn: live.turn, since }])) return { stdout: HOLD, log, harness }
+  }
 
   // ── 1. RECORD the turn, through OCG's own store, in the adapter's own shape.
   const record = recordTurn(live, contract, { fingerprint: deps.fingerprint ?? (() => undefined), ...(deps.payload ? { payload: deps.payload } : {}), ...(deps.readTranscript ? { readTranscript: deps.readTranscript } : {}), now })
@@ -278,8 +375,10 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       }
       live.claim = undefined
       setStatus(live, "verifying", "tick verification")
-      if (!write(live, [{ type: "verify-start", source: "claim", turn: live.turn }])) return { stdout: HOLD, log, harness }
-      const outcome = await deps.verify(live, contract, read.text)
+      // T212: `by: "tick"` is what lets a later tick tell its own dead verification from one still running elsewhere.
+      if (!write(live, [{ type: "verify-start", source: "claim", turn: live.turn, by: "tick" }])) return { stdout: HOLD, log, harness }
+      // T212: the checks get only the time this tick has left, so a slow one fails by name instead of being cut off with the tick.
+      const outcome = await deps.verify(live, contract, read.text, tickBudget(deadlineAt, clock, deadlineMs))
       const demoted = new Set((outcome.demotions ?? []).map((d) => d.criterion))
       for (const r of outcome.results) {
         const prev = live.criteria[r.id]
