@@ -9895,8 +9895,8 @@ var clip = (out) => out.length > LIMIT ? `${out.slice(0, LIMIT / 4)}
 …[truncated ${out.length - LIMIT / 2} chars]…
 ${out.slice(-LIMIT / 4)}` : out;
 var warnedNoTable = false;
-function parents(env = process.env, procRoot = "/proc") {
-  const table = spawnSync2("ps", ["-axo", "pid=,ppid="], { encoding: "utf8", timeout: 1000, env });
+function parents(env = process.env, procRoot = "/proc", timeoutMs = 1000) {
+  const table = spawnSync2("ps", ["-axo", "pid=,ppid="], { encoding: "utf8", timeout: timeoutMs, env });
   if (table.status === 0 && typeof table.stdout === "string") {
     const out = new Map;
     for (const line of table.stdout.split(`
@@ -9908,18 +9908,22 @@ function parents(env = process.env, procRoot = "/proc") {
     if (out.size)
       return out;
   }
+  let entries = [];
   try {
-    const out = new Map;
-    for (const entry of readdirSync4(procRoot)) {
-      if (!/^\d+$/.test(entry))
-        continue;
+    entries = readdirSync4(procRoot);
+  } catch {}
+  const out = new Map;
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry))
+      continue;
+    try {
       const stat = readFileSync7(join8(procRoot, entry, "stat"), "utf8");
       const fields = stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/);
       out.set(Number(entry), Number(fields[1]));
-    }
-    if (out.size)
-      return out;
-  } catch {}
+    } catch {}
+  }
+  if (out.size)
+    return out;
   if (!warnedNoTable) {
     warnedNoTable = true;
     console.error("runShell: no process table could be read (neither ps nor /proc); a timed-out command's children are not ended, only the command itself");
@@ -9941,6 +9945,7 @@ function descendants(pid, parentsOf) {
   return out;
 }
 var FREEZE_PASSES = 10;
+var FREEZE_BUDGET_MS = 500;
 function killTree(child) {
   const shell = child.pid;
   if (shell === undefined)
@@ -9951,25 +9956,31 @@ function killTree(child) {
     } catch {}
   };
   signal(shell, "SIGSTOP");
-  const frozen = new Set;
-  for (let pass = 0;pass < FREEZE_PASSES; pass++) {
-    const table = parents();
-    if (!table)
-      break;
-    let found = false;
-    for (const pid of descendants(shell, table)) {
-      if (frozen.has(pid))
-        continue;
-      frozen.add(pid);
-      signal(pid, "SIGSTOP");
-      found = true;
+  const deadline = Date.now() + FREEZE_BUDGET_MS;
+  const seen = new Set;
+  try {
+    for (let pass = 0;pass < FREEZE_PASSES; pass++) {
+      const left = deadline - Date.now();
+      if (left <= 0)
+        break;
+      const table = parents(undefined, undefined, left);
+      if (!table)
+        break;
+      let found = false;
+      for (const pid of descendants(shell, table)) {
+        if (seen.has(pid))
+          continue;
+        seen.add(pid);
+        signal(pid, "SIGSTOP");
+        signal(pid, "SIGKILL");
+        found = true;
+      }
+      if (!found)
+        break;
     }
-    if (!found)
-      break;
+  } finally {
+    signal(shell, "SIGKILL");
   }
-  for (const pid of frozen)
-    signal(pid, "SIGKILL");
-  signal(shell, "SIGKILL");
 }
 async function runShell(command, cwd, timeoutSeconds = 300, extraEnv = {}) {
   const shell = process.env.SHELL && process.env.SHELL.startsWith("/") ? process.env.SHELL : "/bin/sh";

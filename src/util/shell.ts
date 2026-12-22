@@ -27,6 +27,11 @@ const clip = (out: string) =>
 /** The no-table warning is written once per process, not once per timeout. */
 let warnedNoTable = false
 
+/** Arms the no-table warning again. For a test that asserts it is written exactly once. */
+export function armNoTableWarning(): void {
+  warnedNoTable = false
+}
+
 /**
  * The parent of every process this host can see: pid to ppid. From `ps` where
  * there is one; from `/proc/<pid>/stat` where there is not (a slim image,
@@ -36,9 +41,9 @@ let warnedNoTable = false
  * @param env - Where `ps` is looked up.
  * @param procRoot - The proc filesystem; a parameter so a test can supply one.
  */
-export function parents(env: NodeJS.ProcessEnv = process.env, procRoot = "/proc"): Map<number, number> | undefined {
+export function parents(env: NodeJS.ProcessEnv = process.env, procRoot = "/proc", timeoutMs = 1000): Map<number, number> | undefined {
   // Short: this runs inside a check's time budget.
-  const table = spawnSync("ps", ["-axo", "pid=,ppid="], { encoding: "utf8", timeout: 1000, env })
+  const table = spawnSync("ps", ["-axo", "pid=,ppid="], { encoding: "utf8", timeout: timeoutMs, env })
   if (table.status === 0 && typeof table.stdout === "string") {
     const out = new Map<number, number>()
     for (const line of table.stdout.split("\n")) {
@@ -47,19 +52,28 @@ export function parents(env: NodeJS.ProcessEnv = process.env, procRoot = "/proc"
     }
     if (out.size) return out
   }
+  let entries: string[] = []
   try {
-    const out = new Map<number, number>()
-    for (const entry of readdirSync(procRoot)) {
-      if (!/^\d+$/.test(entry)) continue
+    entries = readdirSync(procRoot)
+  } catch {
+    // no proc filesystem on this host
+  }
+  const out = new Map<number, number>()
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue
+    // A process may exit between the listing and the read. Under churn that
+    // happens constantly, and one vanished entry must not cost the whole
+    // table: a timeout would then end only the command and say so wrongly.
+    try {
       // "pid (comm) state ppid ...": the comm may hold spaces and a bracket, so read after the last ")".
       const stat = readFileSync(join(procRoot, entry, "stat"), "utf8")
       const fields = stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/)
       out.set(Number(entry), Number(fields[1]))
+    } catch {
+      // vanished: not in the table
     }
-    if (out.size) return out
-  } catch {
-    // no proc filesystem on this host
   }
+  if (out.size) return out
   if (!warnedNoTable) {
     warnedNoTable = true
     console.error("runShell: no process table could be read (neither ps nor /proc); a timed-out command's children are not ended, only the command itself")
@@ -88,6 +102,13 @@ function descendants(pid: number, parentsOf: Map<number, number>): number[] {
 
 /** Passes to freeze what a command started. Each freezes everything unfrozen it can see, so few are ever needed. */
 const FREEZE_PASSES = 10
+/**
+ * All the time a timeout spends freezing what a command started, passes
+ * together. It sits well inside the tick's write margin, so the dispatcher's
+ * kill cannot land in the middle of a freeze and leave stopped processes
+ * behind. Whatever is frozen when it runs out is killed at once.
+ */
+export const FREEZE_BUDGET_MS = 500
 
 /**
  * Kill the command and everything it started. The command is NOT detached: it
@@ -102,9 +123,16 @@ const FREEZE_PASSES = 10
  * Freeze, then kill. Reading the table once and then killing loses a race
  * with a command that forks in a loop: a process forked after the read is
  * reparented when its parent dies, and survives. So the shell is stopped
- * first, then everything below it, in passes until one finds nothing
- * unfrozen. A stopped process cannot fork, so the set converges. Then what
- * was frozen is killed, deepest first, and the shell last.
+ * first, so it cannot fork, and everything below it is stopped and then
+ * killed as it is found, in passes until one finds nothing new. A stopped
+ * process cannot fork and a killed one never will, so the set converges.
+ *
+ * The whole freeze has a budget. Each pass's table read gets what is left of
+ * it, and when it runs out, or a pass cannot read the table, whatever was
+ * frozen so far is killed at once. A descendant is killed the moment it is
+ * stopped, so the only process ever left stopped is the shell, and only for
+ * the freeze's length; it is killed last, because once it exits its children
+ * are reparented and the chain through the table is lost.
  */
 function killTree(child: ChildProcess): void {
   const shell = child.pid
@@ -117,21 +145,27 @@ function killTree(child: ChildProcess): void {
     }
   }
   signal(shell, "SIGSTOP")
-  const frozen = new Set<number>()
-  for (let pass = 0; pass < FREEZE_PASSES; pass++) {
-    const table = parents()
-    if (!table) break
-    let found = false
-    for (const pid of descendants(shell, table)) {
-      if (frozen.has(pid)) continue
-      frozen.add(pid)
-      signal(pid, "SIGSTOP")
-      found = true
+  const deadline = Date.now() + FREEZE_BUDGET_MS
+  const seen = new Set<number>()
+  try {
+    for (let pass = 0; pass < FREEZE_PASSES; pass++) {
+      const left = deadline - Date.now()
+      if (left <= 0) break
+      const table = parents(undefined, undefined, left)
+      if (!table) break
+      let found = false
+      for (const pid of descendants(shell, table)) {
+        if (seen.has(pid)) continue
+        seen.add(pid)
+        signal(pid, "SIGSTOP")
+        signal(pid, "SIGKILL")
+        found = true
+      }
+      if (!found) break
     }
-    if (!found) break
+  } finally {
+    signal(shell, "SIGKILL")
   }
-  for (const pid of frozen) signal(pid, "SIGKILL")
-  signal(shell, "SIGKILL")
 }
 
 export async function runShell(command: string, cwd: string, timeoutSeconds = 300, extraEnv: Record<string, string> = {}): Promise<ShellResult> {

@@ -215,6 +215,10 @@ describe("runShell: a timeout ends the whole command (T212)", () => {
   // A command that forks in a loop, as a build script or a test runner can,
   // forked between the table read and the kill on the third head; those
   // children were reparented and survived (43 of them in the review's probe).
+  // The loop is paced so that the shell is still forking, and still alive, when
+  // the timeout fires: a bare loop makes zsh fill its job table within the
+  // second and exit, which orphans everything before there is a chain to walk
+  // (the early-exit case stated in the limits, not this race).
   for (const [name, body, sleeper, needs] of [
     ["a fork loop", "sleep 41.5", "sleep 41.5", undefined],
     ["a fork loop that starts a new session each time", `python3 -c 'import os; os.setsid(); os.execvp("sleep", ["sleep", "41.6"])'`, "sleep 41.6", "python3"],
@@ -230,10 +234,14 @@ describe("runShell: a timeout ends the whole command (T212)", () => {
         }
       }
       try {
-        const result = await runShell(`while :; do ${body} & done`, PKG, 1)
+        const result = await runShell(`while :; do ${body} & sleep 0.005; done`, PKG, 1)
         expect(result.timedOut).toBe(true)
+        // the second, plus the freeze, plus slack: never near the tick's deadline
         expect(result.ms).toBeLessThan(2500)
         await until(() => pidsOf(sleeper).length === 0, 10000, `every ${sleeper} it started to be gone`)
+        // and none is left merely stopped: a process frozen and never killed would never end.
+        const stopped = Bun.spawnSync(["ps", "-axo", "stat=,command="]).stdout.toString().split("\n").filter((line) => /^T[N+]*\s+/.test(line) && line.includes(sleeper))
+        expect(stopped).toEqual([])
       } finally {
         leftovers()
       }
