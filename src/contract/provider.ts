@@ -9,6 +9,7 @@
 import { readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import pkg from "../../package.json"
 import { formatIssues as bundledFormat, lockOf as bundledLock, type ParseOptions, type ParseResult, parseContract as bundledParse } from "./parse"
 import { renderSystemBlock as bundledRender, renderTailNote, triggerText } from "./render"
 import type { Contract, Issue } from "./types"
@@ -258,3 +259,23 @@ export const parseContract = (text: string, options?: ParseOptions): ParseResult
 export const lockOf = (text: string) => current.impl.lockOf(text)
 export const formatIssues = (issues: Issue[]) => current.impl.formatIssues(issues)
 export const renderSystemBlock = (contract: Contract, lock: string, goalsRel?: string) => current.impl.renderSystemBlock(contract, lock, goalsRel)
+
+/** T276: a run lock only the other provider reproduces; both providers by name. */
+export type LockSkew = { lock: string; bundled: string; core: string }
+
+/**
+ * T276: does the contract text still hash to the run's lock? The serving
+ * provider answers first (the hot path loads nothing). On a mismatch the other
+ * provider re-checks: core, loaded lazily when the bundled copy serves (the
+ * tick), or the bundled copy when core serves. A lock only the other provider
+ * reproduces is skew between lock algorithms, not a changed contract; only a
+ * text neither reproduces is a real mismatch.
+ */
+export async function checkLock(text: string, lock: string, load: () => Promise<ContractProvider> = () => loadContractProvider()): Promise<{ ok: boolean; skew?: LockSkew }> {
+  const served = current
+  if (served.impl.lockOf(text) === lock) return { ok: true }
+  const other = served === BUNDLED_PROVIDER ? await load() : BUNDLED_PROVIDER
+  if (other === served || other.impl.lockOf(text) !== lock) return { ok: false }
+  const core = other === BUNDLED_PROVIDER ? served : other
+  return { ok: true, skew: { lock, bundled: `bundled@${pkg.version}`, core: core.name } }
+}

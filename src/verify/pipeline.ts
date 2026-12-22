@@ -4,7 +4,7 @@
 import { existsSync, readFileSync } from "node:fs"
 import type { Check, Contract, Criterion } from "../contract/types"
 import { isHostCheck } from "../contract/types"
-import { lockOf } from "../contract/provider"
+import { checkLock, type ContractProvider, type LockSkew } from "../contract/provider"
 import type { RunState } from "../engine/state"
 import { changedSince, isRepo, matchesAny, storeExcludePaths, worktreeBlob } from "../util/git"
 import { runShell, tail, type ShellResult } from "../util/shell"
@@ -42,6 +42,8 @@ export type VerifyOutcome = {
   demotions?: StaleBinding[]
   /** T179: required criteria the host and verifier disagree about. */
   disputed?: string[]
+  /** T276: the run's lock is reproduced only by the other contract provider. */
+  lockSkew?: LockSkew
 }
 
 export async function runHostCheck(check: Check, root: string, base: string | undefined, shell = runShell): Promise<{ pass: boolean; detail: string; raw?: unknown }> {
@@ -146,10 +148,11 @@ export function checkQuotes(root: string, verdict: VerifierVerdict): { ok: boole
   return { ok: true }
 }
 
-export async function verifyClaim(contract: Contract, state: RunState, deps: { root: string; contractText: string; verifier?: VerifierRun; shell?: typeof runShell; onProgress?: (activity: RunState["activity"]) => void; environment?: string[] }): Promise<VerifyOutcome> {
+export async function verifyClaim(contract: Contract, state: RunState, deps: { root: string; contractText: string; verifier?: VerifierRun; shell?: typeof runShell; onProgress?: (activity: RunState["activity"]) => void; environment?: string[]; loadCore?: () => Promise<ContractProvider> }): Promise<VerifyOutcome> {
   const { root } = deps
   const integrity: string[] = []
-  if (lockOf(deps.contractText) !== state.lock)
+  const lock = await checkLock(deps.contractText, state.lock, deps.loadCore)
+  if (!lock.ok)
     integrity.push(
       "goal.yaml changed since the run started: the contract is sha256-locked for this run. The owner re-locks an amended contract with /goal amend confirm (audit-trailed, generation-bound) or aborts and starts fresh; a worker must never edit .opencode/goals/.",
     )
@@ -297,5 +300,5 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
     lines.push(`${r.id} ${required.has(r.id) ? "FAILED" : "not met (optional)"} [${r.by}] ${c?.statement ?? ""}\n    ${r.detail.replace(/\n/g, "\n    ")}`)
   }
   if (!lines.length) lines.push("All required criteria passed.")
-  return { passed, needsHuman, results, integrity, lines, demotions, disputed }
+  return { passed, needsHuman, results, integrity, lines, demotions, disputed, ...(lock.skew ? { lockSkew: lock.skew } : {}) }
 }

@@ -21,6 +21,7 @@
 // workstreams, the handoff, the CLEO linkage and the kickoff prompt.
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
+import { contractProvider } from "../contract/provider"
 import type { Contract } from "../contract/types"
 import { fingerprint, headCommit, topLevel } from "../util/git"
 import { runId } from "../util/ids"
@@ -350,6 +351,8 @@ export function commitStart(ports: StartPorts, admitted: StartAdmitted, request:
     ...(request.actor?.sessionID ? { actorSessionID: request.actor.sessionID } : {}),
     ...(request.actor?.agent ? { agent: request.actor.agent } : {}),
     authority: "guardrail",
+    // T276: which contract provider wrote the lock, so a later lock skew is traceable.
+    contractProvider: contractProvider(),
     ...extra.startFields,
   }
   for (const event of [start, ...(extra.events ?? [])]) store.ledger(state.slug, event)
