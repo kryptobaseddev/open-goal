@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { childPath, githubProof, proofPrefix, githubRepo, prTasks, proofEnv, proofGitFlags, proofTools, spawnRun, trustedDir, verifyTool, type ProofRun, type ProofTools } from "../../src/server/github-proof"
 
 // T197/T216 (owner decisions, rounds 2-6): a delegated or lineage act over a
@@ -313,6 +313,10 @@ describe("round 8", () => {
     expect(path).not.toContain(other)
     expect(path.every((d) => d === mine || d === (t.node ? join(t.node, "..") : "") || trustedDir(d))).toBe(true)
     expect(childPath(t)).toBe(proofEnv(t, "cleo").PATH)
+    // Round 10: the pinned node's directory comes first, so cleo's env-node shebang finds it.
+    writeFileSync(join(other, "node"), "#!/bin/sh\n"); chmodSync(join(other, "node"), 0o755)
+    const withNode = proofTools({ PATH: `${mine}:${other}:/usr/bin` }, mine, join(mine, "h"))
+    if (withNode.node) expect(childPath(withNode).split(":")[0]).toBe(dirname(withNode.node))
   })
   test("MEDIUM 5: the PR whose merge commit IS the commit wins (a stacked rebase-merge lists two)", async () => {
     const w = world()

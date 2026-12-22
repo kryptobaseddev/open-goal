@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync } from "node:fs"
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { HostGuard, caseInsensitive, shellTargets } from "../../src/server/host-guard"
@@ -38,26 +38,28 @@ describe("HostGuard (T197 round 3)", () => {
       expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
   })
 
-  test("HIGH 2 narrowed (lead): a copy or write destination is its effective path; mv, rm, ln, chmod of an ancestor stay refused", () => {
+  test("round 10: the copy family fails closed into a parent of the store, except a plain file copy", () => {
     const { root, data, project } = setup()
     // HOME is an ancestor of the store here.
     const guard = new HostGuard(join(data, "opencode", "open-goal"), { HOME: root, XDG_DATA_HOME: data })
     mkdirSync(join(root, "projects", "proj"), { recursive: true })
-    for (const command of ["cp x ~/", "cp x ~", "cp -r src ~/projects/", "printf x > ~/notes.txt", "cp a b c ~/projects", "install -m 644 x ~/", "mv x ~/", "cp -t ~ x y", "ln -s ~/projects/proj p", "ln -sf /tmp/evil ~/data"])
-      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
-    for (const command of ["cp -r evil/data ~/", "cp -r evil/data ~", "cp -r /tmp/opencode ~/data", "rsync -a /tmp/data ~/", "rm -rf ~", "rm -rf ~/data", "mv ~/data /tmp/x", "mv ~ /tmp/x", "ln -s ~ p", "ln -sfn /tmp/evil ~/data", "ln -sT /tmp/evil ~/data", "cp -rT evil ~/data", "chmod -R 777 ~", "chown -R x ~/data", "cp -t ~ evil/data"])
-      expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
-  })
-
-  test("round 9: a source with a trailing slash copies its entries; dest/<entry> is checked", () => {
-    const { root, data, project } = setup()
-    const guard = new HostGuard(join(data, "opencode", "open-goal"), { HOME: root, XDG_DATA_HOME: data })
+    for (const f of ["x", "a", "b"]) writeFileSync(join(project, f), f)
+    symlinkSync(join(project, "x"), join(project, "xl"))
+    mkdirSync(join(project, "src"))
     mkdirSync(join(project, "evil", "data"), { recursive: true })
-    mkdirSync(join(project, "fine", "notes"), { recursive: true })
-    for (const command of ["rsync -a evil/ ~/", "cp -R evil/ ~/", "rsync -a evil/ ~"])
+    mkdirSync(join(project, "locked"), { mode: 0o000 })
+    const plain = ["cp x ~/", "cp x ~", "cp a b ~/", "cp -fp x ~/", "mv x ~/", "cp xl ~/", "printf x > ~/notes.txt", "ln -s ~/projects/proj p", "ln -sf x ~/", "cp -r src ~/projects/", "rsync -a src ~/projects/"]
+    for (const command of plain) expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+    const refused = [
+      "cp -R src ~/", "cp -r evil/data ~/", "rsync -a src/ ~/", "rsync -a evil/ ~/", "rsync x ~/",
+      "rsync -a --delete src/ ~/", "rsync -aR src ~/", "cp --parents x ~/", "cp -t ~ x", "cp -t~ x", "cp --target-directory=~ x",
+      "rsync -b --backup-dir=~/data src /tmp/out", "rsync -b --backup-dir ~/data src /tmp/out", "ln -sfh /tmp/evil ~/data", "ln -sfn /tmp/evil ~/data",
+      "cp -R locked/ ~/", "cp missing ~/", "install -m 644 x ~/", "mv ~/data /tmp/x", "ln -s ~ p", "cp -r /tmp/opencode ~/data",
+    ]
+    for (const command of refused) expect({ command, refused: guard.check("shell", sh(command), project) ?? "" }).toEqual({ command, refused: expect.stringContaining("belongs to the goal host") })
+    expect(guard.check("shell", sh("cp -R src ~/"), project)).toContain("copy into a parent of the goal store: use a plain file copy or a path outside it")
+    for (const command of ["rm -rf ~", "rm -rf ~/data", "chmod -R 777 ~", "chown -R x ~/data"])
       expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
-    for (const command of ["rsync -a fine/ ~/", "cp -R fine/ ~/", "rsync -a evil ~/backup/"])
-      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
   })
 
   test("LOW 6 (round 8): case folds per path component, from the components whose directory ignores case", () => {

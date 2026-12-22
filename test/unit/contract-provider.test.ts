@@ -21,6 +21,7 @@ import {
   resetContractProvider,
   summarize,
   renderSystemBlock,
+  withDelegateLine,
 } from "../../src/contract/provider"
 
 // T239: parse, render and lock resolve through @cleocode/core/goal when it is
@@ -89,6 +90,18 @@ verification: {mode: host, max_rejections: 1}
     const bad = parseContract(yaml("[merge]"))
     expect(bad.contract).toBeUndefined()
     expect(bad.issues.some((i) => i.path === "autonomy.delegate" && i.level === "error")).toBe(true)
+  })
+
+  test("T197: withDelegateLine matches the exact rendered line, not its header", () => {
+    const contract = { autonomy: { delegate: ["rebase"] } } as any
+    const line = "Delegated owner acts (owner-set): rebase. A lead outside this run may run them through goal_manage, journaled, and over a protected path only when every protected-path commit in it merged on the default branch through a PR with a cleo review verdict from outside this goal's lineage. You are never a delegate: never edit protected paths to get them blessed."
+    const partial = ["<goal_contract>", "Delegated owner acts (owner-set): rebase.", "Contract file: x", "</goal_contract>"].join("\n")
+    const out = withDelegateLine(partial, contract)
+    expect(out.split("\n")).toContain(line)
+    expect(out.split("\n").indexOf(line)).toBe(2)
+    expect(withDelegateLine(out, contract)).toBe(out)
+    // The exact line embedded in a longer line is not a match either.
+    expect(withDelegateLine(`<goal_contract>\nNote: ${line}\nContract file: x`, contract).split("\n")).toContain(line)
   })
 
   test("before the load settles no fallback reason is claimed (T242)", () => {

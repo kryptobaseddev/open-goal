@@ -8617,10 +8617,10 @@ function withDelegate(result, text, options) {
 }
 function withDelegateLine(block, contract) {
   const line = delegateLine(contract);
-  if (!line || block.includes(line))
-    return block;
   const lines = block.split(`
 `);
+  if (!line || lines.includes(line))
+    return block;
   let at = lines.findIndex((l) => l.startsWith("Contract file: "));
   if (at < 0)
     at = lines.indexOf("</goal_contract>");

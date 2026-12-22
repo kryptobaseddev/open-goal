@@ -112,7 +112,9 @@ export function verifyTool(tools: ProofTools, command: string): string | undefin
 /** The child PATH: the directories of the pinned binaries (and of node, which
  *  runs cleo), then the root-owned directories of the host's PATH. */
 export function childPath(tools: ProofTools): string {
-  const dirs = [tools.git, tools.gh, tools.cleo, ...(tools.node ? [tools.node] : [])].filter(isAbsolute).map(dirname)
+  // The pinned node's directory first (round 10): cleo's #!/usr/bin/env node
+  // then runs on the node that was pinned and is re-verified before cleo.
+  const dirs = [...(tools.node ? [tools.node] : []), tools.git, tools.gh, tools.cleo].filter(isAbsolute).map(dirname)
   for (const d of (tools.env.PATH ?? "").split(":")) if (trustedDir(d)) dirs.push(d)
   return [...new Set(dirs)].join(":")
 }

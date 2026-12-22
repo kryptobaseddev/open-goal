@@ -22,8 +22,10 @@
 // sh -ec, eval, xargs, env -C, an inline interpreter (node -e, python -c), a
 // here-string or substitution building the path, find -delete, git clean and
 // similar can still reach the store, and are accepted as that limit. The
-// GitHub proof never trusts the store's contents beyond what it re-fetches.
-import { existsSync, readdirSync, realpathSync, statSync } from "node:fs"
+// GitHub proof re-fetches what it proves into the mirror, but the run
+// record's pinned remote and package prefix (<runId>.json) are trusted
+// inputs read from the store; this guard keeps accidental writes off them.
+import { existsSync, realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { targetPaths } from "../engine/write-guard"
 
@@ -122,7 +124,7 @@ const COPIES = /^(?:cp|install|rsync|mv|ln|gcp|gmv)$/
 /** `targets`: paths a command writes, moves or removes (refused when the
  *  store is in them, they are in it, or they are it); `points`: paths it
  *  only points at (cd, workdir, VAR= values), refused when in the store. */
-export type ShellTargets = { targets: string[]; unresolved: string[]; points?: string[] }
+export type ShellTargets = { targets: string[]; unresolved: string[]; points?: string[]; copies?: string[] }
 
 /** The paths a shell command may write or point a tool at, resolved against
  *  `cwd`: every redirection target, every environment assignment's value,
@@ -130,7 +132,7 @@ export type ShellTargets = { targets: string[]; unresolved: string[]; points?: s
  *  of `--opt=value`, `of=value` and `-oVALUE`). `unresolved` holds the ones
  *  that cannot be resolved statically. */
 export function shellTargets(command: string, cwd: string, env: GuardEnv, depth = 0, reaches?: (dir: string) => string | undefined): ShellTargets {
-  const result: ShellTargets = { targets: [], unresolved: [], points: [] }
+  const result: ShellTargets = { targets: [], unresolved: [], points: [], copies: [] }
   const words = shellWords(command)
   if (!words) return { ...result, unresolved: [command] }
   // An assignment to HOME or XDG_DATA_HOME makes their later expansion untrusted.
@@ -189,8 +191,8 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
       const i = args.indexOf("-c")
       if (i >= 0 && args[i + 1] !== undefined && depth < 3) {
         const inner = shellTargets(args[i + 1]!, base ?? cwd, env, depth + 1, reaches)
-        if (!base) result.unresolved.push(...inner.targets, ...inner.points!)
-        else { result.targets.push(...inner.targets); result.points!.push(...inner.points!) }
+        if (!base) result.unresolved.push(...inner.targets, ...inner.points!, ...inner.copies!)
+        else { result.targets.push(...inner.targets); result.points!.push(...inner.points!); result.copies!.push(...inner.copies!) }
         result.unresolved.push(...inner.unresolved)
       } else if (args.some((a) => !a.startsWith("-"))) result.unresolved.push(`${name} ${args.join(" ")}`)
       return
@@ -201,48 +203,34 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
     if (COPIES.test(name)) return copy(name, args)
     for (const a of args) add(a)
   }
-  /** cp, install, rsync, mv, ln (round 8, lead narrowing): the destination's
-   *  effective target is the path created or overwritten, dir/<basename of
-   *  source> when the destination is a directory, so `cp x ~/` is ordinary.
-   *  A move's or link's SOURCE is a target too (mv ~/proj, ln -s ~ p). */
+  /** cp, mv, install, ln, rsync (round 10: fail closed, no option grammar).
+   *  The plain form (only -f -i -n -p -v, and -s for ln; every source an
+   *  existing regular file or a symlink to one) is judged by what it creates:
+   *  dest/<basename> for a directory destination, else the destination.
+   *  Any other form is judged by EVERY operand and option value, so a copy
+   *  that only names a parent of the store (cp -R x ~/, rsync, --parents,
+   *  -t, --backup-dir, ln -h) is refused. */
   const copy = (name: string, args: string[]) => {
-    const operands: string[] = []
-    let into: string | undefined
-    // -T (and ln -n): the destination itself is replaced, never entered.
-    let flat = false
-    for (let i = 0; i < args.length; i++) {
-      const a = args[i]!
-      if (a === "-t" || a === "--target-directory") { into = args[++i]; continue }
-      if (a.startsWith("--target-directory=")) { into = a.slice(19); continue }
-      if (a === "--") { operands.push(...args.slice(i + 1)); break }
-      if (a === "--no-target-directory" || a === "--no-dereference") { flat = true; continue }
-      if (/^-[A-Za-z]+$/.test(a) && (a.includes("T") || (name === "ln" && a.includes("n")))) flat = true
-      if (a.startsWith("-") && a !== "-") { const eq = a.indexOf("="); if (eq > 0) add(a.slice(eq + 1)); continue }
-      operands.push(a)
+    const flags = name === "ln" ? /^-[finpvs]+$/ : /^-[finpv]+$/
+    const operands = args.filter((a) => !a.startsWith("-") || a === "-")
+    const options = args.filter((a) => a.startsWith("-") && a !== "-")
+    const fileOf = (word: string) => { const at = one(word); if (!at) return false; try { return statSync(at).isFile() } catch { return false } }
+    const dest = operands.length > 1 ? operands[operands.length - 1]! : name === "ln" ? "." : undefined
+    const sources = operands.length > 1 ? operands.slice(0, -1) : operands
+    // rsync has no plain form: any rsync naming a parent of the store is refused.
+    const plain = name !== "rsync" && dest !== undefined && sources.length > 0 && options.every((o) => flags.test(o)) && sources.every(fileOf)
+    const push = (word: string) => { const r = one(word); if (r === undefined) result.unresolved.push(word); else if (r) result.copies!.push(r) }
+    if (!plain) {
+      for (const o of operands) push(o)
+      for (const o of options) { const eq = o.indexOf("="); if (eq > 0) push(o.slice(eq + 1)); else if (/^-[A-Za-z]./.test(o)) push(o.slice(2)) }
+      return
     }
-    const dest = into ?? (operands.length > 1 ? operands.pop() : undefined)
-    const sources = operands
-    if (name === "mv" || name === "ln") for (const s of sources) add(s)
-    if (dest === undefined) { if (name === "ln") for (const s of sources) add(s.split("/").filter(Boolean).pop() ?? s); return }
-    const at = one(dest)
-    if (at === undefined) { result.unresolved.push(dest); return }
+    const at = one(dest!)
+    if (at === undefined) { result.unresolved.push(dest!); return }
     if (at === null) return
-    let dir = !flat && (into !== undefined || /\/$/.test(dest))
-    if (!dir && !flat) try { dir = statSync(at).isDirectory() } catch {}
-    if (!dir) { add(dest); return }
-    const into_ = dest.replace(/\/+$/, "")
-    for (const s of sources) {
-      const leaf = s.replace(/\/+$/, "").split("/").pop() ?? ""
-      add(leaf && leaf !== "." && leaf !== ".." ? `${into_}/${leaf}` : dest)
-      // A source with a trailing slash copies its contents (rsync, BSD cp -R):
-      // each top-level entry lands at dest/<entry> (round 9).
-      if (!/\/$/.test(s)) continue
-      const src = one(s)
-      if (!src) continue
-      let entries: string[] = []
-      try { entries = readdirSync(src) } catch {}
-      for (const e of entries) add(`${into_}/${e}`)
-    }
+    let dir = /\/$/.test(dest!)
+    if (!dir) try { dir = statSync(at).isDirectory() } catch {}
+    for (const s of sources) push(dir ? `${dest!.replace(/\/+$/, "")}/${s.split("/").pop()}` : dest!)
   }
   for (let i = 0; i < words.length; i++) {
     const w = words[i]!
@@ -254,7 +242,7 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
       // A substitution can run anything; recurse on what can be read of it.
       const inner = /\$\((.*)\)/.exec(w)?.[1] ?? w.replace(/`/g, "")
       const nested = shellTargets(inner, base ?? cwd, env, depth + 1, reaches)
-      result.targets.push(...nested.targets); result.points!.push(...nested.points!); result.unresolved.push(...nested.unresolved)
+      result.targets.push(...nested.targets); result.points!.push(...nested.points!); result.copies!.push(...nested.copies!); result.unresolved.push(...nested.unresolved)
     }
     cmd.push(w)
   }
@@ -309,6 +297,7 @@ export class HostGuard {
       if (this.covers(workdir, cwd)) return `${refuse} (the command would run inside it)`
       const found = shellTargets(command, workdir, this.env, 0, (dir) => this.relation(realOrParent(dir)) ? this.dir : undefined)
       if (found.targets.some((t) => this.covers(t, cwd, true)) || found.points!.some((t) => this.covers(t, cwd))) return refuse
+      if (found.copies!.some((t) => this.covers(t, cwd, true))) return `${refuse} (copy into a parent of the goal store: use a plain file copy or a path outside it)`
       // Read the words as the shell will (quotes and escapes gone), so a split
       // spelling like open''-goal still counts.
       if (found.unresolved.length && this.sensitive.test((shellWords(command) ?? [command]).join(" ")))

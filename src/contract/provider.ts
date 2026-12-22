@@ -117,8 +117,9 @@ export function withDelegate(result: ParseResult, text: string, options: ParseOp
  */
 export function withDelegateLine(block: string, contract: Contract): string {
   const line = delegateLine(contract)
-  if (!line || block.includes(line)) return block
   const lines = block.split("\n")
+  // Exact line match (round 10): a partial or different delegate line is not ours.
+  if (!line || lines.includes(line)) return block
   let at = lines.findIndex((l) => l.startsWith("Contract file: "))
   if (at < 0) at = lines.indexOf("</goal_contract>")
   if (at < 0) return `${block}\n${line}`
