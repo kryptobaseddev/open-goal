@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { join } from "node:path"
 import { GoalRpc } from "../../src/rpc"
-import { goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, reloadRecovered, run, script, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 // v0.8.0 C3 — an expired, answered or superseded decision is never shown again.
@@ -40,12 +40,8 @@ test("expired, answered and superseded decisions are silenced; none is re-presen
       return fresh
     }, 15000)
   }
-  const reload = async () => {
-    await host.client.location.reload()
-    await until(async () => {
-      try { await host.client.plugin.list({ location: host.location } as any); return true } catch { return false }
-    }, 30000)
-  }
+  // T254: the old engine answers plugin.list too; wait for the new one.
+  const reload = () => reloadRecovered(host)
   try {
     sid = await newSession(host)
     await host.client.session.command({ sessionID: sid, name: "goal", text: "start demo" } as any)

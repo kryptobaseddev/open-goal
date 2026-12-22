@@ -56,7 +56,9 @@ test("an unanswered launch decision survives reload and its fresh-session mode r
     // awaited under the reload helper's ceiling, after the new engine recovered.
     const restored: any = await reloadRecovered(host, async () => {
       const forms: any[] = await (host.client.session.form as any).list({ sessionID: original })
-      return forms.find((f) => JSON.stringify(f).includes(request.id))
+      // T254: the pre-reload form names the same request until the core
+      // cancels it; answering that one starts nothing (seen in the 30x loop).
+      return forms.find((f) => f.id !== form.id && JSON.stringify(f).includes(request.id))
     }).catch(async (error) => {
       const data = JSON.parse(await host.readProject(".opencode/goals/.owner-launches.json"))
       console.error("LAUNCH-RECOVERY-DIAG", JSON.stringify(Object.values(data.requests).map((p: any) => ({ id: p.id, status: p.status, formID: p.formID, fieldKey: p.fieldKey, result: p.result }))))
@@ -136,7 +138,8 @@ test("expired reviews remain expired across reload and cannot mint a launch", as
     await Bun.write(path, JSON.stringify(data))
     await (host.client.session.form as any).reply({ sessionID, formID: form.id, answer: startAnswer(form) })
     await until(async () => JSON.parse(await host.readProject(".opencode/goals/.owner-launches.json")).requests[pending.id]?.status === "expired", 10000)
-    await host.client.location.reload()
+    // T254: recovery has had its chance to (wrongly) mint the expired launch.
+    await reloadRecovered(host)
     expect(await run(host).catch(() => undefined)).toBeUndefined()
   } finally { await host.stop() }
 }, 30000)
@@ -155,7 +158,8 @@ test("completed launch consent is not executed again after replay or reload", as
     })
     expect(request.fresh).toBe(true)
     await (host.client.session.form as any).reply({ sessionID, formID: form.id, answer }).catch(() => {})
-    await host.client.location.reload()
+    // T254: recovery has had its chance to (wrongly) re-execute the consent.
+    await reloadRecovered(host)
     const after = await run(host)
     expect(after.runId).toBe(started.runId)
     expect(after.sessionID).toBe(started.sessionID)
