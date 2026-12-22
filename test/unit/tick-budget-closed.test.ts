@@ -14,12 +14,14 @@ import { boundedShell, runShell, type ShellResult } from "../../src/util/shell"
 // alive until they exited.
 //
 // This file uses only what 44da993 had, so it can be run against that head:
-// nine of its thirteen tests fail there, each at the behaviour. And each later
+// ten of its fourteen tests fail there, each at the behaviour. And each later
 // head failed some of them too: on the second (f46539a) a child that starts its
 // own session still held the tick, and the command, started in a group of its
 // own, outlived the kill of its parent's group; on the third (7f79b48) a
 // command that forks in a loop won the race against a kill that read the
-// process table once, and what it forked in between survived.
+// process table once, and what it forked in between survived; on the fifth
+// (e9dd61e) each process was killed the moment it was stopped, and a child
+// that was itself forking left what it forked behind, one level down.
 
 const PKG = join(import.meta.dir, "../..")
 const PARENT = join(import.meta.dir, "../fixtures/shell-timeout-parent.ts")
@@ -181,6 +183,34 @@ describe("runShell: a timeout ends the whole command (T212)", () => {
       await until(() => pidsOf(sleeper).length === 0, 3000, `the ${sleeper} it started to be gone`)
     }, 15000)
   }
+
+  // A child that is itself a fork loop, as a build tool that spawns a watcher
+  // can be. Killing it the moment it was stopped re-parented whatever it had
+  // forked after the last table read, one level down, where no later pass
+  // could find it; so nothing is killed until the whole set is frozen. The
+  // trailing ":" is what makes this nesting real: the login shell runs a lone
+  // command in its own place (exec), so without it the "inner" loop is the
+  // shell itself, which stays stopped, and the test proves nothing.
+  test("ends a fork loop one level down: a child that is itself forking leaves nothing behind", async () => {
+    const sleeper = "sleep 41.8"
+    const leftovers = () => {
+      for (const pid of pidsOf(sleeper)) {
+        try {
+          process.kill(pid, "SIGKILL")
+        } catch {
+          // already gone
+        }
+      }
+    }
+    try {
+      const result = await runShell(`sh -c 'while :; do ${sleeper} & sleep 0.005; done'; :`, PKG, 1)
+      expect(result.timedOut).toBe(true)
+      expect(result.ms).toBeLessThan(2500)
+      await until(() => pidsOf(sleeper).length === 0, 10000, `every ${sleeper} the nested loop started to be gone`)
+    } finally {
+      leftovers()
+    }
+  }, 30000)
 
   test("a check dies with the process that ran it: it is in that process's group, so the group kill that ends a tick ends the check", async () => {
     // The second head started the command in a group of its own, so it outlived

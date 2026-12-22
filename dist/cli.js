@@ -9958,6 +9958,7 @@ function killTree(child) {
   signal(shell, "SIGSTOP");
   const deadline = Date.now() + FREEZE_BUDGET_MS;
   const seen = new Set;
+  const frozen = [];
   try {
     for (let pass = 0;pass < FREEZE_PASSES; pass++) {
       const left = deadline - Date.now();
@@ -9971,14 +9972,16 @@ function killTree(child) {
         if (seen.has(pid))
           continue;
         seen.add(pid);
+        frozen.push(pid);
         signal(pid, "SIGSTOP");
-        signal(pid, "SIGKILL");
         found = true;
       }
       if (!found)
         break;
     }
   } finally {
+    for (const pid of frozen.reverse())
+      signal(pid, "SIGKILL");
     signal(shell, "SIGKILL");
   }
 }

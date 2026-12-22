@@ -106,7 +106,7 @@ const FREEZE_PASSES = 10
  * All the time a timeout spends freezing what a command started, passes
  * together. It sits well inside the tick's write margin, so the dispatcher's
  * kill cannot land in the middle of a freeze and leave stopped processes
- * behind. Whatever is frozen when it runs out is killed at once.
+ * behind. Whatever is frozen when it runs out is killed all the same.
  */
 export const FREEZE_BUDGET_MS = 500
 
@@ -123,16 +123,23 @@ export const FREEZE_BUDGET_MS = 500
  * Freeze, then kill. Reading the table once and then killing loses a race
  * with a command that forks in a loop: a process forked after the read is
  * reparented when its parent dies, and survives. So the shell is stopped
- * first, so it cannot fork, and everything below it is stopped and then
- * killed as it is found, in passes until one finds nothing new. A stopped
- * process cannot fork and a killed one never will, so the set converges.
+ * first, so it cannot fork, and everything below it is stopped as it is
+ * found, in passes until one finds nothing new. A stopped process cannot
+ * fork, so the set converges.
  *
- * The whole freeze has a budget. Each pass's table read gets what is left of
- * it, and when it runs out, or a pass cannot read the table, whatever was
- * frozen so far is killed at once. A descendant is killed the moment it is
- * stopped, so the only process ever left stopped is the shell, and only for
- * the freeze's length; it is killed last, because once it exits its children
- * are reparented and the chain through the table is lost.
+ * Nothing is killed until the set is complete. Killing a process the moment
+ * it is stopped looks equivalent, and is not: a child that is itself forking
+ * leaves what it forked after the last read re-parented, where no later pass
+ * can find it. A process left stopped keeps its children below it in the
+ * table, so the next pass sees them. The whole frozen set is killed at the
+ * end, deepest first, and the shell last of all, since once the shell exits
+ * its children are re-parented and the chain through the table is lost.
+ *
+ * The freeze has a budget. Each pass's table read gets what is left of it,
+ * and when it runs out, or a pass cannot read the table, the set as it
+ * stands is killed all the same, in a finally: a stopped process that was
+ * never killed would never end. The budget sits well inside the tick's write
+ * margin, so the dispatcher's kill cannot land in the middle of a freeze.
  */
 function killTree(child: ChildProcess): void {
   const shell = child.pid
@@ -147,6 +154,7 @@ function killTree(child: ChildProcess): void {
   signal(shell, "SIGSTOP")
   const deadline = Date.now() + FREEZE_BUDGET_MS
   const seen = new Set<number>()
+  const frozen: number[] = []
   try {
     for (let pass = 0; pass < FREEZE_PASSES; pass++) {
       const left = deadline - Date.now()
@@ -157,13 +165,15 @@ function killTree(child: ChildProcess): void {
       for (const pid of descendants(shell, table)) {
         if (seen.has(pid)) continue
         seen.add(pid)
+        frozen.push(pid)
         signal(pid, "SIGSTOP")
-        signal(pid, "SIGKILL")
         found = true
       }
       if (!found) break
     }
   } finally {
+    // Deepest first: the last found are the newest, and so the deepest.
+    for (const pid of frozen.reverse()) signal(pid, "SIGKILL")
     signal(shell, "SIGKILL")
   }
 }
