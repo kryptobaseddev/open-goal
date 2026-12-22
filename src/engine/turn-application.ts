@@ -78,7 +78,7 @@ export async function onTurnEnd(host: LoopHost, state: RunState) {
   if (state.turn === 0) return host.admit(state, "kickoff")
 
   // Progress is authoritative state change, not activity (R3).
-  const fp = fingerprint(host.executionRoot(contract))
+  const fp = await fingerprint(host.executionRoot(contract))
   const changed = fp !== undefined && fp !== state.fingerprint
   state.fingerprint = fp
   // T108: recording progress with goal_progress is the supported way for an

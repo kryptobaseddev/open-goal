@@ -258,6 +258,9 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
       return refuse("E_REHEARSAL", `Refused to start "${slug}": the check command for ${c.id} cannot run — ${diagnostic.trim()}. Command checks must be runnable from the project root; keep each on ONE line (YAML folded scalars keep newlines before indented lines) and rehearse the stored command. Fix goal.yaml and /goal start again.`)
     }
   }
+  // T268: the fingerprint is awaited here, before the last interrupt and lock
+  // checks, so nothing awaits between those checks and the commit below.
+  const startFingerprint = await fingerprint(exec)
   if (request.interrupted?.()) return refuse("E_INTERRUPTED", "Launch admission interrupted by host reload; no run created. Inspect the receipt and prepare a new review.")
   if (request.expectedLock) {
     const again = loadContract(store, ports.cache, slug)
@@ -266,7 +269,7 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
   // The seam names the producer: the adapter knows its own identity, so the
   // run and the adapter can never disagree.
   const state = initialRun(contract, { sessionID, runId: runId(), lock, commit: headCommit(exec), harness: request.adapter.identity() })
-  state.fingerprint = fingerprint(exec)
+  state.fingerprint = startFingerprint
   // The one step that does work: flip the predecessor terminal, archive it
   // (demote never delete), ledger both sides. T258: the rehearsal awaited, so
   // the predecessor is read again and checked again here, with no await

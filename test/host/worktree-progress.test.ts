@@ -21,7 +21,7 @@ const git = (cwd: string, ...args: string[]) => {
   return result.stdout.toString().trim()
 }
 
-test("a commit in a linked .worktrees worktree changes the run fingerprint", () => {
+test("a commit in a linked .worktrees worktree changes the run fingerprint", async () => {
   const root = mkdtempSync(join(tmpdir(), "ocgoal-worktree-"))
   git(root, "init", "-q", "-b", "main")
   writeFileSync(join(root, "README.md"), "# root\n")
@@ -32,21 +32,21 @@ test("a commit in a linked .worktrees worktree changes the run fingerprint", () 
   git(root, "worktree", "add", "-q", "-b", "feature", worktree)
 
   const rootHead = git(root, "rev-parse", "HEAD")
-  const before = fingerprint(root)
+  const before = await fingerprint(root)
 
   // Real work: a commit in the linked worktree, nothing in the root tree.
   writeFileSync(join(worktree, "work.txt"), "feature work\n")
   git(worktree, "add", "-A")
   git(worktree, "commit", "-q", "-m", "worktree work")
 
-  const after = fingerprint(root)
+  const after = await fingerprint(root)
   expect(before).toBeTruthy()
   expect(after).toBeTruthy()
   expect(git(root, "rev-parse", "HEAD")).toBe(rootHead) // the root tree did not move
   expect(after).not.toBe(before)
 })
 
-test("uncommitted work in a linked worktree also changes the run fingerprint", () => {
+test("uncommitted work in a linked worktree also changes the run fingerprint", async () => {
   const root = mkdtempSync(join(tmpdir(), "ocgoal-worktree-dirty-"))
   git(root, "init", "-q", "-b", "main")
   writeFileSync(join(root, "README.md"), "# root\n")
@@ -56,15 +56,15 @@ test("uncommitted work in a linked worktree also changes the run fingerprint", (
   const worktree = join(root, ".worktrees", "feature")
   git(root, "worktree", "add", "-q", "-b", "feature", worktree)
 
-  const before = fingerprint(root)
+  const before = await fingerprint(root)
   // Real work in progress, not yet committed: the run must still see progress.
   writeFileSync(join(worktree, "work.txt"), "feature work\n")
 
-  const after = fingerprint(root)
+  const after = await fingerprint(root)
   expect(after).toBeTruthy()
   expect(after).not.toBe(before)
 
   // Editing the same file again (same path, different bytes) must also count.
   writeFileSync(join(worktree, "work.txt"), "feature work, revised\n")
-  expect(fingerprint(root)).not.toBe(after)
+  expect(await fingerprint(root)).not.toBe(after)
 })

@@ -59,61 +59,61 @@ const writeGoalState = (root: string, goalsRel: string, archiveRel: string, turn
 }
 
 describe("the progress fingerprint excludes every goal-store root", () => {
-  test("a goal-state-only write under the canonical .cleo/goals does not move it", () => {
+  test("a goal-state-only write under the canonical .cleo/goals does not move it", async () => {
     const root = repo("canonical")
     const roots = resolveStoreRoots(root)
     expect(roots.goalsRel).toBe(".cleo/goals")
 
-    const before = fingerprint(root)
+    const before = await fingerprint(root)
     expect(before).toBeTruthy()
 
     writeGoalState(root, roots.goalsRel, roots.archiveRel, 1)
-    expect(fingerprint(root)).toBe(before)
+    expect(await fingerprint(root)).toBe(before)
 
     // The next turn rewrites the same goal-state files; still not progress.
     writeGoalState(root, roots.goalsRel, roots.archiveRel, 2)
-    expect(fingerprint(root)).toBe(before)
+    expect(await fingerprint(root)).toBe(before)
   })
 
-  test("a real source edit still moves it after goal-state writes", () => {
+  test("a real source edit still moves it after goal-state writes", async () => {
     const root = repo("canonical-source")
     const roots = resolveStoreRoots(root)
     writeGoalState(root, roots.goalsRel, roots.archiveRel)
 
-    const before = fingerprint(root)
+    const before = await fingerprint(root)
     writeFileSync(join(root, "src.ts"), "export const value = 2\n")
-    const edited = fingerprint(root)
+    const edited = await fingerprint(root)
     expect(edited).not.toBe(before)
 
     // New untracked work counts too (the other half of treeState).
     writeFileSync(join(root, "new-file.ts"), "export const extra = 3\n")
-    expect(fingerprint(root)).not.toBe(edited)
+    expect(await fingerprint(root)).not.toBe(edited)
   })
 
-  test("the same holds for the legacy .opencode/goals and its archive", () => {
+  test("the same holds for the legacy .opencode/goals and its archive", async () => {
     const root = repo("legacy")
-    const before = fingerprint(root)
+    const before = await fingerprint(root)
     writeGoalState(root, ".opencode/goals", ".opencode/goals-archive", 1)
-    expect(fingerprint(root)).toBe(before)
+    expect(await fingerprint(root)).toBe(before)
     writeGoalState(root, ".opencode/goals", ".opencode/goals-archive", 2)
-    expect(fingerprint(root)).toBe(before)
+    expect(await fingerprint(root)).toBe(before)
 
     writeFileSync(join(root, "src.ts"), "export const value = 9\n")
-    expect(fingerprint(root)).not.toBe(before)
+    expect(await fingerprint(root)).not.toBe(before)
   })
 
-  test("a project that pins its own root is covered by resolution, not a literal", () => {
+  test("a project that pins its own root is covered by resolution, not a literal", async () => {
     const root = repo("pinned", { goalsDir: "store/goals", archiveDir: "store/archive" })
     const roots = resolveStoreRoots(root)
     expect(roots.goalsRel).toBe("store/goals")
     expect(storeExcludePaths(root)).toContain("store/goals")
     expect(storeExcludePaths(root)).toContain("store/archive")
 
-    const before = fingerprint(root)
+    const before = await fingerprint(root)
     writeGoalState(root, "store/goals", "store/archive", 1)
-    expect(fingerprint(root)).toBe(before)
+    expect(await fingerprint(root)).toBe(before)
     writeFileSync(join(root, "src.ts"), "export const value = 4\n")
-    expect(fingerprint(root)).not.toBe(before)
+    expect(await fingerprint(root)).not.toBe(before)
   })
 
   test("the exclusion set is the active and legacy roots plus both archives", () => {

@@ -101,7 +101,7 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
       state.blocker = undefined
       state.wrapup = false
       setStatus(state, "running")
-      state.fingerprint = fingerprint(host.executionRoot(contract))
+      state.fingerprint = await fingerprint(host.executionRoot(contract))
       host.persist(state, { announce: [{ type: "resumed", by: "owner" }] })
       await host.transcript(state.sessionID, `◎ owner resumed the goal. Re-read the contract and the current repository state, then continue from the first unfinished step.`)
       // While a turn is still busy the end-of-turn continuation admits
