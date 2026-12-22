@@ -127,16 +127,22 @@ export async function liveNotices(host: Awaited<ReturnType<typeof goalHost>>, se
 }
 
 /** T234: the engine instance serving the goal RPC and whether its deferred
- *  startup recovery (launch, amendment and decision reviews) has settled. */
+ *  startup recovery (launch, amendment and decision reviews, and the clean
+ *  restart's resumes) has settled. T236: throws when the snapshot names no
+ *  engine id, so a waiter can never compare against `undefined`. */
 export async function goalEngine(host: { client: unknown }): Promise<{ id: string; recovered: boolean }> {
-  return ((await (host.client as any).rpc(GoalRpc).snapshot({ sessionID: "engine-probe" })) as any).engine
+  const engine = ((await (host.client as any).rpc(GoalRpc).snapshot({ sessionID: "engine-probe" })) as any)?.engine
+  if (typeof engine?.id !== "string" || !engine.id) throw new Error(`the goal snapshot names no engine id: ${JSON.stringify(engine)}`)
+  return engine
 }
 
 /** T234: wait until an engine other than `before` serves the RPC and has
  *  finished its startup recovery: the deterministic end of a reload's
  *  recovery, rather than a fixed bound on whatever it writes. The bound here
- *  is only a failure ceiling. */
-export async function goalRecovered(host: { client: unknown }, before: string | undefined, timeoutMs = 60000) {
+ *  is only a failure ceiling. T236: `before` is required, so the old engine
+ *  (still serving until the reload reaches the plugin) never matches. */
+export async function goalRecovered(host: { client: unknown }, before: string, timeoutMs = 60000) {
+  if (!before) throw new Error("goalRecovered needs the pre-reload engine id")
   return until(async () => {
     const engine = await goalEngine(host)
     return engine.id !== before && engine.recovered ? engine : undefined
@@ -144,11 +150,22 @@ export async function goalRecovered(host: { client: unknown }, before: string | 
 }
 
 /** T234: reload the location and return once the new engine finished its
- *  startup recovery (see goalRecovered). */
-export async function reloadRecovered(host: Awaited<ReturnType<typeof goalHost>>, timeoutMs = 60000) {
-  const before = (await goalEngine(host).catch(() => undefined))?.id
+ *  startup recovery (see goalRecovered). T236: the pre-reload engine id must
+ *  be readable (a silent `undefined` would let the old engine match), and
+ *  `ready` (what the test needs from the new engine, e.g. a re-presented
+ *  form) is awaited under the same ceiling instead of a bound of its own. */
+export async function reloadRecovered(host: Awaited<ReturnType<typeof goalHost>>, timeoutMs?: number): Promise<{ id: string; recovered: boolean }>
+export async function reloadRecovered<T>(host: Awaited<ReturnType<typeof goalHost>>, ready: () => Promise<T | undefined | false> | T | undefined | false, timeoutMs?: number): Promise<T>
+export async function reloadRecovered(host: Awaited<ReturnType<typeof goalHost>>, readyOrTimeout?: number | (() => unknown), timeoutMs = 60000) {
+  const ready = typeof readyOrTimeout === "function" ? readyOrTimeout : undefined
+  const ceiling = typeof readyOrTimeout === "number" ? readyOrTimeout : timeoutMs
+  const deadline = Date.now() + ceiling
+  const before = await goalEngine(host).catch((error) => {
+    throw new Error(`reloadRecovered: the pre-reload engine id cannot be read (${error}); without it the old engine could match`)
+  })
   await host.client.location.reload()
-  return goalRecovered(host, before, timeoutMs)
+  const engine = await goalRecovered(host, before.id, ceiling)
+  return ready ? until(ready as () => Promise<unknown>, Math.max(1, deadline - Date.now())) : engine
 }
 
 /** T231: send `/goal <text>` and return the first notice matching `match`.

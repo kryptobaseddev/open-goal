@@ -170,11 +170,11 @@ export class GoalApp {
   private readonly packageVersion: string = JSON.parse(readFileSync(join(this.packageRoot, "package.json"), "utf8")).version
   private launchRecoveryTimer?: ReturnType<typeof setTimeout>
   /** T234: which engine instance answers the RPC, and whether its deferred
-   *  startup owner-review recovery (below) has settled. Read-only diagnostics
-   *  on the snapshot; nothing acts on them. After a reload, two instances can
+   *  startup recovery (owner reviews and clean-restart resumes, below) has
+   *  settled. Read-only diagnostics on the snapshot; nothing acts on them. After a reload, two instances can
    *  share one process, so a waiter names the instance it means. */
   private readonly instanceId = randomUUID()
-  private ownerReviewsRecovered = false
+  private startupRecovered = false
   /** Runs a clean restart decided to resume; admitted after setup completes. */
   private pendingResumes: RunState[] = []
   /** Runs whose owner-accepted amendment was committed during startup recovery. */
@@ -282,10 +282,19 @@ export class GoalApp {
     void this.eventLoop()
     // Prompt admission waits for location plugins to finish setup. Awaiting
     // a recovery prompt here would wait for our own setup and deadlock.
-    this.launchRecoveryTimer = setTimeout(() => {
-      if (!this.disposed) void this.recoverOwnerReviews().catch((error) => this.store.ledger("_errors", { type: "owner-review-recovery-error", error: String(error) })).finally(() => { this.ownerReviewsRecovered = true })
-      if (!this.disposed) this.resumeRestarted()
-    }, 0)
+    // T236: the snapshot's `recovered` flips only once BOTH the owner-review
+    // recovery and every clean-restart resume have settled; flipping it on the
+    // reviews alone announced a recovery whose resumes were still queued.
+    this.launchRecoveryTimer = setTimeout(() => void this.deferredRecovery(), 0)
+  }
+
+  /** The deferred half of startup recovery: owner reviews and clean-restart
+   *  resumes, after which the snapshot reports `recovered`. */
+  private async deferredRecovery() {
+    if (this.disposed) return
+    const reviews = this.recoverOwnerReviews().catch((error) => this.store.ledger("_errors", { type: "owner-review-recovery-error", error: String(error) }))
+    await Promise.allSettled([reviews, this.resumeRestarted()])
+    this.startupRecovered = true
   }
 
   /**
@@ -296,8 +305,8 @@ export class GoalApp {
    * continuation it had pending, or an ordinary continue.
    */
   private resumeRestarted() {
-    for (const state of this.pendingResumes.splice(0)) {
-      void this.serial(async () => {
+    return Promise.allSettled(this.pendingResumes.splice(0).map((state) =>
+      this.serial(async () => {
         const live = this.runs.get(state.sessionID)
         if (this.disposed || !live || live.runId !== state.runId) return
         if (!isActive(live.status)) return
@@ -324,8 +333,8 @@ export class GoalApp {
           setStatus(live, "running")
         }
         await this.admit(live, live.pending?.kind ?? "continue")
-      })
-    }
+      }),
+    ))
   }
 
   async stop() {
@@ -3238,7 +3247,7 @@ export class GoalApp {
         snapshot: async (input: { sessionID: string }) => {
           const state = this.stateFor(input.sessionID)
           const launches = this.launches.all(input.sessionID).map(launchView)
-          return { view: state ? (this.view(state) ?? null) : null, launches, engine: { id: this.instanceId, startedAt: this.capturedAt, recovered: this.ownerReviewsRecovered, ...contractProviderStatus() } }
+          return { view: state ? (this.view(state) ?? null) : null, launches, engine: { id: this.instanceId, startedAt: this.capturedAt, recovered: this.startupRecovered, ...contractProviderStatus() } }
         },
         list: async () => ({ goals: await this.inventory(), directory: this.root }),
         details: async (input: { key: string }) => ({ goal: await this.goalDetails(input.key) }),

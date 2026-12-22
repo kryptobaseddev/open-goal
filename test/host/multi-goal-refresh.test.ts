@@ -52,10 +52,12 @@ test("real two-session sidebar converges after missed events and reload from a g
     }, 12000, 200)
     expect(["running", "waiting"]).toContain((await run(host)).status)
     expect(terminal.renderer.root.findDescendantById(id1)).toBe(originalControl)
-    await reloadRecovered(host) // T234: wait for the new engine's startup recovery, not a bound on its setup
+    // T234/T236: the new engine's `recovered` flips only after its restart
+    // resumes settle, so both facts hold the moment reloadRecovered returns.
+    await reloadRecovered(host)
     // v0.8.0 C1: `second` was owner-paused and stays paused; `demo` resumes.
-    await waitStatus(host, ["paused"], 10000, "second")
-    await until(async () => (await ledger(host)).some((e) => e.type === "restart-resume"), 10000)
+    expect((await run(host, "second")).status).toBe("paused")
+    expect((await ledger(host)).some((e) => e.type === "restart-resume")).toBe(true)
     reconnect({ details: { type: "server.connected" } })
     // v0.8.0 C1: the clean reload resumes `demo`; only the owner-paused
     // `second` stays paused.

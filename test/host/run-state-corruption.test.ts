@@ -1,8 +1,7 @@
 import { expect, test } from "bun:test"
 import { existsSync, readdirSync } from "node:fs"
 import { join } from "node:path"
-import { goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
-import { until } from "./harness"
+import { goalHost, ledger, newSession, reloadRecovered, run, script, waitLedger, waitStatus } from "./goal.helpers"
 
 // The reported file was a hand merge: duplicate "updatedAt", "tokens", "tools"
 // and "lastUsageEmit" keys. JSON.parse accepts that silently (last value wins),
@@ -22,10 +21,14 @@ test("a hand-merged run.json with duplicate keys is detected, repaired from prov
     const honest = await host.readProject(".opencode/goals/demo/run.json")
     await Bun.write(path, duplicated(honest))
 
-    await host.client.location.reload()
-
-    await until(async () => (await ledger(host)).some((e) => e.type === "run-state-corruption"), 15000)
-    const event = (await ledger(host)).find((e) => e.type === "run-state-corruption")!
+    // T250: recovery writes "run-state-corruption" BEFORE it repairs, and
+    // persists the repaired run.json before announcing "run-state-repaired"
+    // (T233). Waiting on the first event let the test read the still-corrupt
+    // file (last-wins turn 99) on a slow runner. Wait for the new engine to
+    // finish its startup recovery, then for the announce of the repair.
+    await reloadRecovered(host)
+    const events = await waitLedger(host, "demo", (all) => all.some((e) => e.type === "run-state-repaired"), 15000)
+    const event = events.find((e) => e.type === "run-state-corruption")!
     expect(String(event.duplicateKeys ?? "")).toMatch(/updatedAt/)
     expect(String(event.duplicateKeys ?? "")).toMatch(/turn/)
 
@@ -59,9 +62,10 @@ test("a malformed run.json the evidence cannot prove is refused and the goal sto
       await Bun.spawn(["rm", "-rf", join(host.project, ".opencode/goals/demo/evidence", entry)]).exited
     }
 
-    await host.client.location.reload()
-
-    await until(async () => (await ledger(host)).some((e) => e.type === "run-state-unprovable"), 15000)
+    // T250: the snapshot below must come from the NEW engine (the old one
+    // still serves demo until the reload reaches the plugin), so wait for it.
+    await reloadRecovered(host)
+    await waitLedger(host, "demo", (all) => all.some((e) => e.type === "run-state-unprovable"), 15000)
     // Not registered as a live run, and the owner is told rather than guessed at.
     const status = await host.client.rpc((await import("../../src/rpc")).GoalRpc).snapshot({ sessionID: owner }).catch(() => undefined) as any
     expect(status?.view?.slug ?? null).not.toBe("demo")
