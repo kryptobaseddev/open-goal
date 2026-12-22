@@ -113,11 +113,11 @@ test("pending amendment survives reload with the same diff and target; unrelated
     const unrelated = await (host.client.session.form as any).create({ sessionID, title: "Unrelated preference", fields: [{ key: "a", type: "string", options: [{ label: "Accept amendment", value: "accept" }] }] })
     await (host.client.session.form as any).reply({ sessionID, formID: unrelated.id, answer: { a: "accept" } })
     expect((await run(host, "amend-demo")).lock).toBe(before.lock)
-    await reloadRecovered(host) // T234: wait for the new engine's startup recovery, not a bound on its setup
-    const restored: any = await until(async () => {
+    // T234/T236: the re-presented form is awaited under the reload helper's ceiling.
+    const restored: any = await reloadRecovered(host, async () => {
       const forms: any[] = await (host.client.session.form as any).list({ sessionID })
       return forms.find((f) => JSON.stringify(f).includes(proposal.id))
-    }, 10000)
+    })
     expect(JSON.stringify(restored)).toContain(proposal.nextLock)
     expect(JSON.stringify(restored)).toContain("changed [C1]")
     const restoredForms: any[] = await (host.client.session.form as any).list({ sessionID })

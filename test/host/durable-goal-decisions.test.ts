@@ -143,11 +143,11 @@ test("a dismissed/reloaded review is re-presented with its exact decision identi
     const decision = (await ledger(host, "decision-review")).findLast((e) => e.type === "decision")!
     // Core cancellation on location reload must not be mistaken for owner
     // acceptance/rejection. The actual pending review is restored natively.
-    await reloadRecovered(host) // T234: wait for the new engine's startup recovery, not a bound on its setup
-    const restored: any = await until(async () => {
+    // T234/T236: the re-presented form is awaited under the reload helper's ceiling.
+    const restored: any = await reloadRecovered(host, async () => {
       const forms: any[] = await (host.client.session.form as any).list({ sessionID })
       return forms.find((f) => JSON.stringify(f).includes(decision.decisionId))
-    }, 10000)
+    })
     expect(restored.id).not.toBe(form.id)
     const field = restored.fields.find((f: any) => f.options?.some((o: any) => o.label === "Approve C4 (triggers verify)"))
     const choice = field.options.find((o: any) => o.label === "Approve C4 (triggers verify)")
