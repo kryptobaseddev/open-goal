@@ -67,6 +67,17 @@ export type TickDeps = {
   now?: number
   /** Milliseconds, for time actually spent (T212). `now` is the ledger clock and may be fixed in tests. */
   clock?: () => number
+  /**
+   * T212: the instant, in `clock`'s ms, the dispatcher kills this tick. Defaults
+   * to the rule's duration from this tick's entry; the CLI passes
+   * `tickDeadlineAt`, the process's true deadline.
+   */
+  deadlineAt?: number
+  /**
+   * T212: the last n ledger events of a goal, oldest first. Only a store that
+   * can show them lets the tick recover a run left verifying (see below).
+   */
+  recentEvents?: (slug: string, n: number) => Array<{ type: string; [key: string]: unknown }>
   /** The declared harness. Defaults to the tick adapter for the real environment. */
   harness?: HarnessAdapter
 }
@@ -132,6 +143,25 @@ export function tickDeadlineMs(env: Record<string, string | undefined> = process
   return Math.min(Number(env.CLEO_GOAL_TICK_TIMEOUT_MS) || TICK_DEFAULT_DEADLINE_MS, TICK_MAX_DEADLINE_MS)
 }
 
+/** T212: the dispatcher states the instant it will kill this tick, in epoch ms, when it can. */
+export const TICK_DEADLINE_AT = "CLEO_GOAL_TICK_DEADLINE_MS"
+
+/**
+ * T212: the instant the dispatcher kills this tick at, in epoch ms. When the
+ * dispatcher states it (TICK_DEADLINE_AT) that is the answer, even if it has
+ * already passed: the tick then reports a spent budget instead of being cut off
+ * mid-verdict. Otherwise it is the process's own start plus the rule's
+ * duration, because loading the module and reading the Stop payload from stdin
+ * run on the dispatcher's clock too. A tick that started its clock on entry had
+ * already spent some of its budget.
+ * @param env - The dispatcher's environment.
+ * @param origin - The process's start, in epoch ms.
+ */
+export function tickDeadlineAt(env: Record<string, string | undefined> = process.env, origin = performance.timeOrigin): number {
+  const stated = env[TICK_DEADLINE_AT] ? Number(env[TICK_DEADLINE_AT]) : NaN
+  return Number.isFinite(stated) ? stated : origin + tickDeadlineMs(env)
+}
+
 /** T212: what a verification may spend. `remainingMs` is read just before each host check. */
 export type TickBudget = {
   /** The dispatcher's deadline for this tick, in ms. */
@@ -140,11 +170,11 @@ export type TickBudget = {
   remainingMs(): number
 }
 
-/** The budget for a tick that started at `startedAt`, by `clock`. */
-export function tickBudget(startedAt: number, clock: () => number, deadlineMs: number): TickBudget {
+/** T212: the budget of a tick the dispatcher kills at `deadlineAt` (epoch ms), by `clock`. */
+export function tickBudget(deadlineAt: number, clock: () => number, deadlineMs: number): TickBudget {
   return {
     deadlineMs,
-    remainingMs: () => Math.max(0, deadlineMs - TICK_WRITE_MARGIN_MS - (clock() - startedAt)),
+    remainingMs: () => Math.max(0, deadlineAt - TICK_WRITE_MARGIN_MS - clock()),
   }
 }
 
@@ -186,7 +216,9 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   const log: string[] = []
   const now = deps.now ?? Date.now()
   const clock = deps.clock ?? (() => Date.now())
-  const startedAt = clock()
+  // T212: the dispatcher's deadline for this tick. Every host check is bounded by it.
+  const deadlineMs = tickDeadlineMs(deps.env)
+  const deadlineAt = deps.deadlineAt ?? clock() + deadlineMs
   const limits = deps.limits ?? TICK_LIMITS
   // The one seam: the tick is the CLEO Stop-dispatch adapter, and its identity is
   // whatever the dispatcher declared. It is read once, before any decision, so a
@@ -253,11 +285,15 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
 
   // T212: a run still `verifying` is one an earlier tick left behind. It wrote
   // the status and then died before it could write a verdict, which is what the
-  // dispatcher's kill at the deadline does. Only a tick-produced run qualifies
-  // (an OpenCode run verifies for as long as it needs), and only once no tick
-  // could still be verifying. The claim was consumed, so the run goes back to
-  // `running` with a verdict that says what happened, and the agent claims again.
-  if (live.status === "verifying" && live.harness && live.harness.name !== "opencode" && now - (live.updatedAt ?? 0) > TICK_STALE_VERIFY_MS) {
+  // dispatcher's kill at the deadline does. Only a verification a TICK started
+  // qualifies: the run's last `verify-start` was written by a tick. An owner's
+  // Verify in the OpenCode server, for a run another harness produced, verifies
+  // for as long as it needs and is left alone, whatever the run's producer and
+  // the run's own files say. And only once no tick could still be verifying.
+  // The claim was consumed, so the run goes back to `running` with a verdict
+  // that says what happened, and the agent claims again.
+  const lastVerifyStart = deps.recentEvents?.(live.slug, 500).findLast((e) => e.type === "verify-start")
+  if (live.status === "verifying" && lastVerifyStart?.by === "tick" && now - (live.updatedAt ?? 0) > TICK_STALE_VERIFY_MS) {
     const since = live.updatedAt ?? 0
     setStatus(live, "running", "verification interrupted")
     live.verdict = {
@@ -336,9 +372,10 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       }
       live.claim = undefined
       setStatus(live, "verifying", "tick verification")
-      if (!write(live, [{ type: "verify-start", source: "claim", turn: live.turn }])) return { stdout: HOLD, log, harness }
+      // T212: `by: "tick"` is what lets a later tick tell its own dead verification from one still running elsewhere.
+      if (!write(live, [{ type: "verify-start", source: "claim", turn: live.turn, by: "tick" }])) return { stdout: HOLD, log, harness }
       // T212: the checks get only the time this tick has left, so a slow one fails by name instead of being cut off with the tick.
-      const outcome = await deps.verify(live, contract, read.text, tickBudget(startedAt, clock, tickDeadlineMs(deps.env)))
+      const outcome = await deps.verify(live, contract, read.text, tickBudget(deadlineAt, clock, deadlineMs))
       const demoted = new Set((outcome.demotions ?? []).map((d) => d.criterion))
       for (const r of outcome.results) {
         const prev = live.criteria[r.id]

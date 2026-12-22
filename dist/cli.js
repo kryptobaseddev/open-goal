@@ -9659,10 +9659,15 @@ var TICK_STALE_VERIFY_MS = TICK_MAX_DEADLINE_MS * 2;
 function tickDeadlineMs(env = process.env) {
   return Math.min(Number(env.CLEO_GOAL_TICK_TIMEOUT_MS) || TICK_DEFAULT_DEADLINE_MS, TICK_MAX_DEADLINE_MS);
 }
-function tickBudget(startedAt, clock, deadlineMs) {
+var TICK_DEADLINE_AT = "CLEO_GOAL_TICK_DEADLINE_MS";
+function tickDeadlineAt(env = process.env, origin = performance.timeOrigin) {
+  const stated = env[TICK_DEADLINE_AT] ? Number(env[TICK_DEADLINE_AT]) : NaN;
+  return Number.isFinite(stated) ? stated : origin + tickDeadlineMs(env);
+}
+function tickBudget(deadlineAt, clock, deadlineMs) {
   return {
     deadlineMs,
-    remainingMs: () => Math.max(0, deadlineMs - TICK_WRITE_MARGIN_MS - (clock() - startedAt))
+    remainingMs: () => Math.max(0, deadlineAt - TICK_WRITE_MARGIN_MS - clock())
   };
 }
 var HOLD = JSON.stringify({ final: false });
@@ -9697,7 +9702,8 @@ async function tick(deps) {
   const log = [];
   const now = deps.now ?? Date.now();
   const clock = deps.clock ?? (() => Date.now());
-  const startedAt = clock();
+  const deadlineMs = tickDeadlineMs(deps.env);
+  const deadlineAt = deps.deadlineAt ?? clock() + deadlineMs;
   const limits = deps.limits ?? TICK_LIMITS;
   const adapter = deps.harness ?? tickAdapter(deps.env ?? process.env);
   const identity = adapter.identity();
@@ -9751,7 +9757,8 @@ async function tick(deps) {
     return { stdout: HOLD, log, harness };
   }
   const contract = read.contract;
-  if (live.status === "verifying" && live.harness && live.harness.name !== "opencode" && now - (live.updatedAt ?? 0) > TICK_STALE_VERIFY_MS) {
+  const lastVerifyStart = deps.recentEvents?.(live.slug, 500).findLast((e) => e.type === "verify-start");
+  if (live.status === "verifying" && lastVerifyStart?.by === "tick" && now - (live.updatedAt ?? 0) > TICK_STALE_VERIFY_MS) {
     const since = live.updatedAt ?? 0;
     setStatus(live, "running", "verification interrupted");
     live.verdict = {
@@ -9820,9 +9827,9 @@ async function tick(deps) {
       }
       live.claim = undefined;
       setStatus(live, "verifying", "tick verification");
-      if (!write(live, [{ type: "verify-start", source: "claim", turn: live.turn }]))
+      if (!write(live, [{ type: "verify-start", source: "claim", turn: live.turn, by: "tick" }]))
         return { stdout: HOLD, log, harness };
-      const outcome = await deps.verify(live, contract, read.text, tickBudget(startedAt, clock, tickDeadlineMs(deps.env)));
+      const outcome = await deps.verify(live, contract, read.text, tickBudget(deadlineAt, clock, deadlineMs));
       const demoted = new Set((outcome.demotions ?? []).map((d) => d.criterion));
       for (const r of outcome.results) {
         const prev = live.criteria[r.id];
@@ -9885,10 +9892,18 @@ var LIMIT = 64 * 1024;
 var clip = (out) => out.length > LIMIT ? `${out.slice(0, LIMIT / 4)}
 …[truncated ${out.length - LIMIT / 2} chars]…
 ${out.slice(-LIMIT / 4)}` : out;
+function killTree(child) {
+  try {
+    if (child.pid !== undefined)
+      process.kill(-child.pid, "SIGKILL");
+  } catch {
+    child.kill("SIGKILL");
+  }
+}
 async function runShell(command, cwd, timeoutSeconds = 300, extraEnv = {}) {
   const shell = process.env.SHELL && process.env.SHELL.startsWith("/") ? process.env.SHELL : "/bin/sh";
   const started = Date.now();
-  const child = spawn2(shell, ["-lc", command], { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...extraEnv, CI: process.env.CI ?? "1" } });
+  const child = spawn2(shell, ["-lc", command], { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...extraEnv, CI: process.env.CI ?? "1" } });
   let stdout = "";
   let stderr = "";
   child.stdout.setEncoding("utf8").on("data", (chunk) => {
@@ -9902,7 +9917,7 @@ async function runShell(command, cwd, timeoutSeconds = 300, extraEnv = {}) {
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
-    child.kill("SIGKILL");
+    killTree(child);
   }, Math.max(1, timeoutSeconds) * 1000);
   const exit = await new Promise((resolve) => {
     child.on("error", () => resolve(127));
@@ -9913,7 +9928,7 @@ async function runShell(command, cwd, timeoutSeconds = 300, extraEnv = {}) {
 }
 var MIN_COMMAND_MS = 1000;
 function boundedShell(shell, remainingMs, clock = Date.now) {
-  const stopped = (started, detail) => ({ exit: 1, stdout: "", stderr: `stopped: ${detail}`, timedOut: false, ms: Math.max(0, clock() - started) });
+  const stopped = (started, detail) => ({ exit: -1, stdout: "", stderr: `stopped: ${detail}`, timedOut: false, ms: Math.max(0, clock() - started), stopped: detail });
   return async (command, cwd, timeoutSeconds = 300, extraEnv = {}) => {
     const started = clock();
     const left = remainingMs();
@@ -10027,10 +10042,12 @@ ${result.stderr}` : ""))}`, raw: runs };
       const excludes = storeExcludePaths(root).map((rel) => quoted(`:(exclude)${rel}`)).join(" ");
       const cmd = isRepo(root) ? `git grep -n -I -E -e ${quoted(check.pattern)} -- ${paths.map(quoted).join(" ")} ${excludes}` : `grep -rnIE --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=goals -e ${quoted(check.pattern)} ${paths.map(quoted).join(" ")}`;
       const result = await shell(cmd, root, 120);
+      if (result.stopped)
+        return { pass: false, detail: result.stopped };
+      if (result.exit < 0 || result.exit > 1)
+        return { pass: false, detail: `search failed (exit ${result.exit}): ${tail(result.stderr, 3)}` };
       const matches = result.stdout.trim().split(`
 `).filter(Boolean);
-      if (result.exit > 1)
-        return { pass: false, detail: `search failed (exit ${result.exit}): ${tail(result.stderr, 3)}` };
       return { pass: matches.length === 0, detail: matches.length ? `${matches.length} match(es) remain, e.g.
 ${matches.slice(0, 5).join(`
 `)}` : "no matches" };
@@ -10044,6 +10061,8 @@ ${matches.slice(0, 5).join(`
   }
 }
 function failure(check, result) {
+  if (result.stopped)
+    return result.stopped;
   if (result.timedOut)
     return `timed out after ${check.timeout ?? 300}s`;
   const e = check.expect ?? { exit: 0 };
@@ -10534,6 +10553,8 @@ var result = await tick({
   store,
   fingerprint: () => fingerprint(root),
   payload,
+  deadlineAt: tickDeadlineAt(process.env),
+  recentEvents: (slug, n) => store.recent(slug, n),
   readTranscript: (path) => {
     try {
       return readFileSync10(path, "utf8");

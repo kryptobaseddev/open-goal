@@ -82,8 +82,11 @@ export async function runHostCheck(check: Check, root: string, base: string | un
         ? `git grep -n -I -E -e ${quoted(check.pattern)} -- ${paths.map(quoted).join(" ")} ${excludes}`
         : `grep -rnIE --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=goals -e ${quoted(check.pattern)} ${paths.map(quoted).join(" ")}`
       const result = await shell(cmd, root, 120)
+      // T212: a search that was stopped did not search. Its empty output is not
+      // "no matches", and a negative status means no process exited at all.
+      if (result.stopped) return { pass: false, detail: result.stopped }
+      if (result.exit < 0 || result.exit > 1) return { pass: false, detail: `search failed (exit ${result.exit}): ${tail(result.stderr, 3)}` }
       const matches = result.stdout.trim().split("\n").filter(Boolean)
-      if (result.exit > 1) return { pass: false, detail: `search failed (exit ${result.exit}): ${tail(result.stderr, 3)}` }
       return { pass: matches.length === 0, detail: matches.length ? `${matches.length} match(es) remain, e.g.\n${matches.slice(0, 5).join("\n")}` : "no matches" }
     }
     case "diff": {
@@ -96,6 +99,10 @@ export async function runHostCheck(check: Check, root: string, base: string | un
 }
 
 function failure(check: Extract<Check, { kind: "command" }>, result: ShellResult): string | undefined {
+  // T212: a stopped command is not a verdict about the command. Its status and
+  // output are empty by construction and must not be compared with what the
+  // check expects.
+  if (result.stopped) return result.stopped
   if (result.timedOut) return `timed out after ${check.timeout ?? 300}s`
   const e = check.expect ?? { exit: 0 }
   if (e.exit !== undefined && result.exit !== e.exit) return `exit ${result.exit}, expected ${e.exit}`

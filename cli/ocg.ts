@@ -30,7 +30,7 @@ import { goalStatus, statusRollupInput } from "../src/cli/status"
 import { cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
 import { fingerprint } from "../src/util/git"
 import { Store } from "../src/engine/store"
-import { tick } from "../src/engine/tick"
+import { tick, tickDeadlineAt } from "../src/engine/tick"
 import { verifyClaim } from "../src/verify/pipeline"
 import { boundedShell, runShell } from "../src/util/shell"
 import { executeStoreMigration, planStoreMigration } from "../src/engine/store-migration"
@@ -215,6 +215,11 @@ const result = await tick({
   store,
   fingerprint: () => fingerprint(root),
   payload,
+  // T212: the dispatcher's deadline, counted from this process's start, since
+  // loading this module and reading stdin ran on the dispatcher's clock too.
+  deadlineAt: tickDeadlineAt(process.env),
+  // T212: lets the tick tell a verification an earlier tick left dead from one still running elsewhere.
+  recentEvents: (slug, n) => store.recent(slug, n),
   readTranscript: (path: string) => {
     try {
       return readFileSync(path, "utf8")
