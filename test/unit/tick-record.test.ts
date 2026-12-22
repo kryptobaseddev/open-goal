@@ -246,7 +246,8 @@ describe("the recording against an absent or unreadable store (v0.7.0)", () => {
 })
 
 // ── T270: the tick parses only the bytes appended since the run's cursor, and
-// its totals always equal a full parse of the file as it is now.
+// its totals equal a full parse of the file as it is now, except after a
+// same-inode rewrite that keeps both anchored 4 KB windows byte for byte (T274).
 
 describe("incremental transcript reading (T270)", () => {
   const tdir = mkdtempSync(join(tmpdir(), "ocg-transcript-"))
@@ -392,6 +393,24 @@ describe("incremental transcript reading (T270)", () => {
     expect(mined).toEqual((await full(path))!)
     expect(mined).toMatchObject({ toolCalls: 121, ownerMessages: 1, progressCall: false })
     expect(reads.at(-1)!.offset).toBe(0)
+  })
+
+  test("T274: a same-inode truncate rewritten to EXACTLY the offset's length (no new bytes) fails the anchor and is read from the start", async () => {
+    const path = fresh()
+    const tail = `${transcript([userMsg, toolUse("goal_progress")])}\n`
+    writeFileSync(path, `${longPrefix}${tail}`)
+    const s = state()
+    const { reads, read } = spy()
+    expect(await tickOn(s, path, read)).toMatchObject({ toolCalls: 121, ownerMessages: 1, progressCall: true })
+    const { ino, offset } = s.transcript!
+    truncateSync(path, longPrefix.length)
+    appendFileSync(path, tail.replace("goal_progress", "goal_progresx")) // same length, same first 4 KB
+    expect(fs.statSync(path).ino).toBe(ino)
+    expect(readFileSync(path).length).toBe(offset)
+    const mined = await tickOn(s, path, read)
+    expect(mined).toEqual((await full(path))!)
+    expect(mined).toMatchObject({ toolCalls: 121, ownerMessages: 1, progressCall: false })
+    expect(reads.map((r) => r.offset).slice(-2)).toEqual([offset, 0]) // the empty read from the offset, then the full one
   })
 
   test("a SHORT read (the file shrank after its size was taken) falls back to a full read", async () => {

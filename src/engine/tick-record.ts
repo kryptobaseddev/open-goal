@@ -139,7 +139,8 @@ function usableCursor(cursor: TranscriptCursor | undefined, path: string): Trans
  * The file is read again from the start when it is another inode, is shorter
  * than the offset, shrank during the read, or no longer matches the cursor's
  * content anchor (its first 4 KB and the 4 KB before the offset), as after a
- * copytruncate rotation or a truncate that grew back past the offset. A cursor
+ * copytruncate rotation or a truncate that grew back past the offset or to
+ * exactly the offset's length (T274). A cursor
  * without its totals or its anchor (an older run) gets one full read that
  * writes them. Not detected: a same-inode rewrite that keeps both anchored
  * windows byte for byte and changes only bytes between them. The cursor stops

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixes
+
+- **`ocg start` and `status --json <slug>` refuse a run.json that is not a run (T275).** A run.json missing a field `open-goal.status/v1` reports (`runId`, `lock`, `status`, `turn`, `updatedAt`), such as `{"version":1}`, is `E_STATE_CORRUPT` under `status --json <slug>`, and `cleo-goal start` (with or without `--json`) refuses any corrupt run.json with `E_STATE_CORRUPT` instead of starting over it. A ledger line that is JSON `null` (or any non-object) is skipped like a torn line.
+- **The transcript cursor's same-inode rewrite coverage is pinned (T274).** A truncate rewritten to exactly the old length, so the offset lands on the new end, fails the content anchor and is read from the start (test). The one limit stays as stated under T270: a rewrite that keeps both anchored 4 KB windows byte for byte.
+
 ## 0.13.3 — 2026-12-22
 
 Agent-first CLEO integration and a faster tick: `ocg start --json` and `status --json` for `cleo goal start`, start provenance (CLEO D001), an engine-witnessed lineage with receipt-backed human approvals, CLEO core 2026.12.18 parity with lock-skew safety, an incremental transcript read, parallel worktree git, no core load on the hot path (D002), and a smaller bin.
