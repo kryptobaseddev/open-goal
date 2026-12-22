@@ -28,7 +28,7 @@
 // (ADR-097 O1). The tool write guard denies OpenCode's tools this path
 // (src/engine/write-guard.ts).
 import { basename, dirname, join, resolve } from "node:path"
-import { closeSync, linkSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
+import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { opencodeDataDir } from "./attribution-store"
@@ -70,33 +70,55 @@ function alive(pid: number): boolean {
   }
 }
 
-/** T263: break a lock left by a writer that is gone. The lock is judged by what it names; it is
- *  then moved to a name of this breaker's own, which only one breaker can do. If what was moved is
- *  not the lock that was judged (a live writer took the name in between), it is put back, unless
- *  the name was taken again: that writer then finds it lost the lock before it publishes. */
-export function breakStale(path: string, judged: () => void = () => {}): void {
-  let raw: string
-  let age: number
+/** Create `path` exclusively (O_EXCL), naming this process as its owner with `token`. False when it exists. */
+function claim(path: string, token: string): boolean {
+  const fd = openSync(path, "wx", 0o600)
   try {
-    raw = readFileSync(path, "utf8")
-    age = Date.now() - statSync(path).mtimeMs
-  } catch {
-    return // released in between
+    writeSync(fd, JSON.stringify({ pid: process.pid, startedAt: Date.now(), token }))
+  } finally {
+    closeSync(fd)
   }
+  return true
+}
+
+/** Whether a lock file (as read: `raw`) was left by an owner that is gone: the process it names is
+ *  not alive, or it names none and is older than LINEAGE_LOCK_STALE_MS. A live owner's never is. */
+function left(raw: string, path: string): boolean {
   const owner = ownerOf(raw)
   // This process never holds a lock between calls, so its own pid names one left behind.
-  if (owner ? owner.pid !== process.pid && alive(owner.pid) : age <= LINEAGE_LOCK_STALE_MS) return
-  judged() // a test's seam: the lock judged stale is replaced before the break
-  const aside = `${path}.broken-${process.pid}-${randomUUID()}`
+  if (owner) return owner.pid === process.pid || !alive(owner.pid)
   try {
-    renameSync(path, aside)
+    return Date.now() - statSync(path).mtimeMs > LINEAGE_LOCK_STALE_MS
   } catch {
-    return // another breaker won
+    return false
+  }
+}
+
+/** T263: break a lock left by a writer that is gone. A breaker first claims `<lock>.break`, so
+ *  one at a time judges the lock and removes it, and checks the break is still its own just before
+ *  it removes the lock: a lock is replaced only once it is gone, and only a breaker removes one,
+ *  so what was judged is what is removed. A break whose breaker is gone is cleared the same way. */
+export function breakStale(path: string): void {
+  const guard = `${path}.break`
+  const token = randomUUID()
+  try {
+    claim(guard, token)
+  } catch (error) {
+    if ((error as { code?: string }).code === "EEXIST") try { if (left(readFileSync(guard, "utf8"), guard)) unlinkSync(guard) } catch {}
+    return
   }
   try {
-    if (readFileSync(aside, "utf8") !== raw) linkSync(aside, path)
-  } catch {}
-  try { unlinkSync(aside) } catch {}
+    let raw: string
+    try {
+      raw = readFileSync(path, "utf8")
+    } catch {
+      return // released in between
+    }
+    if (!left(raw, path) || lockOwner(guard)?.token !== token) return
+    try { unlinkSync(path) } catch {}
+  } finally {
+    if (lockOwner(guard)?.token === token) try { unlinkSync(guard) } catch {}
+  }
 }
 
 /** Wait, synchronously: the store's callers are synchronous. */
@@ -349,8 +371,7 @@ export class LineageStore {
    *  generation and drop the other's entry. The lock is created exclusively (O_EXCL) and names its
    *  owner: pid, start time and a token of its own. A lock whose owner is a live process is never
    *  broken; one whose owner is gone (or that names none and is older than LINEAGE_LOCK_STALE_MS) is
-   *  broken by renaming it to a name of the breaker's own, which only one breaker can do, and put
-   *  back if what was moved was not the lock judged stale. Resolves `owns` (whether the lock is still
+   *  broken by one breaker at a time (breakStale). Resolves `owns` (whether the lock is still
    *  this writer's) and `release` (removes it only while it is), or undefined when it cannot be
    *  taken (an unwritable directory, or a live owner that holds it past the wait). */
   private lock(): { owns: () => boolean; release: () => void } | undefined {
@@ -365,12 +386,7 @@ export class LineageStore {
     const owns = () => lockOwner(path)?.token === token
     while (Date.now() < deadline) {
       try {
-        const fd = openSync(path, "wx", 0o600)
-        try {
-          writeSync(fd, JSON.stringify({ pid: process.pid, startedAt: Date.now(), token }))
-        } finally {
-          closeSync(fd)
-        }
+        claim(path, token)
         return { owns, release: () => { if (owns()) try { unlinkSync(path) } catch {} } }
       } catch (error) {
         if ((error as { code?: string }).code !== "EEXIST") return undefined

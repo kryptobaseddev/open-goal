@@ -229,16 +229,27 @@ process.stdout.write(JSON.stringify({ kept, overlap }))
     }
   }, 120000)
 
-  test("T263 (review round 2): a breaker that judged a lock stale never removes the live lock that took its place", () => {
+  test("T263 (review round 2): breakers take turns: while a live breaker holds the break, no other removes the lock; a break left by a dead breaker is cleared", () => {
     const file = join(temp("ocgoal-lineage-break-"), "goal-lineage.json")
+    const lock = `${file}.lock`
     deadLock(file)
-    const live = JSON.stringify({ pid: process.ppid, startedAt: Date.now(), token: "live" }) // a writer that is alive
-    // between the judgement and the break, the stale lock was broken by another and a live writer took the name
-    breakStale(`${file}.lock`, () => writeFileSync(`${file}.lock`, live))
-    expect(readFileSync(`${file}.lock`, "utf8")).toBe(live)
-    breakStale(`${file}.lock`) // judged now: its owner is alive, so it is never broken
-    expect(readFileSync(`${file}.lock`, "utf8")).toBe(live)
-    expect(readdirSync(dirname(file)).filter((name) => name.includes(".broken-"))).toEqual([])
+    const old = (Date.now() - 2 * LINEAGE_LOCK_STALE_MS) / 1000
+    writeFileSync(`${lock}.break`, JSON.stringify({ pid: process.ppid, startedAt: 1, token: "breaker" })) // a live breaker is judging it now, however long it takes
+    utimesSync(`${lock}.break`, old, old)
+    breakStale(lock)
+    breakStale(lock)
+    expect(existsSync(lock)).toBe(true)
+    expect(existsSync(`${lock}.break`)).toBe(true)
+    writeFileSync(`${lock}.break`, JSON.stringify({ pid: Bun.spawnSync(["true"]).pid, startedAt: 1, token: "breaker" })) // that breaker died
+    breakStale(lock) // clears the dead break
+    breakStale(lock) // and breaks the dead lock
+    expect(existsSync(lock)).toBe(false)
+    expect(existsSync(`${lock}.break`)).toBe(false)
+    // a live owner's lock is never broken, however old
+    writeFileSync(lock, JSON.stringify({ pid: process.ppid, startedAt: 1, token: "live" }))
+    utimesSync(lock, old, old)
+    breakStale(lock)
+    expect(existsSync(lock)).toBe(true)
   })
 
   test("T263 (review round 2): a live writer paused past the stale timeout keeps its lock; the other waits, and both entries are kept", async () => {
@@ -258,7 +269,7 @@ process.stdout.write(JSON.stringify({ kept, overlap }))
     deadLock(named)
     expect(new LineageStore(named, () => {}).witness("/p", seen())).toBe(true)
     expect(existsSync(`${named}.lock`)).toBe(false)
-    expect(readdirSync(dir).filter((name) => name.includes(".broken-"))).toEqual([])
+    expect(readdirSync(dir).filter((name) => name.endsWith(".break"))).toEqual([])
     const file = join(dir, "goal-lineage.json")
     writeFileSync(`${file}.lock`, "")
     const old = (Date.now() - 2 * LINEAGE_LOCK_STALE_MS) / 1000
