@@ -2,7 +2,23 @@
 
 ## Unreleased
 
-- **A start records who made it (T277, CLEO decision D001).** `cleo-goal start` takes optional `--actor <id>`, `--on-behalf-of <id>`, `--delegation <ref>` and `--source <text>`, in any order; a value that is missing, repeated or not a single line of at most 200 characters is `E_USAGE`. They are recorded verbatim as `provenance` on the run and its `start` ledger line, echoed in the `--json` success line, and shown by `status --json <slug>` as an additive, optional `provenance` object in `open-goal.status/v1`. A start without them is unchanged. The Stop dispatcher's adapter admission kind `owner-only` is renamed `cleo-start`, with the same behaviour.
+## 0.13.3 — 2026-12-22
+
+Agent-first CLEO integration and a faster tick: `ocg start --json` and `status --json` for `cleo goal start`, start provenance (CLEO D001), an engine-witnessed lineage with receipt-backed human approvals, CLEO core 2026.12.18 parity with lock-skew safety, an incremental transcript read, parallel worktree git, no core load on the hot path (D002), and a smaller bin.
+
+- **Owner acts are one-click native forms, and the contract can delegate rebase and bless (T197, T216).** A protected change that is only committed history gets a native `protected-change` review form naming each path and commit. A new `autonomy.delegate` contract field lets a session outside the goal's lineage (a lead) run a delegated rebase or bless, but only when every protected-path commit merged on the default branch through a PR carrying a cleo review verdict from outside the lineage; GitHub is the proof. Every typed and RPC path is kept.
+
+- **A host check cannot outlive the goal tick's deadline (T212).** A claim verification whose checks run past CLEO's Stop-dispatcher deadline (`CLEO_GOAL_TICK_TIMEOUT_MS`) is stopped inside the budget and reported as unfinished, never read as a pass, and `run.json` no longer stays `verifying`. The whole process tree is frozen, then killed.
+
+- **`CLEO_HOOK_PROVIDER=kimi` maps to the kimi harness (T251).**
+
+- **Provider path redaction and the contract import scan are hardened (T245).** `summarize()` redacts UNC paths, paths with spaces, and env values; the import scan covers all shipped TS, `createRequire`, `require` aliases and symlinked directories.
+
+- **Restart recovery settles before an engine reports recovered (T236, T250).** `engine.recovered` flips only after restart resumes settle, and `resume-recovery-error` is journalled.
+
+- **Start provenance fills itself from the CLEO environment (T281).** `provenance.actor` falls back to `CLEO_SESSION_ID` and `provenance.agent` records `--agent` or `CLEO_AGENT_ID`. An empty value counts as absent, and `--flag=value` works for `--session`, `--actor`, `--agent`, `--on-behalf-of`, `--delegation` and `--source`.
+
+- **A start records who made it (T277, CLEO decision D001).** `cleo-goal start` takes optional `--actor <id>`, `--on-behalf-of <id>`, `--delegation <ref>` and `--source <text>`, in any order; a value that is missing, repeated or not a single line of at most 200 characters is `E_USAGE`. They are recorded verbatim as `provenance` on the run and its `start` ledger line, echoed in the `--json` success line, and shown by `status --json <slug>` as an additive, optional `provenance` object in `open-goal.status/v1`. A start without the flags records only what the CLEO environment supplies (T281). The Stop dispatcher's adapter admission kind `owner-only` is renamed `cleo-start`, with the same behaviour.
 
 - **The tick and `status` use the bundled contract and never import `@cleocode/core` (T272, owner decision D002).** The Stop-hook tick (`cleo-goal tick`) and `cleo-goal status`, `--json` and a slug included, are hot paths: they skip the optional core load, so a cold tick or status with core installed is about 60 ms faster (median of 10 on macOS: tick 204 to 143 ms, status 208 to 144 ms). `start`, `goal_status`, amendments and the in-process engine still prefer `@cleocode/core/goal` when it is installed.
 
