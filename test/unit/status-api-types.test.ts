@@ -21,7 +21,13 @@ export const pins: [
   Equal<InstanceType<typeof Api.GoalStateError>, InstanceType<typeof Src.GoalStateError>>,
   Equal<typeof Api.GOAL_STATE_SCHEMA, typeof Src.GOAL_STATE_SCHEMA>,
   Equal<typeof Api.STATUS_SCHEMA_VERSION, typeof Src.STATUS_SCHEMA_VERSION>,
-] = [true, true, true, true, true, true, true, true, true]
+  Equal<Api.CleoReader, Src.CleoReader>,
+  Equal<Api.CleoTaskRecord, Src.CleoTaskRecord>,
+  Equal<Api.CleoEvidenceAtom, Src.CleoEvidenceAtom>,
+  Equal<Api.CleoSagaMember, Src.CleoSagaMember>,
+  Equal<Api.CleoSagaCounts, Src.CleoSagaCounts>,
+  Equal<Api.CleoRollup, Src.CleoRollup>,
+] = [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]
 
 const ROOT = join(import.meta.dir, "..", "..")
 const scratch = mkdtempSync(join(tmpdir(), "ocgoal-status-types-"))

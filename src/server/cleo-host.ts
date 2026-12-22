@@ -8,7 +8,7 @@ import { join, relative } from "node:path"
 import type { CleoTaskLink, Contract } from "../contract/types"
 import { CLEO_INSTALL_COMMAND, type Runner } from "../engine/cleo-link"
 import { acsByGateFromProves, junitToVitestJson, runBridge, sha256Hex, type BridgeReport, type CleoRun, type TaskOutcome } from "../engine/cleo-bridge"
-import { readRollup, type CleoRollup } from "../engine/cleo-rollup"
+import { cleoReader, readRollup, type CleoRollup } from "../engine/cleo-rollup"
 import type { RunState } from "../engine/state"
 import { runShell } from "../util/shell"
 import { why } from "../util/why"
@@ -105,7 +105,7 @@ export async function cleoRollupFor(contract: Contract | undefined, state: RunSt
     proves: c.proves ?? [],
   }))
   try {
-    return await readRollup(targets, (argv) => cleoRun(argv), goal)
+    return await readRollup(targets, cleoReader((argv) => cleoRun(argv)), goal)
   } catch {
     return undefined
   }

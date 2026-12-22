@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { cleoRollupReport, cleoRollupSummary, proofTotals, readRollup, taskProof, type CleoRollupTargets } from "../../src/engine/cleo-rollup"
+import { cleoReader, cleoRollupReport, cleoRollupSummary, proofTotals, readRollup, taskProof, type CleoReader, type CleoRollupTargets } from "../../src/engine/cleo-rollup"
 import type { CleoRun } from "../../src/engine/cleo-bridge"
 import { goalStatus, statusRollupInput } from "../../src/cli/status"
 import { parseContract } from "../../src/contract/parse"
@@ -67,7 +67,7 @@ const TARGETS: CleoRollupTargets = { saga: "T900", epics: ["T910"], tasks: ["T91
 describe("the read-only CLEO evidence rollup (T171 C3)", () => {
   test("proven vs unproven is derived from evidence, not from status or a note", async () => {
     const { run } = fakeCli()
-    const rollup = await readRollup(TARGETS, run, [
+    const rollup = await readRollup(TARGETS, cleoReader(run), [
       { id: "C1", statement: "the rollup exists", status: "pass", essential: true, proves: ["T911#AC1"] },
     ])
     expect(rollup.unread).toEqual([])
@@ -86,7 +86,7 @@ describe("the read-only CLEO evidence rollup (T171 C3)", () => {
 
   test("the report and the compact status summary name proof, open ACs and the criterion map", async () => {
     const { run } = fakeCli()
-    const rollup = await readRollup(TARGETS, run, [{ id: "C1", statement: "the rollup exists", status: "pass", essential: true, proves: ["T911#AC1"] }])
+    const rollup = await readRollup(TARGETS, cleoReader(run), [{ id: "C1", statement: "the rollup exists", status: "pass", essential: true, proves: ["T911#AC1"] }])
     const report = cleoRollupReport(rollup)
     expect(report).toContain("read-only")
     expect(report).toContain("saga T900 Evidence saga (pending)")
@@ -108,13 +108,41 @@ describe("the read-only CLEO evidence rollup (T171 C3)", () => {
       "saga members T900": { stdout: JSON.stringify({ success: false, error: { message: "saga T900 has no members" } }), exit: 1 },
       "saga rollup T900": { stdout: JSON.stringify({ success: false, error: { message: "saga T900 not found" } }), exit: 1 },
     })
-    const rollup = await readRollup({ saga: "T900", epics: [], tasks: [] }, run)
+    const rollup = await readRollup({ saga: "T900", epics: [], tasks: [] }, cleoReader(run))
     expect(rollup.epics).toEqual([])
     expect(rollup.saga).toMatchObject({ id: "T900", proof: { tasks: 0, proven: 0, unproven: 0 } })
     expect(rollup.saga?.cleo).toBeUndefined()
     expect(rollup.unread.join("\n")).toContain("saga T900 has no members")
     expect(rollup.unread.join("\n")).toContain("saga T900 not found")
     expect(cleoRollupSummary(rollup)).toContain("2 CLEO read(s) unavailable")
+  })
+
+  test("T292: a typed reader that throws or answers nothing is listed in unread, and its node is absent", async () => {
+    const reader: CleoReader = {
+      task: (id) => (id === "T910" ? { id, title: "Rollup epic", status: "pending" } : undefined),
+      children: () => {
+        throw new Error("store is locked")
+      },
+      sagaMembers: async () => [{ epicId: "T910" }],
+      rollup: async () => undefined,
+    }
+    const rollup = await readRollup({ saga: "T900", epics: [], tasks: ["T920"] }, reader)
+    expect(rollup.unread).toEqual(["cleo rollup(T900) returned nothing", "cleo task(T900) returned nothing", "cleo children(T910) failed: store is locked", "cleo task(T920) returned nothing"])
+    expect(rollup.saga).toMatchObject({ id: "T900", epics: [{ id: "T910", title: "Rollup epic", tasks: [] }] })
+    expect(rollup.saga?.cleo).toBeUndefined()
+    expect(rollup.tasks).toEqual([])
+
+    // with the optional batch, loose tasks are one tasks() read, never task() each
+    const batched = await readRollup({ epics: [], tasks: ["T920", "T921"] }, {
+      ...reader,
+      task: () => {
+        throw new Error("task() must not be called for loose tasks when tasks() exists")
+      },
+      tasks: () => {
+        throw new Error("store is locked")
+      },
+    })
+    expect(batched.unread).toEqual(["cleo tasks(T920, T921) failed: store is locked"])
   })
 
   test("a done status with no satisfies atom is closed but NOT proven at AC level", () => {
