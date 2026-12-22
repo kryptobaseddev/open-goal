@@ -192,9 +192,11 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
     const args = w.slice(1)
     if (!name) return
     if (name === "cd" || name === "pushd" || name === "popd") {
-      // After "--" the next word is the directory, dash or not (round 12).
+      // After "--" the next word is the directory, dash or not (round 12); a "--"
+      // after the directory (cd slink --) does not unset it (T260).
       const end = args.indexOf("--")
-      const dir = end >= 0 ? args[end + 1] : args.find((a) => !a.startsWith("-"))
+      const first = args.findIndex((a) => !a.startsWith("-"))
+      const dir = end >= 0 && (first < 0 || end < first) ? args[end + 1] : first >= 0 ? args[first] : undefined
       if (dir !== undefined) add(dir, false)
       const expanded = dir === undefined ? env.HOME : expandStatic(dir, env, trustEnv)
       base = expanded !== undefined && base ? resolve(base, expanded) : expanded !== undefined && isAbsolute(expanded) ? expanded : undefined
