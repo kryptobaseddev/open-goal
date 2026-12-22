@@ -5,7 +5,7 @@
 import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { dirname, join } from "node:path"
 import type { ParseResult } from "../contract/parse"
-import { checkLockSettled, parseContract } from "../contract/provider"
+import { checkLockSettled, contractProvider, parseContract } from "../contract/provider"
 import type { RunState, RunWriter } from "./state"
 import { type Lineage, withLineage } from "./lineage-store"
 import type { AmendmentRequest } from "./amendments"
@@ -318,7 +318,7 @@ export class Store {
       ...request.diff, contract: request.nextText,
     })
     if (!this.recent(request.slug, 1000).some((e) => e.type === "amended" && e.decisionId === request.id))
-      this.ledger(request.slug, { type: "amended", decisionId: request.id, generation, oldLock: request.lock, newLock: request.nextLock, summary: request.diff.summary, by: request.appliedBy ?? "owner", ...(request.policyClasses ? { policyClasses: request.policyClasses } : {}), ...(request.recovery ? { recovery: true } : {}) })
+      this.ledger(request.slug, { type: "amended", decisionId: request.id, generation, oldLock: request.lock, newLock: request.nextLock, summary: request.diff.summary, contractProvider: contractProvider(), by: request.appliedBy ?? "owner", ...(request.policyClasses ? { policyClasses: request.policyClasses } : {}), ...(request.recovery ? { recovery: true } : {}) })
     return result
   }
 

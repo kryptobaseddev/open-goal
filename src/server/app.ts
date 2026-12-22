@@ -6,7 +6,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { Plugin } from "@opencode/plugin"
-import { contractProviderStatus, formatIssues, loadContractProvider, renderSystemBlock, renderTailNote, triggerText } from "../contract/provider"
+import { contractProvider, contractProviderStatus, formatIssues, loadContractProvider, renderSystemBlock, renderTailNote, triggerText } from "../contract/provider"
 import type { TailKind } from "../contract/render"
 import type { Contract } from "../contract/types"
 import { isHostCheck } from "../contract/types"
@@ -34,7 +34,7 @@ import { interviewPlan, kickoffTriage, triageRefusal, type InterviewDeps } from 
 import { goalHelp } from "./help"
 import { buildGoalView, listText, statusText, targetOf, timelineOf } from "./view"
 import { adopt, mirrorDisk, runOf, stateFor, type RunReads } from "../engine/run-reads"
-import { divergenceOf, divergenceRefusal, loadContract, lockedContract, startProviderOf, type ContractCache, type LoadedContract } from "../engine/locked-contract"
+import { divergenceOf, divergenceRefusal, loadContract, lockedContract, lockProviderOf, type ContractCache, type LoadedContract } from "../engine/locked-contract"
 import { recoverRuns, type RecoveryHost } from "../engine/run-recovery"
 import { staleDecision } from "../engine/stale-decisions"
 import { cleoFacts, cleoHealth, cleoHealthReport, cleoLinkEvent, CLEO_INIT_COMMAND, CLEO_INSTALL_COMMAND } from "../engine/cleo-link"
@@ -1467,7 +1467,7 @@ export class GoalApp {
     this.store.writeContractSnapshot(state.slug, state.runId, nextLock, read.text)
     // the in-memory contract cache must serve the amended contract from the next request on
     this.loaded.set(state.slug, { contract: next, lock: nextLock, text: read.text })
-    this.persist(state, { announce: [{ type: "amended", turn: state.turn, generation, oldLock, newLock: nextLock, summary }] })
+    this.persist(state, { announce: [{ type: "amended", turn: state.turn, generation, oldLock, newLock: nextLock, summary, contractProvider: contractProvider() }] })
     this.emitUpdate(state)
     this.amendmentFlow.invalidateOldDecision(state)
     this.noticeM(state.sessionID, M.amended(generation, summary))
@@ -1881,7 +1881,7 @@ export class GoalApp {
       guarded: hasWriteGuard(this.adapter.identity()),
       // T214: and only an approval this process saw the owner give.
       receipts: (criterion) => this.ownerReceipts.get(this.receiptKey(state))?.get(criterion),
-      startProvider: () => startProviderOf(this.store, state),
+      lockProvider: () => lockProviderOf(this.store, state),
       shell: (command, cwd, timeout) => runShell(command, cwd, timeout, { OCGOAL_CHECK_CONTEXT: checkContext }),
       // The seam declares whether an independent verifier child can run here. A
       // harness without one never reaches this line with a verifier criterion:

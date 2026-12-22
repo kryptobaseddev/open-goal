@@ -81,10 +81,16 @@ function reproduces(store: ContractStoreReader, state: RunState, text: string): 
   return check.ok
 }
 
-/** T279: the contract provider the start ledger event names for this run (T276), if any. */
-export function startProviderOf(store: Pick<Store, "recent">, state: Pick<RunState, "slug" | "runId">): string | undefined {
-  const start = store.recent(state.slug, 5000).findLast((e) => e.type === "start" && e.runId === state.runId)
-  return typeof start?.contractProvider === "string" ? start.contractProvider : undefined
+/** T279/T283: the contract provider that wrote the run's current lock: the
+ *  amendment of this run that wrote it when that commit recorded its provider,
+ *  else the one the start ledger event names (T276), if any. */
+export function lockProviderOf(store: Pick<Store, "recent">, state: Pick<RunState, "slug" | "runId" | "lock">): string | undefined {
+  const ledger = store.recent(state.slug, 5000)
+  const at = ledger.findLastIndex((e) => e.type === "start" && e.runId === state.runId)
+  if (at < 0) return undefined
+  const amended = ledger.slice(at + 1).findLast((e) => e.type === "amended" && e.newLock === state.lock)?.contractProvider
+  const provider = typeof amended === "string" ? amended : ledger[at]!.contractProvider
+  return typeof provider === "string" ? provider : undefined
 }
 
 /** The exact supported recovery call for a divergent generation. */
