@@ -16,8 +16,9 @@
 // it did not observe. Everything is written through OCG's own store afterwards,
 // so records, ledger and schema stay identical to the adapter's.
 
+import { closeSync, fstatSync, openSync, readSync } from "node:fs"
 import type { Contract } from "../contract/types"
-import type { RunState } from "./state"
+import type { RunState, TranscriptCursor } from "./state"
 
 /** What a Stop-time observer can see, injected so the recorder is testable. */
 export type RecordInputs = {
@@ -27,7 +28,93 @@ export type RecordInputs = {
   payload?: string
   /** Read a transcript the payload points at. Absent/unreadable is fine. */
   readTranscript?: (path: string) => string | undefined
+  /**
+   * T270: read a transcript's bytes from `offset` to its end, with its size and
+   * inode. Preferred over `readTranscript`: the run keeps a cursor, so a tick
+   * parses only what was appended since the last one.
+   */
+  readTranscriptFrom?: (path: string, offset: number) => TranscriptBytes | undefined
   now?: number
+}
+
+/** T270: a transcript's bytes from an offset to its end, and what the file was when read. */
+export type TranscriptBytes = { bytes: Uint8Array; size: number; ino: number }
+
+/** T270: the bytes of `path` from `offset` to its end; none past the end. Undefined when it cannot be read. */
+export function readTranscriptFrom(path: string, offset: number): TranscriptBytes | undefined {
+  let fd: number | undefined
+  try {
+    fd = openSync(path, "r")
+    const { size, ino } = fstatSync(fd)
+    const bytes = new Uint8Array(Math.max(0, size - offset))
+    let got = 0
+    while (got < bytes.length) {
+      const n = readSync(fd, bytes, got, bytes.length - got, offset + got)
+      if (n === 0) break
+      got += n
+    }
+    return { bytes: bytes.subarray(0, got), size, ino }
+  } catch {
+    return undefined
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
+}
+
+type Totals = Pick<TranscriptCursor, "toolCalls" | "ownerMessages" | "progressCall">
+
+/** Add what the transcript lines in `text` hold to `totals`. */
+function countLines(text: string, totals: Totals): void {
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    let entry: any
+    try {
+      entry = JSON.parse(trimmed)
+    } catch {
+      continue // a transcript line we cannot parse is skipped, not counted
+    }
+    const parts: any[] = Array.isArray(entry?.content) ? entry.content : Array.isArray(entry?.message?.content) ? entry.message.content : []
+    if (String(entry?.type ?? entry?.role ?? entry?.message?.role ?? "") === "user") totals.ownerMessages += 1
+    for (const part of parts) {
+      if (part?.type !== "tool_use" && part?.type !== "tool") continue
+      totals.toolCalls += 1
+      if (PROGRESS_TOOLS.test(String(part?.name ?? ""))) totals.progressCall = true
+    }
+  }
+}
+
+const decoder = new TextDecoder()
+
+/** A stored cursor for `path` with all its totals, or undefined (an old run, another transcript). */
+function usableCursor(cursor: TranscriptCursor | undefined, path: string): TranscriptCursor | undefined {
+  if (!cursor || cursor.path !== path) return undefined
+  const ok = Number.isSafeInteger(cursor.offset) && cursor.offset >= 0 && Number.isFinite(cursor.ino) && Number.isSafeInteger(cursor.toolCalls) && Number.isSafeInteger(cursor.ownerMessages) && typeof cursor.progressCall === "boolean"
+  return ok ? cursor : undefined
+}
+
+/**
+ * T270: the transcript's totals, parsing only the bytes after the run's cursor.
+ * A file that shrank or was replaced (another inode), or a cursor without its
+ * totals, is read again from the start. The cursor stops at the last newline,
+ * so a line still being written is counted now and read again next tick: the
+ * totals always equal a full parse of the file as it is.
+ */
+function minedIncrementally(state: RunState, path: string, read: (path: string, offset: number) => TranscriptBytes | undefined): Totals | undefined {
+  const cursor = usableCursor(state.transcript, path)
+  let from = cursor?.offset ?? 0
+  let got = read(path, from)
+  if (got && from > 0 && (got.ino !== cursor!.ino || got.size < from)) {
+    from = 0
+    got = read(path, 0)
+  }
+  if (!got) return undefined
+  const totals: Totals = from > 0 ? { toolCalls: cursor!.toolCalls, ownerMessages: cursor!.ownerMessages, progressCall: cursor!.progressCall } : { toolCalls: 0, ownerMessages: 0, progressCall: false }
+  const complete = got.bytes.lastIndexOf(10) + 1
+  countLines(decoder.decode(got.bytes.subarray(0, complete)), totals)
+  state.transcript = { path, ino: got.ino, offset: from + complete, ...totals }
+  if (complete < got.bytes.length) countLines(decoder.decode(got.bytes.subarray(complete)), totals)
+  return totals
 }
 
 export type TurnRecord = {
@@ -82,37 +169,27 @@ export function recordTurn(state: RunState, _contract: Contract, inputs: RecordI
     }
     if (!transcriptPath) {
       couldNotSee.push("the agent's tool calls and progress call (the Stop payload named no transcript)")
-    } else if (!inputs.readTranscript) {
+    } else if (!inputs.readTranscript && !inputs.readTranscriptFrom) {
       couldNotSee.push("the transcript (this build cannot read one)")
     } else {
-      let text: string | undefined
+      let totals: Totals | undefined
       try {
-        text = inputs.readTranscript(transcriptPath)
-      } catch {
-        text = undefined
-      }
-      if (text === undefined) {
-        couldNotSee.push(`the transcript at ${transcriptPath} (absent or unreadable)`)
-      } else {
-        let toolCalls = 0
-        let ownerMessages = 0
-        for (const line of text.split("\n")) {
-          const trimmed = line.trim()
-          if (!trimmed) continue
-          let entry: any
-          try {
-            entry = JSON.parse(trimmed)
-          } catch {
-            continue // a transcript line we cannot parse is skipped, not counted
-          }
-          const parts: any[] = Array.isArray(entry?.content) ? entry.content : Array.isArray(entry?.message?.content) ? entry.message.content : []
-          if (String(entry?.type ?? entry?.role ?? entry?.message?.role ?? "") === "user") ownerMessages += 1
-          for (const part of parts) {
-            if (part?.type !== "tool_use" && part?.type !== "tool") continue
-            toolCalls += 1
-            if (PROGRESS_TOOLS.test(String(part?.name ?? ""))) progressCall = true
+        if (inputs.readTranscriptFrom) totals = minedIncrementally(state, transcriptPath, inputs.readTranscriptFrom)
+        else {
+          const text = inputs.readTranscript!(transcriptPath)
+          if (text !== undefined) {
+            totals = { toolCalls: 0, ownerMessages: 0, progressCall: false }
+            countLines(text, totals)
           }
         }
+      } catch {
+        totals = undefined
+      }
+      if (totals === undefined) {
+        couldNotSee.push(`the transcript at ${transcriptPath} (absent or unreadable)`)
+      } else {
+        const { toolCalls, ownerMessages } = totals
+        progressCall = totals.progressCall
         mined = { transcriptPath, toolCalls, ownerMessages, progressCall }
         if (toolCalls === 0 && ownerMessages === 0) couldNotSee.push("any content in the transcript (it parsed but held no tool calls or messages)")
       }
