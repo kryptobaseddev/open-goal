@@ -171,21 +171,22 @@ export async function onTurnEnd(host: LoopHost, state: RunState) {
           host.persist(state, { announce: [{ type: "budget_limited" }] })
           host.decide(state.sessionID, state.slug, "budget_limited", M.budgetStopped(contract.title))
           await host.transcript(state.sessionID, `◎ budget used (${contract.title}). The owner decides: raise the budget in goal.yaml and amend, or abort. Do not start new work.`)
-          await host.summarize(state, contract)
-          return host.persist(state)
+          // T286: summarize() persists the stop, then journals its summary line: that is the stop's last write (as app.ts verify after T284). Only a failed summary leaves the write to this line.
+          if (!(await host.summarize(state, contract))) host.persist(state)
+          return
         case "budget":
           setStatus(state, "budget_limited", action.reason)
           host.decide(state.sessionID, state.slug, "budget_limited", M.budgetStopped(contract.title))
           await host.transcript(state.sessionID, `◎ budget used (${contract.title}). The owner decides: raise the budget in goal.yaml and amend, or abort. Do not start new work.`)
-          await host.summarize(state, contract)
-          return host.persist(state)
+          if (!(await host.summarize(state, contract))) host.persist(state)
+          return
         case "backstop":
           setStatus(state, "backstop_limited", action.reason)
           host.persist(state, { announce: [{ type: "backstop_limited", turns: state.turn, backstopTurns: host.options.backstopTurns }] })
           host.decide(state.sessionID, state.slug, "backstop_limited", M.backstopStopped(contract.title, host.options.backstopTurns))
           await host.transcript(state.sessionID, `◎ turn backstop reached (${contract.title}): no contract budget was set. The owner decides: set budget.turns in goal.yaml and amend, or abort. Do not start new work.`)
-          await host.summarize(state, contract)
-          return host.persist(state)
+          if (!(await host.summarize(state, contract))) host.persist(state)
+          return
         case "stalled":
           setStatus(state, "paused", action.reason)
           host.notice(state.sessionID, M.pausedStalled(state.reason ?? "stalled", contract.autonomy.on_stall))

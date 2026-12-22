@@ -88,7 +88,9 @@ export function lockProviderOf(store: Pick<Store, "recent">, state: Pick<RunStat
   const ledger = store.recent(state.slug, 5000)
   const at = ledger.findLastIndex((e) => e.type === "start" && e.runId === state.runId)
   if (at < 0) return undefined
-  const amended = ledger.slice(at + 1).findLast((e) => e.type === "amended" && e.newLock === state.lock)?.contractProvider
+  // T287: the run's rows end at the next start row; a later run's amendment never names this run's lock.
+  const next = ledger.findIndex((e, i) => i > at && e.type === "start")
+  const amended = ledger.slice(at + 1, next < 0 ? undefined : next).findLast((e) => e.type === "amended" && e.newLock === state.lock)?.contractProvider
   const provider = typeof amended === "string" ? amended : ledger[at]!.contractProvider
   return typeof provider === "string" ? provider : undefined
 }
