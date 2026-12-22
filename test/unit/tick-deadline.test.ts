@@ -76,14 +76,18 @@ describe("the tick's deadline is the dispatcher's own rule (T212)", () => {
     expect(TICK_MAX_DEADLINE_MS).toBe(60_000)
   })
 
-  test("counted from the process's start, not from the tick's entry, unless the dispatcher states the instant", () => {
+  test("counted from the process's start, not from the tick's entry; a stated instant is the answer, within the longest deadline a tick can have", () => {
+    const origin = 1_000_000
     // The module load and the stdin read ran on the dispatcher's clock too.
-    expect(tickDeadlineAt({}, 1_000_000)).toBe(1_030_000)
-    expect(tickDeadlineAt({ CLEO_GOAL_TICK_TIMEOUT_MS: "5000" }, 1_000_000)).toBe(1_005_000)
-    // stated by the dispatcher: that is the answer, even when it has passed
-    expect(tickDeadlineAt({ [TICK_DEADLINE_AT]: "1002500", CLEO_GOAL_TICK_TIMEOUT_MS: "5000" }, 1_000_000)).toBe(1_002_500)
-    expect(tickDeadlineAt({ [TICK_DEADLINE_AT]: "999" }, 1_000_000)).toBe(999)
-    expect(tickDeadlineAt({ [TICK_DEADLINE_AT]: "soon" }, 1_000_000)).toBe(1_030_000)
+    expect(tickDeadlineAt({}, origin, origin)).toBe(origin + 30_000)
+    expect(tickDeadlineAt({ CLEO_GOAL_TICK_TIMEOUT_MS: "5000" }, origin, origin)).toBe(origin + 5000)
+    // stated by the dispatcher, in epoch ms: that is the answer
+    expect(tickDeadlineAt({ [TICK_DEADLINE_AT]: "1002500", CLEO_GOAL_TICK_TIMEOUT_MS: "5000" }, origin, origin)).toBe(1_002_500)
+    // …but never before now: a stated instant that has passed leaves nothing to spend
+    expect(tickDeadlineAt({ [TICK_DEADLINE_AT]: "999" }, origin, origin)).toBe(origin)
+    // …and never beyond the cap from the process's start, however far ahead it claims
+    expect(tickDeadlineAt({ [TICK_DEADLINE_AT]: "1e15" }, origin, origin)).toBe(origin + TICK_MAX_DEADLINE_MS)
+    expect(tickDeadlineAt({ [TICK_DEADLINE_AT]: "soon" }, origin, origin)).toBe(origin + 30_000)
     expect(TICK_DEADLINE_AT).toBe("CLEO_GOAL_TICK_DEADLINE_MS")
   })
 

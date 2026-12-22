@@ -9660,9 +9660,9 @@ function tickDeadlineMs(env = process.env) {
   return Math.min(Number(env.CLEO_GOAL_TICK_TIMEOUT_MS) || TICK_DEFAULT_DEADLINE_MS, TICK_MAX_DEADLINE_MS);
 }
 var TICK_DEADLINE_AT = "CLEO_GOAL_TICK_DEADLINE_MS";
-function tickDeadlineAt(env = process.env, origin = performance.timeOrigin) {
+function tickDeadlineAt(env = process.env, origin = performance.timeOrigin, now = Date.now()) {
   const stated = env[TICK_DEADLINE_AT] ? Number(env[TICK_DEADLINE_AT]) : NaN;
-  return Number.isFinite(stated) ? stated : origin + tickDeadlineMs(env);
+  return Number.isFinite(stated) ? Math.min(Math.max(stated, now), origin + TICK_MAX_DEADLINE_MS) : origin + tickDeadlineMs(env);
 }
 function tickBudget(deadlineAt, clock, deadlineMs) {
   return {
@@ -9887,23 +9887,50 @@ async function tick(deps) {
 import { existsSync as existsSync9, readFileSync as readFileSync8 } from "node:fs";
 
 // src/util/shell.ts
-import { spawn as spawn2 } from "node:child_process";
+import { spawn as spawn2, spawnSync as spawnSync2 } from "node:child_process";
 var LIMIT = 64 * 1024;
 var clip = (out) => out.length > LIMIT ? `${out.slice(0, LIMIT / 4)}
 …[truncated ${out.length - LIMIT / 2} chars]…
 ${out.slice(-LIMIT / 4)}` : out;
-function killTree(child) {
-  try {
-    if (child.pid !== undefined)
-      process.kill(-child.pid, "SIGKILL");
-  } catch {
-    child.kill("SIGKILL");
+function descendants(pid) {
+  const table = spawnSync2("ps", ["-axo", "pid=,ppid="], { encoding: "utf8", timeout: 5000 });
+  if (table.status !== 0 || typeof table.stdout !== "string")
+    return [];
+  const childrenOf = new Map;
+  for (const line of table.stdout.split(`
+`)) {
+    const row = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+    if (!row)
+      continue;
+    const parent = Number(row[2]);
+    childrenOf.set(parent, [...childrenOf.get(parent) ?? [], Number(row[1])]);
   }
+  const out = [];
+  const walk = (at) => {
+    for (const child of childrenOf.get(at) ?? []) {
+      walk(child);
+      out.push(child);
+    }
+  };
+  walk(pid);
+  return out;
+}
+function killTree(child) {
+  if (child.pid === undefined)
+    return;
+  for (const pid of descendants(child.pid)) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {}
+  }
+  try {
+    child.kill("SIGKILL");
+  } catch {}
 }
 async function runShell(command, cwd, timeoutSeconds = 300, extraEnv = {}) {
   const shell = process.env.SHELL && process.env.SHELL.startsWith("/") ? process.env.SHELL : "/bin/sh";
   const started = Date.now();
-  const child = spawn2(shell, ["-lc", command], { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...extraEnv, CI: process.env.CI ?? "1" } });
+  const child = spawn2(shell, ["-lc", command], { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...extraEnv, CI: process.env.CI ?? "1" } });
   let stdout = "";
   let stderr = "";
   child.stdout.setEncoding("utf8").on("data", (chunk) => {
@@ -9918,6 +9945,8 @@ async function runShell(command, cwd, timeoutSeconds = 300, extraEnv = {}) {
   const timer = setTimeout(() => {
     timedOut = true;
     killTree(child);
+    child.stdout.destroy();
+    child.stderr.destroy();
   }, Math.max(1, timeoutSeconds) * 1000);
   const exit = await new Promise((resolve) => {
     child.on("error", () => resolve(127));

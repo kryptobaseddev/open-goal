@@ -5,15 +5,22 @@ import { join } from "node:path"
 import { runHostCheck } from "../../src/verify/pipeline"
 import { boundedShell, runShell, type ShellResult } from "../../src/util/shell"
 
-// T212 — what a spent budget must never be mistaken for. The review of the
-// first head (44da993) found that a stopped check came back as exit 1 with
-// empty output: an `absent` search read that as "no matches" and passed, and a
-// check expecting exit 1 passed without running. A worker could stall one check
-// near the deadline and let every later invariant through. And a timeout killed
-// only the shell, so a command's children kept the tick alive until they
-// exited. Every test here fails on 44da993, and uses only what that head had.
+// T212 — what a spent budget must never be mistaken for, and what a timeout must
+// end. The review of the first head (44da993) found that a stopped check came
+// back as exit 1 with empty output: an `absent` search read that as "no matches"
+// and passed, and a check expecting exit 1 passed without running. A worker
+// could stall one check near the deadline and let every later invariant through.
+// And a timeout killed only the shell, so a command's children kept the tick
+// alive until they exited.
+//
+// This file uses only what 44da993 had, so it can be run against that head:
+// seven of its eleven tests fail there, each at the behaviour. Three fail on the
+// second head (f46539a) as well: a child that starts its own session still held
+// the tick (two tests), and the command, started in a group of its own, outlived
+// the kill of its parent's group (one).
 
 const PKG = join(import.meta.dir, "../..")
+const PARENT = join(import.meta.dir, "../fixtures/shell-timeout-parent.ts")
 const BUDGET_RAN_OUT = "the goal tick's time budget ran out"
 const ok = (ms = 0): ShellResult => ({ exit: 0, stdout: "", stderr: "", timedOut: false, ms })
 /** A runner that uses all the time it is given and then times out. */
@@ -126,6 +133,24 @@ describe("a spent budget fails every kind of check closed (T212)", () => {
 })
 
 describe("runShell: a timeout ends the whole command (T212)", () => {
+  /** The pids of processes whose command is exactly `command` (not those that merely mention it). */
+  function pidsOf(command: string): number[] {
+    const table = Bun.spawnSync(["ps", "-axo", "pid=,command="]).stdout.toString()
+    const escaped = command.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    return table
+      .split("\n")
+      .map((line) => new RegExp(`^\\s*(\\d+)\\s+${escaped}\\s*$`).exec(line))
+      .filter((row): row is RegExpExecArray => row !== null)
+      .map((row) => Number(row[1]))
+  }
+  async function until(ready: () => boolean, timeoutMs: number, what: string): Promise<void> {
+    const end = Date.now() + timeoutMs
+    while (!ready()) {
+      if (Date.now() > end) throw new Error(`timed out waiting for ${what}`)
+      await Bun.sleep(50)
+    }
+  }
+
   test("kills what the command started, not only the shell, so the caller is not left waiting on a grandchild", async () => {
     // The shell forks `sleep` and waits. Killing only the shell left `sleep`
     // holding the output pipe, and "close" waited the full six seconds.
@@ -135,4 +160,53 @@ describe("runShell: a timeout ends the whole command (T212)", () => {
     expect(result.ms).toBeLessThan(4000)
     expect(result.stdout).not.toContain("done")
   }, 15000)
+
+  // A child that starts its own session or group leaves the shell's group. The
+  // second head killed by group, so such a child held the tick for its full
+  // length. The login shell runs a LONE command in its own place (exec), which
+  // made the interpreter the session leader there, so setsid was refused and
+  // the probe proved nothing; a second command after it makes the shell fork
+  // the interpreter, as any check with more than one step does.
+  for (const [interpreter, command, sleeper] of [
+    ["python3", `python3 -c 'import os; os.setsid(); os.execvp("sleep", ["sleep", "6.6"])'; :`, "sleep 6.6"],
+    ["perl", `perl -e 'setpgrp(0,0); exec "sleep", "7.7"'; :`, "sleep 7.7"],
+  ] as const) {
+    test.skipIf(!Bun.which(interpreter))(`ends a child that starts its own session (${interpreter}), and is not held by it`, async () => {
+      const result = await runShell(command, PKG, 1)
+      expect(result.timedOut).toBe(true)
+      expect(result.ms).toBeLessThan(2500)
+      // It was ended, not merely stopped being waited on.
+      await until(() => pidsOf(sleeper).length === 0, 3000, `the ${sleeper} it started to be gone`)
+    }, 15000)
+  }
+
+  test("a check dies with the process that ran it: it is in that process's group, so the group kill that ends a tick ends the check", async () => {
+    // The second head started the command in a group of its own, so it outlived
+    // the dispatcher's kill and went on running against the worktree.
+    const sleeper = "sleep 61.5"
+    const parent = Bun.spawn(["bun", PARENT, `${sleeper}; echo done`], { cwd: PKG, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: true })
+    const leftovers = () => {
+      for (const pid of pidsOf(sleeper)) {
+        try {
+          process.kill(pid, "SIGKILL")
+        } catch {
+          // already gone
+        }
+      }
+    }
+    try {
+      await until(() => pidsOf(sleeper).length > 0, 15000, "the check to be running")
+      // What the dispatcher's runTickKillable does to a tick, and Ctrl-C does to a server.
+      process.kill(-parent.pid, "SIGKILL")
+      await parent.exited
+      await until(() => pidsOf(sleeper).length === 0, 5000, "the check to have died with its parent")
+    } finally {
+      try {
+        process.kill(-parent.pid, "SIGKILL")
+      } catch {
+        // already gone
+      }
+      leftovers()
+    }
+  }, 45000)
 })

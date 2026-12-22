@@ -148,18 +148,21 @@ export const TICK_DEADLINE_AT = "CLEO_GOAL_TICK_DEADLINE_MS"
 
 /**
  * T212: the instant the dispatcher kills this tick at, in epoch ms. When the
- * dispatcher states it (TICK_DEADLINE_AT) that is the answer, even if it has
- * already passed: the tick then reports a spent budget instead of being cut off
- * mid-verdict. Otherwise it is the process's own start plus the rule's
- * duration, because loading the module and reading the Stop payload from stdin
- * run on the dispatcher's clock too. A tick that started its clock on entry had
- * already spent some of its budget.
+ * dispatcher states it (TICK_DEADLINE_AT) that is the answer, kept within the
+ * longest deadline any tick can have: never before now, so a stated instant
+ * that has passed leaves nothing to spend instead of a negative budget, and
+ * never after this process's start plus the cap, so a stated instant far in
+ * the future cannot hand the tick an endless budget. Otherwise it is the
+ * process's own start plus the rule's duration, because loading the module and
+ * reading the Stop payload from stdin run on the dispatcher's clock too. A
+ * tick that started its clock on entry had already spent some of its budget.
  * @param env - The dispatcher's environment.
  * @param origin - The process's start, in epoch ms.
+ * @param now - The present, in epoch ms.
  */
-export function tickDeadlineAt(env: Record<string, string | undefined> = process.env, origin = performance.timeOrigin): number {
+export function tickDeadlineAt(env: Record<string, string | undefined> = process.env, origin = performance.timeOrigin, now = Date.now()): number {
   const stated = env[TICK_DEADLINE_AT] ? Number(env[TICK_DEADLINE_AT]) : NaN
-  return Number.isFinite(stated) ? stated : origin + tickDeadlineMs(env)
+  return Number.isFinite(stated) ? Math.min(Math.max(stated, now), origin + TICK_MAX_DEADLINE_MS) : origin + tickDeadlineMs(env)
 }
 
 /** T212: what a verification may spend. `remainingMs` is read just before each host check. */

@@ -1,6 +1,6 @@
 // Runs owner-declared check commands in the owner's login shell, so PATH and
 // toolchains match their terminal rather than the background service.
-import { spawn, type ChildProcess } from "node:child_process"
+import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 
 export type ShellResult = {
   exit: number
@@ -23,18 +23,55 @@ const clip = (out: string) =>
   out.length > LIMIT ? `${out.slice(0, LIMIT / 4)}\n…[truncated ${out.length - LIMIT / 2} chars]…\n${out.slice(-LIMIT / 4)}` : out
 
 /**
- * Kill the shell and everything it started. The shell is spawned detached, so
- * it leads its own process group and the whole group can be signalled. Killing
- * the shell alone left its children holding the output pipes, and "close" waits
- * for every holder: `sleep 6; echo done` with a one-second timeout returned
- * after six.
+ * Every process below `pid`, deepest first, read from the process table. A
+ * child that starts its own session or group (setsid, setpgrp) is still found:
+ * that changes its group, not its parent. Empty when the table cannot be read.
+ */
+function descendants(pid: number): number[] {
+  const table = spawnSync("ps", ["-axo", "pid=,ppid="], { encoding: "utf8", timeout: 5000 })
+  if (table.status !== 0 || typeof table.stdout !== "string") return []
+  const childrenOf = new Map<number, number[]>()
+  for (const line of table.stdout.split("\n")) {
+    const row = /^\s*(\d+)\s+(\d+)\s*$/.exec(line)
+    if (!row) continue
+    const parent = Number(row[2])
+    childrenOf.set(parent, [...(childrenOf.get(parent) ?? []), Number(row[1])])
+  }
+  const out: number[] = []
+  const walk = (at: number) => {
+    for (const child of childrenOf.get(at) ?? []) {
+      walk(child)
+      out.push(child)
+    }
+  }
+  walk(pid)
+  return out
+}
+
+/**
+ * Kill the command and everything it started. The command is NOT detached: it
+ * stays in its parent's process group, so it dies with the parent the way it
+ * always did, under the dispatcher's group kill and under Ctrl-C. So that a
+ * timeout can still end what the command started, its descendants are read
+ * from the process table first and killed, deepest first, and the shell last:
+ * once the shell exits, its children are reparented and the chain is lost.
+ * Killing the shell alone left its children holding the output pipes, and
+ * "close" waits for every holder: `sleep 6; echo done` with a one-second
+ * timeout returned after six.
  */
 function killTree(child: ChildProcess): void {
+  if (child.pid === undefined) return
+  for (const pid of descendants(child.pid)) {
+    try {
+      process.kill(pid, "SIGKILL")
+    } catch {
+      // already gone
+    }
+  }
   try {
-    if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL")
-  } catch {
-    // The group is already gone, or the platform has no process groups.
     child.kill("SIGKILL")
+  } catch {
+    // already gone
   }
 }
 
@@ -42,9 +79,9 @@ export async function runShell(command: string, cwd: string, timeoutSeconds = 30
   const shell = process.env.SHELL && process.env.SHELL.startsWith("/") ? process.env.SHELL : "/bin/sh"
   const started = Date.now()
   // node:child_process so the bin also runs on plain Node (Bun implements it too).
-  // detached: the command leads its own process group, so a timeout can kill
-  // what it started as well.
-  const child = spawn(shell, ["-lc", command], { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...extraEnv, CI: process.env.CI ?? "1" } })
+  // Not detached: the command shares this process's group, so a group kill that
+  // ends this process ends the command too (killTree ends it on a timeout).
+  const child = spawn(shell, ["-lc", command], { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...extraEnv, CI: process.env.CI ?? "1" } })
   let stdout = ""
   let stderr = ""
   child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
@@ -57,6 +94,10 @@ export async function runShell(command: string, cwd: string, timeoutSeconds = 30
   const timer = setTimeout(() => {
     timedOut = true
     killTree(child)
+    // Anything that escaped the table (it was reparented before the kill) may
+    // still hold the pipes. Stop waiting on it: the tick must return.
+    child.stdout.destroy()
+    child.stderr.destroy()
   }, Math.max(1, timeoutSeconds) * 1000)
   const exit = await new Promise<number>((resolve) => {
     child.on("error", () => resolve(127))
