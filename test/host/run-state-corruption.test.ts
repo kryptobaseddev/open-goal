@@ -67,7 +67,7 @@ test("a malformed run.json the evidence cannot prove is refused and the goal sto
     await reloadRecovered(host)
     await waitLedger(host, "demo", (all) => all.some((e) => e.type === "run-state-unprovable"), 15000)
     // Not registered as a live run, and the owner is told rather than guessed at.
-    const status = await host.client.rpc((await import("../../src/rpc")).GoalRpc).snapshot({ sessionID: owner }).catch(() => undefined) as any
+    const status = await host.client.rpc((await import("../../src/rpc")).GoalRpc).snapshot({ sessionID: owner }) as any
     expect(status?.view?.slug ?? null).not.toBe("demo")
     expect(existsSync(join(host.project, ".opencode/goals/demo/run.json"))).toBe(true)
   } finally { await host.stop() }

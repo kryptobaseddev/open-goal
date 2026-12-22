@@ -38,6 +38,59 @@ test("engine.recovered flips only after the clean-restart resumes settle, not on
   }
 })
 
+test("a resume whose verify() throws is ledgered as resume-recovery-error with its goal and a sanitized reason", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ocg-startup-recovered-"))
+  try {
+    const app = new GoalApp({ location: { directory: root }, options: {} } as any) as any
+    const state = { sessionID: "ses_v", runId: "run_v", slug: "verify-demo", status: "running", lock: "lock_v", turn: 2, claim: { summary: "done" } }
+    app.runs.set(state.sessionID, state)
+    app.pendingResumes.push(state)
+    app.recoverOwnerReviews = async () => {}
+    app.contractOf = () => ({})
+    const ledger: Array<{ slug: string; event: Record<string, unknown> }> = []
+    app.store.ledger = (slug: string, event: Record<string, unknown>) => { ledger.push({ slug, event }) }
+    app.verify = async () => { throw new Error(`verifier\n  exploded\t${"x".repeat(400)}`) }
+
+    await app.deferredRecovery()
+    const failure = ledger.find((e) => e.event.type === "resume-recovery-error")
+    expect(failure?.slug).toBe("verify-demo")
+    expect(failure?.event).toMatchObject({ slug: "verify-demo", runId: "run_v" })
+    const reason = String(failure?.event.reason)
+    expect(reason.startsWith("verifier exploded x")).toBe(true)
+    expect(reason).not.toMatch(/[\n\t]/)
+    expect(reason.length).toBe(300)
+    // The rejected job still settled: recovery is reported, not hung.
+    expect(app.startupRecovered).toBe(true)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("a stop() during recovery leaves startupRecovered false", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ocg-startup-recovered-"))
+  try {
+    const app = new GoalApp({ location: { directory: root }, options: {} } as any) as any
+    const state = { sessionID: "ses_s", runId: "run_s", slug: "demo", status: "running", lock: "lock_s", turn: 1 }
+    app.runs.set(state.sessionID, state)
+    app.pendingResumes.push(state)
+    app.recoverOwnerReviews = async () => {}
+    app.contractOf = () => ({})
+    app.store.ledger = () => {}
+    let release!: () => void
+    app.admit = () => new Promise<void>((resolve) => { release = resolve })
+
+    const done = app.deferredRecovery()
+    await Bun.sleep(20)
+    await app.stop()
+    release()
+    await done
+    expect(app.disposed).toBe(true)
+    expect(app.startupRecovered).toBe(false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test("a disposed engine never reports a recovery it did not run", async () => {
   const root = mkdtempSync(join(tmpdir(), "ocg-startup-recovered-"))
   try {

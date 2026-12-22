@@ -170,9 +170,11 @@ export class GoalApp {
   private readonly packageVersion: string = JSON.parse(readFileSync(join(this.packageRoot, "package.json"), "utf8")).version
   private launchRecoveryTimer?: ReturnType<typeof setTimeout>
   /** T234: which engine instance answers the RPC, and whether its deferred
-   *  startup recovery (owner reviews and clean-restart resumes, below) has
-   *  settled. Read-only diagnostics on the snapshot; nothing acts on them. After a reload, two instances can
-   *  share one process, so a waiter names the instance it means. */
+   *  startup recovery has settled. Read-only diagnostics on the snapshot;
+   *  nothing acts on them. After a reload, two instances can share one
+   *  process, so a waiter names the instance it means. T236: startupRecovered
+   *  waits for the owner-review recovery AND every clean-restart resume job
+   *  to settle (fulfilled or rejected), and never flips on a disposed engine. */
   private readonly instanceId = randomUUID()
   private startupRecovered = false
   /** Runs a clean restart decided to resume; admitted after setup completes. */
@@ -294,6 +296,8 @@ export class GoalApp {
     if (this.disposed) return
     const reviews = this.recoverOwnerReviews().catch((error) => this.store.ledger("_errors", { type: "owner-review-recovery-error", error: String(error) }))
     await Promise.allSettled([reviews, this.resumeRestarted()])
+    // A stop() during recovery disposed this engine: it recovered nothing.
+    if (this.disposed) return
     this.startupRecovered = true
   }
 
@@ -302,7 +306,9 @@ export class GoalApp {
    * work is deferred until setup is complete (admitting during setup would wait
    * on our own hooks). A run that was verifying a claim re-verifies; a run that
    * was waiting re-arms its deadline; anything else receives the same
-   * continuation it had pending, or an ordinary continue.
+   * continuation it had pending, or an ordinary continue. T236: settles once
+   * every resume job has settled; a rejected job is ledgered on its goal as
+   * resume-recovery-error, never swallowed.
    */
   private resumeRestarted() {
     return Promise.allSettled(this.pendingResumes.splice(0).map((state) =>
@@ -333,6 +339,9 @@ export class GoalApp {
           setStatus(live, "running")
         }
         await this.admit(live, live.pending?.kind ?? "continue")
+      }).catch((error) => {
+        const reason = String(error instanceof Error ? error.message : error).replace(/\s+/g, " ").trim().slice(0, 300)
+        this.store.ledger(state.slug, { type: "resume-recovery-error", slug: state.slug, runId: state.runId, reason })
       }),
     ))
   }
