@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { parseContract } from "../../src/contract/parse"
-import { goalHost, ledger, reloadRecovered, newSession, run, script, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, reloadRecovered, newSession, run, script, waitLedger, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 const yaml = `schema: goal/v1
@@ -66,10 +66,12 @@ test("natural-language amendment stages a validated diff; exact acceptance alone
     expect(await host.readProject(".opencode/goals/amend-demo/goal.yaml")).toBe(yaml)
     expect((await run(host, "amend-demo")).lock).toBe(before.lock)
     await (host.client.session.form as any).reply({ sessionID, formID: form.id, answer: answer(form, "Accept amendment") })
-    const after = await until(async () => {
-      const state = await run(host, "amend-demo")
-      return state.lock !== before.lock ? state : undefined
-    })
+    // T254: the commit persists the new lock while the run is still paused;
+    // resumeAccepted then persists "running" before announcing
+    // amendment-resumed (seen in the 30x loop), so wait on that announce.
+    await waitLedger(host, "amend-demo", (events) => events.some((e) => e.type === "amendment-resumed"))
+    const after = await run(host, "amend-demo")
+    expect(after.lock).not.toBe(before.lock)
     expect(["running", "waiting"]).toContain(after.status)
     expect(after.criteria.C1).toEqual({ status: "unknown", rejections: 0 })
     expect(after.criteria.C2).toEqual(before.criteria.C2)
