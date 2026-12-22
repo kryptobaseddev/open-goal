@@ -1,0 +1,234 @@
+// Owner-act transitions (pause, resume, abort, amend, revert, rebase, bless,
+// archive, verify, approve and reject): the ownerCan guard and the two staged-
+// amendment guards that precede every act, and the switch that applies one
+// act to its run. Pattern B in function form: the host port carries the timer
+// map, the contract cache and the run map (the SAME objects GoalApp uses),
+// persist/notice/transcript, and narrow callbacks for the host effects
+// (admit, verify, amendGoal, revertPolicyChange, the amendment interview
+// prompt, reviewAmendment). Everything bound to the OpenCode host stays in
+// src/server/app.ts: ownerAct's decision reservation, the five host-bound acts
+// (start-next, decompose, migrate, start, attach), the T194 target
+// resolution, and the T207/T197 separation-of-duties and delegation guard with
+// its parent-act / authority-act receipts, which runs between the two
+// functions here. No Bun, no OpenCode. Moved out of app.ts unchanged (T226,
+// slice 10 of docs/research/app-split-plan.md).
+import type { Contract } from "../contract/types"
+import { M, type EngineMessage } from "../server/messages"
+import { blobAt, fingerprint, matchesAny, resolveCommit } from "../util/git"
+import type { AmendmentRequest, AmendmentStore } from "./amendments"
+import { repoPath } from "./delegation"
+import type { ContractCache } from "./locked-contract"
+import type { Registry } from "./registry"
+import { ownerCan, setStatus, type OwnerAction, type PendingKind, type RunState } from "./state"
+import type { LedgerInput, RunWriteOutcome, Store } from "./store"
+import type { SessionFacts } from "./turn-application"
+
+export type OwnerActionResult = { ok: boolean; message: string }
+
+export type OwnerActionHost = {
+  /** The engine's timer map, run map and contract cache — the same objects, never copies. */
+  timers: Map<string, ReturnType<typeof setTimeout>>
+  runs: Map<string, RunState>
+  loaded: ContractCache
+  store: Pick<Store, "archive" | "ledger">
+  registry: Pick<Registry, "update">
+  amendmentReviews: Pick<AmendmentStore, "all" | "get">
+  /** The project directory and its canonical form (the registry key). */
+  root: string
+  rootReal: string
+  persist(state: RunState, options?: { announce?: LedgerInput[] }): RunWriteOutcome
+  notice(sessionID: string | undefined, message: EngineMessage): void
+  transcript(sessionID: string, text: string): Promise<void>
+  factsOf(sessionID: string): SessionFacts
+  executionRoot(contract: Contract | undefined): string
+  admit(state: RunState, kind: PendingKind): Promise<unknown>
+  verify(state: RunState, contract: Contract, source: "claim" | "owner"): Promise<unknown>
+  amendGoal(state: RunState, confirmed: boolean): Promise<string>
+  revertPolicyChange(state: RunState): OwnerActionResult
+  reviewAmendment(sessionID: string, request: AmendmentRequest): Promise<string>
+  /** Sends the composer amendment-interview prompt for the goal (an OpenCode prompt). */
+  startAmendmentInterview(sessionID: string, slug: string): Promise<unknown>
+}
+
+/** The guards every owner act passes before its separation-of-duties check:
+ *  ownerCan, the prerequisite-review branch of amend, and the two staged-
+ *  amendment refusals. undefined when the act may proceed. */
+export async function ownerActionGuard(host: OwnerActionHost, input: { sessionID: string; action: OwnerAction; arg?: string; state: RunState }): Promise<OwnerActionResult | undefined> {
+  const { sessionID, action, arg, state } = input
+  const why = ownerCan(state, action)
+  if (why) return { ok: false, message: why }
+  if (action === "amend" && arg?.startsWith("review:")) {
+    const review = host.amendmentReviews.get(arg.slice("review:".length))
+    if (!review || review.sessionID !== sessionID || review.slug !== state.slug || review.runId !== state.runId || review.lock !== state.lock)
+      return { ok: false, message: "The prerequisite review changed or belongs to another author; nothing applied." }
+    return { ok: true, message: await host.reviewAmendment(sessionID, review) }
+  }
+  if (host.amendmentReviews.all().some((p) => p.slug === state!.slug && p.status === "executing"))
+    return { ok: false, message: "An accepted amendment is committing. Reload to recover its recorded acceptance before managing this goal." }
+  if (["resume", "verify", "amend", "approve", "reject"].includes(action) && host.amendmentReviews.all().some((p) => p.slug === state!.slug && ["pending", "interrupted"].includes(p.status)))
+    return { ok: false, message: "This goal has an unresolved staged amendment. Resolve that exact review in Composer chat with goal_resolve_amendment before resuming or verifying; there is no sidebar Accept." }
+  return undefined
+}
+
+/** Applies one owner act to its run, once every guard has passed. `delegation`
+ *  is the T197 delegation the act runs under, journaled with a rebase or bless. */
+export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID: string; action: OwnerAction; arg?: string; state: RunState; contract: Contract | undefined; delegation?: Record<string, unknown> }): Promise<OwnerActionResult> {
+  const { sessionID, action, arg, state, contract, delegation } = input
+  switch (action) {
+    case "pause":
+      clearTimeout(host.timers.get(state.sessionID))
+      host.timers.delete(state.sessionID)
+      // T092: a paused run keeps no pending wake. Leaving state.wait set let
+      // a later resume's turn-end resurrect the stale wait and strand the run.
+      state.wait = undefined
+      setStatus(state, "paused", "paused by you")
+      host.persist(state, { announce: [{ type: "paused", reason: "owner" }] })
+      await host.transcript(state.sessionID, `◎ owner paused the goal (${state.title}). Stand by; the owner resumes it with /goal resume.`)
+      return { ok: true, message: `Goal paused: ${state.title} — /goal resume · /goal abort` }
+    case "resume": {
+      if (state.status === "budget_limited") return { ok: false, message: "The goal used its budget. Raise budget in goal.yaml and start a new run, or abort it." }
+      if (state.status === "backstop_limited") return { ok: false, message: "The goal stopped at the turn backstop because no budget was set. Set budget.turns in goal.yaml and amend it, or abort it." }
+      // T091: a resume is idempotent — an already-running run journals no
+      // second receipt and is not admitted twice.
+      if (state.status === "running" && !state.wait) return { ok: true, message: `Goal already running: ${state.title} — /goal status · /goal pause` }
+      // T091/T092: clear the obsolete wakeup and any leftover wait before
+      // resuming. Otherwise the busy turn's end resurrects the stale wait
+      // and the run never gets its exactly-one continuation.
+      clearTimeout(host.timers.get(state.sessionID))
+      host.timers.delete(state.sessionID)
+      state.wait = undefined
+      state.counters = { noProgress: 0, failures: 0 }
+      state.blocker = undefined
+      state.wrapup = false
+      setStatus(state, "running")
+      state.fingerprint = fingerprint(host.executionRoot(contract))
+      host.persist(state, { announce: [{ type: "resumed", by: "owner" }] })
+      await host.transcript(state.sessionID, `◎ owner resumed the goal. Re-read the contract and the current repository state, then continue from the first unfinished step.`)
+      // While a turn is still busy the end-of-turn continuation admits
+      // exactly once; otherwise kick off now.
+      if (!host.factsOf(state.sessionID).busy) await host.admit(state, "resume")
+      return { ok: true, message: `Goal resumed: ${state.title} — /goal status · /goal pause` }
+    }
+    case "abort":
+      clearTimeout(host.timers.get(state.sessionID))
+      setStatus(state, "aborted", "aborted by you")
+      host.persist(state, { announce: [{ type: "aborted", reason: "owner" }] })
+      await host.transcript(state.sessionID, `◎ owner aborted the goal (${state.title}). Stop working on it; the ledger and evidence stay on disk.`)
+      return { ok: true, message: `Goal aborted: ${state.title} — /goal archive (history intact) · /goal new <next>` }
+    case "amend": {
+      if (!contract) return { ok: false, message: "contract unavailable" }
+      if (arg === "interview") {
+        await host.startAmendmentInterview(sessionID, state.slug)
+        return { ok: true, message: "Composer amendment interview started for the selected goal; no contract change or acceptance authorized." }
+      }
+      const confirmed = (arg?.split(/\s+/) ?? []).includes("confirm")
+      const message = await host.amendGoal(state, confirmed)
+      return { ok: message.startsWith("Amended") || message.startsWith("Proposed"), message }
+    }
+    case "revert":
+      return host.revertPolicyChange(state)
+    case "rebase": {
+      // T183: the OWNER's mid-run baseline rebase. A merged oracle update
+      // (or any legitimate commit) moved the tree past the run's start
+      // commit, so `changedSince(base)` reported protected paths the worker
+      // never touched and the only workarounds were withdrawing the protect
+      // entry by amendment or restoring the old bytes. The rebase is
+      // additive: it moves ONLY state.base.commit. goal.yaml, its lock and
+      // the protect list are not read for writing or rewritten, and no
+      // evidence or criterion state is reset. The guard stays meaningful —
+      // anything changed after the new commit is still caught.
+      const root = host.executionRoot(contract)
+      const requested = (arg ?? "").trim() || "HEAD"
+      const commit = resolveCommit(root, requested)
+      if (!commit)
+        return { ok: false, message: `Cannot rebase the baseline to "${requested.slice(0, 60)}": it is not a commit in ${root === host.root ? "this project" : "the goal's workspace"}. Nothing changed.` }
+      const from = state.base.commit
+      if (from === commit) return { ok: true, message: `The baseline is already ${commit.slice(0, 12)}; nothing changed.` }
+      state.base = { ...state.base, commit }
+      // The receipt names both sides and the owner: the ledger is the
+      // audit trail, so the move is provable later without inferring it.
+      host.persist(state, { announce: [{
+        type: "baseline-rebase",
+        by: delegation ? "delegate" : "owner",
+        ...(delegation ? { delegation } : {}),
+        actorSessionID: sessionID,
+        runId: state.runId,
+        lock: state.lock,
+        from: from ?? null,
+        to: commit,
+        requested,
+        status: state.status,
+      }] })
+      host.notice(state.sessionID, M.baselineRebased(state.slug, from, commit))
+      await host.transcript(
+        state.sessionID,
+        `◎ owner rebased the run baseline ${from ? `${from.slice(0, 12)} → ` : "to "}${commit.slice(0, 12)}. Files already changed before this commit are no longer counted as your changes; anything you modify from now on is. The contract and its protected paths are unchanged.`,
+      )
+      return { ok: true, message: `Baseline rebased ${from ? `${from.slice(0, 12)} → ` : "to "}${commit.slice(0, 12)} for ${state.slug}. The contract, its lock and its protect list are unchanged; changes after this commit are still caught.` }
+    }
+    case "bless": {
+      // T193: the OWNER blesses one protected path at one commit (an
+      // owner-directed oracle or doctrine change). The blessing is bound to
+      // that commit's blob: verification exempts the path only while its
+      // working copy is byte-identical to it, so a later edit is caught
+      // again. goal.yaml, its lock and the protect list are not rewritten.
+      if (!contract) return { ok: false, message: "contract unavailable" }
+      const [rawPath = "", requested = "HEAD"] = (arg ?? "").trim().split(/\s+/)
+      if (!rawPath) return { ok: false, message: "Usage: /goal bless <protected path> [commit] — the commit defaults to HEAD." }
+      const path = repoPath(rawPath)
+      if (!path) return { ok: false, message: `${rawPath.slice(0, 120)} is not a repository-relative path (no "..", no leading "/"). Nothing changed.` }
+      if (!matchesAny(path, contract.protect))
+        return { ok: false, message: `${path.slice(0, 120)} is not a protected path of ${state.slug} (protect: ${contract.protect.join(", ") || "none"}). Nothing changed.` }
+      const root = host.executionRoot(contract)
+      const commit = resolveCommit(root, requested)
+      if (!commit) return { ok: false, message: `Cannot bless at "${requested.slice(0, 60)}": it is not a commit in ${root === host.root ? "this project" : "the goal's workspace"}. Nothing changed.` }
+      const blob = blobAt(root, commit, path)
+      if (!blob) return { ok: false, message: `${path.slice(0, 120)} does not exist at ${commit.slice(0, 12)}; bless a commit that contains it. Nothing changed.` }
+      state.blessed = [...(state.blessed ?? []).filter((b) => b.path !== path), { path, commit, blob, at: Date.now() }]
+      host.persist(state, { announce: [{ type: "protected-bless", by: delegation ? "delegate" : "owner", ...(delegation ? { delegation } : {}), actorSessionID: sessionID, runId: state.runId, lock: state.lock, path, commit, blob, requested, status: state.status }] })
+      host.notice(state.sessionID, M.protectedBlessed(state.slug, path, commit))
+      await host.transcript(state.sessionID, `◎ owner blessed the protected path ${path} at ${commit.slice(0, 12)}. It is accepted while it holds exactly those bytes; never edit it yourself. Any later change is still caught.`)
+      return { ok: true, message: `Blessed ${path} at ${commit.slice(0, 12)} for ${state.slug}. It is exempt while it matches that commit; any later edit is caught again. The contract and its protect list are unchanged.` }
+    }
+    case "archive": {
+      // T032: demote, never delete — the folder moves to goals-archive/
+      // with ledger and evidence intact; the registry keeps answering yes.
+      clearTimeout(host.timers.get(state.sessionID))
+      const finalStatus = state.status
+      host.store.ledger(state.slug, { type: "archived", from: finalStatus })
+      host.registry.update(host.rootReal, state.slug, { title: state.title, status: finalStatus, ...(state.runId ? { runId: state.runId } : {}), ...(state.lock ? { lock: state.lock } : {}), archived: true, updatedAt: Date.now() })
+      host.store.archive(state.slug)
+      host.loaded.delete(state.slug)
+      if (host.runs.get(state.sessionID)?.runId === state.runId) host.runs.delete(state.sessionID)
+      host.notice(sessionID, M.archived(state.title, state.slug))
+      return { ok: true, message: `Goal archived: ${state.title} — /goal list all · /goal new <next>` }
+    }
+    case "verify":
+      if (!contract) return { ok: false, message: "contract unavailable" }
+      await host.verify(state, contract, "owner")
+      return { ok: true, message: `Verification ${state.status === "complete" ? "passed" : "did not pass"}: ${state.verdict?.lines[0] ?? ""} — /goal approve <C#> · /goal status` }
+    case "approve":
+    case "reject": {
+      const id = (arg ?? "").trim().split(/\s+/)[0]?.toUpperCase()
+      const criterion = contract?.criteria.find((c) => c.id === id)
+      if (!criterion) return { ok: false, message: `Unknown criterion "${id}".` }
+      state.criteria[criterion.id] = { status: action === "approve" ? "pass" : "fail", by: "human", at: Date.now(), detail: action === "approve" ? "approved by the owner" : `rejected by the owner: ${(arg ?? "").slice(id.length).trim() || "no reason given"}`, rejections: 0 }
+      const judged: LedgerInput = { type: action, criterion: criterion.id, actorSessionID: sessionID }
+      if (state.status === "needs_review" && action === "approve" && contract) {
+        host.persist(state, { announce: [judged] })
+        await host.transcript(state.sessionID, `◎ owner approved ${criterion.id} (final — never re-checked). ${criterion.statement}`)
+        await host.verify(state, contract, "owner")
+        return { ok: true, message: `${criterion.id} approved; goal is ${state.status} — /goal verify · /goal status` }
+      }
+      host.persist(state, { announce: [judged] })
+      await host.transcript(
+        state.sessionID,
+        action === "approve"
+          ? `◎ owner approved ${criterion.id} (final — never re-checked). ${criterion.statement}`
+          : `◎ owner rejected ${criterion.id}: ${(arg ?? "").slice(id.length).trim() || "no reason given"}. Address the reason or flag the criterion if it is impossible as written.`,
+      )
+      return { ok: true, message: `${criterion.id} ${action === "approve" ? "approved" : "rejected"} — /goal verify · /goal status` }
+    }
+  }
+  return { ok: false, message: `Unsupported owner action "${action}".` }
+}
