@@ -36,7 +36,7 @@ The seven members are the seven things the engine needs from a harness:
 |---|---|---|---|
 | `identity()` | who the harness is, in the shape a run records | `{name:"opencode", version:<serving version>, capabilities:[…]}` | `{name:"claude"\|"codex"\|"unknown", version:null, capabilities:null}`; Kimi (T211): `{name:"kimi", version:null, capabilities:["transcript"], continuationLimit:1}` |
 | `capabilities` | what it can actually deliver (below) | see matrix | see matrix |
-| `admission()` | how a goal gets into a session | `{kind:"in-process", tool:"goal_start"}` | `{kind:"owner-only"}` — CLEO starts the goal |
+| `admission()` | how a goal gets into a session | `{kind:"in-process", tool:"goal_start"}` | `{kind:"cleo-start"}` — CLEO starts the goal (`cleo goal start`, through `ocg start`; named `owner-only` before T277) |
 | `continuation()` | how the host keeps the agent working | `{kind:"session-prompt"}` | `{kind:"stop-block", payload:'{"decision":"block","reason":…}'}` |
 | `events()` | how the host sees a turn end | `{kind:"session-events", turnSignal:"session.execution.succeeded\|failed\|interrupted"}` | `{kind:"stop-only"}` |
 | `forms` | native owner form surface, or `null` | `{kind:"native-ask", tool:"ask"}` | `null` |
@@ -280,7 +280,8 @@ prose, so the bin has two surfaces whose stdout is exactly one JSON object.
 
 **`ocg start <slug> --session <id> --json`** runs the one admission
 (`admitStart`, then `commitStart`, in `src/engine/start.ts`). On success it
-prints `{"ok":true,"runId","slug","harness","lock"}` and exits 0. On refusal it
+prints `{"ok":true,"runId","slug","harness","lock"}` and exits 0, with a
+trailing `"provenance"` object when the start was given one (T277, below). On refusal it
 prints `{"ok":false,"code","reason"}` and exits non-zero. The code is the kind
 of refusal: each `refuse` in admission and the commit names its
 `StartRefusalCode`, so it never depends on the wording of `reason`. Warnings
@@ -296,7 +297,7 @@ that each one maps to a row.
 
 | Code | Exit | Meaning |
 |---|---|---|
-| `E_USAGE` | 2 | the slug or `--session` is missing |
+| `E_USAGE` | 2 | the slug or `--session` is missing, or a provenance flag is missing its value, repeated, or not a short single-line string |
 | `E_SLUG` | 1 | the slug is not a goal id (lower-case letters, digits and dashes) |
 | `E_SESSION_BUSY` | 1 | the session already owns a live goal |
 | `E_GOAL_LIVE` | 1 | the goal already has a live run in another session |
@@ -321,8 +322,21 @@ for a `goal.yaml` with no run, else `null`), `runId`, `lock`, `harness` (the
 recorded name), `turn`, `lastTick` (`{at, turn}` of the newest Stop tick after
 this run's start, or `null`), `holds` (what keeps a live run from moving on its
 own: `blocker`, `wait`, `pending`; empty for a finished run) and `updatedAt`.
+One additive field (T277) may be absent: `provenance`, present only when the
+run's start recorded one.
 `status --json` without a slug is unchanged (schemaVersion 1, the newest run).
 `test/host/start-json-bin.test.ts` runs both through `node dist/cli.js`.
+
+**Start provenance (T277, CLEO decision D001).** Leads and orchestrators start
+goals with no human step, so every start can say who did it. `ocg start` takes
+`--actor <id>`, `--on-behalf-of <id>`, `--delegation <ref>` and
+`--source <text>`, optional and in any order. Each value is a single line of
+1 to 200 characters, given once; anything else is `E_USAGE` and starts nothing.
+They are kept verbatim as `provenance: {actor, onBehalfOf, delegation, source}`
+(only the keys given) on the run (`RunState.provenance`), on its `start` ledger
+line, in the `--json` success line and in `status --json <slug>`. The in-process
+engine passes none through `commitStart`. Recorded, not enforced.
+`--actor` also still fills the start line's `actorSessionID`, as before.
 
 ## Adding a harness
 

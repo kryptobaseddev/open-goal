@@ -9887,7 +9887,7 @@ function tickAdapterFor(name) {
     name,
     capabilities: TICK_CAPABILITIES,
     identity: () => ({ name, version: null, capabilities: null }),
-    admission: () => ({ kind: "owner-only", reason: "CLEO starts the goal; the Stop dispatcher only continues and verifies it" }),
+    admission: () => ({ kind: "cleo-start", reason: "CLEO starts the goal; the Stop dispatcher only continues and verifies it" }),
     continuation: (tail, reason) => ({ kind: "stop-block", tail, reason, payload: JSON.stringify({ decision: "block", reason }) }),
     events: () => ({ kind: "stop-only", detail: "the dispatcher sees the turn only when it ends; there is no live event stream" }),
     forms: null,
@@ -11386,6 +11386,8 @@ function commitStart(ports, admitted, request, extra = {}) {
   const { state, lock, text, rehearsal } = admitted;
   const { store } = ports;
   const existing = store.readRun(state.slug);
+  if (request.provenance)
+    state.provenance = request.provenance;
   if (existing && !isTerminal(existing.status))
     return { ok: false, code: "E_GOAL_LIVE", reason: `Refused: goal "${state.slug}" is already ${existing.status} in another session (${existing.sessionID}); no new run was started and that run is unchanged.` };
   const written = store.writeRun(state, existing ? { replace: true } : {}).written;
@@ -11410,6 +11412,7 @@ function commitStart(ports, admitted, request, extra = {}) {
     ...state.harness ? { harness: state.harness } : {},
     ...request.actor?.sessionID ? { actorSessionID: request.actor.sessionID } : {},
     ...request.actor?.agent ? { agent: request.actor.agent } : {},
+    ...state.provenance ? { provenance: state.provenance } : {},
     authority: "guardrail",
     contractProvider: contractProvider(),
     ...extra.startFields
@@ -11421,7 +11424,7 @@ function commitStart(ports, admitted, request, extra = {}) {
 
 // src/cli/start-json.ts
 var START_JSON_CODES = {
-  E_USAGE: { exit: 2, meaning: "the slug or --session is missing" },
+  E_USAGE: { exit: 2, meaning: "the slug or --session is missing, or a provenance flag is missing its value, repeated, or not a short single-line string" },
   E_SLUG: { exit: 1, meaning: "the slug is not a goal id (lower-case letters, digits and dashes)" },
   E_SESSION_BUSY: { exit: 1, meaning: "the session already owns a live goal" },
   E_GOAL_LIVE: { exit: 1, meaning: "the goal already has a live run in another session" },
@@ -11436,7 +11439,27 @@ var START_JSON_CODES = {
   E_WRITE_REFUSED: { exit: 1, meaning: "the run record on disk is a newer generation; nothing was started" },
   E_INTERNAL: { exit: 1, meaning: "the bin failed unexpectedly (an unresolvable goal-store config, an uncaught error); the reason says how" }
 };
-var startSuccess = (slug, runId, harness, lock) => ({ ok: true, runId, slug, harness, lock });
+var startSuccess = (slug, runId, harness, lock, provenance) => ({ ok: true, runId, slug, harness, lock, ...provenance ? { provenance } : {} });
+var PROVENANCE_FLAGS = { "--actor": "actor", "--on-behalf-of": "onBehalfOf", "--delegation": "delegation", "--source": "source" };
+var PROVENANCE_MAX = 200;
+function parseProvenance(args) {
+  const provenance = {};
+  for (let i = 0;i < args.length; i++) {
+    const name = args[i];
+    if (!Object.hasOwn(PROVENANCE_FLAGS, name))
+      continue;
+    const key = PROVENANCE_FLAGS[name];
+    const value = args[++i];
+    if (value === undefined || value.startsWith("--"))
+      return { ok: false, reason: `${name} needs a value` };
+    if (key in provenance)
+      return { ok: false, reason: `${name} is given more than once` };
+    if (!value.trim() || value.length > PROVENANCE_MAX || [...value].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127))
+      return { ok: false, reason: `${name} must be a single line of 1 to ${PROVENANCE_MAX} characters` };
+    provenance[key] = value;
+  }
+  return Object.keys(provenance).length ? { ok: true, provenance } : { ok: true };
+}
 function startRefusal(code, reason) {
   return { body: { ok: false, code, reason }, exit: START_JSON_CODES[code].exit };
 }
@@ -11515,7 +11538,8 @@ function goalState(store, slug) {
     turn: run.turn,
     lastTick: tick ? { at: tick.t, turn: Number(tick.turn) } : null,
     holds: holdsOf(run, finished),
-    updatedAt: run.updatedAt
+    updatedAt: run.updatedAt,
+    ...run.provenance ? { provenance: run.provenance } : {}
   };
 }
 
@@ -11527,7 +11551,7 @@ var flag = (name) => {
   return i === -1 ? undefined : argv[i + 1];
 };
 var root = process.cwd();
-var valueFlags = new Set(["--session", "--actor", "--agent"]);
+var valueFlags = new Set(["--session", "--agent", ...Object.keys(PROVENANCE_FLAGS)]);
 var positionals = (accept) => {
   const out = [];
   for (let i = 1;i < argv.length; i++) {
@@ -11585,7 +11609,7 @@ var USAGE = [
   "       cleo-goal tick   (reads the harness Stop JSON on stdin; writes JSON on stdout)",
   "usage: ocg tick   (alias; same contract)",
   "       cleo-goal claim --summary <text> [--evidence C1=<note> ...]",
-  "       cleo-goal start <slug> --session <harness session id> [--actor <cleo session id>] [--agent <name>] [--json]   (start a validated goal on this harness)"
+  "       cleo-goal start <slug> --session <harness session id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--json]   (start a validated goal on this harness)"
 ];
 var usage = () => {
   for (const line of USAGE)
@@ -11721,13 +11745,16 @@ if (sub === "start") {
   const slug = positionals((a) => !a.startsWith("-"))[0];
   const sessionID = flag("--session");
   const json = argv.includes("--json");
-  if (!slug || slug.startsWith("-") || !sessionID || sessionID.startsWith("--")) {
-    const line = "usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <cleo session id>] [--agent <name>] [--json]";
+  const parsed = parseProvenance(argv.slice(1));
+  if (!slug || slug.startsWith("-") || !sessionID || sessionID.startsWith("--") || !parsed.ok) {
+    const line = `${parsed.ok ? "" : `ocg start: ${parsed.reason}
+`}usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--json]`;
     console.error(line);
     if (json)
       answer(startRefusal("E_USAGE", line).body, 2);
     process.exit(2);
   }
+  const provenance = parsed.provenance;
   const adapter = tickAdapter(process.env);
   if (adapter.identity().name === "unknown")
     console.error('ocg start: warning: CLEO_HOOK_PROVIDER is not set or is not recognised, so the run will record its harness as "unknown". Set it to claude-code or codex, as `cleo goal install` does.');
@@ -11737,14 +11764,14 @@ if (sub === "start") {
     const admitted = await admitStart(ports, { slug, sessionID, source: "command", adapter, actor, interrupted: () => interrupted });
     if (!admitted.ok)
       return admitted;
-    const committed = commitStart(ports, admitted, { sessionID, source: "command", actor });
+    const committed = commitStart(ports, admitted, { sessionID, source: "command", actor, provenance });
     return committed.ok ? admitted : committed;
   })().catch((error) => ({ ok: false, code: "E_INTERNAL", reason: why2(error) }));
   if (!started.ok)
     refuse(started.code, started.reason);
   const harness = adapter.identity().name;
   console.error(`ocg start: started ${slug} (run ${started.state.runId}) for session ${sessionID} on ${harness}`);
-  answer(json ? startSuccess(slug, started.state.runId, harness, started.lock) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock }, 0);
+  answer(json ? startSuccess(slug, started.state.runId, harness, started.lock, provenance) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock, ...provenance ? { provenance } : {} }, 0);
 }
 if (sub === "claim") {
   const summary = flag("--summary") ?? "";

@@ -92,6 +92,24 @@ describe.skipIf(!Bun.which("node"))("node dist/cli.js start --json (T266)", () =
     expect(one((await bin(p.root, ["status", "--json", "nowhere"])).stdout)).toMatchObject({ state: "missing", status: null })
   }, 30000)
 
+  test("T277: provenance flags in any order are recorded and echoed; a bad one is E_USAGE and starts nothing", async () => {
+    const p = project("prov", GOAL("prov"))
+    const prov = { actor: "open-goal-lead", onBehalfOf: "owner", delegation: "D001", source: "cleo goal start" }
+    const bad = await bin(p.root, ["start", "prov", "--session", "ses_worker", "--json", "--actor", "a\nb"], { CLEO_HOOK_PROVIDER: "claude-code" })
+    expect(bad.code).toBe(2)
+    expect(one(bad.stdout)).toMatchObject({ ok: false, code: "E_USAGE", reason: expect.stringContaining("--actor must be a single line") })
+    expect(existsSync(p.runFile)).toBe(false)
+    const started = await bin(p.root, ["start", "--source", prov.source, "--json", "--delegation", prov.delegation, "prov", "--on-behalf-of", prov.onBehalfOf, "--session", "ses_worker", "--actor", prov.actor], { CLEO_HOOK_PROVIDER: "claude-code" })
+    expect(started.code).toBe(0)
+    const body = one(started.stdout)
+    expect(Object.keys(body)).toEqual(["ok", "runId", "slug", "harness", "lock", "provenance"])
+    expect(body.provenance).toEqual(prov)
+    expect(JSON.parse(readFileSync(p.runFile, "utf8")).provenance).toEqual(prov)
+    const start = readFileSync(join(p.root, ".opencode", "goals", "prov", "ledger.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((e) => e.type === "start")
+    expect(start).toMatchObject({ runId: body.runId, provenance: prov, actorSessionID: prov.actor })
+    expect(one((await bin(p.root, ["status", "--json", "prov"])).stdout)).toMatchObject({ state: "live", runId: body.runId, provenance: prov })
+  }, 30000)
+
   test("without --json the start answers as it always did", async () => {
     const p = project("plain", GOAL("plain"))
     const started = await bin(p.root, ["start", "plain", "--session", "ses_worker"], { CLEO_HOOK_PROVIDER: "claude-code" })

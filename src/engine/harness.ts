@@ -99,7 +99,7 @@ export function capabilityList(capabilities: HarnessCapabilities): string[] {
 
 export type AdmissionSurface =
   | { kind: "in-process"; tool: string }
-  | { kind: "owner-only"; reason: string }
+  | { kind: "cleo-start"; reason: string }
 
 export type ContinuationSurface =
   | { kind: "session-prompt"; tail: TailKind; reason: string }
@@ -241,7 +241,7 @@ function tickAdapterFor(name: DispatchedHarness): HarnessAdapter {
     // CLEO does not tell the dispatcher the harness version or its capabilities
     // (harness-identity A1), so the recorded identity is name-only and says so.
     identity: () => ({ name, version: null, capabilities: null }),
-    admission: () => ({ kind: "owner-only", reason: "CLEO starts the goal; the Stop dispatcher only continues and verifies it" }),
+    admission: () => ({ kind: "cleo-start", reason: "CLEO starts the goal; the Stop dispatcher only continues and verifies it" }),
     continuation: (tail, reason) => ({ kind: "stop-block", tail, reason, payload: JSON.stringify({ decision: "block", reason }) }),
     events: () => ({ kind: "stop-only", detail: "the dispatcher sees the turn only when it ends; there is no live event stream" }),
     forms: null,
