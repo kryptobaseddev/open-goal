@@ -6936,6 +6936,7 @@ var package_default = {
   },
   devDependencies: {
     "@biomejs/biome": "^2.6.4",
+    "@cleocode/core": "2026.12.15",
     "@opencode/client": "2.0.22",
     "@opencode/plugin": "2.0.22",
     "@opencode/theme": "2.0.22",
