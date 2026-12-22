@@ -10,12 +10,15 @@
 // What is admission, and is shared: the slug's shape; one live goal per
 // session and one live run per goal, in memory and on disk; the locked
 // contract; the kickoff triage over the project's inventory; what the contract
-// needs from its harness; supersession; the workspace; the rehearsal of every
-// command check; and the run itself. Every refusal comes before the one step
-// that does work, supersession, so a refused start leaves the project as it
-// found it. What stays with the in-process engine is its richer kickoff on the
-// admitted run: workstreams, the handoff, the CLEO linkage and the kickoff
-// prompt.
+// needs from its harness; the supersedes pointer; the workspace; the rehearsal
+// of every command check; the lock re-check; the run itself; and last
+// supersession, which re-checks its predecessor before it writes. Every
+// refusal of admission comes before supersession, the one step that does
+// work, so a start admission refuses leaves the project as it found it. The
+// commit (commitStart) can still refuse after a predecessor was archived: a
+// live run found, or a refused write, just before the row is written. What
+// stays with the in-process engine is its richer kickoff on the admitted run:
+// workstreams, the handoff, the CLEO linkage and the kickoff prompt.
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import type { Contract } from "../contract/types"
@@ -31,7 +34,7 @@ import type { LaunchRequest } from "./launches"
 import { projectInventory } from "./inventory"
 import { loadContract, type ContractCache } from "./locked-contract"
 import { initialRun, isTerminal, setStatus, type RunState } from "./state"
-import { announceAfterWrite, type LedgerInput, type Store } from "./store"
+import type { LedgerInput, Store } from "./store"
 
 /**
  * Who asked for the start. It is recorded on the run's first ledger line and
@@ -52,7 +55,12 @@ export type StartPorts = {
   store: Store
   /** The engine's per-slug contract cache, passed by reference. */
   cache: ContractCache
-  /** The project's pending launch requests, as the caller holds them. The kickoff triage reads the inventory as the host lists it. */
+  /**
+   * Parity only: the in-process engine's pending launch requests, so the kickoff
+   * triage of a direct start reads the same inventory goal_prepare_launch does.
+   * The runtime's bin keeps no launch store and passes none; admission is
+   * otherwise identical without it.
+   */
   launches?: () => LaunchRequest[]
 }
 
@@ -121,8 +129,10 @@ const unrunnableSignature = (result: { raw?: unknown }): { unrunnable: boolean; 
 
 /**
  * Admit a start: every check the host applies, in its order, before a run
- * exists. Refusals are the host's own words. A refusal after supersession has
- * done its work leaves that work done, as it always did.
+ * exists. Refusals are the host's own words. Every refusal here comes before
+ * the one step that does work, superseding a predecessor, which is the last
+ * step and re-checks the predecessor first. commitStart's own refusals come
+ * after it.
  * @returns The admitted start, or the refusal.
  */
 export async function admitStart(ports: StartPorts, request: StartRequest): Promise<StartAdmitted | StartRefused> {
@@ -174,9 +184,6 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
   // cannot meet refuses the start, by name and with the way out, before any
   // work is done: before a predecessor is superseded, and before the command
   // rehearsal below.
-  // T213: a contract says what it needs from its harness. Beside the command
-  // rehearsal below, a need this adapter cannot meet refuses the start before
-  // any work is done, by name and with the way out.
   for (const need of missingCapabilities(request.adapter, contract)) {
     store.ledger(slug, { type: "capability-unsupported", lock, harness: request.adapter.identity().name, capability: need.capability, neededBy: need.neededBy, remedy: need.remedy })
     return refuse(unsupportedCapability(request.adapter, need))
@@ -184,6 +191,10 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
   // T031: the supersession admission rule — a supersedes pointer must
   // resolve, match the predecessor's lock, and the predecessor must be
   // terminal (or the owner explicitly acknowledges superseding mid-flight).
+  // T258: only the pointer is checked here; the predecessor is superseded
+  // after the workspace, the rehearsal and the lock re-check, as the last
+  // step, so a refused start never archives it.
+  let supersession: { oldSlug: string; lockPrefix: string; predecessorRun: RunState | undefined } | undefined
   if (contract.supersedes) {
     const [oldSlug, lockPrefix] = contract.supersedes.split("@") as [string, string]
     const predecessorRun = store.readRun(oldSlug)
@@ -193,20 +204,7 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
     if (predecessorRun && !predecessorLock.startsWith(lockPrefix!)) return refuse(`Refused: supersedes references ${oldSlug}@${lockPrefix}, but its run lock is ${predecessorLock.slice(0, 12)}… — the predecessor changed since the pointer was written; update the pointer.`)
     if (predecessorRun && !isTerminal(predecessorRun.status) && !request.acknowledgeSupersede)
       return refuse(`Refused: "${oldSlug}" is still ${predecessorRun.status}. Superseding a live predecessor forks the audit trail — abort it first, or start with /goal start ${slug} acknowledge-supersede to record your explicit acknowledgment.`, { predecessor: oldSlug, status: predecessorRun.status })
-    // flip the predecessor terminal, archive it (demote never delete), ledger both sides
-    if (predecessorRun) {
-      const liveState = [...runs.values()].find((s) => s.slug === oldSlug)
-      if (liveState) {
-        setStatus(liveState, "superseded", `superseded by ${slug}`)
-        request.onPredecessorSuperseded?.(liveState)
-      } else setStatus(predecessorRun, "superseded", `superseded by ${slug}`)
-      const finalState = liveState ?? predecessorRun
-      announceAfterWrite((event) => store.ledger(oldSlug, event), store.writeRun(finalState).written, [{ type: "superseded-by", by: slug, atLock: lock, acknowledged: !!request.acknowledgeSupersede }])
-      store.archive(oldSlug)
-    } else {
-      store.ledger(oldSlug, { type: "superseded-by", by: slug, atLock: lock, acknowledged: !!request.acknowledgeSupersede, note: "predecessor was already archived" })
-    }
-    store.ledger(slug, { type: "supersession", of: oldSlug, atLock: lockPrefix, acknowledged: !!request.acknowledgeSupersede })
+    supersession = { oldSlug, lockPrefix, predecessorRun }
   }
   // T036: start-time rehearsal — run every command check once BEFORE
   // locking. A check whose text cannot run at all refuses the start; a
@@ -248,6 +246,39 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
   // run and the adapter can never disagree.
   const state = initialRun(contract, { sessionID, runId: runId(), lock, commit: headCommit(exec), harness: request.adapter.identity() })
   state.fingerprint = fingerprint(exec)
+  // The one step that does work: flip the predecessor terminal, archive it
+  // (demote never delete), ledger both sides. T258: the rehearsal awaited, so
+  // the predecessor is read again and checked again here, with no await
+  // between that read, its write and its archive. Another start may have
+  // archived it, restarted it, or advanced or amended it meanwhile; then this
+  // start is refused and the predecessor is left exactly as it is.
+  if (supersession) {
+    const { oldSlug, lockPrefix, predecessorRun } = supersession
+    const changed = (what: string) =>
+      refuse(`Refused: "${oldSlug}", which this goal supersedes, ${what} while the start was rehearsed; nothing was superseded and no run was created. Inspect "${oldSlug}" and /goal start ${slug} again.`)
+    const now = store.readRun(oldSlug)
+    if (predecessorRun) {
+      if (!now) return changed(store.archivedSlugs().includes(oldSlug) ? "was archived" : "disappeared")
+      if (now.runId !== predecessorRun.runId) return changed(`was restarted (run ${now.runId})`)
+      if (!now.lock.startsWith(lockPrefix)) return changed("was amended")
+      if (isTerminal(predecessorRun.status) && !isTerminal(now.status)) return changed(`is ${now.status} again`)
+      if (!isTerminal(now.status) && !request.acknowledgeSupersede) return changed(`is ${now.status}`)
+      const liveState = [...runs.values()].find((r) => r.slug === oldSlug)
+      // The write goes through a copy: the caller's run is changed only once the row is on disk.
+      const next = setStatus({ ...(liveState ?? now) }, "superseded", `superseded by ${slug}`)
+      if (!store.writeRun(next).written) return changed("advanced")
+      store.ledger(oldSlug, { type: "superseded-by", by: slug, atLock: lock, acknowledged: !!request.acknowledgeSupersede })
+      if (liveState) {
+        Object.assign(liveState, next)
+        request.onPredecessorSuperseded?.(liveState)
+      }
+      store.archive(oldSlug)
+    } else {
+      if (now) return changed("came back live")
+      store.ledger(oldSlug, { type: "superseded-by", by: slug, atLock: lock, acknowledged: !!request.acknowledgeSupersede, note: "predecessor was already archived" })
+    }
+    store.ledger(slug, { type: "supersession", of: oldSlug, atLock: lockPrefix, acknowledged: !!request.acknowledgeSupersede })
+  }
   return { ok: true, contract, lock, text, exec, state, rehearsal }
 }
 

@@ -4,7 +4,6 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
 import { CLEO_HOOK_PROVIDER, dispatcherIdentity, harnessFromHookProvider, opencodeIdentity, type HarnessIdentity } from "../../src/engine/harness-identity"
-import type { LedgerEvent } from "../../src/engine/store"
 import { initialRun, type RunState } from "../../src/engine/state"
 import { adapterFor, type HarnessAdapter, type HarnessCapabilities } from "../../src/engine/harness"
 import { tick, type TickStore } from "../../src/engine/tick"
@@ -146,8 +145,8 @@ describe("a Stop on a harness that cannot run the goal never drives it (T213)", 
 
   test("the reason is said once per run and lock, however many Stops arrive; the log says it every time", async () => {
     const h = storeWith(NEEDING, run({ harness: opencodeIdentity("0.13.2") }))
-    h.store.recent = () => h.events as LedgerEvent[]
-    const arrive = async () => tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "claude-code" }, payload: stop })
+    const recentEvents = () => h.events
+    const arrive = async () => tick({ root: project(), store: h.store, recentEvents, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "claude-code" }, payload: stop })
     await arrive()
     await arrive()
     await arrive()
