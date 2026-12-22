@@ -14,7 +14,8 @@ export const GOAL_STATE_SCHEMA = "open-goal.status/v1"
 /**
  * A status read that has no honest answer. E_STATUS: the slug is not a goal id.
  * E_STATE_CORRUPT: a run.json exists but is not a readable run (invalid JSON,
- * duplicated keys, not version 1), so it is never reported as missing. Any
+ * duplicated keys, not version 1, or missing a field status/v1 reports: T275),
+ * so it is never reported as missing. Any
  * other failure (an I/O error on the run or its ledger) is the bin's E_INTERNAL.
  */
 export class GoalStateError extends Error {
@@ -23,15 +24,19 @@ export class GoalStateError extends Error {
   }
 }
 
-/** The run in one tier, or undefined when there is none; a run.json that is there but unreadable throws. */
-function readTier(store: Store, slug: string, archived: boolean): RunState | undefined {
+/** T275: the fields status/v1 reports from a run, each with the type it must have. */
+const RUN_FIELDS = { runId: "string", lock: "string", status: "string", turn: "number", updatedAt: "number" } as const
+
+/** The run in one tier, or undefined when there is none; a run.json that is there but unreadable throws (T275: `ocg start` too). */
+export function readTier(store: Store, slug: string, archived: boolean): RunState | undefined {
   const options = archived ? { archived: true } : {}
   const raw = store.readRunRaw(slug, options)
   if (!raw) return undefined
   const run = store.readRun(slug, options)
-  if (run) return run
+  const missing = run ? Object.entries(RUN_FIELDS).filter(([key, type]) => typeof (run as Record<string, unknown>)[key] !== type).map(([key]) => key) : []
+  if (run && !missing.length) return run
   const where = archived ? "archived run.json" : "run.json"
-  throw new GoalStateError("E_STATE_CORRUPT", raw.duplicates.length ? `the ${where} for "${slug}" repeats keys (${raw.duplicates.join(", ")}); it is not read as a run` : `the ${where} for "${slug}" is not a readable version-1 run record`)
+  throw new GoalStateError("E_STATE_CORRUPT", raw.duplicates.length ? `the ${where} for "${slug}" repeats keys (${raw.duplicates.join(", ")}); it is not read as a run` : missing.length ? `the ${where} for "${slug}" lacks ${missing.join(", ")}; it is not read as a run` : `the ${where} for "${slug}" is not a readable version-1 run record`)
 }
 
 /** What holds the run from moving on its own: a blocker, a wait, or a pending continuation. */
@@ -59,7 +64,7 @@ export type GoalStateJson = {
   provenance?: StartProvenance
 }
 
-/** The goal's ledger, from wherever its folder is (active or archived); tolerant of a torn line. */
+/** The goal's ledger, from wherever its folder is (active or archived); tolerant of a torn line, and (T275) of one that is not an object. */
 function ledgerOf(dir: string): LedgerEvent[] {
   const path = join(dir, "ledger.jsonl")
   if (!existsSync(path)) return []
@@ -68,7 +73,8 @@ function ledgerOf(dir: string): LedgerEvent[] {
     .filter(Boolean)
     .flatMap((line) => {
       try {
-        return [JSON.parse(line) as LedgerEvent]
+        const event: unknown = JSON.parse(line)
+        return event !== null && typeof event === "object" ? [event as LedgerEvent] : []
       } catch {
         return []
       }

@@ -151,7 +151,7 @@ describe("every refusal of a start carries the code of its kind (T266)", () => {
   })
 
   test("every code of the table is one some refusal returns, or the bin's own (usage, internal), each with its exit", () => {
-    const bin = ["E_USAGE", "E_INTERNAL"]
+    const bin = ["E_USAGE", "E_STATE_CORRUPT", "E_INTERNAL"]
     expect([...seen, ...bin].sort()).toEqual(Object.keys(START_JSON_CODES).sort())
     expect(startRefusal("E_USAGE", "usage").exit).toBe(2)
     for (const code of seen) expect(startRefusal(code, "r")).toEqual({ body: { ok: false, code, reason: "r" }, exit: 1 })
@@ -276,6 +276,21 @@ describe("ocg status --json <slug>: open-goal.status/v1, read-only (T266)", () =
     expect(codeFor()).toBe("E_STATE_CORRUPT")
     writeFileSync(join(p.store.dir("g"), "run.json"), '{"version":2}')
     expect(codeFor()).toBe("E_STATE_CORRUPT")
+    // T275: version 1 but none of the fields status/v1 reports
+    writeFileSync(join(p.store.dir("g"), "run.json"), '{"version":1}')
+    expect(codeFor()).toBe("E_STATE_CORRUPT")
+    expect(() => goalState(p.store, "g")).toThrow("lacks runId, lock, status, turn, updatedAt")
+  })
+
+  test("T275: a ledger line that is JSON null (or another non-object) is skipped like a torn line", async () => {
+    const p = project()
+    const admitted = await ask(p.ports())
+    if (!admitted.ok) throw new Error("not admitted")
+    expect(commitStart(p.ports(), admitted, { sessionID: "ses_worker", source: "command" }).ok).toBe(true)
+    p.store.ledger("g", { type: "turn", turn: 1, kind: "tick", t: 5000 })
+    const ledger = join(p.store.locate("g"), "ledger.jsonl")
+    writeFileSync(ledger, `${readFileSync(ledger, "utf8")}null\n7\n"x"\n{ torn\n`)
+    expect(goalState(p.store, "g")).toMatchObject({ state: "live", runId: admitted.state.runId, lastTick: { at: 5000, turn: 1 } })
   })
 })
 

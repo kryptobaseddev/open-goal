@@ -312,7 +312,7 @@ that each one maps to a row.
 | `E_WRITE_REFUSED` | 1 | the run record on disk is a newer generation; nothing was started |
 | `E_INTERNAL` | 1 | the bin failed unexpectedly (an unresolvable `.cleo/goal-store.json`, an uncaught error); `reason` says how |
 | `E_STATUS` | 1 | `status --json <slug>` only: the slug is not a goal id (a flag such as `-bad` included) |
-| `E_STATE_CORRUPT` | 1 | `status --json <slug>` only: the run.json is there but is not a readable run (invalid JSON, repeated keys, not version 1); never reported as missing |
+| `E_STATE_CORRUPT` | 1 | `status --json <slug>`, and `start` (T275): the run.json is there but is not a readable run (invalid JSON, repeated keys, not version 1, or missing `runId`, `lock`, `status`, `turn` or `updatedAt`); never reported as missing, never started over |
 
 **`ocg status --json <slug>`** reads one goal through the engine store and
 writes nothing. It answers in `open-goal.status/v1` with every key present:

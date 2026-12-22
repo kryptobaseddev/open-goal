@@ -194,4 +194,15 @@ describe.skipIf(!Bun.which("node"))("node dist/cli.js start --json (T266)", () =
     expect(corrupt.code).toBe(1)
     expect(one(corrupt.stdout)).toMatchObject({ ok: false, code: "E_STATE_CORRUPT", reason: expect.stringContaining("run.json") })
   }, 30000)
+
+  test("T275: start over a corrupt run.json refuses with E_STATE_CORRUPT and leaves its bytes as they were", async () => {
+    const p = project("rotten", GOAL("rotten"))
+    for (const bytes of ["{ torn", '{"version":1}']) {
+      writeFileSync(p.runFile, bytes)
+      const r = await bin(p.root, ["start", "rotten", "--session", "ses_worker", "--json"], { CLEO_HOOK_PROVIDER: "claude-code" })
+      expect(r.code).toBe(1)
+      expect(one(r.stdout)).toMatchObject({ ok: false, code: "E_STATE_CORRUPT", reason: expect.stringContaining("nothing was started") })
+      expect(readFileSync(p.runFile, "utf8")).toBe(bytes)
+    }
+  }, 30000)
 })

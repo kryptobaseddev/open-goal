@@ -46,9 +46,9 @@ import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
 import { loadContractProvider } from "../src/contract/provider"
 import { witnessStart } from "../src/engine/lineage-store"
 import { AttributionStore, opencodeDataDir, writeStartRecord } from "../src/engine/attribution-store"
-import { admitStart, commitStart, type StartPorts } from "../src/engine/start"
+import { admitStart, commitStart, SLUG_SHAPE, type StartPorts } from "../src/engine/start"
 import { parseProvenance, splitValueFlags, START_VALUE_FLAGS, startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
-import { goalState, GoalStateError } from "../src/cli/goal-state"
+import { goalState, GoalStateError, readTier } from "../src/cli/goal-state"
 
 // T281: `--session=id` and the like are the same flags as `--session id`.
 const argv = splitValueFlags(process.argv.slice(2))
@@ -279,6 +279,16 @@ if (sub === "start") {
     console.error(`ocg start: ${reason}`)
     const refusal = startRefusal(code, reason)
     answer(json ? refusal.body : { ok: false, slug, reason }, json ? refusal.exit : 1)
+  }
+  // T275: a run.json that is there but is not a readable run is refused, never
+  // started over (admission reads it as no run). A bad slug is admission's E_SLUG.
+  if (SLUG_SHAPE.test(slug)) {
+    try {
+      readTier(store, slug, false)
+    } catch (error) {
+      if (error instanceof GoalStateError) refuse("E_STATE_CORRUPT", `${error.message}; nothing was started. Inspect or move it, then start again.`)
+      throw error
+    }
   }
   const adapter = tickAdapter(process.env)
   // T213: say so when the harness is not known. The run records its harness
