@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test"
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { githubProof, githubRepo, prTasks, proofEnv, proofGitFlags, proofTools, spawnRun, trustedDir, type ProofRun, type ProofTools } from "../../src/server/github-proof"
+import { githubProof, githubRepo, prTasks, proofEnv, proofGitFlags, proofTools, spawnRun, trustedDir, verifyTool, type ProofRun, type ProofTools } from "../../src/server/github-proof"
 
 // T197/T216 (owner decisions, rounds 2-6): a delegated or lineage act over a
 // protected change needs GitHub's proof, read in a host-owned mirror and
@@ -32,6 +32,7 @@ function world(protect = ["oracle.txt", "other.txt"]) {
   chmodSync(join(dir, "git"), 0o755)
   const tools: ProofTools = { ...proofTools({ PATH: process.env.PATH, HOME: dir }, dir, join(dir, "proof-home")), git: join(dir, "git"), gh: "gh", cleo: "cleo" }
   delete tools.missing
+  delete tools.pins
   const prs: Pr[] = []
   const commit = (files: Record<string, string>, msg = "c") => { for (const [f, v] of Object.entries(files)) { mkdirSync(join(work, f, ".."), { recursive: true }); writeFileSync(join(work, f), v) } return sh(`git add -A && git commit -qm '${msg}' && git rev-parse HEAD`) }
   const push = () => sh(`git push -q -f ${bare} main:refs/heads/main ${prs.map((p) => `${p.head}:refs/pull/${p.number}/head`).join(" ")}`)
@@ -192,7 +193,7 @@ describe("githubProof: what is refused", () => {
     expect((await w.prove(base, merge))[0]?.github).toMatchObject({ verified: false, why: expect.stringContaining("unknown: gh could not read") })
     w.gh.down(false)
     expect((await w.prove(base, merge, { remote: "/srv/widgets.git" }))[0]?.github).toMatchObject({ verified: false, why: expect.stringContaining("not a GitHub repository") })
-    expect((await w.prove(base, merge, { tools: { ...w.tools, missing: ["gh", "cleo"] } }))[0]?.github).toMatchObject({ verified: false, why: expect.stringContaining("root-owned directory") })
+    expect((await w.prove(base, merge, { tools: { ...w.tools, missing: ["gh", "cleo"] } }))[0]?.github).toMatchObject({ verified: false, why: expect.stringContaining("not found: gh, cleo") })
   })
 })
 
@@ -207,18 +208,43 @@ describe("the proof's own environment and binaries", () => {
     expect(proofEnv(t, "cleo", "acme/widgets").GH_REPO).toBe("acme/widgets")
     expect(proofGitFlags(t).join(" ")).toContain("--no-replace-objects -c protocol.allow=never -c protocol.https.allow=always -c core.fsmonitor= -c core.hooksPath=/dev/null")
   })
-  test("MEDIUM 5: binaries come only from root-owned directories; a relative or user-writable PATH entry is skipped", () => {
+  test("MEDIUM 5 (lead decision): root-owned dirs first, then absolute PATH entries such as a user-owned Homebrew prefix; never a relative entry", () => {
     const mine = mkdtempSync(join(tmpdir(), "ocg-bin-"))
     for (const b of ["git", "gh", "cleo"]) { writeFileSync(join(mine, b), "#!/bin/sh\n"); chmodSync(join(mine, b), 0o755) }
+    mkdirSync(join(mine, ".bin"))
+    for (const b of ["gh", "cleo"]) { writeFileSync(join(mine, ".bin", b), "#!/bin/sh\n"); chmodSync(join(mine, ".bin", b), 0o755) }
     expect(trustedDir(mine)).toBe(false)
     expect(trustedDir(".bin")).toBe(false)
-    const t = proofTools({ PATH: `.bin:${mine}:/usr/bin` }, mine, join(mine, "h"))
-    expect(t.gh.startsWith(mine)).toBe(false)
-    expect(t.cleo.startsWith(mine)).toBe(false)
-    if (trustedDir("/usr/bin")) expect(t.git).toBe("/usr/bin/git")
-    expect(t.missing).toContain("cleo")
-    // The host's own OPEN_GOAL_PROOF_PATH names the directories instead (owner-asserted).
-    expect(proofTools({ PATH: "/usr/bin", OPEN_GOAL_PROOF_PATH: mine }, "/", join(mine, "h")).cleo).toBe(join(mine, "cleo"))
+    // Homebrew-style: a user-owned absolute directory works, pinned by realpath and sha256.
+    const brew = proofTools({ PATH: `.bin:${mine}` }, mine, join(mine, "h"))
+    expect([brew.gh, brew.cleo, brew.missing]).toEqual([join(mine, "gh"), join(mine, "cleo"), undefined])
+    expect(brew.pins?.[join(mine, "gh")]?.sha256).toMatch(/^[0-9a-f]{64}$/)
+    expect(verifyTool(brew, brew.gh)).toBeUndefined()
+    // A relative entry is never used, even when it is first.
+    const rel = proofTools({ PATH: ".bin" }, mine, join(mine, "h"))
+    expect(rel.missing).toEqual(["git", "gh", "cleo"])
+    // A root-owned directory wins over a user-owned one.
+    if (trustedDir("/usr/bin")) expect(proofTools({ PATH: `${mine}:/usr/bin` }, mine, join(mine, "h")).git).toBe("/usr/bin/git")
+    // The host's own OPEN_GOAL_PROOF_PATH names the directories instead; a relative entry there is the project's.
+    expect(proofTools({ PATH: "/usr/bin", OPEN_GOAL_PROOF_PATH: ".bin" }, mine, join(mine, "h")).cleo).toBe(join(mine, ".bin", "cleo"))
+  })
+  test("MEDIUM 5: a binary swapped after host start is refused, by hash or by realpath", async () => {
+    const mine = mkdtempSync(join(tmpdir(), "ocg-bin-"))
+    for (const b of ["git", "gh", "cleo"]) { writeFileSync(join(mine, b), "#!/bin/sh\n"); chmodSync(join(mine, b), 0o755) }
+    const tools = proofTools({ PATH: mine }, mine, join(mine, "h"))
+    let ran = 0
+    const run: ProofRun = async () => { ran++; return { stdout: JSON.stringify({ default_branch: "main" }), exit: 0 } }
+    const prove = () => githubProof({ root: mine, mirror: join(mine, "m.git"), remote: "https://github.com/acme/widgets.git", base: "a".repeat(40), to: "b".repeat(40), protect: ["o"], prefix: "", lineage: { sessions: new Set(), cleo: new Set() }, tools }, run)
+    writeFileSync(join(mine, "gh"), "#!/bin/sh\necho swapped\n")
+    expect(verifyTool(tools, tools.gh)).toContain("sha256 differs")
+    expect((await prove())[0]?.github).toMatchObject({ verified: false, why: expect.stringContaining("refused: ") })
+    expect(ran).toBe(0)
+    writeFileSync(join(mine, "gh"), "#!/bin/sh\n")
+    expect(verifyTool(tools, tools.gh)).toBeUndefined()
+    writeFileSync(join(mine, "other"), "#!/bin/sh\n")
+    rmSync(join(mine, "gh"))
+    symlinkSync(join(mine, "other"), join(mine, "gh"))
+    expect(verifyTool(tools, tools.gh)).toContain("now resolves to")
   })
   test("CRITICAL B: a hostile ~/.gitconfig (insteadOf to a worker-owned repo, plus fsmonitor) changes nothing", async () => {
     const w = world()
@@ -240,6 +266,7 @@ describe("the proof's own environment and binaries", () => {
     chmodSync(join(w.dir, "mon.sh"), 0o755)
     const hostile = { ...proofTools({ PATH: process.env.PATH, HOME: home, GIT_CONFIG_GLOBAL: join(home, ".gitconfig"), GIT_DIR: evil }, w.dir, join(w.dir, "proof-home2")), git: w.tools.git, gh: "gh", cleo: "cleo" }
     delete hostile.missing
+    delete hostile.pins
     expect((await w.prove(base, steered, { tools: hostile }))[0]?.github?.verified).toBe(false)
     expect(w.verified(await w.prove(base, merge, { tools: hostile }))).toBe(true)
     expect(await Bun.file(join(w.dir, "fsmonitor-ran")).exists()).toBe(false)

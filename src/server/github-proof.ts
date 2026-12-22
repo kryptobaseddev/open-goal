@@ -12,10 +12,12 @@
 // no GIT_*, no system or global git config, HOME and XDG_CONFIG_HOME in an
 // empty host-owned dir, only https, no fsmonitor, hooks or replace objects;
 // gh gets the host's own config dir and an explicit repository; git, gh and
-// cleo come only from root-owned directories (or the host's own
-// OPEN_GOAL_PROOF_PATH). Every failure (gh, network, git, cleo) is unknown,
+// cleo are resolved once at host start (root-owned directories first, then
+// absolute PATH entries, or the host's own OPEN_GOAL_PROOF_PATH) and pinned
+// by realpath and sha256, re-verified before every proof process. Every failure (gh, network, git, cleo) is unknown,
 // and unknown is never a proof.
-import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
 import type { CommitFacts, GithubProof } from "../engine/delegation"
 import { matchesAny } from "../util/git"
@@ -39,12 +41,13 @@ export const spawnRun: ProofRun = (command, args, cwd, timeoutMs, env) =>
 
 /** What the proof runs, pinned once at host start from the host's own
  *  environment: absolute binaries, the base environment, an empty host-owned
- *  HOME for git, and gh's config dir. `missing` names a binary that was not
- *  found in a trusted directory; the proof then refuses. */
-export type ProofTools = { git: string; gh: string; cleo: string; env: Record<string, string>; home: string; ghConfigDir: string; missing?: string[] }
+ *  HOME for git, and gh's config dir. `pins` holds each binary's realpath and
+ *  sha256 taken at start (re-verified before every proof process). `missing`
+ *  names a binary that was not found; the proof then refuses. */
+export type ProofTools = { git: string; gh: string; cleo: string; env: Record<string, string>; home: string; ghConfigDir: string; pins?: Record<string, { real: string; sha256: string }>; missing?: string[] }
 
-/** A directory a binary may be taken from: absolute, root-owned, and not
- *  writable by group or others (a same-user worker cannot plant a binary). */
+/** A directory a binary is preferred from: absolute, root-owned, and not
+ *  writable by group or others. */
 export function trustedDir(dir: string): boolean {
   if (!isAbsolute(dir)) return false
   try {
@@ -55,25 +58,47 @@ export function trustedDir(dir: string): boolean {
   }
 }
 
-/** git, gh and cleo from the host's PATH, taking only trusted directories
- *  (relative and user-writable entries are skipped). OPEN_GOAL_PROOF_PATH in
- *  the host's own environment, when set, names the directories instead (an
- *  owner-asserted list, read once at start; a worker cannot change the host's
- *  environment); a relative entry there is resolved against the project root. */
+const sha256 = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex")
+
+/** git, gh and cleo, resolved once at host start (lead decision, round 6).
+ *  OPEN_GOAL_PROOF_PATH in the host's own environment, when set, names the
+ *  directories (a relative entry there is resolved against the project root).
+ *  Otherwise the host's PATH: root-owned directories first, then its other
+ *  ABSOLUTE entries (a Homebrew prefix, ~/.local/bin); a relative entry is
+ *  never used. Trust on first use: a worker cannot change the host process's
+ *  start environment, and each binary is pinned by realpath and sha256 here,
+ *  so a later swap is caught by `verifyTools`. */
 export function proofTools(hostEnv: Record<string, string | undefined>, root: string, home: string): ProofTools {
   const env: Record<string, string> = {}
   for (const [k, v] of Object.entries(hostEnv)) if (v !== undefined && !/^GIT_/.test(k) && k !== "GH_REPO" && k !== "GH_HOST" && k !== "OPEN_GOAL_PROOF_PATH") env[k] = v
   const asserted = hostEnv.OPEN_GOAL_PROOF_PATH
-  const dirs = asserted ? asserted.split(":").filter(Boolean).map((d) => resolve(root, d)) : (hostEnv.PATH ?? "").split(":").filter(trustedDir)
-  const missing: string[] = []
+  const path = (hostEnv.PATH ?? "").split(":").filter(isAbsolute)
+  const dirs = asserted ? asserted.split(":").filter(Boolean).map((d) => resolve(root, d)) : [...path.filter(trustedDir), ...path.filter((d) => !trustedDir(d))]
+  const missing: string[] = [], pins: NonNullable<ProofTools["pins"]> = {}
   const which = (bin: string) => {
-    for (const dir of dirs) { const file = join(dir, bin); try { if (statSync(file).isFile() && (statSync(file).mode & 0o111)) return file } catch {} }
+    for (const dir of dirs) {
+      const file = join(dir, bin)
+      try { if (statSync(file).isFile() && (statSync(file).mode & 0o111)) { const real = realpathSync(file); pins[file] = { real, sha256: sha256(real) }; return file } } catch {}
+    }
     missing.push(bin)
     return bin
   }
   const ghConfigDir = hostEnv.GH_CONFIG_DIR || join(hostEnv.XDG_CONFIG_HOME || join(hostEnv.HOME ?? "", ".config"), "gh")
   try { mkdirSync(home, { recursive: true }) } catch {}
-  return { git: which("git"), gh: which("gh"), cleo: which("cleo"), env, home, ghConfigDir, ...(missing.length ? { missing } : {}) }
+  return { git: which("git"), gh: which("gh"), cleo: which("cleo"), env, home, ghConfigDir, pins, ...(missing.length ? { missing } : {}) }
+}
+
+/** Why a pinned binary may no longer run: its realpath or its sha256 differs
+ *  from the one taken at host start. undefined when it is unchanged (or the
+ *  command carries no pin: only a caller-built ProofTools, as in tests). */
+export function verifyTool(tools: ProofTools, command: string): string | undefined {
+  const pin = tools.pins?.[command]
+  if (!pin) return tools.pins && isAbsolute(command) && [tools.git, tools.gh, tools.cleo].includes(command) ? `${command} was not pinned at host start` : undefined
+  let real: string
+  try { real = realpathSync(command) } catch { return `${command} is gone since the host started` }
+  if (real !== pin.real) return `${command} now resolves to ${real}, not ${pin.real} as at host start`
+  try { if (sha256(real) !== pin.sha256) return `${real} changed since the host started (its sha256 differs)` } catch { return `${real} cannot be read` }
+  return undefined
 }
 
 /** The environment of one proof process. git: no system or global config,
@@ -151,11 +176,25 @@ const trailerIds = (text: string) => [...text.matchAll(/^Cleo-(?:Session|Agent):
  */
 export async function githubProof(input: { root: string; mirror: string; remote: string | undefined; base: string; to: string; protect: readonly string[]; prefix: string; lineage: ReviewLineage; tools: ProofTools }, run: ProofRun = spawnRun): Promise<CommitFacts[]> {
   const fail = (sha: string, why: string, pr?: number): CommitFacts[] => [{ sha, trailers: "", github: { verified: false, why, ...(pr ? { pr } : {}) } }]
+  const { tools, to } = input
+  // Every proof process first re-verifies its binary's pin; any mismatch
+  // refuses the whole act with the reason.
+  let tampered: string | undefined
+  const pinned: ProofRun = (command, args, cwd, t, env) => {
+    const bad = tampered ?? verifyTool(tools, command)
+    if (bad) { tampered = bad; return Promise.resolve({ stdout: "", exit: 1 }) }
+    return run(command, args, cwd, t, env)
+  }
+  const steps = await proveWith(input, pinned, fail)
+  return tampered ? fail(to, `refused: ${tampered}`) : steps
+}
+
+async function proveWith(input: Parameters<typeof githubProof>[0], run: ProofRun, fail: (sha: string, why: string, pr?: number) => CommitFacts[]): Promise<CommitFacts[]> {
   const { tools, to, base } = input
   if (!input.remote) return fail(to, "the run recorded no remote when it started, so no default branch can prove it")
   const repo = githubRepo(input.remote)
   if (!repo) return fail(to, `the run's remote ${input.remote} is not a GitHub repository`)
-  if (tools.missing?.length) return fail(to, `delegation needs git, gh and cleo from a root-owned directory that only root can write (or OPEN_GOAL_PROOF_PATH in the host's environment); not found: ${tools.missing.join(", ")}`)
+  if (tools.missing?.length) return fail(to, `delegation needs git, gh and cleo on the host's PATH (absolute entries) or OPEN_GOAL_PROOF_PATH when the host starts; not found: ${tools.missing.join(", ")}`)
   const url = `https://github.com/${repo}.git`
   const gh = (args: string[]) => run(tools.gh, args, input.root, 30_000, proofEnv(tools, "gh"))
   const git = (args: string[], timeout = 30_000) => run(tools.git, [...proofGitFlags(tools), ...args], input.mirror, timeout, proofEnv(tools, "git"))

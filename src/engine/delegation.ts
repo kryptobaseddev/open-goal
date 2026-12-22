@@ -33,6 +33,16 @@
 // repository actually merged, and the ledger records every delegated act
 // with the proof it used.
 //
+// The proof's binaries (lead decision, round 6), trust on first use: git, gh
+// and cleo are resolved when the host starts, from OPEN_GOAL_PROOF_PATH if the
+// host's environment sets it, else from the host's PATH (root-owned
+// directories first, then any other ABSOLUTE entry, such as a user-owned
+// Homebrew prefix; never a relative entry). Each is pinned by realpath and
+// sha256 at start and both are re-verified before every proof process; a
+// mismatch refuses the act with the reason. A worker cannot change the host
+// process's start environment, and a later swap of a binary is caught by the
+// hash. What the host trusted at start is not re-judged.
+//
 // The host's local commit attribution (src/server/attribution-store.ts) is
 // audit only: it journals which session's turn made which commits
 // (commits-attributed) and widens the lineage a reviewer must stand outside
