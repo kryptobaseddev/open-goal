@@ -12,7 +12,10 @@ const result = await Bun.build({
   root,
   target: "node",
   format: "esm",
-  minify: false,
+  // T267: whitespace and syntax minified for a smaller bin (size only; cold start
+  // is Node's own startup). Identifiers are kept: Bun 1.4 ignores keepNames, and
+  // an uncaught error must still name its class (StoreRootError, not "H").
+  minify: { whitespace: true, syntax: true, identifiers: false },
   // T239: the optional @cleocode/core peer is loaded at runtime, never inlined.
   external: ["@cleocode/core", "@cleocode/core/*"],
 })
