@@ -16,6 +16,10 @@ function launchingHost() {
   }), {}, { plugin: process.env.OCGOAL_GIT_SPEC })
 }
 
+/** The ledger once it holds every one of `types`: the run's row is on disk before its start is journaled. */
+const journaled = (host: Awaited<ReturnType<typeof launchingHost>>, types: string[]) =>
+  until(async () => { const all = await ledger(host).catch(() => []); return types.every((type) => all.some((event) => event.type === type)) ? all : undefined }, 10000)
+
 test("fresh actual owner chat starts the exact reviewed draft after form expiry, without replaying the old choice", async () => {
   const host = await launchingHost()
   try {
@@ -40,7 +44,8 @@ test("fresh actual owner chat starts the exact reviewed draft after form expiry,
       if (process.env.OCGOAL_P0_PROOF) await Bun.write(join(process.env.OCGOAL_P0_PROOF, "chat-launch.json"), JSON.stringify({ provenance,
         project: host.project, original, run: started, ledger: await ledger(host), context: await host.client.session.context({ sessionID }) }, null, 2))
     }
-    const events = await ledger(host)
+    // The run's row is on disk before the engine witnesses it and journals the start (T263): wait for those lines.
+    const events = await journaled(host, ["start", "owner-message-consumed"])
     expect(events.filter((event) => event.type === "start")).toHaveLength(1)
     const consumed = events.filter((event) => event.type === "owner-message-consumed")
     expect(consumed).toHaveLength(1)
@@ -105,7 +110,7 @@ test("actual owner start chat unholds only its exact pending launch form and cre
     expect((await host.client.session.form.get({ sessionID, formID: form.id })).state.status).toBe("pending")
     await host.client.session.prompt({ sessionID, text: "Start the goal now." } as never)
     await until(async () => await run(host).catch(() => undefined), 10000)
-    const events = await ledger(host)
+    const events = await journaled(host, ["start", "owner-message-consumed", "launch-chat-unheld"])
     expect(events.filter((event) => event.type === "start")).toHaveLength(1)
     expect(events.filter((event) => event.type === "owner-message-consumed")).toHaveLength(1)
     expect(events.filter((event) => event.type === "launch-chat-unheld")).toHaveLength(1)
