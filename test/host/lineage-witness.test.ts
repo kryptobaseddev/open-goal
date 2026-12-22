@@ -136,7 +136,8 @@ async function strangerRefusedAndLeadSigns(host: Host, io: Act, lead: string, ou
   const done: RunRecord = await run(host)
   expect(done.parentSessionID).toBe(lead)
   expect(done.criteria.C1).toMatchObject({ status: "pass", by: "human" })
-  const events = await ledger(host)
+  // complete is on disk before the act is journaled: wait for its line
+  const events = await until(async () => { const all = await ledger(host).catch(() => []); return all.some((e) => e.type === "parent-act" && e.action === "approve") ? all : undefined }, 30000, 100)
   expect(events.some((e) => e.type === "parent-act" && e.actorSessionID === outsider)).toBe(false)
   expect(events.find((e) => e.type === "parent-act" && e.action === "approve")).toMatchObject({ actorSessionID: lead, standing: "parent", ok: true })
   return done
@@ -195,7 +196,8 @@ describe("who launched a goal is what the engine observed, never what a record s
       const done: RunRecord = await run(host)
       expect(done.parentSessionID).toBe(lead)
       expect(done.criteria.C1).toMatchObject({ status: "pass", by: "human" })
-      const events = await ledger(host)
+      // complete is on disk before the act is journaled: wait for its line
+      const events = await until(async () => { const all = await ledger(host).catch(() => []); return all.some((e) => e.type === "parent-act" && e.action === "approve") ? all : undefined }, 30000, 100)
       expect(events.some((e) => e.type === "parent-act" && e.actorSessionID === outsider)).toBe(false)
       expect(events.find((e) => e.type === "parent-act" && e.action === "approve")).toMatchObject({ actorSessionID: lead, standing: "parent", ok: true })
     } finally {
