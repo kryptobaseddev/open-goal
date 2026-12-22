@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.13.3 — 2026-12-22
+
+Agent-first CLEO integration and a faster tick: `ocg start --json` and `status --json` for `cleo goal start`, start provenance (CLEO D001), an engine-witnessed lineage with receipt-backed human approvals, CLEO core 2026.12.18 parity with lock-skew safety, an incremental transcript read, parallel worktree git, no core load on the hot path (D002), and a smaller bin.
+
 - **A start records who made it (T277, CLEO decision D001).** `cleo-goal start` takes optional `--actor <id>`, `--on-behalf-of <id>`, `--delegation <ref>` and `--source <text>`, in any order; a value that is missing, repeated or not a single line of at most 200 characters is `E_USAGE`. They are recorded verbatim as `provenance` on the run and its `start` ledger line, echoed in the `--json` success line, and shown by `status --json <slug>` as an additive, optional `provenance` object in `open-goal.status/v1`. A start without them is unchanged. The Stop dispatcher's adapter admission kind `owner-only` is renamed `cleo-start`, with the same behaviour.
 
 - **The tick and `status` use the bundled contract and never import `@cleocode/core` (T272, owner decision D002).** The Stop-hook tick (`cleo-goal tick`) and `cleo-goal status`, `--json` and a slug included, are hot paths: they skip the optional core load, so a cold tick or status with core installed is about 60 ms faster (median of 10 on macOS: tick 204 to 143 ms, status 208 to 144 ms). `start`, `goal_status`, amendments and the in-process engine still prefer `@cleocode/core/goal` when it is installed.
