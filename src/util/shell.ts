@@ -24,71 +24,117 @@ const LIMIT = 64 * 1024
 const clip = (out: string) =>
   out.length > LIMIT ? `${out.slice(0, LIMIT / 4)}\n…[truncated ${out.length - LIMIT / 2} chars]…\n${out.slice(-LIMIT / 4)}` : out
 
-/** The no-table warning is written once per process, not once per timeout. */
-let warnedNoTable = false
+/** A failed table read is said at most once in this long, with a count of the reads it did not say. */
+export const NO_TABLE_WARNING_EVERY_MS = 60_000
 
-/** Arms the no-table warning again. For a test that asserts it is written exactly once. */
-export function armNoTableWarning(): void {
-  warnedNoTable = false
-}
+let noTableClock: () => number = Date.now
+let noTableSaidAt = Number.NEGATIVE_INFINITY
+let noTableUnsaid = 0
 
 /**
- * The parent of every process this host can see: pid to ppid. From `ps` where
- * there is one; from `/proc/<pid>/stat` where there is not (a slim image,
- * BusyBox). Undefined when neither can be read, which is said once on stderr:
- * a timed-out command's children are then not ended, and that must not pass
- * silently for a complete kill.
+ * Arms the no-table warning again, so the next failed read is said at once.
+ * For a test that asserts how often it is said.
+ * @param clock - Milliseconds, for the rate limit.
+ */
+export function armNoTableWarning(clock: () => number = Date.now): void {
+  noTableClock = clock
+  noTableSaidAt = Number.NEGATIVE_INFINITY
+  noTableUnsaid = 0
+}
+
+/** A process's parent and process group. */
+export type ProcessRow = { ppid: number; pgid: number }
+
+/** Why a spawn failed, in a few words: "not found on PATH", "EACCES". */
+const spawnFailure = (error: Error) => ((error as NodeJS.ErrnoException).code === "ENOENT" ? "not found on PATH" : ((error as NodeJS.ErrnoException).code ?? error.message))
+
+/**
+ * Every process this host can see: pid to parent and process group. From
+ * `ps` where there is one; from `/proc/<pid>/stat` where there is not (a
+ * slim image, BusyBox). Undefined when neither can be read, which is said on
+ * stderr with each source and why it failed (a ps timeout, its exit status, an
+ * unreadable /proc), at most once a minute: a timed-out command's children are
+ * then not ended, and that must not pass silently for a complete kill.
  * @param env - Where `ps` is looked up.
  * @param procRoot - The proc filesystem; a parameter so a test can supply one.
+ * @param timeoutMs - How long `ps` may take.
  */
-export function parents(env: NodeJS.ProcessEnv = process.env, procRoot = "/proc", timeoutMs = 1000): Map<number, number> | undefined {
+export function processTable(env: NodeJS.ProcessEnv = process.env, procRoot = "/proc", timeoutMs = 1000): Map<number, ProcessRow> | undefined {
+  const why: string[] = []
   // Short: this runs inside a check's time budget.
-  const table = spawnSync("ps", ["-axo", "pid=,ppid="], { encoding: "utf8", timeout: timeoutMs, env })
+  const started = Date.now()
+  const table = spawnSync("ps", ["-axo", "pid=,ppid=,pgid="], { encoding: "utf8", timeout: timeoutMs, env })
   if (table.status === 0 && typeof table.stdout === "string") {
-    const out = new Map<number, number>()
+    const out = new Map<number, ProcessRow>()
     for (const line of table.stdout.split("\n")) {
-      const row = /^\s*(\d+)\s+(\d+)\s*$/.exec(line)
-      if (row) out.set(Number(row[1]), Number(row[2]))
+      const row = /^\s*(\d+)\s+(\d+)\s+(\d+)\s*$/.exec(line)
+      if (row) out.set(Number(row[1]), { ppid: Number(row[2]), pgid: Number(row[3]) })
     }
     if (out.size) return out
+    why.push("ps: printed no rows")
+  } else if ((table.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT" || (table.signal && Date.now() - started >= timeoutMs)) {
+    why.push(`ps: timed out after ${timeoutMs} ms`)
+  } else if (table.error) {
+    why.push(`ps: ${spawnFailure(table.error)}`)
+  } else if (table.signal) {
+    why.push(`ps: killed by ${table.signal}`)
+  } else {
+    const said = typeof table.stderr === "string" ? table.stderr.trim().split("\n")[0]?.slice(0, 120) : ""
+    why.push(`ps: exit ${table.status}${said ? ` (${said})` : ""}`)
   }
   let entries: string[] = []
   try {
     entries = readdirSync(procRoot)
-  } catch {
-    // no proc filesystem on this host
+  } catch (error) {
+    why.push(`${procRoot}: unreadable (${(error as NodeJS.ErrnoException).code ?? String(error)})`)
   }
-  const out = new Map<number, number>()
+  const out = new Map<number, ProcessRow>()
   for (const entry of entries) {
     if (!/^\d+$/.test(entry)) continue
     // A process may exit between the listing and the read. Under churn that
     // happens constantly, and one vanished entry must not cost the whole
     // table: a timeout would then end only the command and say so wrongly.
     try {
-      // "pid (comm) state ppid ...": the comm may hold spaces and a bracket, so read after the last ")".
+      // "pid (comm) state ppid pgrp ...": the comm may hold spaces and a bracket, so read after the last ")".
       const stat = readFileSync(join(procRoot, entry, "stat"), "utf8")
       const fields = stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/)
-      out.set(Number(entry), Number(fields[1]))
+      out.set(Number(entry), { ppid: Number(fields[1]), pgid: Number(fields[2]) })
     } catch {
       // vanished: not in the table
     }
   }
   if (out.size) return out
-  if (!warnedNoTable) {
-    warnedNoTable = true
-    console.error("runShell: no process table could be read (neither ps nor /proc); a timed-out command's children are not ended, only the command itself")
+  if (entries.length) why.push(`${procRoot}: no process entry could be read`)
+  else if (why.length === 1) why.push(`${procRoot}: no process entries`)
+  const now = noTableClock()
+  if (now - noTableSaidAt >= NO_TABLE_WARNING_EVERY_MS) {
+    const unsaid = noTableUnsaid ? ` [${noTableUnsaid} more failed read(s) since the last warning]` : ""
+    noTableSaidAt = now
+    noTableUnsaid = 0
+    console.error(`runShell: no process table could be read (${why.join("; ")}); a timed-out command's children are not ended, only the command itself${unsaid}`)
+  } else {
+    noTableUnsaid++
   }
   return undefined
 }
 
 /**
- * Every process below `pid`, deepest first. A child that starts its own
- * session or group (setsid, setpgrp) is still found: that changes its group,
- * not its parent.
+ * The parent of every process this host can see: pid to ppid. See
+ * `processTable`, which this reads.
  */
-function descendants(pid: number, parentsOf: Map<number, number>): number[] {
+export function parents(env: NodeJS.ProcessEnv = process.env, procRoot = "/proc", timeoutMs = 1000): Map<number, number> | undefined {
+  const table = processTable(env, procRoot, timeoutMs)
+  return table && new Map([...table].map(([pid, row]) => [pid, row.ppid]))
+}
+
+/**
+ * Every process below each of `roots`, deepest first. A child that starts its
+ * own session or group (setsid, setpgrp) is still found: that changes its
+ * group, not its parent.
+ */
+function descendants(roots: number[], table: Map<number, ProcessRow>): number[] {
   const childrenOf = new Map<number, number[]>()
-  for (const [child, parent] of parentsOf) childrenOf.set(parent, [...(childrenOf.get(parent) ?? []), child])
+  for (const [child, { ppid }] of table) childrenOf.set(ppid, [...(childrenOf.get(ppid) ?? []), child])
   const out: number[] = []
   const walk = (at: number) => {
     for (const child of childrenOf.get(at) ?? []) {
@@ -96,7 +142,25 @@ function descendants(pid: number, parentsOf: Map<number, number>): number[] {
       out.push(child)
     }
   }
-  walk(pid)
+  for (const root of roots) walk(root)
+  return out
+}
+
+/**
+ * Processes of this process's group that were re-parented to PID 1: what a
+ * shell that exited early left behind (`sleep 77 & exit 0`, or zsh exiting
+ * when its job table is full), where no walk down from the shell can find
+ * them. This process and its ancestors are never among them.
+ * @param table - The process table.
+ * @param self - This process; a parameter so a test can supply one.
+ */
+export function strays(table: Map<number, ProcessRow>, self: number = process.pid): number[] {
+  const group = table.get(self)?.pgid
+  if (group === undefined) return []
+  const ancestors = new Set<number>()
+  for (let at: number | undefined = self; at !== undefined && at > 1 && !ancestors.has(at); at = table.get(at)?.ppid) ancestors.add(at)
+  const out: number[] = []
+  for (const [pid, { ppid, pgid }] of table) if (ppid === 1 && pgid === group && !ancestors.has(pid)) out.push(pid)
   return out
 }
 
@@ -135,6 +199,13 @@ export const FREEZE_BUDGET_MS = 500
  * end, deepest first, and the shell last of all, since once the shell exits
  * its children are re-parented and the chain through the table is lost.
  *
+ * A shell that exits early (`sleep 77 & exit 0`, or zsh when its job table
+ * is full) leaves its children re-parented to PID 1, where no walk down from
+ * it finds them; so each pass also freezes the processes of this process's
+ * group that PID 1 has adopted, and what is below them, but never this
+ * process or its ancestors. And once Node has reaped the shell its pid is
+ * free and may already name another process, so it is then never signalled.
+ *
  * The freeze has a budget. Each pass's table read gets what is left of it,
  * and when it runs out, or a pass cannot read the table, the set as it
  * stands is killed all the same, in a finally: a stopped process that was
@@ -144,6 +215,7 @@ export const FREEZE_BUDGET_MS = 500
 function killTree(child: ChildProcess): void {
   const shell = child.pid
   if (shell === undefined) return
+  const reaped = () => child.exitCode !== null || child.signalCode !== null
   const signal = (pid: number, how: NodeJS.Signals) => {
     try {
       process.kill(pid, how)
@@ -151,7 +223,7 @@ function killTree(child: ChildProcess): void {
       // already gone
     }
   }
-  signal(shell, "SIGSTOP")
+  if (!reaped()) signal(shell, "SIGSTOP")
   const deadline = Date.now() + FREEZE_BUDGET_MS
   const seen = new Set<number>()
   const frozen: number[] = []
@@ -159,10 +231,11 @@ function killTree(child: ChildProcess): void {
     for (let pass = 0; pass < FREEZE_PASSES; pass++) {
       const left = deadline - Date.now()
       if (left <= 0) break
-      const table = parents(undefined, undefined, left)
+      const table = processTable(undefined, undefined, left)
       if (!table) break
       let found = false
-      for (const pid of descendants(shell, table)) {
+      const orphans = strays(table)
+      for (const pid of [...descendants(reaped() ? orphans : [shell, ...orphans], table), ...orphans]) {
         if (seen.has(pid)) continue
         seen.add(pid)
         frozen.push(pid)
@@ -174,7 +247,7 @@ function killTree(child: ChildProcess): void {
   } finally {
     // Deepest first: the last found are the newest, and so the deepest.
     for (const pid of frozen.reverse()) signal(pid, "SIGKILL")
-    signal(shell, "SIGKILL")
+    if (!reaped()) signal(shell, "SIGKILL")
   }
 }
 

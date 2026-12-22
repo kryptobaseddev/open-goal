@@ -9923,24 +9923,43 @@ var LIMIT = 64 * 1024;
 var clip = (out) => out.length > LIMIT ? `${out.slice(0, LIMIT / 4)}
 …[truncated ${out.length - LIMIT / 2} chars]…
 ${out.slice(-LIMIT / 4)}` : out;
-var warnedNoTable = false;
-function parents(env = process.env, procRoot = "/proc", timeoutMs = 1000) {
-  const table = spawnSync2("ps", ["-axo", "pid=,ppid="], { encoding: "utf8", timeout: timeoutMs, env });
+var NO_TABLE_WARNING_EVERY_MS = 60000;
+var noTableClock = Date.now;
+var noTableSaidAt = Number.NEGATIVE_INFINITY;
+var noTableUnsaid = 0;
+var spawnFailure = (error) => error.code === "ENOENT" ? "not found on PATH" : error.code ?? error.message;
+function processTable(env = process.env, procRoot = "/proc", timeoutMs = 1000) {
+  const why = [];
+  const started = Date.now();
+  const table = spawnSync2("ps", ["-axo", "pid=,ppid=,pgid="], { encoding: "utf8", timeout: timeoutMs, env });
   if (table.status === 0 && typeof table.stdout === "string") {
     const out = new Map;
     for (const line of table.stdout.split(`
 `)) {
-      const row = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+      const row = /^\s*(\d+)\s+(\d+)\s+(\d+)\s*$/.exec(line);
       if (row)
-        out.set(Number(row[1]), Number(row[2]));
+        out.set(Number(row[1]), { ppid: Number(row[2]), pgid: Number(row[3]) });
     }
     if (out.size)
       return out;
+    why.push("ps: printed no rows");
+  } else if (table.error?.code === "ETIMEDOUT" || table.signal && Date.now() - started >= timeoutMs) {
+    why.push(`ps: timed out after ${timeoutMs} ms`);
+  } else if (table.error) {
+    why.push(`ps: ${spawnFailure(table.error)}`);
+  } else if (table.signal) {
+    why.push(`ps: killed by ${table.signal}`);
+  } else {
+    const said = typeof table.stderr === "string" ? table.stderr.trim().split(`
+`)[0]?.slice(0, 120) : "";
+    why.push(`ps: exit ${table.status}${said ? ` (${said})` : ""}`);
   }
   let entries = [];
   try {
     entries = readdirSync4(procRoot);
-  } catch {}
+  } catch (error) {
+    why.push(`${procRoot}: unreadable (${error.code ?? String(error)})`);
+  }
   const out = new Map;
   for (const entry of entries) {
     if (!/^\d+$/.test(entry))
@@ -9948,21 +9967,30 @@ function parents(env = process.env, procRoot = "/proc", timeoutMs = 1000) {
     try {
       const stat = readFileSync7(join8(procRoot, entry, "stat"), "utf8");
       const fields = stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/);
-      out.set(Number(entry), Number(fields[1]));
+      out.set(Number(entry), { ppid: Number(fields[1]), pgid: Number(fields[2]) });
     } catch {}
   }
   if (out.size)
     return out;
-  if (!warnedNoTable) {
-    warnedNoTable = true;
-    console.error("runShell: no process table could be read (neither ps nor /proc); a timed-out command's children are not ended, only the command itself");
+  if (entries.length)
+    why.push(`${procRoot}: no process entry could be read`);
+  else if (why.length === 1)
+    why.push(`${procRoot}: no process entries`);
+  const now = noTableClock();
+  if (now - noTableSaidAt >= NO_TABLE_WARNING_EVERY_MS) {
+    const unsaid = noTableUnsaid ? ` [${noTableUnsaid} more failed read(s) since the last warning]` : "";
+    noTableSaidAt = now;
+    noTableUnsaid = 0;
+    console.error(`runShell: no process table could be read (${why.join("; ")}); a timed-out command's children are not ended, only the command itself${unsaid}`);
+  } else {
+    noTableUnsaid++;
   }
   return;
 }
-function descendants(pid, parentsOf) {
+function descendants(roots, table) {
   const childrenOf = new Map;
-  for (const [child, parent] of parentsOf)
-    childrenOf.set(parent, [...childrenOf.get(parent) ?? [], child]);
+  for (const [child, { ppid }] of table)
+    childrenOf.set(ppid, [...childrenOf.get(ppid) ?? [], child]);
   const out = [];
   const walk = (at) => {
     for (const child of childrenOf.get(at) ?? []) {
@@ -9970,7 +9998,21 @@ function descendants(pid, parentsOf) {
       out.push(child);
     }
   };
-  walk(pid);
+  for (const root of roots)
+    walk(root);
+  return out;
+}
+function strays(table, self = process.pid) {
+  const group = table.get(self)?.pgid;
+  if (group === undefined)
+    return [];
+  const ancestors = new Set;
+  for (let at = self;at !== undefined && at > 1 && !ancestors.has(at); at = table.get(at)?.ppid)
+    ancestors.add(at);
+  const out = [];
+  for (const [pid, { ppid, pgid }] of table)
+    if (ppid === 1 && pgid === group && !ancestors.has(pid))
+      out.push(pid);
   return out;
 }
 var FREEZE_PASSES = 10;
@@ -9979,12 +10021,14 @@ function killTree(child) {
   const shell = child.pid;
   if (shell === undefined)
     return;
+  const reaped = () => child.exitCode !== null || child.signalCode !== null;
   const signal = (pid, how) => {
     try {
       process.kill(pid, how);
     } catch {}
   };
-  signal(shell, "SIGSTOP");
+  if (!reaped())
+    signal(shell, "SIGSTOP");
   const deadline = Date.now() + FREEZE_BUDGET_MS;
   const seen = new Set;
   const frozen = [];
@@ -9993,11 +10037,12 @@ function killTree(child) {
       const left = deadline - Date.now();
       if (left <= 0)
         break;
-      const table = parents(undefined, undefined, left);
+      const table = processTable(undefined, undefined, left);
       if (!table)
         break;
       let found = false;
-      for (const pid of descendants(shell, table)) {
+      const orphans = strays(table);
+      for (const pid of [...descendants(reaped() ? orphans : [shell, ...orphans], table), ...orphans]) {
         if (seen.has(pid))
           continue;
         seen.add(pid);
@@ -10011,7 +10056,8 @@ function killTree(child) {
   } finally {
     for (const pid of frozen.reverse())
       signal(pid, "SIGKILL");
-    signal(shell, "SIGKILL");
+    if (!reaped())
+      signal(shell, "SIGKILL");
   }
 }
 async function runShell(command, cwd, timeoutSeconds = 300, extraEnv = {}) {

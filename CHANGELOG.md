@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **A check whose shell exits early no longer leaves its children running (T253).** On a timeout, `runShell` now also freezes and kills the processes of the tick's own process group that PID 1 adopted (`sleep 77 & exit 0`, or zsh exiting when its job table is full), and what is below them; never the tick or its ancestors. The sweep runs inside the same 500 ms freeze budget, and nothing is killed until the set is frozen. Once the shell has been reaped its pid is never signalled again, since it may already name another process.
+- **A failed process-table read says what failed (T253).** The warning names each source and why: `ps: timed out after N ms`, `ps: exit N (…)`, `ps: not found on PATH`, `/proc: unreadable (ENOENT)`. It is said at most once a minute with a count of the reads it did not say, instead of once per process.
+
+### Limits
+
+- A timeout ends what it can find in the process table: the command's descendants, and the processes of the tick's group adopted by PID 1. A process that leaves the group (setsid, setpgrp) after its shell exited, or one adopted by a subreaper other than PID 1 (for example `systemd --user` or a container init that is not PID 1), is not found; the output pipes are still closed so the tick returns. Orphans of the tick's group that another check in the same process left behind are swept as well. With neither `ps` nor `/proc` readable, only the command itself is ended, and the warning says so.
+
 ## 0.13.2 — 2026-12-21
 
 Owner decisions hold, goals can run with no human, and the contract runtime can come from `@cleocode/core`.

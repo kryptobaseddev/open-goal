@@ -242,6 +242,43 @@ describe("runShell: a timeout ends the whole command (T212)", () => {
     }
   }, 45000)
 
+  // T253: a shell that exits early leaves what it started adopted by PID 1,
+  // where no walk down from the shell finds it, still holding the pipes. The
+  // timeout sweeps this group's processes that PID 1 adopted, and never signals
+  // the shell's own pid once it was reaped: that pid may name another process.
+  test("a shell that exits early (sleep 77 & exit 0) leaves no survivors at a 1 s timeout", async () => {
+    const sleeper = "sleep 77.3"
+    try {
+      const result = await runShell(`${sleeper} & exit 0`, PKG, 1)
+      expect(result.timedOut).toBe(true)
+      expect(result.ms).toBeLessThan(2500)
+      await until(() => pidsOf(sleeper).length === 0, 3000, `the ${sleeper} the shell left behind to be gone`)
+    } finally {
+      for (const pid of pidsOf(sleeper)) process.kill(pid, "SIGKILL")
+    }
+  }, 15000)
+
+  test("a reaped shell's pid is never signalled; what it left behind is", async () => {
+    const sleeper = "sleep 77.4"
+    const sent: number[] = []
+    const kill = process.kill
+    process.kill = ((pid: number, how?: NodeJS.Signals | number) => {
+      sent.push(pid)
+      return kill.call(process, pid, how)
+    }) as typeof process.kill
+    try {
+      const result = await runShell(`echo $$; ${sleeper} & echo $!; exit 0`, PKG, 1)
+      const [shell, left] = result.stdout.trim().split("\n").map(Number)
+      expect(result.timedOut).toBe(true)
+      expect(shell).toBeGreaterThan(1)
+      expect(sent).not.toContain(shell)
+      expect(sent).toContain(left)
+    } finally {
+      process.kill = kill
+      for (const pid of pidsOf(sleeper)) process.kill(pid, "SIGKILL")
+    }
+  }, 15000)
+
   // A command that forks in a loop, as a build script or a test runner can,
   // forked between the table read and the kill on the third head; those
   // children were reparented and survived (43 of them in the review's probe).
