@@ -10,7 +10,7 @@ import { readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { formatIssues as bundledFormat, lockOf as bundledLock, type ParseOptions, type ParseResult, parseContract as bundledParse } from "./parse"
-import { renderSystemBlock as bundledRender, renderTailNote, triggerText } from "./render"
+import { delegateLine, renderSystemBlock as bundledRender, renderTailNote, triggerText } from "./render"
 import type { Contract, Issue } from "./types"
 
 /** The `@cleocode/core/goal` seam version this runtime speaks (core's GOAL_API_VERSION). */
@@ -109,6 +109,23 @@ export function withDelegate(result: ParseResult, text: string, options: ParseOp
   return delegate === undefined ? result : { ...result, contract: { ...result.contract, autonomy: { ...result.contract.autonomy, delegate } } }
 }
 
+/**
+ * T197: core/goal 2026.12.15 renders no delegate line either, so the worker's
+ * system block would lose "You are never a delegate". Until core carries it
+ * (cleocode T15463), the bundled line goes where the bundled renderer puts it:
+ * before the contract-file line, inside <goal_contract>.
+ */
+export function withDelegateLine(block: string, contract: Contract): string {
+  const line = delegateLine(contract)
+  if (!line || block.includes("Delegated owner acts (owner-set):")) return block
+  const lines = block.split("\n")
+  let at = lines.findIndex((l) => l.startsWith("Contract file: "))
+  if (at < 0) at = lines.indexOf("</goal_contract>")
+  if (at < 0) return `${block}\n${line}`
+  lines.splice(at, 0, line)
+  return lines.join("\n")
+}
+
 /** The core seam module as a provider, or undefined when it is not a compatible `@cleocode/core/goal`. */
 export function coreProvider(mod: unknown, version: string | undefined): ContractProvider | undefined {
   if (coreMismatch(mod)) return undefined
@@ -121,7 +138,7 @@ export function coreProvider(mod: unknown, version: string | undefined): Contrac
       parseContract: (text, options = {}) => withDelegate(impl.parseContract(text, { ...options, projectRoot: options.projectRoot ?? process.cwd() }), text, options),
       lockOf: (text) => impl.lockOf(text),
       formatIssues: (issues) => impl.formatIssues(issues),
-      renderSystemBlock: (contract, lock, goalsRel) => impl.renderSystemBlock(contract, lock, goalsRel),
+      renderSystemBlock: (contract, lock, goalsRel) => withDelegateLine(impl.renderSystemBlock(contract, lock, goalsRel), contract),
     },
   }
 }

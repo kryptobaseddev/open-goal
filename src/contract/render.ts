@@ -24,6 +24,12 @@ const describeCheck = (check: Check): string => {
 
 const line = (c: Criterion) => `- ${c.id}${c.essential ? "" : " (optional)"}: ${c.statement}\n    proof: ${describeCheck(c.check)}${c.proves?.length ? `\n    proves CLEO: ${c.proves.join(", ")}` : ""}`
 
+/** T197: the system block's delegate line, or undefined when nothing is delegated. */
+export function delegateLine(contract: Contract): string | undefined {
+  if (!contract.autonomy.delegate?.length) return undefined
+  return `Delegated owner acts (owner-set): ${contract.autonomy.delegate.join(", ")}. A lead outside this run may run them through goal_manage, journaled, and over a protected path only when every protected-path commit in it merged on the default branch through a PR with a cleo review verdict from outside this goal's lineage. You are never a delegate: never edit protected paths to get them blessed.`
+}
+
 export function renderSystemBlock(contract: Contract, lock: string, goalsRel = ".opencode/goals"): string {
   const out: string[] = []
   out.push(`<goal_contract id="${contract.id}" lock="${lock.slice(0, 12)}">`)
@@ -85,8 +91,8 @@ export function renderSystemBlock(contract: Contract, lock: string, goalsRel = "
   if (contract.stop.escalate_when.length) out.push(`Stop and call goal_block when: ${contract.stop.escalate_when.join("; ")}`)
   if (contract.autonomy.level)
     out.push(`Autonomy level (owner-set): ${contract.autonomy.level}. Routine stalls, clean restarts, accepted amendments and verifier retries need no second owner act. Human criteria, outward/destructive acts, real blockers and contract or oracle changes still stop and ask.`)
-  if (contract.autonomy.delegate?.length)
-    out.push(`Delegated owner acts (owner-set): ${contract.autonomy.delegate.join(", ")}. A lead outside this run may run them through goal_manage, journaled, and over a protected path only when every protected-path commit in it merged on the default branch through a PR with a cleo review verdict from outside this goal's lineage. You are never a delegate: never edit protected paths to get them blessed.`)
+  const delegated = delegateLine(contract)
+  if (delegated) out.push(delegated)
   out.push(`Contract file: ${goalsRel}/${contract.id}/goal.yaml`)
   out.push("</goal_contract>")
   out.push("")

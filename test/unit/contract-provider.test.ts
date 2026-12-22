@@ -20,6 +20,7 @@ import {
   parseContract,
   resetContractProvider,
   summarize,
+  renderSystemBlock,
 } from "../../src/contract/provider"
 
 // T239: parse, render and lock resolve through @cleocode/core/goal when it is
@@ -79,6 +80,12 @@ autonomy: {delegate: ${delegate}}
 verification: {mode: host, max_rejections: 1}
 `
     expect(parseContract(yaml("[rebase]")).contract?.autonomy.delegate).toEqual(["rebase"])
+    // The worker's system block keeps the delegate line, where the bundled renderer puts it.
+    const parsed = parseContract(yaml("[rebase]"))
+    const block = renderSystemBlock(parsed.contract!, parsed.lock)
+    expect(block).toContain("Delegated owner acts (owner-set): rebase.")
+    expect(block).toContain("You are never a delegate")
+    expect(block).toBe(BUNDLED_PROVIDER.impl.renderSystemBlock(parsed.contract!, parsed.lock))
     const bad = parseContract(yaml("[merge]"))
     expect(bad.contract).toBeUndefined()
     expect(bad.issues.some((i) => i.path === "autonomy.delegate" && i.level === "error")).toBe(true)

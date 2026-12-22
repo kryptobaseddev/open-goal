@@ -8434,6 +8434,11 @@ var describeCheck = (check) => {
 var line = (c) => `- ${c.id}${c.essential ? "" : " (optional)"}: ${c.statement}
     proof: ${describeCheck(c.check)}${c.proves?.length ? `
     proves CLEO: ${c.proves.join(", ")}` : ""}`;
+function delegateLine(contract) {
+  if (!contract.autonomy.delegate?.length)
+    return;
+  return `Delegated owner acts (owner-set): ${contract.autonomy.delegate.join(", ")}. A lead outside this run may run them through goal_manage, journaled, and over a protected path only when every protected-path commit in it merged on the default branch through a PR with a cleo review verdict from outside this goal's lineage. You are never a delegate: never edit protected paths to get them blessed.`;
+}
 function renderSystemBlock(contract, lock, goalsRel = ".opencode/goals") {
   const out = [];
   out.push(`<goal_contract id="${contract.id}" lock="${lock.slice(0, 12)}">`);
@@ -8499,8 +8504,9 @@ function renderSystemBlock(contract, lock, goalsRel = ".opencode/goals") {
     out.push(`Stop and call goal_block when: ${contract.stop.escalate_when.join("; ")}`);
   if (contract.autonomy.level)
     out.push(`Autonomy level (owner-set): ${contract.autonomy.level}. Routine stalls, clean restarts, accepted amendments and verifier retries need no second owner act. Human criteria, outward/destructive acts, real blockers and contract or oracle changes still stop and ask.`);
-  if (contract.autonomy.delegate?.length)
-    out.push(`Delegated owner acts (owner-set): ${contract.autonomy.delegate.join(", ")}. A lead outside this run may run them through goal_manage, journaled, and over a protected path only when every protected-path commit in it merged on the default branch through a PR with a cleo review verdict from outside this goal's lineage. You are never a delegate: never edit protected paths to get them blessed.`);
+  const delegated = delegateLine(contract);
+  if (delegated)
+    out.push(delegated);
   out.push(`Contract file: ${goalsRel}/${contract.id}/goal.yaml`);
   out.push("</goal_contract>");
   out.push("");
@@ -8609,6 +8615,22 @@ function withDelegate(result, text, options) {
   const delegate = bundled.contract?.autonomy.delegate;
   return delegate === undefined ? result : { ...result, contract: { ...result.contract, autonomy: { ...result.contract.autonomy, delegate } } };
 }
+function withDelegateLine(block, contract) {
+  const line = delegateLine(contract);
+  if (!line || block.includes("Delegated owner acts (owner-set):"))
+    return block;
+  const lines = block.split(`
+`);
+  let at = lines.findIndex((l) => l.startsWith("Contract file: "));
+  if (at < 0)
+    at = lines.indexOf("</goal_contract>");
+  if (at < 0)
+    return `${block}
+${line}`;
+  lines.splice(at, 0, line);
+  return lines.join(`
+`);
+}
 function coreProvider(mod, version) {
   if (coreMismatch(mod))
     return;
@@ -8619,7 +8641,7 @@ function coreProvider(mod, version) {
       parseContract: (text, options = {}) => withDelegate(impl.parseContract(text, { ...options, projectRoot: options.projectRoot ?? process.cwd() }), text, options),
       lockOf: (text) => impl.lockOf(text),
       formatIssues: (issues) => impl.formatIssues(issues),
-      renderSystemBlock: (contract, lock, goalsRel) => impl.renderSystemBlock(contract, lock, goalsRel)
+      renderSystemBlock: (contract, lock, goalsRel) => withDelegateLine(impl.renderSystemBlock(contract, lock, goalsRel), contract)
     }
   };
 }
