@@ -52,6 +52,38 @@ Pin a version. A git tag still works as a spec: `github:kryptobaseddev/open-goal
 | `cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]` | adds this plugin to `.opencode/opencode.json`; replies `{schemaVersion, action: installed\|already-present\|updated\|dry-run, file, spec, plugins}`; exit 1 `{schemaVersion, error}`, exit 2 usage |
 | `cleo-goal tick` | the Stop-hook tick CLEO's dispatcher runs: harness Stop JSON on stdin, JSON only on stdout |
 | `cleo-goal claim --summary <text> [--evidence C1=<note> ...]` | records a claim from a harness with no OCG tools |
+| `cleo-goal start <slug> --session <id> [--actor <cleo session>] [--agent <name>] [--json]` | starts a validated goal through the runtime. With `--json`, stdout is exactly one object: `{"ok":true,"runId","slug","harness","lock"}`, or `{"ok":false,"code","reason"}` with a non-zero exit (codes below); warnings go to stderr only |
+| `cleo-goal status --json <slug>` | one goal, read-only, in the stable `open-goal.status/v1` schema below; works for a live, finished (archived included) or missing goal |
+
+`start --json` refusal codes. Each is the kind of refusal, never derived from its text; `reason` is the host's own words.
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `E_USAGE` | 2 | the slug or `--session` is missing |
+| `E_SLUG` | 1 | the slug is not a goal id (lower-case letters, digits and dashes) |
+| `E_SESSION_BUSY` | 1 | the session already owns a live goal |
+| `E_GOAL_LIVE` | 1 | the goal already has a live run in another session |
+| `E_CONTRACT` | 1 | no `goal.yaml` for the slug, or it is invalid |
+| `E_LOCK` | 1 | the contract changed after the launch review, or during the rehearsal |
+| `E_TRIAGE` | 1 | the kickoff triage found the same work already in flight |
+| `E_CAPABILITY` | 1 | the contract needs something this harness cannot provide |
+| `E_SUPERSEDES` | 1 | the `supersedes` pointer does not resolve or match, or its predecessor is live or changed |
+| `E_WORKSPACE` | 1 | the contract's workspace is not a git work-tree root inside the project |
+| `E_REHEARSAL` | 1 | a command check cannot run at all |
+| `E_INTERRUPTED` | 1 | the host went away during admission, or the bin got SIGINT, SIGTERM or SIGHUP; no run was created |
+| `E_WRITE_REFUSED` | 1 | the run record on disk is a newer generation; nothing was started |
+| `E_INTERNAL` | 1 | the bin failed unexpectedly (an unresolvable `.cleo/goal-store.json`, an uncaught error); `reason` says how |
+| `E_STATUS` | 1 | `status --json <slug>` only: the slug is not a goal id (a flag such as `-bad` included) |
+| `E_STATE_CORRUPT` | 1 | `status --json <slug>` only: the run.json is there but is not a readable run (invalid JSON, repeated keys, not version 1); never reported as missing |
+
+`status --json <slug>` (`open-goal.status/v1`) always carries every key; a field that does not apply is `null`:
+
+```json
+{"schema":"open-goal.status/v1","slug":"g","state":"live","status":"running","runId":"…","lock":"…","harness":"claude","turn":2,
+ "lastTick":{"at":1766400000000,"turn":1},"holds":[{"kind":"blocker","reason":"…","count":2,"needs":null}],"updatedAt":1766400000000}
+```
+
+`state` is `live` (a run that is not finished), `finished` (a terminal run, in the store or archived) or `missing` (no run; `status` is then `"draft"` when a `goal.yaml` exists, else `null`). `lastTick` is the newest Stop tick of this run. `holds` lists what keeps a live run from moving on its own: `{kind:"blocker",reason,count,needs}`, `{kind:"wait",reason,until}`, `{kind:"pending",reason,since}` (`reason` is the pending continuation). A slug that is not a goal id answers `{"ok":false,"code":"E_STATUS","reason"}` with exit 1, a corrupt run record `E_STATE_CORRUPT`, and an I/O failure on the run or its ledger `E_INTERNAL`.
 
 ## Quick start
 

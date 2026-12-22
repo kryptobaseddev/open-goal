@@ -382,7 +382,7 @@ describe("the commit refuses rather than report a start that did not happen (T21
     // another start lands between admission and commit
     const other = p.runOnDisk("g", { sessionID: "ses_claude" })
     const committed = commitStart(p.ports(), admitted, { sessionID: "ses_worker", source: "command" })
-    expect(committed).toEqual({ ok: false, reason: 'Refused: goal "g" is already running in another session (ses_claude); no new run was started and that run is unchanged.' })
+    expect(committed).toEqual({ ok: false, code: "E_GOAL_LIVE", reason: 'Refused: goal "g" is already running in another session (ses_claude); no new run was started and that run is unchanged.' })
     expect(p.store.readRun("g")).toMatchObject({ runId: other.runId, sessionID: "ses_claude" })
     expect(p.ledger("g")).toEqual([])
   })
@@ -401,7 +401,7 @@ describe("the commit refuses rather than report a start that did not happen (T21
         ledger: (_slug: string, event: unknown) => void journals.push(event),
       }),
     }
-    expect(commitStart(refusing, admitted, { sessionID: "ses_worker", source: "command" })).toEqual({ ok: false, reason: 'Refused: the run record for "g" on disk is a newer generation than this start; nothing was started. Inspect it, or reload, and start again.' })
+    expect(commitStart(refusing, admitted, { sessionID: "ses_worker", source: "command" })).toEqual({ ok: false, code: "E_WRITE_REFUSED", reason: 'Refused: the run record for "g" on disk is a newer generation than this start; nothing was started. Inspect it, or reload, and start again.' })
     expect(journals).toEqual([])
     expect(readdirSync(join(p.root, ".opencode", "goals", "g"))).not.toContain("evidence")
   })

@@ -6906,7 +6906,7 @@ var require_public_api = __commonJS(function(exports) {
 });
 
 // cli/ocg.ts
-import { readFileSync as readFileSync12, writeFileSync as writeFileSync3 } from "node:fs";
+import { readFileSync as readFileSync13, writeFileSync as writeFileSync3, writeSync as writeSync3 } from "node:fs";
 // package.json
 var package_default = {
   name: "@cleocode/goal",
@@ -11211,12 +11211,12 @@ var unrunnableSignature = (result) => {
 };
 async function admitStart(ports, request) {
   const { slug, sessionID, store, runs } = { ...request, store: ports.store, runs: ports.runs };
-  const refuse = (reason, supersedeAck) => ({ ok: false, reason, ...supersedeAck ? { supersedeAck } : {} });
+  const refuse = (code, reason, supersedeAck) => ({ ok: false, code, reason, ...supersedeAck ? { supersedeAck } : {} });
   if (!SLUG_SHAPE.test(slug))
-    return refuse(`Refused: "${slug}" is not a goal id. Use lower-case letters, digits and dashes, starting with a letter or a digit.`);
+    return refuse("E_SLUG", `Refused: "${slug}" is not a goal id. Use lower-case letters, digits and dashes, starting with a letter or a digit.`);
   const current = runs.get(sessionID);
   if (current && !isTerminal(current.status))
-    return refuse(current.slug === slug ? `Launch refused: the existing run ${current.runId} for "${current.slug}" is ${current.status}; no new run was started and the existing run is unchanged. Continue or manage that goal in the Composer; do not abort it just to retry launch.` : `Launch refused: this session owns "${current.slug}" (${current.status}); that run is unchanged. Manage it or request a fresh-session launch for "${slug}" rather than aborting a working goal.`);
+    return refuse("E_SESSION_BUSY", current.slug === slug ? `Launch refused: the existing run ${current.runId} for "${current.slug}" is ${current.status}; no new run was started and the existing run is unchanged. Continue or manage that goal in the Composer; do not abort it just to retry launch.` : `Launch refused: this session owns "${current.slug}" (${current.status}); that run is unchanged. Manage it or request a fresh-session launch for "${slug}" rather than aborting a working goal.`);
   const live = (slug) => {
     for (const run of runs.values())
       if (run.slug === slug && !isTerminal(run.status))
@@ -11227,24 +11227,24 @@ async function admitStart(ports, request) {
   for (const other of store.slugs()) {
     const onDisk = store.readRun(other);
     if (onDisk && !isTerminal(onDisk.status) && onDisk.sessionID === sessionID && onDisk !== current)
-      return refuse(`Launch refused: this session already owns "${onDisk.slug}" (${onDisk.status}), a run started outside this engine; no new run was started and that run is unchanged.`);
+      return refuse("E_SESSION_BUSY", `Launch refused: this session already owns "${onDisk.slug}" (${onDisk.status}), a run started outside this engine; no new run was started and that run is unchanged.`);
   }
   const elsewhere = live(slug);
   if (elsewhere && elsewhere.sessionID !== sessionID)
-    return refuse(`Refused: goal "${slug}" is already ${elsewhere.status} in another session (${elsewhere.sessionID}).`);
+    return refuse("E_GOAL_LIVE", `Refused: goal "${slug}" is already ${elsewhere.status} in another session (${elsewhere.sessionID}).`);
   const loaded = loadContract(store, ports.cache, slug);
   if ("error" in loaded)
-    return refuse(loaded.error);
+    return refuse("E_CONTRACT", loaded.error);
   const { contract, lock, text } = loaded;
   if (request.expectedLock && lock !== request.expectedLock)
-    return refuse("Refused: contract changed after launch review; review the new locked bytes before starting.");
+    return refuse("E_LOCK", "Refused: contract changed after launch review; review the new locked bytes before starting.");
   const assessment = kickoffTriage(projectInventory(store, runs.values(), ports.launches ? { launches: ports.launches() } : {}), slug, contract, { includeDrafts: false });
   store.ledger(slug, { type: "kickoff-triage", surface: `start:${request.source}`, decision: assessment.decision, mode: decideInterviewMode({ triage: assessment }).mode, sessionID, ...assessment.targets.length ? { targets: assessment.targets } : {} });
   if (assessment.decision !== "new")
-    return refuse(triageRefusal(assessment));
+    return refuse("E_TRIAGE", triageRefusal(assessment));
   for (const need of missingCapabilities(request.adapter, contract)) {
     store.ledger(slug, { type: "capability-unsupported", lock, harness: request.adapter.identity().name, capability: need.capability, neededBy: need.neededBy, remedy: need.remedy });
-    return refuse(unsupportedCapability(request.adapter, need));
+    return refuse("E_CAPABILITY", unsupportedCapability(request.adapter, need));
   }
   let supersession;
   if (contract.supersedes) {
@@ -11252,19 +11252,19 @@ async function admitStart(ports, request) {
     const predecessorRun = store.readRun(oldSlug);
     const predecessorArchived = !predecessorRun && store.archivedSlugs().includes(oldSlug);
     if (!predecessorRun && !predecessorArchived)
-      return refuse(`Refused: supersedes points at "${oldSlug}", but no such goal exists here (live or archived).`);
+      return refuse("E_SUPERSEDES", `Refused: supersedes points at "${oldSlug}", but no such goal exists here (live or archived).`);
     const predecessorLock = predecessorRun?.lock ?? "";
     if (predecessorRun && !predecessorLock.startsWith(lockPrefix))
-      return refuse(`Refused: supersedes references ${oldSlug}@${lockPrefix}, but its run lock is ${predecessorLock.slice(0, 12)}… — the predecessor changed since the pointer was written; update the pointer.`);
+      return refuse("E_SUPERSEDES", `Refused: supersedes references ${oldSlug}@${lockPrefix}, but its run lock is ${predecessorLock.slice(0, 12)}… — the predecessor changed since the pointer was written; update the pointer.`);
     if (predecessorRun && !isTerminal(predecessorRun.status) && !request.acknowledgeSupersede)
-      return refuse(`Refused: "${oldSlug}" is still ${predecessorRun.status}. Superseding a live predecessor forks the audit trail — abort it first, or start with /goal start ${slug} acknowledge-supersede to record your explicit acknowledgment.`, { predecessor: oldSlug, status: predecessorRun.status });
+      return refuse("E_SUPERSEDES", `Refused: "${oldSlug}" is still ${predecessorRun.status}. Superseding a live predecessor forks the audit trail — abort it first, or start with /goal start ${slug} acknowledge-supersede to record your explicit acknowledgment.`, { predecessor: oldSlug, status: predecessorRun.status });
     supersession = { oldSlug, lockPrefix, predecessorRun };
   }
   const commandChecks = [...contract.criteria, ...contract.invariants].filter((c) => c.check.kind === "command");
   const workspace = contract.workspace?.trim();
   const exec = workspace && workspace !== "." ? resolve4(ports.root, workspace) : ports.root;
   if (exec !== ports.root && canonical2(topLevel(exec) ?? "") !== canonical2(exec))
-    return refuse(`Refused to start "${slug}": workspace "${contract.workspace}" is not a git work-tree root inside the project. Use a linked worktree (e.g. .worktrees/<slug>) or omit workspace. Fix the contract and /goal start again.`);
+    return refuse("E_WORKSPACE", `Refused to start "${slug}": workspace "${contract.workspace}" is not a git work-tree root inside the project. Use a linked worktree (e.g. .worktrees/<slug>) or omit workspace. Fix the contract and /goal start again.`);
   const rehearsal = [];
   const shell = request.shell ?? runShell;
   request.onProgress?.({ phase: "rehearsal", since: request.now?.() ?? Date.now(), detail: `Rehearsing ${commandChecks.length} command checks before run creation.`, completed: 0, total: commandChecks.length });
@@ -11273,7 +11273,7 @@ async function admitStart(ports, request) {
     request.onProgress?.({ phase: "check", since: started, detail: `Rehearsing ${c.id} (${rehearsal.length + 1}/${commandChecks.length}); no run yet.`, checkId: c.id, completed: rehearsal.length, total: commandChecks.length });
     const result = await runHostCheck(c.check, exec, headCommit(exec), shell);
     if (request.interrupted?.())
-      return refuse("Launch admission interrupted by host reload; no run created. Inspect the receipt and prepare a new review.");
+      return refuse("E_INTERRUPTED", "Launch admission interrupted by host reload; no run created. Inspect the receipt and prepare a new review.");
     const signature = unrunnableSignature(result);
     rehearsal.push({ id: c.id, pass: result.pass, unrunnable: signature.unrunnable, ms: (request.now?.() ?? Date.now()) - started, detail: result.detail.slice(0, 400) });
     request.onProgress?.({ phase: "rehearsal", since: request.now?.() ?? Date.now(), detail: `Rehearsed ${c.id}: ${signature.unrunnable ? "unrunnable" : result.pass ? "pass" : "red baseline"} (${rehearsal.length}/${commandChecks.length}).`, completed: rehearsal.length, total: commandChecks.length });
@@ -11282,21 +11282,21 @@ async function admitStart(ports, request) {
 `).slice(0, 3).join(" | ").slice(0, 300) });
       const diagnostic = signature.stderr.split(`
 `).find((l) => /permission denied|command not found|no such file/i.test(l)) ?? `exit ${signature.exit}`;
-      return refuse(`Refused to start "${slug}": the check command for ${c.id} cannot run — ${diagnostic.trim()}. Command checks must be runnable from the project root; keep each on ONE line (YAML folded scalars keep newlines before indented lines) and rehearse the stored command. Fix goal.yaml and /goal start again.`);
+      return refuse("E_REHEARSAL", `Refused to start "${slug}": the check command for ${c.id} cannot run — ${diagnostic.trim()}. Command checks must be runnable from the project root; keep each on ONE line (YAML folded scalars keep newlines before indented lines) and rehearse the stored command. Fix goal.yaml and /goal start again.`);
     }
   }
   if (request.interrupted?.())
-    return refuse("Launch admission interrupted by host reload; no run created. Inspect the receipt and prepare a new review.");
+    return refuse("E_INTERRUPTED", "Launch admission interrupted by host reload; no run created. Inspect the receipt and prepare a new review.");
   if (request.expectedLock) {
     const again = loadContract(store, ports.cache, slug);
     if ("error" in again || again.lock !== request.expectedLock)
-      return refuse("Refused: contract changed during launch rehearsal; no run created. Prepare a new review.");
+      return refuse("E_LOCK", "Refused: contract changed during launch rehearsal; no run created. Prepare a new review.");
   }
   const state = initialRun(contract, { sessionID, runId: runId(), lock, commit: headCommit(exec), harness: request.adapter.identity() });
   state.fingerprint = fingerprint(exec);
   if (supersession) {
     const { oldSlug, lockPrefix, predecessorRun } = supersession;
-    const changed = (what) => refuse(`Refused: "${oldSlug}", which this goal supersedes, ${what} while the start was rehearsed; nothing was superseded and no run was created. Inspect "${oldSlug}" and /goal start ${slug} again.`);
+    const changed = (what) => refuse("E_SUPERSEDES", `Refused: "${oldSlug}", which this goal supersedes, ${what} while the start was rehearsed; nothing was superseded and no run was created. Inspect "${oldSlug}" and /goal start ${slug} again.`);
     const now = store.readRun(oldSlug);
     if (predecessorRun) {
       if (!now)
@@ -11333,10 +11333,10 @@ function commitStart(ports, admitted, request, extra = {}) {
   const { store } = ports;
   const existing = store.readRun(state.slug);
   if (existing && !isTerminal(existing.status))
-    return { ok: false, reason: `Refused: goal "${state.slug}" is already ${existing.status} in another session (${existing.sessionID}); no new run was started and that run is unchanged.` };
+    return { ok: false, code: "E_GOAL_LIVE", reason: `Refused: goal "${state.slug}" is already ${existing.status} in another session (${existing.sessionID}); no new run was started and that run is unchanged.` };
   const written = store.writeRun(state, existing ? { replace: true } : {}).written;
   if (!written)
-    return { ok: false, reason: `Refused: the run record for "${state.slug}" on disk is a newer generation than this start; nothing was started. Inspect it, or reload, and start again.` };
+    return { ok: false, code: "E_WRITE_REFUSED", reason: `Refused: the run record for "${state.slug}" on disk is a newer generation than this start; nothing was started. Inspect it, or reload, and start again.` };
   store.evidence(state.slug, state.runId, "contract", { lock, text });
   const snapshot = join13(store.locate(state.slug), "evidence", state.runId, "contract.yaml");
   mkdirSync4(dirname7(snapshot), { recursive: true });
@@ -11364,6 +11364,106 @@ function commitStart(ports, admitted, request, extra = {}) {
   return { ok: true };
 }
 
+// src/cli/start-json.ts
+var START_JSON_CODES = {
+  E_USAGE: { exit: 2, meaning: "the slug or --session is missing" },
+  E_SLUG: { exit: 1, meaning: "the slug is not a goal id (lower-case letters, digits and dashes)" },
+  E_SESSION_BUSY: { exit: 1, meaning: "the session already owns a live goal" },
+  E_GOAL_LIVE: { exit: 1, meaning: "the goal already has a live run in another session" },
+  E_CONTRACT: { exit: 1, meaning: "no goal.yaml for the slug, or it is invalid" },
+  E_LOCK: { exit: 1, meaning: "the contract changed after the launch review, or during the rehearsal" },
+  E_TRIAGE: { exit: 1, meaning: "the kickoff triage found the same work already in flight" },
+  E_CAPABILITY: { exit: 1, meaning: "the contract needs something this harness cannot provide" },
+  E_SUPERSEDES: { exit: 1, meaning: "the supersedes pointer does not resolve, does not match, or its predecessor is live or changed" },
+  E_WORKSPACE: { exit: 1, meaning: "the contract's workspace is not a git work-tree root inside the project" },
+  E_REHEARSAL: { exit: 1, meaning: "a command check cannot run at all" },
+  E_INTERRUPTED: { exit: 1, meaning: "the host went away during admission, or the bin got SIGINT, SIGTERM or SIGHUP; no run was created" },
+  E_WRITE_REFUSED: { exit: 1, meaning: "the run record on disk is a newer generation; nothing was started" },
+  E_INTERNAL: { exit: 1, meaning: "the bin failed unexpectedly (an unresolvable goal-store config, an uncaught error); the reason says how" }
+};
+var startSuccess = (slug, runId, harness, lock) => ({ ok: true, runId, slug, harness, lock });
+function startRefusal(code, reason) {
+  return { body: { ok: false, code, reason }, exit: START_JSON_CODES[code].exit };
+}
+
+// src/cli/goal-state.ts
+import { existsSync as existsSync12, readFileSync as readFileSync12 } from "node:fs";
+import { join as join14 } from "node:path";
+var GOAL_STATE_SCHEMA = "open-goal.status/v1";
+
+class GoalStateError extends Error {
+  code;
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+function readTier(store, slug, archived) {
+  const options = archived ? { archived: true } : {};
+  const raw = store.readRunRaw(slug, options);
+  if (!raw)
+    return;
+  const run = store.readRun(slug, options);
+  if (run)
+    return run;
+  const where = archived ? "archived run.json" : "run.json";
+  throw new GoalStateError("E_STATE_CORRUPT", raw.duplicates.length ? `the ${where} for "${slug}" repeats keys (${raw.duplicates.join(", ")}); it is not read as a run` : `the ${where} for "${slug}" is not a readable version-1 run record`);
+}
+function ledgerOf(dir) {
+  const path = join14(dir, "ledger.jsonl");
+  if (!existsSync12(path))
+    return [];
+  return readFileSync12(path, "utf8").split(`
+`).filter(Boolean).flatMap((line) => {
+    try {
+      return [JSON.parse(line)];
+    } catch {
+      return [];
+    }
+  });
+}
+function holdsOf(run, finished) {
+  if (finished)
+    return [];
+  const holds = [];
+  if (run.blocker)
+    holds.push({ kind: "blocker", reason: run.blocker.reason, count: run.blocker.count, needs: run.blocker.needs ?? null });
+  if (run.wait)
+    holds.push({ kind: "wait", reason: run.wait.reason, until: run.wait.until });
+  if (run.pending)
+    holds.push({ kind: "pending", reason: run.pending.kind, since: run.pending.at });
+  return holds;
+}
+function goalState(store, slug) {
+  if (!SLUG_SHAPE.test(slug))
+    throw new GoalStateError("E_STATUS", `"${slug}" is not a goal id. Use lower-case letters, digits and dashes, starting with a letter or a digit.`);
+  const active = readTier(store, slug, false);
+  const archived = active ? undefined : readTier(store, slug, true);
+  const run = active ?? archived;
+  if (!run) {
+    const draft = store.readContract(slug) !== undefined;
+    return { schema: GOAL_STATE_SCHEMA, slug, state: "missing", status: draft ? "draft" : null, runId: null, lock: null, harness: null, turn: null, lastTick: null, holds: [], updatedAt: null };
+  }
+  const dir = active ? store.locate(slug) : store.archivedPath(slug);
+  const ledger = ledgerOf(dir);
+  const started = ledger.findLastIndex((e) => e.type === "start" && e.runId === run.runId);
+  const tick = started === -1 ? undefined : ledger.slice(started + 1).filter((e) => e.type === "turn" && e.kind === "tick").at(-1);
+  const finished = isTerminal(run.status) || archived !== undefined;
+  return {
+    schema: GOAL_STATE_SCHEMA,
+    slug,
+    state: finished ? "finished" : "live",
+    status: run.status,
+    runId: run.runId,
+    lock: run.lock,
+    harness: run.harness?.name ?? null,
+    turn: run.turn,
+    lastTick: tick ? { at: tick.t, turn: Number(tick.turn) } : null,
+    holds: holdsOf(run, finished),
+    updatedAt: run.updatedAt
+  };
+}
+
 // cli/ocg.ts
 var argv = process.argv.slice(2);
 var sub = argv[0];
@@ -11372,10 +11472,56 @@ var flag = (name) => {
   return i === -1 ? undefined : argv[i + 1];
 };
 var root = process.cwd();
-var store = new Store(root);
+var valueFlags = new Set(["--session", "--actor", "--agent"]);
+var positionals = (accept) => {
+  const out = [];
+  for (let i = 1;i < argv.length; i++) {
+    const arg = argv[i];
+    if (valueFlags.has(arg))
+      i++;
+    else if (accept(arg))
+      out.push(arg);
+  }
+  return out;
+};
+var statusSlug = sub === "status" ? positionals((a) => a !== "--json")[0] : undefined;
+var jsonOnce = argv.includes("--json") && (sub === "start" || statusSlug !== undefined);
+var answered = false;
+function answer(body, exit) {
+  if (!answered) {
+    answered = true;
+    writeSync3(1, `${JSON.stringify(body)}
+`);
+  }
+  process.exit(exit);
+}
+var why2 = (error) => error instanceof Error ? error.message : String(error);
+var interrupted = false;
+if (jsonOnce) {
+  const fail = (code, reason) => {
+    console.error(`ocg ${sub}: ${reason}`);
+    answer(startRefusal(code, reason).body, startRefusal(code, reason).exit);
+  };
+  process.on("uncaughtException", (error) => fail("E_INTERNAL", why2(error)));
+  process.on("unhandledRejection", (error) => fail("E_INTERNAL", why2(error)));
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"])
+    process.on(signal, () => {
+      interrupted = true;
+      fail("E_INTERRUPTED", `interrupted by ${signal}; no run was started by this command`);
+    });
+}
+var store = (() => {
+  try {
+    return new Store(root);
+  } catch (error) {
+    if (jsonOnce)
+      answer(startRefusal("E_INTERNAL", why2(error)).body, 1);
+    throw error;
+  }
+})();
 var USAGE = [
   "usage: cleo-goal --version",
-  "       cleo-goal status --json",
+  "       cleo-goal status --json [<slug>]   (with a slug: that goal's open-goal.status/v1 state, read-only)",
   "       cleo-goal rollup [--json]",
   "       cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]",
   "       cleo-goal export --json [--slug <slug>] [--out <file>]   (read-only bundle of every goal folder)",
@@ -11384,7 +11530,7 @@ var USAGE = [
   "       cleo-goal tick   (reads the harness Stop JSON on stdin; writes JSON on stdout)",
   "usage: ocg tick   (alias; same contract)",
   "       cleo-goal claim --summary <text> [--evidence C1=<note> ...]",
-  "       cleo-goal start <slug> --session <harness session id> [--actor <cleo session id>] [--agent <name>]   (start a validated goal on this harness)"
+  "       cleo-goal start <slug> --session <harness session id> [--actor <cleo session id>] [--agent <name>] [--json]   (start a validated goal on this harness)"
 ];
 var usage = () => {
   for (const line of USAGE)
@@ -11396,10 +11542,23 @@ if (sub === "--version" || sub === "-v" || sub === "version") {
 `);
   process.exit(0);
 }
-await loadContractProvider();
+await loadContractProvider().catch((error) => {
+  if (jsonOnce)
+    answer(startRefusal("E_INTERNAL", why2(error)).body, 1);
+  throw error;
+});
 if (sub === "status") {
   if (!argv.includes("--json"))
     usage();
+  if (statusSlug !== undefined) {
+    let state;
+    try {
+      state = goalState(store, statusSlug);
+    } catch (error) {
+      answer({ ok: false, code: error instanceof GoalStateError ? error.code : "E_INTERNAL", reason: why2(error) }, 1);
+    }
+    answer(state, 0);
+  }
   try {
     const input = statusRollupInput(store);
     const cleo = input ? await readRollup(input.targets, cleoRunner(), input.goal) : undefined;
@@ -11434,7 +11593,7 @@ if (sub === "export") {
       usage();
     let text;
     try {
-      text = readFileSync12(verify, "utf8");
+      text = readFileSync13(verify, "utf8");
     } catch (error) {
       console.error(`ocg export --verify: cannot read ${verify}: ${error instanceof Error ? error.message : String(error)}`);
       process.exit(1);
@@ -11498,16 +11657,19 @@ if (sub === "install") {
   }
 }
 if (sub === "start") {
-  let refuse = function(reason) {
+  let refuse = function(code, reason) {
     console.error(`ocg start: ${reason}`);
-    process.stdout.write(`${JSON.stringify({ ok: false, slug, reason })}
-`);
-    process.exit(1);
+    const refusal = startRefusal(code, reason);
+    answer(json ? refusal.body : { ok: false, slug, reason }, json ? refusal.exit : 1);
   };
-  const slug = argv[1];
+  const slug = positionals((a) => !a.startsWith("-"))[0];
   const sessionID = flag("--session");
-  if (!slug || slug.startsWith("-") || !sessionID) {
-    console.error("usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <cleo session id>] [--agent <name>]");
+  const json = argv.includes("--json");
+  if (!slug || slug.startsWith("-") || !sessionID || sessionID.startsWith("--")) {
+    const line = "usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <cleo session id>] [--agent <name>] [--json]";
+    console.error(line);
+    if (json)
+      answer(startRefusal("E_USAGE", line).body, 2);
     process.exit(2);
   }
   const adapter = tickAdapter(process.env);
@@ -11515,16 +11677,18 @@ if (sub === "start") {
     console.error('ocg start: warning: CLEO_HOOK_PROVIDER is not set or is not recognised, so the run will record its harness as "unknown". Set it to claude-code or codex, as `cleo goal install` does.');
   const actor = { sessionID: flag("--actor") ?? process.env.CLEO_SESSION_ID, agent: flag("--agent") ?? process.env.CLEO_AGENT_ID };
   const ports = { root, runs: new Map, store, cache: new Map };
-  const admitted = await admitStart(ports, { slug, sessionID, source: "command", adapter, actor });
-  if (!admitted.ok)
-    refuse(admitted.reason);
-  const committed = commitStart(ports, admitted, { sessionID, source: "command", actor });
-  if (!committed.ok)
-    refuse(committed.reason);
-  console.error(`ocg start: started ${slug} (run ${admitted.state.runId}) for session ${sessionID} on ${adapter.identity().name}`);
-  process.stdout.write(`${JSON.stringify({ ok: true, slug, runId: admitted.state.runId, sessionID, harness: adapter.identity().name, lock: admitted.lock })}
-`);
-  process.exit(0);
+  const started = await (async () => {
+    const admitted = await admitStart(ports, { slug, sessionID, source: "command", adapter, actor, interrupted: () => interrupted });
+    if (!admitted.ok)
+      return admitted;
+    const committed = commitStart(ports, admitted, { sessionID, source: "command", actor });
+    return committed.ok ? admitted : committed;
+  })().catch((error) => ({ ok: false, code: "E_INTERNAL", reason: why2(error) }));
+  if (!started.ok)
+    refuse(started.code, started.reason);
+  const harness = adapter.identity().name;
+  console.error(`ocg start: started ${slug} (run ${started.state.runId}) for session ${sessionID} on ${harness}`);
+  answer(json ? startSuccess(slug, started.state.runId, harness, started.lock) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock }, 0);
 }
 if (sub === "claim") {
   const summary = flag("--summary") ?? "";

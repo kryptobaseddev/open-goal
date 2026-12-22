@@ -102,8 +102,28 @@ export type StartAdmitted = {
   rehearsal: RehearsalRow[]
 }
 
+/**
+ * T266: the stable code of each refusal, by its kind, so a caller that cannot
+ * read prose (`cleo goal start`, through `ocg start --json`) can branch on it.
+ * The reason stays the host's own words; the code never depends on them.
+ */
+export type StartRefusalCode =
+  | "E_SLUG"
+  | "E_SESSION_BUSY"
+  | "E_GOAL_LIVE"
+  | "E_CONTRACT"
+  | "E_LOCK"
+  | "E_TRIAGE"
+  | "E_CAPABILITY"
+  | "E_SUPERSEDES"
+  | "E_WORKSPACE"
+  | "E_REHEARSAL"
+  | "E_INTERRUPTED"
+  | "E_WRITE_REFUSED"
+
 export type StartRefused = {
   ok: false
+  code: StartRefusalCode
   reason: string
   /** A live predecessor needs the owner's acknowledgement; the caller asks, in its own way. */
   supersedeAck?: { predecessor: string; status: string }
@@ -137,15 +157,16 @@ const unrunnableSignature = (result: { raw?: unknown }): { unrunnable: boolean; 
  */
 export async function admitStart(ports: StartPorts, request: StartRequest): Promise<StartAdmitted | StartRefused> {
   const { slug, sessionID, store, runs } = { ...request, store: ports.store, runs: ports.runs }
-  const refuse = (reason: string, supersedeAck?: StartRefused["supersedeAck"]): StartRefused => ({ ok: false, reason, ...(supersedeAck ? { supersedeAck } : {}) })
+  const refuse = (code: StartRefusalCode, reason: string, supersedeAck?: StartRefused["supersedeAck"]): StartRefused => ({ ok: false, code, reason, ...(supersedeAck ? { supersedeAck } : {}) })
   // T213: the id is a path segment of the goal folder and of every ledger and
   // evidence path below it, so it is checked before the store is touched.
-  if (!SLUG_SHAPE.test(slug)) return refuse(`Refused: "${slug}" is not a goal id. Use lower-case letters, digits and dashes, starting with a letter or a digit.`)
+  if (!SLUG_SHAPE.test(slug)) return refuse("E_SLUG", `Refused: "${slug}" is not a goal id. Use lower-case letters, digits and dashes, starting with a letter or a digit.`)
   // One live goal per session, and one live run per goal, in what the caller
   // holds and on disk. Each side used to check only its own view.
   const current = runs.get(sessionID)
   if (current && !isTerminal(current.status))
     return refuse(
+      "E_SESSION_BUSY",
       current.slug === slug
         ? `Launch refused: the existing run ${current.runId} for "${current.slug}" is ${current.status}; no new run was started and the existing run is unchanged. Continue or manage that goal in the Composer; do not abort it just to retry launch.`
         : `Launch refused: this session owns "${current.slug}" (${current.status}); that run is unchanged. Manage it or request a fresh-session launch for "${slug}" rather than aborting a working goal.`,
@@ -159,17 +180,17 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
     const onDisk = store.readRun(other)
     // a run this session started through the other caller, which the caller's own records do not show
     if (onDisk && !isTerminal(onDisk.status) && onDisk.sessionID === sessionID && onDisk !== current)
-      return refuse(`Launch refused: this session already owns "${onDisk.slug}" (${onDisk.status}), a run started outside this engine; no new run was started and that run is unchanged.`)
+      return refuse("E_SESSION_BUSY", `Launch refused: this session already owns "${onDisk.slug}" (${onDisk.status}), a run started outside this engine; no new run was started and that run is unchanged.`)
   }
   const elsewhere = live(slug)
   // T203: callers read this result by its prefix — `Goal "` means "a run was
   // created" (resolveLaunch, startClean, the picker's start act and
   // /goal start). A refusal therefore begins with `Refused`.
-  if (elsewhere && elsewhere.sessionID !== sessionID) return refuse(`Refused: goal "${slug}" is already ${elsewhere.status} in another session (${elsewhere.sessionID}).`)
+  if (elsewhere && elsewhere.sessionID !== sessionID) return refuse("E_GOAL_LIVE", `Refused: goal "${slug}" is already ${elsewhere.status} in another session (${elsewhere.sessionID}).`)
   const loaded = loadContract(store, ports.cache, slug)
-  if ("error" in loaded) return refuse(loaded.error)
+  if ("error" in loaded) return refuse("E_CONTRACT", loaded.error)
   const { contract, lock, text } = loaded
-  if (request.expectedLock && lock !== request.expectedLock) return refuse("Refused: contract changed after launch review; review the new locked bytes before starting.")
+  if (request.expectedLock && lock !== request.expectedLock) return refuse("E_LOCK", "Refused: contract changed after launch review; review the new locked bytes before starting.")
   // T167: the same project inventory comparison that gates goal_prepare_launch
   // gates every direct start, so a duplicate cannot slip past the review by
   // name. It runs here, over a store-built inventory, so a start through the
@@ -179,14 +200,14 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
   // route, so other drafts (alternatives) do not block it.
   const assessment = kickoffTriage(projectInventory(store, runs.values(), ports.launches ? { launches: ports.launches() } : {}), slug, contract, { includeDrafts: false })
   store.ledger(slug, { type: "kickoff-triage", surface: `start:${request.source}`, decision: assessment.decision, mode: decideInterviewMode({ triage: assessment }).mode, sessionID, ...(assessment.targets.length ? { targets: assessment.targets } : {}) })
-  if (assessment.decision !== "new") return refuse(triageRefusal(assessment))
+  if (assessment.decision !== "new") return refuse("E_TRIAGE", triageRefusal(assessment))
   // T213: a contract says what it needs from its harness. A need this adapter
   // cannot meet refuses the start, by name and with the way out, before any
   // work is done: before a predecessor is superseded, and before the command
   // rehearsal below.
   for (const need of missingCapabilities(request.adapter, contract)) {
     store.ledger(slug, { type: "capability-unsupported", lock, harness: request.adapter.identity().name, capability: need.capability, neededBy: need.neededBy, remedy: need.remedy })
-    return refuse(unsupportedCapability(request.adapter, need))
+    return refuse("E_CAPABILITY", unsupportedCapability(request.adapter, need))
   }
   // T031: the supersession admission rule — a supersedes pointer must
   // resolve, match the predecessor's lock, and the predecessor must be
@@ -199,11 +220,11 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
     const [oldSlug, lockPrefix] = contract.supersedes.split("@") as [string, string]
     const predecessorRun = store.readRun(oldSlug)
     const predecessorArchived = !predecessorRun && store.archivedSlugs().includes(oldSlug)
-    if (!predecessorRun && !predecessorArchived) return refuse(`Refused: supersedes points at "${oldSlug}", but no such goal exists here (live or archived).`)
+    if (!predecessorRun && !predecessorArchived) return refuse("E_SUPERSEDES", `Refused: supersedes points at "${oldSlug}", but no such goal exists here (live or archived).`)
     const predecessorLock = predecessorRun?.lock ?? ""
-    if (predecessorRun && !predecessorLock.startsWith(lockPrefix!)) return refuse(`Refused: supersedes references ${oldSlug}@${lockPrefix}, but its run lock is ${predecessorLock.slice(0, 12)}… — the predecessor changed since the pointer was written; update the pointer.`)
+    if (predecessorRun && !predecessorLock.startsWith(lockPrefix!)) return refuse("E_SUPERSEDES", `Refused: supersedes references ${oldSlug}@${lockPrefix}, but its run lock is ${predecessorLock.slice(0, 12)}… — the predecessor changed since the pointer was written; update the pointer.`)
     if (predecessorRun && !isTerminal(predecessorRun.status) && !request.acknowledgeSupersede)
-      return refuse(`Refused: "${oldSlug}" is still ${predecessorRun.status}. Superseding a live predecessor forks the audit trail — abort it first, or start with /goal start ${slug} acknowledge-supersede to record your explicit acknowledgment.`, { predecessor: oldSlug, status: predecessorRun.status })
+      return refuse("E_SUPERSEDES", `Refused: "${oldSlug}" is still ${predecessorRun.status}. Superseding a live predecessor forks the audit trail — abort it first, or start with /goal start ${slug} acknowledge-supersede to record your explicit acknowledgment.`, { predecessor: oldSlug, status: predecessorRun.status })
     supersession = { oldSlug, lockPrefix, predecessorRun }
   }
   // T036: start-time rehearsal — run every command check once BEFORE
@@ -219,7 +240,7 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
   const workspace = contract.workspace?.trim()
   const exec = workspace && workspace !== "." ? resolve(ports.root, workspace) : ports.root
   if (exec !== ports.root && canonical(topLevel(exec) ?? "") !== canonical(exec))
-    return refuse(`Refused to start "${slug}": workspace "${contract.workspace}" is not a git work-tree root inside the project. Use a linked worktree (e.g. .worktrees/<slug>) or omit workspace. Fix the contract and /goal start again.`)
+    return refuse("E_WORKSPACE", `Refused to start "${slug}": workspace "${contract.workspace}" is not a git work-tree root inside the project. Use a linked worktree (e.g. .worktrees/<slug>) or omit workspace. Fix the contract and /goal start again.`)
   const rehearsal: RehearsalRow[] = []
   const shell = request.shell ?? runShell
   request.onProgress?.({ phase: "rehearsal", since: request.now?.() ?? Date.now(), detail: `Rehearsing ${commandChecks.length} command checks before run creation.`, completed: 0, total: commandChecks.length })
@@ -227,20 +248,20 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
     const started = request.now?.() ?? Date.now()
     request.onProgress?.({ phase: "check", since: started, detail: `Rehearsing ${c.id} (${rehearsal.length + 1}/${commandChecks.length}); no run yet.`, checkId: c.id, completed: rehearsal.length, total: commandChecks.length })
     const result = await runHostCheck(c.check, exec, headCommit(exec), shell)
-    if (request.interrupted?.()) return refuse("Launch admission interrupted by host reload; no run created. Inspect the receipt and prepare a new review.")
+    if (request.interrupted?.()) return refuse("E_INTERRUPTED", "Launch admission interrupted by host reload; no run created. Inspect the receipt and prepare a new review.")
     const signature = unrunnableSignature(result)
     rehearsal.push({ id: c.id, pass: result.pass, unrunnable: signature.unrunnable, ms: (request.now?.() ?? Date.now()) - started, detail: result.detail.slice(0, 400) })
     request.onProgress?.({ phase: "rehearsal", since: request.now?.() ?? Date.now(), detail: `Rehearsed ${c.id}: ${signature.unrunnable ? "unrunnable" : result.pass ? "pass" : "red baseline"} (${rehearsal.length}/${commandChecks.length}).`, completed: rehearsal.length, total: commandChecks.length })
     if (signature.unrunnable) {
       store.ledger(slug, { type: "rehearsal-refused", id: c.id, exit: signature.exit, detail: result.detail.split("\n").slice(0, 3).join(" | ").slice(0, 300) })
       const diagnostic = signature.stderr.split("\n").find((l) => /permission denied|command not found|no such file/i.test(l)) ?? `exit ${signature.exit}`
-      return refuse(`Refused to start "${slug}": the check command for ${c.id} cannot run — ${diagnostic.trim()}. Command checks must be runnable from the project root; keep each on ONE line (YAML folded scalars keep newlines before indented lines) and rehearse the stored command. Fix goal.yaml and /goal start again.`)
+      return refuse("E_REHEARSAL", `Refused to start "${slug}": the check command for ${c.id} cannot run — ${diagnostic.trim()}. Command checks must be runnable from the project root; keep each on ONE line (YAML folded scalars keep newlines before indented lines) and rehearse the stored command. Fix goal.yaml and /goal start again.`)
     }
   }
-  if (request.interrupted?.()) return refuse("Launch admission interrupted by host reload; no run created. Inspect the receipt and prepare a new review.")
+  if (request.interrupted?.()) return refuse("E_INTERRUPTED", "Launch admission interrupted by host reload; no run created. Inspect the receipt and prepare a new review.")
   if (request.expectedLock) {
     const again = loadContract(store, ports.cache, slug)
-    if ("error" in again || again.lock !== request.expectedLock) return refuse("Refused: contract changed during launch rehearsal; no run created. Prepare a new review.")
+    if ("error" in again || again.lock !== request.expectedLock) return refuse("E_LOCK", "Refused: contract changed during launch rehearsal; no run created. Prepare a new review.")
   }
   // The seam names the producer: the adapter knows its own identity, so the
   // run and the adapter can never disagree.
@@ -255,7 +276,7 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
   if (supersession) {
     const { oldSlug, lockPrefix, predecessorRun } = supersession
     const changed = (what: string) =>
-      refuse(`Refused: "${oldSlug}", which this goal supersedes, ${what} while the start was rehearsed; nothing was superseded and no run was created. Inspect "${oldSlug}" and /goal start ${slug} again.`)
+      refuse("E_SUPERSEDES", `Refused: "${oldSlug}", which this goal supersedes, ${what} while the start was rehearsed; nothing was superseded and no run was created. Inspect "${oldSlug}" and /goal start ${slug} again.`)
     const now = store.readRun(oldSlug)
     if (predecessorRun) {
       if (!now) return changed(store.archivedSlugs().includes(oldSlug) ? "was archived" : "disappeared")
@@ -285,7 +306,7 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
 /** What the caller adds to the run's first ledger line, and the events that follow it. */
 export type StartCommitExtra = { startFields?: Record<string, unknown>; events?: LedgerInput[] }
 
-export type StartCommit = { ok: true } | { ok: false; reason: string }
+export type StartCommit = { ok: true } | { ok: false; code: Extract<StartRefusalCode, "E_GOAL_LIVE" | "E_WRITE_REFUSED">; reason: string }
 
 /**
  * Write an admitted start: the run's row first, and only then everything that
@@ -301,10 +322,10 @@ export function commitStart(ports: StartPorts, admitted: StartAdmitted, request:
   // may have landed in between.
   const existing = store.readRun(state.slug)
   if (existing && !isTerminal(existing.status))
-    return { ok: false, reason: `Refused: goal "${state.slug}" is already ${existing.status} in another session (${existing.sessionID}); no new run was started and that run is unchanged.` }
+    return { ok: false, code: "E_GOAL_LIVE", reason: `Refused: goal "${state.slug}" is already ${existing.status} in another session (${existing.sessionID}); no new run was started and that run is unchanged.` }
   // The row is written before anything that announces it (T233).
   const written = store.writeRun(state, existing ? { replace: true } : {}).written
-  if (!written) return { ok: false, reason: `Refused: the run record for "${state.slug}" on disk is a newer generation than this start; nothing was started. Inspect it, or reload, and start again.` }
+  if (!written) return { ok: false, code: "E_WRITE_REFUSED", reason: `Refused: the run record for "${state.slug}" on disk is a newer generation than this start; nothing was started. Inspect it, or reload, and start again.` }
   // The contract exactly as it was locked, for the audit (src/engine/locked-contract.ts reads it).
   store.evidence(state.slug, state.runId, "contract", { lock, text })
   const snapshot = join(store.locate(state.slug), "evidence", state.runId, "contract.yaml")
