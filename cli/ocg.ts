@@ -43,6 +43,7 @@ import { executeStoreMigration, planStoreMigration } from "../src/engine/store-m
 import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
 import { loadContractProvider } from "../src/contract/provider"
 import { witnessStart } from "../src/engine/lineage-store"
+import { AttributionStore, opencodeDataDir, writeStartRecord } from "../src/engine/attribution-store"
 import { admitStart, commitStart, type StartPorts } from "../src/engine/start"
 import { parseProvenance, splitValueFlags, START_VALUE_FLAGS, startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
 import { goalState, GoalStateError } from "../src/cli/goal-state"
@@ -285,7 +286,7 @@ if (sub === "start") {
     console.error('ocg start: warning: CLEO_HOOK_PROVIDER is not set or is not recognised, so the run will record its harness as "unknown". Set it to claude-code or codex, as `cleo goal install` does.')
   // T281: the provenance's actor and agent, env fallbacks included, are the start line's actorSessionID and agent.
   const actor = { sessionID: provenance?.actor, agent: provenance?.agent }
-  const ports: StartPorts = { root, runs: new Map(), store, cache: new Map(), witness: (state) => void witnessStart(root, state) }
+  const ports: StartPorts = { root, runs: new Map(), store, cache: new Map(), witness: (state) => void witnessStart(root, state), hostRecord: (state, exec) => void writeStartRecord(new AttributionStore(root, opencodeDataDir(process.env)), state, exec) }
   const started = await (async () => {
     const admitted = await admitStart(ports, { slug, sessionID, source: "command", adapter, actor, interrupted: () => interrupted })
     if (!admitted.ok) return admitted

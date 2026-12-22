@@ -62,8 +62,8 @@ import { flagCriterion, recordClaim, recordProgress, reportBlocker, scheduleWait
 const askedDecisionIds = new Set<string>()
 
 import { ascendingId, runId as newRunId } from "../util/ids"
-import { blobAt, changedSince, commitObjects, filesBetween, gitDigest, headCommit, matchesAny, isAncestor, notAncestors, numstat, rangeCommits, remoteUrl, resolveCommit, showPrefix, worktreeBlob } from "../util/git"
-import { AttributionStore, opencodeDataDir, type AttributionRecord } from "./attribution-store"
+import { blobAt, changedSince, commitObjects, filesBetween, gitDigest, headCommit, matchesAny, isAncestor, notAncestors, numstat, rangeCommits, resolveCommit, showPrefix, worktreeBlob } from "../util/git"
+import { AttributionStore, opencodeDataDir, writeStartRecord, type AttributionRecord } from "../engine/attribution-store"
 import { HostGuard } from "./host-guard"
 import { githubProof, proofPrefix, proofTools, type ProofTools, type ReviewLineage } from "./github-proof"
 import { actRefusal, goalLineage, isParentAct, isSensitive, parentOf, standingOf, type ActFacts, type Standing } from "../engine/authority"
@@ -1397,7 +1397,7 @@ export class GoalApp {
     // check only its own view of the store. What stays here is this engine's
     // richer kickoff on the admitted run: workstreams, the handoff, the CLEO
     // linkage and the kickoff prompt.
-    const ports: StartPorts = { root: this.root, runs: this.runs, store: this.store, cache: this.loaded, launches: () => this.launches.all(), witness: (state) => this.witnessLineage(state) }
+    const ports: StartPorts = { root: this.root, runs: this.runs, store: this.store, cache: this.loaded, launches: () => this.launches.all(), witness: (state) => this.witnessLineage(state), hostRecord: (state, exec) => void writeStartRecord(this.attr, state, exec) }
     const admitted = await admitStart(ports, {
       slug,
       sessionID,
@@ -1420,9 +1420,6 @@ export class GoalApp {
       return admitted.reason
     }
     const { state, contract, exec, rehearsal } = admitted
-    // T197: the commit the run started from (only its ancestors predate the
-    // run), its origin and package prefix, in host storage outside the worktree.
-    if (state.base.commit) { const remote = remoteUrl(exec), prefix = showPrefix(exec); this.attr.write(state.runId, { startCommit: state.base.commit, attribution: {}, openTurns: [], ...(remote ? { remote } : {}), ...(prefix !== undefined ? { prefix } : {}) }) }
     // T169: a declared workstream belongs to the run from the start — pending
     // until its brief is sent. No workstream means the run is unchanged.
     const plannedWorkstreams = planWorkstreams(contract)

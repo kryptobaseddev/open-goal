@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DEMO_GOAL, commandNotice, goalHost, ledger, newSession, reloadRecovered, run, script, waitStatus } from "./goal.helpers"
@@ -395,9 +395,14 @@ describe("who launched a goal is what the engine observed, never what a record s
       // Its standing is judged from the record (outside), and the delegation rule gives its own verdict, as for a run the engine holds.
       expect(refused, "the act was refused before the delegation rule could judge it").toMatchObject({ standing: "outside", source: "tool", runId: child.runId })
       expect(refused?.delegation).toMatchObject({ class: "bless", entry: "autonomy.delegate", refused: true })
-      // This run recorded no host record (the bin writes none), which is the rule's reason; never that the ancestry could not be read.
+      // T264: the bin wrote the host record at the start, as the in-process engine does; this repository has no remote,
+      // which is the rule's reason; never that the ancestry could not be read.
+      const records = join(host.root, "data", "opencode", "open-goal", "delegation")
+      const recorded = readdirSync(records).map((d) => join(records, d, "runs", `${child.runId}.json`)).find((f) => existsSync(f))
+      expect(recorded, "ocg start wrote no host record").toBeDefined()
+      expect(JSON.parse(readFileSync(recorded!, "utf8"))).toMatchObject({ startCommit: child.base.commit, prefix: "" })
       const told = JSON.parse((await toolResult(host, "ACT_NOW bless"))!).message as string
-      expect(told).toMatch(/recorded no remote|review is missing/)
+      expect(told).toMatch(/recorded no remote/)
       expect(told).not.toMatch(/could not be read|holds no lineage/)
       expect(((await run(host, "child")) as RunRecord).blessed).toBeUndefined()
     } finally {
