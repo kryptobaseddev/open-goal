@@ -229,7 +229,11 @@ export async function run(host: Awaited<ReturnType<typeof goalHost>>, slug = "de
 export async function ledger(host: Awaited<ReturnType<typeof goalHost>>, slug = "demo") {
   for (const base of goalBases(host, slug)) {
     try {
-      return (await host.readProject(`${base}/ledger.jsonl`)).trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+      // T254: the store appends whole lines, but a read can land mid-append
+      // (seen in the 30x loop as a parse failure reported as "no ledger").
+      // The ledger is what its complete lines say; the torn tail is not yet in it.
+      const text = await host.readProject(`${base}/ledger.jsonl`)
+      return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((l) => JSON.parse(l))
     } catch {
       // try the other store
     }

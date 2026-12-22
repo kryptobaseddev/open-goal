@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { parseContract } from "../../src/contract/parse"
 import { join } from "node:path"
-import { goalHost, ledger, newSession, PLUGIN, reloadRecovered, run, script, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, PLUGIN, reloadRecovered, run, script, waitLedger, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 const yaml = `schema: goal/v1
@@ -74,6 +74,8 @@ test("actual owner chat arriving before the native form binds is not swallowed b
     expect(forms.some((f) => JSON.stringify(f).includes(request.id))).toBe(false)
     await host.client.session.prompt({ sessionID, text: "I accept the amendment" } as any)
     await until(async () => (await run(host, "chat-amend")).lock === request.nextLock, 15000)
+    // T254: both are ledgered after the run.json write that carries the new lock.
+    await waitLedger(host, "chat-amend", (events) => ["amended", "owner-message-consumed"].every((type) => events.some((e) => e.type === type)), 15000)
     expect((await ledger(host, "chat-amend")).filter((e) => e.type === "amended")).toHaveLength(1)
     expect((await ledger(host, "chat-amend")).filter((e) => e.type === "owner-message-consumed")).toHaveLength(1)
   } catch (error) {
