@@ -9,7 +9,8 @@ import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-process.env.OCGOAL_LINEAGE ??= join(mkdtempSync(join(tmpdir(), "ocgoal-lineage-")), "goal-lineage.json")
+// Assigned whatever the shell exported (T273): a store named outside the run is never a test's.
+process.env.OCGOAL_LINEAGE = join(mkdtempSync(join(tmpdir(), "ocgoal-lineage-")), "goal-lineage.json")
 
 // T265: the goal registry (src/engine/registry.ts) too, unconditionally: a
 // registry path set in the developer's shell may be the real one. Every engine

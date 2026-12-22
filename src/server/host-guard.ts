@@ -29,7 +29,7 @@
 // earlier in the same command and then written through (the guard resolves
 // paths before the command runs), and cd -P .. out of a symlinked sibling
 // directory. A dangling symlink is followed (round 12), so it is not.
-import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from "node:fs"
+import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { targetPaths } from "../engine/write-guard"
 
@@ -69,6 +69,42 @@ function lexical(p: string): string {
     rest.push(cur.slice(up.length).replace(/^\//, ""))
     cur = up
   }
+}
+
+/** One glob path part of only * and ? as a pattern for a name, or undefined when it holds anything
+ *  else a shell may expand (a class or a brace): it then matches anything. */
+function globPart(part: string, fold: boolean): RegExp | undefined {
+  if (/[[\]{}]/.test(part)) return undefined
+  const out = part.replace(/[.+^$()|\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")
+  try { return new RegExp(`^${out}$`, fold ? "i" : "") } catch { return undefined }
+}
+
+/** Whether a glob below `dir` can match a symlink at any of its levels, as the shell would expand
+ *  it now (names compared ignoring case, so it errs toward a match). Too many entries to look at
+ *  counts as a match. */
+function globLinks(dir: string, parts: string[]): boolean {
+  let dirs = [dir]
+  let seen = 0
+  for (const part of parts) {
+    const name = globPart(part, true)
+    const next: string[] = []
+    for (const d of dirs) {
+      let names: string[] = []
+      try { names = readdirSync(d) } catch { continue }
+      for (const entry of names) {
+        if (++seen > 10000) return true
+        if (name && !name.test(entry)) continue
+        const at = join(d, entry)
+        try {
+          if (lstatSync(at).isSymbolicLink()) return true
+          if (statSync(at).isDirectory()) next.push(at)
+        } catch {}
+      }
+    }
+    if (!next.length) return false
+    dirs = next
+  }
+  return false
 }
 
 const swapCase = (s: string) => s.replace(/[a-z]/gi, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase()))
@@ -143,7 +179,7 @@ export type ShellTargets = { targets: string[]; unresolved: string[]; points?: s
  *  and every argument of a command that is not read-only (including the value
  *  of `--opt=value`, `of=value` and `-oVALUE`). `unresolved` holds the ones
  *  that cannot be resolved statically. */
-export function shellTargets(command: string, cwd: string, env: GuardEnv, depth = 0, reaches?: (dir: string) => string | undefined): ShellTargets {
+export function shellTargets(command: string, cwd: string, env: GuardEnv, depth = 0, reaches?: (dir: string, pattern: string) => string | undefined): ShellTargets {
   const result: ShellTargets = { targets: [], unresolved: [], points: [], copies: [] }
   const words = shellWords(command)
   if (!words) return { ...result, unresolved: [command] }
@@ -158,14 +194,16 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
       if (expanded === undefined || (!isAbsolute(expanded) && !base)) return undefined
       return isAbsolute(expanded) ? expanded : `${base}/${expanded}`
     }
-    // A glob or bracket (round 6): only its literal directory decides. It is a
-    // target only when that directory can reach the store (the store is in it,
-    // or it is in the store); otherwise it is ordinary text, not a target.
+    // A glob or bracket (round 6): its literal directory and the pattern below
+    // it decide. It is a target only when that directory can reach a guarded
+    // path (it is in the store, or the pattern can name the way down to it,
+    // T273); otherwise it is ordinary text, not a target.
     const lit = word.slice(0, glob.index)
-    const dir = lit.includes("/") ? lit.slice(0, lit.lastIndexOf("/") + 1) : "."
+    const cut = lit.includes("/") ? lit.lastIndexOf("/") + 1 : 0
+    const dir = cut ? lit.slice(0, cut) : "."
     const expanded = expandStatic(dir, env, trustEnv)
     if (expanded === undefined || (!isAbsolute(expanded) && !base)) return undefined
-    return reaches!(resolve(base ?? "/", expanded)) ?? null
+    return reaches!(resolve(base ?? "/", expanded), word.slice(cut)) ?? null
   }
   const add = (word: string, write = true) => {
     const candidates = [word]
@@ -305,9 +343,18 @@ export class HostGuard {
   private root(path: string, file: boolean, what: string): Root {
     const dir = realOrParent(path)
     const parts = dir.split("/").filter(Boolean)
+    // A part that is not there (the lineage file before its first write) folds
+    // as the nearest existing directory above it does, T273.
+    let missing: boolean | undefined
     const folds = parts.map((name, i) => {
+      if (missing !== undefined) return missing
       const swapped = swapCase(name)
-      return swapped !== name && this.exists(`/${[...parts.slice(0, i), swapped].join("/")}`)
+      if (swapped !== name && this.exists(`/${[...parts.slice(0, i), swapped].join("/")}`)) return true
+      if (this.exists(`/${parts.slice(0, i + 1).join("/")}`)) return false
+      const parent = `/${parts.slice(0, i).join("/")}`
+      const upper = swapCase(parent)
+      missing = upper !== parent && this.exists(upper)
+      return missing
     })
     return { dir, parts, folds, file, what }
   }
@@ -322,9 +369,29 @@ export class HostGuard {
     }
     return p.length >= root.parts.length ? "in" : "above"
   }
-  /** The guarded directory a canonical path stands to, inside or above it; a file is never one. */
-  private reach(real: string): string | undefined {
-    for (const root of this.roots) if (!root.file && this.relation(real, root)) return root.dir
+  /** The guarded path a glob reaches: `real` is its literal directory and
+   *  `pattern` the rest. A directory inside the store reaches it. A directory
+   *  above a guarded path reaches it when each part of the pattern can name
+   *  the next part on the way down to it, matched by name (T273), so
+   *  goal-lineage.json.corrupt-* beside the lineage file is not the file, and
+   *  a pattern deeper than a file names nothing in it. What the match cannot
+   *  read for sure fails closed. */
+  private reach(real: string, pattern = ""): string | undefined {
+    const depth = real.split("/").filter(Boolean).length
+    const parts = pattern.split("/").filter(Boolean)
+    // Fail closed, as before T273 (round 2 review): a pattern the name match cannot read for sure
+    // (a character class, a brace, which may hold a slash, a "." or ".." part, "**"), or one that
+    // can match a symlink, reaches every guarded path its directory is above.
+    let opaque: boolean | undefined
+    const unsure = () => (opaque ??= /[[\]{}]/.test(pattern) || parts.some((p) => p === "." || p === ".." || p === "**") || globLinks(real, parts))
+    for (const root of this.roots) {
+      const r = this.relation(real, root)
+      if (!r || (r === "in" && root.file)) continue
+      if (r === "in" || unsure()) return root.dir
+      const below = root.parts.slice(depth)
+      if (root.file && parts.length > below.length) continue
+      if (parts.every((part, i) => i >= below.length || (globPart(part, root.folds[depth + i]!)?.test(below[i]!) ?? true))) return root.dir
+    }
     return undefined
   }
   /** The guarded path a path as written relative to `cwd` lands in. With
@@ -354,7 +421,7 @@ export class HostGuard {
       const workdir = typeof input?.workdir === "string" ? resolve(cwd, input.workdir) : cwd
       const inside = this.guarded(workdir, cwd, false)
       if (inside) return `${refuse(inside)} (the command would run inside it)`
-      const found = shellTargets(command, workdir, this.env, 0, (dir) => this.reach(realOrParent(dir)))
+      const found = shellTargets(command, workdir, this.env, 0, (dir, pattern) => this.reach(realOrParent(dir), pattern))
       const hit = found.targets.map((t) => this.guarded(t, cwd, true)).find(Boolean) ?? found.points!.map((t) => this.guarded(t, cwd, false)).find(Boolean)
       if (hit) return refuse(hit)
       // What a copy creates, or the parent a copy form only names.

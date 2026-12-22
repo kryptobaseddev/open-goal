@@ -136,7 +136,8 @@ async function strangerRefusedAndLeadSigns(host: Host, io: Act, lead: string, ou
   const done: RunRecord = await run(host)
   expect(done.parentSessionID).toBe(lead)
   expect(done.criteria.C1).toMatchObject({ status: "pass", by: "human" })
-  const events = await ledger(host)
+  // complete is on disk before the act is journaled: wait for its line
+  const events = await until(async () => { const all = await ledger(host).catch(() => []); return all.some((e) => e.type === "parent-act" && e.action === "approve") ? all : undefined }, 30000, 100)
   expect(events.some((e) => e.type === "parent-act" && e.actorSessionID === outsider)).toBe(false)
   expect(events.find((e) => e.type === "parent-act" && e.action === "approve")).toMatchObject({ actorSessionID: lead, standing: "parent", ok: true })
   return done
@@ -147,7 +148,7 @@ async function strangerRefusedAndLeadSigns(host: Host, io: Act, lead: string, ou
 const BIN = join(import.meta.dir, "..", "..", "cli", "ocg.ts")
 async function ocg(cwd: string, args: string[], stdin = "", home = join(cwd, ".home")) {
   const env: Record<string, string | undefined> = { ...(process.env as Record<string, string>), HOME: home, XDG_DATA_HOME: join(home, "..", "data"), CLEO_HOOK_PROVIDER: "claude-code" }
-  delete env.OCGOAL_LINEAGE // a real call names no store: the default under HOME is what is proven
+  delete env.OCGOAL_LINEAGE // a real call names no store: the default, in OpenCode's data directory, is what is proven
   const proc = Bun.spawn(["bun", BIN, ...args], { cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe", env })
   proc.stdin.write(stdin)
   await proc.stdin.end()
@@ -195,7 +196,8 @@ describe("who launched a goal is what the engine observed, never what a record s
       const done: RunRecord = await run(host)
       expect(done.parentSessionID).toBe(lead)
       expect(done.criteria.C1).toMatchObject({ status: "pass", by: "human" })
-      const events = await ledger(host)
+      // complete is on disk before the act is journaled: wait for its line
+      const events = await until(async () => { const all = await ledger(host).catch(() => []); return all.some((e) => e.type === "parent-act" && e.action === "approve") ? all : undefined }, 30000, 100)
       expect(events.some((e) => e.type === "parent-act" && e.actorSessionID === outsider)).toBe(false)
       expect(events.find((e) => e.type === "parent-act" && e.action === "approve")).toMatchObject({ actorSessionID: lead, standing: "parent", ok: true })
     } finally {
@@ -266,7 +268,7 @@ describe("who launched a goal is what the engine observed, never what a record s
     writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`)
     return removed
   }
-  const lineageStoreOf = (host: Host) => join(host.root, "home", ".local", "share", "opencode", "goal-lineage.json")
+  const lineageStoreOf = (host: Host) => join(host.root, "data", "opencode", "goal-lineage.json") // XDG_DATA_HOME/opencode (T273)
   /** The store's entries, by project and goal. */
   const entries = (file: string) => (JSON.parse(readFileSync(file, "utf8")).projects ?? {}) as Record<string, { runs: Record<string, Record<string, unknown>> }>
   /** The store's entry for a run, wherever it is filed. */
@@ -345,7 +347,7 @@ describe("who launched a goal is what the engine observed, never what a record s
       expect(renameEntry(lineageStoreOf(host), review.runId, "run_ghost")).toBe(true)
       await reloadRecovered(host)
 
-      expect((await ledger(host)).find((e) => e.type === "lineage-adoption-refused")).toMatchObject({ source: "record", sight: "first", runId: review.runId, lock: review.lock, heldRuns: ["run_ghost"] })
+      expect((await ledger(host)).find((e) => e.type === "lineage-adoption-refused")).toMatchObject({ source: "record", sight: "first", runId: review.runId, lock: review.lock, heldRuns: ["run_ghost"], dropped: { parentSessionID: lead } })
       expect((await ledger(host)).some((e) => e.type === "lineage-adopted")).toBe(false)
       await approveAs(host, io, lead, target)
       const outcome = await leadSigns(host, lead)

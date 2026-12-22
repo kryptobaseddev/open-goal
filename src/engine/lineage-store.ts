@@ -28,9 +28,11 @@
 // (ADR-097 O1). The tool write guard denies OpenCode's tools this path
 // (src/engine/write-guard.ts).
 import { basename, dirname, join, resolve } from "node:path"
-import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs"
+import { closeSync, linkSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
+import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { homedir } from "node:os"
+import { opencodeDataDir } from "./attribution-store"
 import type { Handoff, RunState } from "./state"
 
 /** The lines of a run that say who launched it and who worked it. Nothing empty is kept. */
@@ -41,8 +43,147 @@ export type Witnessed = Lineage & { slug: string; lock?: string; witnessedAt: nu
 
 export type LineageData = { version: 1; projects: Record<string, { runs: Record<string, Record<string, Witnessed>>; updatedAt: number }> }
 
-/** Beside the goal registry (src/engine/registry.ts). An environment variable may move it, and tests move this one too. */
-export const DEFAULT_LINEAGE_PATH = join(homedir(), ".local", "share", "opencode", "goal-lineage.json")
+/** In OpenCode's data directory (XDG_DATA_HOME/opencode, as OpenCode resolves it, T273), beside the
+ *  goal registry (src/engine/registry.ts). OCGOAL_LINEAGE may move it, and tests move this one too. */
+export const lineagePath = (env: Record<string, string | undefined> = process.env) => join(opencodeDataDir(env), "goal-lineage.json")
+
+/** T263: how long a lock file that names no owner may stand before it is taken as left by a writer that died creating it. */
+export const LINEAGE_LOCK_STALE_MS = 5000
+
+/** The owner a lock file names, or undefined when it names none (unreadable, or not yet written). */
+function ownerOf(raw: string): { pid: number; startedAt: number; token: string } | undefined {
+  try {
+    const owner = JSON.parse(raw)
+    return typeof owner?.pid === "number" && typeof owner.token === "string" ? owner : undefined
+  } catch {
+    return undefined
+  }
+}
+const lockOwner = (path: string) => { try { return ownerOf(readFileSync(path, "utf8")) } catch { return undefined } }
+
+/** Whether a process is alive: signal 0 is delivered nowhere, only checked. */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as { code?: string }).code === "EPERM"
+  }
+}
+
+/** Create `path` exclusively (O_EXCL), naming this process as its owner with `token`. Resolves what
+ *  was written; throws EEXIST when it exists. */
+function claim(path: string, token: string): string {
+  const raw = JSON.stringify({ pid: process.pid, startedAt: Date.now(), token })
+  const fd = openSync(path, "wx", 0o600)
+  try {
+    writeSync(fd, raw)
+  } finally {
+    closeSync(fd)
+  }
+  return raw
+}
+
+/** Remove the lock at `path` only if it is the one read as `raw`, never by path after a check: it is
+ *  moved to a name of this caller's own (one rename, so one caller wins), read there, and put back
+ *  with link() when it is not that lock (EEXIST: another holds the name now, and the lock moved is
+ *  lost to its owner, which sees so by its own token). True when it removed that lock. */
+function removeIfSame(path: string, raw: string, mine: string): boolean {
+  const aside = `${path}.stale-${mine}`
+  try {
+    renameSync(path, aside)
+  } catch {
+    return false // gone already, or taken by another
+  }
+  let moved: string | undefined
+  try { moved = readFileSync(aside, "utf8") } catch {}
+  const same = moved === raw
+  if (!same) try { linkSync(aside, path) } catch {}
+  try { unlinkSync(aside) } catch {}
+  return same
+}
+
+/** ps reports a start time to the second: a process started this close after a lock was taken may be its owner. */
+const START_TOLERANCE_MS = 2000
+const starts = new Map<number, { start: number | undefined; at: number }>()
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/** When the process with `pid` started, in epoch ms, from `ps -o lstart=` (macOS and Linux), or
+ *  undefined when it cannot be read. Kept a second, so a writer waiting on a lock does not run ps
+ *  on every poll. */
+export function processStart(pid: number): number | undefined {
+  const known = starts.get(pid)
+  if (known && Date.now() - known.at < 1000) return known.start
+  let start: number | undefined
+  try {
+    // In UTC and the C locale, so the text is read the same everywhere: "Tue Dec 22 20:52:09 2026".
+    const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, TZ: "UTC", LC_ALL: "C" } })
+    const at = /([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})\s+(\d{4})\s*$/.exec(out.trim())
+    const month = at ? MONTHS.indexOf(at[1]!) : -1
+    start = at && month >= 0 ? Date.UTC(Number(at[6]), month, Number(at[2]), Number(at[3]), Number(at[4]), Number(at[5])) : undefined
+  } catch {
+    start = undefined
+  }
+  starts.set(pid, { start, at: Date.now() })
+  return start
+}
+
+/** Whether a lock file (as read: `raw`) was left by an owner that is gone: the process it names is
+ *  not alive, or the live process with that pid started after the lock was taken (the pid was
+ *  reused), or it names none and is older than LINEAGE_LOCK_STALE_MS. A live owner's never is. When
+ *  a start time cannot be read, liveness alone decides. */
+function left(raw: string, path: string): boolean {
+  const owner = ownerOf(raw)
+  // This process never holds a lock between calls, so its own pid names one left behind.
+  if (owner) {
+    if (owner.pid === process.pid || !alive(owner.pid)) return true
+    const start = typeof owner.startedAt === "number" ? processStart(owner.pid) : undefined
+    return start !== undefined && start > owner.startedAt + START_TOLERANCE_MS
+  }
+  try {
+    return Date.now() - statSync(path).mtimeMs > LINEAGE_LOCK_STALE_MS
+  } catch {
+    return false
+  }
+}
+
+/** T263: break a lock left by a writer that is gone. A breaker first claims `<lock>.break`, so
+ *  one at a time judges the lock, and checks the break is still its own before it breaks it. The
+ *  lock (or a break whose breaker is gone) is removed only by removeIfSame: what is removed is the
+ *  very file judged, never one that took its name after the judgement. */
+export function breakStale(path: string, judged: (what: string) => void = () => {}): void {
+  const guard = `${path}.break`
+  const token = randomUUID()
+  let mine: string
+  try {
+    mine = claim(guard, token)
+  } catch (error) {
+    if ((error as { code?: string }).code !== "EEXIST") return
+    let raw: string
+    try { raw = readFileSync(guard, "utf8") } catch { return }
+    if (left(raw, guard)) {
+      judged(guard) // a test's seam: the order a breaker can be overtaken in
+      removeIfSame(guard, raw, token)
+    }
+    return
+  }
+  try {
+    let raw: string
+    try {
+      raw = readFileSync(path, "utf8")
+    } catch {
+      return // released in between
+    }
+    if (!left(raw, path)) return
+    judged(path)
+    if (lockOwner(guard)?.token === token) removeIfSame(path, raw, token)
+  } finally {
+    removeIfSame(guard, mine, token)
+  }
+}
+
+/** Wait, synchronously: the store's callers are synchronous. */
+const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 
 /** A record or a witnessed entry: whatever can carry the lineage lines. */
 type LineageBearer = Pick<RunState, "runId" | "sessionID" | "parentSessionID" | "workers" | "handoff">
@@ -141,14 +282,15 @@ export function lineageKey(root: string): string {
 export class LineageStore {
   /** The last file read, by its modification time, size and inode: two engines may write one file. */
   private cached?: { stamp: string; data: LineageData }
-  /** The file as last found unreadable, by its generation, so it is moved aside once and not on every read. */
+  /** The file as last found unreadable (or of a version this engine does not know), by its generation, so it
+   *  is moved aside or logged once and not on every read. Cleared by a later good read (T263). */
   private corrupt?: { stamp: string; aside: boolean }
   /** What this engine witnessed during its life, by project, goal and run. Used whenever the file holds
    *  no entry, so a corrupt or unwritable file never costs a lead its sign-off while this engine lives. */
   private readonly remembered = new Map<string, Witnessed>()
 
   constructor(
-    readonly path = process.env.OCGOAL_LINEAGE ?? DEFAULT_LINEAGE_PATH,
+    readonly path = process.env.OCGOAL_LINEAGE ?? lineagePath(),
     private readonly log: (line: string) => void = (line) => process.stderr.write(`${line}\n`),
   ) {}
 
@@ -172,21 +314,29 @@ export class LineageStore {
     const stamp = this.stamp()
     if (!stamp) {
       this.cached = undefined
+      this.corrupt = undefined
       return { version: 1, projects: {} }
     }
     if (this.cached?.stamp === stamp) return this.cached.data
     let data: LineageData = { version: 1, projects: {} }
     let readable = false
+    let version: unknown
     try {
       const value = JSON.parse(readFileSync(this.path, "utf8"))
       if (value?.version === 1 && value.projects && typeof value.projects === "object") {
         data = value as LineageData
         readable = true
-      }
+      } else if (value && typeof value === "object" && !Array.isArray(value) && value.version !== undefined && value.version !== 1) version = value.version
     } catch {
       readable = false
     }
-    if (!readable) {
+    if (readable) this.corrupt = undefined
+    else if (version !== undefined) {
+      // T263: a valid file of a version this engine does not know (a newer engine's) is not corrupt:
+      // it is left where it is, read as holding nothing, and never written over.
+      this.corrupt = { stamp, aside: false }
+      this.log(`[goal] the lineage store ${this.path} is version ${JSON.stringify(version).slice(0, 40)}, which this engine does not know; it is left as it is and not written. Only what this engine witnessed is used.`)
+    } else {
       const aside = `${this.path}.corrupt-${Date.now()}`
       let moved = false
       try {
@@ -264,6 +414,52 @@ export class LineageStore {
    *  moved aside, or could not be written. */
   witness(projectRoot: string, seen: Witnessed): boolean {
     this.remembered.set(this.key(projectRoot, seen.slug, seen.runId), structuredClone(seen))
+    // A writer that finds, before it publishes, that its lock was taken from it takes it again and merges again.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const lock = this.lock()
+      if (!lock) return false
+      try {
+        const kept = this.merge(projectRoot, seen, lock.owns)
+        if (kept !== "lost") return kept
+      } finally {
+        lock.release()
+      }
+    }
+    return false
+  }
+
+  /** T263: hold `<path>.lock` around a read-merge-write, so two writers never both merge onto one
+   *  generation and drop the other's entry. The lock is created exclusively (O_EXCL) and names its
+   *  owner: pid, start time and a token of its own. A lock whose owner is a live process is never
+   *  broken; one whose owner is gone (or that names none and is older than LINEAGE_LOCK_STALE_MS) is
+   *  broken by one breaker at a time (breakStale). Resolves `owns` (whether the lock is still
+   *  this writer's) and `release` (removes it only while it is), or undefined when it cannot be
+   *  taken (an unwritable directory, or a live owner that holds it past the wait). */
+  private lock(): { owns: () => boolean; release: () => void } | undefined {
+    const path = `${this.path}.lock`
+    const token = randomUUID()
+    const deadline = Date.now() + 2 * LINEAGE_LOCK_STALE_MS
+    try {
+      mkdirSync(dirname(this.path), { recursive: true })
+    } catch {
+      return undefined
+    }
+    const owns = () => lockOwner(path)?.token === token
+    while (Date.now() < deadline) {
+      try {
+        const raw = claim(path, token)
+        return { owns, release: () => { removeIfSame(path, raw, token) } }
+      } catch (error) {
+        if ((error as { code?: string }).code !== "EEXIST") return undefined
+      }
+      breakStale(path)
+      pause(5)
+    }
+    return undefined
+  }
+
+  private merge(projectRoot: string, seen: Witnessed, owns: () => boolean): boolean | "lost" {
+    this.readFile() // a later good read clears what an earlier bad one found
     if (this.corrupt && !this.corrupt.aside) return false
     // Read, merge and write under one file generation: a write that lands
     // between is merged again rather than lost. Whether the entry is already
@@ -271,7 +467,8 @@ export class LineageStore {
     // this engine remembers and the file lacks.
     for (let attempt = 0; attempt < 2; attempt++) {
       const file = this.readFile()
-      if (file.projects[projectRoot]?.runs[seen.slug]?.[seen.runId] && sameLineage(file.projects[projectRoot]!.runs[seen.slug]![seen.runId], seen)) return true
+      // already there, read while this writer holds its own lock
+      if (file.projects[projectRoot]?.runs[seen.slug]?.[seen.runId] && sameLineage(file.projects[projectRoot]!.runs[seen.slug]![seen.runId], seen)) return owns() ? true : "lost"
       const data = this.withRemembered(file)
       const project = data.projects[projectRoot] ?? { runs: {}, updatedAt: 0 }
       const next: LineageData = {
@@ -279,18 +476,25 @@ export class LineageStore {
         projects: { ...data.projects, [projectRoot]: { runs: { ...project.runs, [seen.slug]: { ...(project.runs[seen.slug] ?? {}), [seen.runId]: seen } }, updatedAt: seen.witnessedAt } },
       }
       if (this.stamp() !== this.cached?.stamp) continue
+      this.held()
+      if (!owns()) return "lost" // the lock was taken from this writer: publish nothing under it
       try {
         this.write(next)
       } catch {
         return false
       }
       this.cached = undefined
-      // read back: another engine's rename may have replaced the file under ours
+      // True only when the file, read again after the write, holds the entry while this writer
+      // still holds a lock with its own token; else another may have merged without it: retry.
       const after = this.readFile().projects[projectRoot]?.runs[seen.slug]?.[seen.runId]
+      if (!owns()) return "lost"
       if (after && sameLineage(after, seen)) return true
     }
-    return false
+    return "lost"
   }
+
+  /** Called with the lock held, before the merged file is published. A test's seam: a slow or paused writer. */
+  protected held(): void {}
 
   /** Whether a path, as a tool named it, is this store's file: what no agent tool may write. */
   covers(path: string): boolean {
