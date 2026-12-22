@@ -31,7 +31,7 @@ import { cleoRunner } from "../src/cli/cleo-runner"
 import { assertOutsideStores, canonicalJson, exportGoals, verifyBundle } from "../src/cli/export"
 import { goalStatus, statusRollupInput } from "../src/cli/status"
 import { cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
-import { fingerprint } from "../src/util/git"
+import { measuredFingerprint } from "../src/util/git"
 import { hasWriteGuard, tickAdapter } from "../src/engine/harness"
 import { lockProviderOf } from "../src/engine/locked-contract"
 import { Store } from "../src/engine/store"
@@ -40,7 +40,7 @@ import { why } from "../src/util/why"
 import { tick, tickDeadlineAt } from "../src/engine/tick"
 import { readTranscriptFrom } from "../src/engine/tick-record"
 import { verifyClaim } from "../src/verify/pipeline"
-import { boundedShell, runShell } from "../src/util/shell"
+import { boundedShell, killRunningShells, runShell } from "../src/util/shell"
 import { executeStoreMigration, planStoreMigration } from "../src/engine/store-migration"
 import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
 import { loadContractProvider } from "../src/contract/provider"
@@ -57,8 +57,6 @@ const flag = (name: string): string | undefined => {
   const i = argv.indexOf(name)
   return i === -1 ? undefined : argv[i + 1]
 }
-const root = process.cwd()
-
 // T266: under --json, `start` and `status <slug>` answer with exactly one JSON
 // line, whatever happens: a refusal, a store that cannot be resolved, an
 // uncaught error or a signal. Every answer goes through `answer`, which writes
@@ -76,7 +74,9 @@ const positionals = (accept: (arg: string) => boolean): string[] => {
   return out
 }
 // status takes no flag but --json, so anything else is its slug (a "-bad" slug is refused as one).
-const statusSlug = sub === "status" ? positionals((a) => a !== "--json")[0] : undefined
+// T289: and at most one: any further argument (a start flag before or after the slug) is E_STATUS, never ignored.
+const statusArgs = sub === "status" ? argv.slice(1).filter((a) => a !== "--json") : []
+const statusSlug = statusArgs[0]
 const jsonOnce = argv.includes("--json") && (sub === "start" || statusSlug !== undefined)
 let answered = false
 function answer(body: unknown, exit: number): never {
@@ -89,6 +89,8 @@ function answer(body: unknown, exit: number): never {
 let interrupted = false
 if (jsonOnce) {
   const fail = (code: StartJsonCode, reason: string) => {
+    // T289: end a running rehearsal command (and what it started) before exiting, so nothing it does lands after this answer.
+    killRunningShells()
     console.error(`ocg ${sub}: ${reason}`)
     answer(startRefusal(code, reason).body, startRefusal(code, reason).exit)
   }
@@ -102,11 +104,25 @@ if (jsonOnce) {
       fail("E_INTERRUPTED", `interrupted by ${signal}; no run was started by this command`)
     })
 }
+// T289: the live-goal `status --json` answers its own one-line error shape when the root or store cannot be read.
+const liveStatus = sub === "status" && argv.includes("--json") && statusSlug === undefined
+// T289: read inside the guards, so a working directory removed before invocation still answers in JSON.
+const root = (() => {
+  try {
+    return process.cwd()
+  } catch (error) {
+    const reason = `the working directory cannot be read (${why(error)}); run from an existing project directory`
+    if (jsonOnce) answer(startRefusal("E_WORKSPACE", reason).body, 1)
+    if (liveStatus) answer({ schemaVersion: 1, error: reason }, 1)
+    throw error
+  }
+})()
 const store = (() => {
   try {
     return new Store(root)
   } catch (error) {
     if (jsonOnce) answer(startRefusal("E_INTERNAL", why(error)).body, 1)
+    if (liveStatus) answer({ schemaVersion: 1, error: why(error) }, 1)
     throw error
   }
 })()
@@ -146,6 +162,7 @@ if (sub === "status") {
   if (!argv.includes("--json")) usage()
   // T266: with a slug, that one goal in the stable open-goal.status/v1 schema, read-only.
   if (statusSlug !== undefined) {
+    if (statusArgs.length > 1) answer({ ok: false, code: "E_STATUS", reason: `status takes --json and at most one slug; unexpected: ${statusArgs.slice(1).join(" ")}` }, 1)
     let state: ReturnType<typeof goalState>
     try {
       state = goalState(store, statusSlug)
@@ -353,7 +370,7 @@ if (payload.trim()) console.error(`ocg tick: received ${payload.length} bytes of
 const result = await tick({
   root,
   store,
-  fingerprint: () => fingerprint(root),
+  fingerprint: () => measuredFingerprint(root),
   payload,
   // T212: the dispatcher's deadline, counted from this process's start, since
   // loading this module and reading stdin ran on the dispatcher's clock too.

@@ -146,6 +146,12 @@ describe.skipIf(!Bun.which("node"))("node dist/cli.js start --json (T266)", () =
     const bad = await bin(p.root, ["status", "--json", "-bad"])
     expect(bad.code).toBe(1)
     expect(one(bad.stdout)).toMatchObject({ ok: false, code: "E_STATUS" })
+    // T289: start's value flags are not status flags; each is a bad slug, never the legacy live-goal answer.
+    for (const args of [["status", "--json", "--session"], ["status", "--json", "--session", "ordered"], ["status", "--json", "--actor=x"], ["status", "--json", "ordered", "--session", "x"], ["status", "ordered", "--json", "--actor=x"], ["status", "--json", "ordered", "extra"]]) {
+      const flagged = await bin(p.root, args)
+      expect(flagged.code).toBe(1)
+      expect(one(flagged.stdout)).toMatchObject({ ok: false, code: "E_STATUS" })
+    }
     const store = new Store(p.root)
     const run = store.readRun("ordered")!
     expect(store.writeRun({ ...run, status: "complete" }).written).toBe(true)
@@ -164,6 +170,31 @@ describe.skipIf(!Bun.which("node"))("node dist/cli.js start --json (T266)", () =
       expect(out.code).toBe(1)
       expect(one(out.stdout)).toMatchObject({ ok: false, code: "E_INTERNAL", reason: expect.stringContaining("goal-store.json") })
     }
+    // T289: the live-goal status answers its own one-line error shape too.
+    const live = await bin(p.root, ["status", "--json"])
+    expect(live.code).toBe(1)
+    expect(one(live.stdout)).toEqual({ schemaVersion: 1, error: expect.stringContaining("goal-store.json") })
+  }, 30000)
+
+  test("T289: a working directory removed before invocation answers one JSON line (E_WORKSPACE for start and status <slug>)", async () => {
+    const parent = mkdtempSync(join(tmpdir(), "ocg-gone-"))
+    dirs.push(parent)
+    const gone = async (args: string[]) => {
+      const dir = join(parent, `cwd-${Math.random().toString(36).slice(2)}`)
+      mkdirSync(dir)
+      // the shell enters the directory, removes it, then becomes node there
+      const proc = Bun.spawn(["sh", "-c", 'cd "$0" && rmdir "$0" && exec node "$@"', dir, DIST, ...args], { cwd: parent, stdin: "ignore", stdout: "pipe", stderr: "pipe" })
+      const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
+      return { stdout, code: Number(code) }
+    }
+    for (const args of [["start", "gone", "--session", "ses_worker", "--json"], ["status", "--json", "gone"]]) {
+      const out = await gone(args)
+      expect(out.code).toBe(1)
+      expect(one(out.stdout)).toMatchObject({ ok: false, code: "E_WORKSPACE", reason: expect.stringContaining("working directory") })
+    }
+    const live = await gone(["status", "--json"])
+    expect(live.code).toBe(1)
+    expect(one(live.stdout)).toEqual({ schemaVersion: 1, error: expect.stringContaining("working directory") })
   }, 30000)
 
   test("E_INTERRUPTED: SIGINT during a slow rehearsal answers one JSON line and starts nothing", async () => {
@@ -177,6 +208,21 @@ describe.skipIf(!Bun.which("node"))("node dist/cli.js start --json (T266)", () =
     const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
     expect(code).not.toBe(0)
     expect(one(stdout)).toMatchObject({ ok: false, code: "E_INTERRUPTED" })
+    expect(existsSync(p.runFile)).toBe(false)
+  }, 30000)
+
+  test("T289: SIGTERM during the rehearsal ends the rehearsal command before the bin exits; nothing is written after the answer", async () => {
+    const p = project("late", GOAL("late", 'check: {kind: command, run: "sleep 2; echo late > marker.txt"}'))
+    const proc = Bun.spawn(["node", DIST, "start", "late", "--session", "ses_worker", "--json"], { cwd: p.root, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...(process.env as Record<string, string>), CLEO_HOOK_PROVIDER: "claude-code" } })
+    const ledger = join(p.root, ".opencode", "goals", "late", "ledger.jsonl")
+    for (let i = 0; i < 100 && !(existsSync(ledger) && readFileSync(ledger, "utf8").includes("kickoff-triage")); i++) await Bun.sleep(50)
+    await Bun.sleep(300)
+    proc.kill("SIGTERM") // the bin's pid only, not its group: the rehearsal shell is not signalled by this
+    const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
+    expect(code).not.toBe(0)
+    expect(one(stdout)).toMatchObject({ ok: false, code: "E_INTERRUPTED" })
+    await Bun.sleep(3000) // past when the rehearsal would have written its marker
+    expect(existsSync(join(p.root, "marker.txt"))).toBe(false)
     expect(existsSync(p.runFile)).toBe(false)
   }, 30000)
 

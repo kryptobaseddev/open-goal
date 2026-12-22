@@ -7,6 +7,7 @@ import { initialRun, type RunState } from "../../src/engine/state"
 import { parseContract } from "../../src/contract/parse"
 import { renderTailNote } from "../../src/contract/render"
 import type { VerifyOutcome } from "../../src/verify/pipeline"
+import { GitOutputOverflow } from "../../src/util/git"
 
 // v0.7.0 - the tick end to end: RECORD the turn, DECIDE, then act. These tests
 // drive it over an injected store, so every recorded write and every ledger event
@@ -138,6 +139,19 @@ describe("the ocg tick, recording the turn (v0.7.0)", () => {
     expect(log).toContain("could not see the agent's tool calls and progress call (the harness passed no Stop payload)")
     // nothing was invented: progress stayed false and the counters advanced honestly
     expect(h.events.find((e) => e.type === "turn")).toMatchObject({ progress: false, noProgress: 1 })
+  })
+})
+
+describe("a fingerprint over 64 MiB (T289)", () => {
+  test("is named in couldNotSee and in the stall reason, and keeps the last fingerprint", async () => {
+    const h = storeOf(run({ fingerprint: "fp-A", counters: { noProgress: 2, failures: 0 } }))
+    const overflow = () => Promise.reject(new GitOutputOverflow("git diff printed more than 64 MiB in /repo"))
+    const result = await tick({ root: project(), store: h.store, fingerprint: overflow, now: 10 })
+    const gap = "the repository fingerprint (git diff printed more than 64 MiB in /repo, so no change in it can be measured)"
+    expect(result.log).toContain(`could not see ${gap}`)
+    expect(h.events.find((e) => e.type === "turn")).toMatchObject({ changed: false, progress: false, noProgress: 3 })
+    expect(h.runs.get(SLUG)!.fingerprint).toBe("fp-A")
+    expect(JSON.stringify({ log: result.log, events: h.events, run: h.runs.get(SLUG) })).toContain(`stalled: no change the host could see for 3 turns (could not see ${gap})`)
   })
 })
 

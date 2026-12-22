@@ -70,7 +70,7 @@ The goal/v1 contract comes from the optional peer `@cleocode/core` when it is in
 | `E_TRIAGE` | 1 | the kickoff triage found the same work already in flight |
 | `E_CAPABILITY` | 1 | the contract needs something this harness cannot provide |
 | `E_SUPERSEDES` | 1 | the `supersedes` pointer does not resolve or match, or its predecessor is live or changed |
-| `E_WORKSPACE` | 1 | the contract's workspace is not a git work-tree root inside the project |
+| `E_WORKSPACE` | 1 | the contract's workspace is not a git work-tree root inside the project, or the working directory the bin was run from no longer exists (T289) |
 | `E_REHEARSAL` | 1 | a command check cannot run at all |
 | `E_INTERRUPTED` | 1 | the host went away during admission, or the bin got SIGINT, SIGTERM or SIGHUP; no run was created |
 | `E_WRITE_REFUSED` | 1 | the run record on disk is a newer generation; nothing was started |

@@ -25,7 +25,7 @@ export const START_JSON_CODES: Readonly<Record<StartJsonCode, { exit: number; me
   E_TRIAGE: { exit: 1, meaning: "the kickoff triage found the same work already in flight" },
   E_CAPABILITY: { exit: 1, meaning: "the contract needs something this harness cannot provide" },
   E_SUPERSEDES: { exit: 1, meaning: "the supersedes pointer does not resolve, does not match, or its predecessor is live or changed" },
-  E_WORKSPACE: { exit: 1, meaning: "the contract's workspace is not a git work-tree root inside the project" },
+  E_WORKSPACE: { exit: 1, meaning: "the contract's workspace is not a git work-tree root inside the project, or the working directory the bin was run from no longer exists (T289)" },
   E_REHEARSAL: { exit: 1, meaning: "a command check cannot run at all" },
   E_INTERRUPTED: { exit: 1, meaning: "the host went away during admission, or the bin got SIGINT, SIGTERM or SIGHUP; no run was created" },
   E_WRITE_REFUSED: { exit: 1, meaning: "the run record on disk is a newer generation; nothing was started" },

@@ -358,6 +358,14 @@ export function killTree(child: Pick<ChildProcess, "pid" | "exitCode" | "signalC
   }
 }
 
+/** T289: the runShell commands still running in this process. */
+const running = new Set<ChildProcess>()
+
+/** T289: kill every runShell command still running, and what each started (killTree), for a process about to exit on a signal or a crash. */
+export function killRunningShells(): void {
+  for (const child of running) killTree(child)
+}
+
 export async function runShell(command: string, cwd: string, timeoutSeconds = 300, extraEnv: Record<string, string> = {}): Promise<ShellResult> {
   const shell = process.env.SHELL && process.env.SHELL.startsWith("/") ? process.env.SHELL : "/bin/sh"
   const started = Date.now()
@@ -382,10 +390,12 @@ export async function runShell(command: string, cwd: string, timeoutSeconds = 30
     child.stdout.destroy()
     child.stderr.destroy()
   }, Math.max(1, timeoutSeconds) * 1000)
+  running.add(child)
   const exit = await new Promise<number>((resolve) => {
     child.on("error", () => resolve(127))
     child.on("close", (code, signal) => resolve(code ?? (signal ? 128 : 1)))
   })
+  running.delete(child)
   clearTimeout(timer)
   return { exit: timedOut ? 124 : exit, stdout: clip(stdout), stderr: clip(stderr), timedOut, ms: Date.now() - started }
 }

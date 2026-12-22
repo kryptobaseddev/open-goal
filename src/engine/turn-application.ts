@@ -9,7 +9,8 @@
 // (T224, slice 8 of docs/research/app-split-plan.md).
 import type { Contract } from "../contract/types"
 import { M, type EngineMessage } from "../server/messages"
-import { fingerprint } from "../util/git"
+import { GitOutputOverflow, measuredFingerprint } from "../util/git"
+import { unseenFingerprint } from "./tick-record"
 import { runHostCheck } from "../verify/pipeline"
 import type { DecisionKind } from "./decisions"
 import { decide } from "./loop"
@@ -78,7 +79,16 @@ export async function onTurnEnd(host: LoopHost, state: RunState) {
   if (state.turn === 0) return host.admit(state, "kickoff")
 
   // Progress is authoritative state change, not activity (R3).
-  const fp = await fingerprint(host.executionRoot(contract))
+  // T289: over 64 MiB of git output is no change (the last fingerprint is kept), and the stall reason names it.
+  let fp: string | undefined
+  const couldNotSee: string[] = []
+  try {
+    fp = await measuredFingerprint(host.executionRoot(contract))
+  } catch (error) {
+    if (!(error instanceof GitOutputOverflow)) throw error
+    couldNotSee.push(error.gap)
+    fp = state.fingerprint
+  }
   const changed = fp !== undefined && fp !== state.fingerprint
   state.fingerprint = fp
   // T108: recording progress with goal_progress is the supported way for an
@@ -103,8 +113,8 @@ export async function onTurnEnd(host: LoopHost, state: RunState) {
   const stalled = stallTurns >= host.options.stallTurns
   const active = stalled && host.store.recent(state.slug, 100).filter((e) => e.type === "turn").slice(-stallTurns).some((e) => e.activity === true || Number(e.tools) > 0)
   const stallReason = active
-    ? `stalled: no visible change for ${stallTurns} turns while the agent kept working (host-visible activity)`
-    : `stalled: no change the host could see for ${stallTurns} turns`
+    ? `stalled: no visible change for ${stallTurns} turns while the agent kept working (host-visible activity)${unseenFingerprint(couldNotSee)}`
+    : `stalled: no change the host could see for ${stallTurns} turns${unseenFingerprint(couldNotSee)}`
   const action = decide(
     state,
     {

@@ -37,11 +37,23 @@ function git(cwd: string, args: string[]): { ok: boolean; out: string; code: num
   return { ok: result.status === 0, out: result.stdout ?? "", code: result.status }
 }
 
-/** T268: `git` without blocking the event loop — the same argv, encoding and
- *  output cap as the sync form, so a fingerprint built from it is byte-identical. */
+/** T289: git printed more than the 64 MiB cap, so what was read is not all of
+ *  it. A hash of the first 64 MiB moves whenever the cut does (the sync reader
+ *  cut elsewhere), so a fingerprint that needs this output is unknown, which
+ *  never counts as progress, instead of a hash of a prefix. */
+export class GitOutputOverflow extends Error {
+  /** How a turn record and a stall reason name it (T289): a repo that stays over the cap says why it stalls. */
+  get gap(): string {
+    return `the repository fingerprint (${this.message}, so no change in it can be measured)`
+  }
+}
+
+/** T268: `git` without blocking the event loop — the same argv and encoding as
+ *  the sync form, so a fingerprint built from it is byte-identical. T289: output
+ *  over the cap rejects with GitOutputOverflow, never resolves truncated. */
 function gitAsync(cwd: string, args: string[]): Promise<{ ok: boolean; out: string; code: number | null }> {
   const max = 64 * 1024 * 1024
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     let child: ReturnType<typeof spawn>
     try {
       child = spawn("git", ["--no-replace-objects", "-c", "core.quotePath=false", ...args], { cwd, stdio: ["ignore", "pipe", "pipe"] })
@@ -54,12 +66,12 @@ function gitAsync(cwd: string, args: string[]): Promise<{ ok: boolean; out: stri
       if (size > max) return
       size += chunk.length
       if (size <= max) return void chunks.push(chunk)
-      chunks.push(chunk.subarray(0, chunk.length - (size - max)))
+      chunks.length = 0
       child.kill()
     })
     child.stderr!.resume()
     child.on("error", () => resolve({ ok: false, out: Buffer.concat(chunks).toString("utf8"), code: null }))
-    child.on("close", (code) => resolve({ ok: code === 0 && size <= max, out: Buffer.concat(chunks).toString("utf8"), code }))
+    child.on("close", (code) => (size > max ? reject(new GitOutputOverflow(`git ${args[0]} printed more than 64 MiB in ${cwd}`)) : resolve({ ok: code === 0, out: Buffer.concat(chunks).toString("utf8"), code })))
   })
 }
 
@@ -147,8 +159,19 @@ export async function worktreeSignature(cwd: string, concurrency = 8, top?: stri
 }
 
 /** Hash of HEAD + staged/unstaged diff + untracked file list + every linked
- *  worktree's HEAD and dirty state, excluding goal state. */
+ *  worktree's HEAD and dirty state, excluding goal state. T289: undefined (not
+ *  taken, so no progress) when any git output it needs is over 64 MiB. */
 export async function fingerprint(cwd: string): Promise<string | undefined> {
+  try {
+    return await measuredFingerprint(cwd)
+  } catch (error) {
+    if (error instanceof GitOutputOverflow) return undefined
+    throw error
+  }
+}
+
+/** T289: `fingerprint` that rejects with GitOutputOverflow instead of answering undefined, for a turn that names why it could not see. */
+export async function measuredFingerprint(cwd: string): Promise<string | undefined> {
   // T267: one rev-parse prints all three facts, a line each: inside-work-tree,
   // the work-tree root, then HEAD (the sha, or "HEAD" verbatim when unborn, as
   // the separate call printed). It stops at the first failing option, so fewer
@@ -171,7 +194,10 @@ export async function gitDigest(cwd: string, limit = 20): Promise<string> {
   const head = git(cwd, ["rev-parse", "HEAD"]).out.trim()
   const branch = git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]).out.trim()
   const log = git(cwd, ["log", "-n", String(limit), "--no-color", "--pretty=format:%h %ad %s", "--date=short"]).out.trim()
-  const trees = await worktreeSignature(cwd)
+  const trees = await worktreeSignature(cwd).catch((error: unknown) => {
+    if (error instanceof GitOutputOverflow) return `(unknown: ${error.message})`
+    throw error
+  })
   return [`HEAD ${head}`, `branch ${branch}`, log, trees ? `linked worktrees:\n${trees}` : ""].filter(Boolean).join("\n")
 }
 
