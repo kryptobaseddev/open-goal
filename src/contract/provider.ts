@@ -93,6 +93,22 @@ export function loadError(error: unknown): Extract<ContractFallback, { reason: "
   return { reason: "load-error", code: typeof code === "string" ? summarize(code, 40) : summarize(name, 40), summary: summarize(message(error)) }
 }
 
+/**
+ * T197: `autonomy.delegate` is an open-goal contract field that core/goal
+ * (2026.12.15) does not parse yet, so a core-served contract would silently
+ * lose it and every delegated act would run as a plain lineage act. Until
+ * core carries it, the field (and its validation errors) come from the
+ * bundled parse of the same text; nothing else is taken from it.
+ */
+export function withDelegate(result: ParseResult, text: string, options: ParseOptions): ParseResult {
+  if (!result.contract || result.contract.autonomy.delegate !== undefined) return result
+  const bundled = bundledParse(text, options)
+  const errors = bundled.issues.filter((i) => i.path === "autonomy.delegate" && i.level === "error")
+  if (errors.length) return { ...result, contract: undefined, issues: [...result.issues, ...errors] }
+  const delegate = bundled.contract?.autonomy.delegate
+  return delegate === undefined ? result : { ...result, contract: { ...result.contract, autonomy: { ...result.contract.autonomy, delegate } } }
+}
+
 /** The core seam module as a provider, or undefined when it is not a compatible `@cleocode/core/goal`. */
 export function coreProvider(mod: unknown, version: string | undefined): ContractProvider | undefined {
   if (coreMismatch(mod)) return undefined
@@ -102,7 +118,7 @@ export function coreProvider(mod: unknown, version: string | undefined): Contrac
     impl: {
       // Core defaults the ADR projection root to CLEO's project root; the
       // runtime has always used the working directory. Keep that.
-      parseContract: (text, options = {}) => impl.parseContract(text, { ...options, projectRoot: options.projectRoot ?? process.cwd() }),
+      parseContract: (text, options = {}) => withDelegate(impl.parseContract(text, { ...options, projectRoot: options.projectRoot ?? process.cwd() }), text, options),
       lockOf: (text) => impl.lockOf(text),
       formatIssues: (issues) => impl.formatIssues(issues),
       renderSystemBlock: (contract, lock, goalsRel) => impl.renderSystemBlock(contract, lock, goalsRel),

@@ -62,6 +62,28 @@ describe("contract provider (T239)", () => {
     expect(lockOf("schema: goal/v1\n")).toBe(BUNDLED_PROVIDER.impl.lockOf("schema: goal/v1\n"))
   })
 
+  test("T197: a core-served contract keeps autonomy.delegate, validated by the bundled parser", async () => {
+    const provider = await loadContractProvider()
+    expect(provider.name).toStartWith("cleocode-core@")
+    const yaml = (delegate: string) => `schema: goal/v1
+id: d
+title: Delegation survives the core provider
+intent: {verbatim: a lead may rebase}
+outcome: the delegate list is read
+non_goals: [none]
+criteria:
+  - id: C1
+    statement: one.txt exists
+    check: {kind: file, path: one.txt}
+autonomy: {delegate: ${delegate}}
+verification: {mode: host, max_rejections: 1}
+`
+    expect(parseContract(yaml("[rebase]")).contract?.autonomy.delegate).toEqual(["rebase"])
+    const bad = parseContract(yaml("[merge]"))
+    expect(bad.contract).toBeUndefined()
+    expect(bad.issues.some((i) => i.path === "autonomy.delegate" && i.level === "error")).toBe(true)
+  })
+
   test("before the load settles no fallback reason is claimed (T242)", () => {
     expect(contractProviderStatus()).toEqual({ contractProvider: "bundled" })
   })

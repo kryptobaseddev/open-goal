@@ -8599,6 +8599,16 @@ function loadError(error) {
   const name = error instanceof Error ? error.name : typeof error;
   return { reason: "load-error", code: typeof code === "string" ? summarize(code, 40) : summarize(name, 40), summary: summarize(message(error)) };
 }
+function withDelegate(result, text, options) {
+  if (!result.contract || result.contract.autonomy.delegate !== undefined)
+    return result;
+  const bundled = parseContract(text, options);
+  const errors = bundled.issues.filter((i) => i.path === "autonomy.delegate" && i.level === "error");
+  if (errors.length)
+    return { ...result, contract: undefined, issues: [...result.issues, ...errors] };
+  const delegate = bundled.contract?.autonomy.delegate;
+  return delegate === undefined ? result : { ...result, contract: { ...result.contract, autonomy: { ...result.contract.autonomy, delegate } } };
+}
 function coreProvider(mod, version) {
   if (coreMismatch(mod))
     return;
@@ -8606,7 +8616,7 @@ function coreProvider(mod, version) {
   return {
     name: `cleocode-core@${version ?? "unknown"}`,
     impl: {
-      parseContract: (text, options = {}) => impl.parseContract(text, { ...options, projectRoot: options.projectRoot ?? process.cwd() }),
+      parseContract: (text, options = {}) => withDelegate(impl.parseContract(text, { ...options, projectRoot: options.projectRoot ?? process.cwd() }), text, options),
       lockOf: (text) => impl.lockOf(text),
       formatIssues: (issues) => impl.formatIssues(issues),
       renderSystemBlock: (contract, lock, goalsRel) => impl.renderSystemBlock(contract, lock, goalsRel)
