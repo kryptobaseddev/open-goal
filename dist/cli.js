@@ -8570,18 +8570,29 @@ function coreMismatch(mod) {
 var message = (error) => error instanceof Error ? error.message : String(error);
 var NOT_FOUND = new Set(["ERR_MODULE_NOT_FOUND", "MODULE_NOT_FOUND"]);
 var SUMMARY_MAX = 200;
-var ROOT = String.raw`(?:file:\/\/)?(?:[A-Za-z]:[\\/]|\\\\|\/|~[\\/])`;
-var QUOTED = new RegExp(String.raw`(['"\`])(${ROOT}[^'"\`\r\n]*)\1`, "g");
-var STOP2 = String.raw`\s'"\`()<>,;`;
-var PATH = new RegExp(String.raw`(?<![\w@.~-])${ROOT}[^${STOP2}]+(?: [^${STOP2}\/\\]*[\\/][^${STOP2}]*)*`, "g");
+var ROOT = String.raw`(?:file:\/\/|[A-Za-z]:[\\/]|\\\\|\/|~[\\/])(?=\S)`;
+var QUOTED = new RegExp(String.raw`(['"\`])(${ROOT}[^\r\n]*?)(\1(?!\w)|(?=[\r\n]|$))`, "g");
+var PATH = new RegExp(String.raw`(?<![\w@.~-])${ROOT}[^\r\n]*?(?=:\d|[\r\n]|$)`, "g");
 var ENV_MIN = 6;
-var owner = (path) => path.replace(/\\/g, "/").match(/.*\/node_modules\/((?:@[^/]+\/)?[^/]+)/)?.[1] ?? "<path>";
+var owner = (path) => path.replace(/\\/g, "/").match(/.*\/node_modules\/((?:@[^/\s]+\/)?[^/\s]+)/)?.[1] ?? "<path>";
+var b64 = (value) => Buffer.from(value, "utf8").toString("base64");
+var forms = (value) => {
+  const base = b64(value);
+  const url = base.replace(/\+/g, "-").replace(/\//g, "_");
+  return [value, encodeURIComponent(value), encodeURI(value), base, base.replace(/=+$/, ""), url, url.replace(/=+$/, "")];
+};
 function summarize(text, max = SUMMARY_MAX, env = process.env) {
-  let clean = text.replace(QUOTED, (_, quote, path) => `${quote}${owner(path)}${quote}`).replace(PATH, owner);
-  const values = Object.entries(env).filter((entry) => typeof entry[1] === "string" && entry[1].length > ENV_MIN);
-  for (const [name, value] of values.sort((a, b) => b[1].length - a[1].length))
+  let clean = text.replace(QUOTED, (_, quote, path, close) => `${quote}${owner(path)}${close}`).replace(PATH, owner);
+  const values = new Set;
+  for (const value of Object.values(env))
+    if (typeof value === "string" && value.length > ENV_MIN) {
+      for (const form of forms(value))
+        if (form.length > ENV_MIN)
+          values.add(form);
+    }
+  for (const value of [...values].sort((x, y) => y.length - x.length))
     if (clean.includes(value))
-      clean = clean.split(value).join(`<env:${name}>`);
+      clean = clean.split(value).join("<env>");
   clean = clean.replace(/\s+/g, " ").trim();
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
 }

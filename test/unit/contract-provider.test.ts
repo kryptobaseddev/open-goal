@@ -75,7 +75,8 @@ describe("contract provider (T239)", () => {
     const fallback = contractFallback() as { reason: string; code: string; summary: string }
     expect(fallback.reason).toBe("load-error")
     expect(fallback.code).toBe("ERR_MODULE_NOT_FOUND")
-    expect(fallback.summary).toStartWith("Cannot find package '@cleocode/contracts' imported from @cleocode/core (also <path>, <path>, <path>, <path>)")
+    // T245: an unquoted path runs to the end of the line, so everything after it goes too.
+    expect(fallback.summary).toBe("Cannot find package '@cleocode/contracts' imported from @cleocode/core")
     for (const leak of [home, "/srv/", "/opt/", "Users", "notes", "projects"]) expect(fallback.summary).not.toContain(leak)
     expect(fallback.summary.length).toBeLessThanOrEqual(200)
     expect(JSON.stringify(contractProviderStatus())).not.toContain(home)
@@ -87,21 +88,27 @@ describe("contract provider (T239)", () => {
 
   test("summarize redacts UNC paths, paths with spaces and env values (T245)", () => {
     const none = {}
-    for (const unc of ["\\\\server\\share\\build\\x.js", "\\\\wsl.localhost\\Ubuntu\\home\\me\\y.js", "\\\\?\\C:\\Users\\me\\z.js", "//server/share/w.js"])
-      expect(summarize(`load failed at ${unc} today`, 200, none)).toBe("load failed at <path> today")
-    expect(summarize("Cannot find module '/Users/Ann Lee/My Apps/x.js' imported from /Users/Ann Lee/My Apps/y.js", 200, none)).toBe(
-      "Cannot find module '<path>' imported from <path>",
+    // A path runs from its root to a :<digits> suffix or the end of the line, never stopping at a space or "(".
+    for (const path of ["\\\\server\\share\\build\\x.js", "\\\\wsl.localhost\\Ubuntu\\home\\me\\y.js", "\\\\?\\C:\\Users\\me\\z.js", "//server/share/w.js", "file://host/share/dir/v.js", "C:\\Program Files (x86)\\My  Big   Dir\\a b.js", "/Users/Ann Lee/My Apps/spaced name.js"])
+      expect(summarize(`load failed at ${path}:12:5\nnext line`, 200, none)).toBe("load failed at <path>:12:5 next line")
+    // A quoted path ends only at the closing quote of the same kind that no word character follows.
+    expect(summarize("Cannot find module '/Users/O'Brien/x.js' imported from \"/Users/O'Brien/My  Apps/y.js\" today", 200, none)).toBe(
+      "Cannot find module '<path>' imported from \"<path>\" today",
     )
-    expect(summarize('at "C:\\Program Files\\nodejs\\node_modules\\@cleocode\\core\\api.js" and C:\\Program Files\\app\\z.js', 200, none)).toBe('at "@cleocode/core" and <path>')
-    for (const leak of ["Ann", "Lee", "Apps", "Program", "Files", "server", "wsl", "Ubuntu"])
-      expect(summarize("x \\\\server\\share\\a /Users/Ann Lee/My Apps/b.js C:\\Program Files\\c.js \\\\wsl.localhost\\Ubuntu\\d", 200, none)).not.toContain(leak)
-    // An env value longer than six characters that survives path redaction is named, not shown.
-    const env = { T245_TOKEN: "s3cr3t-t0ken-value", T245_SHORT: "abcdef", T245_HOME: "/home/me" }
-    expect(summarize("auth failed with s3cr3t-t0ken-value (abcdef) at /home/me/x.js", 200, env)).toBe("auth failed with <env:T245_TOKEN> (abcdef) at <path>")
+    expect(summarize('at "C:\\Program Files (x86)\\nodejs\\node_modules\\@cleocode\\core\\api.js" and (C:\\Program Files\\app\\z.js:3)', 200, none)).toBe('at "@cleocode/core" and (<path>:3)')
+    const mixed = "x \\\\server\\share\\a\n/Users/Ann Lee/My Apps/b.js\nC:\\Program Files (x86)\\c.js\n\\\\wsl.localhost\\Ubuntu\\d\n'/Users/O'Brien/e f.js'\nfile://host/share/g"
+    for (const leak of ["Ann", "Lee", "Apps", "Program", "Files", "x86", "server", "wsl", "Ubuntu", "Brien", "host", "share"]) expect(summarize(mixed, 200, none)).not.toContain(leak)
+    // An env value longer than six characters is shown as a plain <env>, raw, URL-encoded or base64; its name is not shown.
+    const secret = "s3cr3t/t0ken+value"
+    const env = { T245_TOKEN: secret, T245_SHORT: "abcdef", T245_HOME: "/home/me" }
+    for (const form of [secret, encodeURIComponent(secret), Buffer.from(secret).toString("base64"), Buffer.from(secret).toString("base64url")])
+      expect(summarize(`auth failed with ${form} (abcdef) at /home/me/x.js`, 200, env)).toBe("auth failed with <env> (abcdef) at <path>")
     process.env.T245_PROBE_SECRET = "probe-secret-9f3a"
     try {
-      expect(summarize("bad key probe-secret-9f3a")).toBe("bad key <env:T245_PROBE_SECRET>")
-      expect(loadError(new Error("token probe-secret-9f3a rejected")).summary).toBe("token <env:T245_PROBE_SECRET> rejected")
+      expect(summarize("bad key probe-secret-9f3a")).toBe("bad key <env>")
+      const summary = loadError(new Error("token probe-secret-9f3a rejected")).summary
+      expect(summary).toBe("token <env> rejected")
+      expect(summary).not.toContain("T245_PROBE_SECRET")
     } finally {
       delete process.env.T245_PROBE_SECRET
     }
