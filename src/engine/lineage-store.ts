@@ -28,7 +28,7 @@
 // (ADR-097 O1). The tool write guard denies OpenCode's tools this path
 // (src/engine/write-guard.ts).
 import { basename, dirname, join, resolve } from "node:path"
-import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
+import { closeSync, linkSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { homedir } from "node:os"
@@ -71,15 +71,36 @@ function alive(pid: number): boolean {
   }
 }
 
-/** Create `path` exclusively (O_EXCL), naming this process as its owner with `token`. False when it exists. */
-function claim(path: string, token: string): boolean {
+/** Create `path` exclusively (O_EXCL), naming this process as its owner with `token`. Resolves what
+ *  was written; throws EEXIST when it exists. */
+function claim(path: string, token: string): string {
+  const raw = JSON.stringify({ pid: process.pid, startedAt: Date.now(), token })
   const fd = openSync(path, "wx", 0o600)
   try {
-    writeSync(fd, JSON.stringify({ pid: process.pid, startedAt: Date.now(), token }))
+    writeSync(fd, raw)
   } finally {
     closeSync(fd)
   }
-  return true
+  return raw
+}
+
+/** Remove the lock at `path` only if it is the one read as `raw`, never by path after a check: it is
+ *  moved to a name of this caller's own (one rename, so one caller wins), read there, and put back
+ *  with link() when it is not that lock (EEXIST: another holds the name now, and the lock moved is
+ *  lost to its owner, which sees so by its own token). True when it removed that lock. */
+function removeIfSame(path: string, raw: string, mine: string): boolean {
+  const aside = `${path}.stale-${mine}`
+  try {
+    renameSync(path, aside)
+  } catch {
+    return false // gone already, or taken by another
+  }
+  let moved: string | undefined
+  try { moved = readFileSync(aside, "utf8") } catch {}
+  const same = moved === raw
+  if (!same) try { linkSync(aside, path) } catch {}
+  try { unlinkSync(aside) } catch {}
+  return same
 }
 
 /** ps reports a start time to the second: a process started this close after a lock was taken may be its owner. */
@@ -127,16 +148,23 @@ function left(raw: string, path: string): boolean {
 }
 
 /** T263: break a lock left by a writer that is gone. A breaker first claims `<lock>.break`, so
- *  one at a time judges the lock and removes it, and checks the break is still its own just before
- *  it removes the lock: a lock is replaced only once it is gone, and only a breaker removes one,
- *  so what was judged is what is removed. A break whose breaker is gone is cleared the same way. */
-export function breakStale(path: string): void {
+ *  one at a time judges the lock, and checks the break is still its own before it breaks it. The
+ *  lock (or a break whose breaker is gone) is removed only by removeIfSame: what is removed is the
+ *  very file judged, never one that took its name after the judgement. */
+export function breakStale(path: string, judged: (what: string) => void = () => {}): void {
   const guard = `${path}.break`
   const token = randomUUID()
+  let mine: string
   try {
-    claim(guard, token)
+    mine = claim(guard, token)
   } catch (error) {
-    if ((error as { code?: string }).code === "EEXIST") try { if (left(readFileSync(guard, "utf8"), guard)) unlinkSync(guard) } catch {}
+    if ((error as { code?: string }).code !== "EEXIST") return
+    let raw: string
+    try { raw = readFileSync(guard, "utf8") } catch { return }
+    if (left(raw, guard)) {
+      judged(guard) // a test's seam: the order a breaker can be overtaken in
+      removeIfSame(guard, raw, token)
+    }
     return
   }
   try {
@@ -146,10 +174,11 @@ export function breakStale(path: string): void {
     } catch {
       return // released in between
     }
-    if (!left(raw, path) || lockOwner(guard)?.token !== token) return
-    try { unlinkSync(path) } catch {}
+    if (!left(raw, path)) return
+    judged(path)
+    if (lockOwner(guard)?.token === token) removeIfSame(path, raw, token)
   } finally {
-    if (lockOwner(guard)?.token === token) try { unlinkSync(guard) } catch {}
+    removeIfSame(guard, mine, token)
   }
 }
 
@@ -418,8 +447,8 @@ export class LineageStore {
     const owns = () => lockOwner(path)?.token === token
     while (Date.now() < deadline) {
       try {
-        claim(path, token)
-        return { owns, release: () => { if (owns()) try { unlinkSync(path) } catch {} } }
+        const raw = claim(path, token)
+        return { owns, release: () => { removeIfSame(path, raw, token) } }
       } catch (error) {
         if ((error as { code?: string }).code !== "EEXIST") return undefined
       }
@@ -438,7 +467,8 @@ export class LineageStore {
     // this engine remembers and the file lacks.
     for (let attempt = 0; attempt < 2; attempt++) {
       const file = this.readFile()
-      if (file.projects[projectRoot]?.runs[seen.slug]?.[seen.runId] && sameLineage(file.projects[projectRoot]!.runs[seen.slug]![seen.runId], seen)) return true
+      // already there, read while this writer holds its own lock
+      if (file.projects[projectRoot]?.runs[seen.slug]?.[seen.runId] && sameLineage(file.projects[projectRoot]!.runs[seen.slug]![seen.runId], seen)) return owns() ? true : "lost"
       const data = this.withRemembered(file)
       const project = data.projects[projectRoot] ?? { runs: {}, updatedAt: 0 }
       const next: LineageData = {
@@ -454,9 +484,9 @@ export class LineageStore {
         return false
       }
       this.cached = undefined
-      // read back: another writer's rename may have replaced the file under ours
+      // True only when the file, read again after the write, holds the entry while this writer
+      // still holds a lock with its own token; else another may have merged without it: retry.
       const after = this.readFile().projects[projectRoot]?.runs[seen.slug]?.[seen.runId]
-      // and the lock still this writer's throughout: else a writer that took it may have merged without ours
       if (!owns()) return "lost"
       if (after && sameLineage(after, seen)) return true
     }

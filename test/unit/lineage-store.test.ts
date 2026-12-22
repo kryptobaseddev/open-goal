@@ -287,6 +287,24 @@ process.stdout.write(JSON.stringify({ kept, overlap }))
     }
   })
 
+  test("T263 (review round 4): a breaker overtaken between its judgement and its break never removes the live lock or break that took the name", () => {
+    const file = join(temp("ocgoal-lineage-overtaken-"), "goal-lineage.json")
+    const lock = `${file}.lock`
+    const live = (token: string) => JSON.stringify({ pid: process.ppid, startedAt: Date.now(), token })
+    // The lock: judged left by a gone owner; before the break, that owner's lock is gone and a live writer holds the name.
+    deadLock(file)
+    breakStale(lock, (what) => { if (what === lock) writeFileSync(lock, live("w2")) })
+    expect(JSON.parse(readFileSync(lock, "utf8")).token).toBe("w2")
+    // The break: a gone breaker's break is judged; before it is cleared, a live breaker holds the name.
+    const guard = `${lock}.break`
+    writeFileSync(guard, JSON.stringify({ pid: Bun.spawnSync(["true"]).pid, startedAt: 1, token: "gone" }))
+    breakStale(lock, (what) => { if (what === guard) writeFileSync(guard, live("b2")) })
+    expect(JSON.parse(readFileSync(guard, "utf8")).token).toBe("b2")
+    expect(JSON.parse(readFileSync(lock, "utf8")).token).toBe("w2")
+    // nothing is left beside them
+    expect(readdirSync(join(file, "..")).filter((name) => name.includes(".stale-"))).toEqual([])
+  })
+
   test("T263 (review round 2): a live writer paused past the stale timeout keeps its lock; the other waits, and both entries are kept", async () => {
     const dir = temp("ocgoal-lineage-paused-")
     const spawn = writer(dir)
