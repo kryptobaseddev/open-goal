@@ -1,4 +1,4 @@
-import { afterAll, afterEach, expect, test } from "bun:test"
+import { afterAll, afterEach, beforeEach, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -21,6 +21,9 @@ const dirs: string[] = []
 afterAll(() => {
   for (const d of dirs) rmSync(d, { recursive: true, force: true })
 })
+// T282: an earlier file in the same process (e.g. tick-deadline) may have
+// memoised the installed core; start each test from no provider.
+beforeEach(() => resetContractProvider())
 afterEach(() => resetContractProvider())
 
 /** The lock the stub core writes at start, then the tick's bundled copy again. */
