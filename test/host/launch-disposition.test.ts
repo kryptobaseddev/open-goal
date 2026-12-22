@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { join } from "node:path"
 import { GoalRpc } from "../../src/rpc"
-import { DEMO_GOAL, goalEngine, goalHost, goalRecovered, ledger, newSession, reloadRecovered, run, script, waitStatus } from "./goal.helpers"
+import { DEMO_GOAL, goalEngine, goalHost, goalRecovered, ledger, newSession, reloadRecovered, run, script, waitLedger, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 function launchHost(files: Record<string, string> = {}) {
@@ -146,8 +146,8 @@ test("changed draft and failed rehearsal leave durable Composer dispositions ins
       if (scenario === "changed") await Bun.write(join(host.project, ".opencode/goals/demo/goal.yaml"), DEMO_GOAL.replace("done.txt SHALL exist", "done.txt SHALL exist with different reviewed bytes"))
       await (host.client.session.form as any).reply({ sessionID, formID: form.id, answer: answer(form) })
       await until(async () => (await launchRequest(host, sessionID)).status === "failed", 10000)
-      const events = await ledger(host)
-      expect(events.some((e) => e.type === (scenario === "changed" ? "launch-changed" : "launch-failed") && e.decisionId === request.id && e.lock === request.lock)).toBe(true)
+      // T254: the disposition is ledgered after the receipt write seen above.
+      await waitLedger(host, "demo", (events) => events.some((e) => e.type === (scenario === "changed" ? "launch-changed" : "launch-failed") && e.decisionId === request.id && e.lock === request.lock))
       expect(await run(host).catch(() => undefined)).toBeUndefined()
       await until(async () => (await feedback(host, sessionID)).includes(scenario === "changed" ? "draft changed since review" : "cannot run"))
     } finally { await host.stop() }
