@@ -16,6 +16,7 @@
 // it did not observe. Everything is written through OCG's own store afterwards,
 // so records, ledger and schema stay identical to the adapter's.
 
+import { createHash } from "node:crypto"
 import { closeSync, fstatSync, openSync, readSync } from "node:fs"
 import type { Contract } from "../contract/types"
 import type { RunState, TranscriptCursor } from "./state"
@@ -29,36 +30,76 @@ export type RecordInputs = {
   /** Read a transcript the payload points at. Absent/unreadable is fine. */
   readTranscript?: (path: string) => string | undefined
   /**
-   * T270: read a transcript's bytes from `offset` to its end, with its size and
-   * inode. Preferred over `readTranscript`: the run keeps a cursor, so a tick
-   * parses only what was appended since the last one.
+   * T270: read a transcript's bytes from `offset` to its end (see
+   * `readTranscriptFrom`). Preferred over `readTranscript`: the run keeps a
+   * cursor, so a tick parses only what was appended since the last one.
    */
-  readTranscriptFrom?: (path: string, offset: number) => TranscriptBytes | undefined
+  readTranscriptFrom?: (path: string, offset: number, ino?: number) => TranscriptBytes | undefined
   now?: number
 }
 
-/** T270: a transcript's bytes from an offset to its end, and what the file was when read. */
-export type TranscriptBytes = { bytes: Uint8Array; size: number; ino: number }
+/** T270: how many bytes each half of a cursor's content anchor covers. */
+const ANCHOR = 4096
 
-/** T270: the bytes of `path` from `offset` to its end; none past the end. Undefined when it cannot be read. */
-export function readTranscriptFrom(path: string, offset: number): TranscriptBytes | undefined {
+/**
+ * T270: one read of a transcript. `bytes` run from `from` to the end of the
+ * file; `before` is the up-to-ANCHOR bytes just before `from`, and `head` the
+ * file's first up-to-ANCHOR bytes, so the caller can check its cursor's anchor.
+ */
+export type TranscriptBytes = { bytes: Uint8Array; from: number; ino: number; before: Uint8Array; head: Uint8Array }
+
+/** Up to `length` bytes of `fd` at `position`; fewer when the file ends first. */
+function readAt(fd: number, length: number, position: number): Uint8Array {
+  const out = new Uint8Array(Math.max(0, length))
+  let got = 0
+  while (got < out.length) {
+    const n = readSync(fd, out, got, out.length - got, position + got)
+    if (n === 0) break
+    got += n
+  }
+  return out.subarray(0, got)
+}
+
+/**
+ * T270: the bytes of `path` from `offset` to its end. The inode and size are
+ * checked before any byte is read: another inode than `ino`, or a file shorter
+ * than `offset`, is read from 0. A read that comes back short (the file shrank
+ * after its size was taken) is read again from 0. Undefined when unreadable.
+ */
+export function readTranscriptFrom(path: string, offset: number, ino?: number): TranscriptBytes | undefined {
   let fd: number | undefined
   try {
     fd = openSync(path, "r")
-    const { size, ino } = fstatSync(fd)
-    const bytes = new Uint8Array(Math.max(0, size - offset))
-    let got = 0
-    while (got < bytes.length) {
-      const n = readSync(fd, bytes, got, bytes.length - got, offset + got)
-      if (n === 0) break
-      got += n
+    const stat = fstatSync(fd)
+    let from = (ino !== undefined && stat.ino !== ino) || stat.size < offset ? 0 : offset
+    let start = Math.max(0, from - ANCHOR)
+    let buf = readAt(fd, stat.size - start, start)
+    if (from > 0 && buf.length < stat.size - start) {
+      from = start = 0
+      buf = readAt(fd, fstatSync(fd).size, 0)
     }
-    return { bytes: bytes.subarray(0, got), size, ino }
+    const head = start === 0 ? buf.subarray(0, ANCHOR) : readAt(fd, ANCHOR, 0)
+    return { bytes: buf.subarray(from - start), from, ino: stat.ino, before: buf.subarray(0, from - start), head }
   } catch {
     return undefined
   } finally {
     if (fd !== undefined) closeSync(fd)
   }
+}
+
+/**
+ * T270: a cursor's content anchor at `offset`: sha256 of the file's first
+ * min(ANCHOR, offset) bytes, then of the min(ANCHOR, offset) bytes ending at
+ * `offset` (the tail of `tail`'s parts, joined).
+ */
+function anchorAt(head: Uint8Array, offset: number, ...tail: Uint8Array[]): string {
+  const hash = createHash("sha256").update(head.subarray(0, Math.min(ANCHOR, offset)))
+  let skip = tail.reduce((n, part) => n + part.length, 0) - Math.min(ANCHOR, offset)
+  for (const part of tail) {
+    hash.update(part.subarray(Math.min(part.length, Math.max(0, skip))))
+    skip -= part.length
+  }
+  return hash.digest("hex")
 }
 
 type Totals = Pick<TranscriptCursor, "toolCalls" | "ownerMessages" | "progressCall">
@@ -95,24 +136,27 @@ function usableCursor(cursor: TranscriptCursor | undefined, path: string): Trans
 
 /**
  * T270: the transcript's totals, parsing only the bytes after the run's cursor.
- * A file that shrank or was replaced (another inode), or a cursor without its
- * totals, is read again from the start. The cursor stops at the last newline,
- * so a line still being written is counted now and read again next tick: the
- * totals always equal a full parse of the file as it is.
+ * The file is read again from the start when it is another inode, is shorter
+ * than the offset, shrank during the read, or no longer matches the cursor's
+ * content anchor (its first 4 KB and the 4 KB before the offset), as after a
+ * copytruncate rotation or a truncate that grew back past the offset. A cursor
+ * without its totals or its anchor (an older run) gets one full read that
+ * writes them. Not detected: a same-inode rewrite that keeps both anchored
+ * windows byte for byte and changes only bytes between them. The cursor stops
+ * at the last newline, so a line still being written is counted now and read
+ * again next tick.
  */
-function minedIncrementally(state: RunState, path: string, read: (path: string, offset: number) => TranscriptBytes | undefined): Totals | undefined {
+function minedIncrementally(state: RunState, path: string, read: NonNullable<RecordInputs["readTranscriptFrom"]>): Totals | undefined {
   const cursor = usableCursor(state.transcript, path)
-  let from = cursor?.offset ?? 0
-  let got = read(path, from)
-  if (got && from > 0 && (got.ino !== cursor!.ino || got.size < from)) {
-    from = 0
-    got = read(path, 0)
-  }
+  let got = read(path, typeof cursor?.anchor === "string" ? cursor.offset : 0, cursor?.ino)
+  if (got && got.from > 0 && anchorAt(got.head, got.from, got.before) !== cursor!.anchor) got = read(path, 0)
   if (!got) return undefined
+  const { from } = got
   const totals: Totals = from > 0 ? { toolCalls: cursor!.toolCalls, ownerMessages: cursor!.ownerMessages, progressCall: cursor!.progressCall } : { toolCalls: 0, ownerMessages: 0, progressCall: false }
   const complete = got.bytes.lastIndexOf(10) + 1
-  countLines(decoder.decode(got.bytes.subarray(0, complete)), totals)
-  state.transcript = { path, ino: got.ino, offset: from + complete, ...totals }
+  const line = got.bytes.subarray(0, complete)
+  countLines(decoder.decode(line), totals)
+  state.transcript = { path, ino: got.ino, offset: from + complete, anchor: anchorAt(got.head, from + complete, got.before, line), ...totals }
   if (complete < got.bytes.length) countLines(decoder.decode(got.bytes.subarray(complete)), totals)
   return totals
 }
