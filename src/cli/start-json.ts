@@ -38,30 +38,49 @@ export type StartJsonRefusal = { ok: false; code: StartJsonCode; reason: string 
 /** The success line: exactly these keys, in this order; `provenance` last, and only when the start was given one. */
 export const startSuccess = (slug: string, runId: string, harness: string, lock: string, provenance?: StartProvenance): StartJsonSuccess => ({ ok: true, runId, slug, harness, lock, ...(provenance ? { provenance } : {}) })
 
-/** T277: the start's provenance flags, and the key each records. */
-export const PROVENANCE_FLAGS = { "--actor": "actor", "--on-behalf-of": "onBehalfOf", "--delegation": "delegation", "--source": "source" } as const satisfies Record<string, keyof StartProvenance>
+/** T277: the start's provenance flags, and the key each records (T281: --agent too). */
+export const PROVENANCE_FLAGS = { "--actor": "actor", "--on-behalf-of": "onBehalfOf", "--delegation": "delegation", "--source": "source", "--agent": "agent" } as const satisfies Record<string, keyof StartProvenance>
+
+/** T281: the start's value flags. */
+export const START_VALUE_FLAGS: readonly string[] = ["--session", ...Object.keys(PROVENANCE_FLAGS)]
+
+/** T281: split each `--flag=value` of a start value flag into `--flag value`, so neither form is ever ignored. */
+export const splitValueFlags = (args: readonly string[]): string[] =>
+  args.flatMap((arg) => {
+    const eq = arg.indexOf("=")
+    return eq > 0 && START_VALUE_FLAGS.includes(arg.slice(0, eq)) ? [arg.slice(0, eq), arg.slice(eq + 1)] : [arg]
+  })
 
 /** The longest provenance value accepted. */
 export const PROVENANCE_MAX = 200
 
 /**
- * T277: read the provenance flags from the start's arguments, in any order.
- * Each value is kept verbatim; one that is missing, repeated, empty, longer
- * than PROVENANCE_MAX or not a single line (any control character) is refused.
- * @returns The provenance (absent when no flag was given), or why it is refused.
+ * T277: read the provenance flags from the start's arguments (split by
+ * splitValueFlags), in any order. Each value is kept verbatim; one that is
+ * missing, repeated, blank, longer than PROVENANCE_MAX or not a single line
+ * (any control character) is refused. T281: an empty value ("" from an unset
+ * variable) is absent, and an absent actor or agent falls back to
+ * CLEO_SESSION_ID or CLEO_AGENT_ID, when that is a valid value.
+ * @returns The provenance (absent when nothing was given), or why it is refused.
  */
-export function parseProvenance(args: readonly string[]): { ok: true; provenance?: StartProvenance } | { ok: false; reason: string } {
+export function parseProvenance(args: readonly string[], env: Readonly<Record<string, string | undefined>> = {}): { ok: true; provenance?: StartProvenance } | { ok: false; reason: string } {
   const provenance: StartProvenance = {}
+  const seen = new Set<string>()
+  const valid = (value: string) => !!value.trim() && value.length <= PROVENANCE_MAX && ![...value].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)
   for (let i = 0; i < args.length; i++) {
     const name = args[i] as keyof typeof PROVENANCE_FLAGS
     if (!Object.hasOwn(PROVENANCE_FLAGS, name)) continue
-    const key = PROVENANCE_FLAGS[name]
     const value = args[++i]
     if (value === undefined || value.startsWith("--")) return { ok: false, reason: `${name} needs a value` }
-    if (key in provenance) return { ok: false, reason: `${name} is given more than once` }
-    if (!value.trim() || value.length > PROVENANCE_MAX || [...value].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127))
-      return { ok: false, reason: `${name} must be a single line of 1 to ${PROVENANCE_MAX} characters` }
-    provenance[key] = value
+    if (seen.has(name)) return { ok: false, reason: `${name} is given more than once` }
+    seen.add(name)
+    if (value === "") continue
+    if (!valid(value)) return { ok: false, reason: `${name} must be a single line of 1 to ${PROVENANCE_MAX} characters` }
+    provenance[PROVENANCE_FLAGS[name]] = value
+  }
+  for (const [key, variable] of [["actor", "CLEO_SESSION_ID"], ["agent", "CLEO_AGENT_ID"]] as const) {
+    const value = env[variable]
+    if (provenance[key] === undefined && value !== undefined && valid(value)) provenance[key] = value
   }
   return Object.keys(provenance).length ? { ok: true, provenance } : { ok: true }
 }
