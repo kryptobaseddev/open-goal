@@ -6910,7 +6910,7 @@ import { readFileSync as readFileSync10, writeFileSync as writeFileSync2 } from 
 // package.json
 var package_default = {
   name: "@cleocode/goal",
-  version: "0.13.1",
+  version: "0.13.2",
   description: "CLEO Goal: persistent, host-verified goal mode for OpenCode 2 (and any harness through cleo-goal tick), with a structured goal contract and a live TUI.",
   type: "module",
   license: "MIT",
