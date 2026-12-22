@@ -40,7 +40,7 @@ import { why } from "../src/util/why"
 import { tick, tickDeadlineAt } from "../src/engine/tick"
 import { readTranscriptFrom } from "../src/engine/tick-record"
 import { verifyClaim } from "../src/verify/pipeline"
-import { boundedShell, runShell } from "../src/util/shell"
+import { boundedShell, killRunningShells, runShell } from "../src/util/shell"
 import { executeStoreMigration, planStoreMigration } from "../src/engine/store-migration"
 import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
 import { loadContractProvider } from "../src/contract/provider"
@@ -57,8 +57,6 @@ const flag = (name: string): string | undefined => {
   const i = argv.indexOf(name)
   return i === -1 ? undefined : argv[i + 1]
 }
-const root = process.cwd()
-
 // T266: under --json, `start` and `status <slug>` answer with exactly one JSON
 // line, whatever happens: a refusal, a store that cannot be resolved, an
 // uncaught error or a signal. Every answer goes through `answer`, which writes
@@ -70,7 +68,8 @@ const positionals = (accept: (arg: string) => boolean): string[] => {
   const out: string[] = []
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i]!
-    if (valueFlags.has(arg)) i++
+    // T289: only start takes value flags; status takes none, so `--session` there is its (bad) slug.
+    if (sub === "start" && valueFlags.has(arg)) i++
     else if (accept(arg)) out.push(arg)
   }
   return out
@@ -89,6 +88,8 @@ function answer(body: unknown, exit: number): never {
 let interrupted = false
 if (jsonOnce) {
   const fail = (code: StartJsonCode, reason: string) => {
+    // T289: end a running rehearsal command (and what it started) before exiting, so nothing it does lands after this answer.
+    killRunningShells()
     console.error(`ocg ${sub}: ${reason}`)
     answer(startRefusal(code, reason).body, startRefusal(code, reason).exit)
   }
@@ -102,11 +103,25 @@ if (jsonOnce) {
       fail("E_INTERRUPTED", `interrupted by ${signal}; no run was started by this command`)
     })
 }
+// T289: the live-goal `status --json` answers its own one-line error shape when the root or store cannot be read.
+const liveStatus = sub === "status" && argv.includes("--json") && statusSlug === undefined
+// T289: read inside the guards, so a working directory removed before invocation still answers in JSON.
+const root = (() => {
+  try {
+    return process.cwd()
+  } catch (error) {
+    const reason = `the working directory cannot be read (${why(error)}); run from an existing project directory`
+    if (jsonOnce) answer(startRefusal("E_WORKSPACE", reason).body, 1)
+    if (liveStatus) answer({ schemaVersion: 1, error: reason }, 1)
+    throw error
+  }
+})()
 const store = (() => {
   try {
     return new Store(root)
   } catch (error) {
     if (jsonOnce) answer(startRefusal("E_INTERNAL", why(error)).body, 1)
+    if (liveStatus) answer({ schemaVersion: 1, error: why(error) }, 1)
     throw error
   }
 })()
