@@ -11,7 +11,7 @@
 // reached through the port. No Bun, no OpenCode. Moved out of app.ts unchanged
 // (T225, slice 9 of docs/research/app-split-plan.md).
 import { statSync } from "node:fs"
-import { formatIssues, parseContract } from "../contract/provider"
+import { checkLockSettled, formatIssues, parseContract } from "../contract/provider"
 import type { Contract } from "../contract/types"
 import type { GoalTarget } from "../rpc"
 import { M, type EngineMessage } from "../server/messages"
@@ -108,7 +108,8 @@ export class AmendmentFlow {
       if (state.sessionID !== sessionID && this.host.factsOf(state.sessionID).busy && state.status !== "paused") throw new Error("The selected goal is executing elsewhere; pause it before proposing an amendment")
       const disk = this.host.store.readContract(state.slug)
       if (!disk) throw new Error("No goal.yaml on disk for the selected goal")
-      if (disk.lock !== state.lock) throw new Error("Disk contract differs from the locked goal; resolve the existing edit before staging")
+      // T279: checkLockSettled, so a lock only the other contract provider reproduces is not an edit.
+      if (!checkLockSettled(disk.text, state.lock).ok) throw new Error("Disk contract differs from the locked goal; resolve the existing edit before staging")
       // D9 repair: when the lock still matches but the current validator now
       // rejects a metadata key, the locked generation is unreadable. Read it
       // leniently so the owner can stage a valid repair generation instead of
@@ -117,7 +118,7 @@ export class AmendmentFlow {
       if (!prior) throw new Error(`The locked contract is invalid and cannot be read for repair:\n${formatIssues(disk.issues)}`)
       const next = parseContract(input.yaml, { slug: state.slug })
       if (!next.contract) throw new Error(`Invalid amendment; current contract unchanged:\n${formatIssues(next.issues)}`)
-      if (next.lock === state.lock) throw new Error("Nothing changed; no amendment staged")
+      if (checkLockSettled(input.yaml, state.lock).ok) throw new Error("Nothing changed; no amendment staged")
       const diff = amendmentDiff(prior, next.contract)
       // Owner-set autonomy: inside the launched policy the agent applies the
       // change itself (journalled, owner-revertible). Anything outside it,
@@ -230,7 +231,7 @@ export class AmendmentFlow {
       if (this.host.amendmentReviews.all().some((p) => p.slug === state.slug && p.status === "executing")) throw new Error("An accepted amendment is committing; reload to recover it first")
       const disk = this.host.store.readContract(state.slug)
       if (!disk) throw new Error("No goal.yaml on disk for the selected goal")
-      if (disk.lock === state.lock) throw new Error("The disk contract does not differ from the locked generation; nothing to recover.")
+      if (checkLockSettled(disk.text, state.lock).ok) throw new Error("The disk contract does not differ from the locked generation; nothing to recover.")
       if (!disk.contract) throw new Error(`The disk contract is invalid, so it cannot be adopted:\n${formatIssues(disk.issues)}`)
       const locked = this.contractOf(state)
       if (!locked) throw new Error("The locked contract snapshot is unavailable; nothing changed")
@@ -279,7 +280,7 @@ export class AmendmentFlow {
     }
     await this.host.serial(() => {
       const state = this.host.runs.get(request.targetSessionID), disk = this.host.store.readContract(request.slug)
-      if (!state || isTerminal(state.status) || state.runId !== request.runId || state.lock !== request.lock || !disk || disk.lock !== request.nextLock) {
+      if (!state || isTerminal(state.status) || state.runId !== request.runId || state.lock !== request.lock || !disk || !checkLockSettled(disk.text, request.nextLock).ok) {
         this.host.amendmentReviews.update(request.id, { status: "failed", result: "Run or disk contract changed since review; nothing applied." })
         this.host.store.ledger(request.slug, { type: "divergence-recovery-failed", decisionId: request.id, reason: "review binding changed" })
         this.host.notice(request.sessionID, M.divergenceChanged())
@@ -340,10 +341,11 @@ export class AmendmentFlow {
       && p.status === "succeeded" && p.commit && p.nextLock === state.lock).sort((a, b) => b.createdAt - a.createdAt)[0]
     if (!last) return { ok: false, message: "No agent-applied change is the current generation of this goal; nothing to revert." }
     const disk = this.host.store.readContract(state.slug), current = this.contractOf(state)
-    if (!disk || disk.lock !== state.lock || !current) return { ok: false, message: disk && disk.lock !== state.lock ? this.divergenceRefusal(state, { diskLock: disk.lock }) : "The disk contract is unavailable; nothing reverted." }
+    const diverged = !!disk && !checkLockSettled(disk.text, state.lock).ok
+    if (!disk || diverged || !current) return { ok: false, message: disk && diverged ? this.divergenceRefusal(state, { diskLock: disk.lock }) : "The disk contract is unavailable; nothing reverted." }
     const priorText = this.host.store.lockedText(state.slug, state.runId, last.lock)
     const prior = parseContract(priorText, { slug: state.slug })
-    if (!prior.contract || prior.lock !== last.lock) return { ok: false, message: "The prior generation snapshot is unavailable; nothing reverted." }
+    if (!prior.contract || !checkLockSettled(priorText, last.lock).ok) return { ok: false, message: "The prior generation snapshot is unavailable; nothing reverted." }
     const now = Date.now()
     const p = this.host.amendmentReviews.create({
       sessionID: state.sessionID, targetSessionID: state.sessionID, slug: state.slug, runId: state.runId, lock: state.lock, nextLock: prior.lock, nextText: priorText,
@@ -377,7 +379,7 @@ export class AmendmentFlow {
       this.host.store.ledger(request.slug, { type: "amendment-review-divergent", decisionId: request.id, lock: request.lock, diskLock: divergent.diskLock, actionExecuted: false })
       throw new Error(this.divergenceRefusal(state, divergent))
     }
-    if (!state || isTerminal(state.status) || state.runId !== request.runId || state.lock !== request.lock || !disk?.contract || disk.lock !== (request.recovery ? request.nextLock : request.lock))
+    if (!state || isTerminal(state.status) || state.runId !== request.runId || state.lock !== request.lock || !disk?.contract || !checkLockSettled(disk.text, request.recovery ? request.nextLock : request.lock).ok)
       throw new Error("The reviewed amendment target changed; old choices cannot be reused.")
     if (request.status === "expired" || reviewExpired(request)) {
       if (request.status !== "expired") {
@@ -486,7 +488,7 @@ export class AmendmentFlow {
       // A lock match is what binds the review to this generation; the disk
       // contract may still be unreadable under a tightened validator when the
       // reviewed change repairs it (D9 repair path).
-      if (!state || state.runId !== request.runId || state.lock !== request.lock || isTerminal(state.status) || !disk || disk.lock !== request.lock || !next.contract || next.lock !== request.nextLock) {
+      if (!state || state.runId !== request.runId || state.lock !== request.lock || isTerminal(state.status) || !disk || !checkLockSettled(disk.text, request.lock).ok || !next.contract || !checkLockSettled(request.nextText, request.nextLock).ok) {
         this.host.amendmentReviews.update(request.id, { status: "failed", result: "Target/run/contract changed since review; no amendment applied." })
         this.host.store.ledger(request.slug, { type: "amendment-resolution-failed", decisionId: request.id, reason: "review binding changed" })
         this.host.notice(request.sessionID, M.amendmentChanged())

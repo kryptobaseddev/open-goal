@@ -34,7 +34,7 @@ import { interviewPlan, kickoffTriage, triageRefusal, type InterviewDeps } from 
 import { goalHelp } from "./help"
 import { buildGoalView, listText, statusText, targetOf, timelineOf } from "./view"
 import { adopt, mirrorDisk, runOf, stateFor, type RunReads } from "../engine/run-reads"
-import { divergenceOf, divergenceRefusal, loadContract, lockedContract, type ContractCache, type LoadedContract } from "../engine/locked-contract"
+import { divergenceOf, divergenceRefusal, loadContract, lockedContract, startProviderOf, type ContractCache, type LoadedContract } from "../engine/locked-contract"
 import { recoverRunState, recoverRuns, type RecoveryHost } from "../engine/run-recovery"
 import { staleDecision } from "../engine/stale-decisions"
 import { cleoFacts, cleoHealth, cleoHealthReport, cleoLinkEvent, CLEO_INIT_COMMAND, CLEO_INSTALL_COMMAND } from "../engine/cleo-link"
@@ -1920,6 +1920,7 @@ export class GoalApp {
       guarded: hasWriteGuard(this.adapter.identity()),
       // T214: and only an approval this process saw the owner give.
       receipts: (criterion) => this.ownerReceipts.get(this.receiptKey(state))?.get(criterion),
+      startProvider: () => startProviderOf(this.store, state),
       shell: (command, cwd, timeout) => runShell(command, cwd, timeout, { OCGOAL_CHECK_CONTEXT: checkContext }),
       // The seam declares whether an independent verifier child can run here. A
       // harness without one never reaches this line with a verifier criterion:

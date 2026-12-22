@@ -4,6 +4,10 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
 import { contractProvider, lockOf, loadContractProvider, loadCore, resetContractProvider } from "../../src/contract/provider"
+import { projectInventory } from "../../src/engine/inventory"
+import { divergenceOf, lockedContract, type ContractStoreReader } from "../../src/engine/locked-contract"
+import { recoverRuns } from "../../src/engine/run-recovery"
+import { Store } from "../../src/engine/store"
 import { initialRun, type RunState } from "../../src/engine/state"
 import { tick, type TickStore } from "../../src/engine/tick"
 import { verifyClaim } from "../../src/verify/pipeline"
@@ -52,8 +56,8 @@ function harness(lock: string) {
     const state = runs.get(SLUG)!
     runs.set(SLUG, { ...state, claim: { at: 1, turn: state.turn, summary: "s", evidence: {} } })
   }
-  const once = (load: () => ReturnType<typeof stubCore>) =>
-    tick({ root, store, fingerprint: () => "fp", now: 10, verify: (s, c, text) => verifyClaim(c, s, { root, contractText: text, loadCore: load }) })
+  const once = (load: () => ReturnType<typeof stubCore>, startProvider?: string) =>
+    tick({ root, store, fingerprint: () => "fp", now: 10, verify: (s, c, text) => verifyClaim(c, s, { root, contractText: text, loadCore: load, startProvider: () => startProvider }) })
   return { root, runs, events, claim, once }
 }
 
@@ -99,4 +103,69 @@ test("when the locks agree the tick never loads core (T276)", async () => {
   })
   expect(h.runs.get(SLUG)!.status).toBe("complete")
   expect(contractProvider()).toBe("bundled")
+})
+
+test("the in-process engine, served by a core whose lockOf differs, reads a run locked by the bundled copy with a cold cache: no divergence, the skew journalled once (T279)", async () => {
+  const lock = lockOf(GOAL)
+  await stubCore()
+  expect(contractProvider()).toBe("cleocode-core@2099.1.1")
+  const events: Array<Record<string, unknown>> = []
+  const store = {
+    readContract: () => ({ contract, lock: lockOf(GOAL), text: GOAL, issues: [] }),
+    locate: () => tmpdir(),
+    roots: { goalsRel: ".opencode/goals" },
+    ledger: (_slug: string, event: Record<string, unknown>) => void events.push(event),
+    recent: () => events,
+  } as unknown as ContractStoreReader
+  const state: RunState = initialRun(contract, { sessionID: "ses_x", runId: "r1", lock, now: 1 })
+  // Three cold reads, the run row never saved in between: one skew event.
+  for (let i = 0; i < 3; i++) expect(lockedContract(store, new Map(), { ...state })).toEqual(contract)
+  expect(divergenceOf(store, state)).toBeUndefined()
+  expect(events).toEqual([{ type: "contract-lock-skew", runId: "r1", lock, bundled: expect.stringMatching(/^bundled@/), core: "cleocode-core@2099.1.1", source: "engine" }])
+  // A text neither provider reproduces is still a divergence.
+  const edited = `${GOAL}# edited\n`
+  const changed = { ...store, readContract: () => ({ contract, lock: lockOf(edited), text: edited, issues: [] }) } as ContractStoreReader
+  expect(lockedContract(changed, new Map(), state)).toBeUndefined()
+  expect(divergenceOf(changed, state)).toBeDefined()
+})
+
+test("with core missing after a start under a skewed core, the tick says the installed provider could not reproduce the lock, not that goal.yaml changed (T279)", async () => {
+  const h = harness(await stubLock(GOAL))
+  writeFileSync(join(h.root, "proof.txt"), "ok\n")
+  h.claim()
+  await h.once(() => loadContractProvider(async () => ({ reason: "not-installed" })), "cleocode-core@2099.1.1")
+  const state = h.runs.get(SLUG)!
+  expect(state.status).toBe("running")
+  const said = state.verdict?.lines.join(" ") ?? ""
+  expect(said).toContain("could not be reproduced by the installed contract provider (bundled")
+  expect(said).toContain("started under cleocode-core@2099.1.1")
+  expect(said).not.toContain("goal.yaml changed")
+})
+
+test("with core missing and a run the bundled copy started, a mismatch is a changed goal.yaml, with no advice to install core (T279)", async () => {
+  const h = harness(lockOf(`${GOAL}# before the edit\n`))
+  h.claim()
+  await h.once(() => loadContractProvider(async () => ({ reason: "not-installed" })), "bundled")
+  const said = h.runs.get(SLUG)!.verdict?.lines.join(" ") ?? ""
+  expect(said).toContain("goal.yaml changed")
+  expect(said).not.toContain("@cleocode/core")
+})
+
+test("restart recovery and the inventory, served by a skewed core, resume and list an unedited goal the bundled copy locked (T279)", async () => {
+  const lock = lockOf(GOAL)
+  await stubCore()
+  const root = mkdtempSync(join(tmpdir(), "ocg-skew-recover-"))
+  dirs.push(root)
+  const store = new Store(root, undefined, { log: () => {} })
+  mkdirSync(store.dir(SLUG), { recursive: true })
+  writeFileSync(store.contractPath(SLUG), GOAL)
+  const state = initialRun(contract, { sessionID: "ses_x", runId: "r1", lock, now: 1 })
+  expect(state.status).toBe("running")
+  store.writeRun(state)
+  const host = { store, runs: new Map<string, RunState>(), amendmentReviews: { all: () => [] }, recoveredAmendmentRuns: new Set<string>(), pendingResumes: [] as RunState[], notice: () => {} }
+  recoverRuns(host)
+  expect(host.pendingResumes.map((s) => s.runId)).toEqual(["r1"])
+  expect(store.readRun(SLUG)!.status).toBe("running")
+  const row = projectInventory(store, host.runs.values())[0]!
+  expect(row.valid).toBe(true)
 })

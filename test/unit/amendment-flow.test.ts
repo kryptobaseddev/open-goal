@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
+import { loadContractProvider, loadCore, resetContractProvider } from "../../src/contract/provider"
 import { amendmentDiff } from "../../src/engine/amendment"
 import { AmendmentFlow, type AmendmentHost } from "../../src/engine/amendment-flow"
 import { AmendmentStore, recoveryChoices, type AmendmentRequest } from "../../src/engine/amendments"
@@ -253,5 +254,75 @@ describe("revertPolicyChange", () => {
     writeFileSync(f.store.contractPath("demo"), YAML.replace("demo goal", "edited elsewhere"))
     const diskLock = f.store.readContract("demo")!.lock
     expect(f.flow.revertPolicyChange(state)).toEqual({ ok: false, message: divergenceRefusal(state, { diskLock }) })
+  })
+})
+
+// T279: a run locked by the bundled copy while a core whose lockOf differs
+// serves (the core-lock-skew stub). Its unedited goal.yaml is not an edit, so
+// the whole amendment path (stage, commit, review, revert, startup recovery)
+// accepts the run lock and leaves no review executing.
+describe("amendments under lock skew (T279)", () => {
+  const STUB = join(import.meta.dir, "../fixtures/core-lock-skew/goal/api.ts")
+  const skewed = async () => {
+    const f = fixture()
+    const state = f.goal()
+    await loadContractProvider(() => loadCore(STUB))
+    expect(parseContract(YAML, { slug: "demo" }).lock).toBe(state.lock)
+    expect(f.store.readContract("demo")!.lock).not.toBe(state.lock)
+    return { f, state }
+  }
+  afterEach(() => resetContractProvider())
+  const executing = (f: ReturnType<typeof fixture>) => f.reviews.all().filter((p) => p.status === "executing")
+
+  test("an in-policy proposal commits, and the owner can revert it", async () => {
+    const { f, state } = await skewed()
+    const bundledLock = state.lock
+    const result: any = await f.flow.proposeAmendment("ses_a", { slug: "demo", expectedLock: state.lock, yaml: TIMEOUT, rationale: "longer timeout" })
+    expect(result).toMatchObject({ applied: true, appliedBy: "agent-policy" })
+    expect(f.reviews.get(result.decisionId)!.status).toBe("succeeded")
+    expect(executing(f)).toEqual([])
+    expect(readFileSync(f.store.contractPath("demo"), "utf8")).toBe(TIMEOUT)
+    expect(f.store.readRun("demo")!.lock).toBe(f.store.readContract("demo")!.lock)
+    const reverted = f.flow.revertPolicyChange(f.runs.get("ses_a")!)
+    expect(reverted.ok).toBe(true)
+    expect(readFileSync(f.store.contractPath("demo"), "utf8")).toBe(YAML)
+    expect(f.store.readRun("demo")!.lock).not.toBe(bundledLock)
+    expect(executing(f)).toEqual([])
+  })
+
+  test("an owner-reviewed proposal is re-presented and commits on acceptance", async () => {
+    const { f, state } = await skewed()
+    const retitled = YAML.replace("title: demo goal", "title: renamed goal")
+    const staged: any = await f.flow.proposeAmendment("ses_a", { slug: "demo", expectedLock: state.lock, yaml: retitled, rationale: "rename" })
+    expect(staged.applied).toBeFalsy()
+    const request = f.reviews.get(staged.decisionId)!
+    expect(await f.flow.reviewAmendment("ses_a", request)).toBeString()
+    await f.flow.resolveAmendment(f.reviews.get(request.id)!, {}, { action: "accept", text: "accept", messageID: "msg_1" })
+    expect(f.reviews.get(request.id)!.status).toBe("succeeded")
+    expect(executing(f)).toEqual([])
+    expect(readFileSync(f.store.contractPath("demo"), "utf8")).toBe(retitled)
+  })
+
+  test("startup recovery commits an accepted write-ahead receipt", async () => {
+    const { f, state } = await skewed()
+    const next = parseContract(TIMEOUT, { slug: "demo" })
+    const p = f.reviews.create({
+      sessionID: "ses_a", targetSessionID: state.sessionID, slug: "demo", runId: state.runId, lock: state.lock, nextLock: next.lock, nextText: TIMEOUT,
+      rationale: "longer timeout", diff: amendmentDiff(f.parsed.contract!, next.contract!), title: next.contract!.title,
+      createdAt: 2000, expiresAt: 0, expiryPolicy: "target", issuerPID: process.pid, question: "Amend?",
+    })
+    f.reviews.reserve(p.id)
+    f.reviews.writeAhead(p.id, { state: { ...structuredClone(state), lock: next.lock }, acceptedAt: 3000 })
+    f.flow.recoverAmendmentCommits()
+    expect(f.reviews.get(p.id)!.status).toBe("succeeded")
+    expect(readFileSync(f.store.contractPath("demo"), "utf8")).toBe(TIMEOUT)
+    expect(f.store.readRun("demo")!.lock).toBe(next.lock)
+  })
+
+  test("a real disk edit under skew is still refused at staging, with nothing written", async () => {
+    const { f, state } = await skewed()
+    writeFileSync(f.store.contractPath("demo"), `${YAML}# edited\n`)
+    await expect(f.flow.proposeAmendment("ses_a", { slug: "demo", expectedLock: state.lock, yaml: TIMEOUT, rationale: "x" })).rejects.toThrow("Disk contract differs from the locked goal")
+    expect(f.reviews.all()).toEqual([])
   })
 })

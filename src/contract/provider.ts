@@ -271,11 +271,30 @@ export type LockSkew = { lock: string; bundled: string; core: string }
  * reproduces is skew between lock algorithms, not a changed contract; only a
  * text neither reproduces is a real mismatch.
  */
-export async function checkLock(text: string, lock: string, load: () => Promise<ContractProvider> = () => loadContractProvider()): Promise<{ ok: boolean; skew?: LockSkew }> {
+export async function checkLock(text: string, lock: string, load: () => Promise<ContractProvider> = () => loadContractProvider()): Promise<LockCheck> {
   const served = current
   if (served.impl.lockOf(text) === lock) return { ok: true }
-  const other = served === BUNDLED_PROVIDER ? await load() : BUNDLED_PROVIDER
-  if (other === served || other.impl.lockOf(text) !== lock) return { ok: false }
+  return recheck(text, lock, served, served === BUNDLED_PROVIDER ? await load() : BUNDLED_PROVIDER)
+}
+
+/** T276/T279: ok, or skew when only the other provider reproduces the lock; sole names the only provider installed when none other could re-check. */
+export type LockCheck = { ok: boolean; skew?: LockSkew; sole?: string }
+
+function recheck(text: string, lock: string, served: ContractProvider, other: ContractProvider): LockCheck {
+  if (other === served) return { ok: false, sole: served.name }
+  if (other.impl.lockOf(text) !== lock) return { ok: false }
   const core = other === BUNDLED_PROVIDER ? served : other
   return { ok: true, skew: { lock, bundled: `bundled@${pkg.version}`, core: core.name } }
+}
+
+/**
+ * T279: checkLock for a caller that has already awaited loadContractProvider
+ * (the in-process engine at boot) and must stay synchronous. With the load
+ * settled, a bundled copy that serves means core is unavailable, so the only
+ * other provider there can be is the bundled copy behind a serving core.
+ */
+export function checkLockSettled(text: string, lock: string): LockCheck {
+  const served = current
+  if (served.impl.lockOf(text) === lock) return { ok: true }
+  return recheck(text, lock, served, BUNDLED_PROVIDER)
 }
