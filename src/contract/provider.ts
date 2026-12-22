@@ -69,18 +69,30 @@ export function coreMismatch(mod: unknown): Extract<ContractFallback, { reason: 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
 const NOT_FOUND = new Set(["ERR_MODULE_NOT_FOUND", "MODULE_NOT_FOUND"])
 const SUMMARY_MAX = 200
-// An absolute POSIX, Windows or file: path, or a home-relative one.
-const PATH = /(?<![\w@.~-])(?:file:\/\/)?(?:[A-Za-z]:[\\/]|\/|~[\\/])[^\s'"`()<>,;]+/g
+// The start of an absolute POSIX, Windows, UNC (\\server\share, \\wsl.localhost\…) or
+// file: path, or a home-relative one.
+const ROOT = String.raw`(?:file:\/\/)?(?:[A-Za-z]:[\\/]|\\\\|\/|~[\\/])`
+// A quoted path runs to its closing quote, spaces included.
+const QUOTED = new RegExp(String.raw`(['"\`])(${ROOT}[^'"\`\r\n]*)\1`, "g")
+// An unquoted path also runs on across a space into a word that holds a
+// separator ("/Users/a b/c.js"), since a space alone cannot end it.
+const STOP = String.raw`\s'"\`()<>,;`
+const PATH = new RegExp(String.raw`(?<![\w@.~-])${ROOT}[^${STOP}]+(?: [^${STOP}\/\\]*[\\/][^${STOP}]*)*`, "g")
+const ENV_MIN = 6
+const owner = (path: string) => path.replace(/\\/g, "/").match(/.*\/node_modules\/((?:@[^/]+\/)?[^/]+)/)?.[1] ?? "<path>"
 
 /**
  * T242: what a worker may see of a load failure. Every path is replaced by the
  * package that owns it (the segment after its last node_modules) or <path>,
- * so no host directory leaks; the result is capped. The full message goes
- * only to the host log.
+ * so no host directory leaks; T245: then every environment value longer than
+ * six characters that still appears is replaced by <env:NAME>. The result is
+ * capped. The full message goes only to the host log.
  */
-export function summarize(text: string, max = SUMMARY_MAX): string {
-  const clean = text
-    .replace(PATH, (path) => path.replace(/\\/g, "/").match(/.*\/node_modules\/((?:@[^/]+\/)?[^/]+)/)?.[1] ?? "<path>")
+export function summarize(text: string, max = SUMMARY_MAX, env: Record<string, string | undefined> = process.env): string {
+  let clean = text.replace(QUOTED, (_, quote: string, path: string) => `${quote}${owner(path)}${quote}`).replace(PATH, owner)
+  const values = Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length > ENV_MIN)
+  for (const [name, value] of values.sort((a, b) => b[1].length - a[1].length)) if (clean.includes(value)) clean = clean.split(value).join(`<env:${name}>`)
+  clean = clean
     .replace(/\s+/g, " ")
     .trim()
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean

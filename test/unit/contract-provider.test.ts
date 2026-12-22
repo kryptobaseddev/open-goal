@@ -85,6 +85,28 @@ describe("contract provider (T239)", () => {
     expect(loadError("plain").code).toBe("string")
   })
 
+  test("summarize redacts UNC paths, paths with spaces and env values (T245)", () => {
+    const none = {}
+    for (const unc of ["\\\\server\\share\\build\\x.js", "\\\\wsl.localhost\\Ubuntu\\home\\me\\y.js", "\\\\?\\C:\\Users\\me\\z.js", "//server/share/w.js"])
+      expect(summarize(`load failed at ${unc} today`, 200, none)).toBe("load failed at <path> today")
+    expect(summarize("Cannot find module '/Users/Ann Lee/My Apps/x.js' imported from /Users/Ann Lee/My Apps/y.js", 200, none)).toBe(
+      "Cannot find module '<path>' imported from <path>",
+    )
+    expect(summarize('at "C:\\Program Files\\nodejs\\node_modules\\@cleocode\\core\\api.js" and C:\\Program Files\\app\\z.js', 200, none)).toBe('at "@cleocode/core" and <path>')
+    for (const leak of ["Ann", "Lee", "Apps", "Program", "Files", "server", "wsl", "Ubuntu"])
+      expect(summarize("x \\\\server\\share\\a /Users/Ann Lee/My Apps/b.js C:\\Program Files\\c.js \\\\wsl.localhost\\Ubuntu\\d", 200, none)).not.toContain(leak)
+    // An env value longer than six characters that survives path redaction is named, not shown.
+    const env = { T245_TOKEN: "s3cr3t-t0ken-value", T245_SHORT: "abcdef", T245_HOME: "/home/me" }
+    expect(summarize("auth failed with s3cr3t-t0ken-value (abcdef) at /home/me/x.js", 200, env)).toBe("auth failed with <env:T245_TOKEN> (abcdef) at <path>")
+    process.env.T245_PROBE_SECRET = "probe-secret-9f3a"
+    try {
+      expect(summarize("bad key probe-secret-9f3a")).toBe("bad key <env:T245_PROBE_SECRET>")
+      expect(loadError(new Error("token probe-secret-9f3a rejected")).summary).toBe("token <env:T245_PROBE_SECRET> rejected")
+    } finally {
+      delete process.env.T245_PROBE_SECRET
+    }
+  })
+
   test("the real loader: a missing peer is not-installed; a missing nested dependency is a load-error (T242)", async () => {
     expect(await loadCore("@cleocode/t242-fixture-core-not-installed/goal")).toEqual({ reason: "not-installed" })
     const logged: string[] = []

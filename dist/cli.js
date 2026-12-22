@@ -8570,9 +8570,19 @@ function coreMismatch(mod) {
 var message = (error) => error instanceof Error ? error.message : String(error);
 var NOT_FOUND = new Set(["ERR_MODULE_NOT_FOUND", "MODULE_NOT_FOUND"]);
 var SUMMARY_MAX = 200;
-var PATH = /(?<![\w@.~-])(?:file:\/\/)?(?:[A-Za-z]:[\\/]|\/|~[\\/])[^\s'"`()<>,;]+/g;
-function summarize(text, max = SUMMARY_MAX) {
-  const clean = text.replace(PATH, (path) => path.replace(/\\/g, "/").match(/.*\/node_modules\/((?:@[^/]+\/)?[^/]+)/)?.[1] ?? "<path>").replace(/\s+/g, " ").trim();
+var ROOT = String.raw`(?:file:\/\/)?(?:[A-Za-z]:[\\/]|\\\\|\/|~[\\/])`;
+var QUOTED = new RegExp(String.raw`(['"\`])(${ROOT}[^'"\`\r\n]*)\1`, "g");
+var STOP2 = String.raw`\s'"\`()<>,;`;
+var PATH = new RegExp(String.raw`(?<![\w@.~-])${ROOT}[^${STOP2}]+(?: [^${STOP2}\/\\]*[\\/][^${STOP2}]*)*`, "g");
+var ENV_MIN = 6;
+var owner = (path) => path.replace(/\\/g, "/").match(/.*\/node_modules\/((?:@[^/]+\/)?[^/]+)/)?.[1] ?? "<path>";
+function summarize(text, max = SUMMARY_MAX, env = process.env) {
+  let clean = text.replace(QUOTED, (_, quote, path) => `${quote}${owner(path)}${quote}`).replace(PATH, owner);
+  const values = Object.entries(env).filter((entry) => typeof entry[1] === "string" && entry[1].length > ENV_MIN);
+  for (const [name, value] of values.sort((a, b) => b[1].length - a[1].length))
+    if (clean.includes(value))
+      clean = clean.split(value).join(`<env:${name}>`);
+  clean = clean.replace(/\s+/g, " ").trim();
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
 }
 function loadError(error) {
