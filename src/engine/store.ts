@@ -5,7 +5,7 @@
 import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { dirname, join } from "node:path"
 import type { ParseResult } from "../contract/parse"
-import { parseContract } from "../contract/provider"
+import { checkLockSettled, parseContract } from "../contract/provider"
 import type { RunState, RunWriter } from "./state"
 import { type Lineage, withLineage } from "./lineage-store"
 import type { AmendmentRequest } from "./amendments"
@@ -292,19 +292,21 @@ export class Store {
     if (!request.commit || request.status !== "executing") throw new Error("Amendment has no host-recorded acceptance")
     const read = this.readContract(request.slug), state = this.readRun(request.slug)
     const next = parseContract(request.nextText, { slug: request.slug })
-    if (!next.contract || next.lock !== request.nextLock) throw new Error("Approved amendment payload is invalid")
+    // T279: every lock here is checked by either contract provider (checkLockSettled), so a run locked under the other one commits.
+    const holds = (text: string, lock: string) => checkLockSettled(text, lock).ok
+    if (!next.contract || !holds(request.nextText, request.nextLock)) throw new Error("Approved amendment payload is invalid")
     if (!state || state.runId !== request.runId || state.sessionID !== request.targetSessionID) throw new Error("Amendment target identity changed")
     if (state.lock !== request.lock && state.lock !== request.nextLock) throw new Error("Amendment run lock conflicts with a different generation")
-    if (!read || read.lock !== request.lock && read.lock !== request.nextLock) throw new Error("Amendment disk contract changed outside the reviewed generation")
+    if (!read || !holds(read.text, request.lock) && !holds(read.text, request.nextLock)) throw new Error("Amendment disk contract changed outside the reviewed generation")
     if (request.commit.state.lock !== request.nextLock || request.commit.state.runId !== state.runId) throw new Error("Invalid host write-ahead state")
     const result = state.lock === request.nextLock ? state : request.commit.state
     // T172: the commit re-read the run above and bound this exact runId/lock.
     // Carry that just-read generation so a legitimate amendment commit is
     // forward progress even when its write-ahead snapshot predates it.
     result.revision = Math.max(result.revision ?? 0, state.revision ?? 0)
-    this.writeContractSnapshot(request.slug, request.runId, request.lock, read.lock === request.lock ? read.text : this.lockedSnapshot(request.slug, request.runId, request.lock))
+    this.writeContractSnapshot(request.slug, request.runId, request.lock, holds(read.text, request.lock) ? read.text : this.lockedSnapshot(request.slug, request.runId, request.lock))
     this.writeContractSnapshot(request.slug, request.runId, request.nextLock, request.nextText)
-    if (read.lock !== request.nextLock) this.writeAtomic(this.contractPath(request.slug), request.nextText)
+    if (!holds(read.text, request.nextLock)) this.writeAtomic(this.contractPath(request.slug), request.nextText)
     if (state.lock !== request.nextLock) {
       const write = this.writeRun(result)
       if (!write.written) throw new Error(`The run row on disk is a newer generation (${write.disk.revision}) than this accepted amendment (${write.mine.revision}); the accepted generation was not written over it`)
@@ -329,7 +331,7 @@ export class Store {
     const kept = join(dir, `divergent-${discarded.lock}-${Date.now()}.yaml`)
     this.writeAtomic(kept, discarded.text)
     const current = this.readContract(slug)
-    if (!current || current.lock !== discarded.lock) throw new Error("Disk contract changed again during restore; nothing written")
+    if (!current || !checkLockSettled(current.text, discarded.lock).ok) throw new Error("Disk contract changed again during restore; nothing written")
     this.writeAtomic(this.contractPath(slug), locked)
     return kept
   }
@@ -340,7 +342,7 @@ export class Store {
     const keyed = join(this.locate(slug), "evidence", runId, `contract-${lock}.yaml`)
     const first = join(this.locate(slug), "evidence", runId, "contract.yaml")
     const text = readFileSync(existsSync(keyed) ? keyed : first, "utf8")
-    if (parseContract(text, { slug }).lock !== lock) throw new Error("Prior locked amendment snapshot is unavailable")
+    if (!checkLockSettled(text, lock).ok) throw new Error("Prior locked amendment snapshot is unavailable")
     return text
   }
 

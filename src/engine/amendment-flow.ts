@@ -280,7 +280,7 @@ export class AmendmentFlow {
     }
     await this.host.serial(() => {
       const state = this.host.runs.get(request.targetSessionID), disk = this.host.store.readContract(request.slug)
-      if (!state || isTerminal(state.status) || state.runId !== request.runId || state.lock !== request.lock || !disk || disk.lock !== request.nextLock) {
+      if (!state || isTerminal(state.status) || state.runId !== request.runId || state.lock !== request.lock || !disk || !checkLockSettled(disk.text, request.nextLock).ok) {
         this.host.amendmentReviews.update(request.id, { status: "failed", result: "Run or disk contract changed since review; nothing applied." })
         this.host.store.ledger(request.slug, { type: "divergence-recovery-failed", decisionId: request.id, reason: "review binding changed" })
         this.host.notice(request.sessionID, M.divergenceChanged())
@@ -345,7 +345,7 @@ export class AmendmentFlow {
     if (!disk || diverged || !current) return { ok: false, message: disk && diverged ? this.divergenceRefusal(state, { diskLock: disk.lock }) : "The disk contract is unavailable; nothing reverted." }
     const priorText = this.host.store.lockedText(state.slug, state.runId, last.lock)
     const prior = parseContract(priorText, { slug: state.slug })
-    if (!prior.contract || prior.lock !== last.lock) return { ok: false, message: "The prior generation snapshot is unavailable; nothing reverted." }
+    if (!prior.contract || !checkLockSettled(priorText, last.lock).ok) return { ok: false, message: "The prior generation snapshot is unavailable; nothing reverted." }
     const now = Date.now()
     const p = this.host.amendmentReviews.create({
       sessionID: state.sessionID, targetSessionID: state.sessionID, slug: state.slug, runId: state.runId, lock: state.lock, nextLock: prior.lock, nextText: priorText,
@@ -379,7 +379,7 @@ export class AmendmentFlow {
       this.host.store.ledger(request.slug, { type: "amendment-review-divergent", decisionId: request.id, lock: request.lock, diskLock: divergent.diskLock, actionExecuted: false })
       throw new Error(this.divergenceRefusal(state, divergent))
     }
-    if (!state || isTerminal(state.status) || state.runId !== request.runId || state.lock !== request.lock || !disk?.contract || disk.lock !== (request.recovery ? request.nextLock : request.lock))
+    if (!state || isTerminal(state.status) || state.runId !== request.runId || state.lock !== request.lock || !disk?.contract || !checkLockSettled(disk.text, request.recovery ? request.nextLock : request.lock).ok)
       throw new Error("The reviewed amendment target changed; old choices cannot be reused.")
     if (request.status === "expired" || reviewExpired(request)) {
       if (request.status !== "expired") {
@@ -488,7 +488,7 @@ export class AmendmentFlow {
       // A lock match is what binds the review to this generation; the disk
       // contract may still be unreadable under a tightened validator when the
       // reviewed change repairs it (D9 repair path).
-      if (!state || state.runId !== request.runId || state.lock !== request.lock || isTerminal(state.status) || !disk || disk.lock !== request.lock || !next.contract || next.lock !== request.nextLock) {
+      if (!state || state.runId !== request.runId || state.lock !== request.lock || isTerminal(state.status) || !disk || !checkLockSettled(disk.text, request.lock).ok || !next.contract || !checkLockSettled(request.nextText, request.nextLock).ok) {
         this.host.amendmentReviews.update(request.id, { status: "failed", result: "Target/run/contract changed since review; no amendment applied." })
         this.host.store.ledger(request.slug, { type: "amendment-resolution-failed", decisionId: request.id, reason: "review binding changed" })
         this.host.notice(request.sessionID, M.amendmentChanged())
