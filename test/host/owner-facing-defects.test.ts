@@ -93,6 +93,9 @@ test("T203: a start refused because another session owns the goal is an error fo
     }, 15000)
     expect(settled.status).toBe("failed")
     expect(settled.result).toMatch(refusal)
+    // T293: the receipt is persisted before its outcome notice is announced
+    // over the event stream, so wait for the announcing notice itself.
+    await until(async () => notices.find((n) => n.sessionID === b && /^Launch demo \(/.test(n.text)), 10000)
 
     // 3. Nothing says any of the three attempts succeeded.
     const events = await ledger(host)

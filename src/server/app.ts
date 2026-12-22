@@ -852,9 +852,12 @@ export class GoalApp {
     void this.rpc?.events.emit("updated", { sessionID: request.sessionID, launch: launchView(request) }).catch(() => {})
   }
 
-  private async launchDisposition(request: LaunchRequest, status: LaunchRequest["status"], result: string, type: string) {
+  /** T293: every record (receipt, ledger, and the admission's launch-resolved
+   *  when given) is persisted before the outcome is announced. */
+  private async launchDisposition(request: LaunchRequest, status: LaunchRequest["status"], result: string, type: string, resolved?: Record<string, unknown>) {
     const settled = this.launches.update(request.id, { status, result })
     this.store.ledger(request.slug, { type, decisionId: request.id, sessionID: request.sessionID, lock: request.lock, fresh: request.fresh, status, result })
+    if (resolved) this.store.ledger(request.slug, { type: "launch-resolved", decisionId: request.id, ...resolved })
     this.publishLaunch(settled)
     this.noticeM(request.sessionID, M.launchOutcome(request.slug, status, result))
     await this.transcript(request.sessionID, `◎ Launch ${request.slug} (${status}; decision ${request.id}): ${result}`)
@@ -1137,12 +1140,10 @@ export class GoalApp {
       const binding = { expectedLock: request.lock, decisionId: request.id }
       const result = request.fresh ? await this.startClean(request.sessionID, request.slug, binding) : await this.startGoal(request.sessionID, request.slug, "tool", binding)
       const ok = result.startsWith('Goal "') || result.startsWith("Started clean")
-      await this.launchDisposition(request, ok ? "succeeded" : "failed", result, ok ? "launch-succeeded" : "launch-failed")
-      this.store.ledger(request.slug, { type: "launch-resolved", decisionId: request.id, sessionID: request.sessionID, lock: request.lock, fresh: request.fresh, ok, result })
+      await this.launchDisposition(request, ok ? "succeeded" : "failed", result, ok ? "launch-succeeded" : "launch-failed", { sessionID: request.sessionID, lock: request.lock, fresh: request.fresh, ok, result })
     } catch (error) {
       const result = String(error)
-      await this.launchDisposition(request, "failed", result, "launch-failed")
-      this.store.ledger(request.slug, { type: "launch-resolved", decisionId: request.id, ok: false, result })
+      await this.launchDisposition(request, "failed", result, "launch-failed", { ok: false, result })
     }
   }
 
