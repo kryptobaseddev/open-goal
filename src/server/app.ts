@@ -1991,8 +1991,8 @@ export class GoalApp {
       setStatus(state, "needs_review", `host and verifier disagree on ${disputed.join(", ")}`)
       this.persist(state, { announce: [{ type: "disputed", criteria: disputed, turn: state.turn }] })
       this.decide(state.sessionID, state.slug, "needs_review", M.disputed(disputed), { criteria: disputed })
-      // T284: summarize() persists before its summary line; that line is this stop's last write, so nothing outlives it.
-      await this.summarize(state, contract)
+      // T284: summarize() persists the stop, then journals its summary line: that is the stop's last write. A second write here overwrote whatever landed after it.
+      if (!(await this.summarize(state, contract))) this.persist(state)
       return
     }
 
@@ -2043,18 +2043,16 @@ export class GoalApp {
     const onlyHuman = outcome.integrity.length === 0 && outcome.results.every((r) => r.pass || r.by === "human" || !this.required(contract).has(r.id))
     if (onlyHuman && outcome.needsHuman.length) {
       setStatus(state, "needs_review", `owner sign-off needed: ${outcome.needsHuman.join(", ")}`)
-      // T233/T284: the stop is on disk before its decision line, and summarize()'s summary line follows its last write.
-      this.persist(state)
       this.decide(state.sessionID, state.slug, "needs_review", M.needsSignOff(outcome.needsHuman), { criteria: outcome.needsHuman })
-      await this.summarize(state, contract)
+      // T284: as above, summarize()'s write is the stop's last; only a failed summary leaves the write to this line.
+      if (!(await this.summarize(state, contract))) this.persist(state)
       return
     }
     const stuck = Object.entries(state.criteria).filter(([, s]) => s.rejections >= contract.verification.max_rejections).map(([id]) => id)
     if (stuck.length) {
       setStatus(state, "needs_review", `${stuck.join(", ")} rejected ${contract.verification.max_rejections} times`)
-      this.persist(state)
       this.decide(state.sessionID, state.slug, "needs_review", M.needsReview(state.reason ?? "repeated rejections", stuck), { criteria: stuck })
-      await this.summarize(state, contract)
+      if (!(await this.summarize(state, contract))) this.persist(state)
       return
     }
     // T197: integrity failed only on protected paths changed in committed

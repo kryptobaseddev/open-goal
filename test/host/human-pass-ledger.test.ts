@@ -42,6 +42,8 @@ async function withGoal(fn: (ctx: Context) => Promise<void>) {
     await command("start demo")
     const review = await waitStatus(host, ["needs_review"], 30000)
     expect(review.criteria.C1.status).not.toBe("pass")
+    // T284: the stop's summary line follows its last run.json write; a file edited before it is overwritten.
+    await waitLedger(host, "demo", (events) => events.some((e) => e.type === "summary" && e.status === "needs_review"))
     await fn({ host, file: join(host.project, ".opencode", "goals", "demo", "run.json"), command })
   } finally {
     await host.stop()
