@@ -56,7 +56,9 @@ test("an unanswered launch decision survives reload and its fresh-session mode r
     // awaited under the reload helper's ceiling, after the new engine recovered.
     const restored: any = await reloadRecovered(host, async () => {
       const forms: any[] = await (host.client.session.form as any).list({ sessionID: original })
-      return forms.find((f) => JSON.stringify(f).includes(request.id))
+      // T254: the pre-reload form names the same request until the core
+      // cancels it; answering that one starts nothing (seen in the 30x loop).
+      return forms.find((f) => f.id !== form.id && JSON.stringify(f).includes(request.id))
     }).catch(async (error) => {
       const data = JSON.parse(await host.readProject(".opencode/goals/.owner-launches.json"))
       console.error("LAUNCH-RECOVERY-DIAG", JSON.stringify(Object.values(data.requests).map((p: any) => ({ id: p.id, status: p.status, formID: p.formID, fieldKey: p.fieldKey, result: p.result }))))

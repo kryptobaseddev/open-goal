@@ -119,7 +119,8 @@ test("pending amendment survives reload with the same diff and target; unrelated
     // T234/T236: the re-presented form is awaited under the reload helper's ceiling.
     const restored: any = await reloadRecovered(host, async () => {
       const forms: any[] = await (host.client.session.form as any).list({ sessionID })
-      return forms.find((f) => JSON.stringify(f).includes(proposal.id))
+      // T254: never the pre-reload form, which names the same proposal.
+      return forms.find((f) => f.id !== form.id && JSON.stringify(f).includes(proposal.id))
     })
     expect(JSON.stringify(restored)).toContain(proposal.nextLock)
     expect(JSON.stringify(restored)).toContain("changed [C1]")

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { goalHost, ledger, newSession, reloadRecovered, run, script, waitStatus, PLUGIN } from "./goal.helpers"
+import { goalHost, newSession, reloadRecovered, run, script, waitLedger, waitStatus, PLUGIN } from "./goal.helpers"
 import type { ChatRequest, Reply } from "./harness"
 
 // T179 — strict mode asks the verifier to confirm criteria the host already
@@ -84,7 +84,8 @@ test("a host pass the verifier denies is a disputed criterion that stops the run
     expect(verdict).not.toContain("C1 FAILED")
     // the verifier's own criterion still proved on its merits
     expect(stopped.criteria.C3).toMatchObject({ status: "pass", by: "verifier" })
-    expect((await ledger(host)).some((e) => e.type === "disputed" && (e.criteria as string[] | undefined)?.includes("C1"))).toBe(true)
+    // T254: "disputed" is announced after the run.json write waitStatus saw.
+    await waitLedger(host, "demo", (events) => events.some((e) => e.type === "disputed" && (e.criteria as string[] | undefined)?.includes("C1")))
 
     // 3. the dispute SURVIVES a reload (a run.json field, not process memory)
     // T254: the old engine answers plugin.list too; read from the new one.
