@@ -47,7 +47,9 @@ if (unavailable?.reason === "not-installed" && !process.env.CI) {
       expect(core?.name).toStartWith("cleocode-core@")
       // T252: without a source checkout the installed core is the exact pin.
       if (!coreDir) expect(core?.name).toBe(`cleocode-core@${pinned}`)
-      expect(tracked.length).toBeGreaterThanOrEqual(31)
+      expect(tracked.length).toBeGreaterThanOrEqual(32)
+      // T257: the corpus covers autonomy.delegate (core parses and renders it since 2026.12.18).
+      expect(tracked).toContain("test/fixtures/delegate.goal.yaml")
       // The fixture corpus ships only in a cleocode source checkout.
       if (coreDir) expect(corpus.length).toBeGreaterThan(tracked.length)
     })

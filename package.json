@@ -26,7 +26,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.4",
-    "@cleocode/core": "2026.12.15",
+    "@cleocode/core": "2026.12.18",
     "@opencode/client": "2.0.22",
     "@opencode/plugin": "2.0.22",
     "@opencode/theme": "2.0.22",

@@ -6936,7 +6936,7 @@ var package_default = {
   },
   devDependencies: {
     "@biomejs/biome": "^2.6.4",
-    "@cleocode/core": "2026.12.15",
+    "@cleocode/core": "2026.12.18",
     "@opencode/client": "2.0.22",
     "@opencode/plugin": "2.0.22",
     "@opencode/theme": "2.0.22",
@@ -8662,32 +8662,6 @@ function loadError(error) {
   const name = error instanceof Error ? error.name : typeof error;
   return { reason: "load-error", code: typeof code === "string" ? summarize(code, 40) : summarize(name, 40), summary: summarize(message(error)) };
 }
-function withDelegate(result, text, options) {
-  if (!result.contract || result.contract.autonomy.delegate !== undefined)
-    return result;
-  const bundled = parseContract(text, options);
-  const errors = bundled.issues.filter((i) => i.path === "autonomy.delegate" && i.level === "error");
-  if (errors.length)
-    return { ...result, contract: undefined, issues: [...result.issues, ...errors] };
-  const delegate = bundled.contract?.autonomy.delegate;
-  return delegate === undefined ? result : { ...result, contract: { ...result.contract, autonomy: { ...result.contract.autonomy, delegate } } };
-}
-function withDelegateLine(block, contract) {
-  const line = delegateLine(contract);
-  const lines = block.split(`
-`);
-  if (!line || lines.includes(line))
-    return block;
-  let at = lines.findIndex((l) => l.startsWith("Contract file: "));
-  if (at < 0)
-    at = lines.indexOf("</goal_contract>");
-  if (at < 0)
-    return `${block}
-${line}`;
-  lines.splice(at, 0, line);
-  return lines.join(`
-`);
-}
 function coreProvider(mod, version) {
   if (coreMismatch(mod))
     return;
@@ -8695,10 +8669,10 @@ function coreProvider(mod, version) {
   return {
     name: `cleocode-core@${version ?? "unknown"}`,
     impl: {
-      parseContract: (text, options = {}) => withDelegate(impl.parseContract(text, { ...options, projectRoot: options.projectRoot ?? process.cwd() }), text, options),
+      parseContract: (text, options = {}) => impl.parseContract(text, { ...options, projectRoot: options.projectRoot ?? process.cwd() }),
       lockOf: (text) => impl.lockOf(text),
       formatIssues: (issues) => impl.formatIssues(issues),
-      renderSystemBlock: (contract, lock, goalsRel) => withDelegateLine(impl.renderSystemBlock(contract, lock, goalsRel), contract)
+      renderSystemBlock: (contract, lock, goalsRel) => impl.renderSystemBlock(contract, lock, goalsRel)
     }
   };
 }
