@@ -8,7 +8,7 @@ import { initialRun, type RunState } from "../../src/engine/state"
 import { tick, type TickStore } from "../../src/engine/tick"
 
 // C3 — the Stop-dispatched tick records the harness CLEO declares in
-// `CLEO_HOOK_PROVIDER`: claude-code -> claude, codex -> codex, anything else
+// `CLEO_HOOK_PROVIDER`: claude-code -> claude, codex -> codex, kimi -> kimi, anything else
 // (including absent) -> unknown. It never guesses from the transcript and never
 // invents a version or a capability set the dispatcher did not supply.
 
@@ -64,6 +64,20 @@ describe("the dispatcher names the harness (C3)", () => {
     expect(harnessEvent(h.events)).toMatchObject({ name: "codex", source: "tick" })
   })
 
+  test("CLEO_HOOK_PROVIDER=kimi records harness kimi and refuses the continuation (T251, T211)", async () => {
+    const h = storeOf(run())
+    const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "kimi" } })
+    expect(result.harness).toBe("kimi")
+    expect(h.runs.get(SLUG)!.harness).toEqual({ name: "kimi", version: null, capabilities: ["transcript"], continuationLimit: 1 })
+    expect(harnessEvent(h.events)).toMatchObject({ name: "kimi", source: "tick" })
+    expect(result.log.join(" ")).toContain("recorded harness kimi")
+    // T211: held, never a Stop block, and refused by name.
+    expect(result.stdout).toBe(JSON.stringify({ final: false }))
+    expect(result.refusal).toEqual({ harness: "kimi", goal: SLUG, limit: 1, remedy: "Run the goal on a harness that can continue it, or drive it with CLEO-issued prompts." })
+    expect(h.events.filter((e) => e.type === "continuation-unsupported")).toHaveLength(1)
+    expect(h.runs.get(SLUG)!.status).toBe("running")
+  })
+
   test("no signal records unknown, and a transcript that says otherwise is not believed", async () => {
     const h = storeOf(run())
     // A Stop payload is harness-written data. It cannot rename the harness.
@@ -82,6 +96,7 @@ describe("the dispatcher names the harness (C3)", () => {
     // the mapping itself, stated once
     expect(harnessFromHookProvider("claude-code")).toBe("claude")
     expect(harnessFromHookProvider("codex")).toBe("codex")
+    expect(harnessFromHookProvider("kimi")).toBe("kimi")
     expect(harnessFromHookProvider(undefined)).toBe("unknown")
     expect(harnessFromHookProvider("")).toBe("unknown")
     expect(harnessFromHookProvider("claude")).toBe("unknown")

@@ -113,7 +113,7 @@ drift apart silently.
 | **Claude** (`CLEO_HOOK_PROVIDER=claude-code`) | — | ✅ | — | — | — | — | — | — | ✅ | — |
 | **Codex** (`CLEO_HOOK_PROVIDER=codex`) | — | ✅ | — | — | — | — | — | — | ✅ | — |
 | **Hermes** | — | ✅ | — | — | — | — | — | — | ✅ | — |
-| **Kimi** (T211: no continuation) | — | — | — | — | — | — | — | — | ✅ | — |
+| **Kimi** (`CLEO_HOOK_PROVIDER=kimi`; T211: no continuation) | — | — | — | — | — | — | — | — | ✅ | — |
 | **unknown** (no signal / any other value) | — | ✅ | — | — | — | — | — | — | ✅ | — |
 
 Notes that keep the table honest:
@@ -156,6 +156,8 @@ export function harnessFromHookProvider(value: string | undefined): DispatchedHa
       return "claude"
     case "codex":
       return "codex"
+    case "kimi":
+      return "kimi"
     default:
       return "unknown"
   }
@@ -278,9 +280,10 @@ OpenCode's behaviour:
 
 1. **Declare the name.** `HarnessName` in `src/engine/harness.ts` is the union the
    run can record. Add a name only when something can actually declare it — a
-   dispatcher value (as `CLEO_HOOK_PROVIDER` does for `claude-code`) or a new
-   entry path. Hermes and Kimi are named for the matrix but have no dispatcher
-   value, so a tick under them records `unknown` instead of guessing.
+   dispatcher value (as `CLEO_HOOK_PROVIDER` does for `claude-code`, `codex`
+   and, since CLEO T15415, `kimi`) or a new entry path. Hermes is named for the
+   matrix but has no dispatcher value, so a tick under it records `unknown`
+   instead of guessing.
 2. **Declare the capabilities.** Build the adapter from `tickAdapterFor(...)` (or
    a new in-process shape) with a `HarnessCapabilities` object whose `true` keys
    each have a surface behind them. `test/unit/harness-adapter.test.ts` fails a

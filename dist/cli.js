@@ -9592,6 +9592,8 @@ function harnessFromHookProvider(value) {
       return "claude";
     case "codex":
       return "codex";
+    case "kimi":
+      return "kimi";
     default:
       return "unknown";
   }
