@@ -74,6 +74,10 @@ export function provenanceSplit(criteria: SummaryCriterion[]): string | undefine
   return parts.length ? parts.map(([k, n]) => `${k} ${n}`).join(" · ") : undefined
 }
 
+/** Statuses at which the loop has stopped. Not engine/state TERMINAL: a goal
+ *  stopped at needs_review or at a limit can still resume. */
+const LOOP_STOPPED = new Set(["complete", "failed", "aborted", "needs_review", "budget_limited", "backstop_limited"])
+
 /** The screen-fit digest: what a human needs in 3–5 seconds, then the three
  *  things they act on. Hard-capped at 14 lines so it never overflows a
  *  dialog — the full report (criteria, non-goals, findings) stays in `text`. */
@@ -81,8 +85,7 @@ export function buildDigest(s: Omit<PostGoalSummary, "digest" | "text">): string
   const lines: string[] = []
   const icon = s.status === "complete" ? "✓" : s.status === "failed" ? "✗" : s.status === "budget_limited" ? "⊘" : s.status === "backstop_limited" ? "⏱" : "⚑"
   const proven = s.criteria.filter((c) => c.status === "pass").length
-  const terminal = new Set(["complete", "failed", "aborted", "needs_review", "budget_limited", "backstop_limited"])
-  const stopped = terminal.has(s.status) ? "loop stopped" : "loop running"
+  const stopped = LOOP_STOPPED.has(s.status) ? "loop stopped" : "loop running"
   lines.push(`${icon} ${s.status.replace(/_/g, " ")} · ${proven}/${s.criteria.length} proven · ${s.turns} turn${s.turns === 1 ? "" : "s"} · ${stopped}`)
   lines.push(s.completed)
   if (s.tasks.length) lines.push(`TASKS  ${s.tasks.slice(0, 2).join(" · ")}${s.tasks.length > 2 ? ` · +${s.tasks.length - 2}` : ""}`)

@@ -11,6 +11,7 @@ import { acsByGateFromProves, junitToVitestJson, runBridge, sha256Hex, type Brid
 import { readRollup, type CleoRollup } from "../engine/cleo-rollup"
 import type { RunState } from "../engine/state"
 import { runShell } from "../util/shell"
+import { why } from "../util/why"
 
 /** Spawn the cleo CLI with a hard timeout; all failures resolve safely. */
 export const defaultRunner: Runner = (command, args, timeoutMs = 2500) =>
@@ -43,7 +44,7 @@ export const cleoRun: CleoRun = async (argv) => {
     const { stdout, exit } = await defaultRunner("cleo", argv, 120_000)
     return { stdout, exit }
   } catch (error) {
-    return { stdout: `the cleo CLI could not be run (${error instanceof Error ? error.message : String(error)}); ${CLEO_INSTALL_COMMAND} installs it`, exit: 127 }
+    return { stdout: `the cleo CLI could not be run (${why(error)}); ${CLEO_INSTALL_COMMAND} installs it`, exit: 127 }
   }
 }
 

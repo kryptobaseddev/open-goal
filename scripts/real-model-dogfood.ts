@@ -35,7 +35,7 @@ import {
   type ReleaseIdentity,
   type Selections,
   type ServingIdentity,
-} from "../src/engine/dogfood-record"
+} from "./dogfood-record"
 
 const argv = process.argv.slice(2)
 if (!argv.includes("--assert")) throw Error("Use --assert")

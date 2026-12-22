@@ -5,6 +5,7 @@
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, writeSync } from "node:fs"
 import { homedir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
+import { why } from "../util/why"
 
 export const INSTALL_SCHEMA_VERSION = 1
 export const PACKAGE_NAME = "@cleocode/goal"
@@ -82,7 +83,7 @@ function readPlugins(path: string): { config: Record<string, unknown>; plugins: 
   try {
     config = JSON.parse(readFileSync(path, "utf8"))
   } catch (error) {
-    throw new InstallError(`${path} is not valid JSON (${error instanceof Error ? error.message : String(error)}); left untouched`)
+    throw new InstallError(`${path} is not valid JSON (${why(error)}); left untouched`)
   }
   if (!config || typeof config !== "object" || Array.isArray(config)) throw new InstallError(`${path} is not a JSON object; left untouched`)
   const record = config as Record<string, unknown>

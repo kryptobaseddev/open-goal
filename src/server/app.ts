@@ -35,7 +35,7 @@ import { goalHelp } from "./help"
 import { buildGoalView, listText, statusText, targetOf, timelineOf } from "./view"
 import { adopt, mirrorDisk, runOf, stateFor, type RunReads } from "../engine/run-reads"
 import { divergenceOf, divergenceRefusal, loadContract, lockedContract, startProviderOf, type ContractCache, type LoadedContract } from "../engine/locked-contract"
-import { recoverRunState, recoverRuns, type RecoveryHost } from "../engine/run-recovery"
+import { recoverRuns, type RecoveryHost } from "../engine/run-recovery"
 import { staleDecision } from "../engine/stale-decisions"
 import { cleoFacts, cleoHealth, cleoHealthReport, cleoLinkEvent, CLEO_INIT_COMMAND, CLEO_INSTALL_COMMAND } from "../engine/cleo-link"
 import { bridgeReport, suggestLinkedTasks } from "../engine/cleo-bridge"
@@ -303,7 +303,7 @@ export class GoalApp {
     // half-registered one is impossible (see the rollback below).
     // T239: pick the contract runtime (core peer or bundled) before any read.
     await loadContractProvider()
-    this.recoverAmendmentCommits()
+    this.amendmentFlow.recoverAmendmentCommits()
     this.recover()
     const mark = this.registrations.length
     try {
@@ -483,9 +483,6 @@ export class GoalApp {
     return lines.join("\n")
   }
 
-  /** T108: prove or repair a goal's run.json at startup (src/engine/run-recovery.ts). */
-  private recoverRunState(slug: string): { state?: RunState; intact: boolean } { return recoverRunState(this.recoveryHost(), slug) }
-
   /** Serialize state mutations so concurrent events cannot interleave writes. */
   private serial<T>(fn: () => Promise<T> | T): Promise<T> {
     const next = this.queue.then(fn, fn)
@@ -503,14 +500,8 @@ export class GoalApp {
   /** The contract this run is locked to (src/engine/locked-contract.ts). */
   private contractOf(state: RunState): Contract | undefined { return lockedContract(this.store, this.loaded, state) }
 
-  /** The run's live target in the shape goal_manage accepts. */
-  private targetOf(state: RunState): GoalTarget { return targetOf(state) }
-
   /** T106: the disk contract differing from its locked generation (src/engine/locked-contract.ts). */
   private divergenceOf(state: RunState): { diskLock: string; diskText: string } | undefined { return divergenceOf(this.store, state) }
-
-  /** T106: the divergence refusal text (src/engine/locked-contract.ts). */
-  private divergenceRefusal(state: RunState, disk: { diskLock: string }): string { return divergenceRefusal(state, disk) }
 
   /** T233: `announce` names the ledger events of this transition; they are
    * appended only after run.json holds it, never after a refused write
@@ -891,8 +882,6 @@ export class GoalApp {
 
   private interview(args: Parameters<typeof interviewPlan>[1]) { return interviewPlan(this.interviewDeps, args) }
 
-  private triageRefusal(assessment: TriageAssessment): string { return triageRefusal(assessment) }
-
   /** Preparation is not execution or consent. The complete target/hash/mode
    * is persisted before asking so a lost model/tool result cannot lose the
    * owner's choice, and the model never needs to call start afterwards. */
@@ -908,7 +897,7 @@ export class GoalApp {
     // is staged. A duplicate is refused here, naming the existing target.
     const assessment = this.kickoffTriage(slug, contract)
     this.store.ledger(slug, { type: "kickoff-triage", surface: "prepare_launch", decision: assessment.decision, mode: decideInterviewMode({ triage: assessment }).mode, sessionID, ...(assessment.targets.length ? { targets: assessment.targets } : {}) })
-    if (assessment.decision !== "new") throw new Error(this.triageRefusal(assessment))
+    if (assessment.decision !== "new") throw new Error(triageRefusal(assessment))
     const question = [
       `Review and launch: ${contract.title}`,
       `Goal: ${slug}. Contract SHA256: ${lock}.`,
@@ -1006,7 +995,7 @@ export class GoalApp {
 
   private async recoverOwnerReviews() {
     await this.recoverLaunchReviews()
-    await this.recoverAmendmentReviews()
+    await this.amendmentFlow.recoverAmendmentReviews()
     await this.recoverDecisions()
   }
 
@@ -1257,7 +1246,7 @@ export class GoalApp {
     const amendment = decisionId ? this.amendmentReviews.get(decisionId) : this.amendmentReviews.all(sessionID).filter((p) => ["pending", "interrupted", "expired"].includes(p.status)).sort((a, b) => b.createdAt - a.createdAt)[0]
     const launch = decisionId ? this.launches.get(decisionId) : this.launches.all(sessionID).filter((p) => ["pending", "interrupted", "expired"].includes(p.status)).sort((a, b) => b.createdAt - a.createdAt)[0]
     const decision = decisionId ? this.decisions.get(decisionId) : this.decisions.all(sessionID).filter((p) => ["pending", "interrupted", "expired"].includes(p.status)).sort((a, b) => b.createdAt - a.createdAt)[0]
-    if (amendment && (decisionId || amendment.createdAt >= Math.max(launch?.createdAt ?? 0, decision?.createdAt ?? 0))) return this.reviewAmendment(sessionID, amendment)
+    if (amendment && (decisionId || amendment.createdAt >= Math.max(launch?.createdAt ?? 0, decision?.createdAt ?? 0))) return this.amendmentFlow.reviewAmendment(sessionID, amendment)
     if (launch && (decisionId || !decision || launch.createdAt >= decision.createdAt)) return this.reviewLaunch(sessionID, launch)
     const request = decisionId ? this.decisions.get(decisionId) : this.decisions.all(sessionID).filter((p) => ["pending", "interrupted", "expired"].includes(p.status)).sort((a, b) => b.createdAt - a.createdAt)[0]
     if (!request || request.sessionID !== sessionID) throw new Error("No pending engine decision in this session; inspect the selected goal's status.")
@@ -1305,24 +1294,6 @@ export class GoalApp {
   }
 
   // ───────────────────────────── amendments and divergence (src/engine/amendment-flow.ts)
-
-  private proposeAmendment(sessionID: string, input: { slug: string; expectedLock: string; yaml: string; rationale: string }) { return this.amendmentFlow.proposeAmendment(sessionID, input) }
-
-  private recoverDivergence(sessionID: string, input: { slug: string; expectedLock: string }) { return this.amendmentFlow.recoverDivergence(sessionID, input) }
-
-  private revertPolicyChange(state: RunState): { ok: boolean; message: string } { return this.amendmentFlow.revertPolicyChange(state) }
-
-  private reviewAmendment(sessionID: string, request: AmendmentRequest) { return this.amendmentFlow.reviewAmendment(sessionID, request) }
-
-  private resolveAmendmentChat(sessionID: string, input: { decisionId: string; action: "accept" | "reject" | "comment"; continueGoal?: boolean }) { return this.amendmentFlow.resolveAmendmentChat(sessionID, input) }
-
-  private resolveAmendment(request: AmendmentRequest, answer: Record<string, unknown>) { return this.amendmentFlow.resolveAmendment(request, answer) }
-
-  private recoverAmendmentCommits() { this.amendmentFlow.recoverAmendmentCommits() }
-
-  private invalidateOldDecision(state: RunState, reason?: string) { this.amendmentFlow.invalidateOldDecision(state, reason) }
-
-  private recoverAmendmentReviews() { return this.amendmentFlow.recoverAmendmentReviews() }
 
   private async presentAmendment(request: AmendmentRequest) {
     const nativeForm = this.nativeFormApi()
@@ -1431,7 +1402,7 @@ export class GoalApp {
     if (options.handoff?.fromSessionID && options.handoff.fromSessionID !== sessionID) state.parentSessionID = options.handoff.fromSessionID
     // v0.8.0 D1: a fresh launch carries a handoff built from what the host
     // already knows, so the new session does not have to rediscover it.
-    if (options.handoff) this.writeHandoff(state, contract, options.handoff, exec, rehearsal)
+    if (options.handoff) this.workstreams.writeHandoff(state, contract, options.handoff, exec, rehearsal)
     // T027 / v0.5.0: record the CLEO linkage and health (CLI-only). A project
     // with no CLEO CLI records nothing and behaves EXACTLY as before; a project
     // with the CLI gets an honest state, and nothing is ever installed here.
@@ -1498,7 +1469,7 @@ export class GoalApp {
     this.loaded.set(state.slug, { contract: next, lock: nextLock, text: read.text })
     this.persist(state, { announce: [{ type: "amended", turn: state.turn, generation, oldLock, newLock: nextLock, summary }] })
     this.emitUpdate(state)
-    this.invalidateOldDecision(state)
+    this.amendmentFlow.invalidateOldDecision(state)
     this.noticeM(state.sessionID, M.amended(generation, summary))
     await this.transcript(state.sessionID, `◎ owner amended the contract (generation ${generation}): ${summary}. Changed criteria reset to unknown and re-verify on the next claim; re-read the contract before acting.`)
     return `Amended ${state.slug} (generation ${generation}): ${summary}. Changed criteria reset to unknown and re-verify on the next claim.`
@@ -1526,13 +1497,6 @@ export class GoalApp {
   }
 
   // ───────────────────────────── continuation (v0.8.0 C4/C5)
-
-  /** Workstreams, peer polling, continue-work and the launch handoff
-   *  (src/engine/workstreams-flow.ts). */
-  private liveSuccessor(state: RunState): GoalSummary | undefined { return this.workstreams.liveSuccessor(state) }
-  private dispatchWorkstreams(state: RunState, contract: Contract) { return this.workstreams.dispatchWorkstreams(state, contract) }
-  private continueWork(state: RunState, contract: Contract): Promise<boolean> { return this.workstreams.continueWork(state, contract) }
-  private writeHandoff(state: RunState, contract: Contract, handoff: Handoff, exec: string, rehearsal: Array<{ id: string; pass: boolean }>) { this.workstreams.writeHandoff(state, contract, handoff, exec, rehearsal) }
 
   private async admit(state: RunState, kind: PendingKind) {
     if (this.disposed || !isActive(state.status)) return
@@ -1567,7 +1531,7 @@ export class GoalApp {
     state.compacted = false
     this.persist(state, { announce: [{ type: "admit", kind, turn: state.turn, messageID: state.pending.messageID }] })
     // T169: dispatch declared workstreams once, before the turn starts.
-    void this.dispatchWorkstreams(state, contract).catch((error) =>
+    void this.workstreams.dispatchWorkstreams(state, contract).catch((error) =>
       this.store.ledger(state.slug, { type: "workstream-dispatch-error", error: String(error).slice(0, 300) }),
     )
     try {
@@ -1719,7 +1683,7 @@ export class GoalApp {
         }
         const amendment = this.amendmentReviews.byForm(data.sessionID, data.id)
         if (amendment) {
-          await this.resolveAmendment(amendment, data.answer ?? {})
+          await this.amendmentFlow.resolveAmendment(amendment, data.answer ?? {})
           this.flushDeferred(data.sessionID)
           return
         }
@@ -2015,14 +1979,14 @@ export class GoalApp {
       // v0.8.0 C4/C5: look for the next work BEFORE the completion is reported.
       // A started CLEO item means no owner question; otherwise the announcement
       // policy runs and the existing completion decision stands.
-      const continued = await this.continueWork(state, contract)
+      const continued = await this.workstreams.continueWork(state, contract)
       const summary = await this.summarize(state, contract, continued)
       // D5: a completion must never offer a stale "Start the next goal". When
       // auto-continuation started a successor, continueWork already reported it;
       // otherwise this is a notification that names a successor already live or
       // says honestly that nothing was started. No completion decision is made.
       if (!continued) {
-        const successor = this.liveSuccessor(state)
+        const successor = this.workstreams.liveSuccessor(state)
         const caveats = summary ? summary.caveats.length + summary.scopeAudit.length : 0
         this.noticeM(state.sessionID, M.completeFallback(contract.title, caveats, successor?.slug))
         if (successor) {
@@ -2684,8 +2648,8 @@ export class GoalApp {
       admit: (state, kind) => this.admit(state, kind),
       verify: (state, contract, source) => this.verify(state, contract, source),
       amendGoal: (state, confirmed) => this.amendGoal(state, confirmed),
-      revertPolicyChange: (state) => this.revertPolicyChange(state),
-      reviewAmendment: (sessionID, request) => this.reviewAmendment(sessionID, request),
+      revertPolicyChange: (state) => this.amendmentFlow.revertPolicyChange(state),
+      reviewAmendment: (sessionID, request) => this.amendmentFlow.reviewAmendment(sessionID, request),
       startAmendmentInterview: (sessionID, slug) => this.goalIntent(sessionID, `amend the check for goal ${slug}; interview me about the change, then stage a validated diff with goal_propose_amendment. Do not edit the live contract or infer acceptance.`),
       ownerWord: (state, criterion, action) => this.rememberOwnerWord(state, criterion, action),
     }
@@ -2754,7 +2718,7 @@ export class GoalApp {
         if (this.amendmentReviews.all().some((p) => p.slug === target.slug && ["pending", "interrupted", "executing"].includes(p.status))) return { ok: false, message: "Resolve the selected goal's staged amendment before moving its owning session." }
         if (isActive(target.status)) return { ok: false, message: `"${slug}" is ${target.status} mid-turn; wait for the turn to end (or pause it from the goal's session), then attach.` }
         const from = target.sessionID
-        this.invalidateOldDecision(target, "goal ownership attached into a different session")
+        this.amendmentFlow.invalidateOldDecision(target, "goal ownership attached into a different session")
         this.runs.delete(from)
         const timer = this.timers.get(from)
         if (timer) {
@@ -3286,7 +3250,7 @@ export class GoalApp {
         return { ok: true, pending: true, decisionId: existing.id, plan,
           message: "The exact migration review is already pending in the Composer; no second review or move was created." }
       }
-      this.decide(sessionID, state.slug, "owner-operation", M.storeMigration(plan, digest), { targetKey: this.targetOf(state).key, migrationDigest: digest })
+      this.decide(sessionID, state.slug, "owner-operation", M.storeMigration(plan, digest), { targetKey: targetOf(state).key, migrationDigest: digest })
       const decisionId = this.pendingDecisions.get(sessionID)?.id
       return { ok: true, pending: true, decisionId, plan,
         message: `Native migration review offered: ${plan.totals.migratable} goal folder(s) from ${plan.source.goals}/ into ${plan.target.goals}/. Nothing moved until the owner answers.` }
@@ -3314,7 +3278,7 @@ export class GoalApp {
         const liveGoal = [...this.runs.values()].find((s) => s.slug === selected.slug && !isTerminal(s.status))
         const divergent = liveGoal && this.divergenceOf(liveGoal)
         if (liveGoal && divergent)
-          return { ok: false, actionExecuted: false, target: this.targetOf(liveGoal), message: `${this.divergenceRefusal(liveGoal, divergent)} No ${action} was executed.` }
+          return { ok: false, actionExecuted: false, target: targetOf(liveGoal), message: `${divergenceRefusal(liveGoal, divergent)} No ${action} was executed.` }
         // T163/D9 repair: the locked bytes themselves may fail the CURRENT
         // validator even though the disk was never edited (a generation locked
         // by an older, laxer parser). That is not a read-only draft and not a
@@ -3322,7 +3286,7 @@ export class GoalApp {
         if (liveGoal) {
           const disk = this.store.readContract(liveGoal.slug)
           if (disk && disk.lock === liveGoal.lock && !disk.contract)
-            return { ok: false, actionExecuted: false, target: this.targetOf(liveGoal),
+            return { ok: false, actionExecuted: false, target: targetOf(liveGoal),
               message: `The locked contract of "${liveGoal.slug}" is invalid under this plugin version, so no ${action} can run:\n${formatIssues(disk.issues)}\nThe disk bytes ARE the locked generation (SHA256 ${liveGoal.lock.slice(0, 12)}…), so there is nothing to recover. Fix only the named key(s) and stage a validated replacement with goal_propose_amendment {"slug":"${liveGoal.slug}","expectedLock":"${liveGoal.lock}","yaml":"<full corrected goal.yaml>"}; the owner reviews and accepts it, which re-locks the run. No hand-edit and no ${action} was executed.` }
         }
         return { ok: false, message: "This selected goal is read-only (draft, archived or invalid); review/launch a valid draft instead." }
@@ -3353,8 +3317,8 @@ export class GoalApp {
         // the impossible amendment review (or a resume choice) first wastes
         // the round. The staged review stays pending and revives after recovery.
         const divergent = this.divergenceOf(state)
-        if (divergent) return { ok: false, actionExecuted: false, target: this.targetOf(state),
-          message: `${this.divergenceRefusal(state, divergent)} No ${action} question or amendment review was offered.` }
+        if (divergent) return { ok: false, actionExecuted: false, target: targetOf(state),
+          message: `${divergenceRefusal(state, divergent)} No ${action} question or amendment review was offered.` }
         const amendment = this.amendmentReviews.all().find((p) => p.slug === state.slug && ["pending", "interrupted", "executing"].includes(p.status))
         if (amendment) {
           // An owned review never actually presented can offer restoration,
@@ -3641,9 +3605,9 @@ export class GoalApp {
       tool("review", "Re-present this session's pending engine decision in a native owner form after dismissal/commentary. Optional decisionId selects the exact review; this never approves, resumes or executes an operation. Expired reviews need a new review; changed target generations are refused.", { properties: { decisionId: { type: "string", minLength: 1, maxLength: 256 } } }, async (args, context) => this.reviewDecision(context.sessionID, args.decisionId ? String(args.decisionId) : undefined)),
       tool("resolve_amendment", "Resolve an exact staged amendment from the actual owner's latest Composer chat. The host fetches that user message and binds it once; tool-supplied text, quoted/conditional/stale/replayed consent cannot authorize anything. No sidebar/manual command or fabricated form reply. The host honors explicit owner continuation (resume/continue/get it done) after accepting this reviewed next lock even if the optional hint is omitted or false. A true continueGoal hint still requires that same actual owner directive; it never approves criteria.", {
         properties: { decisionId: { type: "string", minLength: 1, maxLength: 256 }, action: { type: "string", enum: ["accept", "reject", "comment"] }, continueGoal: { type: "boolean" } }, required: ["decisionId", "action"],
-      }, async (args, context) => this.resolveAmendmentChat(context.sessionID, { decisionId: String(args.decisionId), action: args.action, continueGoal: args.continueGoal === true })),
-      tool("propose_amendment", "Stage a validated replacement YAML contract as a reviewed diff for a selected live goal. Does NOT edit goal.yaml or grant consent. Exact owner accept/reject/comment is required; changed statements/checks reset proof and the goal remains stopped. Never call an owner accept operation yourself.", { properties: { slug: { type: "string", pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$", maxLength: 64 }, expectedLock: { type: "string", pattern: "^[a-f0-9]{64}$" }, yaml: { type: "string", minLength: 1, maxLength: 200000 }, rationale: { type: "string", minLength: 1, maxLength: 2000 } }, required: ["slug", "expectedLock", "yaml", "rationale"] }, async (args, context) => this.proposeAmendment(context.sessionID, { slug: String(args.slug), expectedLock: String(args.expectedLock), yaml: String(args.yaml), rationale: String(args.rationale) })),
-      tool("recover_divergence", "When a live goal's disk goal.yaml differs from its locked contract (an edit made outside the engine), offer the owner a native review of the exact difference and last-writer provenance: Adopt disk version, Restore locked version or Leave unchanged. Callable from any live session of this project. No earlier proposal or approval counts. Inside an owner-set autonomy policy that includes recover, an in-policy difference is adopted directly, journalled and owner-revertible. Never edit goal.yaml yourself.", { properties: { slug: { type: "string", pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$", maxLength: 64 }, expectedLock: { type: "string", pattern: "^[a-f0-9]{64}$" } }, required: ["slug", "expectedLock"] }, async (args, context) => this.recoverDivergence(context.sessionID, { slug: String(args.slug), expectedLock: String(args.expectedLock) })),
+      }, async (args, context) => this.amendmentFlow.resolveAmendmentChat(context.sessionID, { decisionId: String(args.decisionId), action: args.action, continueGoal: args.continueGoal === true })),
+      tool("propose_amendment", "Stage a validated replacement YAML contract as a reviewed diff for a selected live goal. Does NOT edit goal.yaml or grant consent. Exact owner accept/reject/comment is required; changed statements/checks reset proof and the goal remains stopped. Never call an owner accept operation yourself.", { properties: { slug: { type: "string", pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$", maxLength: 64 }, expectedLock: { type: "string", pattern: "^[a-f0-9]{64}$" }, yaml: { type: "string", minLength: 1, maxLength: 200000 }, rationale: { type: "string", minLength: 1, maxLength: 2000 } }, required: ["slug", "expectedLock", "yaml", "rationale"] }, async (args, context) => this.amendmentFlow.proposeAmendment(context.sessionID, { slug: String(args.slug), expectedLock: String(args.expectedLock), yaml: String(args.yaml), rationale: String(args.rationale) })),
+      tool("recover_divergence", "When a live goal's disk goal.yaml differs from its locked contract (an edit made outside the engine), offer the owner a native review of the exact difference and last-writer provenance: Adopt disk version, Restore locked version or Leave unchanged. Callable from any live session of this project. No earlier proposal or approval counts. Inside an owner-set autonomy policy that includes recover, an in-policy difference is adopted directly, journalled and owner-revertible. Never edit goal.yaml yourself.", { properties: { slug: { type: "string", pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$", maxLength: 64 }, expectedLock: { type: "string", pattern: "^[a-f0-9]{64}$" } }, required: ["slug", "expectedLock"] }, async (args, context) => this.amendmentFlow.recoverDivergence(context.sessionID, { slug: String(args.slug), expectedLock: String(args.expectedLock) })),
       tool("interview", "One question/decision engine for the write-goal interview across new, continue and optimize. Call it after recon and before asking anything: it returns the mode, the exact existing goal/run/lock when there is one, every decision the contract already answers (never re-ask those), and ONLY the open questions plus the one supported next step. Optimize never drafts a second goal: it directs the change to goal_propose_amendment on the exact existing run/lock. Read-only — it never writes goal.yaml.", {
         properties: {
           mode: { type: "string", enum: [...INTERVIEW_MODES], description: "The owner's explicit choice: new, continue or optimize. Omit to let the project inventory/triage decide." },

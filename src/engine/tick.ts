@@ -26,13 +26,14 @@ import type { Contract } from "../contract/types"
 import { renderTailNote } from "../contract/provider"
 import type { TailKind } from "../contract/render"
 import { missingCapabilities, unsupportedCapability } from "./capabilities"
-import { budgetUse, setStatus, TERMINAL as TERMINAL_STATUSES, type RunState } from "./state"
+import { budgetUse, isTerminal, newestRun, setStatus, type RunState } from "./state"
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
 import { type RecordInputs, recordTurn } from "./tick-record"
 import { tickAdapter, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
 import { resolveStoreRoots } from "./store-root"
 import { announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "./store"
 import type { VerifyOutcome } from "../verify/pipeline"
+import { why } from "../util/why"
 
 /** The plugin's own defaults, so a tick agrees with the adapter unless overridden. */
 export const TICK_LIMITS: LoopLimits = { blockerRepeats: 3, stallTurns: 3, recoveryAt: 2, backstopTurns: 200 }
@@ -185,7 +186,6 @@ export function tickBudget(deadlineAt: number, clock: () => number, deadlineMs: 
 }
 
 const HOLD = JSON.stringify({ final: false })
-const why = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
 /** The newest non-terminal run in the project, by `updatedAt`.
  *
@@ -201,7 +201,7 @@ function liveRun(store: TickStore, log: string[]): { live?: RunState; unreadable
     log.push(`could not read the run store (${why(error)}); cannot rule out a live goal`)
     return { unreadable: true }
   }
-  let live: RunState | undefined
+  const candidates: RunState[] = []
   let unreadable = false
   const foreign: string[] = []
   for (const slug of slugs) {
@@ -213,7 +213,7 @@ function liveRun(store: TickStore, log: string[]): { live?: RunState; unreadable
       unreadable = true
       continue
     }
-    if (!state?.slug || TERMINAL_STATUSES.includes(state.status)) continue
+    if (!state?.slug || isTerminal(state.status)) continue
     // T214: a run produced by OpenCode has its own driver, the in-process
     // engine, which alone holds the record of the owner's approvals. The only
     // way a tick meets one is another agent's Stop in the same project, and
@@ -222,9 +222,9 @@ function liveRun(store: TickStore, log: string[]): { live?: RunState; unreadable
       foreign.push(slug)
       continue
     }
-    if (!live || (state.updatedAt ?? 0) > (live.updatedAt ?? 0)) live = state
+    candidates.push(state)
   }
-  return { live, unreadable, foreign }
+  return { live: newestRun(candidates), unreadable, foreign }
 }
 
 export async function tick(deps: TickDeps): Promise<TickResult> {

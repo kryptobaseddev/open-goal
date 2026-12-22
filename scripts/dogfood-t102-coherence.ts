@@ -10,7 +10,7 @@
 //   bun scripts/dogfood-t102-coherence.ts [--slug T102] [--export <file>]
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
-import { exportPaths, type DogfoodExport } from "../src/engine/dogfood-record"
+import { exportPaths, type DogfoodExport } from "./dogfood-record"
 
 const argv = process.argv.slice(2)
 const argOf = (name: string, fallback: string) => {

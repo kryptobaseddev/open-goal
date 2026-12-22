@@ -7,6 +7,7 @@
 import { Store } from "./store"
 import { LEGACY_ARCHIVE_REL, LEGACY_GOALS_REL, resolveStoreRoots, type StoreRoots } from "./store-root"
 import { executeStoreMigration, migrationPlanDigest, planStoreMigration, StoreMigrationError, type StoreMigrationPlan } from "./store-migration"
+import { why } from "../util/why"
 
 export type MigrationStore = { root: string; roots: StoreRoots }
 
@@ -59,6 +60,6 @@ export function migrateStoreLocked(at: MigrationStore, reviewedDigest: string): 
     const skipped = result.skipped.length ? ` Skipped: ${result.skipped.map((goal) => `${goal.slug} (${goal.reason})`).join(", ")}.` : ""
     return { ok: true, message: `Moved ${result.writes} goal folder(s) (${bytes} bytes, re-hashed) into ${result.target.goals}/; the legacy copies are retained.${skipped}` }
   } catch (error) {
-    return { ok: false, message: `The migration did not complete: ${error instanceof Error ? error.message : String(error)}. The legacy store is untouched.` }
+    return { ok: false, message: `The migration did not complete: ${why(error)}. The legacy store is untouched.` }
   }
 }

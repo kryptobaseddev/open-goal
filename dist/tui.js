@@ -263,6 +263,10 @@ function tracerLines(view, now, width = 40) {
   }
 }
 
+// src/engine/state.ts
+var TERMINAL = ["complete", "failed", "aborted", "superseded"];
+var isTerminal = (s) => TERMINAL.includes(s);
+
 // src/tui/dashboard.ts
 var DASHBOARD_TABS = ["now", "progress", "decisions", "goals"];
 var STATUS2 = {
@@ -365,15 +369,13 @@ function quickActRows(view) {
     rows.push({ label: "Abort the goal", description: "stop at the budget", act: "abort" });
   } else if (view.status === "backstop_limited") {
     rows.push({ label: "Abort the goal", description: "stop at the turn backstop", act: "abort" });
-  } else if (isTerminalStatus(view.status)) {
+  } else if (isTerminal(view.status)) {
     rows.push({ label: "Archive the goal", description: "demote to goals-archive/ (history intact)", act: "archive" });
     rows.push({ label: "Start the next goal", description: "open the write-goal interview", act: "start-next" });
   }
   rows.push({ label: "Pause/Resume/Verify are also one keystroke away", description: "/goal pause \xB7 /goal resume \xB7 /goal verify \u2014 or the palette (ctrl+p \u2192 Goal)" });
   return rows;
 }
-var TERMINAL_STATUSES = new Set(["complete", "failed", "aborted", "superseded"]);
-var isTerminalStatus = (s) => TERMINAL_STATUSES.has(s);
 var humanizedEvents = (view, n) => {
   const relevant = view.timeline.filter((e) => humanKinds.has(e.kind) || /^(owner|verdict|goal complete|summary|blocked|amended|flag)/i.test(e.text));
   return relevant.slice(-n).reverse();
@@ -512,7 +514,6 @@ var CHECK_KINDS = [...HOST_KINDS, "verifier", "human"];
 var priorityWeight = (p) => p === "high" ? 3 : p === "medium" ? 2 : p === "low" ? 1 : 0;
 
 // src/tui/manager.ts
-var terminal = new Set(["complete", "failed", "aborted", "superseded"]);
 var goalKey = (goal) => goal.key ?? `${goal.archived ? "archive" : "live"}:${goal.slug}:${goal.runId ?? "draft"}`;
 var graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 var columns = (text) => Bun.stringWidth(text, { ambiguousIsNarrow: false });
@@ -534,7 +535,7 @@ var targetOf = (goal) => ({ key: goalKey(goal), lock: goal.lock ?? "", ...goal.r
 function launchStatusText(launch, current) {
   if (!launch || launch.status === "succeeded")
     return;
-  if (current?.runId && current.sessionID === launch.sessionID && current.slug === launch.slug && current.lock === launch.lock && !terminal.has(current.status))
+  if (current?.runId && current.sessionID === launch.sessionID && current.slug === launch.slug && current.lock === launch.lock && !isTerminal(current.status))
     return `Goal ${current.slug} \xB7 ${current.status} \xB7 last launch attempt ${launch.status}; existing run unchanged`;
   if (launch.status === "executing")
     return `Starting ${launch.slug} \xB7 ${launch.activity?.detail ?? "owner-approved admission"} \xB7 no run yet`;
@@ -551,11 +552,11 @@ function managerActions(goal, actorSessionID, actorHasGoal) {
       rows.push({ label: "Pause selected goal", description: "Stop only this goal's loop", action: "pause" });
     if (["paused", "blocked", "needs_review"].includes(goal.status))
       rows.push({ label: "Resume selected goal", description: "Continue this stopped run", action: "resume" });
-    if (!terminal.has(goal.status) && goal.status !== "verifying")
+    if (!isTerminal(goal.status) && goal.status !== "verifying")
       rows.push({ label: "Verify selected goal", description: "Run its declared host checks and verifier", action: "verify" });
     if (goal.attachable && !actorHasGoal && goal.sessionID !== actorSessionID)
       rows.push({ label: "Attach selected goal here", description: "Move its ownership; preserve history and progress", action: "attach" });
-    if (!terminal.has(goal.status))
+    if (!isTerminal(goal.status))
       rows.push({ label: "Abort selected goal", description: "Requires a native confirmation; preserves history", action: "abort" });
     else
       rows.push({ label: "Archive selected goal", description: "Requires a native confirmation; preserves history", action: "archive" });
@@ -568,7 +569,7 @@ function orderedGoals(goals, sessionID) {
   return [...goals].sort((a, b) => here(b) - here(a) || priorityWeight(b.priority) - priorityWeight(a.priority) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
 }
 function sidebarCards(goals, sessionID, width = 40, maxLines = 12) {
-  const active = orderedGoals(goals.filter((g) => !g.archived && !g.terminal && !terminal.has(g.status)), sessionID);
+  const active = orderedGoals(goals.filter((g) => !g.archived && !g.terminal && !isTerminal(g.status)), sessionID);
   const capacity = Math.max(1, Math.floor((maxLines - 2) / 5));
   const visible = active.slice(0, capacity);
   return {
@@ -1212,7 +1213,7 @@ var tui_default = {
         const managerRows = () => orderedGoals(goalsList(), input.sessionID);
         const actions = () => {
           const g = selectedGoal();
-          return g ? managerActions(g, input.sessionID, !!view() && !["complete", "failed", "aborted", "superseded"].includes(view().status)) : [];
+          return g ? managerActions(g, input.sessionID, !!view() && !isTerminal(view().status)) : [];
         };
         const focusControl = (control) => {
           const scheduled = setTimeout(() => {

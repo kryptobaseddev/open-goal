@@ -12,6 +12,7 @@ import { cardAffordanceTab, dashboardLines, decisionRows, dialogDigest, DASHBOAR
 import { fitColumns, goalKey, launchStatusText, managerActions, orderedGoals, sidebarCards, targetOf, wrapColumns, type ManagerAction } from "./manager"
 import { openGoalSession } from "./navigation"
 import { pointerSelect } from "./pointer-select"
+import { isTerminal } from "../engine/state"
 
 type Context = Plugin.Context
 
@@ -402,7 +403,7 @@ export default {
           // open decision rows first, then the always-applicable quick acts
           const rows = () => view() && tab() === "decisions" ? [...decisionRows(view()!), ...quickActRows(view()!)] : []
           const managerRows = () => orderedGoals(goalsList(), input.sessionID)
-          const actions = () => { const g = selectedGoal(); return g ? managerActions(g, input.sessionID, !!view() && !["complete", "failed", "aborted", "superseded"].includes(view()!.status)) : [] }
+          const actions = () => { const g = selectedGoal(); return g ? managerActions(g, input.sessionID, !!view() && !isTerminal(view()!.status)) : [] }
           // The host's panel transition restores input ownership AFTER the
           // slot renders. `focused` on a newly mounted Select alone loses
           // that race to the composer. Focus the scope and concrete control

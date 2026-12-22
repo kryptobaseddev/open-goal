@@ -21,7 +21,15 @@ export type Status =
 export const ACTIVE: readonly Status[] = ["running", "waiting", "verifying"]
 export const TERMINAL: readonly Status[] = ["complete", "failed", "aborted", "superseded"]
 export const isActive = (s: Status) => ACTIVE.includes(s)
-export const isTerminal = (s: Status) => TERMINAL.includes(s)
+export const isTerminal = (s: string) => (TERMINAL as readonly string[]).includes(s)
+
+/** The newest run by `updatedAt` (the first one listed on a tie), skipping
+ *  absent records; with `live` (the default) only non-terminal runs count. */
+export function newestRun(runs: Iterable<RunState | undefined>, live = true): RunState | undefined {
+  let newest: RunState | undefined
+  for (const run of runs) if (run && (!live || !isTerminal(run.status)) && (!newest || (run.updatedAt ?? 0) > (newest.updatedAt ?? 0))) newest = run
+  return newest
+}
 
 /**
  * T178/T179: the criterion board is more than pass/fail. `stale` means a proof
