@@ -42,7 +42,12 @@
     ".": "./server.ts",
     "./server": "./server.ts",
     "./tui": "./dist/tui.js",
-    "./rpc": "./rpc.ts"
+    "./rpc": "./rpc.ts",
+    "./status": {
+      "types": "./dist/status.d.ts",
+      "default": "./dist/status.js"
+    },
+    "./package.json": "./package.json"
   },
   "files": [
     "server.ts",

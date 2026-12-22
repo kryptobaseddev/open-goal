@@ -6,8 +6,12 @@ import type { Contract } from "../contract/types"
 import { budgetUse, newestRun, type CriterionStatus, type RunState, type Status } from "../engine/state"
 import type { HarnessIdentity } from "../engine/harness-identity"
 import { aggregate, workstreamRows } from "../engine/workstreams"
-import type { Store } from "../engine/store"
-import type { CleoRollup, CleoRollupTargets, GoalCriterionRollup } from "../engine/cleo-rollup"
+import { readRollup, type CleoRollup, type CleoRollupTargets, type GoalCriterionRollup } from "../engine/cleo-rollup"
+import { Store } from "../engine/store"
+import { cleoRunner } from "./cleo-runner"
+import { goalState, type GoalStateJson } from "./goal-state"
+
+export { GoalStateError, GOAL_STATE_SCHEMA, type GoalStateJson, type GoalHold } from "./goal-state"
 
 export const STATUS_SCHEMA_VERSION = 1
 
@@ -158,4 +162,27 @@ export function statusRollupInput(store: Store): { targets: CleoRollupTargets; g
     proves: c.proves ?? [],
   }))
   return { targets, goal }
+}
+
+/** T290: what readGoalStatus reads: the project root, an optional goal slug, and the environment (OCGOAL_CLEO_BIN names the cleo CLI). */
+export type ReadGoalStatusOptions = { root: string; slug?: string; env?: Readonly<Record<string, string | undefined>> }
+
+/**
+ * T290: the object `ocg status --json [<slug>]` prints, read in-process (the bin
+ * calls this too, so there is one code path). Without a slug: the live goal,
+ * schemaVersion 1, with the CLEO rollup when the contract has a `cleo:` block.
+ * With a slug: that goal's open-goal.status/v1 state. Read-only. Throws
+ * GoalStateError (E_STATUS, E_STATE_CORRUPT) or any I/O error; the bin turns
+ * those into its error lines.
+ */
+export async function readGoalStatus(options: ReadGoalStatusOptions & { slug: string }): Promise<GoalStateJson>
+export async function readGoalStatus(options: ReadGoalStatusOptions & { slug?: undefined }): Promise<GoalStatusJson>
+export async function readGoalStatus(options: ReadGoalStatusOptions): Promise<GoalStatusJson | GoalStateJson>
+export async function readGoalStatus({ root, slug, env = process.env }: ReadGoalStatusOptions): Promise<GoalStatusJson | GoalStateJson> {
+  const store = new Store(root)
+  if (slug !== undefined) return goalState(store, slug)
+  // T171: no cleo block means no CLI spawn and the exact shape callers already rely on.
+  const input = statusRollupInput(store)
+  const cleo = input ? await readRollup(input.targets, cleoRunner(env.OCGOAL_CLEO_BIN ?? "cleo"), input.goal) : undefined
+  return goalStatus(store, Date.now(), cleo ? { cleo } : {})
 }

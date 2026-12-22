@@ -29,7 +29,7 @@ import pkg from "../package.json"
 import { InstallError, installProject, PACKAGE_NAME } from "../src/cli/install"
 import { cleoRunner } from "../src/cli/cleo-runner"
 import { assertOutsideStores, canonicalJson, exportGoals, verifyBundle } from "../src/cli/export"
-import { goalStatus, statusRollupInput } from "../src/cli/status"
+import { readGoalStatus, statusRollupInput } from "../src/cli/status"
 import { cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
 import { measuredFingerprint } from "../src/util/git"
 import { hasWriteGuard, tickAdapter } from "../src/engine/harness"
@@ -48,7 +48,7 @@ import { witnessStart } from "../src/engine/lineage-store"
 import { AttributionStore, opencodeDataDir, writeStartRecord } from "../src/engine/attribution-store"
 import { admitStart, commitStart, SLUG_SHAPE, type StartPorts } from "../src/engine/start"
 import { parseProvenance, splitValueFlags, START_VALUE_FLAGS, startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
-import { goalState, GoalStateError, readTier } from "../src/cli/goal-state"
+import { GoalStateError, readTier } from "../src/cli/goal-state"
 
 // T281: `--session=id` and the like are the same flags as `--session id`.
 const argv = splitValueFlags(process.argv.slice(2))
@@ -163,9 +163,9 @@ if (sub === "status") {
   // T266: with a slug, that one goal in the stable open-goal.status/v1 schema, read-only.
   if (statusSlug !== undefined) {
     if (statusArgs.length > 1) answer({ ok: false, code: "E_STATUS", reason: `status takes --json and at most one slug; unexpected: ${statusArgs.slice(1).join(" ")}` }, 1)
-    let state: ReturnType<typeof goalState>
+    let state: Awaited<ReturnType<typeof readGoalStatus>>
     try {
-      state = goalState(store, statusSlug)
+      state = await readGoalStatus({ root, slug: statusSlug, env: process.env })
     } catch (error) {
       // a bad slug or a corrupt run record by its own code; anything else (I/O, the ledger) is E_INTERNAL
       answer({ ok: false, code: error instanceof GoalStateError ? error.code : "E_INTERNAL", reason: why(error) }, 1)
@@ -173,12 +173,8 @@ if (sub === "status") {
     answer(state, 0)
   }
   try {
-    // T171 — when the contract names a CLEO saga/epics/tasks, append the
-    // read-only evidence rollup. No cleo block ⇒ no CLI spawn and the exact
-    // shape callers already rely on.
-    const input = statusRollupInput(store)
-    const cleo = input ? await readRollup(input.targets, cleoRunner(), input.goal) : undefined
-    process.stdout.write(`${JSON.stringify(goalStatus(store, Date.now(), cleo ? { cleo } : {}))}\n`)
+    // T290: the same reader CLEO imports from @cleocode/goal/status.
+    process.stdout.write(`${JSON.stringify(await readGoalStatus({ root, env: process.env }))}\n`)
     process.exit(0)
   } catch (error) {
     process.stdout.write(`${JSON.stringify({ schemaVersion: 1, error: why(error) })}\n`)

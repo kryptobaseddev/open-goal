@@ -87,6 +87,21 @@ The goal/v1 contract comes from the optional peer `@cleocode/core` when it is in
 
 `state` is `live` (a run that is not finished), `finished` (a terminal run, in the store or archived) or `missing` (no run; `status` is then `"draft"` when a `goal.yaml` exists, else `null`). `lastTick` is the newest Stop tick of this run. `holds` lists what keeps a live run from moving on its own: `{kind:"blocker",reason,count,needs}`, `{kind:"wait",reason,until}`, `{kind:"pending",reason,since}` (`reason` is the pending continuation). A slug that is not a goal id answers `{"ok":false,"code":"E_STATUS","reason"}` with exit 1, a corrupt run record `E_STATE_CORRUPT`, and an I/O failure on the run or its ledger `E_INTERNAL`.
 
+#### In-process: `@cleocode/goal/status` (for CLEO)
+
+CLEO can read the same objects without spawning the bin. `@cleocode/goal/status` is `dist/status.js`, a plain-Node ESM file (no Bun, no OpenCode imports) with types in `dist/status.d.ts`. `ocg status --json` calls this function too, so the two cannot drift:
+
+```js
+import { readGoalStatus, GoalStateError } from "@cleocode/goal/status"
+
+await readGoalStatus({ root })               // what `ocg status --json` prints (schemaVersion 1)
+await readGoalStatus({ root, slug: "g" })    // what `ocg status --json g` prints (open-goal.status/v1)
+```
+
+It is read-only. `env` (default `process.env`) is where `OCGOAL_CLEO_BIN` names the cleo CLI for the rollup, which still spawns `cleo` only when the contract has a `cleo:` block. Where the bin prints an error line, the function throws instead: a `GoalStateError` whose `code` is `E_STATUS` or `E_STATE_CORRUPT`, or the underlying error (the bin's `E_INTERNAL`).
+
+Timing on this repository's own store (Node 26.12.1, Apple silicon, median of 10, no `cleo:` rollup): in-process `readGoalStatus({root})` 3.9 ms against 135 ms for a spawned `node dist/cli.js status --json`; with a slug 0.2 ms against 114 ms. Importing the module once costs about 7 ms.
+
 ## Quick start
 
 ```
