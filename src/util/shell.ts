@@ -1,6 +1,8 @@
 // Runs owner-declared check commands in the owner's login shell, so PATH and
 // toolchains match their terminal rather than the background service.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"
+import { readdirSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 
 export type ShellResult = {
   exit: number
@@ -22,21 +24,57 @@ const LIMIT = 64 * 1024
 const clip = (out: string) =>
   out.length > LIMIT ? `${out.slice(0, LIMIT / 4)}\n…[truncated ${out.length - LIMIT / 2} chars]…\n${out.slice(-LIMIT / 4)}` : out
 
+/** The no-table warning is written once per process, not once per timeout. */
+let warnedNoTable = false
+
 /**
- * Every process below `pid`, deepest first, read from the process table. A
- * child that starts its own session or group (setsid, setpgrp) is still found:
- * that changes its group, not its parent. Empty when the table cannot be read.
+ * The parent of every process this host can see: pid to ppid. From `ps` where
+ * there is one; from `/proc/<pid>/stat` where there is not (a slim image,
+ * BusyBox). Undefined when neither can be read, which is said once on stderr:
+ * a timed-out command's children are then not ended, and that must not pass
+ * silently for a complete kill.
+ * @param env - Where `ps` is looked up.
+ * @param procRoot - The proc filesystem; a parameter so a test can supply one.
  */
-function descendants(pid: number): number[] {
-  const table = spawnSync("ps", ["-axo", "pid=,ppid="], { encoding: "utf8", timeout: 5000 })
-  if (table.status !== 0 || typeof table.stdout !== "string") return []
-  const childrenOf = new Map<number, number[]>()
-  for (const line of table.stdout.split("\n")) {
-    const row = /^\s*(\d+)\s+(\d+)\s*$/.exec(line)
-    if (!row) continue
-    const parent = Number(row[2])
-    childrenOf.set(parent, [...(childrenOf.get(parent) ?? []), Number(row[1])])
+export function parents(env: NodeJS.ProcessEnv = process.env, procRoot = "/proc"): Map<number, number> | undefined {
+  // Short: this runs inside a check's time budget.
+  const table = spawnSync("ps", ["-axo", "pid=,ppid="], { encoding: "utf8", timeout: 1000, env })
+  if (table.status === 0 && typeof table.stdout === "string") {
+    const out = new Map<number, number>()
+    for (const line of table.stdout.split("\n")) {
+      const row = /^\s*(\d+)\s+(\d+)\s*$/.exec(line)
+      if (row) out.set(Number(row[1]), Number(row[2]))
+    }
+    if (out.size) return out
   }
+  try {
+    const out = new Map<number, number>()
+    for (const entry of readdirSync(procRoot)) {
+      if (!/^\d+$/.test(entry)) continue
+      // "pid (comm) state ppid ...": the comm may hold spaces and a bracket, so read after the last ")".
+      const stat = readFileSync(join(procRoot, entry, "stat"), "utf8")
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/)
+      out.set(Number(entry), Number(fields[1]))
+    }
+    if (out.size) return out
+  } catch {
+    // no proc filesystem on this host
+  }
+  if (!warnedNoTable) {
+    warnedNoTable = true
+    console.error("runShell: no process table could be read (neither ps nor /proc); a timed-out command's children are not ended, only the command itself")
+  }
+  return undefined
+}
+
+/**
+ * Every process below `pid`, deepest first. A child that starts its own
+ * session or group (setsid, setpgrp) is still found: that changes its group,
+ * not its parent.
+ */
+function descendants(pid: number, parentsOf: Map<number, number>): number[] {
+  const childrenOf = new Map<number, number[]>()
+  for (const [child, parent] of parentsOf) childrenOf.set(parent, [...(childrenOf.get(parent) ?? []), child])
   const out: number[] = []
   const walk = (at: number) => {
     for (const child of childrenOf.get(at) ?? []) {
@@ -48,31 +86,52 @@ function descendants(pid: number): number[] {
   return out
 }
 
+/** Passes to freeze what a command started. Each freezes everything unfrozen it can see, so few are ever needed. */
+const FREEZE_PASSES = 10
+
 /**
  * Kill the command and everything it started. The command is NOT detached: it
  * stays in its parent's process group, so it dies with the parent the way it
  * always did, under the dispatcher's group kill and under Ctrl-C. So that a
- * timeout can still end what the command started, its descendants are read
- * from the process table first and killed, deepest first, and the shell last:
- * once the shell exits, its children are reparented and the chain is lost.
- * Killing the shell alone left its children holding the output pipes, and
- * "close" waits for every holder: `sleep 6; echo done` with a one-second
- * timeout returned after six.
+ * timeout can still end what the command started, its descendants are taken
+ * from the process table and killed, and the shell last: once the shell exits,
+ * its children are reparented and the chain is lost. Killing the shell alone
+ * left its children holding the output pipes, and "close" waits for every
+ * holder: `sleep 6; echo done` with a one-second timeout returned after six.
+ *
+ * Freeze, then kill. Reading the table once and then killing loses a race
+ * with a command that forks in a loop: a process forked after the read is
+ * reparented when its parent dies, and survives. So the shell is stopped
+ * first, then everything below it, in passes until one finds nothing
+ * unfrozen. A stopped process cannot fork, so the set converges. Then what
+ * was frozen is killed, deepest first, and the shell last.
  */
 function killTree(child: ChildProcess): void {
-  if (child.pid === undefined) return
-  for (const pid of descendants(child.pid)) {
+  const shell = child.pid
+  if (shell === undefined) return
+  const signal = (pid: number, how: NodeJS.Signals) => {
     try {
-      process.kill(pid, "SIGKILL")
+      process.kill(pid, how)
     } catch {
       // already gone
     }
   }
-  try {
-    child.kill("SIGKILL")
-  } catch {
-    // already gone
+  signal(shell, "SIGSTOP")
+  const frozen = new Set<number>()
+  for (let pass = 0; pass < FREEZE_PASSES; pass++) {
+    const table = parents()
+    if (!table) break
+    let found = false
+    for (const pid of descendants(shell, table)) {
+      if (frozen.has(pid)) continue
+      frozen.add(pid)
+      signal(pid, "SIGSTOP")
+      found = true
+    }
+    if (!found) break
   }
+  for (const pid of frozen) signal(pid, "SIGKILL")
+  signal(shell, "SIGKILL")
 }
 
 export async function runShell(command: string, cwd: string, timeoutSeconds = 300, extraEnv: Record<string, string> = {}): Promise<ShellResult> {

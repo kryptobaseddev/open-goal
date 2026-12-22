@@ -14,10 +14,12 @@ import { boundedShell, runShell, type ShellResult } from "../../src/util/shell"
 // alive until they exited.
 //
 // This file uses only what 44da993 had, so it can be run against that head:
-// seven of its eleven tests fail there, each at the behaviour. Three fail on the
-// second head (f46539a) as well: a child that starts its own session still held
-// the tick (two tests), and the command, started in a group of its own, outlived
-// the kill of its parent's group (one).
+// nine of its thirteen tests fail there, each at the behaviour. And each later
+// head failed some of them too: on the second (f46539a) a child that starts its
+// own session still held the tick, and the command, started in a group of its
+// own, outlived the kill of its parent's group; on the third (7f79b48) a
+// command that forks in a loop won the race against a kill that read the
+// process table once, and what it forked in between survived.
 
 const PKG = join(import.meta.dir, "../..")
 const PARENT = join(import.meta.dir, "../fixtures/shell-timeout-parent.ts")
@@ -209,4 +211,32 @@ describe("runShell: a timeout ends the whole command (T212)", () => {
       leftovers()
     }
   }, 45000)
+
+  // A command that forks in a loop, as a build script or a test runner can,
+  // forked between the table read and the kill on the third head; those
+  // children were reparented and survived (43 of them in the review's probe).
+  for (const [name, body, sleeper, needs] of [
+    ["a fork loop", "sleep 41.5", "sleep 41.5", undefined],
+    ["a fork loop that starts a new session each time", `python3 -c 'import os; os.setsid(); os.execvp("sleep", ["sleep", "41.6"])'`, "sleep 41.6", "python3"],
+  ] as const) {
+    test.skipIf(needs !== undefined && !Bun.which(needs))(`ends ${name}: nothing it started is left behind`, async () => {
+      const leftovers = () => {
+        for (const pid of pidsOf(sleeper)) {
+          try {
+            process.kill(pid, "SIGKILL")
+          } catch {
+            // already gone
+          }
+        }
+      }
+      try {
+        const result = await runShell(`while :; do ${body} & done`, PKG, 1)
+        expect(result.timedOut).toBe(true)
+        expect(result.ms).toBeLessThan(2500)
+        await until(() => pidsOf(sleeper).length === 0, 10000, `every ${sleeper} it started to be gone`)
+      } finally {
+        leftovers()
+      }
+    }, 30000)
+  }
 })

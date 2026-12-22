@@ -6906,7 +6906,7 @@ var require_public_api = __commonJS(function(exports) {
 });
 
 // cli/ocg.ts
-import { readFileSync as readFileSync10, writeFileSync as writeFileSync2 } from "node:fs";
+import { readFileSync as readFileSync11, writeFileSync as writeFileSync2 } from "node:fs";
 // package.json
 var package_default = {
   name: "@cleocode/goal",
@@ -9884,27 +9884,52 @@ async function tick(deps) {
 }
 
 // src/verify/pipeline.ts
-import { existsSync as existsSync9, readFileSync as readFileSync8 } from "node:fs";
+import { existsSync as existsSync9, readFileSync as readFileSync9 } from "node:fs";
 
 // src/util/shell.ts
 import { spawn as spawn2, spawnSync as spawnSync2 } from "node:child_process";
+import { readdirSync as readdirSync4, readFileSync as readFileSync7 } from "node:fs";
+import { join as join8 } from "node:path";
 var LIMIT = 64 * 1024;
 var clip = (out) => out.length > LIMIT ? `${out.slice(0, LIMIT / 4)}
 …[truncated ${out.length - LIMIT / 2} chars]…
 ${out.slice(-LIMIT / 4)}` : out;
-function descendants(pid) {
-  const table = spawnSync2("ps", ["-axo", "pid=,ppid="], { encoding: "utf8", timeout: 5000 });
-  if (table.status !== 0 || typeof table.stdout !== "string")
-    return [];
-  const childrenOf = new Map;
-  for (const line of table.stdout.split(`
+var warnedNoTable = false;
+function parents(env = process.env, procRoot = "/proc") {
+  const table = spawnSync2("ps", ["-axo", "pid=,ppid="], { encoding: "utf8", timeout: 1000, env });
+  if (table.status === 0 && typeof table.stdout === "string") {
+    const out = new Map;
+    for (const line of table.stdout.split(`
 `)) {
-    const row = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
-    if (!row)
-      continue;
-    const parent = Number(row[2]);
-    childrenOf.set(parent, [...childrenOf.get(parent) ?? [], Number(row[1])]);
+      const row = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+      if (row)
+        out.set(Number(row[1]), Number(row[2]));
+    }
+    if (out.size)
+      return out;
   }
+  try {
+    const out = new Map;
+    for (const entry of readdirSync4(procRoot)) {
+      if (!/^\d+$/.test(entry))
+        continue;
+      const stat = readFileSync7(join8(procRoot, entry, "stat"), "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/);
+      out.set(Number(entry), Number(fields[1]));
+    }
+    if (out.size)
+      return out;
+  } catch {}
+  if (!warnedNoTable) {
+    warnedNoTable = true;
+    console.error("runShell: no process table could be read (neither ps nor /proc); a timed-out command's children are not ended, only the command itself");
+  }
+  return;
+}
+function descendants(pid, parentsOf) {
+  const childrenOf = new Map;
+  for (const [child, parent] of parentsOf)
+    childrenOf.set(parent, [...childrenOf.get(parent) ?? [], child]);
   const out = [];
   const walk = (at) => {
     for (const child of childrenOf.get(at) ?? []) {
@@ -9915,17 +9940,36 @@ function descendants(pid) {
   walk(pid);
   return out;
 }
+var FREEZE_PASSES = 10;
 function killTree(child) {
-  if (child.pid === undefined)
+  const shell = child.pid;
+  if (shell === undefined)
     return;
-  for (const pid of descendants(child.pid)) {
+  const signal = (pid, how) => {
     try {
-      process.kill(pid, "SIGKILL");
+      process.kill(pid, how);
     } catch {}
+  };
+  signal(shell, "SIGSTOP");
+  const frozen = new Set;
+  for (let pass = 0;pass < FREEZE_PASSES; pass++) {
+    const table = parents();
+    if (!table)
+      break;
+    let found = false;
+    for (const pid of descendants(shell, table)) {
+      if (frozen.has(pid))
+        continue;
+      frozen.add(pid);
+      signal(pid, "SIGSTOP");
+      found = true;
+    }
+    if (!found)
+      break;
   }
-  try {
-    child.kill("SIGKILL");
-  } catch {}
+  for (const pid of frozen)
+    signal(pid, "SIGKILL");
+  signal(shell, "SIGKILL");
 }
 async function runShell(command, cwd, timeoutSeconds = 300, extraEnv = {}) {
   const shell = process.env.SHELL && process.env.SHELL.startsWith("/") ? process.env.SHELL : "/bin/sh";
@@ -9977,10 +10021,10 @@ var tail = (text, lines = 12, chars = 1200) => {
 
 // src/verify/evidence.ts
 import { createHash as createHash4 } from "node:crypto";
-import { existsSync as existsSync8, readFileSync as readFileSync7 } from "node:fs";
-import { isAbsolute as isAbsolute3, join as join8, normalize as normalize2, relative as relative3 } from "node:path";
+import { existsSync as existsSync8, readFileSync as readFileSync8 } from "node:fs";
+import { isAbsolute as isAbsolute3, join as join9, normalize as normalize2, relative as relative3 } from "node:path";
 function inside3(root, path) {
-  const full = normalize2(isAbsolute3(path) ? path : join8(root, path));
+  const full = normalize2(isAbsolute3(path) ? path : join9(root, path));
   const rel = relative3(root, full);
   return rel && !rel.startsWith("..") && !isAbsolute3(rel) ? full : rel === "" ? full : undefined;
 }
@@ -9997,7 +10041,7 @@ function captureFileDigests(root, paths) {
       continue;
     }
     try {
-      out[path] = digestOf(readFileSync7(full));
+      out[path] = digestOf(readFileSync8(full));
     } catch {
       out[path] = UNREADABLE;
     }
@@ -10061,7 +10105,7 @@ ${result.stderr}` : ""))}`, raw: runs };
       const path = inside3(root, check.path);
       if (!path || !existsSync9(path))
         return { pass: false, detail: `${check.path} not found` };
-      const text = readFileSync8(path, "utf8");
+      const text = readFileSync9(path, "utf8");
       const ok = check.text ? text.includes(check.text) : new RegExp(check.regex, "m").test(text);
       return { pass: ok, detail: ok ? `${check.path} contains the expected ${check.text ? "text" : "pattern"}` : `${check.path} lacks ${check.text ? `"${check.text}"` : `/${check.regex}/`}` };
     }
@@ -10130,7 +10174,7 @@ function checkQuotes(root, verdict) {
       return { ok: false, why: `cited file ${item.path} does not exist` };
     if (!item.quote || collapse(item.quote).length < 8)
       return { ok: false, why: `quote from ${item.path} is too short to check` };
-    const raw = readFileSync8(path, "utf8");
+    const raw = readFileSync9(path, "utf8");
     const hit = (hay, needle) => collapse(hay).includes(collapse(needle));
     if (!hit(raw, item.quote) && !hit(decodeEntities(raw), decodeEntities(item.quote)))
       return { ok: false, why: `quoted text not found in ${item.path} (raw or entity-decoded)` };
@@ -10273,8 +10317,8 @@ async function verifyClaim(contract, state, deps) {
 
 // src/engine/store-migration.ts
 import { createHash as createHash5 } from "node:crypto";
-import { cpSync, existsSync as existsSync10, mkdirSync as mkdirSync3, readdirSync as readdirSync4, readFileSync as readFileSync9, rmSync, statSync as statSync3 } from "node:fs";
-import { dirname as dirname5, join as join9 } from "node:path";
+import { cpSync, existsSync as existsSync10, mkdirSync as mkdirSync3, readdirSync as readdirSync5, readFileSync as readFileSync10, rmSync, statSync as statSync3 } from "node:fs";
+import { dirname as dirname5, join as join10 } from "node:path";
 class StoreMigrationError extends Error {
 }
 var sha2562 = (text) => createHash5("sha256").update(text).digest("hex");
@@ -10282,8 +10326,8 @@ function walkGoalDir(dir) {
   const entries = [];
   const symlinks = [];
   const visit = (abs, rel) => {
-    for (const entry of readdirSync4(abs, { withFileTypes: true })) {
-      const childAbs = join9(abs, entry.name);
+    for (const entry of readdirSync5(abs, { withFileTypes: true })) {
+      const childAbs = join10(abs, entry.name);
       const childRel = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isSymbolicLink()) {
         symlinks.push(childRel);
@@ -10296,7 +10340,7 @@ function walkGoalDir(dir) {
       if (!entry.isFile())
         continue;
       const bytes = statSync3(childAbs).size;
-      entries.push({ rel: childRel, bytes, sha256: sha2562(readFileSync9(childAbs)) });
+      entries.push({ rel: childRel, bytes, sha256: sha2562(readFileSync10(childAbs)) });
     }
   };
   visit(dir, "");
@@ -10328,12 +10372,12 @@ function planStoreMigration(store, target) {
     const slugs = archived ? store.archivedSlugs() : store.slugs();
     for (const slug of slugs) {
       const from = archived ? store.archivedPath(slug) : store.dir(slug);
-      const to = archived ? join9(target.archive, slug) : join9(target.goals, slug);
+      const to = archived ? join10(target.archive, slug) : join10(target.goals, slug);
       const walk = walkGoalDir(from);
       if (walk.symlinks.length)
         warnings.push(`${archived ? "archive" : "live"}:${slug} contains ${walk.symlinks.length} symlink(s) (${walk.symlinks.slice(0, 3).join(", ")}); the move must rename the folder rather than copy through them`);
       const run = archived ? store.readRun(slug, { archived: true }) : store.readRun(slug);
-      const hasRunFile = existsSync10(join9(from, "run.json"));
+      const hasRunFile = existsSync10(join10(from, "run.json"));
       const status = run?.status ?? (hasRunFile ? "unknown" : "draft");
       const entry = {
         slug,
@@ -10473,7 +10517,7 @@ if (sub === "export") {
       usage();
     let text;
     try {
-      text = readFileSync10(verify, "utf8");
+      text = readFileSync11(verify, "utf8");
     } catch (error) {
       console.error(`ocg export --verify: cannot read ${verify}: ${error instanceof Error ? error.message : String(error)}`);
       process.exit(1);
@@ -10586,7 +10630,7 @@ var result = await tick({
   recentEvents: (slug, n) => store.recent(slug, n),
   readTranscript: (path) => {
     try {
-      return readFileSync10(path, "utf8");
+      return readFileSync11(path, "utf8");
     } catch {
       return;
     }
