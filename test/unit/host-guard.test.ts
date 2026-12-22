@@ -109,6 +109,17 @@ describe("HostGuard (T197 round 3)", () => {
     expect(guard.check("shell", sh("cd -- . && printf x > r1.json"), project)).toBeUndefined()
   })
 
+  test("T260: a trailing -- after the cd directory does not unset it", () => {
+    const { data, project, guard } = setup()
+    symlinkSync(join(data, "opencode", "open-goal"), join(project, "slink"))
+    symlinkSync(join(data, "opencode", "open-goal"), join(project, "-s"))
+    expect(shellTargets("cd slink -- && printf x > r1.json", project, {}).targets).toEqual([join(project, "slink", "r1.json")])
+    expect(guard.check("shell", sh("cd slink -- && printf x > r1.json"), project)).toContain("belongs to the goal host")
+    expect(guard.check("shell", sh("cd -L slink -- && printf x > r1.json"), project)).toContain("belongs to the goal host")
+    expect(guard.check("shell", sh("cd -- -s && printf x > r1.json"), project)).toContain("belongs to the goal host")
+    expect(guard.check("shell", sh("cd . -- && printf x > r1.json"), project)).toBeUndefined()
+  })
+
   test("LOW 6 (round 8): case folds per path component, from the components whose directory ignores case", () => {
     // /Top ignores case; its sub-mount /Top/Data does not.
     const exists = (p: string) => p === "/tOP"

@@ -49,6 +49,9 @@ export function armNoTableWarning(clock: () => number = Date.now): void {
  */
 export type ProcessRow = { ppid: number; pgid: number; start: string }
 
+/** Less time than this left for a table read counts as no read: no ps is spawned with less (T259). */
+export const MIN_VERIFY_MS = 20
+
 /** Why a spawn failed, in a few words: "not found on PATH", "EACCES". */
 const spawnFailure = (error: Error) => ((error as NodeJS.ErrnoException).code === "ENOENT" ? "not found on PATH" : ((error as NodeJS.ErrnoException).code ?? error.message))
 
@@ -70,7 +73,7 @@ export function processTable(env: NodeJS.ProcessEnv = process.env, procRoot = "/
   // Short: this runs inside a check's time budget.
   const started = Date.now()
   // /proc first: its start time is in clock ticks, where ps's lstart is to the second.
-  const table = readProc(procRoot, started + timeoutMs, why) ?? readPs(env, Math.max(1, started + timeoutMs - Date.now()), why)
+  const table = readProc(procRoot, started + timeoutMs, why) ?? psIfTime(env, started + timeoutMs - Date.now(), why)
   if (table) return table
   const now = noTableClock()
   if (now - noTableSaidAt >= NO_TABLE_WARNING_EVERY_MS) {
@@ -115,6 +118,13 @@ function readProc(procRoot: string, deadline: number, why: string[]): Map<number
   }
   if (out.size) return out
   why.push(entries.length ? `${procRoot}: no process entry could be read` : `${procRoot}: no process entries`)
+  return undefined
+}
+
+/** `readPs` when at least MIN_VERIFY_MS is left after /proc; else no ps is spawned, and that is said in `why`. */
+function psIfTime(env: NodeJS.ProcessEnv, leftMs: number, why: string[]): Map<number, ProcessRow> | undefined {
+  if (leftMs >= MIN_VERIFY_MS) return readPs(env, leftMs, why)
+  why.push(`ps: not run, ${Math.max(0, leftMs)} ms left after /proc`)
   return undefined
 }
 
@@ -217,9 +227,6 @@ const FREEZE_PASSES = 10
 export const FREEZE_BUDGET_MS = 500
 /** The part of the budget kept for the read just before the kill. */
 const VERIFY_RESERVE_MS = 150
-/** Less time than this left for the read before the kill counts as no read. */
-const MIN_VERIFY_MS = 20
-
 /** What `killTree` reads and signals through; a test supplies its own. */
 export type KillTreePorts = {
   read?: (timeoutMs: number) => Map<number, ProcessRow> | undefined
@@ -304,7 +311,8 @@ export function killTree(child: Pick<ChildProcess, "pid" | "exitCode" | "signalC
   try {
     for (let pass = 0; pass < FREEZE_PASSES; pass++) {
       const left = started + FREEZE_BUDGET_MS - VERIFY_RESERVE_MS - Date.now()
-      if (left <= 0) break
+      // A pass's read gets at least MIN_VERIFY_MS, or there is no pass (T259).
+      if (left < MIN_VERIFY_MS) break
       const table = read(left)
       if (!table) break
       for (const [pid, at] of frozen) {

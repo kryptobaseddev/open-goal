@@ -228,25 +228,37 @@ export async function run(host: Awaited<ReturnType<typeof goalHost>>, slug = "de
 
 export async function ledger(host: Awaited<ReturnType<typeof goalHost>>, slug = "demo") {
   for (const base of goalBases(host, slug)) {
+    let text: string
     try {
-      // T254: the store appends whole lines, but a read can land mid-append
-      // (seen in the 30x loop as a parse failure reported as "no ledger").
-      // Complete lines parse strictly; an unterminated tail counts when it is
-      // whole JSON, and only a torn tail's SyntaxError is ignored.
-      const lines = (await host.readProject(`${base}/ledger.jsonl`)).split("\n")
-      const tail = lines.pop() ?? ""
-      const events = lines.filter(Boolean).map((l) => JSON.parse(l))
-      if (tail.trim()) {
-        try {
-          events.push(JSON.parse(tail))
-        } catch (error) {
-          if (!(error instanceof SyntaxError)) throw error
-        }
-      }
-      return events
+      text = await host.readProject(`${base}/ledger.jsonl`)
     } catch {
-      // try the other store
+      continue // no ledger here: try the other store
     }
+    // T254: the store appends whole lines, but a read can land mid-append
+    // (seen in the 30x loop as a parse failure reported as "no ledger").
+    // Complete lines parse strictly; an unterminated tail counts when it is
+    // whole JSON, and only a torn tail's SyntaxError is ignored. T259: a
+    // complete line that does not parse is a parse error naming the line,
+    // never "no ledger.jsonl".
+    const lines = text.split("\n")
+    const tail = lines.pop() ?? ""
+    const events: any[] = []
+    lines.forEach((l, i) => {
+      if (!l) return
+      try {
+        events.push(JSON.parse(l))
+      } catch (error) {
+        throw new Error(`${base}/ledger.jsonl line ${i + 1} does not parse: ${(error as Error).message}`)
+      }
+    })
+    if (tail.trim()) {
+      try {
+        events.push(JSON.parse(tail))
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error
+      }
+    }
+    return events
   }
   throw new Error(`no ledger.jsonl for ${slug} in .cleo/goals or .opencode/goals`)
 }

@@ -2,7 +2,8 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { armNoTableWarning, killTree, NO_TABLE_WARNING_EVERY_MS, type ProcessRow, parents, processTable, strays } from "../../src/util/shell"
+import { existsSync } from "node:fs"
+import { armNoTableWarning, killTree, MIN_VERIFY_MS, NO_TABLE_WARNING_EVERY_MS, type ProcessRow, parents, processTable, strays } from "../../src/util/shell"
 
 // T212 — the process table a timeout relies on to end what a command started.
 // `ps` is not everywhere (a slim image, BusyBox), and a reader that quietly
@@ -198,6 +199,79 @@ describe("the process table: ps, then /proc, then an honest warning", () => {
     expect(sent.filter((line) => line.startsWith("SIGCONT"))).toEqual(["SIGCONT 101"])
     expect(sent.filter((line) => line.startsWith("SIGKILL"))).toEqual(["SIGKILL 100"])
     expect(said.some((line) => line.includes("resumed (SIGCONT), not killed"))).toBe(true)
+  })
+
+  // T259: a pass whose read would get less than MIN_VERIFY_MS spawned a ps
+  // that could only time out; the freeze ends instead.
+  test("killTree never reads the table with less than MIN_VERIFY_MS left: a freeze pass with less ends the freeze", () => {
+    const self = 50
+    const table = new Map([
+      [1, { ppid: 0, pgid: 1, start: "boot" }],
+      [self, { ppid: 1, pgid: 500, start: "s" }],
+      [100, { ppid: self, pgid: 500, start: "sh" }],
+      [101, { ppid: 100, pgid: 500, start: "A" }],
+    ])
+    const asked: number[] = []
+    const sent: string[] = []
+    const original = console.error
+    console.error = () => {}
+    try {
+      killTree(
+        { pid: 100, exitCode: null, signalCode: null },
+        {
+          self,
+          read: (ms) => {
+            asked.push(ms)
+            // the first pass spends its read until less than MIN_VERIFY_MS of the freeze is left
+            if (asked.length === 1) for (const until = Date.now() + ms - MIN_VERIFY_MS / 2; Date.now() < until; );
+            return table
+          },
+          send: (pid, how) => void sent.push(`${how} ${pid}`),
+        },
+      )
+    } finally {
+      console.error = original
+    }
+    // the first pass, then the read before the kill (which has the reserve); no pass read below the minimum
+    expect(asked).toHaveLength(2)
+    for (const ms of asked) expect(ms).toBeGreaterThanOrEqual(MIN_VERIFY_MS)
+    expect(sent.filter((line) => line.startsWith("SIGKILL"))).toEqual(["SIGKILL 101", "SIGKILL 100"])
+  })
+
+  test("killTree does not kill a frozen pid whose parent changed by the kill (not to PID 1); it resumes it", () => {
+    const row = (ppid: number, start: string): ProcessRow => ({ ppid, pgid: 500, start })
+    const before = new Map([
+      [1, row(0, "boot")],
+      [50, row(1, "s")],
+      [77, { ppid: 1, pgid: 700, start: "other" }],
+      [100, row(50, "sh")],
+      [101, row(100, "A")],
+    ])
+    // same start time and group, but its parent is now 77: not proven the same process
+    const after = new Map([...before, [101, row(77, "A")]])
+    const sent = killOver([before, after])
+    expect(sent.filter((line) => line.startsWith("SIGKILL"))).toEqual(["SIGKILL 100"])
+    expect(sent.filter((line) => line.startsWith("SIGCONT"))).toEqual(["SIGCONT 101"])
+  })
+
+  test("no ps is spawned with less than MIN_VERIFY_MS left after /proc failed or timed out", () => {
+    const marker = join(mkdtempSync(join(tmpdir(), "og-ps-ran-")), "ran")
+    dirs.push(join(marker, ".."))
+    const bin = fakePs(`: > '${marker}'; exit 3`)
+    armNoTableWarning()
+    const unreadable = saidDuring(() => expect(processTable({ PATH: bin }, NO_PROC, MIN_VERIFY_MS - 5)).toBeUndefined())
+    expect(unreadable[0]).toContain("ms left after /proc")
+    // a /proc read that ran out of time (its deadline already passed)
+    const root = fakeProc([[1, "init", 0]])
+    armNoTableWarning()
+    const late = saidDuring(() => expect(processTable({ PATH: bin }, root, -1)).toBeUndefined())
+    expect(late[0]).toContain(`${root}: not read in time`)
+    expect(late[0]).toContain("ps: not run, 0 ms left after /proc")
+    expect(existsSync(marker)).toBe(false)
+    // with enough left, the same ps does run
+    armNoTableWarning()
+    saidDuring(() => processTable({ PATH: bin }, NO_PROC, 1000))
+    expect(existsSync(marker)).toBe(true)
   })
 
   // T253: "no process table could be read" said nothing of which source failed,

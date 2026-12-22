@@ -10074,11 +10074,12 @@ var NO_TABLE_WARNING_EVERY_MS = 60000;
 var noTableClock = Date.now;
 var noTableSaidAt = Number.NEGATIVE_INFINITY;
 var noTableUnsaid = 0;
+var MIN_VERIFY_MS = 20;
 var spawnFailure = (error) => error.code === "ENOENT" ? "not found on PATH" : error.code ?? error.message;
 function processTable(env = process.env, procRoot = "/proc", timeoutMs = 1000) {
   const why = [];
   const started = Date.now();
-  const table = readProc(procRoot, started + timeoutMs, why) ?? readPs(env, Math.max(1, started + timeoutMs - Date.now()), why);
+  const table = readProc(procRoot, started + timeoutMs, why) ?? psIfTime(env, started + timeoutMs - Date.now(), why);
   if (table)
     return table;
   const now = noTableClock();
@@ -10117,6 +10118,12 @@ function readProc(procRoot, deadline, why) {
   if (out.size)
     return out;
   why.push(entries.length ? `${procRoot}: no process entry could be read` : `${procRoot}: no process entries`);
+  return;
+}
+function psIfTime(env, leftMs, why) {
+  if (leftMs >= MIN_VERIFY_MS)
+    return readPs(env, leftMs, why);
+  why.push(`ps: not run, ${Math.max(0, leftMs)} ms left after /proc`);
   return;
 }
 function readPs(env, timeoutMs, why) {
@@ -10192,7 +10199,6 @@ function strays(table, self = process.pid) {
 var FREEZE_PASSES = 10;
 var FREEZE_BUDGET_MS = 500;
 var VERIFY_RESERVE_MS = 150;
-var MIN_VERIFY_MS = 20;
 function killTree(child, ports = {}) {
   const shell = child.pid;
   if (shell === undefined)
@@ -10217,7 +10223,7 @@ function killTree(child, ports = {}) {
   try {
     for (let pass = 0;pass < FREEZE_PASSES; pass++) {
       const left = started + FREEZE_BUDGET_MS - VERIFY_RESERVE_MS - Date.now();
-      if (left <= 0)
+      if (left < MIN_VERIFY_MS)
         break;
       const table = read(left);
       if (!table)
