@@ -25,11 +25,31 @@ const body = (await result.outputs[0].text()).replace(/^#!.*\n/, "")
 const contents = `#!/usr/bin/env node\n${body}`
 if (/\bfrom\s*["']@cleocode\/core|\brequire\(["']@cleocode\/core/.test(body)) throw new Error("dist/cli.js imports @cleocode/core statically; it must stay a dynamic, optional peer")
 if (/\bBun\./.test(body)) throw new Error("dist/cli.js references the Bun global; the bin must run on plain Node")
-const path = join(root, "dist", "cli.js")
+// T290: the status reader CLEO imports in-process (@cleocode/goal/status), built the same way.
+const reader = await Bun.build({
+  entrypoints: [join(root, "src/cli/status.ts")],
+  root,
+  target: "node",
+  format: "esm",
+  minify: { whitespace: true, syntax: true, identifiers: false },
+  external: ["@cleocode/core", "@cleocode/core/*"],
+})
+if (!reader.success) throw new AggregateError(reader.logs, "status reader build failed")
+if (reader.outputs.length !== 1) throw new Error("Expected one self-contained status module")
+const status = await reader.outputs[0].text()
+if (/\bfrom\s*["']@cleocode\/core|\brequire\(["']@cleocode\/core/.test(status)) throw new Error("dist/status.js imports @cleocode/core statically")
+if (/\bBun\.|\b(from\s*|import\(\s*)["'](bun:|bun["']|@opencode\/|@opentui\/)/.test(status)) throw new Error("dist/status.js references Bun or OpenCode; it must run on plain Node")
+const outputs = {
+  "cli.js": contents,
+  "status.js": status,
+  // Hand-kept and self-contained (no imports), so NodeNext consumers resolve it: test/unit/status-api-types.test.ts pins it to the source.
+  "status.d.ts": await readFile(join(root, "src/cli/status-api.d.ts"), "utf8"),
+}
 if (process.argv.includes("--check")) {
-  if (await readFile(path, "utf8").catch(() => "") !== contents) throw new Error("Stale generated CLI: dist/cli.js; run bun run build:cli")
+  for (const [name, text] of Object.entries(outputs))
+    if (await readFile(join(root, "dist", name), "utf8").catch(() => "") !== text) throw new Error(`Stale generated CLI: dist/${name}; run bun run build:cli`)
 } else {
   await mkdir(join(root, "dist"), { recursive: true })
-  await writeFile(path, contents)
-  await chmod(path, 0o755)
+  for (const [name, text] of Object.entries(outputs)) await writeFile(join(root, "dist", name), text)
+  await chmod(join(root, "dist", "cli.js"), 0o755)
 }

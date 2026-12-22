@@ -43,8 +43,8 @@ function walk(dir: string, seen = new Set<string>()): string[] {
 
 /** T245: every TS/TSX entry the package ships or exports (server.ts, rpc.ts, tui.tsx, cli/, src/, …), not only src/. */
 function packageSources(root = pkg): string[] {
-  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { files?: string[]; exports?: Record<string, string> }
-  const entries = [...(manifest.files ?? []), ...Object.values(manifest.exports ?? {})].filter((entry) => !entry.startsWith("!") && !/^(?:\.\/)?dist(?:\/|$)/.test(entry))
+  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { files?: string[]; exports?: Record<string, string | Record<string, string>> }
+  const entries = [...(manifest.files ?? []), ...Object.values(manifest.exports ?? {}).flatMap((target) => (typeof target === "string" ? [target] : Object.values(target)))].filter((entry) => !entry.startsWith("!") && !/^(?:\.\/)?dist(?:\/|$)/.test(entry))
   const seen = new Set<string>()
   const out = new Set<string>()
   for (const entry of entries) {
