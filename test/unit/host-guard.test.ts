@@ -62,6 +62,27 @@ describe("HostGuard (T197 round 3)", () => {
       expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
   })
 
+  test("round 11: a move's or hard link's source in the store is refused", () => {
+    const { data, project, guard } = setup()
+    const store = join(data, "opencode", "open-goal")
+    writeFileSync(join(store, "r1.json"), "{}")
+    writeFileSync(join(project, "x"), "x")
+    for (const command of [`mv ${store}/r1.json /tmp/x`, `gmv ${store}/r1.json /tmp/x`, `mv -f ${store}/r1.json /tmp/x`, `ln ${store}/r1.json /tmp/hard`, `ln -f ${store}/r1.json /tmp/hard`, `mv -- ${store}/r1.json /tmp/x`])
+      expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+    for (const command of ["mv x /tmp/y", `ln -s ${store}/r1.json /tmp/look`])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+  })
+
+  test("round 11: everything after -- is an operand, dash-named or not", () => {
+    const { data, project, guard } = setup()
+    writeFileSync(join(project, "x"), "x")
+    symlinkSync(data, join(project, "-d"))
+    for (const command of ["cp -R x -- -d", "rsync -a x -- -d", "cp -R -- -d /tmp/out"])
+      expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+    for (const command of ["mv -- x /tmp/y", "cp -- x /tmp/y"])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+  })
+
   test("LOW 6 (round 8): case folds per path component, from the components whose directory ignores case", () => {
     // /Top ignores case; its sub-mount /Top/Data does not.
     const exists = (p: string) => p === "/tOP"

@@ -25,6 +25,10 @@
 // GitHub proof re-fetches what it proves into the mirror, but the run
 // record's pinned remote and package prefix (<runId>.json) are trusted
 // inputs read from the store; this guard keeps accidental writes off them.
+// Also in that accepted deliberate class (round 11): a symlink created
+// earlier in the same command and then written through (the guard resolves
+// paths before the command runs), a dangling symlink that points into the
+// store, and cd -P .. out of a symlinked sibling directory.
 import { existsSync, realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { targetPaths } from "../engine/write-guard"
@@ -212,14 +216,20 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
    *  -t, --backup-dir, ln -h) is refused. */
   const copy = (name: string, args: string[]) => {
     const flags = name === "ln" ? /^-[finpvs]+$/ : /^-[finpv]+$/
-    const operands = args.filter((a) => !a.startsWith("-") || a === "-")
-    const options = args.filter((a) => a.startsWith("-") && a !== "-")
+    // Everything after "--" is an operand, dash or not (round 11).
+    const end = args.indexOf("--")
+    const head = end < 0 ? args : args.slice(0, end)
+    const operands = [...head.filter((a) => !a.startsWith("-") || a === "-"), ...(end < 0 ? [] : args.slice(end + 1))]
+    const options = head.filter((a) => a.startsWith("-") && a !== "-")
     const fileOf = (word: string) => { const at = one(word); if (!at) return false; try { return statSync(at).isFile() } catch { return false } }
     const dest = operands.length > 1 ? operands[operands.length - 1]! : name === "ln" ? "." : undefined
     const sources = operands.length > 1 ? operands.slice(0, -1) : operands
     // rsync has no plain form: any rsync naming a parent of the store is refused.
     const plain = name !== "rsync" && dest !== undefined && sources.length > 0 && options.every((o) => flags.test(o)) && sources.every(fileOf)
     const push = (word: string) => { const r = one(word); if (r === undefined) result.unresolved.push(word); else if (r) result.copies!.push(r) }
+    // A move, or a hard link, takes its SOURCE out of (or into) the store too:
+    // every source is checked whatever the form (round 11).
+    if (name === "mv" || name === "gmv" || (name === "ln" && !options.some((o) => /^-[A-Za-z]*s/.test(o) || o === "--symbolic"))) for (const s of sources) push(s)
     if (!plain) {
       for (const o of operands) push(o)
       for (const o of options) { const eq = o.indexOf("="); if (eq > 0) push(o.slice(eq + 1)); else if (/^-[A-Za-z]./.test(o)) push(o.slice(2)) }
