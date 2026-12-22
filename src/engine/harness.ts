@@ -130,8 +130,9 @@ export type DispatchedHarness = Exclude<HarnessName, "opencode">
 export const CLEO_HOOK_PROVIDER = "CLEO_HOOK_PROVIDER"
 
 /**
- * Map the dispatcher's provider id onto a harness name. Only the two values CLEO
- * actually sets are mapped; everything else is `unknown` on purpose. This is the
+ * Map the dispatcher's provider id onto a harness name. Only the values CLEO
+ * actually sets are mapped (`STOP_DISPATCH_PROVIDERS`: claude-code, codex and,
+ * since CLEO T15415, kimi); everything else is `unknown` on purpose. This is the
  * single convention — no `OCGOAL_HARNESS`, no `--harness` flag — and a transcript
  * is never consulted (a Stop payload cannot rename the harness).
  */
@@ -141,6 +142,8 @@ export function harnessFromHookProvider(value: string | undefined): DispatchedHa
       return "claude"
     case "codex":
       return "codex"
+    case "kimi":
+      return "kimi"
     default:
       return "unknown"
   }

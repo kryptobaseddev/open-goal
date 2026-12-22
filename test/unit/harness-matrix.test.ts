@@ -60,10 +60,11 @@ describe("the harness capability matrix (C5)", () => {
     expect(harnessFromHookProvider("codex")).toBe("codex")
     expect(harnessFromHookProvider(undefined)).toBe("unknown")
     expect(harnessFromHookProvider("")).toBe("unknown")
-    // Hermes and Kimi have no dispatcher value today (CLEO T13884 sets only the
-    // two above). Naming them here would be a guess, so they stay unknown.
+    // CLEO T15415 adds kimi to STOP_DISPATCH_PROVIDERS (T251).
+    expect(harnessFromHookProvider("kimi")).toBe("kimi")
+    // Hermes has no dispatcher value today. Naming it here would be a guess, so it stays unknown.
     expect(harnessFromHookProvider("hermes")).toBe("unknown")
-    expect(harnessFromHookProvider("kimi")).toBe("unknown")
+    expect(harnessFromHookProvider("Kimi")).toBe("unknown")
     expect(harnessFromHookProvider("claude")).toBe("unknown")
     expect(harnessFromHookProvider("some-harness")).toBe("unknown")
   })
@@ -153,8 +154,9 @@ describe("the harness capability matrix (C5)", () => {
       expect(adapterFor(name).capabilities).toBe(TICK_CAPABILITIES)
       expect(adapterFor(name).identity()).toEqual({ name, version: null, capabilities: null })
     }
-    // CLEO's dispatcher still sets no Kimi value, so only the seam names it.
-    expect(tickAdapter({ [CLEO_HOOK_PROVIDER]: "kimi" }).name).toBe("unknown")
+    // CLEO's dispatcher names Kimi (CLEO T15415, T251), and gets the Kimi profile.
+    expect(tickAdapter({ [CLEO_HOOK_PROVIDER]: "kimi" }).name).toBe("kimi")
+    expect(tickAdapter({ [CLEO_HOOK_PROVIDER]: "kimi" }).capabilities).toBe(adapterFor("kimi").capabilities)
   })
 
   test("under a harness without continuation the tick refuses the goal by name and never sends a Stop block (T211)", async () => {

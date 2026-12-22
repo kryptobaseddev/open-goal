@@ -14,7 +14,8 @@
 //   codex      (CLEO T13884). It knows nothing else, so version and capabilities
 //              stay null — the run says "not known on this path", never an empty
 //              array pretending to be a set
-//   kimi       T211: the one tick profile that withholds a capability, so its run
+//   kimi       CLEO_HOOK_PROVIDER=kimi (CLEO T15415, T251). T211: the one tick
+//              profile that withholds a capability, so its run
 //              records what the adapter declares for it (`continuation` is not in
 //              the list) and the documented Stop re-trigger limit
 //
