@@ -121,6 +121,8 @@ export function proofEnv(tools: ProofTools, kind: "git" | "gh" | "cleo", repo?: 
   // PATH (round 8): only the pinned tools' own directories and the host
   // PATH's root-owned directories; never a relative or other inherited entry.
   const env: Record<string, string> = { ...tools.env, PATH: childPath(tools), GH_CONFIG_DIR: tools.ghConfigDir, GH_PROMPT_DISABLED: "1" }
+  // No GIT_* from the host reaches git (proofTools drops them); GIT_COMMON_DIR above all (round 9).
+  delete env.GIT_COMMON_DIR
   if (kind === "git") Object.assign(env, { GIT_GRAFT_FILE: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", HOME: tools.home, XDG_CONFIG_HOME: tools.home, GIT_TERMINAL_PROMPT: "0" })
   if (kind === "cleo" && repo) env.GH_REPO = repo
   return env
@@ -128,7 +130,7 @@ export function proofEnv(tools: ProofTools, kind: "git" | "gh" | "cleo", repo?: 
 
 /** The flags every proof git call carries: https only, no fsmonitor, no hooks,
  *  and gh (the host's own) as the only credential helper. */
-export const proofGitFlags = (tools: ProofTools) => ["--no-replace-objects", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null",
+export const proofGitFlags = (tools: ProofTools) => ["--no-replace-objects", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null", "-c", "core.commitGraph=false", "-c", "fetch.writeCommitGraph=false", "-c", "gc.auto=0",
   "-c", "credential.helper=", "-c", `credential.helper=!'${tools.gh.replace(/'/g, "'\\''")}' auth git-credential`]
 
 /** owner/repo of a GitHub remote URL; undefined for anything else. */
@@ -163,7 +165,7 @@ export function proofPrefix(recorded: string | undefined, current: string | unde
   return { why: current === undefined ? "the run recorded no package prefix when it started, and git cannot read where it runs now" : `the run recorded no package prefix when it started, and it runs in a subdirectory (${current}), so GitHub's tree cannot be matched to its protected paths` }
 }
 
-const MIRROR_TAINT = ["objects/info/alternates", "objects/info/http-alternates", "info/grafts", "shallow"]
+const MIRROR_TAINT = ["objects/info/alternates", "objects/info/http-alternates", "info/grafts", "shallow", "commondir", "objects/info/commit-graph", "objects/info/commit-graphs"]
 const MIRROR_CONFIG = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n"
 
 /** The protected set of a commit: every path under `prefix` matching a
@@ -208,7 +210,8 @@ export async function githubProof(input: { root: string; mirror: string; remote:
   // refuses the whole act with the reason.
   let tampered: string | undefined
   const pinned: ProofRun = (command, args, cwd, t, env) => {
-    const bad = tampered ?? verifyTool(tools, command)
+    // cleo runs on node: its pinned node is re-verified too (round 9).
+    const bad = tampered ?? verifyTool(tools, command) ?? (command === tools.cleo && tools.node ? verifyTool(tools, tools.node) : undefined)
     if (bad) { tampered = bad; return Promise.resolve({ stdout: "", exit: 1 }) }
     return run(command, args, cwd, t, env)
   }

@@ -15,7 +15,15 @@
 // (command substitution, another variable, a glob, eval, an inline
 // interpreter write) is refused when the command's words name a guarded
 // spelling.
-import { existsSync, realpathSync, statSync } from "node:fs"
+//
+// Scope (owner decision, round 9; residual E, ADR-097 O1): this guard stops
+// ACCIDENTAL agent writes into the store. It is not a sandbox against a
+// deliberate same-user worker: piping text into a shell (echo ... | sh),
+// sh -ec, eval, xargs, env -C, an inline interpreter (node -e, python -c), a
+// here-string or substitution building the path, find -delete, git clean and
+// similar can still reach the store, and are accepted as that limit. The
+// GitHub proof never trusts the store's contents beyond what it re-fetches.
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { targetPaths } from "../engine/write-guard"
 
@@ -222,9 +230,18 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
     let dir = !flat && (into !== undefined || /\/$/.test(dest))
     if (!dir && !flat) try { dir = statSync(at).isDirectory() } catch {}
     if (!dir) { add(dest); return }
+    const into_ = dest.replace(/\/+$/, "")
     for (const s of sources) {
       const leaf = s.replace(/\/+$/, "").split("/").pop() ?? ""
-      add(leaf && leaf !== "." && leaf !== ".." ? `${dest.replace(/\/+$/, "")}/${leaf}` : dest)
+      add(leaf && leaf !== "." && leaf !== ".." ? `${into_}/${leaf}` : dest)
+      // A source with a trailing slash copies its contents (rsync, BSD cp -R):
+      // each top-level entry lands at dest/<entry> (round 9).
+      if (!/\/$/.test(s)) continue
+      const src = one(s)
+      if (!src) continue
+      let entries: string[] = []
+      try { entries = readdirSync(src) } catch {}
+      for (const e of entries) add(`${into_}/${e}`)
     }
   }
   for (let i = 0; i < words.length; i++) {

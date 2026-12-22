@@ -49,6 +49,17 @@ describe("HostGuard (T197 round 3)", () => {
       expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
   })
 
+  test("round 9: a source with a trailing slash copies its entries; dest/<entry> is checked", () => {
+    const { root, data, project } = setup()
+    const guard = new HostGuard(join(data, "opencode", "open-goal"), { HOME: root, XDG_DATA_HOME: data })
+    mkdirSync(join(project, "evil", "data"), { recursive: true })
+    mkdirSync(join(project, "fine", "notes"), { recursive: true })
+    for (const command of ["rsync -a evil/ ~/", "cp -R evil/ ~/", "rsync -a evil/ ~"])
+      expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+    for (const command of ["rsync -a fine/ ~/", "cp -R fine/ ~/", "rsync -a evil ~/backup/"])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+  })
+
   test("LOW 6 (round 8): case folds per path component, from the components whose directory ignores case", () => {
     // /Top ignores case; its sub-mount /Top/Data does not.
     const exists = (p: string) => p === "/tOP"

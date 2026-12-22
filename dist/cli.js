@@ -8617,7 +8617,7 @@ function withDelegate(result, text, options) {
 }
 function withDelegateLine(block, contract) {
   const line = delegateLine(contract);
-  if (!line || block.includes("Delegated owner acts (owner-set):"))
+  if (!line || block.includes(line))
     return block;
   const lines = block.split(`
 `);

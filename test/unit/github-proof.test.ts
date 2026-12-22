@@ -206,7 +206,9 @@ describe("the proof's own environment and binaries", () => {
     expect(git).toMatchObject({ GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", HOME: t.home, XDG_CONFIG_HOME: t.home })
     expect(proofEnv(t, "gh").GH_REPO).toBeUndefined()
     expect(proofEnv(t, "cleo", "acme/widgets").GH_REPO).toBe("acme/widgets")
-    expect(proofGitFlags(t).join(" ")).toContain("--no-replace-objects -c protocol.allow=never -c protocol.https.allow=always -c core.fsmonitor= -c core.hooksPath=/dev/null")
+    expect(proofGitFlags(t).join(" ")).toContain("--no-replace-objects -c protocol.allow=never -c protocol.https.allow=always -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.commitGraph=false")
+    expect(proofEnv({ ...t, env: { ...t.env, GIT_COMMON_DIR: "/evil" } }, "git").GIT_COMMON_DIR).toBeUndefined()
+    expect(proofTools({ PATH: "/usr/bin", GIT_COMMON_DIR: "/evil" }, "/p", t.home).env.GIT_COMMON_DIR).toBeUndefined()
   })
   test("MEDIUM 5 (lead decision): root-owned dirs first, then absolute PATH entries such as a user-owned Homebrew prefix; never a relative entry", () => {
     const mine = mkdtempSync(join(tmpdir(), "ocg-bin-"))
@@ -341,4 +343,42 @@ test("MEDIUM 5: a run with no recorded package prefix is refused in a subdirecto
   expect(proofPrefix(undefined, "")).toEqual({ prefix: "" })
   expect(proofPrefix("pkg/", "")).toEqual({ prefix: "pkg/" })
   expect(proofPrefix("", "pkg/")).toEqual({ prefix: "" })
+})
+
+describe("round 9", () => {
+  test("a reused mirror with commondir or a commit-graph is recreated", async () => {
+    const w = world()
+    const base = w.commit({ "oracle.txt": "v1\n", "other.txt": "o1\n" })
+    w.sh("git checkout -qb f")
+    const head = w.commit({ "oracle.txt": "v2\n" })
+    w.sh("git checkout -q main && git merge -q --no-ff --no-edit f")
+    const merge = w.sh("git rev-parse HEAD")
+    w.prs.push({ number: 1, head, merge, commits: [head], reviewer: outsider })
+    expect(w.verified(await w.prove(base, merge))).toBe(true)
+    for (const taint of ["commondir", "objects/info/commit-graph", "objects/info/commit-graphs/commit-graph-chain"]) {
+      mkdirSync(join(w.mirror, taint, ".."), { recursive: true })
+      writeFileSync(join(w.mirror, taint), "x\n")
+      expect(w.verified(await w.prove(base, merge))).toBe(true)
+      expect(await Bun.file(join(w.mirror, taint)).exists()).toBe(false)
+    }
+  })
+  test("MEDIUM: cleo's pinned node is re-verified before cleo runs", async () => {
+    const mine = mkdtempSync(join(tmpdir(), "ocg-bin-"))
+    for (const b of ["git", "gh", "cleo", "node"]) { writeFileSync(join(mine, b), "#!/bin/sh\n"); chmodSync(join(mine, b), 0o755) }
+    const tools = proofTools({ PATH: mine }, mine, join(mine, "h"))
+    expect(tools.node).toBe(join(mine, "node"))
+    const ran: string[] = []
+    const run: ProofRun = async (command) => { ran.push(command); return { stdout: "", exit: 1 } }
+    const pinnedRun = async (command: string) => {
+      // The wrapper githubProof applies to every proof process.
+      const steps = await githubProof({ root: mine, mirror: join(mine, "m.git"), remote: "https://github.com/acme/widgets.git", base: "a".repeat(40), to: "b".repeat(40), protect: ["o"], prefix: "", lineage: { sessions: new Set(), cleo: new Set() }, tools: { ...tools, gh: command } }, run)
+      const proof = steps[0]?.github
+      return proof && !proof.verified ? proof.why : ""
+    }
+    writeFileSync(join(mine, "node"), "#!/bin/sh\necho swapped\n")
+    // gh pointed at cleo's path: the first proof process is "cleo", so node is checked first.
+    expect(await pinnedRun(tools.cleo)).toContain("refused: ")
+    expect(await pinnedRun(tools.cleo)).toContain("node")
+    expect(ran).toEqual([])
+  })
 })

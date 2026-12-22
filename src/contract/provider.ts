@@ -117,7 +117,7 @@ export function withDelegate(result: ParseResult, text: string, options: ParseOp
  */
 export function withDelegateLine(block: string, contract: Contract): string {
   const line = delegateLine(contract)
-  if (!line || block.includes("Delegated owner acts (owner-set):")) return block
+  if (!line || block.includes(line)) return block
   const lines = block.split("\n")
   let at = lines.findIndex((l) => l.startsWith("Contract file: "))
   if (at < 0) at = lines.indexOf("</goal_contract>")
