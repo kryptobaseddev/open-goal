@@ -5,7 +5,7 @@
 //   cleo-goal --version             the package version
 //   cleo-goal status --json         the live goal, schemaVersion 1 (CLEO's read contract)
 //   cleo-goal status --json <slug>  one goal, live, finished or missing (open-goal.status/v1, read-only)
-//   cleo-goal start <slug> --session <id> [--json]
+//   cleo-goal start <slug> --session <id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--json]
 //                                   start a validated goal; --json prints one object, {ok, code, reason} on refusal
 //   cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]
 //                                   register the plugin in .opencode/opencode.json
@@ -42,7 +42,7 @@ import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
 import { loadContractProvider } from "../src/contract/provider"
 import { tickAdapter } from "../src/engine/harness"
 import { admitStart, commitStart, type StartPorts } from "../src/engine/start"
-import { startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
+import { parseProvenance, PROVENANCE_FLAGS, startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
 import { goalState, GoalStateError } from "../src/cli/goal-state"
 
 const argv = process.argv.slice(2)
@@ -58,7 +58,7 @@ const root = process.cwd()
 // uncaught error or a signal. Every answer goes through `answer`, which writes
 // synchronously and only once, and the guards are installed before any store
 // or contract work can throw.
-const valueFlags = new Set(["--session", "--actor", "--agent"])
+const valueFlags = new Set(["--session", "--agent", ...Object.keys(PROVENANCE_FLAGS)])
 /** The positional arguments after the subcommand, in any order among the flags. */
 const positionals = (accept: (arg: string) => boolean): string[] => {
   const out: string[] = []
@@ -116,7 +116,7 @@ const USAGE = [
   "       cleo-goal tick   (reads the harness Stop JSON on stdin; writes JSON on stdout)",
   "usage: ocg tick   (alias; same contract)",
   "       cleo-goal claim --summary <text> [--evidence C1=<note> ...]",
-  "       cleo-goal start <slug> --session <harness session id> [--actor <cleo session id>] [--agent <name>] [--json]   (start a validated goal on this harness)",
+  "       cleo-goal start <slug> --session <harness session id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--json]   (start a validated goal on this harness)",
 ]
 const usage = (): never => {
   for (const line of USAGE) console.error(line)
@@ -259,12 +259,15 @@ if (sub === "start") {
   // T266: --json is the machine surface `cleo goal start` reads: exactly one
   // object on stdout, a stable code on refusal, and every warning on stderr.
   const json = argv.includes("--json")
-  if (!slug || slug.startsWith("-") || !sessionID || sessionID.startsWith("--")) {
-    const line = "usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <cleo session id>] [--agent <name>] [--json]"
+  // T277 (CLEO D001): who started it, for whom, under which delegation, from where.
+  const parsed = parseProvenance(argv.slice(1))
+  if (!slug || slug.startsWith("-") || !sessionID || sessionID.startsWith("--") || !parsed.ok) {
+    const line = `${parsed.ok ? "" : `ocg start: ${parsed.reason}\n`}usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--json]`
     console.error(line)
     if (json) answer(startRefusal("E_USAGE", line).body, 2)
     process.exit(2)
   }
+  const provenance = parsed.provenance
   // A refusal here is never journaled as a start: admission has journaled what
   // it refused by name, and a refused write has written nothing.
   function refuse(code: StartJsonCode, reason: string): never {
@@ -282,13 +285,13 @@ if (sub === "start") {
   const started = await (async () => {
     const admitted = await admitStart(ports, { slug, sessionID, source: "command", adapter, actor, interrupted: () => interrupted })
     if (!admitted.ok) return admitted
-    const committed = commitStart(ports, admitted, { sessionID, source: "command", actor })
+    const committed = commitStart(ports, admitted, { sessionID, source: "command", actor, provenance })
     return committed.ok ? admitted : committed
   })().catch((error: unknown) => ({ ok: false as const, code: "E_INTERNAL" as const, reason: why(error) }))
   if (!started.ok) refuse(started.code, started.reason)
   const harness = adapter.identity().name
   console.error(`ocg start: started ${slug} (run ${started.state.runId}) for session ${sessionID} on ${harness}`)
-  answer(json ? startSuccess(slug, started.state.runId, harness, started.lock) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock }, 0)
+  answer(json ? startSuccess(slug, started.state.runId, harness, started.lock, provenance) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock, ...(provenance ? { provenance } : {}) }, 0)
 }
 
 if (sub === "claim") {
