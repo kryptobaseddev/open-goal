@@ -7,6 +7,7 @@ import { initialRun, type RunState } from "../../src/engine/state"
 import { parseContract } from "../../src/contract/parse"
 import type { Contract } from "../../src/contract/types"
 import { verifyClaim } from "../../src/verify/pipeline"
+import { resetContractProvider } from "../../src/contract/provider"
 import { boundedShell, type runShell, type ShellResult } from "../../src/util/shell"
 
 // T212 — CLEO's Stop dispatcher kills the goal tick at its deadline (30 s by
@@ -26,6 +27,8 @@ const MANY = { contract: parseContract(GOAL_MANY, { slug: SLUG }).contract!, tex
 const DEMO = { contract, text: GOAL }
 
 const dirs: string[] = []
+// T282: verifyClaim loads the installed core into the process-wide memo; leave none behind.
+afterAll(() => resetContractProvider())
 afterAll(() => {
   for (const d of dirs) rmSync(d, { recursive: true, force: true })
 })
