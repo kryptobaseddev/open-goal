@@ -72,9 +72,9 @@ function lexical(p: string): string {
 }
 
 /** One glob path part of only * and ? as a pattern for a name, or undefined when it holds anything
- *  else a shell may expand (a class or a brace): it then matches anything. */
+ *  else a shell may expand (a class, a brace, or a zsh or extglob alternation group): it then matches anything. */
 function globPart(part: string, fold: boolean): RegExp | undefined {
-  if (/[[\]{}]/.test(part)) return undefined
+  if (/[[\]{}()]/.test(part)) return undefined
   const out = part.replace(/[.+^$()|\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")
   try { return new RegExp(`^${out}$`, fold ? "i" : "") } catch { return undefined }
 }
@@ -145,6 +145,21 @@ export function shellWords(command: string): string[] | undefined {
       cur += s; quoted = true; i = j + 1; continue
     }
     if (c === "\\") { cur += command[i + 1] ?? ""; i += 2; continue }
+    // T291: a group glued to a word (open-(goal|x), extglob @(a|b), +(…), !(…), *(…), ?(…)) or
+    // standing as an argument (zsh's (a|b)) is a glob alternation, part of the word, not a
+    // subshell. $( and VAR=( keep their meaning; an empty () is a function definition.
+    if (c === "(") {
+      const prev = out[out.length - 1]
+      const glued = cur !== "" && !/[$=]$/.test(cur)
+      const arg = cur === "" && prev !== undefined && !SEPARATORS.has(prev) && !KEYWORDS.has(prev) && !/^[<>&]/.test(prev)
+      if (glued || arg) {
+        let depth = 0
+        let j = i
+        for (; j < command.length; j++) { if (command[j] === "(") depth++; else if (command[j] === ")" && --depth === 0) break }
+        if (j >= command.length) return undefined
+        if (j > i + 1) { cur += command.slice(i, j + 1); i = j + 1; continue }
+      }
+    }
     if (/\s/.test(c)) { if (c === "\n") { push(); out.push(";") } else push(); i++; continue }
     // Every redirection form (round 8): &>>, &>, N>>, N>|, N<>, N>&, N<&, N>, <<<, <<, <.
     const op = /^(?:&&|\|\||;;|&>>|&>|[0-9]*>>|[0-9]*>\||[0-9]*<>|[0-9]*>&|[0-9]*<&|[0-9]*>|<<<|<<|<|\||;|&|\(|\))/.exec(command.slice(i))
@@ -188,7 +203,7 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
   let base: string | undefined = cwd
   const one = (word: string): string | undefined | null => {
     if (word === "/dev/null" || word === "-" || /^\/dev\/(?:std(?:out|err)|fd\/[0-9]+|tty)$/.test(word) || /^&?[0-9]+$/.test(word) || word === "") return null
-    const glob = reaches && !/[$`]/.test(word) ? /[*?[\]{}]/.exec(word) : null
+    const glob = reaches && !/[$`]/.test(word) ? /[*?[\]{}(]/.exec(word) : null
     if (!glob) {
       const expanded = expandStatic(word, env, trustEnv)
       if (expanded === undefined || (!isAbsolute(expanded) && !base)) return undefined
@@ -380,10 +395,11 @@ export class HostGuard {
     const depth = real.split("/").filter(Boolean).length
     const parts = pattern.split("/").filter(Boolean)
     // Fail closed, as before T273 (round 2 review): a pattern the name match cannot read for sure
-    // (a character class, a brace, which may hold a slash, a "." or ".." part, "**"), or one that
-    // can match a symlink, reaches every guarded path its directory is above.
+    // (a character class, a brace, which may hold a slash, a zsh or extglob alternation group
+    // such as (a|b) or @(a|b), T291, a "." or ".." part, "**"), or one that can match a symlink,
+    // reaches every guarded path its directory is above.
     let opaque: boolean | undefined
-    const unsure = () => (opaque ??= /[[\]{}]/.test(pattern) || parts.some((p) => p === "." || p === ".." || p === "**") || globLinks(real, parts))
+    const unsure = () => (opaque ??= /[[\]{}()]/.test(pattern) || parts.some((p) => p === "." || p === ".." || p === "**") || globLinks(real, parts))
     for (const root of this.roots) {
       const r = this.relation(real, root)
       if (!r || (r === "in" && root.file)) continue

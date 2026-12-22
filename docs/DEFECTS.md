@@ -26,6 +26,7 @@ open.
 | D12 | A dying engine's final `run.json` write can undo an owner-side repair | high | fixed on main after 0.10.1 (T172, PR #17) |
 | D13 | The registry test flaked once in CI | low | **fixed on main after 0.11.0** (defect-hardening) |
 | D14 | The continue-work oracle races the automatic start | low | **fixed in 0.13.0 (T177)** |
+| D15 | The lineage lock's residual race: a witnessed entry can be lost, and a restored lock can block writers | low | **by design** (T291) |
 
 ---
 
@@ -421,3 +422,25 @@ test can observe `complete` a tick before the file exists. Six runs on unmodifie
 **Not fixed here** the fix is either a wait in the protected oracle (the goal keeps that file
 unchanged) or reordering the auto-continuation path (explicitly out of this goal's scope). Recorded so
 the next hardening pass owns it; the auto-continuation decision itself is not the defect.
+
+---
+
+## D15 — the lineage lock's residual race *(by design, T291)*
+
+**Severity** low. **Status** **by design**: an accepted limit under the owner's rule "guard against
+accidents, not adversaries".
+
+**What can happen** `goal-lineage.json` is written under `goal-lineage.json.lock`, and a lock left by a
+writer that is gone is broken by one breaker at a time through `goal-lineage.json.lock.break`
+(`src/engine/lineage-store.ts`, T263). With crash leftovers (a dead lock and a dead `.break`) plus
+several writers pausing at exact points between a judgement and the rename that acts on it:
+
+- a writer whose `witness()` already returned true can lose its entry to a merge that never saw it. The
+  engine still remembers the entry for its life and writes it again at its next witness;
+- a lock that `removeIfSame` moved aside and put back can name an owner that has finished but whose process
+  still lives. It is never judged stale, so it blocks other writers (their `witness()` returns false after
+  the wait) until that process exits.
+
+**Why it is accepted** both need a crash and a run of exact pauses together; neither is an agent
+accidentally changing goal state. The limit is stated in the header of
+`src/engine/lineage-store.ts`.

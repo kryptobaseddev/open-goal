@@ -353,6 +353,36 @@ describe("HostGuard with one file guarded (T214)", () => {
       expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
   })
 
+  test("T291: a zsh or extglob alternation near a guarded path fails closed; a copy moved aside stays removable", () => {
+    const { home, data, project } = withLineage()
+    const xdgFile = join(data, "opencode", "goal-lineage.json")
+    writeFileSync(xdgFile, "{}\n")
+    writeFileSync(`${xdgFile}.corrupt-1`, "{ not json")
+    const guard = new HostGuard(join(data, "opencode", "open-goal"), { HOME: home, XDG_DATA_HOME: data }, undefined, [xdgFile])
+    const dir = join(data, "opencode")
+    for (const command of [
+      `rm -rf ${dir}/open-(goal|x)`,
+      `rm -rf ${dir}/@(open-goal|x)`,
+      `rm -rf ${dir}/+(open-goal)`,
+      `rm -rf ${dir}/!(x)`,
+      `rm -rf ${dir}/*(open-goal)`,
+      `rm -rf ${dir}/?(o)pen-goal`,
+      `rm -f ${dir}/goal-lineage.(json|x)`,
+      `rm -f ${dir}/@(goal-lineage.json|x)`,
+      `rm -rf ${data}/open(code|x)/open-goal`,
+      `cd ${dir} && rm -f (goal-lineage.json|x)`,
+      `printf x > ${dir}/goal-lineage.(json)`,
+    ]) expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+    for (const command of [
+      `rm -f ${dir}/goal-lineage.json.corrupt-*`,
+      `rm -f ${dir}/*.corrupt-*`,
+      "rm -f tmp/@(a|b).log",
+      "rm -f tmp/open-(goal|x).log",
+      "f() { ls; }",
+      "(cd tmp && ls)",
+    ]) expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+  })
+
   test("the store keeps its rule, the file keeps its own, and neither borrows the other's", () => {
     const { data, project, file, guard } = withLineage()
     const store = join(data, "opencode", "open-goal")
