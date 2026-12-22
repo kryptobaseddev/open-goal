@@ -9931,6 +9931,49 @@ var spawnFailure = (error) => error.code === "ENOENT" ? "not found on PATH" : er
 function processTable(env = process.env, procRoot = "/proc", timeoutMs = 1000) {
   const why = [];
   const started = Date.now();
+  const table = readProc(procRoot, started + timeoutMs, why) ?? readPs(env, Math.max(1, started + timeoutMs - Date.now()), why);
+  if (table)
+    return table;
+  const now = noTableClock();
+  if (now - noTableSaidAt >= NO_TABLE_WARNING_EVERY_MS) {
+    const unsaid = noTableUnsaid ? ` [${noTableUnsaid} more failed read(s) since the last warning]` : "";
+    noTableSaidAt = now;
+    noTableUnsaid = 0;
+    console.error(`runShell: no process table could be read (${why.join("; ")}); a timed-out command's children are not ended, only the command itself${unsaid}`);
+  } else {
+    noTableUnsaid++;
+  }
+  return;
+}
+function readProc(procRoot, deadline, why) {
+  let entries;
+  try {
+    entries = readdirSync4(procRoot);
+  } catch (error) {
+    why.push(`${procRoot}: unreadable (${error.code ?? String(error)})`);
+    return;
+  }
+  const out = new Map;
+  for (const entry of entries) {
+    if (Date.now() > deadline) {
+      why.push(`${procRoot}: not read in time`);
+      return;
+    }
+    if (!/^\d+$/.test(entry))
+      continue;
+    try {
+      const stat = readFileSync7(join8(procRoot, entry, "stat"), "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/);
+      out.set(Number(entry), { ppid: Number(fields[1]), pgid: Number(fields[2]), start: fields[19] ?? "" });
+    } catch {}
+  }
+  if (out.size)
+    return out;
+  why.push(entries.length ? `${procRoot}: no process entry could be read` : `${procRoot}: no process entries`);
+  return;
+}
+function readPs(env, timeoutMs, why) {
+  const started = Date.now();
   const table = spawnSync2("ps", ["-axo", "pid=,ppid=,pgid=,lstart="], { encoding: "utf8", timeout: timeoutMs, env });
   if (table.status === 0 && typeof table.stdout === "string") {
     const out = new Map;
@@ -9953,42 +9996,6 @@ function processTable(env = process.env, procRoot = "/proc", timeoutMs = 1000) {
     const said = typeof table.stderr === "string" ? table.stderr.trim().split(`
 `)[0]?.slice(0, 120) : "";
     why.push(`ps: exit ${table.status}${said ? ` (${said})` : ""}`);
-  }
-  let entries = [];
-  try {
-    entries = readdirSync4(procRoot);
-  } catch (error) {
-    why.push(`${procRoot}: unreadable (${error.code ?? String(error)})`);
-  }
-  let out = new Map;
-  for (const entry of entries) {
-    if (Date.now() - started > timeoutMs) {
-      why.push(`${procRoot}: not read within ${timeoutMs} ms`);
-      out = new Map;
-      break;
-    }
-    if (!/^\d+$/.test(entry))
-      continue;
-    try {
-      const stat = readFileSync7(join8(procRoot, entry, "stat"), "utf8");
-      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/);
-      out.set(Number(entry), { ppid: Number(fields[1]), pgid: Number(fields[2]), start: fields[19] ?? "" });
-    } catch {}
-  }
-  if (out.size)
-    return out;
-  if (why.at(-1)?.includes("not read within")) {} else if (entries.length)
-    why.push(`${procRoot}: no process entry could be read`);
-  else if (why.length === 1)
-    why.push(`${procRoot}: no process entries`);
-  const now = noTableClock();
-  if (now - noTableSaidAt >= NO_TABLE_WARNING_EVERY_MS) {
-    const unsaid = noTableUnsaid ? ` [${noTableUnsaid} more failed read(s) since the last warning]` : "";
-    noTableSaidAt = now;
-    noTableUnsaid = 0;
-    console.error(`runShell: no process table could be read (${why.join("; ")}); a timed-out command's children are not ended, only the command itself${unsaid}`);
-  } else {
-    noTableUnsaid++;
   }
   return;
 }
@@ -10038,6 +10045,7 @@ function strays(table, self = process.pid) {
 var FREEZE_PASSES = 10;
 var FREEZE_BUDGET_MS = 500;
 var VERIFY_RESERVE_MS = 150;
+var MIN_VERIFY_MS = 20;
 function killTree(child, ports = {}) {
   const shell = child.pid;
   if (shell === undefined)
@@ -10058,6 +10066,7 @@ function killTree(child, ports = {}) {
   const started = Date.now();
   const tried = new Set;
   const frozen = new Map;
+  const sameParent = (now, was) => now.ppid === was.ppid || now.ppid === 1;
   try {
     for (let pass = 0;pass < FREEZE_PASSES; pass++) {
       const left = started + FREEZE_BUDGET_MS - VERIFY_RESERVE_MS - Date.now();
@@ -10067,8 +10076,10 @@ function killTree(child, ports = {}) {
       if (!table)
         break;
       for (const [pid, at] of frozen) {
+        if (at.settled)
+          continue;
         const now = table.get(pid);
-        if (now !== undefined && now.start === at.row.start)
+        if (now !== undefined && now.start === at.row.start && sameParent(now, at.row))
           frozen.set(pid, { ...at, row: now, settled: true });
       }
       const orphans = strays(table, ports.self);
@@ -10090,19 +10101,23 @@ function killTree(child, ports = {}) {
         break;
     }
   } finally {
-    const now = frozen.size ? read(Math.max(1, started + FREEZE_BUDGET_MS - Date.now())) : undefined;
-    if (frozen.size && !now) {
-      for (const pid of frozen.keys())
-        signal(pid, "SIGCONT");
-      console.error(`runShell: the process table could not be read again before the kill; ${frozen.size} process(es) the command started were resumed (SIGCONT), not killed, rather than risk killing a reused pid; only the shell is killed`);
-    }
-    const same = (pid, { row, settled }) => {
+    const left = started + FREEZE_BUDGET_MS - Date.now();
+    const now = frozen.size && left >= MIN_VERIFY_MS ? read(left) : undefined;
+    const same = (pid, row) => {
       const at = now?.get(pid);
-      return at !== undefined && at.start === row.start && (!settled || at.pgid === row.pgid);
+      return at !== undefined && at.start === row.start && at.pgid === row.pgid && sameParent(at, row);
     };
-    const deepestFirst = [...frozen].filter(([pid, at]) => same(pid, at)).sort((a, b) => b[1].depth - a[1].depth);
-    for (const [pid] of deepestFirst)
+    const proven = [...frozen].filter(([pid, { row }]) => same(pid, row)).sort((a, b) => b[1].depth - a[1].depth);
+    for (const [pid] of proven)
       signal(pid, "SIGKILL");
+    const killed = new Set(proven.map(([pid]) => pid));
+    const resumed = [...frozen.keys()].filter((pid) => !killed.has(pid));
+    for (const pid of resumed)
+      signal(pid, "SIGCONT");
+    if (resumed.length) {
+      const reason = !now ? left < MIN_VERIFY_MS ? "no time was left to read the process table again before the kill" : "the process table could not be read again before the kill" : "they could not be proven the same processes just before the kill";
+      console.error(`runShell: ${reason}; ${resumed.length} process(es) the command started were resumed (SIGCONT), not killed, rather than risk killing a reused pid`);
+    }
     if (!reaped())
       signal(shell, "SIGKILL");
   }

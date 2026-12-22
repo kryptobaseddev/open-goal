@@ -54,8 +54,9 @@ const spawnFailure = (error: Error) => ((error as NodeJS.ErrnoException).code ==
 
 /**
  * Every process this host can see: pid to parent, process group and start
- * time. From `ps` where there is one; from `/proc/<pid>/stat` where there is
- * not (a slim image, BusyBox). Both together get `timeoutMs`. Undefined when
+ * time. From `/proc/<pid>/stat` where there is one (Linux: start time in
+ * clock ticks); from `ps` where there is not (macOS: start time to the
+ * second). Both together get `timeoutMs`. Undefined when
  * neither can be read in time, which is said on stderr with each source and
  * why it failed (a ps timeout, its exit status, an unreadable /proc), at most
  * once a minute: a timed-out command's children are then not ended, and that
@@ -67,6 +68,58 @@ const spawnFailure = (error: Error) => ((error as NodeJS.ErrnoException).code ==
 export function processTable(env: NodeJS.ProcessEnv = process.env, procRoot = "/proc", timeoutMs = 1000): Map<number, ProcessRow> | undefined {
   const why: string[] = []
   // Short: this runs inside a check's time budget.
+  const started = Date.now()
+  // /proc first: its start time is in clock ticks, where ps's lstart is to the second.
+  const table = readProc(procRoot, started + timeoutMs, why) ?? readPs(env, Math.max(1, started + timeoutMs - Date.now()), why)
+  if (table) return table
+  const now = noTableClock()
+  if (now - noTableSaidAt >= NO_TABLE_WARNING_EVERY_MS) {
+    const unsaid = noTableUnsaid ? ` [${noTableUnsaid} more failed read(s) since the last warning]` : ""
+    noTableSaidAt = now
+    noTableUnsaid = 0
+    console.error(`runShell: no process table could be read (${why.join("; ")}); a timed-out command's children are not ended, only the command itself${unsaid}`)
+  } else {
+    noTableUnsaid++
+  }
+  return undefined
+}
+
+/** The table from `/proc/<pid>/stat`, or undefined with the reason pushed to `why`. */
+function readProc(procRoot: string, deadline: number, why: string[]): Map<number, ProcessRow> | undefined {
+  let entries: string[]
+  try {
+    entries = readdirSync(procRoot)
+  } catch (error) {
+    why.push(`${procRoot}: unreadable (${(error as NodeJS.ErrnoException).code ?? String(error)})`)
+    return undefined
+  }
+  const out = new Map<number, ProcessRow>()
+  for (const entry of entries) {
+    // A part-read table is not the table: a missing ancestor or child would be taken for absent.
+    if (Date.now() > deadline) {
+      why.push(`${procRoot}: not read in time`)
+      return undefined
+    }
+    if (!/^\d+$/.test(entry)) continue
+    // A process may exit between the listing and the read. Under churn that
+    // happens constantly, and one vanished entry must not cost the whole
+    // table: a timeout would then end only the command and say so wrongly.
+    try {
+      // "pid (comm) state ppid pgrp ... starttime(22)": the comm may hold spaces and a bracket, so read after the last ")"; field n is then at n - 3.
+      const stat = readFileSync(join(procRoot, entry, "stat"), "utf8")
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/)
+      out.set(Number(entry), { ppid: Number(fields[1]), pgid: Number(fields[2]), start: fields[19] ?? "" })
+    } catch {
+      // vanished: not in the table
+    }
+  }
+  if (out.size) return out
+  why.push(entries.length ? `${procRoot}: no process entry could be read` : `${procRoot}: no process entries`)
+  return undefined
+}
+
+/** The table from `ps`, or undefined with the reason pushed to `why`. */
+function readPs(env: NodeJS.ProcessEnv, timeoutMs: number, why: string[]): Map<number, ProcessRow> | undefined {
   const started = Date.now()
   const table = spawnSync("ps", ["-axo", "pid=,ppid=,pgid=,lstart="], { encoding: "utf8", timeout: timeoutMs, env })
   if (table.status === 0 && typeof table.stdout === "string") {
@@ -86,47 +139,6 @@ export function processTable(env: NodeJS.ProcessEnv = process.env, procRoot = "/
   } else {
     const said = typeof table.stderr === "string" ? table.stderr.trim().split("\n")[0]?.slice(0, 120) : ""
     why.push(`ps: exit ${table.status}${said ? ` (${said})` : ""}`)
-  }
-  let entries: string[] = []
-  try {
-    entries = readdirSync(procRoot)
-  } catch (error) {
-    why.push(`${procRoot}: unreadable (${(error as NodeJS.ErrnoException).code ?? String(error)})`)
-  }
-  let out = new Map<number, ProcessRow>()
-  for (const entry of entries) {
-    // A part-read table is not the table: a missing ancestor or child would be taken for absent.
-    if (Date.now() - started > timeoutMs) {
-      why.push(`${procRoot}: not read within ${timeoutMs} ms`)
-      out = new Map()
-      break
-    }
-    if (!/^\d+$/.test(entry)) continue
-    // A process may exit between the listing and the read. Under churn that
-    // happens constantly, and one vanished entry must not cost the whole
-    // table: a timeout would then end only the command and say so wrongly.
-    try {
-      // "pid (comm) state ppid pgrp ... starttime(22)": the comm may hold spaces and a bracket, so read after the last ")"; field n is then at n - 3.
-      const stat = readFileSync(join(procRoot, entry, "stat"), "utf8")
-      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/)
-      out.set(Number(entry), { ppid: Number(fields[1]), pgid: Number(fields[2]), start: fields[19] ?? "" })
-    } catch {
-      // vanished: not in the table
-    }
-  }
-  if (out.size) return out
-  if (why.at(-1)?.includes("not read within")) {
-    // said above
-  } else if (entries.length) why.push(`${procRoot}: no process entry could be read`)
-  else if (why.length === 1) why.push(`${procRoot}: no process entries`)
-  const now = noTableClock()
-  if (now - noTableSaidAt >= NO_TABLE_WARNING_EVERY_MS) {
-    const unsaid = noTableUnsaid ? ` [${noTableUnsaid} more failed read(s) since the last warning]` : ""
-    noTableSaidAt = now
-    noTableUnsaid = 0
-    console.error(`runShell: no process table could be read (${why.join("; ")}); a timed-out command's children are not ended, only the command itself${unsaid}`)
-  } else {
-    noTableUnsaid++
   }
   return undefined
 }
@@ -205,6 +217,8 @@ const FREEZE_PASSES = 10
 export const FREEZE_BUDGET_MS = 500
 /** The part of the budget kept for the read just before the kill. */
 const VERIFY_RESERVE_MS = 150
+/** Less time than this left for the read before the kill counts as no read. */
+const MIN_VERIFY_MS = 20
 
 /** What `killTree` reads and signals through; a test supplies its own. */
 export type KillTreePorts = {
@@ -247,14 +261,16 @@ export type KillTreePorts = {
  * A pid is never signalled once it may name another process. The shell's is
  * not, once Node has reaped it. Another is frozen only when its SIGSTOP
  * landed: one already gone (ESRCH) has left its pid free. And the table is
- * read again just before the kill: a frozen process whose row is gone, or
- * whose start time or group changed (someone else killed it, and its pid was
- * reused), is not killed. The group is compared only once it was seen
- * after the SIGSTOP landed: before that, a process may still have left it
- * (setsid) between the read and the stop. When that read fails, the frozen
- * set is resumed (SIGCONT, harmless even to a reused pid), only the shell is
- * killed, and that is said: a survivor is better than an unrelated process
- * killed, and better than one stopped for good.
+ * read again just before the kill: a frozen process is killed only when that
+ * read proves it the same process, with the same start time, the same group
+ * and the same parent (or PID 1). Its identity is the one first seen after
+ * its SIGSTOP landed, never overwritten after; until then, the row read
+ * before the stop, since a process may still leave its group (setsid)
+ * between the read and the stop. Every frozen process that is not proven,
+ * or when that read fails or there is no time left for it, is resumed
+ * (SIGCONT, harmless even to a reused pid), and that is said: a survivor is
+ * better than an unrelated process killed, and better than one stopped for
+ * good. The shell is killed on every path while Node has not reaped it.
  *
  * The freeze has a budget. Each pass's table read gets what is left of it,
  * less a reserve for the read before the kill, and when it runs out, or a
@@ -279,18 +295,22 @@ export function killTree(child: Pick<ChildProcess, "pid" | "exitCode" | "signalC
   if (!reaped()) signal(shell, "SIGSTOP")
   const started = Date.now()
   const tried = new Set<number>()
-  // row: as last seen; settled: seen again after its SIGSTOP landed, when nothing about it can change any more
+  // row: the identity the kill must find again. Provisional while settled is false: it was read before the
+  // SIGSTOP landed, and a process can still setsid in between. The first read after the stop that shows the
+  // same process (same start time, same parent or PID 1) records it for good: nothing about a stopped process
+  // changes, so it is never overwritten after that.
   const frozen = new Map<number, { row: ProcessRow; depth: number; settled: boolean }>()
+  const sameParent = (now: ProcessRow, was: ProcessRow) => now.ppid === was.ppid || now.ppid === 1
   try {
     for (let pass = 0; pass < FREEZE_PASSES; pass++) {
       const left = started + FREEZE_BUDGET_MS - VERIFY_RESERVE_MS - Date.now()
       if (left <= 0) break
       const table = read(left)
       if (!table) break
-      // A row read before its SIGSTOP landed may be stale: a process can still setsid in between. Re-seen now, it is settled.
       for (const [pid, at] of frozen) {
+        if (at.settled) continue
         const now = table.get(pid)
-        if (now !== undefined && now.start === at.row.start) frozen.set(pid, { ...at, row: now, settled: true })
+        if (now !== undefined && now.start === at.row.start && sameParent(now, at.row)) frozen.set(pid, { ...at, row: now, settled: true })
       }
       const orphans = strays(table, ports.self)
       const found = descendants(reaped() ? orphans : [shell, ...orphans], table)
@@ -308,19 +328,24 @@ export function killTree(child: Pick<ChildProcess, "pid" | "exitCode" | "signalC
       if (!fresh) break
     }
   } finally {
-    const now = frozen.size ? read(Math.max(1, started + FREEZE_BUDGET_MS - Date.now())) : undefined
-    if (frozen.size && !now) {
-      // Unverified, so not killed; but never left stopped for good. SIGCONT is harmless even to a reused pid.
-      for (const pid of frozen.keys()) signal(pid, "SIGCONT")
-      console.error(`runShell: the process table could not be read again before the kill; ${frozen.size} process(es) the command started were resumed (SIGCONT), not killed, rather than risk killing a reused pid; only the shell is killed`)
-    }
-    // The same process: same start time, and the same group once its group was seen settled.
-    const same = (pid: number, { row, settled }: { row: ProcessRow; settled: boolean }) => {
+    // A freeze that overran its budget has no time left to read: that is a failed read, not a 1 ms ps.
+    const left = started + FREEZE_BUDGET_MS - Date.now()
+    const now = frozen.size && left >= MIN_VERIFY_MS ? read(left) : undefined
+    // The same process, proven: same start time, same group, same parent or PID 1.
+    const same = (pid: number, row: ProcessRow) => {
       const at = now?.get(pid)
-      return at !== undefined && at.start === row.start && (!settled || at.pgid === row.pgid)
+      return at !== undefined && at.start === row.start && at.pgid === row.pgid && sameParent(at, row)
     }
-    const deepestFirst = [...frozen].filter(([pid, at]) => same(pid, at)).sort((a, b) => b[1].depth - a[1].depth)
-    for (const [pid] of deepestFirst) signal(pid, "SIGKILL")
+    const proven = [...frozen].filter(([pid, { row }]) => same(pid, row)).sort((a, b) => b[1].depth - a[1].depth)
+    for (const [pid] of proven) signal(pid, "SIGKILL")
+    // Every frozen process not killed is resumed, on every path: never stopped for good. SIGCONT is harmless even to a reused pid.
+    const killed = new Set(proven.map(([pid]) => pid))
+    const resumed = [...frozen.keys()].filter((pid) => !killed.has(pid))
+    for (const pid of resumed) signal(pid, "SIGCONT")
+    if (resumed.length) {
+      const reason = !now ? (left < MIN_VERIFY_MS ? "no time was left to read the process table again before the kill" : "the process table could not be read again before the kill") : "they could not be proven the same processes just before the kill"
+      console.error(`runShell: ${reason}; ${resumed.length} process(es) the command started were resumed (SIGCONT), not killed, rather than risk killing a reused pid`)
+    }
     if (!reaped()) signal(shell, "SIGKILL")
   }
 }

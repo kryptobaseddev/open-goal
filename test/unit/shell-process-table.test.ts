@@ -104,20 +104,76 @@ describe("the process table: ps, then /proc, then an honest warning", () => {
     const after = new Map([...before, [101, row(100, "Z")]])
     let reads = 0
     const sent: string[] = []
-    killTree(
-      { pid: 100, exitCode: null, signalCode: null },
-      {
-        self,
-        read: () => (reads++ === 0 ? before : after),
-        send: (pid, how) => {
-          if (pid === 103 && how === "SIGSTOP") throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" })
-          sent.push(`${how} ${pid}`)
+    const original = console.error
+    console.error = () => {}
+    try {
+      killTree(
+        { pid: 100, exitCode: null, signalCode: null },
+        {
+          self,
+          read: () => (reads++ === 0 ? before : after),
+          send: (pid, how) => {
+            if (pid === 103 && how === "SIGSTOP") throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" })
+            sent.push(`${how} ${pid}`)
+          },
         },
-      },
-    )
+      )
+    } finally {
+      console.error = original
+    }
     const kills = sent.filter((line) => line.startsWith("SIGKILL"))
     // deepest first by depth, the shell last; never 101 (reused) or 103 (gone before the freeze)
     expect(kills).toEqual(["SIGKILL 102", "SIGKILL 100"])
+    // 101 is resumed, not left stopped; 103 was never frozen, so it is not signalled again
+    expect(sent.filter((line) => line.startsWith("SIGCONT"))).toEqual(["SIGCONT 101"])
+  })
+
+  /** Runs killTree over `tables` (one per read, the last repeated) and returns what it sent. */
+  function killOver(tables: Array<Map<number, ProcessRow>>, self = 50): string[] {
+    let reads = 0
+    const sent: string[] = []
+    const original = console.error
+    console.error = () => {}
+    try {
+      killTree({ pid: 100, exitCode: null, signalCode: null }, { self, read: () => tables[Math.min(reads++, tables.length - 1)], send: (pid, how) => void sent.push(`${how} ${pid}`) })
+    } finally {
+      console.error = original
+    }
+    return sent
+  }
+
+  test("killTree kills several survivors deepest first by depth, and the shell last", () => {
+    const row = (ppid: number, start: string): ProcessRow => ({ ppid, pgid: 500, start })
+    // 100 (shell) -> 101 -> 102 -> 104, and 100 -> 103; listed shallow-first to rule out reverse listing order
+    const table = new Map([
+      [1, { ppid: 0, pgid: 1, start: "boot" }],
+      [50, row(1, "s")],
+      [100, row(50, "sh")],
+      [103, row(100, "D")],
+      [101, row(100, "A")],
+      [102, row(101, "B")],
+      [104, row(102, "C")],
+    ])
+    const kills = killOver([table]).filter((line) => line.startsWith("SIGKILL"))
+    expect(kills.slice(0, 2)).toEqual(["SIGKILL 104", "SIGKILL 102"])
+    expect(new Set(kills.slice(2, 4))).toEqual(new Set(["SIGKILL 101", "SIGKILL 103"]))
+    expect(kills.at(-1)).toBe("SIGKILL 100")
+    expect(kills).toHaveLength(5)
+  })
+
+  test("killTree does not kill a frozen pid whose group changed by the kill; it resumes it", () => {
+    const row = (ppid: number, pgid: number, start: string): ProcessRow => ({ ppid, pgid, start })
+    const before = new Map([
+      [1, row(0, 1, "boot")],
+      [50, row(1, 500, "s")],
+      [100, row(50, 500, "sh")],
+      [101, row(100, 500, "A")],
+    ])
+    // recorded after the stop with group 500; by the read before the kill, same start time but group 777
+    const after = new Map([...before, [101, row(100, 777, "A")]])
+    const sent = killOver([before, before, after])
+    expect(sent.filter((line) => line.startsWith("SIGKILL"))).toEqual(["SIGKILL 100"])
+    expect(sent.filter((line) => line.startsWith("SIGCONT"))).toEqual(["SIGCONT 101"])
   })
 
   test("killTree resumes what it froze and kills only the shell when the table cannot be read again before the kill", () => {
