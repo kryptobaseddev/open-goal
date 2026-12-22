@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
 import { contractProvider, lockOf, loadContractProvider, loadCore, resetContractProvider } from "../../src/contract/provider"
 import { projectInventory } from "../../src/engine/inventory"
-import { divergenceOf, lockedContract, type ContractStoreReader } from "../../src/engine/locked-contract"
+import { divergenceOf, lockedContract, lockProviderOf, type ContractStoreReader } from "../../src/engine/locked-contract"
 import { recoverRuns } from "../../src/engine/run-recovery"
 import { Store } from "../../src/engine/store"
 import { initialRun, type RunState } from "../../src/engine/state"
@@ -56,8 +56,8 @@ function harness(lock: string) {
     const state = runs.get(SLUG)!
     runs.set(SLUG, { ...state, claim: { at: 1, turn: state.turn, summary: "s", evidence: {} } })
   }
-  const once = (load: () => ReturnType<typeof stubCore>, startProvider?: string) =>
-    tick({ root, store, fingerprint: () => "fp", now: 10, verify: (s, c, text) => verifyClaim(c, s, { root, contractText: text, loadCore: load, startProvider: () => startProvider }) })
+  const once = (load: () => ReturnType<typeof stubCore>, lockProvider?: string) =>
+    tick({ root, store, fingerprint: () => "fp", now: 10, verify: (s, c, text) => verifyClaim(c, s, { root, contractText: text, loadCore: load, lockProvider: () => lockProvider }) })
   return { root, runs, events, claim, once }
 }
 
@@ -138,7 +138,7 @@ test("with core missing after a start under a skewed core, the tick says the ins
   expect(state.status).toBe("running")
   const said = state.verdict?.lines.join(" ") ?? ""
   expect(said).toContain("could not be reproduced by the installed contract provider (bundled")
-  expect(said).toContain("started under cleocode-core@2099.1.1")
+  expect(said).toContain("written under cleocode-core@2099.1.1")
   expect(said).not.toContain("goal.yaml changed")
 })
 
@@ -168,4 +168,48 @@ test("restart recovery and the inventory, served by a skewed core, resume and li
   expect(store.readRun(SLUG)!.status).toBe("running")
   const row = projectInventory(store, host.runs.values())[0]!
   expect(row.valid).toBe(true)
+})
+
+test("with core missing, the message names the provider that wrote the current lock: the latest amendment of the run, else the start (T283)", async () => {
+  const ledger: Array<Record<string, unknown> & { type: string }> = [
+    { type: "start", runId: "r0", lock: "old", contractProvider: "cleocode-core@1.0.0" },
+    { type: "amended", newLock: "L2", contractProvider: "cleocode-core@1.0.0" },
+    { type: "start", runId: "r1", lock: "L1", contractProvider: "bundled" },
+  ]
+  const store = { recent: () => ledger } as unknown as Pick<Store, "recent">
+  const run = { slug: SLUG, runId: "r1", lock: "L2" }
+  // An amendment of an earlier run never names this run's lock.
+  expect(lockProviderOf(store, run)).toBe("bundled")
+  ledger.push({ type: "amended", newLock: "L2", contractProvider: "cleocode-core@2099.1.1" })
+  expect(lockProviderOf(store, run)).toBe("cleocode-core@2099.1.1")
+  // An amendment that did not record its provider falls back to the start.
+  ledger.push({ type: "amended", newLock: "L3" })
+  expect(lockProviderOf(store, { ...run, lock: "L3" })).toBe("bundled")
+  // A bundled start amended under the skewed core: the tick, with core missing, says so.
+  const h = harness(await stubLock(GOAL))
+  writeFileSync(join(h.root, "proof.txt"), "ok\n")
+  h.claim()
+  await h.once(() => loadContractProvider(async () => ({ reason: "not-installed" })), lockProviderOf(store, run))
+  const said = h.runs.get(SLUG)!.verdict?.lines.join(" ") ?? ""
+  expect(said).toContain("written under cleocode-core@2099.1.1")
+  expect(said).not.toContain("goal.yaml changed")
+})
+
+test("restart recovery, served by a skewed core, repairs a corrupt run.json the bundled copy locked instead of reporting it unprovable (T283)", async () => {
+  const lock = lockOf(GOAL)
+  await stubCore()
+  const root = mkdtempSync(join(tmpdir(), "ocg-skew-repair-"))
+  dirs.push(root)
+  const store = new Store(root, undefined, { log: () => {} })
+  mkdirSync(store.dir(SLUG), { recursive: true })
+  writeFileSync(store.contractPath(SLUG), GOAL)
+  store.writeContractSnapshot(SLUG, "r1", lock, GOAL)
+  store.ledger(SLUG, { type: "start", runId: "r1", sessionID: "ses_x", lock })
+  writeFileSync(join(store.dir(SLUG), "run.json"), "{ not json")
+  const host = { store, runs: new Map<string, RunState>(), amendmentReviews: { all: () => [] }, recoveredAmendmentRuns: new Set<string>(), pendingResumes: [] as RunState[], notice: () => {} }
+  recoverRuns(host)
+  const types = store.recent(SLUG, 100).map((e) => e.type)
+  expect(types).toContain("run-state-repaired")
+  expect(types).not.toContain("run-state-unprovable")
+  expect(store.readRun(SLUG)).toMatchObject({ runId: "r1", lock, status: "paused" })
 })

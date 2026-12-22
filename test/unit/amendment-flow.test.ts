@@ -280,6 +280,8 @@ describe("amendments under lock skew (T279)", () => {
     const result: any = await f.flow.proposeAmendment("ses_a", { slug: "demo", expectedLock: state.lock, yaml: TIMEOUT, rationale: "longer timeout" })
     expect(result).toMatchObject({ applied: true, appliedBy: "agent-policy" })
     expect(f.reviews.get(result.decisionId)!.status).toBe("succeeded")
+    // T283: the commit records the provider that wrote the new lock.
+    expect(f.ledger().find((e) => e.type === "amended")?.contractProvider).toBe("cleocode-core@2099.1.1")
     expect(executing(f)).toEqual([])
     expect(readFileSync(f.store.contractPath("demo"), "utf8")).toBe(TIMEOUT)
     expect(f.store.readRun("demo")!.lock).toBe(f.store.readContract("demo")!.lock)

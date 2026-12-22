@@ -134,8 +134,10 @@ export function repairRunState(host: RecoveryHost, slug: string, text: string, d
   const plain = join(host.store.locate(slug), "evidence", runId, "contract.yaml")
   const source = existsSync(snapshot) ? snapshot : existsSync(plain) ? plain : undefined
   if (!source) return undefined
-  const parsed = parseContract(readFileSync(source, "utf8"), { slug })
-  if (!parsed.contract || parsed.lock !== lock) return undefined
+  const snapshotText = readFileSync(source, "utf8")
+  const parsed = parseContract(snapshotText, { slug })
+  // T283: checkLockSettled, so a snapshot only the other contract provider reproduces is skew, not unprovable.
+  if (!parsed.contract || !checkLockSettled(snapshotText, lock).ok) return undefined
 
   const kept = host.store.keepCorruptRun(slug, text)
   const lastTurn = host.store.recent(slug, 5000).filter((e) => e.type === "turn" && typeof e.turn === "number").at(-1)

@@ -88,6 +88,9 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
       await host.transcript(state.sessionID, `◎ owner paused the goal (${state.title}). Stand by; the owner resumes it with /goal resume.`)
       return { ok: true, message: `Goal paused: ${state.title} — /goal resume · /goal abort` }
     case "resume": {
+      // T280: as start.ts does (T268), the fingerprint is awaited before any
+      // field changes, so no reader sees a running state that is not persisted.
+      const resumeFingerprint = await fingerprint(host.executionRoot(contract))
       if (state.status === "budget_limited") return { ok: false, message: "The goal used its budget. Raise budget in goal.yaml and start a new run, or abort it." }
       if (state.status === "backstop_limited") return { ok: false, message: "The goal stopped at the turn backstop because no budget was set. Set budget.turns in goal.yaml and amend it, or abort it." }
       // T091: a resume is idempotent — an already-running run journals no
@@ -103,7 +106,7 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
       state.blocker = undefined
       state.wrapup = false
       setStatus(state, "running")
-      state.fingerprint = await fingerprint(host.executionRoot(contract))
+      state.fingerprint = resumeFingerprint
       host.persist(state, { announce: [{ type: "resumed", by: "owner" }] })
       await host.transcript(state.sessionID, `◎ owner resumed the goal. Re-read the contract and the current repository state, then continue from the first unfinished step.`)
       // While a turn is still busy the end-of-turn continuation admits
