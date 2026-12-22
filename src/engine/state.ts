@@ -63,7 +63,7 @@ export type TranscriptCursor = { path: string; ino: number; offset: number; tool
  * or an orchestrator starts a goal with no human step, so the start says who
  * did it. Recorded, not enforced. Every key is optional.
  */
-export type StartProvenance = { actor?: string; onBehalfOf?: string; delegation?: string; source?: string }
+export type StartProvenance = { actor?: string; onBehalfOf?: string; delegation?: string; source?: string; agent?: string }
 
 export type RunState = {
   version: 1

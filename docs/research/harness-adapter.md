@@ -329,14 +329,17 @@ run's start recorded one.
 
 **Start provenance (T277, CLEO decision D001).** Leads and orchestrators start
 goals with no human step, so every start can say who did it. `ocg start` takes
-`--actor <id>`, `--on-behalf-of <id>`, `--delegation <ref>` and
-`--source <text>`, optional and in any order. Each value is a single line of
-1 to 200 characters, given once; anything else is `E_USAGE` and starts nothing.
-They are kept verbatim as `provenance: {actor, onBehalfOf, delegation, source}`
-(only the keys given) on the run (`RunState.provenance`), on its `start` ledger
-line, in the `--json` success line and in `status --json <slug>`. The in-process
+`--actor <id>`, `--on-behalf-of <id>`, `--delegation <ref>`,
+`--source <text>` and `--agent <name>` (T281), optional and in any order, as
+`--flag value` or `--flag=value` (as is `--session`). Each value is a single
+line of 1 to 200 characters, given once; anything else is `E_USAGE` and starts
+nothing. An empty value (`--actor ""`, an unset variable) is absent. An absent
+actor falls back to `CLEO_SESSION_ID` and an absent agent to `CLEO_AGENT_ID`,
+when that is a valid value. They are kept verbatim as
+`provenance: {actor, onBehalfOf, delegation, source, agent}` (only the keys
+present) on the run (`RunState.provenance`), on its `start` ledger line, in the `--json` success line and in `status --json <slug>`. The in-process
 engine passes none through `commitStart`. Recorded, not enforced.
-`--actor` also still fills the start line's `actorSessionID`, as before.
+The actor and agent also still fill the start line's `actorSessionID` and `agent`, as before.
 
 ## Adding a harness
 
