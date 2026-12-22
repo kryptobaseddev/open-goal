@@ -34,6 +34,6 @@ describe("ledger() (T259)", () => {
   test("a torn tail is still ignored, a whole tail counts, and a missing ledger is still no ledger.jsonl", async () => {
     expect(await ledger(hostWith('{"type":"a"}\n{"type":"b"}\n{"ty'))).toEqual([{ type: "a" }, { type: "b" }])
     expect(await ledger(hostWith('{"type":"a"}\n{"type":"b"}'))).toEqual([{ type: "a" }, { type: "b" }])
-    expect(ledger(hostWith())).rejects.toThrow("no ledger.jsonl for demo")
+    await expect(ledger(hostWith())).rejects.toThrow("no ledger.jsonl for demo")
   })
 })

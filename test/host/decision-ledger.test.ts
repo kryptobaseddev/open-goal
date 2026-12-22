@@ -7,7 +7,7 @@
 //     summary event (the TUI renders the decision first and queues the
 //     summary digest behind it — proven live by the pty gate)
 import { test, expect } from "bun:test"
-import { goalHost, ledger, newSession, script, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, script, waitLedger, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 import { GoalRpc } from "../../src/rpc"
 
@@ -58,15 +58,17 @@ test("decision ledger: emissions traced with choices; the next owner act resolve
 
     // --- the wire order at the transition: decision first, summary after.
     // Grace-wait (the v0.3.1 summary.test lesson): the rpc events can lag
-    // run.json under load — polling the wire beats one-shot reads.
-    const decisionOnWire = await until(async () => wire.includes("decision:needs_review"), 15000, 100)
+    // run.json under load — polling the wire beats one-shot reads. T261: wait
+    // for BOTH events; the summary can reach the wire after the decision.
+    await until(async () => wire.includes("decision:needs_review") && wire.includes("summary"), 15000, 100)
     const decisionIdx = wire.indexOf("decision:needs_review")
     const summaryIdx = wire.indexOf("summary")
     expect(decisionIdx).toBeGreaterThanOrEqual(0)
     expect(summaryIdx).toBeGreaterThan(decisionIdx)
 
-    // --- the emission left a ledger trace with its choices
-    const events = await ledger(host, "review")
+    // --- the emission left a ledger trace with its choices (T233: run.json
+    // can precede its ledger events, so wait for the decision event itself)
+    const events = await waitLedger(host, "review", (es) => es.some((e) => e.type === "decision" && e.kind === "needs_review"))
     const decision = events.find((e) => e.type === "decision" && e.kind === "needs_review")
     expect(decision).toBeTruthy()
     expect(decision.decisionId).toMatch(/^[0-9a-f-]{36}$/)

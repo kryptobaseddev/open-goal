@@ -120,6 +120,19 @@ describe("HostGuard (T197 round 3)", () => {
     expect(guard.check("shell", sh("cd . -- && printf x > r1.json"), project)).toBeUndefined()
   })
 
+  test("T262: cd - and cd -- - go to OLDPWD, an unknown directory, never <cwd>/- or HOME", () => {
+    const { home, project, guard } = setup()
+    for (const cd of ["cd -", "cd -- -", "cd -L -"]) {
+      const found = shellTargets(`${cd} && printf x > r1.json`, project, { HOME: home })
+      expect({ cd, targets: found.targets, unresolved: found.unresolved }).toEqual({ cd, targets: [], unresolved: [`cd -`, "r1.json"] })
+      // Unknown, so a write that names the store is refused; a plain one is not.
+      expect(guard.check("shell", sh(`${cd} && printf x > open-goal/r1.json`), project)).toContain("cannot resolve")
+      expect(guard.check("shell", sh(`${cd} && printf x > r1.json`), project)).toBeUndefined()
+    }
+    // "cd -- -s" is still the directory -s, not OLDPWD.
+    expect(shellTargets("cd -- -s && printf x > r1.json", project, {}).targets).toEqual([join(project, "-s", "r1.json")])
+  })
+
   test("LOW 6 (round 8): case folds per path component, from the components whose directory ignores case", () => {
     // /Top ignores case; its sub-mount /Top/Data does not.
     const exists = (p: string) => p === "/tOP"
