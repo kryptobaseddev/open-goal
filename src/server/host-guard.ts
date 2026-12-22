@@ -27,9 +27,9 @@
 // inputs read from the store; this guard keeps accidental writes off them.
 // Also in that accepted deliberate class (round 11): a symlink created
 // earlier in the same command and then written through (the guard resolves
-// paths before the command runs), a dangling symlink that points into the
-// store, and cd -P .. out of a symlinked sibling directory.
-import { existsSync, realpathSync, statSync } from "node:fs"
+// paths before the command runs), and cd -P .. out of a symlinked sibling
+// directory. A dangling symlink is followed (round 12), so it is not.
+import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { targetPaths } from "../engine/write-guard"
 
@@ -41,11 +41,19 @@ export type GuardEnv = { HOME?: string; XDG_DATA_HOME?: string }
 export function realOrParent(p: string): string {
   let at = "/"
   const parts = (isAbsolute(p) ? p : resolve(p)).split("/").filter((s) => s && s !== ".")
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i]!
+  let hops = 0
+  while (parts.length) {
+    const part = parts.shift()!
     if (part === "..") { at = dirname(at); continue }
     const next = join(at, part)
-    try { at = realpathSync.native(next) } catch { return lexical(join(next, ...parts.slice(i + 1))) }
+    try { at = realpathSync.native(next); continue } catch {}
+    // A dangling symlink (round 12): follow its target (up to 40 hops), so a
+    // write through it is judged where it lands, not where the link sits.
+    let target: string | undefined
+    try { if (lstatSync(next).isSymbolicLink()) target = readlinkSync(next) } catch {}
+    if (target === undefined || ++hops > 40) return lexical(join(next, ...parts))
+    if (isAbsolute(target)) at = "/"
+    parts.unshift(...target.split("/").filter((s) => s && s !== "."))
   }
   return at
 }
@@ -184,7 +192,9 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
     const args = w.slice(1)
     if (!name) return
     if (name === "cd" || name === "pushd" || name === "popd") {
-      const dir = args.find((a) => !a.startsWith("-"))
+      // After "--" the next word is the directory, dash or not (round 12).
+      const end = args.indexOf("--")
+      const dir = end >= 0 ? args[end + 1] : args.find((a) => !a.startsWith("-"))
       if (dir !== undefined) add(dir, false)
       const expanded = dir === undefined ? env.HOME : expandStatic(dir, env, trustEnv)
       base = expanded !== undefined && base ? resolve(base, expanded) : expanded !== undefined && isAbsolute(expanded) ? expanded : undefined

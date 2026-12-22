@@ -83,6 +83,32 @@ describe("HostGuard (T197 round 3)", () => {
       expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
   })
 
+  test("round 12: a dangling symlink into the store is followed (shell redirect, cp, write tool)", () => {
+    const { data, project, guard } = setup()
+    const store = join(data, "opencode", "open-goal")
+    symlinkSync(join(store, "gone.json"), join(project, "dangling"))
+    symlinkSync("dangling", join(project, "hop"))
+    symlinkSync(join(store, "missing-dir", "deeper"), join(project, "ddir"))
+    writeFileSync(join(project, "x"), "x")
+    for (const command of ["printf x > dangling", "printf x > hop", "cp x dangling", "printf x > ddir/f", "cp x ddir/"])
+      expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+    expect(guard.check("write", { path: "dangling" }, project)).toContain("belongs to the goal host")
+    expect(guard.check("edit", { path: join(project, "hop") }, project)).toContain("belongs to the goal host")
+    // A dangling link elsewhere, and a loop, stay ordinary.
+    symlinkSync("/tmp/ocg-nowhere-x/y", join(project, "elsewhere"))
+    symlinkSync("loop2", join(project, "loop1"))
+    symlinkSync("loop1", join(project, "loop2"))
+    for (const command of ["printf x > elsewhere", "printf x > loop1"])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+  })
+
+  test("round 12: cd takes the word after -- as its directory", () => {
+    const { data, project, guard } = setup()
+    symlinkSync(join(data, "opencode", "open-goal"), join(project, "-s"))
+    expect(guard.check("shell", sh("cd -- -s && printf x > r1.json"), project)).toContain("belongs to the goal host")
+    expect(guard.check("shell", sh("cd -- . && printf x > r1.json"), project)).toBeUndefined()
+  })
+
   test("LOW 6 (round 8): case folds per path component, from the components whose directory ignores case", () => {
     // /Top ignores case; its sub-mount /Top/Data does not.
     const exists = (p: string) => p === "/tOP"
