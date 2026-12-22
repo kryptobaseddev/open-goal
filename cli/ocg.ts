@@ -4,6 +4,9 @@
 //
 //   cleo-goal --version             the package version
 //   cleo-goal status --json         the live goal, schemaVersion 1 (CLEO's read contract)
+//   cleo-goal status --json <slug>  one goal, live, finished or missing (open-goal.status/v1, read-only)
+//   cleo-goal start <slug> --session <id> [--json]
+//                                   start a validated goal; --json prints one object, {ok, code, reason} on refusal
 //   cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]
 //                                   register the plugin in .opencode/opencode.json
 //   cleo-goal export --json [--slug <slug>] [--out <file>]
@@ -39,6 +42,8 @@ import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
 import { loadContractProvider } from "../src/contract/provider"
 import { tickAdapter } from "../src/engine/harness"
 import { admitStart, commitStart, type StartPorts } from "../src/engine/start"
+import { startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
+import { goalState } from "../src/cli/goal-state"
 
 const argv = process.argv.slice(2)
 const sub = argv[0]
@@ -50,7 +55,7 @@ const root = process.cwd()
 const store = new Store(root)
 const USAGE = [
   "usage: cleo-goal --version",
-  "       cleo-goal status --json",
+  "       cleo-goal status --json [<slug>]   (with a slug: that goal's open-goal.status/v1 state, read-only)",
   "       cleo-goal rollup [--json]",
   "       cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]",
   "       cleo-goal export --json [--slug <slug>] [--out <file>]   (read-only bundle of every goal folder)",
@@ -59,7 +64,7 @@ const USAGE = [
   "       cleo-goal tick   (reads the harness Stop JSON on stdin; writes JSON on stdout)",
   "usage: ocg tick   (alias; same contract)",
   "       cleo-goal claim --summary <text> [--evidence C1=<note> ...]",
-  "       cleo-goal start <slug> --session <harness session id> [--actor <cleo session id>] [--agent <name>]   (start a validated goal on this harness)",
+  "       cleo-goal start <slug> --session <harness session id> [--actor <cleo session id>] [--agent <name>] [--json]   (start a validated goal on this harness)",
 ]
 const usage = (): never => {
   for (const line of USAGE) console.error(line)
@@ -76,6 +81,17 @@ await loadContractProvider()
 
 if (sub === "status") {
   if (!argv.includes("--json")) usage()
+  // T266: with a slug, that one goal in the stable open-goal.status/v1 schema, read-only.
+  const target = argv.slice(1).find((a) => !a.startsWith("-"))
+  if (target !== undefined) {
+    try {
+      process.stdout.write(`${JSON.stringify(goalState(store, target))}\n`)
+      process.exit(0)
+    } catch (error) {
+      process.stdout.write(`${JSON.stringify({ ok: false, code: "E_STATUS", reason: error instanceof Error ? error.message : String(error) })}\n`)
+      process.exit(1)
+    }
+  }
   try {
     // T171 — when the contract names a CLEO saga/epics/tasks, append the
     // read-only evidence rollup. No cleo block ⇒ no CLI spawn and the exact
@@ -182,16 +198,22 @@ if (sub === "install") {
 if (sub === "start") {
   const slug = argv[1]
   const sessionID = flag("--session")
-  if (!slug || slug.startsWith("-") || !sessionID) {
-    console.error("usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <cleo session id>] [--agent <name>]")
+  // T266: --json is the machine surface `cleo goal start` reads: exactly one
+  // object on stdout, a stable code on refusal, and every warning on stderr.
+  const json = argv.includes("--json")
+  if (!slug || slug.startsWith("-") || !sessionID || sessionID.startsWith("--")) {
+    const line = "usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <cleo session id>] [--agent <name>] [--json]"
+    console.error(line)
+    if (json) process.stdout.write(`${JSON.stringify(startRefusal("E_USAGE", line).body)}\n`)
     process.exit(2)
   }
   // A refusal here is never journaled as a start: admission has journaled what
   // it refused by name, and a refused write has written nothing.
-  function refuse(reason: string): never {
+  function refuse(code: StartJsonCode, reason: string): never {
     console.error(`ocg start: ${reason}`)
-    process.stdout.write(`${JSON.stringify({ ok: false, slug, reason })}\n`)
-    process.exit(1)
+    const refusal = startRefusal(code, reason)
+    process.stdout.write(`${JSON.stringify(json ? refusal.body : { ok: false, slug, reason })}\n`)
+    process.exit(json ? refusal.exit : 1)
   }
   const adapter = tickAdapter(process.env)
   // T213: say so when the harness is not known. The run records its harness
@@ -200,12 +222,16 @@ if (sub === "start") {
     console.error('ocg start: warning: CLEO_HOOK_PROVIDER is not set or is not recognised, so the run will record its harness as "unknown". Set it to claude-code or codex, as `cleo goal install` does.')
   const actor = { sessionID: flag("--actor") ?? process.env.CLEO_SESSION_ID, agent: flag("--agent") ?? process.env.CLEO_AGENT_ID }
   const ports: StartPorts = { root, runs: new Map(), store, cache: new Map() }
-  const admitted = await admitStart(ports, { slug, sessionID, source: "command", adapter, actor })
-  if (!admitted.ok) refuse(admitted.reason)
-  const committed = commitStart(ports, admitted, { sessionID, source: "command", actor })
-  if (!committed.ok) refuse(committed.reason)
-  console.error(`ocg start: started ${slug} (run ${admitted.state.runId}) for session ${sessionID} on ${adapter.identity().name}`)
-  process.stdout.write(`${JSON.stringify({ ok: true, slug, runId: admitted.state.runId, sessionID, harness: adapter.identity().name, lock: admitted.lock })}\n`)
+  const started = await (async () => {
+    const admitted = await admitStart(ports, { slug, sessionID, source: "command", adapter, actor })
+    if (!admitted.ok) return admitted
+    const committed = commitStart(ports, admitted, { sessionID, source: "command", actor })
+    return committed.ok ? admitted : committed
+  })().catch((error: unknown) => ({ ok: false as const, code: "E_INTERNAL" as const, reason: error instanceof Error ? error.message : String(error) }))
+  if (!started.ok) refuse(started.code, started.reason)
+  const harness = adapter.identity().name
+  console.error(`ocg start: started ${slug} (run ${started.state.runId}) for session ${sessionID} on ${harness}`)
+  process.stdout.write(`${JSON.stringify(json ? startSuccess(slug, started.state.runId, harness, started.lock) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock })}\n`)
   process.exit(0)
 }
 

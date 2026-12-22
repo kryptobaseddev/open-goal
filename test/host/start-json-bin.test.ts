@@ -1,0 +1,103 @@
+import { afterAll, describe, expect, test } from "bun:test"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+// T266 — `cleo goal start` (cleocode T15448) shells out to the published bin
+// and never parses prose: `node dist/cli.js start --json` prints exactly one
+// JSON object on stdout, warnings go to stderr, and `status --json <slug>`
+// answers in open-goal.status/v1 before and after.
+
+const DIST = join(import.meta.dir, "..", "..", "dist", "cli.js")
+const dirs: string[] = []
+afterAll(() => {
+  for (const d of dirs) rmSync(d, { recursive: true, force: true })
+})
+
+const GOAL = (slug: string, check = "check: {kind: file, path: proof.txt}") => `schema: goal/v1
+id: ${slug}
+title: a goal CLEO starts
+intent:
+  verbatim: "make proof.txt exist"
+outcome: proof.txt exists
+non_goals: [Touching anything else]
+criteria:
+  - id: C1
+    statement: proof.txt SHALL exist
+    ${check}
+verification: {mode: host}
+`
+
+function project(slug: string, goal: string) {
+  const root = mkdtempSync(join(tmpdir(), "ocg-start-json-"))
+  dirs.push(root)
+  const goalDir = join(root, ".opencode", "goals", slug)
+  mkdirSync(goalDir, { recursive: true })
+  writeFileSync(join(goalDir, "goal.yaml"), goal)
+  const env = { ...(process.env as Record<string, string>), GIT_AUTHOR_NAME: "h", GIT_AUTHOR_EMAIL: "h@test.invalid", GIT_COMMITTER_NAME: "h", GIT_COMMITTER_EMAIL: "h@test.invalid" }
+  for (const args of [["init", "-q", "-b", "main"], ["add", "."], ["commit", "-q", "-m", "seed"]]) Bun.spawnSync(["git", ...args], { cwd: root, env, stdout: "pipe", stderr: "pipe" })
+  return { root, runFile: join(goalDir, "run.json") }
+}
+
+async function bin(root: string, args: string[], extraEnv: Record<string, string | undefined> = {}) {
+  const base = { ...(process.env as Record<string, string>) }
+  delete base.CLEO_HOOK_PROVIDER
+  const env = Object.fromEntries(Object.entries({ ...base, ...extraEnv }).filter(([, v]) => v !== undefined)) as Record<string, string>
+  const proc = Bun.spawn(["node", DIST, ...args], { cwd: root, stdin: "ignore", stdout: "pipe", stderr: "pipe", env })
+  const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
+  return { stdout, stderr, code: Number(code) }
+}
+
+/** stdout is exactly one JSON object and a newline: nothing else, never prose. */
+const one = (stdout: string) => {
+  expect(stdout.endsWith("\n")).toBe(true)
+  expect(stdout.trimEnd().split("\n")).toHaveLength(1)
+  return JSON.parse(stdout)
+}
+
+describe.skipIf(!Bun.which("node"))("node dist/cli.js start --json (T266)", () => {
+  test("starts: one object {ok, runId, slug, harness, lock}; the warning and the started line on stderr; status reads it live", async () => {
+    const p = project("driven", GOAL("driven"))
+    expect(one((await bin(p.root, ["status", "--json", "driven"])).stdout)).toMatchObject({ schema: "open-goal.status/v1", state: "missing", status: "draft" })
+    // no CLEO_HOOK_PROVIDER: the harness warning must stay off stdout
+    const started = await bin(p.root, ["start", "driven", "--session", "ses_worker", "--json"])
+    expect(started.code).toBe(0)
+    const body = one(started.stdout)
+    expect(Object.keys(body)).toEqual(["ok", "runId", "slug", "harness", "lock"])
+    expect(body).toMatchObject({ ok: true, slug: "driven", harness: "unknown" })
+    expect(started.stderr).toContain("warning: CLEO_HOOK_PROVIDER is not set")
+    expect(started.stderr).toContain("ocg start: started driven")
+    const status = await bin(p.root, ["status", "--json", "driven"])
+    expect(status.code).toBe(0)
+    expect(one(status.stdout)).toEqual({ schema: "open-goal.status/v1", slug: "driven", state: "live", status: "running", runId: body.runId, lock: body.lock, harness: "unknown", turn: 0, lastTick: null, holds: [], updatedAt: expect.any(Number) })
+    // a second start is refused with its code, a non-zero exit, and no prose on stdout
+    const again = await bin(p.root, ["start", "driven", "--session", "ses_other", "--json"], { CLEO_HOOK_PROVIDER: "claude-code" })
+    expect(again.code).toBe(1)
+    expect(one(again.stdout)).toEqual({ ok: false, code: "E_GOAL_LIVE", reason: 'Refused: goal "driven" is already running in another session (ses_worker).' })
+  }, 30000)
+
+  test("refuses by code: a harness that cannot run the goal, a missing goal, and a usage error", async () => {
+    const p = project("human", GOAL("human", 'check: {kind: human, ask: "Did the owner review it?"}'))
+    const refused = await bin(p.root, ["start", "human", "--session", "ses_worker", "--json"], { CLEO_HOOK_PROVIDER: "claude-code" })
+    expect(refused.code).toBe(1)
+    expect(one(refused.stdout)).toMatchObject({ ok: false, code: "E_CAPABILITY" })
+    expect(existsSync(p.runFile)).toBe(false)
+    const missing = await bin(p.root, ["start", "nowhere", "--session", "ses_worker", "--json"], { CLEO_HOOK_PROVIDER: "claude-code" })
+    expect(missing.code).toBe(1)
+    expect(one(missing.stdout)).toMatchObject({ ok: false, code: "E_CONTRACT" })
+    const usage = await bin(p.root, ["start", "human", "--json"])
+    expect(usage.code).toBe(2)
+    expect(one(usage.stdout)).toMatchObject({ ok: false, code: "E_USAGE" })
+    expect(one((await bin(p.root, ["status", "--json", "nowhere"])).stdout)).toMatchObject({ state: "missing", status: null })
+  }, 30000)
+
+  test("without --json the start answers as it always did", async () => {
+    const p = project("plain", GOAL("plain"))
+    const started = await bin(p.root, ["start", "plain", "--session", "ses_worker"], { CLEO_HOOK_PROVIDER: "claude-code" })
+    expect(started.code).toBe(0)
+    expect(one(started.stdout)).toMatchObject({ ok: true, slug: "plain", sessionID: "ses_worker", harness: "claude" })
+    const again = await bin(p.root, ["start", "plain", "--session", "ses_other"], { CLEO_HOOK_PROVIDER: "claude-code" })
+    expect(again.code).toBe(1)
+    expect(Object.keys(one(again.stdout))).toEqual(["ok", "slug", "reason"])
+  }, 30000)
+})

@@ -1,0 +1,96 @@
+// T266 — `ocg status --json <slug>`: one goal's state in a stable schema,
+// `open-goal.status/v1`, for CLEO to read without parsing prose. Read-only: it
+// reads through the engine store and writes nothing. A live goal, a finished one
+// (still in the store or archived) and a missing one all answer in the same
+// shape; a field that does not apply is null, never absent.
+import { isTerminal, type RunState, type Status } from "../engine/state"
+import type { LedgerEvent, Store } from "../engine/store"
+import { SLUG_SHAPE } from "../engine/start"
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
+
+export const GOAL_STATE_SCHEMA = "open-goal.status/v1"
+
+/** What holds the run from moving on its own: a blocker, a wait, or a pending continuation. */
+export type GoalHold =
+  | { kind: "blocker"; reason: string; count: number; needs: string | null }
+  | { kind: "wait"; reason: string; until: number }
+  | { kind: "pending"; reason: string; since: number }
+
+export type GoalStateJson = {
+  schema: typeof GOAL_STATE_SCHEMA
+  slug: string
+  /** live: a run that is not finished; finished: a terminal run, archived or not; missing: no run (status says whether a draft contract exists). */
+  state: "live" | "finished" | "missing"
+  /** The run's status; "draft" when only a goal.yaml exists; null when there is nothing. */
+  status: Status | "draft" | null
+  runId: string | null
+  lock: string | null
+  harness: string | null
+  turn: number | null
+  /** The newest Stop tick the ledger recorded for the run. */
+  lastTick: { at: number; turn: number } | null
+  holds: GoalHold[]
+  updatedAt: number | null
+}
+
+/** The goal's ledger, from wherever its folder is (active or archived); tolerant of a torn line. */
+function ledgerOf(dir: string): LedgerEvent[] {
+  const path = join(dir, "ledger.jsonl")
+  if (!existsSync(path)) return []
+  return readFileSync(path, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .flatMap((line) => {
+      try {
+        return [JSON.parse(line) as LedgerEvent]
+      } catch {
+        return []
+      }
+    })
+}
+
+function holdsOf(run: RunState): GoalHold[] {
+  if (isTerminal(run.status)) return []
+  const holds: GoalHold[] = []
+  if (run.blocker) holds.push({ kind: "blocker", reason: run.blocker.reason, count: run.blocker.count, needs: run.blocker.needs ?? null })
+  if (run.wait) holds.push({ kind: "wait", reason: run.wait.reason, until: run.wait.until })
+  if (run.pending) holds.push({ kind: "pending", reason: run.pending.kind, since: run.pending.at })
+  return holds
+}
+
+/**
+ * One goal's state. Throws only on a slug that is not a goal id: a path can
+ * never be one, so it is refused before the store is touched.
+ */
+export function goalState(store: Store, slug: string): GoalStateJson {
+  if (!SLUG_SHAPE.test(slug)) throw new Error(`"${slug}" is not a goal id. Use lower-case letters, digits and dashes, starting with a letter or a digit.`)
+  const active = store.readRun(slug)
+  const archived = active ? undefined : store.readRun(slug, { archived: true })
+  const run = active ?? archived
+  if (!run) {
+    const draft = store.readContract(slug) !== undefined
+    return { schema: GOAL_STATE_SCHEMA, slug, state: "missing", status: draft ? "draft" : null, runId: null, lock: null, harness: null, turn: null, lastTick: null, holds: [], updatedAt: null }
+  }
+  const dir = active ? store.locate(slug) : store.archivedPath(slug)
+  // A tick's turn line names no run, so only lines after this run's own start count: a restart's ledger keeps its predecessor's.
+  const ledger = ledgerOf(dir)
+  const started = ledger.findLastIndex((e) => e.type === "start" && e.runId === run.runId)
+  const tick = ledger
+    .slice(started + 1)
+    .filter((e) => e.type === "turn" && e.kind === "tick")
+    .at(-1)
+  return {
+    schema: GOAL_STATE_SCHEMA,
+    slug,
+    state: isTerminal(run.status) || archived ? "finished" : "live",
+    status: run.status,
+    runId: run.runId,
+    lock: run.lock,
+    harness: run.harness?.name ?? null,
+    turn: run.turn,
+    lastTick: tick ? { at: tick.t, turn: Number(tick.turn) } : null,
+    holds: holdsOf(run),
+    updatedAt: run.updatedAt,
+  }
+}

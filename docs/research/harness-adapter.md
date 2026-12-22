@@ -273,6 +273,51 @@ supplies the declaration and `src/engine/harness-identity.ts` now derives the
 recorded shape from the adapter instead of repeating it. There is one
 `OPENCODE_CAPABILITIES` list, one provider mapping and one `HarnessName` union.
 
+## The machine-readable bin (T266)
+
+`cleo goal start` (cleocode T15448) shells out to the bin and never parses
+prose, so the bin has two surfaces whose stdout is exactly one JSON object.
+
+**`ocg start <slug> --session <id> --json`** runs the one admission
+(`admitStart`, then `commitStart`, in `src/engine/start.ts`). On success it
+prints `{"ok":true,"runId","slug","harness","lock"}` and exits 0. On refusal it
+prints `{"ok":false,"code","reason"}` and exits non-zero. The code is the kind
+of refusal: each `refuse` in admission and the commit names its
+`StartRefusalCode`, so it never depends on the wording of `reason`. Warnings
+(an unknown harness) and the started line go to stderr only. Without `--json`
+the command answers as it did before. The table lives in
+`src/cli/start-json.ts` (`START_JSON_CODES`), and
+`test/unit/start-json.test.ts` drives a real refusal of every kind and checks
+that each one maps to a row.
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `E_USAGE` | 2 | the slug or `--session` is missing |
+| `E_SLUG` | 1 | the slug is not a goal id (lower-case letters, digits and dashes) |
+| `E_SESSION_BUSY` | 1 | the session already owns a live goal |
+| `E_GOAL_LIVE` | 1 | the goal already has a live run in another session |
+| `E_CONTRACT` | 1 | no `goal.yaml` for the slug, or it is invalid |
+| `E_LOCK` | 1 | the contract changed after the launch review, or during the rehearsal |
+| `E_TRIAGE` | 1 | the kickoff triage found the same work already in flight |
+| `E_CAPABILITY` | 1 | the contract needs something this harness cannot provide |
+| `E_SUPERSEDES` | 1 | the `supersedes` pointer does not resolve or match, or its predecessor is live or changed |
+| `E_WORKSPACE` | 1 | the contract's workspace is not a git work-tree root inside the project |
+| `E_REHEARSAL` | 1 | a command check cannot run at all |
+| `E_INTERRUPTED` | 1 | the host went away during admission; no run was created |
+| `E_WRITE_REFUSED` | 1 | the run record on disk is a newer generation; nothing was started |
+| `E_INTERNAL` | 1 | the bin failed unexpectedly; `reason` says how |
+
+**`ocg status --json <slug>`** reads one goal through the engine store and
+writes nothing. It answers in `open-goal.status/v1` with every key present:
+`schema`, `slug`, `state` (`live`, `finished` for a terminal run in the store
+or archived, `missing` when there is no run), `status` (the run's, `"draft"`
+for a `goal.yaml` with no run, else `null`), `runId`, `lock`, `harness` (the
+recorded name), `turn`, `lastTick` (`{at, turn}` of the newest Stop tick after
+this run's start, or `null`), `holds` (what keeps a live run from moving on its
+own: `blocker`, `wait`, `pending`; empty for a finished run) and `updatedAt`.
+`status --json` without a slug is unchanged (schemaVersion 1, the newest run).
+`test/host/start-json-bin.test.ts` runs both through `node dist/cli.js`.
+
 ## Adding a harness
 
 The seam is meant to make this a declaration plus a test, not a copy of
