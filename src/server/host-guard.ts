@@ -99,7 +99,7 @@ export type ShellTargets = { targets: string[]; unresolved: string[] }
  *  and every argument of a command that is not read-only (including the value
  *  of `--opt=value`, `of=value` and `-oVALUE`). `unresolved` holds the ones
  *  that cannot be resolved statically. */
-export function shellTargets(command: string, cwd: string, env: GuardEnv, depth = 0): ShellTargets {
+export function shellTargets(command: string, cwd: string, env: GuardEnv, depth = 0, reaches?: (dir: string) => string | undefined): ShellTargets {
   const result: ShellTargets = { targets: [], unresolved: [] }
   const words = shellWords(command)
   if (!words) return { ...result, unresolved: [command] }
@@ -108,9 +108,20 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
   let base: string | undefined = cwd
   const one = (word: string): string | undefined | null => {
     if (word === "/dev/null" || word === "-" || /^\/dev\/(?:std(?:out|err)|fd\/[0-9]+|tty)$/.test(word) || /^&?[0-9]+$/.test(word) || word === "") return null
-    const expanded = expandStatic(word, env, trustEnv)
+    const glob = reaches && !/[$`]/.test(word) ? /[*?[\]{}]/.exec(word) : null
+    if (!glob) {
+      const expanded = expandStatic(word, env, trustEnv)
+      if (expanded === undefined || (!isAbsolute(expanded) && !base)) return undefined
+      return resolve(base ?? "/", expanded)
+    }
+    // A glob or bracket (round 6): only its literal directory decides. It is a
+    // target only when that directory can reach the store (the store is in it,
+    // or it is in the store); otherwise it is ordinary text, not a target.
+    const lit = word.slice(0, glob.index)
+    const dir = lit.includes("/") ? lit.slice(0, lit.lastIndexOf("/") + 1) : "."
+    const expanded = expandStatic(dir, env, trustEnv)
     if (expanded === undefined || (!isAbsolute(expanded) && !base)) return undefined
-    return resolve(base ?? "/", expanded)
+    return reaches!(resolve(base ?? "/", expanded)) ?? null
   }
   const add = (word: string) => {
     const candidates = [word]
@@ -147,7 +158,7 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
     if (SHELLS.test(name)) {
       const i = args.indexOf("-c")
       if (i >= 0 && args[i + 1] !== undefined && depth < 3) {
-        const inner = shellTargets(args[i + 1]!, base ?? cwd, env, depth + 1)
+        const inner = shellTargets(args[i + 1]!, base ?? cwd, env, depth + 1, reaches)
         if (!base) result.unresolved.push(...inner.targets)
         else result.targets.push(...inner.targets)
         result.unresolved.push(...inner.unresolved)
@@ -167,7 +178,7 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
     if (w.includes("$(") || w.includes("`")) {
       // A substitution can run anything; recurse on what can be read of it.
       const inner = /\$\((.*)\)/.exec(w)?.[1] ?? w.replace(/`/g, "")
-      const nested = shellTargets(inner, base ?? cwd, env, depth + 1)
+      const nested = shellTargets(inner, base ?? cwd, env, depth + 1, reaches)
       result.targets.push(...nested.targets); result.unresolved.push(...nested.unresolved)
     }
     cmd.push(w)
@@ -202,7 +213,10 @@ export class HostGuard {
       if (!command) return undefined
       const workdir = typeof input?.workdir === "string" ? resolve(cwd, input.workdir) : cwd
       if (this.covers(workdir, cwd)) return `${refuse} (the command would run inside it)`
-      const found = shellTargets(command, workdir, this.env)
+      const found = shellTargets(command, workdir, this.env, 0, (dir) => {
+        const real = this.norm(realOrParent(dir)), store = this.norm(this.dir)
+        return real === store || real.startsWith(`${store}/`) || store.startsWith(real === "/" ? "/" : `${real}/`) ? this.dir : undefined
+      })
       if (found.targets.some((t) => this.covers(t, cwd))) return refuse
       // Read the words as the shell will (quotes and escapes gone), so a split
       // spelling like open''-goal still counts.

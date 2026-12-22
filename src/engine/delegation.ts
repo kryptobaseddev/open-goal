@@ -9,45 +9,51 @@
 //   - a delegated act over a protected path needs every protected-path commit
 //     in its range proven outside the goal's lineage.
 //
-// What proves it (owner decisions, T197 review rounds 2, 4 and 5): only GitHub,
-// for a delegated bless AND a delegated rebase, and for T216's lineage bless
-// or rebase. Every protected-path commit in range is reachable from the
-// pinned remote's default branch, freshly fetched over https into a
-// host-owned mirror, AND arrived through a merged PR whose GitHub head the
-// reviewer signed: the commit is that head or below it, or carries exactly the
-// head's protected content (the merge or squash landing it); every criterion
-// of EVERY task the PR closes (Closes: lines; Refs: never counts) has a met
-// cleo review verdict on that head from a session outside the goal's lineage.
-// Every proof process runs with an environment the host builds (no GIT_*, no
-// system or global git config, an empty host-owned HOME, https only, no
-// fsmonitor or hooks; gh with the host's own config and an explicit repo). A
-// gh, network, git or cleo failure is unknown, and refused. The owner keeps
-// their own rebase and bless.
+// What proves it (owner decisions, T197 review rounds 2, 4, 5 and 6): only
+// GitHub, for a delegated bless AND a delegated rebase, and for T216's lineage
+// bless or rebase, read in a host-owned mirror freshly fetched over https from
+// the pinned repository, never in the worktree's object store
+// (src/server/github-proof.ts). The act's target must carry exactly the
+// protected set (all protected paths, not only the touched ones) that a
+// merged PR left on the default branch at its GitHub merge commit, and every
+// first-parent step back to the baseline's protected set must belong to a PR
+// whose every closed criterion (Closes: lines; Refs: never counts) has a met
+// cleo review verdict, on the PR head GitHub reports, from a session outside
+// the goal's lineage. No ancestry or blob match credits a commit. A gh,
+// network, git or cleo failure is unknown, and refused. The owner keeps their
+// own rebase and bless.
+//
+// What this enforces, and what it does not (owner decision, round 6; ADR-097
+// O1): delegation ENFORCES against accidental misbehaviour, and only DETECTS
+// AND AUDITS a same-user worker that forges CLEO review verdicts in the
+// project's .cleo/ store. It does not prevent that forgery: the verdicts are
+// read from that store, which a process running as the same OS user can
+// write. Binding every verdict to GitHub's PR head and the target to GitHub's
+// merged tree limits a forged verdict to content a PR on the pinned
+// repository actually merged, and the ledger records every delegated act
+// with the proof it used.
 //
 // The host's local commit attribution (src/server/attribution-store.ts) is
 // audit only: it journals which session's turn made which commits
 // (commits-attributed) and widens the lineage a reviewer must stand outside
 // of; it never grants an act.
 //
-// Residual limits (fail-open cases this cannot see, documented on purpose):
+// Residual limits (documented on purpose):
 //   1. the shell guard (src/server/host-guard.ts) denies by default: every
 //      redirection, environment assignment value, workdir, and argument of a
-//      command off a small read-only list is a target, canonicalised by every
-//      literal, symlinked, aliased or $HOME/~/XDG spelling. A target computed
-//      at run time (a variable, a substitution, a loop) is refused only when
-//      the command's words name a guarded spelling; a computed path with no
-//      guarded word in it is not seen;
+//      command off a small read-only list that resolves under the host store
+//      is refused, by every literal, symlinked, aliased or $HOME/~/XDG
+//      spelling; a glob counts when its literal directory can reach the store.
+//      A target computed at run time (a variable, a substitution) is refused
+//      only when the command's words name a guarded spelling;
 //   2. "outside the goal's lineage" for a cleo reviewer is judged against the
-//      identities the host knows for the lineage: its OpenCode session ids,
-//      the Cleo-Session / Cleo-Agent trailers of the protected commits, and
-//      those of commits the host attributed to a lineage session. A lineage
-//      agent reviewing under an unrelated CLEO identity it never committed
-//      with is not recognised;
-//   3. the proof's verdict half reads the project's CLEO store (.cleo/),
-//      which a same-user worker can write: a verdict there is audited, not
-//      enforced. Binding every verdict to GitHub's PR head, and every credited
-//      commit to that head, limits what a forged verdict can buy to content a
-//      PR on the pinned repository actually carries.
+//      identities the host knows for the lineage: its OpenCode session ids and
+//      the Cleo-Session / Cleo-Agent trailers of the range's commits, of the
+//      credited steps and of the PR's own commits, and of commits the host
+//      attributed to a lineage session. A lineage agent reviewing under an
+//      unrelated CLEO identity it never committed with is not recognised;
+//   3. accepted (above): the verdict half reads .cleo/, which a same-user
+//      worker can write. Detected and audited, not prevented.
 //
 // Pure on purpose; pinned by test/unit/delegation.test.ts.
 import { posix } from "node:path"
@@ -65,8 +71,8 @@ export type GithubProof =
   | { verified: true; pr: number; tasks: string[]; reviewer: { sessionId: string; agentId?: string } }
   | { verified: false; why: string; pr?: number }
 
-/** One protected-path commit in range (with the protected paths it changes), and its GitHub proof. */
-export type CommitFacts = Pick<RangeCommit, "sha" | "trailers"> & { paths?: string[]; github?: GithubProof }
+/** One step of the act's GitHub proof (a commit that changed the protected set), with its proof. */
+export type CommitFacts = Pick<RangeCommit, "sha" | "trailers"> & { github?: GithubProof }
 
 /** A repository-relative path as git names it: normalized, never absolute and
  *  never above the root. undefined for anything else. */

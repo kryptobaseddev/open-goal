@@ -47,6 +47,14 @@ describe("HostGuard (T197 round 3)", () => {
     expect(guard.check("write", { path: "app/[id]/page.tsx" }, project)).toBeUndefined()
   })
 
+  test("MEDIUM 4 (round 6): a glob or bracket is a target only when its literal directory can reach the store", () => {
+    const { data, project, guard } = setup()
+    for (const command of ["bun test *delegation*", 'git commit -m "open-goal [T197]"', "bun test test/unit/*delegation*.test.ts", "rm -f tmp/open-goal-*.log"])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+    for (const command of [`rm -rf ${data}/opencode/open-goal/delegation/*`, "rm -rf link/*", `rm -rf ${data}/opencode/*`, "cp x link/[a-z]*"])
+      expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+  })
+
   test("an unresolvable write target is refused only when it names a guarded spelling", () => {
     const { project, guard } = setup()
     expect(guard.check("shell", sh("for f in *.txt; do cp $f backup/; done"), project)).toBeUndefined()

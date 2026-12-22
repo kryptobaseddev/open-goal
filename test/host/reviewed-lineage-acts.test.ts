@@ -10,9 +10,11 @@ import { until } from "./harness"
 // verdict from a session outside the goal's lineage (AC1); without such a
 // verdict the lineage act is refused with a message naming the missing review
 // (AC2). The same GitHub proof is the only proof a delegated bless takes
-// (owner decision, T197). GitHub is a local bare repository behind a
-// url.insteadOf in a test-only global git config; gh and cleo are fixture
-// scripts on PATH answering from files the test writes. A gh failure is
+// (owner decision, T197). GitHub is a local bare repository served for the
+// https URL by a .bin/git wrapper; gh and cleo are fixture scripts answering
+// from files the test writes. The host takes all three from
+// OPEN_GOAL_PROOF_PATH=.bin (its own environment; round 6), so no PATH entry
+// is trusted. A gh failure is
 // unknown, and refused. Round 4 (owner decision): a delegated rebase takes the
 // same GitHub proof, and nothing else.
 
@@ -88,7 +90,7 @@ async function reviewed(oracle = "oracle.txt", delegate = "") {
     return { text: "Nothing else to do." }
   })
   const host = await goalHost(worker, { ".opencode/goals/child/goal.yaml": CHILD(oracle, delegate), "one.txt": "one\n", [oracle]: "v1\n", ".bin/gh": GH, ".bin/cleo": CLEO, ".bin/git": GIT(bare) },
-    { env: { PATH: `.bin:${process.env.PATH}` }, executable: [".bin/gh", ".bin/cleo", ".bin/git"] })
+    { env: { PATH: `.bin:${process.env.PATH}`, OPEN_GOAL_PROOF_PATH: ".bin" }, executable: [".bin/gh", ".bin/cleo", ".bin/git"] })
   // The run records its origin when it starts; only that repository can prove a commit.
   git(host.project, "remote", "add", "origin", "https://github.com/acme/widgets.git")
   const lead = await newSession(host)
@@ -116,7 +118,7 @@ async function reviewed(oracle = "oracle.txt", delegate = "") {
       Bun.spawnSync(["git", "push", "-q", bare, `${sha}:refs/heads/main`, `${sha}:refs/pull/7/head`], { cwd: host.project, env })
       io.head = sha
       bin("head-7.json", { headRefOid: sha })
-      bin(`pulls-${sha}.json`, [{ number: 7, merged_at: "2026-12-21T00:00:00Z", base: { ref: "main" }, body: "Fix the oracle\n\nCloses: T900 AC1" }])
+      bin(`pulls-${sha}.json`, [{ number: 7, merged_at: "2026-12-21T00:00:00Z", base: { ref: "main" }, merge_commit_sha: sha, body: "Fix the oracle\n\nCloses: T900 AC1" }])
       bin("check.json", { success: true, data: { prNumber: 7, ready: true, checks: [{ taskId: "T900", headSha: sha, met: ["AC1"], gaps: [] }] } })
     },
     verdicts: (reviewers: Array<{ sessionId: string; agentId?: string }>) =>
@@ -211,7 +213,7 @@ describe("lineage acts over a reviewed protected change (T216)", () => {
       const sha = await c.commitOracle()
       c.verdicts([{ sessionId: "ses_20261221_reviewer", agentId: "independent-reviewer" }])
       const told = await c.act("rebase", { commit: sha })
-      expect(told).toContain(`the review is missing for ${sha.slice(0, 12)} (it is not on acme/widgets's default branch main)`)
+      expect(told).toContain(`the review is missing for ${sha.slice(0, 12)} (${sha.slice(0, 12)} is not on acme/widgets's default branch main, and no merged PR into main carries it)`)
       const refused = await find(c.host, (e) => e.type === "lineage-refused" && e.action === "rebase" && e.actorSessionID === c.lead)
       expect(refused).toMatchObject({ standing: "parent", delegation: { class: "rebase", entry: "autonomy.delegate", refused: true } })
 

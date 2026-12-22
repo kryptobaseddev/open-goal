@@ -20,6 +20,8 @@ export type AttributionRecord = {
   openTurns: string[]
   /** The origin URL when the run started; the GitHub proof reads only this repository. */
   remote?: string
+  /** The execution root's path inside its repository (git rev-parse --show-prefix), pinned at start: protect globs are relative to it. */
+  prefix?: string
 }
 
 /** The OpenCode data directory (XDG_DATA_HOME/opencode, as OpenCode resolves it). */
@@ -45,7 +47,7 @@ export class AttributionStore {
     try {
       const raw = JSON.parse(readFileSync(this.runFile(runId), "utf8"))
       if (typeof raw?.startCommit !== "string" || !raw.startCommit || typeof raw.attribution !== "object" || !Array.isArray(raw.openTurns)) return undefined
-      return { startCommit: raw.startCommit, attribution: raw.attribution, openTurns: raw.openTurns.filter((s: unknown) => typeof s === "string"), ...(typeof raw.remote === "string" && raw.remote ? { remote: raw.remote } : {}) }
+      return { startCommit: raw.startCommit, attribution: raw.attribution, openTurns: raw.openTurns.filter((s: unknown) => typeof s === "string"), ...(typeof raw.remote === "string" && raw.remote ? { remote: raw.remote } : {}), ...(typeof raw.prefix === "string" && raw.prefix ? { prefix: raw.prefix } : {}) }
     } catch {
       return undefined
     }

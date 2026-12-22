@@ -60,10 +60,10 @@ import { flagCriterion, recordClaim, recordProgress, reportBlocker, scheduleWait
 const askedDecisionIds = new Set<string>()
 
 import { ascendingId, runId as newRunId } from "../util/ids"
-import { blobAt, changedSince, commitObjects, filesBetween, fingerprint, gitDigest, headCommit, matchesAny, isAncestor, notAncestors, numstat, rangeCommits, remoteUrl, resolveCommit, topLevel, worktreeBlob } from "../util/git"
+import { blobAt, changedSince, commitObjects, filesBetween, fingerprint, gitDigest, headCommit, matchesAny, isAncestor, notAncestors, numstat, rangeCommits, remoteUrl, resolveCommit, showPrefix, topLevel, worktreeBlob } from "../util/git"
 import { AttributionStore, opencodeDataDir, type AttributionRecord } from "./attribution-store"
 import { HostGuard } from "./host-guard"
-import { githubProofs, proofTools, type ProofTools, type ReviewLineage } from "./github-proof"
+import { githubProof, proofTools, type ProofTools, type ReviewLineage } from "./github-proof"
 import { actRefusal, goalLineage, isParentAct, isSensitive, parentOf, standingOf, type ActFacts, type Standing } from "../engine/authority"
 import { delegationDecision, isDelegable, repoPath, reviewedDecision, type CommitFacts } from "../engine/delegation"
 import { runHostCheck, verifyClaim, type VerifierVerdict } from "../verify/pipeline"
@@ -1429,7 +1429,7 @@ export class GoalApp {
       const state = initialRun(contract, { sessionID, runId: newRunId(), lock, commit: headCommit(exec), harness: this.adapter.identity({ version: this.packageVersion }) })
       // T197: the commit the run started from (only its ancestors predate the
       // run) and its origin, in host storage outside the worktree.
-      if (state.base.commit) { const remote = remoteUrl(exec); this.attr.write(state.runId, { startCommit: state.base.commit, attribution: {}, openTurns: [], ...(remote ? { remote } : {}) }) }
+      if (state.base.commit) { const remote = remoteUrl(exec), prefix = showPrefix(exec); this.attr.write(state.runId, { startCommit: state.base.commit, attribution: {}, openTurns: [], ...(remote ? { remote } : {}), ...(prefix ? { prefix } : {}) }) }
       // T169: a declared workstream belongs to the run from the start — pending
       // until its brief is sent. No workstream means the run is unchanged.
       const plannedWorkstreams = planWorkstreams(contract)
@@ -2402,11 +2402,13 @@ export class GoalApp {
     return { sessions, cleo }
   }
 
-  /** T197/T216: attach the GitHub proof to every protected-path commit in range. */
-  private async withGithubProof(state: RunState, contract: Contract, record: AttributionRecord | undefined, commits: CommitFacts[]): Promise<CommitFacts[]> {
-    if (!commits.length) return commits
-    const proofs = await githubProofs({ root: this.executionRoot(contract), mirror: this.attr.mirror, remote: record?.remote, commits: commits.map((c) => ({ sha: c.sha, paths: c.paths ?? [] })), lineage: this.reviewLineage(state, contract, record, commits), tools: this.proofTools })
-    return commits.map((c) => proofs.has(c.sha) ? { ...c, github: proofs.get(c.sha)! } : c)
+  /** T197/T216: the GitHub proof for the act's target, computed in the host
+   *  mirror (src/server/github-proof.ts): the credited steps, or one refused
+   *  entry. Nothing to prove when the target changes no protected path. The
+   *  worktree's commits only widen the lineage a reviewer must stand outside. */
+  private async withGithubProof(state: RunState, contract: Contract, record: AttributionRecord | undefined, range: { from?: string; to?: string; protectedChange?: boolean; commits: CommitFacts[] }): Promise<CommitFacts[]> {
+    if (!range.protectedChange || !range.from || !range.to) return []
+    return githubProof({ root: this.executionRoot(contract), mirror: this.attr.mirror, remote: record?.remote, base: range.from, to: range.to, protect: contract.protect, prefix: record?.prefix ?? "", lineage: this.reviewLineage(state, contract, record, range.commits), tools: this.proofTools })
   }
 
   /** T197: the protected-path commits a delegated act covers: base..target for
@@ -2414,7 +2416,7 @@ export class GoalApp {
    *  included, diffed against each parent). The range is unknown when git
    *  cannot list it or the target does not descend from the baseline (a
    *  rewind), so the act is refused, never waved through on an empty list. */
-  private delegationRange(state: RunState, contract: Contract, action: string, arg: string | undefined): { known: boolean; why?: string; from?: string; to?: string; commits: CommitFacts[] } {
+  private delegationRange(state: RunState, contract: Contract, action: string, arg: string | undefined): { known: boolean; why?: string; from?: string; to?: string; protectedChange?: boolean; commits: CommitFacts[] } {
     const root = this.executionRoot(contract)
     const from = state.base.commit
     const [first = "", second] = (arg ?? "").trim().split(/\s+/)
@@ -2428,9 +2430,10 @@ export class GoalApp {
     if (descends !== true) return { known: false, why: descends === false ? `${to.slice(0, 12)} does not descend from the baseline ${from.slice(0, 12)}` : "git could not compare the target with the baseline", ...ends, commits: [] }
     const listed = rangeCommits(root, from, to)
     if (!listed) return { known: false, why: "git could not list the commits in the range", ...ends, commits: [] }
+    const changed = filesBetween(root, from, to)
+    if (!changed) return { known: false, why: "git could not diff the target against the baseline", ...ends, commits: [] }
     const guarded = (p: string) => path ? p === path : matchesAny(p, contract.protect)
-    const commits = listed.filter((c) => c.paths.some(guarded))
-    return { known: true, ...ends, commits: commits.map((c) => ({ sha: c.sha, trailers: c.trailers, paths: c.paths.filter(guarded) })) }
+    return { known: true, ...ends, protectedChange: changed.some(guarded), commits: listed.filter((c) => c.paths.some(guarded)).map((c) => ({ sha: c.sha, trailers: c.trailers })) }
   }
 
   /** T197: protected paths whose ONLY change since the baseline is committed
@@ -2714,7 +2717,7 @@ export class GoalApp {
           // protected change on the GitHub proof alone (reviewedDecision).
           const record = this.attr.read(run.runId)
           const range = this.delegationRange(run, contract, action, arg)
-          const commits = range.known ? await this.withGithubProof(run, contract, record, range.commits) : range.commits
+          const commits = range.known ? await this.withGithubProof(run, contract, record, range) : range.commits
           const known = { known: range.known, ...(range.why ? { why: range.why } : {}) }
           const decision = delegated
             ? delegationDecision({ action, delegate: contract.autonomy.delegate, standing, slug: run.slug, commits, range: known })

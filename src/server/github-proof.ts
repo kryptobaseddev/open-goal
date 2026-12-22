@@ -1,20 +1,24 @@
 // T197/T216 (owner decisions): the GitHub proof a delegated or lineage bless
-// or rebase needs. A protected-path commit is proven outside the goal's
-// lineage only when it is reachable from the remote default branch, fetched
-// fresh into a host-owned mirror (so no worktree config, ref or remote can
-// stand in for it), and arrived through a merged PR that carries a met cleo
-// review verdict from a reviewer outside the goal's lineage ON THE PR HEAD
-// GITHUB REPORTS (round 5): the commit is that head or an ancestor of it, or
-// its protected content equals the head's, so a verdict binds only to what
-// the reviewer signed. Every proof process runs with an environment the host
-// builds, never the inherited one: no GIT_*, no system or global git config,
-// HOME and XDG_CONFIG_HOME in an empty host-owned dir, only https, no
-// fsmonitor and no hooks; gh gets the host's own config dir, captured at host
-// start, and an explicit repository. Every failure (gh, network, git, cleo) is
-// unknown, and unknown is never a proof.
-import { existsSync, mkdirSync } from "node:fs"
-import { join } from "node:path"
-import type { GithubProof } from "../engine/delegation"
+// or rebase needs. It reads NOTHING from the worktree's object store: the
+// pinned repository's default branch (and each reviewed PR's head) is fetched
+// fresh into a host-owned bare mirror, and every set of protected paths is
+// computed there (--no-replace-objects). The act's target must carry exactly
+// the protected set (all of it, not only the touched paths) that a merged PR
+// left on the default branch at its GitHub merge commit, and every
+// first-parent step back to the baseline's protected set must belong to a PR
+// whose every closed criterion has a met cleo review verdict, on the PR head
+// GitHub reports, from a reviewer outside the goal's lineage. Every proof
+// process runs with an environment the host builds, never the inherited one:
+// no GIT_*, no system or global git config, HOME and XDG_CONFIG_HOME in an
+// empty host-owned dir, only https, no fsmonitor, hooks or replace objects;
+// gh gets the host's own config dir and an explicit repository; git, gh and
+// cleo come only from root-owned directories (or the host's own
+// OPEN_GOAL_PROOF_PATH). Every failure (gh, network, git, cleo) is unknown,
+// and unknown is never a proof.
+import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs"
+import { isAbsolute, join, resolve } from "node:path"
+import type { CommitFacts, GithubProof } from "../engine/delegation"
+import { matchesAny } from "../util/git"
 
 export type ProofRun = (command: string, args: string[], cwd: string, timeoutMs: number, env: Record<string, string>) => Promise<{ stdout: string; exit: number }>
 
@@ -35,16 +39,41 @@ export const spawnRun: ProofRun = (command, args, cwd, timeoutMs, env) =>
 
 /** What the proof runs, pinned once at host start from the host's own
  *  environment: absolute binaries, the base environment, an empty host-owned
- *  HOME for git, and gh's config dir. */
-export type ProofTools = { git: string; gh: string; cleo: string; env: Record<string, string>; home: string; ghConfigDir: string }
+ *  HOME for git, and gh's config dir. `missing` names a binary that was not
+ *  found in a trusted directory; the proof then refuses. */
+export type ProofTools = { git: string; gh: string; cleo: string; env: Record<string, string>; home: string; ghConfigDir: string; missing?: string[] }
 
+/** A directory a binary may be taken from: absolute, root-owned, and not
+ *  writable by group or others (a same-user worker cannot plant a binary). */
+export function trustedDir(dir: string): boolean {
+  if (!isAbsolute(dir)) return false
+  try {
+    const s = statSync(realpathSync(dir))
+    return s.isDirectory() && s.uid === 0 && (s.mode & 0o022) === 0
+  } catch {
+    return false
+  }
+}
+
+/** git, gh and cleo from the host's PATH, taking only trusted directories
+ *  (relative and user-writable entries are skipped). OPEN_GOAL_PROOF_PATH in
+ *  the host's own environment, when set, names the directories instead (an
+ *  owner-asserted list, read once at start; a worker cannot change the host's
+ *  environment); a relative entry there is resolved against the project root. */
 export function proofTools(hostEnv: Record<string, string | undefined>, root: string, home: string): ProofTools {
   const env: Record<string, string> = {}
-  for (const [k, v] of Object.entries(hostEnv)) if (v !== undefined && !/^GIT_/.test(k) && k !== "GH_REPO" && k !== "GH_HOST") env[k] = v
-  const which = (bin: string) => Bun.which(bin, { PATH: hostEnv.PATH ?? "", cwd: root }) ?? bin
+  for (const [k, v] of Object.entries(hostEnv)) if (v !== undefined && !/^GIT_/.test(k) && k !== "GH_REPO" && k !== "GH_HOST" && k !== "OPEN_GOAL_PROOF_PATH") env[k] = v
+  const asserted = hostEnv.OPEN_GOAL_PROOF_PATH
+  const dirs = asserted ? asserted.split(":").filter(Boolean).map((d) => resolve(root, d)) : (hostEnv.PATH ?? "").split(":").filter(trustedDir)
+  const missing: string[] = []
+  const which = (bin: string) => {
+    for (const dir of dirs) { const file = join(dir, bin); try { if (statSync(file).isFile() && (statSync(file).mode & 0o111)) return file } catch {} }
+    missing.push(bin)
+    return bin
+  }
   const ghConfigDir = hostEnv.GH_CONFIG_DIR || join(hostEnv.XDG_CONFIG_HOME || join(hostEnv.HOME ?? "", ".config"), "gh")
   try { mkdirSync(home, { recursive: true }) } catch {}
-  return { git: which("git"), gh: which("gh"), cleo: which("cleo"), env, home, ghConfigDir }
+  return { git: which("git"), gh: which("gh"), cleo: which("cleo"), env, home, ghConfigDir, ...(missing.length ? { missing } : {}) }
 }
 
 /** The environment of one proof process. git: no system or global config,
@@ -52,14 +81,14 @@ export function proofTools(hostEnv: Record<string, string | undefined>, root: st
  *  config; cleo (which calls gh) gets the pinned repository. */
 export function proofEnv(tools: ProofTools, kind: "git" | "gh" | "cleo", repo?: string): Record<string, string> {
   const env: Record<string, string> = { ...tools.env, GH_CONFIG_DIR: tools.ghConfigDir, GH_PROMPT_DISABLED: "1" }
-  if (kind === "git") Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", HOME: tools.home, XDG_CONFIG_HOME: tools.home, GIT_TERMINAL_PROMPT: "0" })
+  if (kind === "git") Object.assign(env, { GIT_NO_REPLACE_OBJECTS: "1", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", HOME: tools.home, XDG_CONFIG_HOME: tools.home, GIT_TERMINAL_PROMPT: "0" })
   if (kind === "cleo" && repo) env.GH_REPO = repo
   return env
 }
 
 /** The flags every proof git call carries: https only, no fsmonitor, no hooks,
  *  and gh (the host's own) as the only credential helper. */
-export const proofGitFlags = (tools: ProofTools) => ["-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null",
+export const proofGitFlags = (tools: ProofTools) => ["--no-replace-objects", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null",
   "-c", "credential.helper=", "-c", `credential.helper=!'${tools.gh.replace(/'/g, "'\\''")}' auth git-credential`]
 
 /** owner/repo of a GitHub remote URL; undefined for anything else. */
@@ -85,53 +114,122 @@ export type ReviewLineage = {
   cleo: ReadonlySet<string>
 }
 
+/** The protected set of a commit: every path under `prefix` matching a
+ *  protect glob (relative to the prefix), with its object id. Read in the
+ *  mirror only. undefined when git cannot read the commit. */
+async function protectedSet(git: (args: string[]) => ReturnType<ProofRun>, rev: string, protect: readonly string[], prefix: string): Promise<string | undefined> {
+  const r = await git(["ls-tree", "-r", "-z", "--full-tree", "--end-of-options", rev, ...(prefix ? ["--", prefix] : [])])
+  if (r.exit !== 0) return undefined
+  const set: string[] = []
+  for (const entry of r.stdout.split("\0")) {
+    const tab = entry.indexOf("\t")
+    if (tab < 0) continue
+    const full = entry.slice(tab + 1)
+    if (prefix && !full.startsWith(prefix)) continue
+    const rel = full.slice(prefix.length)
+    if (matchesAny(rel, protect as string[])) set.push(`${rel}\u0000${entry.slice(0, tab).split(" ")[2]}`)
+  }
+  return set.sort().join("\n")
+}
+
+const trailerIds = (text: string) => [...text.matchAll(/^Cleo-(?:Session|Agent):\s*(\S+)/gim)].map((m) => m[1]!)
+
 /**
- * The GitHub proof for each commit. `remote` is the URL recorded when the run
- * started; `mirror` is a host-owned bare repository the default branch and
- * each PR head are fetched into; `root` is where cleo runs. `paths` are the
- * commit's protected paths.
+ * The GitHub proof for one act: may the run's protected set move from the
+ * baseline's to the target's? Everything is read in the host mirror, freshly
+ * fetched from the pinned repository, never in the worktree's object store.
+ *
+ * The target's protected set (the WHOLE set, not the touched paths) must be
+ * exactly the one a reviewed PR merged on the default branch: either the
+ * target is on the default branch and the nearest step that changed the set
+ * belongs to a PR whose GitHub merge commit lies at or above that step, or
+ * the target is a commit of a merged PR whose merge commit has exactly the
+ * target's protected set. From there every first-parent step that changed the
+ * protected set, back to the baseline's set, must belong to a merged PR that
+ * is reviewed on its GitHub head (`reviewed`) and whose merge commit lies in
+ * that history. Returns the steps credited; any failure is one unverified entry.
  */
-export async function githubProofs(input: { root: string; mirror: string; remote: string | undefined; commits: Array<{ sha: string; paths: string[] }>; lineage: ReviewLineage; tools: ProofTools }, run: ProofRun = spawnRun): Promise<Map<string, GithubProof>> {
-  const all = (why: string) => new Map(input.commits.map((c) => [c.sha, { verified: false, why } as GithubProof]))
-  if (!input.commits.length) return new Map()
-  if (!input.remote) return all("the run recorded no remote when it started, so no default branch can prove it")
+export async function githubProof(input: { root: string; mirror: string; remote: string | undefined; base: string; to: string; protect: readonly string[]; prefix: string; lineage: ReviewLineage; tools: ProofTools }, run: ProofRun = spawnRun): Promise<CommitFacts[]> {
+  const fail = (sha: string, why: string, pr?: number): CommitFacts[] => [{ sha, trailers: "", github: { verified: false, why, ...(pr ? { pr } : {}) } }]
+  const { tools, to, base } = input
+  if (!input.remote) return fail(to, "the run recorded no remote when it started, so no default branch can prove it")
   const repo = githubRepo(input.remote)
-  if (!repo) return all(`the run's remote ${input.remote} is not a GitHub repository`)
-  const { tools } = input
+  if (!repo) return fail(to, `the run's remote ${input.remote} is not a GitHub repository`)
+  if (tools.missing?.length) return fail(to, `delegation needs git, gh and cleo from a root-owned directory that only root can write (or OPEN_GOAL_PROOF_PATH in the host's environment); not found: ${tools.missing.join(", ")}`)
   const url = `https://github.com/${repo}.git`
   const gh = (args: string[]) => run(tools.gh, args, input.root, 30_000, proofEnv(tools, "gh"))
   const git = (args: string[], timeout = 30_000) => run(tools.git, [...proofGitFlags(tools), ...args], input.mirror, timeout, proofEnv(tools, "git"))
   const meta = await gh(["api", "--hostname", "github.com", `repos/${repo}`])
   const branch = meta.exit === 0 ? json(meta.stdout)?.default_branch : undefined
-  if (typeof branch !== "string" || !branch || branch.startsWith("-")) return all(`unknown: gh could not read ${repo}'s default branch`)
-  try { if (!existsSync(input.mirror)) mkdirSync(input.mirror, { recursive: true }) } catch { return all("unknown: the host mirror could not be created") }
-  if (!existsSync(`${input.mirror}/HEAD`) && (await git(["init", "--bare", "-q", input.mirror])).exit !== 0) return all("unknown: the host mirror could not be initialised")
+  if (typeof branch !== "string" || !branch || branch.startsWith("-")) return fail(to, `unknown: gh could not read ${repo}'s default branch`)
+  try { if (!existsSync(input.mirror)) mkdirSync(input.mirror, { recursive: true }) } catch { return fail(to, "unknown: the host mirror could not be created") }
+  if (!existsSync(`${input.mirror}/HEAD`) && (await git(["init", "--bare", "-q", input.mirror])).exit !== 0) return fail(to, "unknown: the host mirror could not be initialised")
   const fetched = await git(["fetch", "--no-tags", "-q", "--end-of-options", url, `+refs/heads/${branch}:refs/heads/${branch}`], 180_000)
-  if (fetched.exit !== 0) return all(`unknown: ${repo}'s ${branch} could not be fetched`)
-  const blob = async (rev: string, path: string) => { const r = await git(["rev-parse", "--verify", "-q", "--end-of-options", `${rev}:${path}`]); return r.exit === 0 ? r.stdout.trim() : "" }
-  const proofs = new Map<string, GithubProof>()
-  const reviews = new Map<number, { proof: GithubProof; head?: string }>()
-  for (const { sha, paths } of input.commits) {
-    const reachable = await git(["merge-base", "--is-ancestor", sha, `refs/heads/${branch}`])
-    if (reachable.exit !== 0) { proofs.set(sha, { verified: false, why: `it is not on ${repo}'s default branch ${branch}` }); continue }
+  if (fetched.exit !== 0) return fail(to, `unknown: ${repo}'s ${branch} could not be fetched`)
+  const lineage = { sessions: input.lineage.sessions, cleo: new Set(input.lineage.cleo) }
+  const sets = new Map<string, string | undefined>()
+  const setOf = async (rev: string) => { if (!sets.has(rev)) sets.set(rev, await protectedSet(git, rev, input.protect, input.prefix)); return sets.get(rev) }
+  // "On the default branch" is its first-parent history: a merged PR's own
+  // commits are reachable too, but only the merge commit is what landed.
+  const line = await git(["rev-list", "--first-parent", "-n", "5000", `refs/heads/${branch}`])
+  const landed = new Set(line.exit === 0 ? line.stdout.split("\n").filter(Boolean) : [])
+  const onBranch = async (rev: string) => landed.has(rev)
+  const addTrailers = async (range: string[]) => { const r = await git(["log", "-n", "200", "--format=%B", ...range]); if (r.exit === 0) for (const id of trailerIds(r.stdout)) lineage.cleo.add(id) }
+  const pulls = new Map<string, any>()
+  const prOf = async (sha: string): Promise<any> => {
+    if (pulls.has(sha)) return pulls.get(sha)
     const listed = await gh(["api", "--hostname", "github.com", `repos/${repo}/commits/${sha}/pulls`])
-    const pulls = listed.exit === 0 ? json(listed.stdout) : undefined
-    if (!Array.isArray(pulls)) { proofs.set(sha, { verified: false, why: `unknown: gh could not list the pull requests of ${sha.slice(0, 12)}` }); continue }
-    const pr = pulls.find((p: any) => p?.merged_at && p?.base?.ref === branch && Number.isInteger(p?.number))
-    if (!pr) { proofs.set(sha, { verified: false, why: `no merged PR into ${branch} carries it` }); continue }
-    if (!reviews.has(pr.number)) reviews.set(pr.number, await reviewed({ ...input, repo, url, gh, git }, pr.number, String(pr.body ?? ""), run))
-    const review = reviews.get(pr.number)!
-    if (!review.proof.verified || !review.head) { proofs.set(sha, review.proof); continue }
-    // The verdict binds what the reviewer signed: GitHub's PR head. The commit
-    // is that head or below it, or (the merge or squash landing it) carries
-    // exactly the head's content on every protected path it changes.
-    const head = review.head
-    const below = sha === head || (await git(["merge-base", "--is-ancestor", sha, head])).exit === 0
-    let same = !below && paths.length > 0
-    for (const p of below ? [] : paths) { const a = await blob(sha, p); if (!a || a !== (await blob(head, p))) { same = false; break } }
-    proofs.set(sha, below || same ? review.proof : { verified: false, pr: pr.number, why: `it is not PR #${pr.number}'s reviewed head ${head.slice(0, 12)} or below it, and its protected content differs from that head's` })
+    const all = listed.exit === 0 ? json(listed.stdout) : undefined
+    const pr = !Array.isArray(all) ? `unknown: gh could not list the pull requests of ${sha.slice(0, 12)}`
+      : all.find((p: any) => p?.merged_at && p?.base?.ref === branch && Number.isInteger(p?.number) && /^[0-9a-f]{40,64}$/.test(String(p?.merge_commit_sha ?? ""))) ?? `no merged PR into ${branch} carries it`
+    pulls.set(sha, pr)
+    return pr
   }
-  return proofs
+  const reviews = new Map<number, { proof: GithubProof; head?: string }>()
+  const reviewOf = async (pr: any) => {
+    if (!reviews.has(pr.number)) {
+      const result = await reviewed({ ...input, lineage, repo, url, gh, git, branch, addTrailers }, pr.number, String(pr.body ?? ""), run)
+      reviews.set(pr.number, result)
+    }
+    return reviews.get(pr.number)!
+  }
+  const baseSet = await setOf(base)
+  if (baseSet === undefined) return fail(to, `the run's baseline ${base.slice(0, 12)} is not on ${repo}'s default branch ${branch}, so GitHub's history cannot prove what changed since it`)
+  let start = to
+  if (!(await onBranch(to))) {
+    const pr = await prOf(to)
+    if (typeof pr === "string") return fail(to, `${to.slice(0, 12)} is not on ${repo}'s default branch ${branch}, and ${pr}`)
+    const review = await reviewOf(pr)
+    if (!review.proof.verified) return [{ sha: to, trailers: "", github: review.proof }]
+    const merged = String(pr.merge_commit_sha)
+    if (!(await onBranch(merged))) return fail(to, `unknown: PR #${pr.number}'s merge commit ${merged.slice(0, 12)} is not on ${branch}`, pr.number)
+    const mine = await setOf(to)
+    if (mine === undefined) return fail(to, `unknown: ${to.slice(0, 12)} could not be read from ${repo}`, pr.number)
+    if (mine !== (await setOf(merged))) return fail(to, `its protected set is not the one PR #${pr.number} merged on ${branch} at ${merged.slice(0, 12)}`, pr.number)
+    start = merged
+  }
+  const chain = await git(["rev-list", "--first-parent", "-n", "201", "--end-of-options", start])
+  const shas = chain.exit === 0 ? chain.stdout.split("\n").filter(Boolean) : []
+  if (!shas.length) return fail(to, `unknown: ${branch}'s history could not be read`)
+  const steps: CommitFacts[] = []
+  for (let i = 0; i < shas.length; i++) {
+    const c = shas[i]!
+    const here = await setOf(c)
+    if (here === undefined) return fail(c, `unknown: ${c.slice(0, 12)} could not be read`)
+    if (here === baseSet) return steps
+    const parent = shas[i + 1]
+    if (!parent) return fail(c, i >= 200 ? "unknown: more than 200 steps since the baseline's protected set" : `${branch}'s history never returns to the baseline's protected set`)
+    if ((await setOf(parent)) === here) continue
+    const pr = await prOf(c)
+    if (typeof pr === "string") return fail(c, `it changed the protected set on ${branch}, and ${pr}`)
+    const merged = String(pr.merge_commit_sha)
+    if (!shas.slice(0, i + 1).includes(merged)) return fail(c, `it is a commit of PR #${pr.number}, whose merge commit ${merged.slice(0, 12)} is not at or above it: the protected set it carries is not the one the PR merged`, pr.number)
+    await addTrailers([`${c}^!`])
+    const review = await reviewOf(pr)
+    if (!review.proof.verified) return [{ sha: c, trailers: "", github: review.proof }]
+    steps.push({ sha: c, trailers: "", github: review.proof })
+  }
+  return fail(to, "unknown: the history could not be walked")
 }
 
 /** Whether a merged PR is reviewed: GitHub's head for it is fetched into the
@@ -139,7 +237,7 @@ export async function githubProofs(input: { root: string; mirror: string; remote
  *  criteria, and each of those criteria carries a met verdict on that head
  *  from a reviewer outside the lineage. gh is pinned to the run's recorded
  *  repository with -R, and cleo with GH_REPO, never the worktree's remotes. */
-async function reviewed(input: { root: string; lineage: ReviewLineage; repo: string; url: string; tools: ProofTools; gh: (args: string[]) => ReturnType<ProofRun>; git: (args: string[], timeout?: number) => ReturnType<ProofRun> }, pr: number, body: string, run: ProofRun): Promise<{ proof: GithubProof; head?: string }> {
+async function reviewed(input: { root: string; lineage: ReviewLineage; repo: string; url: string; branch: string; tools: ProofTools; gh: (args: string[]) => ReturnType<ProofRun>; git: (args: string[], timeout?: number) => ReturnType<ProofRun>; addTrailers: (range: string[]) => Promise<void> }, pr: number, body: string, run: ProofRun): Promise<{ proof: GithubProof; head?: string }> {
   const no = (why: string) => ({ proof: { verified: false, pr, why } as GithubProof })
   const tasks = prTasks(body)
   if (!tasks.length) return no(`PR #${pr} closes no task (a Closes: line), so no cleo review verdict binds it`)
@@ -150,6 +248,8 @@ async function reviewed(input: { root: string; lineage: ReviewLineage; repo: str
   const fetched = await input.git(["fetch", "--no-tags", "-q", "--end-of-options", input.url, `+refs/pull/${pr}/head:${ref}`], 180_000)
   const tip = fetched.exit === 0 ? (await input.git(["rev-parse", "--verify", "-q", ref])).stdout.trim() : ""
   if (tip !== head) return no(`unknown: PR #${pr}'s head ${head.slice(0, 12)} could not be fetched from ${input.repo}`)
+  // The PR's own commits name CLEO identities that act for the lineage too.
+  await input.addTrailers([head, `^refs/heads/${input.branch}`])
   const env = proofEnv(input.tools, "cleo", input.repo)
   const check = await run(input.tools.cleo, ["review", "check", String(pr), "--task", tasks.join(",")], input.root, 60_000, env)
   const data = check.exit === 0 ? json(check.stdout) : undefined

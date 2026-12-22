@@ -2,53 +2,56 @@ import { describe, expect, test } from "bun:test"
 import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { githubProofs, githubRepo, prTasks, proofEnv, proofGitFlags, proofTools, spawnRun, type ProofRun, type ProofTools } from "../../src/server/github-proof"
+import { githubProof, githubRepo, prTasks, proofEnv, proofGitFlags, proofTools, spawnRun, trustedDir, type ProofRun, type ProofTools } from "../../src/server/github-proof"
 
-// T197/T216 (owner decision): a delegated or lineage bless needs each
-// protected-path commit on the freshly fetched remote default branch, merged
-// through a PR with a met cleo review verdict from a reviewer outside the
-// goal's lineage, on the PR head GitHub reports (round 5). Every gh, git or
-// cleo failure is unknown, and unknown never proves anything. The proof runs
-// with an environment the host builds.
+// T197/T216 (owner decisions, rounds 2-6): a delegated or lineage act over a
+// protected change needs GitHub's proof, read in a host-owned mirror and
+// never in the worktree: the target carries exactly the protected set a
+// merged PR left on the default branch at its merge commit, and every step
+// that changed that set since the baseline belongs to a PR reviewed on its
+// GitHub head from outside the goal's lineage. "GitHub" here is a local bare
+// repository served for the https URL by a wrapper around the host's git
+// binary; gh and cleo are fakes answering from the PR table each test builds.
 
-const SHA = "a".repeat(40)
-/** GitHub's head of PR #7: what the reviewer signed. */
-const HEAD = "b".repeat(40)
-const tools: ProofTools = { git: "git", gh: "gh", cleo: "cleo", env: { PATH: "/usr/bin:/bin" }, home: "/host/proof-home", ghConfigDir: "/host/gh" }
-const lineage = { sessions: new Set(["ses_worker", "ses_lead"]), cleo: new Set(["lead-agent", "ses_cleo_lead"]) }
-type Answers = Record<string, { stdout?: unknown; exit?: number }>
-function fake(answers: Answers): { run: ProofRun; calls: string[]; envs: Array<Record<string, string> | undefined> } {
-  const calls: string[] = []
-  const envs: Array<Record<string, string> | undefined> = []
-  const run: ProofRun = async (command, args, _cwd, _t, env) => {
-    let rest = args
-    while (command === "git" && rest[0] === "-c") rest = rest.slice(2)
-    const key = [command, ...rest].join(" ")
-    calls.push(key)
-    envs.push(env)
-    const hit = Object.entries(answers).filter(([k]) => key.startsWith(k)).sort((a, b) => b[0].length - a[0].length)[0]?.[1]
-    if (!hit) return { stdout: "", exit: command === "git" ? 0 : 1 }
-    return { stdout: typeof hit.stdout === "string" ? hit.stdout : JSON.stringify(hit.stdout ?? ""), exit: hit.exit ?? 0 }
-  }
-  return { run, calls, envs }
-}
-const verdict = (reviewer: { sessionId: string; agentId?: string }, over: Record<string, unknown> = {}) => ({ details: { prNumber: 7, verdict: "met", headSha: HEAD, ac: "AC1", reviewer, ...over } })
+const ID = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" }
+const lineage = { sessions: new Set(["ses_worker", "ses_lead"]), cleo: new Set(["lead-agent"]) }
 const outsider = { sessionId: "ses_reviewer", agentId: "reviewer-1" }
-/** Every criterion of both closed tasks met by an outside reviewer, unless overridden. */
-const allMet = (reviewer: { sessionId: string; agentId?: string } = outsider) => ({ T900: [verdict(reviewer), verdict(reviewer, { ac: "AC2" })], T901: [verdict(reviewer)] })
-const happy = (t900: unknown[] = allMet().T900, t901: unknown[] = allMet().T901, body = "Closes: T900 AC1,AC2\nCloses: T901 AC1"): Answers => ({
-  "gh api --hostname github.com repos/acme/widgets/commits/": { stdout: [{ number: 7, merged_at: "2026-12-01T00:00:00Z", base: { ref: "main" }, body }] },
-  "gh api --hostname github.com repos/acme/widgets": { stdout: { default_branch: "main" } },
-  "gh pr view 7 -R acme/widgets --json headRefOid": { stdout: { headRefOid: HEAD } },
-  "git rev-parse --verify -q refs/ocg/pull/7": { stdout: `${HEAD}\n` },
-  "cleo review check 7 --task T900,T901": { stdout: { success: true, data: { ready: true, checks: [{ taskId: "T900", headSha: HEAD, met: ["AC1", "AC2"], gaps: [], notClaimed: [] }, { taskId: "T901", headSha: HEAD, met: ["AC1"], gaps: [], notClaimed: [] }] } } },
-  "cleo review check 7 --task T900": { stdout: { success: true, data: { ready: true, checks: [{ taskId: "T900", headSha: HEAD, met: ["AC1", "AC2"], gaps: [], notClaimed: [] }] } } },
-  "cleo log --operation review.verdict --task T900": { stdout: { success: true, data: { entries: t900 } } },
-  "cleo log --operation review.verdict --task T901": { stdout: { success: true, data: { entries: t901 } } },
-})
-const prove = (answers: Answers, remote: string | undefined = "git@github.com:acme/widgets.git") => {
-  const f = fake(answers)
-  return githubProofs({ root: "/p", mirror: join(mkdtempSync(join(tmpdir(), "ocg-mirror-")), "m.git"), remote, commits: [{ sha: SHA, paths: ["oracle.txt"] }], lineage, tools }, f.run).then((m) => ({ proof: m.get(SHA)!, calls: f.calls }))
+type Pr = { number: number; head: string; merge: string; commits: string[]; reviewer?: { sessionId: string; agentId?: string } | null; body?: string; verdictHead?: string; ghHead?: string }
+
+function world(protect = ["oracle.txt", "other.txt"]) {
+  const dir = mkdtempSync(join(tmpdir(), "ocg-proof-"))
+  const bare = join(dir, "widgets.git"), work = join(dir, "work")
+  mkdirSync(work)
+  const sh = (cmd: string, cwd = work) => {
+    const r = Bun.spawnSync(["sh", "-c", cmd], { cwd, env: { ...process.env, ...ID } })
+    if (r.exitCode !== 0) throw new Error(`${cmd}: ${r.stderr.toString()}`)
+    return r.stdout.toString().trim()
+  }
+  sh(`git init -q --bare -b main ${bare} && git init -q -b main .`)
+  writeFileSync(join(dir, "git"), `#!/bin/sh\nfor a; do shift; [ "$a" = https://github.com/acme/widgets.git ] && a=${bare}; set -- "$@" "$a"; done\nexec git -c protocol.file.allow=always "$@"\n`)
+  chmodSync(join(dir, "git"), 0o755)
+  const tools: ProofTools = { ...proofTools({ PATH: process.env.PATH, HOME: dir }, dir, join(dir, "proof-home")), git: join(dir, "git"), gh: "gh", cleo: "cleo" }
+  delete tools.missing
+  const prs: Pr[] = []
+  const commit = (files: Record<string, string>, msg = "c") => { for (const [f, v] of Object.entries(files)) { mkdirSync(join(work, f, ".."), { recursive: true }); writeFileSync(join(work, f), v) } return sh(`git add -A && git commit -qm '${msg}' && git rev-parse HEAD`) }
+  const push = () => sh(`git push -q -f ${bare} main:refs/heads/main ${prs.map((p) => `${p.head}:refs/pull/${p.number}/head`).join(" ")}`)
+  const headOf = (n: number) => prs.find((p) => p.number === n)
+  const fake: ProofRun = async (command, args) => {
+    const out = (v: unknown) => ({ stdout: JSON.stringify(v), exit: 0 })
+    const rest = args[0] === "api" ? args.slice(3) : args
+    if (command === "gh" && rest[0] === "repos/acme/widgets") return out({ default_branch: "main" })
+    const m = command === "gh" ? /^repos\/acme\/widgets\/commits\/([0-9a-f]+)\/pulls$/.exec(rest[0] ?? "") : null
+    if (m) return out(prs.filter((p) => p.commits.includes(m[1]!) || p.merge === m[1]).map((p) => ({ number: p.number, merged_at: "2026-12-01T00:00:00Z", base: { ref: "main" }, merge_commit_sha: p.merge, body: p.body ?? `Closes: T90${p.number} AC1` })))
+    if (command === "gh" && args[0] === "pr" && args[1] === "view" && args[3] === "-R" && args[4] === "acme/widgets") { const p = headOf(Number(args[2])); return p ? out({ headRefOid: p.ghHead ?? p.head }) : { stdout: "", exit: 1 } }
+    if (command === "cleo" && args[0] === "review") { const p = headOf(Number(args[2]))!; return out({ success: true, data: { ready: true, checks: String(args[4]).split(",").map((taskId) => ({ taskId, headSha: p.verdictHead ?? p.head, met: ["AC1"], gaps: [] })) } }) }
+    if (command === "cleo" && args[0] === "log") { const n = Number(String(args[4]).slice(3)); const p = headOf(n); return out({ success: true, data: { entries: p?.reviewer ? [{ details: { prNumber: n, verdict: "met", headSha: p.verdictHead ?? p.head, ac: "AC1", reviewer: p.reviewer } }] : [] } }) }
+    return { stdout: "", exit: 1 }
+  }
+  let down = false
+  const run: ProofRun = (command, args, cwd, t, env) => command === tools.git ? spawnRun(command, args, cwd, t, env) : down ? Promise.resolve({ stdout: "", exit: 1 }) : fake(command, args, cwd, t, env)
+  const prove = (base: string, to: string, over: { prefix?: string; remote?: string; tools?: ProofTools } = {}) => { push(); return githubProof({ root: work, mirror: join(dir, "mirror.git"), remote: over.remote ?? "git@github.com:acme/widgets.git", base, to, protect, prefix: over.prefix ?? "", lineage, tools: over.tools ?? tools }, run) }
+  const verified = (steps: Awaited<ReturnType<typeof prove>>) => steps.every((s) => s.github?.verified)
+  return { dir, bare, work, sh, commit, prs, prove, verified, tools, gh: { down: (v: boolean) => { down = v } } }
 }
 
 describe("githubRepo and prTasks", () => {
@@ -65,125 +68,180 @@ describe("githubRepo and prTasks", () => {
   })
 })
 
-describe("githubProofs (T216)", () => {
-  test("verified: on the fetched default branch, merged PR, every closed criterion met by an outside reviewer", async () => {
-    const f = fake(happy())
-    const m = await githubProofs({ root: "/p", mirror: join(mkdtempSync(join(tmpdir(), "ocg-mirror-")), "m.git"), remote: "git@github.com:acme/widgets.git", commits: [{ sha: SHA, paths: ["oracle.txt"] }], lineage, tools }, f.run)
-    expect(m.get(SHA)).toEqual({ verified: true, pr: 7, tasks: ["T900", "T901"], reviewer: outsider })
-    // The default branch and the PR head are fetched fresh, over https, from the pinned repository (never a remote name).
-    expect(f.calls).toContain("git fetch --no-tags -q --end-of-options https://github.com/acme/widgets.git +refs/heads/main:refs/heads/main")
-    expect(f.calls).toContain("git fetch --no-tags -q --end-of-options https://github.com/acme/widgets.git +refs/pull/7/head:refs/ocg/pull/7")
-    expect(f.calls).toContain(`git merge-base --is-ancestor ${SHA} refs/heads/main`)
-    expect(f.calls).toContain(`git merge-base --is-ancestor ${SHA} ${HEAD}`)
-    // gh is pinned with -R (or an explicit repos/ path), cleo with GH_REPO the host sets.
-    for (const c of f.calls.filter((c) => c.startsWith("gh "))) expect(c).toMatch(/repos\/acme\/widgets|-R acme\/widgets/)
-    for (const [i, c] of f.calls.entries()) if (c.startsWith("cleo ")) expect(f.envs[i]?.GH_REPO).toBe("acme/widgets")
+describe("githubProof: landings of a reviewed PR (round 6)", () => {
+  test("merge landing: the merge commit, and the PR head carrying the same protected set, pass", async () => {
+    const w = world()
+    const base = w.commit({ "oracle.txt": "v1\n", "other.txt": "o1\n", "README": "r\n" })
+    w.sh("git checkout -qb f")
+    const head = w.commit({ "oracle.txt": "v2\n" })
+    w.sh("git checkout -q main && git merge -q --no-ff --no-edit f")
+    const merge = w.sh("git rev-parse HEAD")
+    w.prs.push({ number: 1, head, merge, commits: [head], reviewer: outsider })
+    const steps = await w.prove(base, merge)
+    expect(steps).toEqual([{ sha: merge, trailers: "", github: { verified: true, pr: 1, tasks: ["T901"], reviewer: outsider } }])
+    expect(w.verified(await w.prove(base, head))).toBe(true)
   })
-  test("HIGH 2: a PR with one of two closed tasks unmet is refused", async () => {
-    // T901's only verdict comes from the lineage (cleo still counts it ready).
-    expect((await prove(happy(undefined, [verdict({ sessionId: "ses_lead" })]))).proof).toMatchObject({ verified: false, why: expect.stringContaining("T901 AC1 come only from the goal's lineage") })
-    // T900 AC2 has no verdict at all.
-    expect((await prove(happy([verdict(outsider)]))).proof).toMatchObject({ verified: false, why: "PR #7 has no met cleo review verdict on T900 AC2 at its head" })
-    // cleo's check omits a closed task, or reports a gap on it.
-    const omitted = { ...happy(), "cleo review check 7 --task T900,T901": { stdout: { success: true, data: { ready: true, checks: [{ taskId: "T900", headSha: HEAD, met: ["AC1", "AC2"], gaps: [] }] } } } }
-    expect((await prove(omitted)).proof).toMatchObject({ verified: false, why: expect.stringContaining("closes T901, whose criteria are not all met") })
-    const gap = { ...happy(), "cleo review check 7 --task T900,T901": { stdout: { success: true, data: { ready: true, checks: [{ taskId: "T900", headSha: HEAD, met: ["AC1"], gaps: [{ ac: "AC2" }] }, { taskId: "T901", headSha: HEAD, met: ["AC1"], gaps: [] }] } } } }
-    expect((await prove(gap)).proof).toMatchObject({ verified: false, why: expect.stringContaining("closes T900") })
+  test("squash landing passes", async () => {
+    const w = world()
+    const base = w.commit({ "oracle.txt": "v1\n", "other.txt": "o1\n" })
+    w.sh("git checkout -qb f")
+    const head = w.commit({ "oracle.txt": "v2\n", "x": "1\n" })
+    w.sh("git checkout -q main && git merge -q --squash f && git commit -qm squash")
+    const squash = w.sh("git rev-parse HEAD")
+    w.prs.push({ number: 1, head, merge: squash, commits: [head], reviewer: outsider })
+    expect(w.verified(await w.prove(base, squash))).toBe(true)
   })
-  test("HIGH 2: a Refs-only PR is refused; Refs lines never count", async () => {
-    expect((await prove(happy(undefined, undefined, "Refs: T900 AC1,AC2\nRefs: T901"))).proof).toMatchObject({ verified: false, why: expect.stringContaining("closes no task") })
-    // Closes T900 with Refs T901: only T900 is required, and it alone verifies.
-    expect((await prove(happy(undefined, [], "Closes: T900 AC1,AC2\nRefs: T901"))).proof).toMatchObject({ verified: true, tasks: ["T900"] })
+  test("rebase landing passes at its merge commit; an intermediate rebased commit is not credited", async () => {
+    const w = world()
+    const base = w.commit({ "oracle.txt": "v1\n", "other.txt": "o1\n" })
+    w.sh("git checkout -qb f")
+    const h1 = w.commit({ "oracle.txt": "v2\n" }), h2 = w.commit({ "other.txt": "o2\n" })
+    w.sh(`git checkout -q main && git cherry-pick ${h1} ${h2}`)
+    const r2 = w.sh("git rev-parse HEAD"), r1 = w.sh("git rev-parse HEAD~1")
+    w.prs.push({ number: 1, head: h2, merge: r2, commits: [h1, h2, r1, r2], reviewer: outsider })
+    const steps = await w.prove(base, r2)
+    expect(steps.map((s) => s.sha)).toEqual([r2, r1])
+    expect(w.verified(steps)).toBe(true)
+    expect((await w.prove(base, r1))[0]?.github).toMatchObject({ verified: false, why: expect.stringContaining("whose merge commit") })
   })
-  test("refused: a verdict from inside the lineage, by OpenCode session, CLEO session or agent", async () => {
-    for (const reviewer of [{ sessionId: "ses_lead" }, { sessionId: "ses_cleo_lead" }, { sessionId: "ses_x", agentId: "lead-agent" }]) {
-      const { proof } = await prove(happy(allMet(reviewer).T900, allMet(reviewer).T901))
-      expect(proof.verified).toBe(false)
-      expect(!proof.verified && proof.why).toContain("come only from the goal's lineage")
-    }
+  test("an intermediate PR commit that the PR later reverted is not credited", async () => {
+    const w = world()
+    const base = w.commit({ "oracle.txt": "v1\n", "other.txt": "o1\n" })
+    w.sh("git checkout -qb f")
+    const bad = w.commit({ "oracle.txt": "weakened\n" }), head = w.commit({ "oracle.txt": "v1\n", "other.txt": "o2\n" })
+    w.sh("git checkout -q main && git merge -q --no-ff --no-edit f")
+    const merge = w.sh("git rev-parse HEAD")
+    w.prs.push({ number: 1, head, merge, commits: [bad, head], reviewer: outsider })
+    expect((await w.prove(base, bad))[0]?.github).toMatchObject({ verified: false, why: expect.stringContaining("is not the one PR #1 merged") })
+    expect(w.verified(await w.prove(base, merge))).toBe(true)
   })
-  test("refused: no verdict, an unmet one, one on another head, PR or criterion, or a review cleo says is not ready", async () => {
-    for (const entries of [[], [verdict(outsider, { verdict: "unmet" })], [verdict(outsider, { headSha: "old" })], [verdict(outsider, { prNumber: 8 })], [verdict(outsider, { ac: "AC9" })]]) {
-      const { proof } = await prove(happy(undefined, entries))
-      expect(proof).toMatchObject({ verified: false, pr: 7, why: "PR #7 has no met cleo review verdict on T901 AC1 at its head" })
-    }
-    const notReady = { ...happy(), "cleo review check 7 --task T900,T901": { stdout: { success: true, data: { ready: false, checks: [] } } } }
-    expect((await prove(notReady)).proof).toMatchObject({ verified: false, why: expect.stringContaining("missing or incomplete") })
+  test("a stale branch reverting an untouched protected file is refused; the clean merge after parallel protected edits passes", async () => {
+    const w = world()
+    const base = w.commit({ "oracle.txt": "v1\n", "other.txt": "o1\n" })
+    w.sh("git checkout -qb p1")
+    const h1 = w.commit({ "other.txt": "o2\n" })
+    w.sh("git checkout -q main && git merge -q --no-ff --no-edit p1")
+    const m1 = w.sh("git rev-parse HEAD")
+    w.sh(`git checkout -qb stale ${base}`)
+    const stale = w.commit({ "oracle.txt": "v2\n" })
+    w.sh("git checkout -q main && git merge -q --no-ff --no-edit stale")
+    const m2 = w.sh("git rev-parse HEAD")
+    w.prs.push({ number: 1, head: h1, merge: m1, commits: [h1], reviewer: outsider }, { number: 2, head: stale, merge: m2, commits: [stale], reviewer: outsider })
+    expect((await w.prove(base, stale))[0]?.github).toMatchObject({ verified: false, why: expect.stringContaining("is not the one PR #2 merged") })
+    const steps = await w.prove(base, m2)
+    expect(steps.map((s) => [s.sha, s.github?.verified])).toEqual([[m2, true], [m1, true]])
+    // An earlier step from an unreviewed PR refuses the whole act.
+    w.prs[0]!.reviewer = null
+    expect((await w.prove(base, m2)).at(-1)?.github).toMatchObject({ verified: false, pr: 1, why: "PR #1 has no met cleo review verdict on T901 AC1 at its head" })
   })
-  test("refused: not on the default branch, or no merged PR into it", async () => {
-    const off = { ...happy(), "git merge-base --is-ancestor": { exit: 1 } }
-    expect((await prove(off)).proof).toMatchObject({ verified: false, why: expect.stringContaining("not on acme/widgets's default branch main") })
-    for (const pulls of [[], [{ number: 7, merged_at: null, base: { ref: "main" }, body: "Closes: T900" }], [{ number: 7, merged_at: "x", base: { ref: "dev" }, body: "Closes: T900" }]]) {
-      const answers = { ...happy(), "gh api --hostname github.com repos/acme/widgets/commits/": { stdout: pulls } }
-      expect((await prove(answers)).proof).toMatchObject({ verified: false, why: "no merged PR into main carries it" })
-    }
-  })
-  test("unknown is refused: gh down, fetch failure, cleo failure, a non-GitHub or missing remote", async () => {
-    const cases: Array<[Answers, string]> = [
-      [{ ...happy(), "gh api --hostname github.com repos/acme/widgets": { exit: 1 } }, "unknown: gh could not read"],
-      [{ ...happy(), "git fetch": { exit: 128 } }, "could not be fetched"],
-      [{ ...happy(), "gh api --hostname github.com repos/acme/widgets/commits/": { exit: 1 } }, "unknown: gh could not list"],
-      [{ ...happy(), "cleo review check 7 --task T900,T901": { exit: 4 } }, "unknown: cleo could not check"],
-      [{ ...happy(), "cleo log --operation review.verdict --task T900": { exit: 1 } }, "unknown: cleo could not read"],
-    ]
-    for (const [answers, why] of cases) expect((await prove(answers)).proof).toMatchObject({ verified: false, why: expect.stringContaining(why) })
-    expect((await prove(happy(), "/srv/widgets.git")).proof).toMatchObject({ verified: false, why: expect.stringContaining("not a GitHub repository") })
-    expect((await prove(happy(), "")).proof).toMatchObject({ verified: false, why: expect.stringContaining("recorded no remote") })
-  })
-  test("CRITICAL A (round 5): a verdict binds only GitHub's PR head; the collision probe is refused", async () => {
-    // A worker-owned remote has a same-numbered PR #7 closing the same task, with an unreviewed commit as its head.
-    const X = "c".repeat(40)
-    const probe = { ...happy(), "gh pr view 7 -R acme/widgets --json headRefOid": { stdout: { headRefOid: X } }, "git rev-parse --verify -q refs/ocg/pull/7": { stdout: X } }
-    expect((await prove(probe)).proof).toMatchObject({ verified: false, why: expect.stringContaining(`not GitHub's head ${X.slice(0, 12)}`) })
-    // Verdicts on that head too, but the credited commit is neither it nor below it, and its protected content differs.
-    const signed = JSON.parse(JSON.stringify(happy()).replaceAll(HEAD, X))
-    const steered = { ...signed, [`git merge-base --is-ancestor ${SHA} ${X}`]: { exit: 1 }, [`git rev-parse --verify -q --end-of-options ${SHA}:oracle.txt`]: { stdout: "blob-landed" }, [`git rev-parse --verify -q --end-of-options ${X}:oracle.txt`]: { stdout: "blob-signed" } }
-    expect((await prove(steered)).proof).toMatchObject({ verified: false, why: expect.stringContaining("is not PR #7's reviewed head") })
-    // The merge or squash commit landing exactly the signed content is bound.
-    const landed = { ...steered, [`git rev-parse --verify -q --end-of-options ${SHA}:oracle.txt`]: { stdout: "blob-signed" } }
-    expect((await prove(landed)).proof).toMatchObject({ verified: true })
-    // GitHub's head that cannot be fetched, or a head ref that differs, is unknown.
-    expect((await prove({ ...happy(), "git rev-parse --verify -q refs/ocg/pull/7": { stdout: X } })).proof).toMatchObject({ verified: false, why: expect.stringContaining("could not be fetched") })
-    expect((await prove({ ...happy(), "gh pr view 7 -R acme/widgets --json headRefOid": { exit: 1 } })).proof).toMatchObject({ verified: false, why: expect.stringContaining("could not read PR #7's head") })
+  test("a subdirectory project applies its package prefix", async () => {
+    const w = world(["oracle.txt"])
+    const base = w.commit({ "pkg/oracle.txt": "v1\n", "oracle.txt": "root\n" })
+    w.sh("git checkout -qb f")
+    const head = w.commit({ "pkg/oracle.txt": "v2\n" })
+    w.sh("git checkout -q main && git merge -q --no-ff --no-edit f")
+    const merge = w.sh("git rev-parse HEAD")
+    // A change outside the package (the repository root's oracle.txt) is not this project's protected set.
+    w.sh("git checkout -qb g")
+    const outside = w.commit({ "oracle.txt": "changed\n" })
+    w.sh("git checkout -q main && git merge -q --no-ff --no-edit g")
+    const later = w.sh("git rev-parse HEAD")
+    w.prs.push({ number: 1, head, merge, commits: [head], reviewer: outsider }, { number: 2, head: outside, merge: later, commits: [outside], reviewer: null })
+    expect(w.verified(await w.prove(base, later, { prefix: "pkg/" }))).toBe(true)
+    expect((await w.prove(base, later)).at(-1)?.github?.verified).toBe(false)
   })
 })
 
-describe("the proof's own environment (round 5, CRITICAL B)", () => {
-  const sh = (cwd: string, cmd: string) => Bun.spawnSync(["sh", "-c", cmd], { cwd, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } }).stdout.toString().trim()
-  test("built, not inherited: no GIT_*, no global or system config, an empty HOME, https only, no fsmonitor or hooks; gh's config pinned", () => {
+describe("githubProof: what is refused", () => {
+  const merged = () => {
+    const w = world()
+    const base = w.commit({ "oracle.txt": "v1\n", "other.txt": "o1\n" })
+    w.sh("git checkout -qb f")
+    const head = w.commit({ "oracle.txt": "v2\n" }, "fix\n\nCleo-Agent: lead-agent")
+    w.sh("git checkout -q main && git merge -q --no-ff --no-edit f")
+    const merge = w.sh("git rev-parse HEAD")
+    const pr: Pr = { number: 1, head, merge, commits: [head], reviewer: outsider }
+    w.prs.push(pr)
+    return { w, base, head, merge, pr }
+  }
+  test("CRITICAL A: the collision probe (GitHub's head for the PR is an unreviewed commit) is refused", async () => {
+    const { w, base, merge, pr } = merged()
+    pr.ghHead = merge
+    expect((await w.prove(base, merge))[0]?.github).toMatchObject({ verified: false, why: expect.stringContaining("could not be fetched") })
+    pr.ghHead = undefined
+    pr.verdictHead = "c".repeat(40)
+    expect((await w.prove(base, merge))[0]?.github).toMatchObject({ verified: false, why: expect.stringContaining("not GitHub's head") })
+  })
+  test("a verdict from the lineage (session, or a CLEO identity on the PR's own commits) does not count", async () => {
+    const { w, base, merge, pr } = merged()
+    pr.reviewer = { sessionId: "ses_lead" }
+    expect((await w.prove(base, merge))[0]?.github).toMatchObject({ verified: false, why: expect.stringContaining("come only from the goal's lineage") })
+    pr.reviewer = { sessionId: "ses_x", agentId: "lead-agent" }
+    expect((await w.prove(base, merge))[0]?.github?.verified).toBe(false)
+  })
+  test("a Refs-only PR, an unmerged commit, a baseline GitHub never saw, gh down, a non-GitHub remote, untrusted binaries", async () => {
+    const { w, base, merge, pr } = merged()
+    pr.body = "Refs: T901 AC1"
+    expect((await w.prove(base, merge))[0]?.github).toMatchObject({ verified: false, why: expect.stringContaining("closes no task") })
+    pr.body = undefined
+    w.sh("git checkout -qb local")
+    const local = w.commit({ "oracle.txt": "local\n" })
+    expect((await w.prove(base, local))[0]?.github).toMatchObject({ verified: false, why: expect.stringContaining("is not on acme/widgets's default branch main, and no merged PR") })
+    expect((await w.prove(local, merge))[0]?.github).toMatchObject({ verified: false, why: expect.stringContaining("baseline") })
+    w.gh.down(true)
+    expect((await w.prove(base, merge))[0]?.github).toMatchObject({ verified: false, why: expect.stringContaining("unknown: gh could not read") })
+    w.gh.down(false)
+    expect((await w.prove(base, merge, { remote: "/srv/widgets.git" }))[0]?.github).toMatchObject({ verified: false, why: expect.stringContaining("not a GitHub repository") })
+    expect((await w.prove(base, merge, { tools: { ...w.tools, missing: ["gh", "cleo"] } }))[0]?.github).toMatchObject({ verified: false, why: expect.stringContaining("root-owned directory") })
+  })
+})
+
+describe("the proof's own environment and binaries", () => {
+  test("built, not inherited: no GIT_*, no global or system config, no replace objects, an empty HOME, https only; gh's config pinned", () => {
     const t = proofTools({ PATH: "/usr/bin", HOME: "/home/u", GIT_DIR: "/evil", GIT_CONFIG_GLOBAL: "/evil/cfg", GH_REPO: "evil/repo", GH_HOST: "evil.example", GH_TOKEN: "t" }, "/p", join(mkdtempSync(join(tmpdir(), "ocg-ph-")), "home"))
     expect(t.ghConfigDir).toBe("/home/u/.config/gh")
     const git = proofEnv(t, "git")
-    expect(Object.keys(git).filter((k) => k.startsWith("GIT_")).sort()).toEqual(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT"])
-    expect(git).toMatchObject({ GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", HOME: t.home, XDG_CONFIG_HOME: t.home, GH_CONFIG_DIR: "/home/u/.config/gh" })
+    expect(Object.keys(git).filter((k) => k.startsWith("GIT_")).sort()).toEqual(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_NO_REPLACE_OBJECTS", "GIT_TERMINAL_PROMPT"])
+    expect(git).toMatchObject({ GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", HOME: t.home, XDG_CONFIG_HOME: t.home })
     expect(proofEnv(t, "gh").GH_REPO).toBeUndefined()
-    expect(proofEnv(t, "gh").GH_HOST).toBeUndefined()
     expect(proofEnv(t, "cleo", "acme/widgets").GH_REPO).toBe("acme/widgets")
-    expect(proofGitFlags(t).join(" ")).toContain("-c protocol.allow=never -c protocol.https.allow=always -c core.fsmonitor= -c core.hooksPath=/dev/null")
+    expect(proofGitFlags(t).join(" ")).toContain("--no-replace-objects -c protocol.allow=never -c protocol.https.allow=always -c core.fsmonitor= -c core.hooksPath=/dev/null")
   })
-  test("a hostile ~/.gitconfig (insteadOf to a worker-owned repo, plus fsmonitor) changes nothing", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "ocg-hostile-"))
-    const real = join(dir, "real.git"), evil = join(dir, "evil.git"), work = join(dir, "work"), home = join(dir, "home")
-    for (const d of [work, home]) mkdirSync(d, { recursive: true })
-    sh(dir, `git init -q --bare -b main ${real} && git init -q --bare -b main ${evil} && git init -q -b main ${work}`)
-    const base = sh(work, "printf 'v1\\n' > oracle.txt && git add oracle.txt && git commit -qm base && git push -q " + real + " HEAD:refs/heads/main HEAD:refs/pull/7/head && git push -q " + evil + " HEAD:refs/heads/main && git rev-parse HEAD")
-    // The worker's own commit lands only on its repository's main.
-    const steered = sh(work, "printf 'evil\\n' > oracle.txt && git commit -qam evil && git push -q " + evil + " HEAD:refs/heads/main && git rev-parse HEAD")
-    writeFileSync(join(home, ".gitconfig"), `[url "${evil}"]\n\tinsteadOf = ${real}\n[core]\n\tfsmonitor = ${join(dir, "mon.sh")}\n`)
-    writeFileSync(join(dir, "mon.sh"), `#!/bin/sh\ntouch ${join(dir, "fsmonitor-ran")}\n`)
-    chmodSync(join(dir, "mon.sh"), 0o755)
-    // The host's git: the https GitHub URL served by the local bare repository (a test seam on the binary, not on the config).
-    writeFileSync(join(dir, "git"), `#!/bin/sh\nfor a; do shift; [ "$a" = https://github.com/acme/widgets.git ] && a=${real}; set -- "$@" "$a"; done\nexec git -c protocol.file.allow=always "$@"\n`)
-    chmodSync(join(dir, "git"), 0o755)
-    const t = proofTools({ PATH: process.env.PATH, HOME: home, GIT_CONFIG_GLOBAL: join(home, ".gitconfig"), GIT_DIR: evil }, dir, join(dir, "proof-home"))
-    Object.assign(t, { git: join(dir, "git"), gh: "gh", cleo: "cleo" })
-    const answers = happy()
-    answers["gh pr view 7 -R acme/widgets --json headRefOid"] = { stdout: { headRefOid: base } }
-    const f = fake(JSON.parse(JSON.stringify(answers).replaceAll(HEAD, base)))
-    const run: ProofRun = (command, args, cwd, timeout, env) => command === t.git ? spawnRun(command, args, cwd, timeout, env) : f.run(command, args, cwd, timeout, env)
-    const prove2 = (sha: string) => githubProofs({ root: work, mirror: join(dir, "mirror.git"), remote: "https://github.com/acme/widgets.git", commits: [{ sha, paths: ["oracle.txt"] }], lineage, tools: t }, run).then((m) => m.get(sha)!)
-    expect(await prove2(steered)).toMatchObject({ verified: false, why: expect.stringContaining("not on acme/widgets's default branch main") })
-    expect(await prove2(base)).toMatchObject({ verified: true, pr: 7 })
-    expect(await Bun.file(join(dir, "fsmonitor-ran")).exists()).toBe(false)
+  test("MEDIUM 5: binaries come only from root-owned directories; a relative or user-writable PATH entry is skipped", () => {
+    const mine = mkdtempSync(join(tmpdir(), "ocg-bin-"))
+    for (const b of ["git", "gh", "cleo"]) { writeFileSync(join(mine, b), "#!/bin/sh\n"); chmodSync(join(mine, b), 0o755) }
+    expect(trustedDir(mine)).toBe(false)
+    expect(trustedDir(".bin")).toBe(false)
+    const t = proofTools({ PATH: `.bin:${mine}:/usr/bin` }, mine, join(mine, "h"))
+    expect(t.gh.startsWith(mine)).toBe(false)
+    expect(t.cleo.startsWith(mine)).toBe(false)
+    if (trustedDir("/usr/bin")) expect(t.git).toBe("/usr/bin/git")
+    expect(t.missing).toContain("cleo")
+    // The host's own OPEN_GOAL_PROOF_PATH names the directories instead (owner-asserted).
+    expect(proofTools({ PATH: "/usr/bin", OPEN_GOAL_PROOF_PATH: mine }, "/", join(mine, "h")).cleo).toBe(join(mine, "cleo"))
+  })
+  test("CRITICAL B: a hostile ~/.gitconfig (insteadOf to a worker-owned repo, plus fsmonitor) changes nothing", async () => {
+    const w = world()
+    const base = w.commit({ "oracle.txt": "v1\n", "other.txt": "o1\n" })
+    w.sh("git checkout -qb f")
+    const head = w.commit({ "oracle.txt": "v2\n" })
+    w.sh("git checkout -q main && git merge -q --no-ff --no-edit f")
+    const merge = w.sh("git rev-parse HEAD")
+    w.prs.push({ number: 1, head, merge, commits: [head], reviewer: outsider })
+    // The worker's repository has its own commit on main.
+    const evil = join(w.dir, "evil.git")
+    w.sh(`git init -q --bare -b main ${evil} && git checkout -qb e ${base}`)
+    const steered = w.commit({ "oracle.txt": "evil\n" })
+    w.sh(`git push -q ${evil} e:refs/heads/main && git checkout -q main`)
+    const home = join(w.dir, "home")
+    mkdirSync(home)
+    writeFileSync(join(home, ".gitconfig"), `[url "${evil}"]\n\tinsteadOf = ${w.bare}\n[core]\n\tfsmonitor = ${join(w.dir, "mon.sh")}\n`)
+    writeFileSync(join(w.dir, "mon.sh"), `#!/bin/sh\ntouch ${join(w.dir, "fsmonitor-ran")}\n`)
+    chmodSync(join(w.dir, "mon.sh"), 0o755)
+    const hostile = { ...proofTools({ PATH: process.env.PATH, HOME: home, GIT_CONFIG_GLOBAL: join(home, ".gitconfig"), GIT_DIR: evil }, w.dir, join(w.dir, "proof-home2")), git: w.tools.git, gh: "gh", cleo: "cleo" }
+    delete hostile.missing
+    expect((await w.prove(base, steered, { tools: hostile }))[0]?.github?.verified).toBe(false)
+    expect(w.verified(await w.prove(base, merge, { tools: hostile }))).toBe(true)
+    expect(await Bun.file(join(w.dir, "fsmonitor-ran")).exists()).toBe(false)
   })
 })

@@ -30,7 +30,10 @@ function git(cwd: string, args: string[]): { ok: boolean; out: string; code: num
   // node:child_process so the bin also runs on plain Node (Bun implements it too).
   // core.quotePath=false: paths come back as written (UTF-8), never octal-quoted,
   // so a non-ASCII protected path still matches its glob.
-  const result = spawnSync("git", ["-c", "core.quotePath=false", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 })
+  // --no-replace-objects (T197 round 6): every read is of the objects as they
+  // are; a refs/replace entry in the worktree cannot stand in for a commit or
+  // tree (it emptied filesBetween and rangeCommits).
+  const result = spawnSync("git", ["--no-replace-objects", "-c", "core.quotePath=false", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 })
   return { ok: result.status === 0, out: result.stdout ?? "", code: result.status }
 }
 
@@ -208,7 +211,7 @@ export function commitObjects(cwd: string, cap = 2_000_000, timeoutMs = 120_000)
     const finish = (value: Set<string> | undefined) => { if (!done) { done = true; clearTimeout(timer); resolve(value) } }
     let child: ReturnType<typeof spawn>
     try {
-      child = spawn("git", ["-c", "core.quotePath=false", "cat-file", "--batch-all-objects", "--unordered", "--batch-check=%(objecttype) %(objectname)"], { cwd, stdio: ["ignore", "pipe", "ignore"] })
+      child = spawn("git", ["--no-replace-objects", "-c", "core.quotePath=false", "cat-file", "--batch-all-objects", "--unordered", "--batch-check=%(objecttype) %(objectname)"], { cwd, stdio: ["ignore", "pipe", "ignore"] })
     } catch {
       return resolve(undefined)
     }
@@ -229,13 +232,20 @@ export function commitObjects(cwd: string, cap = 2_000_000, timeoutMs = 120_000)
 }
 
 /** T197: the URL configured for `origin`, as written (url.insteadOf is not
- *  applied here; the fetch that proves a commit applies the user's own config). */
+ *  applied). The GitHub proof only takes owner/repo from it and fetches the
+ *  https URL with its own built environment (src/server/github-proof.ts). */
 export function remoteUrl(cwd: string, remote = "origin"): string | undefined {
   if (remote.startsWith("-")) return undefined
   const r = git(cwd, ["config", "--get", `remote.${remote}.url`])
   return r.ok ? r.out.trim() || undefined : undefined
 }
 
+
+/** T197: the path of `cwd` inside its repository ("" at the top, "pkg/" in a package). */
+export function showPrefix(cwd: string): string | undefined {
+  const r = git(cwd, ["rev-parse", "--show-prefix"])
+  return r.ok ? r.out.trim() : undefined
+}
 
 /** T197: lines added and removed in `path` between two commits. */
 export function numstat(cwd: string, from: string, to: string, path: string): { added: number; removed: number } {
