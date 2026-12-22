@@ -5,7 +5,7 @@
 //   cleo-goal --version             the package version
 //   cleo-goal status --json         the live goal, schemaVersion 1 (CLEO's read contract)
 //   cleo-goal status --json <slug>  one goal, live, finished or missing (open-goal.status/v1, read-only)
-//   cleo-goal start <slug> --session <id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--json]
+//   cleo-goal start <slug> --session <id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--json]
 //                                   start a validated goal; --json prints one object, {ok, code, reason} on refusal
 //   cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]
 //                                   register the plugin in .opencode/opencode.json
@@ -42,10 +42,11 @@ import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
 import { loadContractProvider } from "../src/contract/provider"
 import { tickAdapter } from "../src/engine/harness"
 import { admitStart, commitStart, type StartPorts } from "../src/engine/start"
-import { parseProvenance, PROVENANCE_FLAGS, startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
+import { parseProvenance, splitValueFlags, START_VALUE_FLAGS, startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
 import { goalState, GoalStateError } from "../src/cli/goal-state"
 
-const argv = process.argv.slice(2)
+// T281: `--session=id` and the like are the same flags as `--session id`.
+const argv = splitValueFlags(process.argv.slice(2))
 const sub = argv[0]
 const flag = (name: string): string | undefined => {
   const i = argv.indexOf(name)
@@ -58,7 +59,7 @@ const root = process.cwd()
 // uncaught error or a signal. Every answer goes through `answer`, which writes
 // synchronously and only once, and the guards are installed before any store
 // or contract work can throw.
-const valueFlags = new Set(["--session", "--agent", ...Object.keys(PROVENANCE_FLAGS)])
+const valueFlags = new Set(START_VALUE_FLAGS)
 /** The positional arguments after the subcommand, in any order among the flags. */
 const positionals = (accept: (arg: string) => boolean): string[] => {
   const out: string[] = []
@@ -260,7 +261,7 @@ if (sub === "start") {
   // object on stdout, a stable code on refusal, and every warning on stderr.
   const json = argv.includes("--json")
   // T277 (CLEO D001): who started it, for whom, under which delegation, from where.
-  const parsed = parseProvenance(argv.slice(1))
+  const parsed = parseProvenance(argv.slice(1), process.env)
   if (!slug || slug.startsWith("-") || !sessionID || sessionID.startsWith("--") || !parsed.ok) {
     const line = `${parsed.ok ? "" : `ocg start: ${parsed.reason}\n`}usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--json]`
     console.error(line)
@@ -280,7 +281,8 @@ if (sub === "start") {
   // as "unknown", and nothing later could tell who made it.
   if (adapter.identity().name === "unknown")
     console.error('ocg start: warning: CLEO_HOOK_PROVIDER is not set or is not recognised, so the run will record its harness as "unknown". Set it to claude-code or codex, as `cleo goal install` does.')
-  const actor = { sessionID: flag("--actor") ?? process.env.CLEO_SESSION_ID, agent: flag("--agent") ?? process.env.CLEO_AGENT_ID }
+  // T281: the provenance's actor and agent, env fallbacks included, are the start line's actorSessionID and agent.
+  const actor = { sessionID: provenance?.actor, agent: provenance?.agent }
   const ports: StartPorts = { root, runs: new Map(), store, cache: new Map() }
   const started = await (async () => {
     const admitted = await admitStart(ports, { slug, sessionID, source: "command", adapter, actor, interrupted: () => interrupted })

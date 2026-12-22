@@ -43,6 +43,9 @@ function project(slug: string, goal: string) {
 async function bin(root: string, args: string[], extraEnv: Record<string, string | undefined> = {}) {
   const base = { ...(process.env as Record<string, string>) }
   delete base.CLEO_HOOK_PROVIDER
+  // T281: the start falls back to these for provenance, so a test sets them itself.
+  delete base.CLEO_SESSION_ID
+  delete base.CLEO_AGENT_ID
   const env = Object.fromEntries(Object.entries({ ...base, ...extraEnv }).filter(([, v]) => v !== undefined)) as Record<string, string>
   const proc = Bun.spawn(["node", DIST, ...args], { cwd: root, stdin: "ignore", stdout: "pipe", stderr: "pipe", env })
   const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
@@ -108,6 +111,20 @@ describe.skipIf(!Bun.which("node"))("node dist/cli.js start --json (T266)", () =
     const start = readFileSync(join(p.root, ".opencode", "goals", "prov", "ledger.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((e) => e.type === "start")
     expect(start).toMatchObject({ runId: body.runId, provenance: prov, actorSessionID: prov.actor })
     expect(one((await bin(p.root, ["status", "--json", "prov"])).stdout)).toMatchObject({ state: "live", runId: body.runId, provenance: prov })
+  }, 30000)
+
+  test("T281: --flag=value forms parse; an empty --actor falls back to CLEO_SESSION_ID; the agent is recorded and shown", async () => {
+    const p = project("eqform", GOAL("eqform"))
+    const empty = await bin(p.root, ["start", "eqform", "--session=", "--json"], { CLEO_HOOK_PROVIDER: "claude-code" })
+    expect(empty.code).toBe(2)
+    expect(one(empty.stdout)).toMatchObject({ ok: false, code: "E_USAGE" })
+    const started = await bin(p.root, ["start", "eqform", "--session=ses_worker", "--actor", "", "--agent=lead-agent", "--source=cleo goal start", "--json"], { CLEO_HOOK_PROVIDER: "claude-code", CLEO_SESSION_ID: "ses_env", CLEO_AGENT_ID: "env-agent" })
+    expect(started.code).toBe(0)
+    const prov = { actor: "ses_env", agent: "lead-agent", source: "cleo goal start" }
+    expect(one(started.stdout).provenance).toEqual(prov)
+    const start = readFileSync(join(p.root, ".opencode", "goals", "eqform", "ledger.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((e) => e.type === "start")
+    expect(start).toMatchObject({ sessionID: "ses_worker", provenance: prov, actorSessionID: "ses_env", agent: "lead-agent" })
+    expect(one((await bin(p.root, ["status", "--json", "eqform"])).stdout)).toMatchObject({ state: "live", provenance: prov })
   }, 30000)
 
   test("without --json the start answers as it always did", async () => {

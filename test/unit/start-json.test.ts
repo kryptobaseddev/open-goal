@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { goalState, GoalStateError, GOAL_STATE_SCHEMA } from "../../src/cli/goal-state"
-import { parseProvenance, PROVENANCE_MAX, START_JSON_CODES, startRefusal, startSuccess } from "../../src/cli/start-json"
+import { parseProvenance, PROVENANCE_MAX, START_JSON_CODES, splitValueFlags, startRefusal, startSuccess } from "../../src/cli/start-json"
 import { adapterFor } from "../../src/engine/harness"
 import { admitStart, commitStart, type StartPorts, type StartRefusalCode } from "../../src/engine/start"
 import { initialRun, type RunState } from "../../src/engine/state"
@@ -298,12 +298,29 @@ describe("start provenance (T277)", () => {
     refused(["--actor"], "--actor needs a value")
     refused(["--on-behalf-of", "--json"], "--on-behalf-of needs a value")
     refused(["--delegation", "a", "--delegation", "b"], "--delegation is given more than once")
-    refused(["--source", ""], "--source must be a single line")
     refused(["--source", "   "], "--source must be a single line")
     refused(["--actor", "x".repeat(PROVENANCE_MAX + 1)], "--actor must be a single line")
     refused(["--actor", "a\nb"], "--actor must be a single line")
     refused(["--delegation", "a\tb"], "--delegation must be a single line")
     refused(["--source", "a\u0000"], "--source must be a single line")
+  })
+
+  test("T281: an empty value is absent; actor and agent fall back to CLEO_SESSION_ID and CLEO_AGENT_ID; a flag wins", () => {
+    const env = { CLEO_SESSION_ID: "ses_env", CLEO_AGENT_ID: "agent-env" }
+    expect(parseProvenance(["--actor", ""])).toEqual({ ok: true })
+    expect(parseProvenance(["--actor", "", "--source", ""], env)).toEqual({ ok: true, provenance: { actor: "ses_env", agent: "agent-env" } })
+    expect(parseProvenance(["--actor", "lead", "--agent", "worker"], env)).toEqual({ ok: true, provenance: { actor: "lead", agent: "worker" } })
+    expect(parseProvenance([], { CLEO_SESSION_ID: "", CLEO_AGENT_ID: "a\nb" })).toEqual({ ok: true })
+    expect(parseProvenance(["--actor", "", "--actor", "x"])).toEqual({ ok: false, reason: "--actor is given more than once" })
+  })
+
+  test("T281: --flag=value is split for every start value flag, so each form parses or is refused, never ignored", () => {
+    const args = splitValueFlags(["g", "--session=ses_worker", "--actor=lead", "--agent=worker", "--on-behalf-of=owner", "--delegation=D001", "--source=a=b", "--json", "--other=x"])
+    expect(args).toEqual(["g", "--session", "ses_worker", "--actor", "lead", "--agent", "worker", "--on-behalf-of", "owner", "--delegation", "D001", "--source", "a=b", "--json", "--other=x"])
+    expect(parseProvenance(args)).toEqual({ ok: true, provenance: { actor: "lead", agent: "worker", onBehalfOf: "owner", delegation: "D001", source: "a=b" } })
+    expect(parseProvenance(splitValueFlags(["--actor=", "--agent="]), { CLEO_SESSION_ID: "ses_env" })).toEqual({ ok: true, provenance: { actor: "ses_env" } })
+    expect(parseProvenance(splitValueFlags(["--actor=a", "--actor", "b"]))).toEqual({ ok: false, reason: "--actor is given more than once" })
+    expect(parseProvenance(splitValueFlags(["--source=a\nb"]))).toEqual({ ok: false, reason: expect.stringContaining("--source must be a single line") })
   })
 
   test("commitStart records it on the run and on the start line; the --json success line echoes it last", async () => {

@@ -11461,23 +11461,37 @@ var START_JSON_CODES = {
   E_INTERNAL: { exit: 1, meaning: "the bin failed unexpectedly (an unresolvable goal-store config, an uncaught error); the reason says how" }
 };
 var startSuccess = (slug, runId, harness, lock, provenance) => ({ ok: true, runId, slug, harness, lock, ...provenance ? { provenance } : {} });
-var PROVENANCE_FLAGS = { "--actor": "actor", "--on-behalf-of": "onBehalfOf", "--delegation": "delegation", "--source": "source" };
+var PROVENANCE_FLAGS = { "--actor": "actor", "--on-behalf-of": "onBehalfOf", "--delegation": "delegation", "--source": "source", "--agent": "agent" };
+var START_VALUE_FLAGS = ["--session", ...Object.keys(PROVENANCE_FLAGS)];
+var splitValueFlags = (args) => args.flatMap((arg) => {
+  const eq = arg.indexOf("=");
+  return eq > 0 && START_VALUE_FLAGS.includes(arg.slice(0, eq)) ? [arg.slice(0, eq), arg.slice(eq + 1)] : [arg];
+});
 var PROVENANCE_MAX = 200;
-function parseProvenance(args) {
+function parseProvenance(args, env = {}) {
   const provenance = {};
+  const seen = new Set;
+  const valid = (value) => !!value.trim() && value.length <= PROVENANCE_MAX && ![...value].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127);
   for (let i = 0;i < args.length; i++) {
     const name = args[i];
     if (!Object.hasOwn(PROVENANCE_FLAGS, name))
       continue;
-    const key = PROVENANCE_FLAGS[name];
     const value = args[++i];
     if (value === undefined || value.startsWith("--"))
       return { ok: false, reason: `${name} needs a value` };
-    if (key in provenance)
+    if (seen.has(name))
       return { ok: false, reason: `${name} is given more than once` };
-    if (!value.trim() || value.length > PROVENANCE_MAX || [...value].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127))
+    seen.add(name);
+    if (value === "")
+      continue;
+    if (!valid(value))
       return { ok: false, reason: `${name} must be a single line of 1 to ${PROVENANCE_MAX} characters` };
-    provenance[key] = value;
+    provenance[PROVENANCE_FLAGS[name]] = value;
+  }
+  for (const [key, variable] of [["actor", "CLEO_SESSION_ID"], ["agent", "CLEO_AGENT_ID"]]) {
+    const value = env[variable];
+    if (provenance[key] === undefined && value !== undefined && valid(value))
+      provenance[key] = value;
   }
   return Object.keys(provenance).length ? { ok: true, provenance } : { ok: true };
 }
@@ -11565,14 +11579,14 @@ function goalState(store, slug) {
 }
 
 // cli/ocg.ts
-var argv = process.argv.slice(2);
+var argv = splitValueFlags(process.argv.slice(2));
 var sub = argv[0];
 var flag = (name) => {
   const i = argv.indexOf(name);
   return i === -1 ? undefined : argv[i + 1];
 };
 var root = process.cwd();
-var valueFlags = new Set(["--session", "--agent", ...Object.keys(PROVENANCE_FLAGS)]);
+var valueFlags = new Set(START_VALUE_FLAGS);
 var positionals = (accept) => {
   const out = [];
   for (let i = 1;i < argv.length; i++) {
@@ -11766,7 +11780,7 @@ if (sub === "start") {
   const slug = positionals((a) => !a.startsWith("-"))[0];
   const sessionID = flag("--session");
   const json = argv.includes("--json");
-  const parsed = parseProvenance(argv.slice(1));
+  const parsed = parseProvenance(argv.slice(1), process.env);
   if (!slug || slug.startsWith("-") || !sessionID || sessionID.startsWith("--") || !parsed.ok) {
     const line = `${parsed.ok ? "" : `ocg start: ${parsed.reason}
 `}usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--json]`;
@@ -11779,7 +11793,7 @@ if (sub === "start") {
   const adapter = tickAdapter(process.env);
   if (adapter.identity().name === "unknown")
     console.error('ocg start: warning: CLEO_HOOK_PROVIDER is not set or is not recognised, so the run will record its harness as "unknown". Set it to claude-code or codex, as `cleo goal install` does.');
-  const actor = { sessionID: flag("--actor") ?? process.env.CLEO_SESSION_ID, agent: flag("--agent") ?? process.env.CLEO_AGENT_ID };
+  const actor = { sessionID: provenance?.actor, agent: provenance?.agent };
   const ports = { root, runs: new Map, store, cache: new Map };
   const started = await (async () => {
     const admitted = await admitStart(ports, { slug, sessionID, source: "command", adapter, actor, interrupted: () => interrupted });
