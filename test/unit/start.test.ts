@@ -225,6 +225,26 @@ describe("what admission refuses, before anything is written (T213)", () => {
     expect(p.journal("g").map((e) => e.type)).toEqual(["kickoff-triage", "capability-unsupported"])
   })
 
+  // T258: the workspace and the rehearsal refuse before the predecessor is superseded.
+  for (const [what, criteria, extra, says] of [
+    ["an unrunnable check", UNRUNNABLE, "", "the check command for C1 cannot run"],
+    ["a bad workspace", FILE, "workspace: sub\n", 'workspace "sub" is not a git work-tree root'],
+  ] as const)
+    test(`a start refused for ${what} leaves its superseded predecessor unarchived (T258)`, async () => {
+      const p = project()
+      mkdirSync(join(p.root, "sub"), { recursive: true })
+      const other = { intent: "the predecessor's own words", outcome: "the predecessor's own end state" }
+      p.writeGoal("a", goal(FILE, "", "host", other).replace("id: g", "id: a"))
+      const a = p.runOnDisk("a", { status: "complete" })
+      p.writeGoal("g", goal(criteria, `${extra}supersedes: a@${a.lock.slice(0, 12)}\n`))
+      expect(refusal(await ask(p.ports()))).toContain(says)
+      expect(p.store.readRun("a")).toMatchObject({ status: "complete", runId: a.runId })
+      expect(p.store.archivedSlugs()).not.toContain("a")
+      expect(existsSync(join(p.root, ".opencode", "goals", "a"))).toBe(true)
+      expect(p.journal("a")).toEqual([])
+      expect(p.journal("g").some((e) => e.type === "supersession")).toBe(false)
+    })
+
   test("a supersedes pointer to nothing, to a changed lock, and to a live predecessor without the owner's acknowledgement", async () => {
     const p = project()
     const other = { intent: "the predecessor's own words", outcome: "the predecessor's own end state" }

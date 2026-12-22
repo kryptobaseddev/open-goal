@@ -9927,7 +9927,7 @@ async function tick(deps) {
   const contract = read.contract;
   const unmet = missingCapabilities(adapter, contract).filter((need) => need.capability === "humanApproval");
   if (unmet.length) {
-    const said = deps.store.recent?.(live.slug, 1000).some((e) => e.type === "capability-unsupported" && e.runId === live.runId && e.lock === live.lock);
+    const said = deps.recentEvents?.(live.slug, 1000).some((e) => e.type === "capability-unsupported" && e.runId === live.runId && e.lock === live.lock);
     if (!said)
       deps.store.ledger(live.slug, { type: "capability-unsupported", runId: live.runId, lock: live.lock, harness: identity.name, needs: unmet.map((need) => ({ capability: need.capability, neededBy: need.neededBy, remedy: need.remedy })), source: "tick" });
     log.push(`goal ${live.slug}: not driven from ${identity.name} - ${unsupportedCapability(adapter, unmet[0])}`);
@@ -11185,6 +11185,7 @@ async function admitStart(ports, request) {
     store.ledger(slug, { type: "capability-unsupported", lock, harness: request.adapter.identity().name, capability: need.capability, neededBy: need.neededBy, remedy: need.remedy });
     return refuse(unsupportedCapability(request.adapter, need));
   }
+  let supersession;
   if (contract.supersedes) {
     const [oldSlug, lockPrefix] = contract.supersedes.split("@");
     const predecessorRun = store.readRun(oldSlug);
@@ -11196,20 +11197,7 @@ async function admitStart(ports, request) {
       return refuse(`Refused: supersedes references ${oldSlug}@${lockPrefix}, but its run lock is ${predecessorLock.slice(0, 12)}… — the predecessor changed since the pointer was written; update the pointer.`);
     if (predecessorRun && !isTerminal(predecessorRun.status) && !request.acknowledgeSupersede)
       return refuse(`Refused: "${oldSlug}" is still ${predecessorRun.status}. Superseding a live predecessor forks the audit trail — abort it first, or start with /goal start ${slug} acknowledge-supersede to record your explicit acknowledgment.`, { predecessor: oldSlug, status: predecessorRun.status });
-    if (predecessorRun) {
-      const liveState = [...runs.values()].find((s) => s.slug === oldSlug);
-      if (liveState) {
-        setStatus(liveState, "superseded", `superseded by ${slug}`);
-        request.onPredecessorSuperseded?.(liveState);
-      } else
-        setStatus(predecessorRun, "superseded", `superseded by ${slug}`);
-      const finalState = liveState ?? predecessorRun;
-      announceAfterWrite((event) => store.ledger(oldSlug, event), store.writeRun(finalState).written, [{ type: "superseded-by", by: slug, atLock: lock, acknowledged: !!request.acknowledgeSupersede }]);
-      store.archive(oldSlug);
-    } else {
-      store.ledger(oldSlug, { type: "superseded-by", by: slug, atLock: lock, acknowledged: !!request.acknowledgeSupersede, note: "predecessor was already archived" });
-    }
-    store.ledger(slug, { type: "supersession", of: oldSlug, atLock: lockPrefix, acknowledged: !!request.acknowledgeSupersede });
+    supersession = { oldSlug, lockPrefix, predecessorRun };
   }
   const commandChecks = [...contract.criteria, ...contract.invariants].filter((c) => c.check.kind === "command");
   const workspace = contract.workspace?.trim();
@@ -11242,6 +11230,23 @@ async function admitStart(ports, request) {
     const again = loadContract(store, ports.cache, slug);
     if ("error" in again || again.lock !== request.expectedLock)
       return refuse("Refused: contract changed during launch rehearsal; no run created. Prepare a new review.");
+  }
+  if (supersession) {
+    const { oldSlug, lockPrefix, predecessorRun } = supersession;
+    if (predecessorRun) {
+      const liveState = [...runs.values()].find((s) => s.slug === oldSlug);
+      if (liveState) {
+        setStatus(liveState, "superseded", `superseded by ${slug}`);
+        request.onPredecessorSuperseded?.(liveState);
+      } else
+        setStatus(predecessorRun, "superseded", `superseded by ${slug}`);
+      const finalState = liveState ?? predecessorRun;
+      announceAfterWrite((event) => store.ledger(oldSlug, event), store.writeRun(finalState).written, [{ type: "superseded-by", by: slug, atLock: lock, acknowledged: !!request.acknowledgeSupersede }]);
+      store.archive(oldSlug);
+    } else {
+      store.ledger(oldSlug, { type: "superseded-by", by: slug, atLock: lock, acknowledged: !!request.acknowledgeSupersede, note: "predecessor was already archived" });
+    }
+    store.ledger(slug, { type: "supersession", of: oldSlug, atLock: lockPrefix, acknowledged: !!request.acknowledgeSupersede });
   }
   const state = initialRun(contract, { sessionID, runId: runId(), lock, commit: headCommit(exec), harness: request.adapter.identity() });
   state.fingerprint = fingerprint(exec);

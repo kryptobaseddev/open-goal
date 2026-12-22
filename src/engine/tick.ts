@@ -31,7 +31,7 @@ import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./l
 import { recordTurn } from "./tick-record"
 import { tickAdapter, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
 import { resolveStoreRoots } from "./store-root"
-import { announceAfterWrite, type LedgerEvent, type LedgerInput, type RunWriteOutcome } from "./store"
+import { announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "./store"
 import type { VerifyOutcome } from "../verify/pipeline"
 
 /** The plugin's own defaults, so a tick agrees with the adapter unless overridden. */
@@ -48,8 +48,6 @@ export type TickStore = {
   writeRun: (state: RunState) => RunWriteOutcome | void
   readContract: (slug: string) => { contract?: Contract; text: string } | undefined
   ledger: (slug: string, event: Record<string, unknown> & { type: string }) => void
-  /** The run's most recent ledger events, newest last; absent where a caller keeps none. */
-  recent?: (slug: string, limit: number) => LedgerEvent[]
   evidence: (slug: string, runId: string, name: string, data: unknown) => string
 }
 
@@ -305,7 +303,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   if (unmet.length) {
     // A Stop arrives many times for a held run; the reason is said once per
     // run and lock, and the log says it every time.
-    const said = deps.store.recent?.(live.slug, 1000).some((e) => e.type === "capability-unsupported" && e.runId === live.runId && e.lock === live.lock)
+    const said = deps.recentEvents?.(live.slug, 1000).some((e) => e.type === "capability-unsupported" && e.runId === live.runId && e.lock === live.lock)
     if (!said)
       deps.store.ledger(live.slug, { type: "capability-unsupported", runId: live.runId, lock: live.lock, harness: identity.name, needs: unmet.map((need) => ({ capability: need.capability, neededBy: need.neededBy, remedy: need.remedy })), source: "tick" })
     log.push(`goal ${live.slug}: not driven from ${identity.name} - ${unsupportedCapability(adapter, unmet[0]!)}`)
