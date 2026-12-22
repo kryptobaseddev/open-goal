@@ -31,11 +31,22 @@ describe("HostGuard (T197 round 3)", () => {
 
   test("HIGH 2 (round 8): a write, move or remove of an ancestor of the store is refused; pointing at one is not", () => {
     const { root, data, project, guard } = setup()
-    for (const command of [`ln -s ${data}/opencode p && printf x > p/open-goal/x`, `ln -s ${data} p`, `mv ${data}/opencode /tmp/x`, `rm -rf ${data}`, `rm -rf ${root}`, "rm -rf link/..", `cp -r /tmp/x ${data}/opencode`])
+    for (const command of [`ln -s ${data}/opencode p && printf x > p/open-goal/x`, `ln -s ${data} p`, `mv ${data}/opencode /tmp/x`, `rm -rf ${data}`, `rm -rf ${root}`, "rm -rf link/..", `cp -r /tmp/opencode ${data}`, `cp -r /tmp/opencode ${data}/`])
       expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
     expect(guard.check("write", { path: `${data}/opencode` }, project)).toContain("belongs to the goal host")
     for (const command of [`cd ${data} && ls`, `ls ${data}`, "rm -rf node_modules", `mv a.txt ${root}/b.txt`])
       expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+  })
+
+  test("HIGH 2 narrowed (lead): a copy or write destination is its effective path; mv, rm, ln, chmod of an ancestor stay refused", () => {
+    const { root, data, project } = setup()
+    // HOME is an ancestor of the store here.
+    const guard = new HostGuard(join(data, "opencode", "open-goal"), { HOME: root, XDG_DATA_HOME: data })
+    mkdirSync(join(root, "projects", "proj"), { recursive: true })
+    for (const command of ["cp x ~/", "cp x ~", "cp -r src ~/projects/", "printf x > ~/notes.txt", "cp a b c ~/projects", "install -m 644 x ~/", "mv x ~/", "cp -t ~ x y", "ln -s ~/projects/proj p", "ln -sf /tmp/evil ~/data"])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+    for (const command of ["cp -r evil/data ~/", "cp -r evil/data ~", "cp -r /tmp/opencode ~/data", "rsync -a /tmp/data ~/", "rm -rf ~", "rm -rf ~/data", "mv ~/data /tmp/x", "mv ~ /tmp/x", "ln -s ~ p", "ln -sfn /tmp/evil ~/data", "ln -sT /tmp/evil ~/data", "cp -rT evil ~/data", "chmod -R 777 ~", "chown -R x ~/data", "cp -t ~ evil/data"])
+      expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
   })
 
   test("LOW 6 (round 8): case folds per path component, from the components whose directory ignores case", () => {

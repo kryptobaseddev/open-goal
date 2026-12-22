@@ -15,7 +15,7 @@
 // (command substitution, another variable, a glob, eval, an inline
 // interpreter write) is refused when the command's words name a guarded
 // spelling.
-import { existsSync, realpathSync } from "node:fs"
+import { existsSync, realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { targetPaths } from "../engine/write-guard"
 
@@ -109,6 +109,7 @@ const SHELLS = /^(?:sh|bash|zsh|dash|ksh|fish)$/
 const KEYWORDS = new Set(["do", "then", "else", "elif", "if", "while", "until", "!", "{", "}"])
 const PREFIXES = new Set(["sudo", "env", "command", "nohup", "exec", "time", "builtin", "nice", "stdbuf", "timeout"])
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/
+const COPIES = /^(?:cp|install|rsync|mv|ln|gcp|gmv)$/
 
 /** `targets`: paths a command writes, moves or removes (refused when the
  *  store is in them, they are in it, or they are it); `points`: paths it
@@ -189,7 +190,42 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
     if (OPAQUE.has(name)) { result.unresolved.push(`${name} ${args.join(" ")}`); return }
     if (INTERPRETERS.test(name) && /write|open\(|>|unlink|rename|copy|rm|mkdir|chmod|symlink|system|exec|spawn/i.test(args.join(" "))) result.unresolved.push(`${name} …`)
     if (READ_ONLY.has(name)) return
+    if (COPIES.test(name)) return copy(name, args)
     for (const a of args) add(a)
+  }
+  /** cp, install, rsync, mv, ln (round 8, lead narrowing): the destination's
+   *  effective target is the path created or overwritten, dir/<basename of
+   *  source> when the destination is a directory, so `cp x ~/` is ordinary.
+   *  A move's or link's SOURCE is a target too (mv ~/proj, ln -s ~ p). */
+  const copy = (name: string, args: string[]) => {
+    const operands: string[] = []
+    let into: string | undefined
+    // -T (and ln -n): the destination itself is replaced, never entered.
+    let flat = false
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!
+      if (a === "-t" || a === "--target-directory") { into = args[++i]; continue }
+      if (a.startsWith("--target-directory=")) { into = a.slice(19); continue }
+      if (a === "--") { operands.push(...args.slice(i + 1)); break }
+      if (a === "--no-target-directory" || a === "--no-dereference") { flat = true; continue }
+      if (/^-[A-Za-z]+$/.test(a) && (a.includes("T") || (name === "ln" && a.includes("n")))) flat = true
+      if (a.startsWith("-") && a !== "-") { const eq = a.indexOf("="); if (eq > 0) add(a.slice(eq + 1)); continue }
+      operands.push(a)
+    }
+    const dest = into ?? (operands.length > 1 ? operands.pop() : undefined)
+    const sources = operands
+    if (name === "mv" || name === "ln") for (const s of sources) add(s)
+    if (dest === undefined) { if (name === "ln") for (const s of sources) add(s.split("/").filter(Boolean).pop() ?? s); return }
+    const at = one(dest)
+    if (at === undefined) { result.unresolved.push(dest); return }
+    if (at === null) return
+    let dir = !flat && (into !== undefined || /\/$/.test(dest))
+    if (!dir && !flat) try { dir = statSync(at).isDirectory() } catch {}
+    if (!dir) { add(dest); return }
+    for (const s of sources) {
+      const leaf = s.replace(/\/+$/, "").split("/").pop() ?? ""
+      add(leaf && leaf !== "." && leaf !== ".." ? `${dest.replace(/\/+$/, "")}/${leaf}` : dest)
+    }
   }
   for (let i = 0; i < words.length; i++) {
     const w = words[i]!

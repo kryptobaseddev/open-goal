@@ -154,6 +154,15 @@ export type ReviewLineage = {
   cleo: ReadonlySet<string>
 }
 
+/** The package prefix the proof matches protect globs under: the one the run
+ *  recorded at start; with none recorded, "" only when the run executes at the
+ *  repository top. A run in a subdirectory with no recorded prefix is refused. */
+export function proofPrefix(recorded: string | undefined, current: string | undefined): { prefix: string } | { why: string } {
+  if (recorded !== undefined) return { prefix: recorded }
+  if (current === "") return { prefix: "" }
+  return { why: current === undefined ? "the run recorded no package prefix when it started, and git cannot read where it runs now" : `the run recorded no package prefix when it started, and it runs in a subdirectory (${current}), so GitHub's tree cannot be matched to its protected paths` }
+}
+
 const MIRROR_TAINT = ["objects/info/alternates", "objects/info/http-alternates", "info/grafts", "shallow"]
 const MIRROR_CONFIG = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n"
 

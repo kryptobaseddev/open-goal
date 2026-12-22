@@ -63,7 +63,7 @@ import { ascendingId, runId as newRunId } from "../util/ids"
 import { blobAt, changedSince, commitObjects, filesBetween, fingerprint, gitDigest, headCommit, matchesAny, isAncestor, notAncestors, numstat, rangeCommits, remoteUrl, resolveCommit, showPrefix, topLevel, worktreeBlob } from "../util/git"
 import { AttributionStore, opencodeDataDir, type AttributionRecord } from "./attribution-store"
 import { HostGuard } from "./host-guard"
-import { githubProof, proofTools, type ProofTools, type ReviewLineage } from "./github-proof"
+import { githubProof, proofPrefix, proofTools, type ProofTools, type ReviewLineage } from "./github-proof"
 import { actRefusal, goalLineage, isParentAct, isSensitive, parentOf, standingOf, type ActFacts, type Standing } from "../engine/authority"
 import { delegationDecision, isDelegable, repoPath, reviewedDecision, type CommitFacts } from "../engine/delegation"
 import { runHostCheck, verifyClaim, type VerifierVerdict } from "../verify/pipeline"
@@ -2411,8 +2411,9 @@ export class GoalApp {
     // A run that recorded no package prefix is proven at the repository top
     // only when it runs there; in a subdirectory it is refused (round 8).
     const root = this.executionRoot(contract)
-    const prefix = record?.prefix ?? (showPrefix(root) === "" ? "" : undefined)
-    if (prefix === undefined) return [{ sha: range.to, trailers: "", github: { verified: false, why: "the run recorded no package prefix when it started, and it runs in a subdirectory, so GitHub's tree cannot be matched to its protected paths" } }]
+    const pinned = proofPrefix(record?.prefix, showPrefix(root))
+    if ("why" in pinned) return [{ sha: range.to, trailers: "", github: { verified: false, why: pinned.why } }]
+    const { prefix } = pinned
     return githubProof({ root, mirror: this.attr.mirror, remote: record?.remote, base: range.from, to: range.to, protect: contract.protect, prefix, lineage: this.reviewLineage(state, contract, record, range.commits), tools: this.proofTools })
   }
 

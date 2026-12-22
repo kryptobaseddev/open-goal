@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { childPath, githubProof, githubRepo, prTasks, proofEnv, proofGitFlags, proofTools, spawnRun, trustedDir, verifyTool, type ProofRun, type ProofTools } from "../../src/server/github-proof"
+import { childPath, githubProof, proofPrefix, githubRepo, prTasks, proofEnv, proofGitFlags, proofTools, spawnRun, trustedDir, verifyTool, type ProofRun, type ProofTools } from "../../src/server/github-proof"
 
 // T197/T216 (owner decisions, rounds 2-6): a delegated or lineage act over a
 // protected change needs GitHub's proof, read in a host-owned mirror and
@@ -333,4 +333,12 @@ describe("round 8", () => {
     expect((await w.prove(base, head))[0]?.github?.verified).toBe(false)
     expect((await w.prove(base, merge, { prefix: "pkg/" })).at(-1)?.github?.verified).toBe(false)
   })
+})
+
+test("MEDIUM 5: a run with no recorded package prefix is refused in a subdirectory (round 8)", () => {
+  expect(proofPrefix(undefined, "pkg/")).toEqual({ why: expect.stringContaining("runs in a subdirectory (pkg/)") })
+  expect(proofPrefix(undefined, undefined)).toEqual({ why: expect.stringContaining("no package prefix") })
+  expect(proofPrefix(undefined, "")).toEqual({ prefix: "" })
+  expect(proofPrefix("pkg/", "")).toEqual({ prefix: "pkg/" })
+  expect(proofPrefix("", "pkg/")).toEqual({ prefix: "" })
 })
