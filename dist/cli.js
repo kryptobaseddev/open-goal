@@ -11581,11 +11581,12 @@ if (sub === "--version" || sub === "-v" || sub === "version") {
 `);
   process.exit(0);
 }
-await loadContractProvider().catch((error) => {
-  if (jsonOnce)
-    answer(startRefusal("E_INTERNAL", why2(error)).body, 1);
-  throw error;
-});
+if (sub !== "tick" && sub !== "status")
+  await loadContractProvider().catch((error) => {
+    if (jsonOnce)
+      answer(startRefusal("E_INTERNAL", why2(error)).body, 1);
+    throw error;
+  });
 if (sub === "status") {
   if (!argv.includes("--json"))
     usage();

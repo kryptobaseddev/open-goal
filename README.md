@@ -55,6 +55,8 @@ Pin a version. A git tag still works as a spec: `github:kryptobaseddev/open-goal
 | `cleo-goal start <slug> --session <id> [--actor <cleo session>] [--agent <name>] [--json]` | starts a validated goal through the runtime. With `--json`, stdout is exactly one object: `{"ok":true,"runId","slug","harness","lock"}`, or `{"ok":false,"code","reason"}` with a non-zero exit (codes below); warnings go to stderr only |
 | `cleo-goal status --json <slug>` | one goal, read-only, in the stable `open-goal.status/v1` schema below; works for a live, finished (archived included) or missing goal |
 
+The goal/v1 contract comes from the optional peer `@cleocode/core` when it is installed, else from the bundled copy, except on the hot paths: `tick` and `status` (with or without `--json` and a slug) always use the bundled copy and never import `@cleocode/core`, which keeps about 60 ms off each cold run (owner decision D002). `start`, `goal_status`, amendments and the in-process engine still prefer core.
+
 `start --json` refusal codes. Each is the kind of refusal, never derived from its text; `reason` is the host's own words.
 
 | Code | Exit | Meaning |
