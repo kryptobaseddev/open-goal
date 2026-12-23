@@ -287,6 +287,47 @@ export function globGroups(command: string): string[] {
   return out
 }
 
+/** T294: each <( … ) and >( … ) process substitution of a command (outermost only: a body may hold
+ *  more), and the command with each replaced by the /dev/fd path the shell passes; undefined when it
+ *  has none. Quotes, escapes and comments are skipped when matching parentheses; an unclosed one runs
+ *  to the end. This only feeds a refusal: the command is still parsed as before. */
+export function processSubstitutions(command: string): { inner: string[]; outer: string } | undefined {
+  const n = command.length
+  // The end of the quote, escape or comment at i, or undefined when there is none.
+  const skip = (i: number): number | undefined => {
+    const c = command[i]
+    if (c === "\\") return i + 2
+    if (c === "'") { const end = command.indexOf("'", i + 1); return end < 0 ? n : end + 1 }
+    if (c === '"') { let j = i + 1; for (; j < n && command[j] !== '"'; j++) if (command[j] === "\\") j++; return j + 1 }
+    if (c === "#" && (i === 0 || /[\s;&|()<>]/.test(command[i - 1]!))) { const end = command.indexOf("\n", i); return end < 0 ? n : end }
+    return undefined
+  }
+  const inner: string[] = []
+  let outer = ""
+  let from = 0
+  for (let i = 0; i < n; ) {
+    const s = skip(i)
+    if (s !== undefined) { i = s; continue }
+    if ((command[i] === "<" || command[i] === ">") && command[i + 1] === "(") {
+      let depth = 0
+      let j = i + 1
+      while (j < n) {
+        const t = skip(j)
+        if (t !== undefined) { j = t; continue }
+        if (command[j] === "(") depth++
+        else if (command[j] === ")" && --depth === 0) break
+        j++
+      }
+      inner.push(command.slice(i + 2, j))
+      outer += `${command.slice(from, i)}/dev/fd/63`
+      from = i = Math.min(j + 1, n)
+      continue
+    }
+    i++
+  }
+  return inner.length ? { inner, outer: outer + command.slice(from) } : undefined
+}
+
 const SEPARATORS = new Set([";", "&&", "||", "|", "&", "(", ")", ";;"])
 /** Commands that never write: their path arguments may name the host store (to read it). Everything else is deny by default. */
 const READ_ONLY = new Set(["ls", "cat", "head", "tail", "less", "more", "stat", "wc", "file", "grep", "egrep", "fgrep", "rg", "du", "df", "realpath", "readlink", "basename", "dirname", "test", "[", "echo", "printf", "diff", "cmp", "shasum", "sha256sum", "md5", "md5sum", "jq", "true", "false", "pwd", "which", "type"])
@@ -576,6 +617,17 @@ export class HostGuard {
         const glob = "a zsh or extglob alternation glob near it; name the path plainly"
         if (root) return `${refuse(root)} (${glob})`
         if (expanded === undefined && this.sensitive.test((shellWords(command) ?? [command]).join(" "))) return `${refuse(this.roots[0]!)} (${glob})`
+      }
+      // T294: a separate pass that only refuses. Each process substitution's command is checked on
+      // its own, from the workdir and every directory the command points at, and so is the command
+      // around it with the /dev/fd path in its place. Neither changes the outer parse or its cwd.
+      const subs = processSubstitutions(command)
+      if (subs) {
+        for (const inner of subs.inner) for (const dir of [workdir, ...found.points!]) {
+          const r = this.check(tool, { command: inner, workdir: dir }, cwd)
+          if (r) return r
+        }
+        return this.check(tool, { command: subs.outer, workdir }, cwd)
       }
       return undefined
     }
