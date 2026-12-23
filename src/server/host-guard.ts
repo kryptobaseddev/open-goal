@@ -150,8 +150,8 @@ export function shellWords(command: string): string[] | undefined {
     }
     if (c === "\\") { cur += command[i + 1] ?? ""; i += 2; continue }
     if (/\s/.test(c)) { if (c === "\n") { push(); out.push(";") } else push(); i++; continue }
-    // A process substitution, <( or >(, is one token (T294). Every redirection form (round 8): &>>, &>, N>>, N>|, N<>, N>&, N<&, N>, <<<, <<, <.
-    const op = /^(?:[<>]\(|&&|\|\||;;|&>>|&>|[0-9]*>>|[0-9]*>\||[0-9]*<>|[0-9]*>&|[0-9]*<&|[0-9]*>|<<<|<<|<|\||;|&|\(|\))/.exec(command.slice(i))
+    // Every redirection form (round 8): &>>, &>, N>>, N>|, N<>, N>&, N<&, N>, <<<, <<, <.
+    const op = /^(?:&&|\|\||;;|&>>|&>|[0-9]*>>|[0-9]*>\||[0-9]*<>|[0-9]*>&|[0-9]*<&|[0-9]*>|<<<|<<|<|\||;|&|\(|\))/.exec(command.slice(i))
     if (op && (op[0].length > 1 || !/[0-9]/.test(c) || !cur)) {
       if (/^[0-9]+$/.test(cur) && /^[<>]/.test(op[0])) cur = ""
       push(); out.push(op[0].replace(/^[0-9]+/, "")); i += op[0].length; continue
@@ -287,7 +287,48 @@ export function globGroups(command: string): string[] {
   return out
 }
 
-const SEPARATORS = new Set([";", "&&", "||", "|", "&", "(", ")", ";;", "<(", ">("])
+/** T294: each <( … ) and >( … ) process substitution of a command (outermost only: a body may hold
+ *  more), and the command with each replaced by the /dev/fd path the shell passes; undefined when it
+ *  has none. Quotes, escapes and comments are skipped when matching parentheses; an unclosed one runs
+ *  to the end. This only feeds a refusal: the command is still parsed as before. */
+export function processSubstitutions(command: string): { inner: string[]; outer: string } | undefined {
+  const n = command.length
+  // The end of the quote, escape or comment at i, or undefined when there is none.
+  const skip = (i: number): number | undefined => {
+    const c = command[i]
+    if (c === "\\") return i + 2
+    if (c === "'") { const end = command.indexOf("'", i + 1); return end < 0 ? n : end + 1 }
+    if (c === '"') { let j = i + 1; for (; j < n && command[j] !== '"'; j++) if (command[j] === "\\") j++; return j + 1 }
+    if (c === "#" && (i === 0 || /[\s;&|()<>]/.test(command[i - 1]!))) { const end = command.indexOf("\n", i); return end < 0 ? n : end }
+    return undefined
+  }
+  const inner: string[] = []
+  let outer = ""
+  let from = 0
+  for (let i = 0; i < n; ) {
+    const s = skip(i)
+    if (s !== undefined) { i = s; continue }
+    if ((command[i] === "<" || command[i] === ">") && command[i + 1] === "(") {
+      let depth = 0
+      let j = i + 1
+      while (j < n) {
+        const t = skip(j)
+        if (t !== undefined) { j = t; continue }
+        if (command[j] === "(") depth++
+        else if (command[j] === ")" && --depth === 0) break
+        j++
+      }
+      inner.push(command.slice(i + 2, j))
+      outer += `${command.slice(from, i)}/dev/fd/63`
+      from = i = Math.min(j + 1, n)
+      continue
+    }
+    i++
+  }
+  return inner.length ? { inner, outer: outer + command.slice(from) } : undefined
+}
+
+const SEPARATORS = new Set([";", "&&", "||", "|", "&", "(", ")", ";;"])
 /** Commands that never write: their path arguments may name the host store (to read it). Everything else is deny by default. */
 const READ_ONLY = new Set(["ls", "cat", "head", "tail", "less", "more", "stat", "wc", "file", "grep", "egrep", "fgrep", "rg", "du", "df", "realpath", "readlink", "basename", "dirname", "test", "[", "echo", "printf", "diff", "cmp", "shasum", "sha256sum", "md5", "md5sum", "jq", "true", "false", "pwd", "which", "type"])
 const INTERPRETERS = /^(?:python3?|node|bun|deno|ruby|perl|php|osascript|awk|gawk)$/
@@ -428,18 +469,12 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
     if (!dir) try { dir = statSync(at).isDirectory() } catch {}
     for (const s of sources) push(dir ? `${dest!.replace(/\/+$/, "")}/${s.split("/").pop()}` : dest!)
   }
-  // T294: open groups, innermost last. A process substitution's body is read as a subshell, and the
-  // command around it resumes after it with the /dev/fd path the shell passes in its place.
-  const groups: (string[] | null)[] = []
   for (let i = 0; i < words.length; i++) {
     const w = words[i]!
-    if (w === "<(" || w === ">(") { groups.push(cmd); cmd = []; continue }
-    if (w === "(") groups.push(null)
-    if (w === ")" && groups.length) { flush(); const outer = groups.pop(); if (outer) cmd = [...outer, "/dev/fd/63"]; continue }
     if (SEPARATORS.has(w)) { flush(); continue }
     // A writing redirection's target (a duplicated fd number or "-" is not a path).
     if (/^(?:>>|>\||>|&>|&>>|<>|>&|<&)$/.test(w)) { const t = words[i + 1]; if (t !== undefined && !SEPARATORS.has(t)) { add(t, true); i++ }; continue }
-    if (w === "<" || w === "<<" || w === "<<<") { if (words[i + 1] !== "<(") i++; continue }
+    if (w === "<" || w === "<<" || w === "<<<") { i++; continue }
     if (w.includes("$(") || w.includes("`")) {
       // A substitution can run anything; recurse on what can be read of it.
       const inner = /\$\((.*)\)/.exec(w)?.[1] ?? w.replace(/`/g, "")
@@ -582,6 +617,17 @@ export class HostGuard {
         const glob = "a zsh or extglob alternation glob near it; name the path plainly"
         if (root) return `${refuse(root)} (${glob})`
         if (expanded === undefined && this.sensitive.test((shellWords(command) ?? [command]).join(" "))) return `${refuse(this.roots[0]!)} (${glob})`
+      }
+      // T294: a separate pass that only refuses. Each process substitution's command is checked on
+      // its own, from the workdir and every directory the command points at, and so is the command
+      // around it with the /dev/fd path in its place. Neither changes the outer parse or its cwd.
+      const subs = processSubstitutions(command)
+      if (subs) {
+        for (const inner of subs.inner) for (const dir of [workdir, ...found.points!]) {
+          const r = this.check(tool, { command: inner, workdir: dir }, cwd)
+          if (r) return r
+        }
+        return this.check(tool, { command: subs.outer, workdir }, cwd)
       }
       return undefined
     }
