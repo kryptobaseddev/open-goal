@@ -3,7 +3,7 @@
 // per-task link and the read-only rollup. Bun-only (`Bun.spawn`), so it lives
 // in src/server/, never src/engine/. `root` replaces `this.root`. Moved out of
 // app.ts unchanged (T220, slice 4 of docs/research/app-split-plan.md).
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { constants as osConstants } from "node:os"
 import { join, relative, resolve } from "node:path"
 import type { CleoTaskLink, Contract } from "../contract/types"
@@ -53,7 +53,7 @@ export const cleoRun: CleoRun = async (argv) => {
  * T329 — the verdict of a scoped run from its JUnit text and bun's exit: the
  * vitest-shaped report, and why it is red in words when it is. A report that is
  * not well-formed XML, or has no test case for the files selected, is red; a run
- * red only by its exit says so (bun exited N, or K files did not load: bun leaves
+ * red only by its exit says so (bun exited N, or K files did not report: bun leaves
  * a file that fails to load out of the XML, T327). Pure.
  */
 export function judgeJunit(root: string, testFiles: string[], xml: string | undefined, run: { exit: number; timedOut?: boolean; stopped?: string; signal?: string }): { report: VitestReport; reason?: string } {
@@ -82,7 +82,7 @@ export function judgeJunit(root: string, testFiles: string[], xml: string | unde
         : `bun test exited ${run.exit}`
   const red = run.exit !== 0 || run.timedOut || run.stopped
   const list = unloaded.join(", ")
-  const notLoaded = unloaded.length ? `${unloaded.length} of ${testFiles.length} selected files did not load (${list.length > 120 ? `${list.slice(0, 117)}...` : list})` : ""
+  const notLoaded = unloaded.length ? `${unloaded.length} of ${testFiles.length} selected files did not report (${list.length > 120 ? `${list.slice(0, 117)}...` : list})` : ""
   const killed = Boolean(run.stopped || run.timedOut || signal)
   // With no XML bun names no file. A red exit that was no kill means none loaded.
   const parts = fault
@@ -100,7 +100,10 @@ export function judgeJunit(root: string, testFiles: string[], xml: string | unde
 }
 
 /** Run a task's changed test files and emit the vitest-shaped JSON `test-run:` parses. */
-export async function scopedCleoReport(root: string, testFiles: string[]): Promise<BridgeReport | undefined> {
+export async function scopedCleoReport(root: string, changedTestFiles: string[]): Promise<BridgeReport | undefined> {
+  // T329: a test file the change deleted has nothing to run. With none left there
+  // is no report, so CLEO's own testsPassed proof can still be reused.
+  const testFiles = changedTestFiles.filter((f) => existsSync(resolve(root, f)))
   if (!testFiles.length) return undefined
   const dir = join(root, ".opencode", "cleo-reports")
   try { mkdirSync(dir, { recursive: true }) } catch { return undefined }
