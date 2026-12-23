@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { join } from "node:path"
 import { GoalRpc } from "../../src/rpc"
-import { goalHost, ledger, newSession, run, script, text, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, run, script, text, waitLedger, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 function reviewHost(two = false) {
@@ -116,7 +116,9 @@ test("multiple rejected criteria are separate offered approvals, not an implicit
     expect(request.message.choices.filter((c: any) => c.act === "approve").map((c: any) => c.arg)).toEqual(["C1", "C2"])
     const option = form.fields[0].options.find((o: any) => o.label.startsWith("Approve C1"))
     await (host.client.session.form as any).reply({ sessionID: sid, formID: form.id, answer: { [form.fields[0].key]: option.value } })
-    await until(async () => (await run(host)).criteria.C1.by === "human", 15000)
+    // T301: the approval re-verifies (needs_review -> verifying -> needs_review), so C1.by flips before the stop lands.
+    // The stop's summary line is journalled after its run.json write (T233): wait for it, then read.
+    await waitLedger(host, "demo", (events) => events.slice(events.findIndex((e) => e.type === "approve") + 1 || events.length).some((e) => e.type === "summary"), 15000)
     const after = await run(host)
     expect(after.criteria.C1.status).toBe("pass")
     expect(after.criteria.C2).toMatchObject({ status: "fail", by: "host" })
