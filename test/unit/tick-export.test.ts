@@ -35,6 +35,7 @@ type Fixture =
   | "invalid goal-store config: hold"
   | "unresolved YAML tag"
   | "git repository"
+  | "lock mismatch: core re-check"
 /** The same project at the same path every time it is made, so the bin and the export start from identical bytes. */
 function make(name: Fixture): string {
   const root = join(scratch, name.replace(/\W+/g, "-"))
@@ -54,12 +55,14 @@ function make(name: Fixture): string {
   const run: Partial<RunState> =
     name === "awaiting the owner: hold"
       ? { status: "needs_review", turn: 5 }
-      : name === "claim verifies: final stop"
+      : name === "claim verifies: final stop" || name === "lock mismatch: core re-check"
         ? { status: "running", turn: 3, claim: { at: 1, turn: 3, summary: "done", evidence: { C1: "f exists" } } }
         : { status: "running", turn: 4 }
-  const base = initialRun(contract.contract!, { sessionID: "ses_x", runId: "r1", lock: contract.lock, now: 1 })
+  // A run lock goal.yaml does not hash to: verification re-checks it with @cleocode/core/goal (the devDependency).
+  const lock = name === "lock mismatch: core re-check" ? "a".repeat(64) : contract.lock
+  const base = initialRun(contract.contract!, { sessionID: "ses_x", runId: "r1", lock, now: 1 })
   writeFileSync(join(dir, "run.json"), JSON.stringify({ ...base, ...run }))
-  if (name === "claim verifies: final stop") writeFileSync(join(root, "f"), "here\n")
+  if (name === "claim verifies: final stop" || name === "lock mismatch: core re-check") writeFileSync(join(root, "f"), "here\n")
   // A ledger that cannot be appended to makes the engine throw: the bin's "holding the session" path.
   if (name === "tick fails: hold") mkdirSync(join(dir, "ledger.jsonl"))
   if (name === "git repository") {
@@ -94,7 +97,7 @@ function inProcess(root: string, stdin: string, tickEnv: Record<string, string |
   return { ...(JSON.parse(lines[0]!) as { stdout: string; log: string[]; calls: string[]; cwd: boolean; env: boolean }), stderr: r.stderr }
 }
 
-const FIXTURES: Fixture[] = ["no goal", "live goal continues", "claim verifies: final stop", "awaiting the owner: hold", "tick fails: hold", "invalid goal-store config: hold", "unresolved YAML tag", "git repository"]
+const FIXTURES: Fixture[] = ["no goal", "live goal continues", "claim verifies: final stop", "awaiting the owner: hold", "tick fails: hold", "invalid goal-store config: hold", "unresolved YAML tag", "git repository", "lock mismatch: core re-check"]
 const HOLDING = /^ocg tick: failed \(.+\); holding the session$/m
 
 describe("tick() resolves exactly what the spawned ocg tick bin prints", () => {
@@ -113,6 +116,11 @@ describe("tick() resolves exactly what the spawned ocg tick bin prints", () => {
       if (name === "tick fails: hold" || name === "invalid goal-store config: hold") expect(printed.stderr).toMatch(HOLDING)
       if (name === "invalid goal-store config: hold") expect(printed.stderr).toContain("goal-store.json")
       if (name === "unresolved YAML tag") expect(printed.stderr).toContain("ocg tick: goal.yaml warning: Unresolved tag: !nosuchtag")
+      // Core answered the re-check: with no core the refusal names the only provider installed instead.
+      if (name === "lock mismatch: core re-check") {
+        expect(printed.stderr).toContain("goal.yaml changed since the run started")
+        expect(printed.stderr).not.toContain("could not be reproduced by the installed contract provider")
+      }
       if (name === "claim verifies: final stop") expect(JSON.parse(readFileSync(join(root, ".opencode", "goals", SLUG, "run.json"), "utf8")).status).toBe("complete")
     })
 

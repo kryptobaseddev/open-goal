@@ -8,6 +8,12 @@ import { join } from "node:path"
 
 const { stdin, projectRoot, env } = JSON.parse(readFileSync(process.argv[2], "utf8"))
 const { tick } = await import(join(import.meta.dirname, "..", "..", "dist", "tick.js"))
+// Node builds the ESM facade of node:process once per process, the first time any
+// module imports it, by reading every property of process, stdin's getter
+// included (no byte is read). A host like CLEO has done that long before a tick;
+// do it here before the stubs, so the getter stub below sees only the export's
+// own reads (@cleocode/core, which a lock re-check imports, imports node:process).
+await import("node:process")
 const cwd = process.cwd()
 const before = JSON.stringify(process.env)
 const calls = []

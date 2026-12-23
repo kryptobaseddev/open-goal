@@ -9,6 +9,7 @@
 ### Changed
 
 - **`ocg tick` holds the session on an invalid `.cleo/goal-store.json` (T307).** It used to exit 1 with empty stdout, which the dispatcher reads as "no live goal". It now prints `{"final":false}`, exits 0 and says `ocg tick: failed (…); holding the session` on stderr, like any other tick that fails; the export answers the same. Its YAML warnings are now `ocg tick: goal.yaml warning: …` stderr lines rather than Node `(node:PID) Warning` lines.
+- **A tick's lock re-check uses only core's `lockOf` (T307).** When a run's lock does not match goal.yaml, the tick imports `@cleocode/core/goal` to re-check the lock (T276). It no longer runs core's delegate probe, a YAML parse inside core whose own `yaml` package printed to stdout under `LOG_TOKENS` or `LOG_STREAM`, and core no longer becomes the serving contract provider for the rest of that tick: the tick keeps the bundled copy (T272).
 - **The Node bundles never print the `yaml` package's debug output (T307).** `LOG_TOKENS` or `LOG_STREAM` in the environment made `dist/cli.js`, `dist/status.js` and `dist/tick.js` print parser tokens to stdout, breaking the bin's JSON-only stdout; the build now cuts those reads and fails if a `yaml` upgrade moves them.
 
 ### Fixes

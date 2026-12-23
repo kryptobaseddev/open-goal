@@ -8,7 +8,7 @@
 // reads process.cwd() or process.env past the export's default: the checks
 // and git run in the passed environment.
 import type { CleoReader } from "../engine/cleo-rollup"
-import { resetContractProvider, loadContractProvider } from "../contract/provider"
+import { coreLockProvider, resetContractProvider } from "../contract/provider"
 import { hasWriteGuard, tickAdapter } from "../engine/harness"
 import { lockProviderOf } from "../engine/locked-contract"
 import { Store } from "../engine/store"
@@ -79,7 +79,8 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
           ledger: () => store.all(state.slug),
           guarded: hasWriteGuard(tickAdapter(env).identity()),
           lockProvider: () => lockProviderOf(store, state),
-          loadCore: () => loadContractProvider(undefined, log),
+          // T307: a lock re-check needs only core's lockOf; core never parses here.
+          loadCore: () => coreLockProvider(log),
           env,
         }),
     })
