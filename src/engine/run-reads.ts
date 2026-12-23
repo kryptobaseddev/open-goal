@@ -85,6 +85,16 @@ export function liveRunOf(reads: RunReads, slug: string): RunState | undefined {
   return held ?? (disk && !isTerminal(disk.status) ? disk : undefined)
 }
 
+/** T325: the slug's current generation, whatever its status: the live run,
+ *  else the generation on disk (memory's copy when it is current), else any
+ *  copy memory holds. A goal ended in one session and started again from
+ *  another leaves both runs in the session-keyed map; the ended one never
+ *  stands in for the current one. */
+export function currentRunOf(reads: RunReads, slug: string): RunState | undefined {
+  const disk = diskRun(reads.store, slug)
+  return liveRunOf(reads, slug) ?? (disk ? runOf(reads, slug, disk.runId) : undefined) ?? [...reads.runs.values()].find((s) => s.slug === slug)
+}
+
 /** A write path resolved this run from disk and its guards passed; mirror it
  *  so the rest of the engine (hooks, continuation) sees the same object. It
  *  never replaces another live generation of the same session. */

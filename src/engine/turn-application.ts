@@ -29,7 +29,8 @@ export type LoopHost = {
   persist(state: RunState, options?: { announce?: LedgerInput[] }): RunWriteOutcome
   notice(sessionID: string | undefined, message: EngineMessage): void
   transcript(sessionID: string, text: string): Promise<void>
-  decide(sessionID: string | undefined, slug: string, kind: DecisionKind, message: EngineMessage, extra?: Record<string, unknown>): void
+  /** T325: `state` binds the decision to that exact run. */
+  decide(sessionID: string | undefined, slug: string, kind: DecisionKind, message: EngineMessage, extra?: Record<string, unknown>, state?: RunState): void
   summarize(state: RunState, contract: Contract, continued?: boolean): Promise<unknown>
   admit(state: RunState, kind: PendingKind): Promise<void>
   schedule(state: RunState, delayMs: number, kind: PendingKind): void
@@ -160,27 +161,27 @@ export async function onTurnEnd(host: LoopHost, state: RunState) {
         case "blocked":
           setStatus(state, "blocked", action.reason)
           host.persist(state, { announce: [{ type: "blocked", blocker: state.blocker }] })
-          host.decide(state.sessionID, state.slug, "blocked", M.blocked(String(state.blocker?.key), String(state.blocker?.reason), state.blocker?.needs), { blocker: state.blocker })
+          host.decide(state.sessionID, state.slug, "blocked", M.blocked(String(state.blocker?.key), String(state.blocker?.reason), state.blocker?.needs), { blocker: state.blocker }, state)
           await host.transcript(state.sessionID, `◎ blocked on ${state.blocker?.key}: ${state.blocker?.reason}${state.blocker?.needs ? ` (needs ${state.blocker.needs})` : ""}. Only the owner can resolve this; stop working around it and wait.`)
           return host.persist(state)
         case "wrapup":
           setStatus(state, "budget_limited", action.reason)
           host.persist(state, { announce: [{ type: "budget_limited" }] })
-          host.decide(state.sessionID, state.slug, "budget_limited", M.budgetStopped(contract.title))
+          host.decide(state.sessionID, state.slug, "budget_limited", M.budgetStopped(contract.title), {}, state)
           await host.transcript(state.sessionID, `◎ budget used (${contract.title}). The owner decides: raise the budget in goal.yaml and amend, or abort. Do not start new work.`)
           // T286: summarize() persists the stop, then journals its summary line: that is the stop's last write (as app.ts verify after T284). Only a failed summary leaves the write to this line.
           if (!(await host.summarize(state, contract))) host.persist(state)
           return
         case "budget":
           setStatus(state, "budget_limited", action.reason)
-          host.decide(state.sessionID, state.slug, "budget_limited", M.budgetStopped(contract.title))
+          host.decide(state.sessionID, state.slug, "budget_limited", M.budgetStopped(contract.title), {}, state)
           await host.transcript(state.sessionID, `◎ budget used (${contract.title}). The owner decides: raise the budget in goal.yaml and amend, or abort. Do not start new work.`)
           if (!(await host.summarize(state, contract))) host.persist(state)
           return
         case "backstop":
           setStatus(state, "backstop_limited", action.reason)
           host.persist(state, { announce: [{ type: "backstop_limited", turns: state.turn, backstopTurns: host.options.backstopTurns }] })
-          host.decide(state.sessionID, state.slug, "backstop_limited", M.backstopStopped(contract.title, host.options.backstopTurns))
+          host.decide(state.sessionID, state.slug, "backstop_limited", M.backstopStopped(contract.title, host.options.backstopTurns), {}, state)
           await host.transcript(state.sessionID, `◎ turn backstop reached (${contract.title}): no contract budget was set. The owner decides: set budget.turns in goal.yaml and amend, or abort. Do not start new work.`)
           if (!(await host.summarize(state, contract))) host.persist(state)
           return
