@@ -98,7 +98,7 @@ const emptyTotals = (): CleoProofTotals => ({ tasks: 0, proven: 0, unproven: 0, 
 
 
 /** The LAFS envelope of a successful `cleo` read, else undefined. */
-const envelope = (stdout: string): any | undefined => {
+export const envelope = (stdout: string): any | undefined => {
   const start = stdout.indexOf("{")
   if (start === -1) return undefined
   try {
