@@ -129,6 +129,39 @@ export const AUTONOMY_LEVEL_POLICY: Record<AutonomyLevel, { on_stall: "pause" | 
 export type DelegableAct = "rebase" | "bless"
 export const DELEGABLE_ACTS: readonly DelegableAct[] = ["rebase", "bless"]
 
+/**
+ * T299 (owner ruling 2026-12-22): decision classes a run may decide inside the
+ * system (`autonomy.decide`) instead of stopping for the owner. The routine
+ * list is the CEILING, like autonomy.level: a contract lists at most these, the
+ * engine decides at most what is listed (and may still fall back to the owner),
+ * and absent ⇒ nothing is decided internally, exactly today's behaviour. The
+ * classes follow the T296 escalation map (docs: escalation-map): flag (a cause
+ * outside the criterion statement), block (the decision kind only), dispute
+ * (host against verifier), stuck (repeated rejections inside the budget), amend
+ * (the repair classes: timeout, recover, a check whose reference moved),
+ * supersede, resume (restart, recovery, continuation, a failed owner-requested
+ * verification), complete (follow-ups) and retire (abort or archive of a moot run).
+ */
+export const ROUTINE_DECISIONS = ["flag", "block", "dispute", "stuck", "amend", "supersede", "resume", "complete", "retire"] as const
+export type DecisionClass = (typeof ROUTINE_DECISIONS)[number]
+/**
+ * T299: core-direction classes (class → what it changes), never decided inside
+ * the run. `autonomy.decide` naming one is refused at parse time with the
+ * reason, and the write-goal skill never writes one.
+ */
+export const CORE_DIRECTION: Readonly<Record<string, string>> = {
+  outcome: "the outcome",
+  scope: "the scope",
+  "non-goals": "the non-goals",
+  protect: "the protected paths",
+  invariants: "the invariants",
+  "budget-ceiling": "the budget ceiling",
+  "autonomy-level": "the autonomy level",
+  outward: "an outward or destructive act",
+  "supply-block": "a supply blocker (a credential, access or an external decision)",
+  "human-criterion": "a kind:human criterion the owner wrote into the contract",
+}
+
 export type Autonomy = {
   questions: "defer" | "allow"
   on_user_message: "steer" | "pause"
@@ -147,6 +180,8 @@ export type Autonomy = {
   continue_past_budget?: boolean
   /** T197: owner act classes a non-worker lead may run (absent ⇒ none). */
   delegate?: DelegableAct[]
+  /** T299: routine decision classes the run may decide itself (absent ⇒ none). */
+  decide?: DecisionClass[]
 }
 
 export type VerificationMode = "host" | "host+verifier" | "strict"

@@ -13,6 +13,7 @@
 // tested and replayed. `app.ts` supplies the goal/inventory facts and the host
 // tools enforce the outcomes; this module only decides.
 
+import { type DecisionClass, ROUTINE_DECISIONS } from "../contract/types"
 import { describeTriageTarget, type TriageAssessment, type TriageTarget } from "./kickoff-triage"
 
 export const INTERVIEW_MODES = ["new", "continue", "optimize"] as const
@@ -145,6 +146,8 @@ export type InterviewPlan = {
   directive: string
   /** True when a parallel goal for the same work must be refused. */
   duplicateRefused: boolean
+  /** T299: what a new draft writes without asking: every routine decision class, never a core-direction one. */
+  defaults?: { autonomy: { decide: DecisionClass[] } }
 }
 
 function targetOfGoal(goal?: GoalAnswers): TriageTarget | undefined {
@@ -321,13 +324,17 @@ function resolveTopic(def: TopicDefinition, input: InterviewRequest, mode: Inter
   return stateOf(def, "open", "the existing contract does not answer this")
 }
 
+const writeDraftDirective = `Write the goal with the write-goal interview and ask ONLY the open questions. Write autonomy.decide: [${ROUTINE_DECISIONS.join(", ")}] without asking (every routine class; never a core-direction class). Validate, show the exact contract, then call goal_prepare_launch; the host triages again before any run is created.`
+
 function directiveFor(decision: ModeDecision, action: InterviewAction): string {
   const target = decision.target
+  // T299: a new goal has no target, so its directive comes before the target check.
+  if (decision.allowed && action === "write-draft") return writeDraftDirective
   if (!decision.allowed || !target)
     return `Refused: ${decision.reason} Nothing was created or changed.`
   switch (action) {
     case "write-draft":
-      return "Write the goal with the write-goal interview and ask ONLY the open questions. Validate, show the exact contract, then call goal_prepare_launch; the host triages again before any run is created."
+      return writeDraftDirective
     case "resume":
       return ["running", "waiting", "verifying"].includes(target.status)
         ? `Do not write a second goal or start ${describe(target)} again: it is already ${target.status}. Answer only the open decisions; if the contract itself must change, stage goal_propose_amendment on its exact run/lock.`
@@ -381,5 +388,6 @@ export function planInterview(input: InterviewRequest): InterviewPlan {
     // A requested NEW goal for work the triage already covers: the parallel
     // goal is what must be refused, not the work itself.
     duplicateRefused: input.requested === "new" && !decision.allowed,
+    ...(action === "write-draft" ? { defaults: { autonomy: { decide: [...ROUTINE_DECISIONS] } } } : {}),
   }
 }

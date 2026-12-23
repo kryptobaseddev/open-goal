@@ -64,7 +64,7 @@ Map the decisions as a tree. Start from the plan's `open` list — never re-ask 
 4. **Invariants and oracles** — what must keep passing; which tests/benchmarks the worker may never edit (`protect`).
 5. **Scope and non-goals** — at least one non-goal.
 6. **Risk and escalation** — irreversible or destructive actions; when to stop and ask.
-7. **Budget** (opt-in) and **autonomy** (questions mid-run deferred; owner messages steer or pause).
+7. **Budget** (opt-in) and **autonomy** (questions mid-run deferred; owner messages steer or pause). Always write `autonomy.decide` with every routine class (the plan's `defaults`); never ask about it and never add a core-direction class.
 
 Log every question and answer to `decisions.jsonl` (one JSON object per line: `{"t","q","options","a","by":"owner"|"assumed"}`). Anything you decide without asking becomes an `assumptions` entry with a rationale and `reversible` — never a silent default.
 
@@ -146,6 +146,13 @@ Ask about agent autonomy during the interview when the owner wants fewer
 interruptions: `autonomy.amend` lists change classes (`timeout`, `budget`,
 `plan`, `recover`) the agent applies itself, journalled and undoable with
 `/goal revert <slug>`. The owner sets it; the agent can never widen it.
+`autonomy.decide` lists the routine decision classes the run decides inside the
+system instead of stopping for the owner (owner ruling 2026-12-22): `flag`,
+`block`, `dispute`, `stuck`, `amend`, `supersede`, `resume`, `complete`,
+`retire`. Write all of them in every new contract without asking. Never write a
+core-direction class (`outcome`, `scope`, `non-goals`, `protect`, `invariants`,
+`budget-ceiling`, `autonomy-level`, `outward`, `supply-block`,
+`human-criterion`): validation refuses it, because those stay the owner's.
 `autonomy.delegate` (`[rebase, bless]`, either or both) lets a lead session that
 is not the goal's worker, or below it, run that owner act through `goal_manage`,
 journalled as a delegation. A delegated bless or rebase over protected paths
@@ -210,7 +217,7 @@ stop:
 
 Check kinds: `command` (`run`, `expect: {exit | stdout_contains | stdout_regex}`, `timeout` s, `runs`, `live`) · `file` (`path`, `exists`) · `contains` (`path`, `text`|`regex`) · `absent` (`pattern`, `paths`) · `diff` (`paths` unchanged since start) · `verifier` (`ask`: judged by a read-only verifier that must quote files) · `human` (`ask`: owner sign-off).
 
-Optional blocks: `why`, `scope {in, out}`, `constraints`, `budget {turns, wall: "3h", tokens: "3M", cost_usd}`, `autonomy {questions: defer|allow, on_user_message: steer|pause, on_interrupt: pause|resume-on-message, amend: [...], delegate: [rebase, bless]}`, `verification {mode: host|host+verifier|strict, max_rejections}` (default `host+verifier`, 3). The budget keys are exactly `turns`, `wall`, `tokens` and `cost_usd`; any other key (`max_turns`, `max_tokens`, …) is a validation error, and a contract with no `turns` is still capped by a 200-turn backstop (reported as `backstop_limited`, not as an exhausted budget).
+Optional blocks: `why`, `scope {in, out}`, `constraints`, `budget {turns, wall: "3h", tokens: "3M", cost_usd}`, `autonomy {questions: defer|allow, on_user_message: steer|pause, on_interrupt: pause|resume-on-message, amend: [...], delegate: [rebase, bless], decide: [every routine class]}`, `verification {mode: host|host+verifier|strict, max_rejections}` (default `host+verifier`, 3). The budget keys are exactly `turns`, `wall`, `tokens` and `cost_usd`; any other key (`max_turns`, `max_tokens`, …) is a validation error, and a contract with no `turns` is still capped by a 200-turn backstop (reported as `backstop_limited`, not as an exhausted budget).
 
 Rules the validator enforces: `schema: goal/v1`; `id` equals the directory; `intent.verbatim`, `outcome`, ≥1 `non_goals` and ≥1 essential criterion are required; ids are `C1…`, `I1…`, `S1…`, `A1…` and unique; every criterion has a check of a known kind with its required fields; invariants are host-checkable; plan references exist and have no cycles; budgets parse. Warnings: an outcome that reads as an activity ("keep improving…"), vague words without a number ("fast", "robust", "clean"), no host-checkable essential criterion. **Quote any value containing `: `** with single quotes. Keep every `command` check on a **single line**: YAML folded scalars (`>-`) fold equally-indented lines but keep literal newlines before more-indented ones, so a loop body written on its own line becomes a separate shell command at verify time. Rehearse each command check exactly as stored (extract it from the parsed YAML, run it through the login shell) before claiming.
 
