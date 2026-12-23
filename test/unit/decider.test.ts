@@ -6,7 +6,7 @@ import { councilDecider, systemOneDecider, type DeciderRequest } from "../../src
 // deadline and spend, and only a well-formed typed provider answer at or above
 // the threshold is honoured; an honoured answer is recorded in CLEO (AC3).
 
-const request: DeciderRequest = { question: "Is the failure caused by a superseded tag?", state: "C3 cites v0.13.1; v0.13.2 is tagged", threshold: 0.6, author: "ses_worker", task: "T42", goal: { slug: "release-proof", runId: "run-7" } }
+const request: DeciderRequest = { question: "Is the failure caused by a superseded tag?", state: "C3 cites v0.13.1; v0.13.2 is tagged", threshold: 0.6, author: "ses_worker", exclude: ["ses_lead", "ses_worker_sub"], task: "T42", goal: { slug: "release-proof", runId: "run-7" } }
 
 const lafs = (data: unknown) => JSON.stringify({ success: true, data })
 const REACHABLE = { state: "reachable", profile: "jev/default", spend: { month: "2026-12", spentMicros: 14_000, reservedMicros: 0, capMicros: 1_000_000, capReached: false } }

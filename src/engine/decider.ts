@@ -34,6 +34,8 @@ export type DeciderRequest = {
   threshold: number
   /** The session or agent that raised the question: never on the panel. */
   author: string
+  /** The author's lineage: its parent chain and its sub-sessions or agents (e.g. engine/authority.ts goalLineage), as ids or id prefixes. A voter whose id equals or starts with the author or any entry may not sit on the panel. */
+  exclude: string[]
   /** The CLEO task the decision is linked to, when the goal has one. */
   task?: string
   /** The goal and run the question belongs to; named in the recorded decision so CLEO's text dedupe never merges two goals' decisions. */
@@ -77,11 +79,16 @@ const why = (error: unknown) => (error instanceof Error ? error.message : String
 const unit = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1
 const text = (s: unknown): s is string => typeof s === "string" && s.trim().length > 0
 const yesNo = (answer: boolean) => (answer ? "yes" : "no")
+/** Averaged support is floating point (0.7 * 3 / 3 is 0.6999…): compare with this tolerance, so a panel exactly at a bound meets it. */
+const EPSILON = 1e-9
+/** The author and its lineage, trimmed: nobody here may sit on the panel. */
+const excluded = (request: Pick<DeciderRequest, "author" | "exclude">) => [...new Set([request.author, ...(request.exclude ?? [])].map((id) => id.trim()).filter(Boolean))]
 
 /** Why a request cannot be decided at all (a threshold outside [0, 1], NaN included), else undefined. Pure. */
 export function invalidRequest(request: DeciderRequest): string | undefined {
   if (!unit(request.threshold)) return `the threshold ${String(request.threshold)} is not a number in [0, 1]`
   if (!text(request.goal?.slug) || !text(request.goal?.runId)) return "the request names no goal slug and run id"
+  if (!Array.isArray(request.exclude) || !request.exclude.every((id) => typeof id === "string")) return "the request carries no author lineage (exclude)"
   return undefined
 }
 
@@ -202,18 +209,19 @@ export interface CouncilPanel {
 
 /**
  * Validate a panel's raw verdict. Every vote names a distinct voter who is not
- * the request's author, a yes/no answer, a confidence in [0, 1], a rationale
+ * the request's author or in its lineage (`exclude`), a yes/no answer, a confidence in [0, 1], a rationale
  * and at least one evidence item; at least `minVoters` votes. Pure.
  */
-export function validateVerdict(raw: unknown, author: string, minVoters: number): { ok: true; verdict: CouncilVerdict } | { ok: false; error: string } {
+export function validateVerdict(raw: unknown, request: Pick<DeciderRequest, "author" | "exclude">, minVoters: number): { ok: true; verdict: CouncilVerdict } | { ok: false; error: string } {
   const votes = (raw as { votes?: unknown } | null)?.votes
   if (!Array.isArray(votes)) return { ok: false, error: "the verdict has no votes list" }
   const seen = new Set<string>()
+  const barred = excluded(request)
   for (const [i, vote] of votes.entries()) {
     const v = vote as Partial<CouncilVote> | null
     if (!v || !text(v.voter)) return { ok: false, error: `vote ${i + 1} names no voter` }
     const voter = v.voter.trim()
-    if (voter === author.trim()) return { ok: false, error: `${v.voter} raised the question and cannot sit on its panel` }
+    if (barred.some((id) => voter.startsWith(id))) return { ok: false, error: `${voter} is the question's author or in its lineage and cannot sit on its panel` }
     if (seen.has(voter)) return { ok: false, error: `${voter} voted twice` }
     seen.add(voter)
     if (typeof v.answer !== "boolean") return { ok: false, error: `${v.voter}'s answer is not yes/no` }
@@ -256,16 +264,16 @@ export function councilDecider(options: CouncilOptions): Decider {
       if (invalid) return undecided("malformed", invalid)
       let raw: unknown
       try {
-        raw = await within(options.panel.convene({ question: request.question, state: request.state, threshold: request.threshold, exclude: [request.author], ...(request.task ? { task: request.task } : {}) }), timeoutMs)
+        raw = await within(options.panel.convene({ question: request.question, state: request.state, threshold: request.threshold, exclude: excluded(request), ...(request.task ? { task: request.task } : {}) }), timeoutMs)
       } catch (error) {
         return undecided("unavailable", `the council panel failed: ${why(error)}`)
       }
       if (raw === TIMED_OUT) return undecided("timeout", `the council panel did not return a verdict within ${timeoutMs} ms`)
-      const valid = validateVerdict(raw, request.author, minVoters)
+      const valid = validateVerdict(raw, request, minVoters)
       if (!valid.ok) return undecided("invalid-verdict", valid.error)
       const { answer, support, other } = tallyVerdict(valid.verdict)
-      if (support - other < 0.1) return undecided("contested", `yes and no are within 0.1 (${support.toFixed(2)} vs ${other.toFixed(2)})`)
-      if (support < request.threshold) return undecided("below-threshold", `the council's ${yesNo(answer)} has support ${support.toFixed(2)}, below the threshold ${request.threshold}`)
+      if (support - other < 0.1 - EPSILON) return undecided("contested", `yes and no are within 0.1 (${support.toFixed(2)} vs ${other.toFixed(2)})`)
+      if (support < request.threshold - EPSILON) return undecided("below-threshold", `the council's ${yesNo(answer)} has support ${support.toFixed(2)}, below the threshold ${request.threshold}`)
       const votes = valid.verdict.votes.map((v) => `${v.voter}: ${yesNo(v.answer)} (${v.confidence}) ${v.rationale} [${v.evidence.join("; ")}]`).join(" | ")
       const rationale = `A ${valid.verdict.votes.length}-member council (not ${request.author}) answered ${yesNo(answer)} with support ${support.toFixed(2)} (threshold ${request.threshold}). Votes: ${votes}`
       const recorded = await recordDecision(options.runCleo, { decision: decisionText(request, answer), rationale, alternatives: yesNo(!answer), decidedBy: "council", task: request.task }, recordTimeoutMs)

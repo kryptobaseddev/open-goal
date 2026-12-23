@@ -57,7 +57,7 @@ function scriptedPanel(verdict: unknown): CouncilPanel & { briefs: CouncilBrief[
 }
 const vote = (voter: string, answer: boolean, confidence: number) => ({ voter, answer, confidence, rationale: `${voter} read the tag history`, evidence: ["git tag --list v0.13.*"] })
 
-const request: DeciderRequest = { question: "Is the failure caused by a superseded tag, outside the criterion statement?", state: "C3 cites v0.13.1; v0.13.2 is tagged", threshold: 0.6, author: "ses_worker", task: "T42", goal: { slug: "flagged", runId: "run-1" } }
+const request: DeciderRequest = { question: "Is the failure caused by a superseded tag, outside the criterion statement?", state: "C3 cites v0.13.1; v0.13.2 is tagged", threshold: 0.6, author: "ses_worker", exclude: ["ses_lead", "ses_worker_sub1", "ses_worker_sub2"], task: "T42", goal: { slug: "flagged", runId: "run-1" } }
 const REACHABLE = { state: "reachable", profile: "jev/default", spend: { month: "2026-12", spentMicros: 0, reservedMicros: 0, capMicros: 1_000_000, capReached: false } }
 
 test("System One unconfigured: the non-author council decides from its validated verdict, CLEO records it, the ledger names the id", async () => {
@@ -69,7 +69,7 @@ test("System One unconfigured: the non-author council decides from its validated
   expect(outcome).toMatchObject({ decided: true, decider: "council", answer: true, decisionId: "D701" })
   if (!outcome.decided) throw new Error("undecided")
   expect(outcome.confidence).toBeCloseTo(0.8)
-  expect(panel.briefs[0]!.exclude).toEqual(["ses_worker"])
+  expect(panel.briefs[0]!.exclude).toEqual(["ses_worker", "ses_lead", "ses_worker_sub1", "ses_worker_sub2"])
   const verbs = cli.calls().map((c) => c.slice(0, 2).join(" "))
   expect(verbs).toEqual(["decide status", "memory decision-store"]) // unconfigured never asks
   const store_ = cli.calls()[1]!
@@ -124,4 +124,32 @@ test("an invalid, author-seated, contested or weak verdict decides nothing and r
   expect(await councilDecider({ panel: failing, runCleo: stubCleo({}).runCleo }).decide(request)).toMatchObject({ decided: false, reason: "unavailable" })
   const hung: CouncilPanel = { convene: () => new Promise(() => {}) }
   expect(await councilDecider({ panel: hung, runCleo: stubCleo({}).runCleo, timeoutMs: 50 }).decide(request)).toMatchObject({ decided: false, reason: "timeout" })
+})
+
+test("a panel of the author's own sub-sessions is refused: the lineage in exclude is enforced, not just the author id", async () => {
+  for (const votes of [
+    [vote("ses_worker_sub1", true, 0.9), vote("ses_worker_sub2", true, 0.9), vote("executor", true, 0.9)],
+    [vote(" ses_lead ", true, 0.9), vote("outsider", true, 0.9), vote("executor", true, 0.9)],
+    [vote("ses_worker/agent-3", true, 0.9), vote("outsider", true, 0.9), vote("executor", true, 0.9)], // a prefix of the author
+    [vote("ses_lead.child", true, 0.9), vote("outsider", true, 0.9), vote("executor", true, 0.9)], // a prefix of a lineage entry
+  ]) {
+    const cli = stubCleo({})
+    const { store, ledger } = goalLedger()
+    const outcome = await deciderChain([councilDecider({ panel: scriptedPanel({ votes }), runCleo: cli.runCleo })], ledger).decide(request)
+    expect(outcome).toMatchObject({ decided: false, decider: "council", reason: "invalid-verdict", detail: expect.stringContaining("lineage") })
+    expect(() => cli.calls()).toThrow() // nothing recorded
+    expect(store.all("flagged").filter((e) => e.type === "internal-decision")).toMatchObject([{ decided: false, reason: "invalid-verdict" }])
+  }
+})
+
+test("a panel exactly at the threshold decides (support is compared with a float tolerance)", async () => {
+  for (const threshold of [0.7, 0.6, 0.3, 0.1]) {
+    const cli = stubCleo({})
+    const panel = scriptedPanel({ votes: [vote("contrarian", true, threshold), vote("outsider", true, threshold), vote("executor", true, threshold)] })
+    const outcome = await councilDecider({ panel, runCleo: cli.runCleo }).decide({ ...request, threshold })
+    expect(outcome).toMatchObject({ decided: true, decider: "council", answer: true, decisionId: "D701" })
+  }
+  // Just below the bound still does not decide.
+  const weak = scriptedPanel({ votes: [vote("contrarian", true, 0.7), vote("outsider", true, 0.7), vote("executor", true, 0.69)] })
+  expect(await councilDecider({ panel: weak, runCleo: stubCleo({}).runCleo }).decide({ ...request, threshold: 0.7 })).toMatchObject({ decided: false, reason: "below-threshold" })
 })
