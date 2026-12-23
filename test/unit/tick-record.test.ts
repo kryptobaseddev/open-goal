@@ -481,6 +481,76 @@ describe("incremental transcript reading (T270)", () => {
     ])
   })
 
+  test("a file REPLACED with one of the same size (another inode, same anchored windows) falls back to a full read", async () => {
+    const path = fresh()
+    // Only a middle line differs, by the same number of bytes, so the size and both anchored 4 KB windows match.
+    const lines = (progress: string) => `${longPrefix}${transcript([toolUse(progress)])}\n${longPrefix}`
+    writeFileSync(path, lines("goal_progress"))
+    const s = state()
+    const { reads, read } = spy()
+    expect(await tickOn(s, path, read)).toMatchObject({ toolCalls: 241, progressCall: true })
+    const { ino, offset } = s.transcript!
+    const next = fresh()
+    writeFileSync(next, lines("goal_progresx"))
+    renameSync(next, path)
+    expect(fs.statSync(path).ino).not.toBe(ino)
+    expect(readFileSync(path).length).toBe(offset)
+    const mined = await tickOn(s, path, read)
+    expect(mined).toEqual((await full(path))!)
+    expect(mined).toMatchObject({ toolCalls: 241, ownerMessages: 0, progressCall: false })
+    expect(reads.map((r) => r.offset)).toEqual([0, 0]) // the inode alone sent it back to 0, in one read
+    expect(s.transcript!.ino).toBe(fs.statSync(path).ino)
+  })
+
+  test("a PARTIAL trailing JSON line is not counted, and is counted once when it completes", async () => {
+    const path = fresh()
+    writeFileSync(path, `${transcript([userMsg, toolUse("shell")])}\n`)
+    const s = state()
+    const { reads, read } = spy()
+    await tickOn(s, path, read)
+    const offset = s.transcript!.offset
+    const line = JSON.stringify(toolUse("goal_progress"))
+    const cut = line.indexOf("goal_progress") + 4 // the tool's name is already on disk, the line is not complete
+    appendFileSync(path, line.slice(0, cut))
+    expect(await tickOn(s, path, read)).toEqual({ transcriptPath: path, toolCalls: 1, ownerMessages: 1, progressCall: false })
+    expect(s.transcript).toMatchObject({ offset, toolCalls: 1, ownerMessages: 1, progressCall: false }) // the cursor stays at the last line end
+    appendFileSync(path, `${line.slice(cut)}\n`)
+    const mined = await tickOn(s, path, read)
+    expect(mined).toEqual((await full(path))!)
+    expect(mined).toMatchObject({ toolCalls: 2, ownerMessages: 1, progressCall: true })
+    expect(reads.map((r) => r.offset)).toEqual([0, offset, offset]) // the partial line was read again from the cursor, never from 0
+    expect(s.transcript!.offset).toBe(readFileSync(path).length)
+  })
+
+  test("a CRASH between the read and the store write gives the same totals on the next tick", async () => {
+    const path = fresh()
+    writeFileSync(path, `${transcript([userMsg, toolUse("shell")])}\n`)
+    let saved = JSON.stringify(state({ turn: 3, status: "running" }))
+    let crash = false
+    const store = storeOf({
+      readRun: () => JSON.parse(saved),
+      writeRun: (s) => {
+        if (crash) throw new Error("killed before run.json was written")
+        saved = JSON.stringify(s)
+      },
+    })
+    const { reads, read } = spy()
+    const root = goalProject()
+    const tickNow = (now: number) => tick({ root, store, fingerprint: () => "fp", payload: payloadFor(path), readTranscriptFrom: read, now })
+    await tickNow(10)
+    const first = JSON.parse(saved).transcript
+    appendFileSync(path, `${transcript([toolUse("goal_progress"), toolUse("write"), userMsg])}\n`)
+    crash = true
+    for (const now of [20, 30]) await tickNow(now).catch(() => undefined) // read the new bytes, then died twice before the write
+    expect(JSON.parse(saved).transcript).toEqual(first)
+    crash = false
+    await tickNow(40)
+    const want = (await full(path))!
+    expect(JSON.parse(saved).transcript).toMatchObject({ offset: readFileSync(path).length, toolCalls: want.toolCalls, ownerMessages: want.ownerMessages, progressCall: want.progressCall })
+    expect(want).toMatchObject({ toolCalls: 3, ownerMessages: 2, progressCall: true }) // nothing counted twice
+    expect(reads.map((r) => r.offset)).toEqual([0, first.offset, first.offset, first.offset])
+  })
+
   test("an unreadable transcript is stated and leaves the cursor as it was", async () => {
     const cursor = { path: "/gone", ino: 1, offset: 5, toolCalls: 1, ownerMessages: 1, progressCall: false }
     const s = state({ transcript: cursor })
