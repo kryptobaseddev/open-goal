@@ -110,6 +110,15 @@ describe("provenance caveats", () => {
     expect(s.digest).toContain("aborted · 4/4 proven · 7 turns · loop stopped")
     expect(s.wentWrong.at(-1)).toBe("C3: retired by internal decision D2: the outcome was superseded")
   })
+
+  // T297 AC5: the retire path's own line names the act, not a criterion; its fallback is journaled, not a finding.
+  test("a retire decided on the retire path (an abort or an archive, no criterion) is a finding naming the act", () => {
+    const findings = findingsFromLedger([
+      { type: "retire-fallback", action: "abort", answer: "no", reason: "answered-no", detail: "answered no", turn: 4 },
+      { type: "retire-decided", action: "abort", decisionId: "D4", reason: "retired by internal decision D4: the run cannot meet its outcome", turn: 5 },
+    ])
+    expect(findings).toEqual([{ kind: "retire-decided", text: "abort decided inside the system: retired by internal decision D4: the run cannot meet its outcome", at: 5 }])
+  })
 })
 
 describe("mid-run findings from the ledger", () => {

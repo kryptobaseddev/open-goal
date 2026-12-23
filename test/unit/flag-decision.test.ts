@@ -395,10 +395,10 @@ describe("AC3/AC4/AC5: the outcome's detail, reason and ledger events", () => {
     expect(deciderFinding(retired.rationale)).toBe("A 3-member council (not ses_worker) answered yes with support 0.85 (threshold 0.75).")
     expect(deciderFinding("x".repeat(1000))).toHaveLength(300)
     expect(deciderFinding("a\n  b")).toBe("a b")
-    expect(retireReason(retired)).toBe("retired by internal decision D703: A 3-member council (not ses_worker) answered yes with support 0.85 (threshold 0.75).")
+    expect(retireReason(retired)).toBe("retired by the internal decider (council, confidence 0.85, decision D703): A 3-member council (not ses_worker) answered yes with support 0.85 (threshold 0.75).")
     // exactly one period closes it, whatever the finding ended with
-    expect(retireReason({ decisionId: "D1", rationale: "the tag moved on" })).toBe("retired by internal decision D1: the tag moved on.")
-    expect(retireReason({ decisionId: "D1", rationale: "the tag moved on..  " })).toBe("retired by internal decision D1: the tag moved on.")
+    expect(retireReason({ decider: "system-one", decisionId: "D1", confidence: 0.8, rationale: "the tag moved on" })).toBe("retired by the internal decider (system-one, confidence 0.8, decision D1): the tag moved on.")
+    expect(retireReason({ decider: "system-one", decisionId: "D1", confidence: 0.8, rationale: "the tag moved on..  " })).toBe("retired by the internal decider (system-one, confidence 0.8, decision D1): the tag moved on.")
   })
 
   test("criterion-decided names the criterion, the decider, the decision, the confidence and the three answers", () => {

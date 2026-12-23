@@ -134,7 +134,7 @@ export function findingsFromLedger(events: Array<Record<string, unknown>>): Summ
     else if (e.type === "backstop_limited") out.push({ kind: "backstop_limited", text: `the run hit the ${e.backstopTurns ?? "turn"} backstop because no budget was set`, at })
     // T297: the internal decider's outcomes are findings the owner reads without being asked.
     else if (e.type === "criterion-decided") out.push({ kind: "criterion-decided", text: `${e.criterion}: passed by ${e.decider} (decision ${e.decisionId}, confidence ${e.confidence}) on a routine flag`, at })
-    else if (e.type === "retire-decided") out.push({ kind: "retire-decided", text: `${e.criterion}: ${e.reason}`, at })
+    else if (e.type === "retire-decided") out.push({ kind: "retire-decided", text: `${e.criterion ? `${e.criterion}: ` : `${String(e.action ?? "retire")} decided inside the system: `}${e.reason}`, at })
   }
   return out
 }

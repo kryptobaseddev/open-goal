@@ -126,6 +126,9 @@ export function timelineText(e: Record<string, unknown>): string {
       return e.reason ? str(e.reason, 80) : "retired by internal decision"
     case "flag-fallback":
       return `flag on ${str(e.criterion, 8)} goes to the owner: ${str(e.reason, 40)} at ${str(e.stage, 12)}`
+    // T297 AC5: an abort or archive the decider did not decide.
+    case "retire-fallback":
+      return `${str(e.action, 8)} goes to the owner: ${str(e.reason, 40)} (${str(e.answer, 12)})`
     default: {
       const extra = e.reason ?? e.error ?? e.note ?? e.text ?? ""
       return `${str(e.type, 24)}${extra ? `: ${str(extra, 60)}` : ""}`

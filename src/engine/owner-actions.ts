@@ -72,10 +72,13 @@ export async function ownerActionGuard(host: OwnerActionHost, input: { sessionID
   return undefined
 }
 
+/** T297: the internal decider's retire decision an abort runs on, with the run's reason text, so the owner-facing record names the decider and never the owner. */
+export type DeciderRetire = { decider: string; decisionId: string; confidence: number; reason: string }
+
 /** Applies one owner act to its run, once every guard has passed. `delegation`
  *  is the T197 delegation the act runs under, journaled with a rebase or bless. */
-export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID: string; action: OwnerAction; arg?: string; state: RunState; contract: Contract | undefined; delegation?: Record<string, unknown> }): Promise<OwnerActionResult> {
-  const { sessionID, action, arg, state, contract, delegation } = input
+export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID: string; action: OwnerAction; arg?: string; state: RunState; contract: Contract | undefined; delegation?: Record<string, unknown>; decider?: DeciderRetire }): Promise<OwnerActionResult> {
+  const { sessionID, action, arg, state, contract, delegation, decider } = input
   switch (action) {
     case "pause":
       clearTimeout(host.timers.get(state.sessionID))
@@ -118,12 +121,19 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
       if (!host.factsOf(state.sessionID).busy) await host.admit(state, "resume")
       return { ok: true, message: `Goal resumed: ${state.title} — /goal status · /goal pause` }
     }
-    case "abort":
+    case "abort": {
       clearTimeout(host.timers.get(state.sessionID))
-      setStatus(state, "aborted", "aborted by you")
-      host.persist(state, { announce: [{ type: "aborted", reason: "owner" }] })
-      await host.transcript(state.sessionID, `◎ owner aborted the goal (${state.title}). Stop working on it; the ledger and evidence stay on disk.`)
+      // An abort the internal decider decided (T297) is recorded as that: the owner did not do it.
+      setStatus(state, "aborted", decider ? decider.reason : "aborted by you")
+      host.persist(state, { announce: [decider ? { type: "aborted", reason: "decider", decider: decider.decider, decisionId: decider.decisionId, confidence: decider.confidence } : { type: "aborted", reason: "owner" }] })
+      await host.transcript(
+        state.sessionID,
+        decider
+          ? `◎ goal ${decider.reason} The run is moot, superseded or unable to meet its outcome, so the owner was not asked. Stop working on it; the ledger and evidence stay on disk.`
+          : `◎ owner aborted the goal (${state.title}). Stop working on it; the ledger and evidence stay on disk.`,
+      )
       return { ok: true, message: `Goal aborted: ${state.title} — /goal archive (history intact) · /goal new <next>` }
+    }
     case "amend": {
       if (!contract) return { ok: false, message: "contract unavailable" }
       if (arg === "interview") {

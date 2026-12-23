@@ -55,6 +55,7 @@ import { onEnqueued, onFailed, onInterrupted, onTurnEnd, type LoopHost, type Ses
 import { flagCriterion, recordClaim, recordProgress, reportBlocker, scheduleWait, type WorkerToolHost } from "../engine/worker-tools"
 import { deciderChain, systemOneDecider, type Decider } from "../engine/decider"
 import { criterionDecidedEvent, decidableFlag, decidedDetail, deciderFinding, decideFlag, flagFallbackEvent, flagStateText, gateFlagDecision, readHostReceipts, retireDecidedEvent, retireReason } from "../engine/flag-decision"
+import { RETIRE_QUESTION, decidableRetire, decideRetire, isRetireAction, retireDecidedEvent as retireActDecidedEvent, retireDecidedMessage, retireFallbackEvent, retireFallbackWhy, retireNotice, retireStateText, type DeciderAct, type RetireAction, type RetireEventFacts, type RetireFallback } from "../engine/retire-decision"
 
 /** Decisions whose native form has already been presented in THIS process.
  *  Kept at module scope so a re-run of `setup` (which creates a new GoalApp)
@@ -1282,6 +1283,16 @@ export class GoalApp {
   private ownerHeldDecision(sessionID: string): DecisionRequest | undefined {
     return this.decisions.all(sessionID).find((p) => ["pending", "interrupted"].includes(p.status) && !reviewExpired(p)
       && p.kind === "owner-operation" && this.isOwnerRaised(p))
+  }
+
+  /** T297: a pending confirmation the owner or the engine started on this run, in any
+   *  session. The internal decider never retires past it: a decided abort would
+   *  end the run under a card the owner still holds. */
+  private heldDecisionForRun(selected: GoalSummary, state: RunState): DecisionRequest | undefined {
+    return this.decisions.all().find((p) => ["pending", "interrupted"].includes(p.status) && !reviewExpired(p)
+      && p.kind === "owner-operation" && this.isOwnerRaised(p)
+      && p.extra.targetKey === selected.key && p.target.lock === state.lock && p.target.runId === state.runId
+      && p.target.sessionID === state.sessionID && p.target.status === state.status)
   }
 
   /** T313: "raiser" for the session that raised it; "lead" for a session above
@@ -2755,7 +2766,7 @@ export class GoalApp {
     }
   }
 
-  private async ownerActLocked(sessionID: string, action: Parameters<GoalApp["ownerAct"]>[1], arg?: string, expectedLock?: string, selected?: GoalSummary, act: { decided?: boolean; source?: "command" | "tool" | "rpc" | "form"; agent?: string } = {}): Promise<{ ok: boolean; message: string }> {
+  private async ownerActLocked(sessionID: string, action: Parameters<GoalApp["ownerAct"]>[1], arg?: string, expectedLock?: string, selected?: GoalSummary, act: { decided?: boolean; source?: "command" | "tool" | "rpc" | "form"; agent?: string; decider?: DeciderAct } = {}): Promise<{ ok: boolean; message: string }> {
       // T067: the complete decision's "start the next goal" dispatches the
       // write-goal interview right here — the owner picks the next goal from
       // the dialog instead of typing /goal new.
@@ -2920,16 +2931,21 @@ export class GoalApp {
         }
       }
       const ownerSurface = typed && isSensitive(action) && (standing === "worker" || standing === "descendant")
+      // T297: an abort or an archive the internal decider judged routine (manageGoal's decided retire).
+      // Only those two acts ever run on a decider's word: every sensitive act keeps each check above,
+      // which is keyed on isSensitive(action) and never consults act.decider.
+      const deciderAct = act.decider && isRetireAction(action) ? act.decider : undefined
       const parentAct = (ok?: boolean) => {
         const base = { action, actorSessionID: sessionID, ...(act.agent ? { agent: act.agent } : {}), source: act.source ?? "rpc", authority: "guardrail",
           runId: run.runId, lock: run.lock, ...(arg ? { arg } : {}), ...(ok === undefined ? {} : { ok }) }
-        if (standing === "parent" || standing === "ancestor") this.store.ledger(run.slug, { type: "parent-act", ...base, standing, parentOf: run.sessionID, ...(delegation ? { delegation } : {}) })
+        if (deciderAct) this.store.ledger(run.slug, { type: "authority-act", ...base, authority: "decider", standing: deciderAct.standing, decider: deciderAct.decider, decisionId: deciderAct.decisionId, confidence: deciderAct.confidence })
+        else if (standing === "parent" || standing === "ancestor") this.store.ledger(run.slug, { type: "parent-act", ...base, standing, parentOf: run.sessionID, ...(delegation ? { delegation } : {}) })
         else if (ownerSurface) this.store.ledger(run.slug, { type: "authority-act", ...base, standing: act.source === "command" ? "worker-session-typed" : act.source === "form" ? "worker-session-form" : "worker-session-rpc" })
         else if (delegation) this.store.ledger(run.slug, { type: "authority-act", ...base, standing: "delegate", delegation })
       }
       // An archive moves the folder, so its receipt is written before the move.
       if (action === "archive") parentAct()
-      const result = await applyOwnerAction(this.ownerActionHost, { sessionID, action, arg, state: run, contract, delegation })
+      const result = await applyOwnerAction(this.ownerActionHost, { sessionID, action, arg, state: run, contract, delegation, ...(deciderAct ? { decider: deciderAct } : {}) })
       if (action !== "archive") parentAct(result.ok)
       // T197: a bless or rebase settles the committed-change review it answered.
       if (result.ok && (action === "bless" || action === "rebase") && contract) this.settleProtectedReviews(run, contract)
@@ -3451,10 +3467,23 @@ export class GoalApp {
         const held = forceReview ? this.ownerHeldDecision(sessionID) : undefined
         if (held) return { ok: false, actionExecuted: false, pendingDecisionId: held.id,
           message: `Decision ${held.id} (${held.title}) is a confirmation the owner started and is still pending; a new request from this session would cancel it, so this ${action} request was refused and nothing was raised. It stands until the owner answers it.` }
+        // T297 AC5: a routine retire a session asked for is decided inside the system first; the owner's
+        // confirmation is created only when the decider did not decide it, and then says why. The owner's
+        // own click (the RPC, the TUI manager) never meets the decider: it is the owner's act, recorded as such.
+        const retire = forceReview && isRetireAction(action) ? await this.decideRetireAct(sessionID, state, action, selected, extra, "tool") : undefined
+        if (retire?.kind === "held") return { ok: false, actionExecuted: false, pendingDecisionId: retire.decisionId,
+          message: `Decision ${retire.decisionId} is a confirmation on this run that the owner or the engine started and that is still pending in another session. The internal decider never retires past it, so this ${action} request was refused: nothing was raised or decided. It stands until the owner answers it.` }
+        if (retire?.kind === "executed") {
+          // The trace every executed manage act leaves; an archive already moved the folder.
+          this.store.ledger(selected.slug, { type: "manager-action", actorSessionID: sessionID, targetRunId: selected.runId, action, ok: retire.result.ok, message: retire.result.message, as: "decider" }, { archived: action === "archive" })
+          return retire.result
+        }
         // T313: the RPC (the TUI manager) is the owner's surface; only a tool call is the session's own request.
         this.decide(sessionID, selected.slug, "owner-operation", M.managerOperation(action, selected.title), { targetKey: selected.key, raisedBy: forceReview ? "session" : "owner" }, forceReview ? "tool" : "tui")
         const decisionId = this.pendingDecisions.get(sessionID)?.id
-        return { ok: true, pending: true, decisionId, message: `Native ${action} confirmation offered for ${selected.slug}; no operation executed yet.` }
+        const fallback = retire?.kind === "fallback" ? retire : undefined
+        if (fallback) this.store.ledger(selected.slug, retireFallbackEvent(fallback.decision, fallback.facts))
+        return { ok: true, pending: true, decisionId, message: `Native ${action} confirmation offered for ${selected.slug}; no operation executed yet.${fallback ? ` Waiting for the owner's confirmation because ${retireFallbackWhy(fallback.decision)}.` : ""}` }
       }
       const result = await this.ownerActLocked(sessionID, action, action === "attach" ? selected.slug : action === "rebase" ? commit : undefined, undefined, selected)
       this.store.ledger(selected.slug, { type: "manager-action", actorSessionID: sessionID, targetRunId: selected.runId, action, ok: result.ok, message: result.message })
@@ -3715,6 +3744,60 @@ export class GoalApp {
     return `Flag decided internally: the run is moot for ${criterion.id}. The goal is retired (aborted): ${state.reason} Stop working on it and end your turn.`
   }
 
+  // ───────────────────────────── T297: the retire path's internal decision (AC5)
+
+  /**
+   * T297 AC5: the abort or archive goal_manage would confirm with the owner.
+   * When the contract lists `retire` in autonomy.decide and no kind:human
+   * criterion waits for the owner, the internal decider is asked first
+   * (src/engine/retire-decision.ts says which, asks and maps the answer). A
+   * confident yes runs the act on the owner-act path with NO owner form — the
+   * one way a run's own worker retires it — and journals the decision; the
+   * decider's word authorizes an abort or an archive and nothing else. A no,
+   * an undecided answer or a failed decider is today's confirmation, with the
+   * reason journaled. undefined: the retire is not decidable; nothing changed
+   * and the decider was not asked. Called inside `serial`, after manageGoal's
+   * authority checks for the act, and before any confirmation is created.
+   */
+  private async decideRetireAct(sessionID: string, state: RunState, action: RetireAction, selected: GoalSummary, extra: { arg?: string; agent?: string }, source: "tool" | "rpc"): Promise<{ kind: "executed"; result: { ok: boolean; actionExecuted: boolean; decisionId: string; message: string } } | { kind: "fallback"; decision: RetireFallback; facts: RetireEventFacts } | { kind: "held"; decisionId: string } | undefined> {
+    const contract = this.contractOf(state)
+    if (!contract || !decidableRetire(contract, state).ok) return undefined
+    // A confirmation the owner or the engine started on this run, still pending in any session, stands: the decider is not asked.
+    const held = this.heldDecisionForRun(selected, state)
+    if (held) return { kind: "held", decisionId: held.id }
+    const threshold = decideThreshold(contract.autonomy)
+    const standing = await this.standingIn(state, sessionID)
+    // Nobody from the goal's lineage may decide its retire: not the caller, not what it spawned, not what is above it.
+    // The lineage is read from run records; a plain subagent that never ran a goal only the host's session list names.
+    const lineage = goalLineage(state, this.knownRuns())
+    const listed = await this.hostSessions(sessionID)
+    const exclude = spawnedSessions([sessionID, ...lineage.workers, ...lineage.descendants, ...lineage.ancestors], listed.sessions)
+    // A list the host could not read whole is said so on the request: a panel declines rather than trust it.
+    const excludeIncomplete = listed.complete ? undefined : listed.why
+    const facts: RetireEventFacts = { runId: state.runId, lock: state.lock, turn: state.turn, action, actorSessionID: sessionID, standing, exclude, ...(excludeIncomplete ? { excludeIncomplete } : {}) }
+    const decision = await decideRetire(this.internalDecider(state.slug), {
+      question: RETIRE_QUESTION,
+      state: retireStateText({ contract, state, action, reason: extra.arg }),
+      threshold,
+      author: sessionID,
+      exclude,
+      ...(excludeIncomplete ? { excludeIncomplete } : {}),
+      ...(contract.cleo?.tasks[0] ? { task: contract.cleo.tasks[0].id } : {}),
+      goal: { slug: state.slug, runId: state.runId },
+    })
+    // The engine was disposed under the decision (a reload): nothing it held is current any more.
+    if (this.disposed) throw new Error("The goal engine stopped while deciding this retire; nothing was recorded. Call goal_manage again.")
+    if (decision.kind === "fallback") return { kind: "fallback", decision, facts }
+    // The act runs on the owner-act path; that path's own guards (ownerCan, a staged amendment) still apply.
+    const result = await this.ownerActLocked(sessionID, action, undefined, undefined, selected, { source, ...(extra.agent ? { agent: extra.agent } : {}), decider: { decider: decision.decider, decisionId: decision.decisionId, confidence: decision.confidence, standing, reason: retireReason(decision) } })
+    if (!result.ok) return { kind: "executed", result: { ok: false, actionExecuted: false, decisionId: decision.decisionId, message: `The retire was decided inside the system (decision ${decision.decisionId}) but the ${action} did not run: ${result.message}` } }
+    // An archive moved the folder: its line goes to the archived ledger.
+    this.store.ledger(state.slug, retireActDecidedEvent(decision, facts, threshold), { archived: action === "archive" })
+    // An abort's own transcript line already names the decider; an archive has none, so it gets this one.
+    if (action === "archive") await this.transcript(state.sessionID, retireNotice(decision))
+    return { kind: "executed", result: { ok: true, actionExecuted: true, decisionId: decision.decisionId, message: retireDecidedMessage(decision, action, result.message) } }
+  }
+
   // ───────────────────────────── worker tools (S7: native names, codemode off)
 
   private async registerTools() {
@@ -3757,7 +3840,7 @@ export class GoalApp {
     }
 
     const tools = [
-      tool("manage", "Request a supported lifecycle operation on the EXACT selected project goal. Use goal_inventory for target key/runId/lock/sessionID (it lists live goals by default; pass terminal:true to see terminal and archived goals, e.g. to archive or inspect one). A current, explicit owner resume/continue message can authorize one resume of that same session/run/lock; the host reads and consumes the original message, never worker-supplied consent. Otherwise a native owner decision is prepared. The goal's recorded PARENT session (the session that launched it fresh), or a lead above it, executes pause/resume/verify/abort/archive/rebase/bless/approve/reject directly, journaled as a parent-act: approve/reject apply only to kind:human criteria, and a bless (or a rebase whose range touches protected paths) from a session in the goal's lineage, the parent included, runs only when every protected-path commit in its range merged on the run's pinned GitHub default branch through a PR with a met cleo review verdict, on the PR's GitHub head, from a session outside the lineage; otherwise only the owner's session or a lead outside the lineage accepts a protected change. A tool call from the goal's own worker, or any session spawned below it, is refused rebase/bless/approve/reject on that goal. When the contract's autonomy.delegate names rebase or bless, a non-worker lead (the parent, a lead above it, or a session outside the lineage) runs that act here, journaled with the delegation it used, under that same GitHub proof for every protected-path commit in its range. Cannot waive host or verifier checks.", { properties: { action: { type: "string", enum: ["pause", "resume", "verify", "attach", "abort", "archive", "rebase", "bless", "approve", "reject"] }, target: GoalRpc.methods.manage.input.properties.target, commit: { type: "string", maxLength: 200, description: "rebase only: the commit the run's baseline moves to (default HEAD)" }, arg: { type: "string", maxLength: 2000, description: "bless: '<protected path> [commit]'; approve/reject: '<C#> [reason]'" } }, required: ["action", "target"] }, async (args, context) => {
+      tool("manage", "Request a supported lifecycle operation on the EXACT selected project goal. Use goal_inventory for target key/runId/lock/sessionID (it lists live goals by default; pass terminal:true to see terminal and archived goals, e.g. to archive or inspect one). A current, explicit owner resume/continue message can authorize one resume of that same session/run/lock; the host reads and consumes the original message, never worker-supplied consent. Otherwise a native owner decision is prepared — except that under autonomy.decide: retire an abort or archive is decided inside the system first, from the host's record and the caller's reason (arg): a moot, superseded or unmeetable run is retired with no confirmation, and any other answer still prepares the owner's. The goal's recorded PARENT session (the session that launched it fresh), or a lead above it, executes pause/resume/verify/abort/archive/rebase/bless/approve/reject directly, journaled as a parent-act: approve/reject apply only to kind:human criteria, and a bless (or a rebase whose range touches protected paths) from a session in the goal's lineage, the parent included, runs only when every protected-path commit in its range merged on the run's pinned GitHub default branch through a PR with a met cleo review verdict, on the PR's GitHub head, from a session outside the lineage; otherwise only the owner's session or a lead outside the lineage accepts a protected change. A tool call from the goal's own worker, or any session spawned below it, is refused rebase/bless/approve/reject on that goal. When the contract's autonomy.delegate names rebase or bless, a non-worker lead (the parent, a lead above it, or a session outside the lineage) runs that act here, journaled with the delegation it used, under that same GitHub proof for every protected-path commit in its range. Cannot waive host or verifier checks.", { properties: { action: { type: "string", enum: ["pause", "resume", "verify", "attach", "abort", "archive", "rebase", "bless", "approve", "reject"] }, target: GoalRpc.methods.manage.input.properties.target, commit: { type: "string", maxLength: 200, description: "rebase only: the commit the run's baseline moves to (default HEAD)" }, arg: { type: "string", maxLength: 2000, description: "bless: '<protected path> [commit]'; approve/reject: '<C#> [reason]'; abort/archive: '<why this run is moot, superseded or cannot meet its outcome>' (read only under autonomy.decide: retire)" } }, required: ["action", "target"] }, async (args, context) => {
         // After reload this instance may have missed execution.started. A
         // model tool call proves the turn is still busy; resume must not
         // enqueue a competing kickoff alongside this owner-approved work.

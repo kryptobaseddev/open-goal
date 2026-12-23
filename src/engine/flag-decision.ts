@@ -290,8 +290,9 @@ export const decidedDetail = (d: { decider: DeciderName; decisionId: string; con
 /** The decider's own finding in a rationale, before the author and the state it restates; bounded for a status or transcript line (the full rationale is in the ledger). */
 export const deciderFinding = (rationale: string) => rationale.split(/ Raised by | Votes: /)[0]!.replace(/\s+/g, " ").slice(0, 300)
 
-/** The run's reason when it is retired: the decision id and the decider's finding, ending in exactly one period. */
-export const retireReason = (d: { decisionId: string; rationale: string }) => `retired by internal decision ${d.decisionId}: ${deciderFinding(d.rationale).replace(/[.\s]+$/, "")}.`
+/** The run's reason when it is retired: who decided (the decider, its confidence and its decision id) and the decider's finding, ending in exactly one period. */
+export const retireReason = (d: { decider: DeciderName; decisionId: string; confidence: number; rationale: string }) =>
+  `retired by the internal decider (${d.decider}, confidence ${d.confidence}, decision ${d.decisionId}): ${deciderFinding(d.rationale).replace(/[.\s]+$/, "")}.`
 
 /** What every flag event of this decision names: the run, the worker's flag, and who was barred from deciding it. */
 export type FlagEventFacts = {

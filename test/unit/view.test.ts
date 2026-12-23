@@ -144,4 +144,11 @@ describe("server view (T217)", () => {
     const bare = buildGoalView({ state: { ...decided, criteria: { ...decided.criteria, C2: { ...decided.criteria.C2!, detail: undefined } } }, contract, timeline: [], awaitingUser: false, store })
     expect(statusText(bare)).toContain("✓ C2 the suite SHALL pass (decided internally)")
   })
+
+  // T297 AC5: an abort or an archive the decider judged, or did not judge, routine.
+  test("the retire path's events read in the timeline: the decision's reason, and why a retire went to the owner", () => {
+    expect(timelineText({ type: "retire-decided", action: "abort", decisionId: "D3", reason: "retired by internal decision D3: the outcome was superseded" })).toBe("retired by internal decision D3: the outcome was superseded")
+    expect(timelineText({ type: "retire-fallback", action: "abort", answer: "no", reason: "answered-no" })).toBe("abort goes to the owner: answered-no (no)")
+    expect(timelineText({ type: "retire-fallback", action: "archive", answer: "undecided", reason: "below-threshold" })).toBe("archive goes to the owner: below-threshold (undecided)")
+  })
 })
