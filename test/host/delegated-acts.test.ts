@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs"
 import { join } from "node:path"
-import { goalHost, ledger, newSession, run, script, turnOf, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, reloadRecovered, run, script, turnOf, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
 // T197 AC2 — a contract autonomy.delegate entry lets a non-worker lead run a
@@ -71,6 +71,9 @@ async function child(delegate?: string) {
     if (turn.trigger.includes("ACT_NOW") && turn.results === 0)
       return { toolCalls: [{ name: "goal_manage", args: { action: io.action, target: io.target, ...(io.arg ? { arg: io.arg } : {}), ...(io.commit ? { commit: io.commit } : {}) } }] }
     if (turn.trigger.includes("SHELL_NOW") && turn.results === 0) return { toolCalls: [{ name: "shell", args: { command: io.cmd } }] }
+    // T310: one turn of two tool calls; the second commits while another session's turn is open.
+    if (turn.trigger.includes("LONG_NOW") && turn.results < 2)
+      return { toolCalls: [{ name: "shell", args: { command: turn.results === 0 ? "touch a0; sleep 8; touch a0end" : `touch a1; sleep 5; ${G} commit -q --allow-empty -m by-A; touch a1c; sleep 8` } }] }
     return { text: "Nothing else to do." }
   })
   const host = await goalHost(worker, { ".opencode/goals/child/goal.yaml": CHILD(delegate), ".opencode/goals/grand/goal.yaml": GRAND, "one.txt": "one\n", "oracle.txt": "v1\n" })
@@ -155,6 +158,30 @@ describe("delegated owner acts (T197)", () => {
 
 
 
+
+  test("T310: a turn open across a plugin reload still taints the turn that overlaps it", async () => {
+    const c = await child()
+    const has = (f: string) => until(() => existsSync(join(c.host.project, f)) || undefined, 60000)
+    try {
+      await c.host.client.session.prompt({ sessionID: c.lead, text: "LONG_NOW" } as any)
+      await has("a0")
+      expect(c.record().openTurns).toContain(c.lead)
+      await reloadRecovered(c.host)
+      // The reload landed inside the lead's turn: the new engine never sees its start.
+      expect(existsSync(join(c.host.project, "a0end"))).toBe(false)
+      await has("a1")
+      const outside = await newSession(c.host)
+      await c.shell(outside, "sleep 9", { overlap: true, wait: false })
+      await has("a1c")
+      const leadCommit = c.head()
+      const entry = await find(c.host, (e) => e.type === "commits-attributed" && e.sessionID === outside)
+      expect(entry).toMatchObject({ as: "none", why: "another turn overlapped", commits: [], count: 0 })
+      expect(entry.unattributed).toContain(leadCommit)
+      expect(c.record().attribution[leadCommit]).toBeUndefined()
+    } finally {
+      await c.host.stop()
+    }
+  }, 300000)
 
   test("HIGH: a range git cannot read is refused, never waved through as empty", async () => {
     const c = await child()
