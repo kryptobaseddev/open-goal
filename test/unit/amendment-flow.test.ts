@@ -8,6 +8,7 @@ import { amendmentDiff } from "../../src/engine/amendment"
 import { AmendmentFlow, type AmendmentHost } from "../../src/engine/amendment-flow"
 import { AmendmentStore, recoveryChoices, type AmendmentRequest } from "../../src/engine/amendments"
 import { DecisionStore } from "../../src/engine/decisions"
+import { ownedElsewhere } from "../../src/engine/owner-reviews"
 import { LaunchStore } from "../../src/engine/launches"
 import { divergenceRefusal, type ContractCache } from "../../src/engine/locked-contract"
 import { initialRun, type RunState } from "../../src/engine/state"
@@ -473,6 +474,42 @@ describe("resolveRecovery", () => {
       expect(f.store.readRun("demo")?.lock).toBe(next.lock)
       expect(f.reviews.get(request.id)).toMatchObject({ status: "succeeded", issuerPID: process.pid })
     } finally { reused.kill(); await reused.exited }
+  })
+
+  test("T309: a review issued before a restart and accepted by this process is not taken for a reused pid by a peer starting mid-commit", async () => {
+    const f = fixture()
+    const state = f.goal()
+    const { request, next } = f.divergence(state)
+    const other = f.reviews.create({ ...request, sessionID: "ses_c", recovery: undefined, question: "Amend?" } as Omit<AmendmentRequest, "id" | "status">, { keepOthers: true })
+    // Issued by the server that ran before the restart: a dead pid with its own, older start time.
+    const file = join(f.root, ".owner-amendments.json")
+    const data = JSON.parse(readFileSync(file, "utf8"))
+    Object.assign(data.requests[request.id], { issuerPID: Bun.spawnSync(["true"]).pid, issuerStartedAt: Date.now() - 600_000 })
+    writeFileSync(file, JSON.stringify(data, null, 2))
+    const writeRun = f.store.writeRun
+    let seen: ReturnType<typeof peer> | undefined
+    f.store.writeRun = ((run: RunState, options?: any) => {
+      // This process has reserved and cancelled; a peer starts before run.json is written.
+      if (run.lock === next.lock && !seen) seen = peer(f.root)
+      return writeRun.call(f.store, run, options)
+    }) as typeof f.store.writeRun
+    await f.flow.resolveRecovery(f.reviews.get(request.id)!, { action: "Adopt disk version" })
+    expect(seen?.error).toBeUndefined()
+    expect(seen?.reviews.find((p) => p.id === request.id)).toMatchObject({ status: "executing", issuerPID: process.pid })
+    expect(seen?.reviews.find((p) => p.id === other.id)?.status).toBe("cancelled")
+    expect(f.store.readRun("demo")?.lock).toBe(next.lock)
+    expect(f.reviews.get(request.id)).toMatchObject({ status: "succeeded", issuerPID: process.pid })
+    expect(f.reviews.get(other.id)?.status).toBe("cancelled")
+    expect(f.ledger().filter((e) => e.type === "amendment-review-restored")).toEqual([])
+  })
+
+  test("T309: a receipt with no issuerStartedAt is judged by its pid alone", () => {
+    const live = Bun.spawn(["sleep", "30"])
+    try {
+      expect(ownedElsewhere({ issuerPID: live.pid })).toBe(true)
+      expect(ownedElsewhere({ issuerPID: live.pid, issuerStartedAt: Date.now() - 600_000 })).toBe(false)
+      expect(ownedElsewhere({ issuerPID: Bun.spawnSync(["true"]).pid })).toBe(false)
+    } finally { live.kill() }
   })
 
   test("a changed binding fails the review and applies nothing", async () => {

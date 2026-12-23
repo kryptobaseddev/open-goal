@@ -50,7 +50,8 @@ let ownStart: number | undefined
 /** This process's start time, as ps reports it (read once). */
 export const issuerStart = (): number => ownStart ??= processStart(process.pid) ?? Date.now()
 
-/** T309: another live process, still the one that wrote the record (not a reused pid), owns it. */
+/** T309: another live process, still the one that wrote the record (not a reused pid), owns it.
+ * A record with no issuerStartedAt is judged by its pid alone, never as reused. */
 export function ownedElsewhere(p: Pick<ReviewRequest, "issuerPID" | "issuerStartedAt">): boolean {
   return p.issuerPID !== process.pid && processAlive(p.issuerPID) && !(p.issuerStartedAt !== undefined && startedAfter(p.issuerPID, p.issuerStartedAt))
 }
@@ -134,7 +135,8 @@ export class OwnerReviewStore<T extends ReviewRequest> {
     return this.mutate((data) => {
       if (!options.keepOthers) for (const p of Object.values(data.requests))
         if (p.sessionID === input.sessionID && ["pending", "interrupted"].includes(p.status)) p.status = "cancelled"
-      const p = { ...input, id: randomUUID(), status: "pending" } as T
+      // T309: a record this process issues carries its start time beside its pid.
+      const p = { ...input, ...(input.issuerPID === process.pid && input.issuerStartedAt === undefined ? { issuerStartedAt: issuerStart() } : {}), id: randomUUID(), status: "pending" } as T
       // The nonce is in the displayed question and must match the actual
       // question field. A matching label in an unrelated form is not enough.
       p.question += `\nDecision: ${p.id}`
@@ -208,6 +210,7 @@ export class OwnerReviewStore<T extends ReviewRequest> {
       if (p.issuerPID !== process.pid && processAlive(p.issuerPID)) return undefined
       p.status = "executing"
       p.issuerPID = process.pid
+      p.issuerStartedAt = issuerStart()
       return p
     })
   }

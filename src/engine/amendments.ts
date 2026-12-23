@@ -59,10 +59,6 @@ function restoreCancelled(p: AmendmentRequest): AmendmentRequest | undefined {
 
 export class AmendmentStore extends OwnerReviewStore<AmendmentRequest> {
   constructor(file: string, fallback: readonly string[] = []) { super(file, amendmentChoices, fallback) }
-  /** T309: a review this process issues records its start time beside its pid. */
-  override create(input: Omit<AmendmentRequest, "id" | "status">, options: { keepOthers?: boolean } = {}): AmendmentRequest {
-    return super.create(input.issuerPID === process.pid && input.issuerStartedAt === undefined ? { ...input, issuerStartedAt: issuerStart() } : input, options)
-  }
   protected override reviewChoices(request: AmendmentRequest) { return request.recovery ? recoveryChoices : amendmentChoices }
   choicesFor(request: AmendmentRequest) { return this.reviewChoices(request) }
 
