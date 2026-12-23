@@ -5,6 +5,7 @@
 // nothing on this path reads process.cwd() or process.env past the export's default.
 import type { CleoReader } from "../engine/cleo-rollup"
 import { coreLockProvider, resetContractProvider } from "../contract/provider"
+import { HUMAN_DECISION_TIMEOUT_MS, acceptedDecisionAgents, humanDecisionCriterion, humanLineage, verifyHumanDecision } from "../engine/human-decision"
 import { hasWriteGuard, tickAdapter } from "../engine/harness"
 import { lockProviderOf } from "../engine/locked-contract"
 import { Store } from "../engine/store"
@@ -14,6 +15,7 @@ import { boundedShell, runShell } from "../util/shell"
 import { measuredFingerprint } from "../util/git"
 import { why } from "../util/why"
 import { verifyClaim } from "../verify/pipeline"
+import { cleoRunner } from "./cleo-runner"
 
 export type { CleoReader, CleoTaskRecord, CleoEvidenceAtom, CleoSagaMember, CleoSagaCounts } from "../engine/cleo-rollup"
 
@@ -21,7 +23,8 @@ export type { CleoReader, CleoTaskRecord, CleoEvidenceAtom, CleoSagaMember, Cleo
  * Tick options. projectRoot is where the bin would run; env is the dispatcher's environment (CLEO_HOOK_PROVIDER,
  * CLEO_GOAL_TICK_DEADLINE_MS, CLEO_GOAL_TICK_TIMEOUT_MS, SHELL, CI and the checks' environment), default process.env,
  * read and never changed. cleo is readStatus's CleoReader: the tick reads nothing from CLEO, so it is accepted for one
- * call shape and any CLEO read goes through it.
+ * call shape and any CLEO read goes through it. A CLEO-routed sign-off (T278) is re-verified through the cleo CLI
+ * (`OCGOAL_CLEO_BIN`), not through that reader (src/engine/human-decision.ts).
  */
 export type TickOptions = {
   projectRoot: string
@@ -66,6 +69,19 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
           lockProvider: () => lockProviderOf(store, state),
           // T307: a lock re-check needs only core's lockOf; core never parses here.
           loadCore: () => coreLockProvider(log),
+          // T278: a word routed through CLEO (`ocg approve`) is honoured only after the decision re-verifies through
+          // the cleo CLI. The tick has no host session list and never reports the lineage incomplete, so the lineage
+          // is the run record's own and the accepted-agent check (OCGOAL_DECIDER_AGENTS, from the dispatcher's
+          // environment) is the only guard against a subagent the worker spawned whose session no record names.
+          decision: ({ decisionId, act, criterion }) =>
+            verifyHumanDecision(cleoRunner(env.OCGOAL_CLEO_BIN ?? "cleo", HUMAN_DECISION_TIMEOUT_MS, root), {
+              decisionId,
+              act,
+              goal: { slug: state.slug, runId: state.runId },
+              criterion: humanDecisionCriterion(criterion),
+              lineage: humanLineage(state),
+              acceptedAgents: acceptedDecisionAgents(env),
+            }, HUMAN_DECISION_TIMEOUT_MS),
           env,
         }),
     })

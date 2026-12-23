@@ -202,6 +202,8 @@ criteria:
     check:
       kind: human
       ask: 'Open the orders page and confirm the Export CSV button matches the design mock'
+      # owner: true would reserve this sign-off for the owner alone; without it the criterion is
+      # routine and a CLEO decider or a lead outside the lineage may settle it (goal_validate warns).
 invariants:
   - id: I1
     statement: The full test suite SHALL CONTINUE TO pass

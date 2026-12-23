@@ -37,6 +37,7 @@ import { staleDecision } from "../engine/stale-decisions"
 import { cleoFacts, cleoHealth, cleoHealthReport, cleoLinkEvent, CLEO_INIT_COMMAND, CLEO_INSTALL_COMMAND } from "../engine/cleo-link"
 import { bridgeReport, suggestLinkedTasks } from "../engine/cleo-bridge"
 import { cleoRollupReport } from "../engine/cleo-rollup"
+import { HUMAN_DECISION_TIMEOUT_MS, acceptedDecisionAgents, humanDecisionCriterion, humanLineage, verifyHumanDecision, type HumanDecisionProof } from "../engine/human-decision"
 import { admitStart, canonical, commitStart, type StartPorts } from "../engine/start"
 import { OPENCODE_ADAPTER, hasWriteGuard, type HarnessAdapter } from "../engine/harness"
 import { buildPostGoalSummary } from "../summary/build"
@@ -85,10 +86,10 @@ import { blobAt, changedSince, commitObjects, filesBetween, gitDigest, headCommi
 import { AttributionStore, opencodeDataDir, writeStartRecord, type AttributionRecord } from "../engine/attribution-store"
 import { HostGuard } from "./host-guard"
 import { githubProof, proofPrefix, proofTools, type ProofTools, type ReviewLineage } from "./github-proof"
-import { actRefusal, goalLineage, isParentAct, isSensitive, listHostSessions, parentOf, spawnedSessions, standingOf, type ActFacts, type HostSessionList, type Standing } from "../engine/authority"
+import { HOST_LIST_DEADLINE_MS, actRefusal, goalLineage, isParentAct, isSensitive, listHostSessions, parentOf, spawnedSessions, standingOf, type ActFacts, type HostSessionList, type Standing } from "../engine/authority"
 import { delegationDecision, isDelegable, repoPath, reviewedDecision, type CommitFacts } from "../engine/delegation"
 import { LineageStore, lineageAtSight as sightOf, lineageKey, lineageOf, type Lineage } from "../engine/lineage-store"
-import { verifyClaim, type VerifierVerdict } from "../verify/pipeline"
+import { verifyClaim, type HumanDecisionCheck, type VerifierVerdict } from "../verify/pipeline"
 import { compactTranscript, contractVerifierModel, exchangeEmpty, parseFallbackVerdicts, verdictsFromTranscript, verifierCause } from "../verify/verifier-transcript"
 import { demotionReason } from "../verify/evidence"
 import { captureEnvironment, compareEnvironment, environmentLine } from "../verify/environment"
@@ -1859,6 +1860,8 @@ export class GoalApp {
       guarded: hasWriteGuard(this.adapter.identity()),
       // T214: and only an approval this process saw the owner give.
       receipts: (criterion) => this.ownerReceipts.get(this.receiptKey(state))?.get(criterion),
+      // T278: a word routed through CLEO (`ocg approve|reject`) is honoured only after the engine itself re-verifies its decision through its own cleo runner.
+      decision: (check) => this.cleoHumanDecision(state, check),
       lockProvider: () => lockProviderOf(this.store, state),
       shell: (command, cwd, timeout) => runShell(command, cwd, timeout, { OCGOAL_CHECK_CONTEXT: checkContext }),
       // The seam declares whether an independent verifier child can run here. A
@@ -3342,15 +3345,62 @@ export class GoalApp {
 
   // ───────────────────────────── T297: the flag path's internal decision
 
-  /** The internal decider the flag path asks (System One via the cleo CLI); every attempt is journalled on the goal. */
+  /**
+   * The internal decider the flag path asks (System One via the cleo CLI); every attempt is journalled on the goal.
+   * T278: it stamps no identity on its cleo calls, and the records it stores carry none a caller could not choose
+   * (`CLEO_AGENT_ID` is any process's to set), so they are refused as stored decisions for a human criterion until
+   * CLEO can attest the recorder (human-decision.ts). The flag and retire paths still decide with them in-process,
+   * which is unchanged.
+   */
   private internalDecider(slug: string): Decider {
     return deciderChain([systemOneDecider({ runCleo: cleoRun })], (event) => this.store.ledger(slug, event))
   }
 
   /** The host's session list with each spawner (only it names a plain subagent, which never ran a goal); a missing, failed, malformed or
-   *  unsettled (2 s) list is incomplete, so a panel declines rather than trust it. */
+   *  unsettled (2 s) list is incomplete, so a panel declines rather than trust it. The deadline is the one constant, passed by name; a list that
+   *  settles only after it reads as incomplete all the same (authority.ts). */
   private hostSessions(mustInclude: string): Promise<HostSessionList> {
-    return listHostSessions(this.ctx.session, this.root, mustInclude)
+    return listHostSessions(this.ctx.session, this.root, mustInclude, HOST_LIST_DEADLINE_MS)
+  }
+
+  /**
+   * T278: re-verify, through the cleo CLI, the decision a word routed through
+   * CLEO names (`ocg approve|reject`: src/engine/human-decision.ts), for one
+   * criterion of this run. Nobody from the goal's lineage may decide it, as
+   * for a flag (T297): the lineage is what the engine witnessed for the run
+   * and what the record states (src/engine/human-decision.ts humanLineage),
+   * the spawn tree of run records (goalLineage), and, when the host lists its
+   * sessions, every session spawned below any of them. A list the host could
+   * not read whole fails closed, exactly as the flag path's `excludeIncomplete`
+   * does: a plain subagent the worker spawned is in the lineage while no run
+   * record names it, so then no stored decision is proven and only the
+   * owner's own answer counts. Bounded; reads only; nothing is written.
+   *
+   * T278: which recorder agents are accepted is the owner's configuration,
+   * read from this server's environment (OCGOAL_DECIDER_AGENTS), never from
+   * a contract or a run record. With none accepted, no stored decision is
+   * proven here either.
+   */
+  private async cleoHumanDecision(state: RunState, check: HumanDecisionCheck): Promise<HumanDecisionProof> {
+    const lineage = goalLineage(state, this.knownRuns())
+    const listed = await this.hostSessions(state.sessionID)
+    const spawned = spawnedSessions([state.sessionID, ...lineage.workers, ...lineage.descendants, ...lineage.ancestors], listed.sessions)
+    const lineageIncomplete = listed.complete ? undefined : listed.why
+    const witnessed = this.lineage.get(this.lineageProject, state.slug, state.runId)
+    const ids = [...humanLineage(state), ...(witnessed ? humanLineage(witnessed) : []), ...spawned]
+    return verifyHumanDecision(
+      cleoRun,
+      {
+        decisionId: check.decisionId,
+        act: check.act,
+        goal: { slug: state.slug, runId: state.runId },
+        criterion: humanDecisionCriterion(check.criterion),
+        lineage: [...new Set(ids)],
+        ...(lineageIncomplete ? { lineageIncomplete } : {}),
+        acceptedAgents: acceptedDecisionAgents(process.env),
+      },
+      HUMAN_DECISION_TIMEOUT_MS,
+    )
   }
 
   /** goal_flag on a guard-admitted run: a decidable flag goes to the internal decider and the owner is told; otherwise the owner stop, reason journalled. Called inside `serial`. */

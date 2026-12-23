@@ -128,6 +128,13 @@ function parseCheck(raw: unknown, path: string, issues: Issue[]): Check | undefi
     issues.push({ level: "error", path: `${path}.kind`, message: `unknown check kind "${kind}"; use one of ${CHECK_KINDS.join(", ")}` })
     return undefined
   }
+  // T278: `owner` names the owner's personal sign-off of a kind:human check. Only the literal `true` is
+  // taken; any other value (false, a string, a number, null) is refused by field, never silently dropped,
+  // and on any other check kind the key is refused too: nothing would read it.
+  if (raw.owner !== undefined) {
+    if (kind !== "human") issues.push({ level: "error", path: `${path}.owner`, message: `owner is read only on a human check; a ${kind} check has no owner field` })
+    else if (raw.owner !== true) issues.push({ level: "error", path: `${path}.owner`, message: `owner must be the literal true or omitted (got ${JSON.stringify(raw.owner) ?? String(raw.owner)})` })
+  }
   const need = (field: string, value: string) => {
     if (!value) issues.push({ level: "error", path: `${path}.${field}`, message: `${kind} check needs ${field}` })
     return value
@@ -182,7 +189,7 @@ function parseCheck(raw: unknown, path: string, issues: Issue[]): Check | undefi
       return { kind, paths }
     }
     default:
-      return { kind: kind as "verifier" | "human", ask: need("ask", str(raw.ask)) }
+      return { kind: kind as "verifier" | "human", ask: need("ask", str(raw.ask)), ...(kind === "human" && raw.owner === true ? { owner: true as const } : {}) }
   }
 }
 
@@ -204,6 +211,11 @@ function parseCriteria(raw: unknown, path: string, prefix: "C" | "I", issues: Is
     if (prefix === "I" && check && !(HOST_KINDS as readonly string[]).includes(check.kind))
       issues.push({ level: "error", path: `${at}.check.kind`, message: "invariants must be host-checkable (command, file, contains, absent or diff)" })
     if (!check) return []
+    // T278: a human criterion belongs to the owner by name only (owner: true, checked in parseCheck). Without
+    // the field it is routine, and the contract linter says so: a warning, never an error, so the contract
+    // still parses and its lock is unchanged.
+    if (prefix === "C" && check.kind === "human" && check.owner === undefined)
+      issues.push({ level: "warning", path: `${at}.check.owner`, message: "this human criterion is routine: the owner, a CLEO decider or a lead outside the goal's lineage may settle it; owner: true reserves it for the owner" })
     // The precise per-criterion CLEO binding: bare AC, uuid, or pinned AC.
     const provesRaw = strings(item.proves)
     for (const ref of provesRaw) if (!AC_REF.test(ref)) issues.push({ level: "error", path: `${at}.proves`, message: `AC reference must be one of T123#AC2, T123#<uuid> or T123#AC2@<14-digit pin> (got "${ref}")` })

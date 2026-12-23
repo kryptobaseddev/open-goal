@@ -130,19 +130,53 @@ export function delegateMismatch(mod: unknown): Extract<ContractFallback, { reas
 
 /** T299/T297: the autonomy fields core/goal (2026.12.18) does not parse: `decide` and `decide_threshold`. */
 const DECIDE_PATHS = new Set(["autonomy.decide", "autonomy.decide_threshold"])
+/** T278: a human check's `owner` error path, by criterion index (`criteria[3].check.owner`). */
+const OWNER_PATH = /^criteria\[\d+\]\.check\.owner$/
 
-/** Takes `autonomy.decide` and `decide_threshold` (and their errors) from the bundled parse, since core/goal does not parse them yet; nothing else. */
+/**
+ * T278: `issues`, with the ones this result cannot hold because core drops
+ * their field (`carried`: the decide errors, the owner warning) at the places
+ * the bundled parse has them. A result that already holds one keeps its own,
+ * so the bundled parser's own result comes back as the same object. When the
+ * two lists disagree on everything else, the carried ones are appended and
+ * what the serving parser said is never reordered.
+ */
+function carriedIssues(issues: Issue[], bundled: Issue[], carried: (issue: Issue) => boolean): Issue[] {
+  if (!bundled.some(carried)) return issues
+  const key = (issue: Issue) => `${issue.level}\u0000${issue.path}\u0000${issue.message}`
+  const kept = new Map(issues.filter(carried).map((issue) => [key(issue), issue] as const))
+  const own = issues.filter((issue) => !carried(issue))
+  const pick = (issue: Issue): Issue => kept.get(key(issue)) ?? issue
+  let next = 0
+  const merged =
+    own.length === bundled.filter((issue) => !carried(issue)).length
+      ? bundled.map((issue) => (carried(issue) ? pick(issue) : own[next++]!))
+      : [...own, ...bundled.filter(carried).map(pick)]
+  return merged.length === issues.length && merged.every((issue, at) => issue === issues[at]) ? issues : merged
+}
+
+/** Takes `autonomy.decide` and `decide_threshold` (and their errors) from the bundled parse, since core/goal does not parse them yet; nothing else.
+ *  T278: the same for a human check's `owner: true`, which core drops too (an owner-named criterion would read as routine wherever core serves), and for the
+ *  owner warning (`criteria[N].check.owner`), so both providers report the same issues. */
 export function withDecide(result: ParseResult, text: string, options: ParseOptions): ParseResult {
   const parsed = result.contract?.autonomy
-  if (!parsed || (parsed.decide !== undefined && parsed.decide_threshold !== undefined)) return result
+  const missingDecide = !!parsed && (parsed.decide === undefined || parsed.decide_threshold === undefined)
+  // T278: the human checks core left without `owner`; the bundled parse may carry one as `owner: true`.
+  const unnamed = result.contract?.criteria.filter((c) => c.check.kind === "human" && c.check.owner === undefined) ?? []
+  if (!missingDecide && !unnamed.length) return result
   const bundled = bundledParse(text, options)
-  const errors = bundled.issues.filter((i) => DECIDE_PATHS.has(i.path) && i.level === "error")
-  if (errors.length) return { ...result, contract: undefined, issues: [...result.issues, ...errors] }
-  const decide = parsed.decide !== undefined ? undefined : bundled.contract?.autonomy.decide
-  const decideThreshold = parsed.decide_threshold !== undefined ? undefined : bundled.contract?.autonomy.decide_threshold
-  return decide === undefined && decideThreshold === undefined
-    ? result
-    : { ...result, contract: { ...result.contract!, autonomy: { ...parsed, ...(decide !== undefined ? { decide } : {}), ...(decideThreshold !== undefined ? { decide_threshold: decideThreshold } : {}) } } }
+  // Each overlay brings its own issues only: a result that already carries the decide fields is not refused for them (T297).
+  const carried = (issue: Issue) => (missingDecide && DECIDE_PATHS.has(issue.path)) || (unnamed.length > 0 && OWNER_PATH.test(issue.path))
+  const issues = carriedIssues(result.issues, bundled.issues, carried)
+  if (bundled.issues.some((issue) => issue.level === "error" && carried(issue))) return { ...result, contract: undefined, issues }
+  const decide = !missingDecide || parsed!.decide !== undefined ? undefined : bundled.contract?.autonomy.decide
+  const decideThreshold = !missingDecide || parsed!.decide_threshold !== undefined ? undefined : bundled.contract?.autonomy.decide_threshold
+  // Both parses keep the same criteria, so a criterion is matched by id, never by position.
+  const named = new Set(bundled.contract?.criteria.filter((c) => c.check.kind === "human" && c.check.owner === true).map((c) => c.id))
+  const owners = unnamed.filter((c) => named.has(c.id))
+  if (decide === undefined && decideThreshold === undefined && !owners.length) return issues === result.issues ? result : { ...result, issues }
+  const criteria = owners.length ? result.contract!.criteria.map((c) => (owners.includes(c) && c.check.kind === "human" ? { ...c, check: { ...c.check, owner: true as const } } : c)) : result.contract!.criteria
+  return { ...result, issues, contract: { ...result.contract!, criteria, autonomy: { ...parsed!, ...(decide !== undefined ? { decide } : {}), ...(decideThreshold !== undefined ? { decide_threshold: decideThreshold } : {}) } } }
 }
 
 /** T299: core renders no decide line either; the bundled line goes where the bundled renderer puts it (before the contract-file line). */
