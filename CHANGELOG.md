@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A session can withdraw the owner decision it raised (T313, #135).** `goal_review` takes `withdraw: true` with a `decisionId`. The session that raised a pending `goal_manage` or migrate confirmation, or a lead above it (on its host parent chain, or the parent or a lead above the goal it works), withdraws it before the owner answers. The decision becomes `withdrawn` and records who withdrew it. Its form closes and it is never asked again. Its old form, nonce or dialog is refused as withdrawn, and nothing executes. A `decision-withdrawn` ledger line names both sessions and appears in `goal_status` `authorityActs`. The raising session's transcript and the TUI also say who withdrew it. Decisions the engine raised itself (reviews, protected changes, completion) stay with the owner and are refused.
+
 ## 0.14.1 — 2026-12-23
 
 A run can now decide routine questions inside the system: `autonomy.decide` names the classes a run decides itself, the internal decider asks System One (with a council port as fallback), and a routine `goal_flag` is settled there before the owner is asked. CLEO can run the Stop tick in-process through the new `@cleocode/goal/tick` export, and a release refuses a CHANGELOG that cites a PR the tag does not carry. Fixes cover the host guard (process substitution, alternation globs, a per-call check budget), amendment reviews superseded before a new lock is adopted (`/goal revert` included), the owner-review lock, a turn's starting commit set and non-object ledger lines.
