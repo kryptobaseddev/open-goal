@@ -5,7 +5,7 @@
 // nothing on this path reads process.cwd() or process.env past the export's default.
 import type { CleoReader } from "../engine/cleo-rollup"
 import { coreLockProvider, resetContractProvider } from "../contract/provider"
-import { HUMAN_DECISION_TIMEOUT_MS, acceptedDecisionAgents, humanDecisionCriterion, humanLineage, verifyHumanDecision } from "../engine/human-decision"
+import { HUMAN_DECISION_TIMEOUT_MS, humanDecisionRequest, verifyHumanDecision } from "../engine/human-decision"
 import { hasWriteGuard, tickAdapter } from "../engine/harness"
 import { lockProviderOf } from "../engine/locked-contract"
 import { Store } from "../engine/store"
@@ -74,15 +74,12 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
           // the cleo CLI. The tick has no host session list and never reports the lineage incomplete, so the lineage
           // is the run record's own and the accepted-agent check (OCGOAL_DECIDER_AGENTS, from the dispatcher's
           // environment) is the only guard against a subagent the worker spawned whose session no record names.
+          // T335: the tick's children are workers, and each inherited its environment, so a stored decision recorded
+          // under the tick's own CLEO_AGENT_ID or CLEO_SESSION_ID is refused, naming the variable. The engine applies
+          // the same rule to its own environment; the bin does not, since it runs in the caller's shell. The request
+          // is built by humanDecisionRequest from the run record and `env`, the tick's own environment, and nothing else.
           decision: ({ decisionId, act, criterion }) =>
-            verifyHumanDecision(cleoRunner(env.OCGOAL_CLEO_BIN ?? "cleo", HUMAN_DECISION_TIMEOUT_MS, root), {
-              decisionId,
-              act,
-              goal: { slug: state.slug, runId: state.runId },
-              criterion: humanDecisionCriterion(criterion),
-              lineage: humanLineage(state),
-              acceptedAgents: acceptedDecisionAgents(env),
-            }, HUMAN_DECISION_TIMEOUT_MS),
+            verifyHumanDecision(cleoRunner(env.OCGOAL_CLEO_BIN ?? "cleo", HUMAN_DECISION_TIMEOUT_MS, root), humanDecisionRequest(state, env, { decisionId, act, criterion }), HUMAN_DECISION_TIMEOUT_MS),
           env,
         }),
     })

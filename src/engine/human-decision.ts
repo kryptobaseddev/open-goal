@@ -23,6 +23,18 @@
 // cleo call. The engine's own decider records carry no identity and are
 // refused as stored decisions until CLEO can attest the recorder.
 //
+// T335: a worker shell inherits the environment of the process that spawned
+// it, so a cleo call from that shell records under that process's
+// CLEO_AGENT_ID or CLEO_SESSION_ID, which no run record names. The rule is
+// applied by the processes whose children are workers: each refuses a stored
+// decision recorded under its own identity (ownCleoIdentity, read from its
+// own environment and never from a contract or a run record). The engine and
+// the tick do; `ocg approve|reject` does not, because it runs in the
+// caller's shell, whose environment is the caller's own (a lead records a
+// decision and then approves it there), and every receipt it writes is
+// re-verified by the engine under the engine's environment before it is
+// honoured. The owner's own answer (read 1) is never affected.
+//
 // The cleo CLI (2026.12.18) has neither `ask show` nor `memory decision-get`
 // yet: both are the agreed proposal being added on the CLEO side, so their
 // argv and the parsing of their answers live here and nowhere else, and the
@@ -119,6 +131,17 @@ export type HumanDecisionRequest = {
    * missing value is read as empty.
    */
   acceptedAgents: string[]
+  /**
+   * T335: the CLEO identity of the process that verifies, from its own
+   * environment (ownCleoIdentity), never a contract's or a run record's. A
+   * stored decision recorded under its agent or its session is refused:
+   * every shell this process spawned inherited that environment, so the
+   * record may be a worker's. The engine and the tick pass theirs; the bin
+   * passes none, since it runs in the caller's shell. A request that carries
+   * none is read as no identity of its own and bars nothing. The owner's own
+   * answer is never affected.
+   */
+  ownIdentity: { agent?: string; session?: string }
 }
 
 /** The environment variable that names the accepted recorder agents: comma-separated CLEO agent ids. */
@@ -140,10 +163,46 @@ export function acceptedDecisionAgents(env: Record<string, string | undefined>):
   return [...new Set((env[ACCEPTED_DECISION_AGENTS_VAR] ?? "").split(",").map((id) => id.trim()).filter(Boolean))]
 }
 
+/**
+ * T335: the CLEO identity of a process whose children are workers (the
+ * engine's, the tick's), from its own environment: `CLEO_AGENT_ID` and
+ * `CLEO_SESSION_ID`, trimmed. Unset or blank means the key is absent. Every
+ * shell such a process spawned inherited both, so a cleo call from one of
+ * them records under this identity: a stored decision under it may be a
+ * worker's, and no such process may honour its own. The bin, which runs in
+ * the caller's shell, has no identity of its own to pass.
+ */
+export function ownCleoIdentity(env: Record<string, string | undefined>): { agent?: string; session?: string } {
+  const agent = env.CLEO_AGENT_ID?.trim()
+  const session = env.CLEO_SESSION_ID?.trim()
+  return { ...(agent ? { agent } : {}), ...(session ? { session } : {}) }
+}
+
 /** T278: a contract criterion as the decision request states it. A check that is not `kind: human` carries no question, and verifyHumanDecision refuses it. */
 export function humanDecisionCriterion(criterion: Criterion): HumanDecisionRequest["criterion"] {
   const human = isHumanCriterion(criterion)
   return { id: criterion.id, statement: criterion.statement, ask: human ? criterion.check.ask : "", owner: human && criterion.check.owner === true }
+}
+
+/**
+ * T278, T335: the request the tick proves a routed word with. The tick has
+ * no host session list, so its lineage is the run record's own (humanLineage)
+ * and it never reports the lineage incomplete; and its children are workers,
+ * so the accepted agents and its own CLEO identity (ownCleoIdentity) are read
+ * from `env`, the tick's own environment, never from a contract or a run
+ * record. The bin builds its own request and passes no identity: it runs in
+ * the caller's shell.
+ */
+export function humanDecisionRequest(run: RunState, env: Record<string, string | undefined>, check: { decisionId: string; act: HumanAct; criterion: Criterion }): HumanDecisionRequest {
+  return {
+    decisionId: check.decisionId,
+    act: check.act,
+    goal: { slug: run.slug, runId: run.runId },
+    criterion: humanDecisionCriterion(check.criterion),
+    lineage: humanLineage(run),
+    acceptedAgents: acceptedDecisionAgents(env),
+    ownIdentity: ownCleoIdentity(env),
+  }
 }
 
 /** T278: `proven` names who decided and which record says so; otherwise `why`, for the refusal and the verdict line. */
@@ -194,13 +253,23 @@ function ownerAnswerWhy(data: Record<string, unknown>, id: string, question: str
  * refused like any other value: on a stored record that is only the caller's
  * word, and the owner's own answer is read by `ask show`. T278: the recorder
  * must be a named, accepted agent (`accepted`, from the owner's environment),
- * and outside the lineage.
+ * and outside the lineage. T335: a record under `own`, the CLEO identity of
+ * the process verifying (the engine's or the tick's), is refused before the
+ * accepted list is consulted: every shell that process spawned inherited its
+ * environment, so the record may be a worker's. Its session is named first.
  */
-function storedDecisionWhy(data: Record<string, unknown>, id: string, question: string, act: HumanAct, barred: Set<string>, accepted: readonly string[]): string | undefined {
+function storedDecisionWhy(data: Record<string, unknown>, id: string, question: string, act: HumanAct, barred: Set<string>, accepted: readonly string[], own: { agent?: string; session?: string }): string | undefined {
   const agent = typeof data.agent === "string" ? data.agent.trim() : ""
+  const session = typeof data.sessionId === "string" ? data.sessionId.trim() : ""
   if (!accepted.length) return `no recorder agent is accepted, so a stored decision proves nothing (${ACCEPTED_DECISION_AGENTS_VAR} lists none; this one was recorded by ${agent ? `"${agent}"` : "no named agent"})`
   if (data.id !== id) return text(data.id) ? `the record names decision ${data.id}, not ${id}` : "the record names no decision id"
   if (!agent) return `it names no recorder agent, and only a decision recorded by an accepted agent (${accepted.join(", ")}) counts`
+  // T335: recorded under the verifying process's own identity, compared trimmed and exact as the lineage is. Every shell it spawned
+  // inherited that environment, so the record may be a worker's; either match alone refuses.
+  const ownSession = own.session?.trim()
+  if (ownSession && ownSession === session) return `its recorder session "${ownSession}" is the CLEO_SESSION_ID of the process verifying it, which every shell it spawned inherited, so the record may be a worker's`
+  const ownAgent = own.agent?.trim()
+  if (ownAgent && ownAgent === agent) return `its recorder agent "${agent}" is the CLEO_AGENT_ID of the process verifying it, which every shell it spawned inherited, so the record may be a worker's`
   if (!accepted.includes(agent)) return `its recorder agent "${agent}" is not an accepted decider agent (${ACCEPTED_DECISION_AGENTS_VAR} lists: ${accepted.join(", ")})`
   if (data.confirmationState !== "accepted") return `its confirmation state is ${shown(data.confirmationState)}, not accepted`
   if (data.decidedBy === "owner") return 'it says the owner decided it, but on a stored record that is only the caller\'s word: the owner\'s own answer is the only proof of that'
@@ -210,7 +279,6 @@ function storedDecisionWhy(data: Record<string, unknown>, id: string, question: 
   // The answer is what follows the question: it begins and ends with the arrow T298 writes, so "→ no; → yes" is no yes.
   const tail = decision.slice(question.length).trim()
   if (!tail.startsWith(ARROW[act]) || !tail.endsWith(ARROW[act])) return `its decision does not answer "${ARROW[act]}" (${act})`
-  const session = typeof data.sessionId === "string" ? data.sessionId.trim() : ""
   if (!session) return "it names no recorder session"
   if (barred.has(session)) return `its recorder session ${session} is in the goal's lineage`
   if (barred.has(agent)) return `its recorder agent ${agent} is in the goal's lineage`
@@ -273,7 +341,8 @@ export async function verifyOwnerAnswer(runCleo: CleoRun, request: OwnerAnswerRe
  *   1. `cleo ask show <id> --json`: the owner's own answer (verifyOwnerAnswer):
  *      this decision, this exact question, answered by `owner` through
  *      `ask-tool` or `mbx-owner` (with a source), choosing the act's option.
- *      It settles any criterion, an owner-named one included.
+ *      It settles any criterion, an owner-named one included, whatever
+ *      `ownIdentity` holds.
  *   2. `cleo memory decision-get <id> --json`: a stored decision (T298). It
  *      must be this decision, `accepted`, decided by an `agent` or a
  *      `council`, its text this question followed by `→ yes` / `→ no` for the
@@ -281,6 +350,13 @@ export async function verifyOwnerAnswer(runCleo: CleoRun, request: OwnerAnswerRe
  *      (`acceptedAgents`) from a session outside `lineage`, for a criterion
  *      the contract did not name the owner for. With no accepted agent, or
  *      while `lineageIncomplete` is set, no stored decision is proven.
+ *      T335: a record under the verifier's own CLEO identity (`ownIdentity`,
+ *      the engine's or the tick's CLEO_AGENT_ID or CLEO_SESSION_ID) is refused
+ *      before the accepted list is consulted, naming the variable: every
+ *      shell that process spawned inherited its environment, so the record
+ *      may be a worker's. A request that carries no identity bars nothing,
+ *      and the engine and the tick are the ones that pass theirs; the bin
+ *      runs in the caller's shell and passes none.
  *
  * Anything else, a missing field, a malformed envelope, a non-zero exit or a
  * timeout is "not proven" with the reason. Nothing is accepted on partial
@@ -297,6 +373,8 @@ export async function verifyHumanDecision(runCleo: CleoRun, request: HumanDecisi
   const barred = new Set(request.lineage.filter((id) => typeof id === "string" && id.trim()).map((id) => id.trim()))
   // A missing list of accepted agents is read as empty: nothing is accepted.
   const accepted = Array.isArray(request.acceptedAgents) ? request.acceptedAgents.filter((id) => typeof id === "string" && id.trim()).map((id) => id.trim()) : []
+  // T335: the verifier's own CLEO identity. A request that carries none (the bin's) has no identity of its own to bar.
+  const own = request.ownIdentity ?? {}
   const question = humanQuestion(request.goal, { id: request.criterion.id, check: { ask: request.criterion.ask } })
 
   // 1. The owner's answer.
@@ -310,7 +388,7 @@ export async function verifyHumanDecision(runCleo: CleoRun, request: HumanDecisi
   if (request.lineageIncomplete) return refuse(`${lead}the host's session list is incomplete (${request.lineageIncomplete}), so a recorder cannot be shown to be outside the goal's lineage`)
   const stored = await read(runCleo, ["memory", "decision-get", decisionId, "--json"], timeoutMs)
   if ("failed" in stored) return refuse(lead + stored.failed)
-  const notDecider = storedDecisionWhy(stored.data, decisionId, question, request.act, barred, accepted)
+  const notDecider = storedDecisionWhy(stored.data, decisionId, question, request.act, barred, accepted, own)
   if (notDecider) return refuse(`${lead}cleo memory decision-get ${decisionId}: ${notDecider}`)
   return { proven: true, decider: "decider", recorder: `${String(stored.data.decidedBy)} ${String(stored.data.sessionId).trim()} (${String(stored.data.agent).trim()})` }
 }

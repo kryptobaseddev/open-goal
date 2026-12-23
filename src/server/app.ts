@@ -37,7 +37,7 @@ import { staleDecision } from "../engine/stale-decisions"
 import { cleoFacts, cleoHealth, cleoHealthReport, cleoLinkEvent, CLEO_INIT_COMMAND, CLEO_INSTALL_COMMAND } from "../engine/cleo-link"
 import { bridgeReport, suggestLinkedTasks } from "../engine/cleo-bridge"
 import { cleoRollupReport } from "../engine/cleo-rollup"
-import { HUMAN_DECISION_TIMEOUT_MS, acceptedDecisionAgents, humanDecisionCriterion, humanLineage, verifyHumanDecision, type HumanDecisionProof } from "../engine/human-decision"
+import { HUMAN_DECISION_TIMEOUT_MS, acceptedDecisionAgents, humanDecisionCriterion, humanLineage, ownCleoIdentity, verifyHumanDecision, type HumanDecisionProof } from "../engine/human-decision"
 import { admitStart, canonical, commitStart, type StartPorts } from "../engine/start"
 import { OPENCODE_ADAPTER, hasWriteGuard, type HarnessAdapter } from "../engine/harness"
 import { buildPostGoalSummary } from "../summary/build"
@@ -3459,6 +3459,14 @@ export class GoalApp {
    * read from this server's environment (OCGOAL_DECIDER_AGENTS), never from
    * a contract or a run record. With none accepted, no stored decision is
    * proven here either.
+   *
+   * T335: this server's children are the workers, and each inherited its
+   * environment, so a cleo call from a worker's shell records under the
+   * server's own CLEO_AGENT_ID or CLEO_SESSION_ID, which no run record names.
+   * A stored decision recorded under either is refused here, naming the
+   * variable (ownCleoIdentity, read from this process's environment); the
+   * tick applies the same rule to its own. The owner's own answer is never
+   * affected.
    */
   private async cleoHumanDecision(state: RunState, check: HumanDecisionCheck): Promise<HumanDecisionProof> {
     const lineage = goalLineage(state, this.knownRuns())
@@ -3477,6 +3485,7 @@ export class GoalApp {
         lineage: [...new Set(ids)],
         ...(lineageIncomplete ? { lineageIncomplete } : {}),
         acceptedAgents: acceptedDecisionAgents(process.env),
+        ownIdentity: ownCleoIdentity(process.env),
       },
       HUMAN_DECISION_TIMEOUT_MS,
     )
