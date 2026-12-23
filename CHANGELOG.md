@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A release tag must contain main, not only be on it (T303, #134).** `scripts/check-release-ancestry.ts` now also refuses a tag whose commit does not contain `origin/main`, naming the newest main commit the tag lacks and how many, so a release cut before a merged fix cannot publish (v0.14.0 was tagged from a main older than #114). `release.yml` runs it against the tag before npm publish, and the AGENTS.md release loop runs both release checks before the tag is pushed.
+
 ## 0.14.1 — 2026-12-23
 
 A run can now decide routine questions inside the system: `autonomy.decide` names the classes a run decides itself, the internal decider asks System One (with a council port as fallback), and a routine `goal_flag` is settled there before the owner is asked. CLEO can run the Stop tick in-process through the new `@cleocode/goal/tick` export, and a release refuses a CHANGELOG that cites a PR the tag does not carry. Fixes cover the host guard (process substitution, alternation globs, a per-call check budget), amendment reviews superseded before a new lock is adopted (`/goal revert` included), the owner-review lock, a turn's starting commit set and non-object ledger lines.
