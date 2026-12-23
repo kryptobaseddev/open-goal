@@ -516,6 +516,9 @@ class OpenDecisions {
     this.inFlight.set(sessionID, { token, events: [] });
     return token;
   }
+  current(sessionID) {
+    return this.inFlight.get(sessionID)?.token;
+  }
   reset(sessionID, decisionIds, token) {
     const pending = this.inFlight.get(sessionID);
     if (pending?.token !== token)
@@ -729,8 +732,9 @@ var tui_default = {
     const fetchedAt = new Map;
     const openDecisions = new OpenDecisions;
     let resyncDecisions = () => {};
-    const fetchView = async (sessionID, resync) => {
+    const fetchView = async (sessionID) => {
       fetchedAt.set(sessionID, Date.now());
+      const resync = openDecisions.current(sessionID);
       try {
         const location = locationOf(sessionID);
         const result = await rpc.snapshot({
@@ -743,10 +747,7 @@ var tui_default = {
           setLaunches(sessionID, reconcile(result.launches));
         if (resync !== undefined)
           resyncDecisions(sessionID, Array.isArray(result?.decisions) ? result.decisions.filter((id) => typeof id === "string") : [], resync);
-      } catch {
-        if (resync !== undefined)
-          resyncDecisions(sessionID, [], resync);
-      }
+      } catch {}
     };
     const ensure = (sessionID) => {
       if (requested.has(sessionID))
@@ -864,8 +865,10 @@ var tui_default = {
         for (const id of [...pendingSummaries.keys()])
           if (!requested.has(id))
             flushSummary(id);
-        for (const id of requested)
-          fetchView(id, openDecisions.begin(id));
+        for (const id of requested) {
+          openDecisions.begin(id);
+          fetchView(id);
+        }
         if (goalsRequested)
           ensureGoals(true);
       }

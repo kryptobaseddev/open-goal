@@ -92,12 +92,14 @@ export default {
     const STALE_MS = 4000
     const fetchedAt = new Map<string, number>()
     // T317: after a reconnect the open decisions are taken from the server's snapshot (set below).
-    // T318: openDecisions replays the events that arrived while that snapshot was in flight; only the
-    // reply to the reconnect's own request (its token) ends the resync, and every reply to it does.
+    // T318: openDecisions replays the events that arrived while that snapshot was in flight. Only a
+    // snapshot requested after the reconnect (it takes the resync's token when it starts) ends the resync;
+    // a failed one leaves it open for the next refresh, so the session stays held meanwhile.
     const openDecisions = new OpenDecisions()
     let resyncDecisions: (sessionID: string, decisionIds: string[], token: number) => void = () => {}
-    const fetchView = async (sessionID: string, resync?: number) => {
+    const fetchView = async (sessionID: string) => {
       fetchedAt.set(sessionID, Date.now())
+      const resync = openDecisions.current(sessionID)
       try {
         const location = locationOf(sessionID)
         const result = await rpc.snapshot({ sessionID }, location ? { location } : undefined)
@@ -106,8 +108,7 @@ export default {
         // A server without the decisions field: hold only what arrived since the reconnect.
         if (resync !== undefined) resyncDecisions(sessionID, Array.isArray(result?.decisions) ? result.decisions.filter((id: unknown) => typeof id === "string") : [], resync)
       } catch {
-        // the server plugin may not be loaded for this location; show nothing
-        if (resync !== undefined) resyncDecisions(sessionID, [], resync)
+        // the server plugin may not be loaded for this location; show nothing (a resync stays open for the ticker)
       }
     }
     const ensure = (sessionID: string) => {
@@ -186,7 +187,7 @@ export default {
         // hold nothing seen before it, and take the open decisions from the snapshot.
         openDecisions.clear()
         for (const id of [...pendingSummaries.keys()]) if (!requested.has(id)) flushSummary(id)
-        for (const id of requested) void fetchView(id, openDecisions.begin(id))
+        for (const id of requested) { openDecisions.begin(id); void fetchView(id) }
         if (goalsRequested) void ensureGoals(true)
       }
     })

@@ -24,6 +24,8 @@ export class OpenDecisions {
     this.inFlight.set(sessionID, { token, events: [] })
     return token
   }
+  /** The token of the session's resync in flight, if any: a snapshot requested now may complete it. */
+  current(sessionID: string): number | undefined { return this.inFlight.get(sessionID)?.token }
   /** The server's own list of the session's open decisions, then every event that arrived while
    *  it was in flight; true when none is open. A reply to a request that is not the current one
    *  (an older refresh, a superseded reconnect) changes nothing and returns false. */

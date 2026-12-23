@@ -78,7 +78,7 @@ test("a decision raised while the snapshot is in flight keeps the session held a
   } finally { ui.stop() }
 })
 
-test("a snapshot without a decisions field, or one that fails, still ends the resync", async () => {
+test("a snapshot without a decisions field ends the resync; a failed one keeps the session held until the next refresh completes it", async () => {
   const ui = await setup()
   try {
     await ui.reply(0, { view: null })
@@ -89,7 +89,14 @@ test("a snapshot without a decisions field, or one that fails, still ends the re
     await ui.reconnect()
     ui.summary(); await ui.settle()
     expect(ui.dialogs).toEqual(["alert"])
-    await ui.fail(2)
+    await ui.fail(2) // right after a server crash, say
+    expect(ui.dialogs).toEqual(["alert"]) // still resyncing: the summary stays queued
+    const deadline = Date.now() + 15000
+    while (ui.replies.length < 4 && Date.now() < deadline) await Bun.sleep(100) // the periodic refresh (about 4 to 8 s)
+    expect(ui.replies).toHaveLength(4)
+    await ui.reply(3, { view: null, decisions: ["review"] }) // a review is open: still held
+    expect(ui.dialogs).toEqual(["alert"])
+    ui.resolve("review"); await ui.settle()
     expect(ui.dialogs).toEqual(["alert", "alert"])
   } finally { ui.stop() }
 })
