@@ -79,6 +79,34 @@ export function goalLineage(target: RunLink, runs: readonly RunLink[]): Lineage 
   return { slug: target.slug, workers, descendants, ancestors, ...(parent ? { parent } : {}) }
 }
 
+/** T297: a session as the host lists it, with the session that spawned it. */
+export type SessionLink = { id: string; parentID?: string | null }
+
+/**
+ * T297 (AC2): every session spawned below `roots` — a session whose parentID
+ * chain reaches any of them, however deep — plus the roots themselves. The
+ * lineage above is read from run records, and a plain subagent never ran a
+ * goal: no record names it, so it is not in `goalLineage` and its vote on the
+ * goal's deciding panel was accepted. The host's session list is the source
+ * (`sessions`); a parent cycle in that list is followed no further. Pure.
+ */
+export function spawnedSessions(roots: Iterable<string>, sessions: readonly SessionLink[]): string[] {
+  const children = new Map<string, string[]>()
+  for (const s of sessions) {
+    if (!s?.id || !s.parentID) continue
+    children.set(s.parentID, [...(children.get(s.parentID) ?? []), s.id])
+  }
+  const barred = new Set<string>()
+  const queue = [...roots].filter(Boolean)
+  while (queue.length) {
+    const id = queue.shift()!
+    if (barred.has(id)) continue
+    barred.add(id)
+    queue.push(...(children.get(id) ?? []))
+  }
+  return [...barred]
+}
+
 export type Standing = "worker" | "descendant" | "parent" | "ancestor" | "outside"
 
 /** Where the acting session stands. `chain` is the actor followed by its

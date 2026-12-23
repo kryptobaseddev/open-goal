@@ -3,6 +3,8 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFile
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
+import { councilDecider } from "../../src/engine/decider"
+import type { CleoRun } from "../../src/engine/cleo-bridge"
 import { FLAG_QUESTIONS } from "../../src/engine/flag-decision"
 import { initialRun } from "../../src/engine/state"
 import { GoalRpc } from "../../src/rpc"
@@ -91,6 +93,27 @@ function toolTexts(host: Host): string[] {
 /** Every cleo call the fixture logged, as its argv. */
 async function cleoCalls(host: Host): Promise<string[]> {
   return (await host.readProject(".bin/cleo-calls.jsonl").catch(() => "")).trim().split("\n").filter(Boolean)
+}
+
+/** A session the harness parents to `parentID`: what a subagent the worker spawned looks like to the host. */
+async function childSession(host: Host, parentID: string): Promise<string> {
+  const session: any = await host.client.session.create({ location: host.location, parentID, agent: "build", model: { providerID: "fixture", id: "test" } } as any)
+  return session.id as string
+}
+
+/** A panel's verdict with `voter` first, then two voters from outside the goal. */
+const panelVotes = (voter: string) => ({
+  votes: [voter, "outsider", "executor"].map((v) => ({ voter: v, answer: true, confidence: 0.9, rationale: `${v} read the tag history`, evidence: ["git tag --list v0.13.*"] })),
+})
+
+/** A cleo that records every call and stores a decision: shows whether a council verdict was honoured. */
+function recordingCleo() {
+  const calls: string[][] = []
+  const runCleo: CleoRun = async (argv) => {
+    calls.push(argv)
+    return { stdout: JSON.stringify({ success: true, data: { id: "D1" } }), exit: 0 }
+  }
+  return { calls, runCleo }
 }
 
 /** The transcript rows the session carries — what the agent's next turn renders. */
@@ -367,6 +390,75 @@ describe("the flag path's internal decision (T297)", () => {
       expect(await transcriptHas(host, sessionID, `◎ goal ${ended.reason} The run is moot for C2: it cannot be met, and the outcome is superseded or no longer wanted.`)).toBe(true)
       expect((await cleoCalls(host)).filter((c) => c.startsWith("decide ask"))).toHaveLength(3)
       w.off()
+    } finally {
+      await host.stop()
+    }
+  }, 150000)
+
+  // Review round 2 on AC2: the engine decides at most what autonomy.decide lists.
+  test("AC2: a contract that decides flags and not retires: the decider's moot finding retires nothing. The run goes to the owner, exactly as a fallback does, with the reason journalled", async () => {
+    const host = await flagHost(flagWorker(), { CLEO_FIXTURE_Q2: "no 0.9", CLEO_FIXTURE_Q3: "yes 0.85" }, FLAG_GOAL("autonomy: {decide: [flag]}"))
+    try {
+      const w = await wire(host)
+      const sessionID = await newSession(host)
+      await host.client.session.command({ sessionID, name: "goal", text: "start demo" } as any)
+      const stopped = await waitStatus(host, ["needs_review", "aborted"], 60000)
+      expect(stopped.status).toBe("needs_review") // a contract without retire must not end the run, however moot the decider found it
+      await waitLedger(host, "demo", (all) => all.some((e) => e.type === "flag-fallback"))
+      await Bun.sleep(3000) // a retirement, if one were applied, would land here with its summary
+      const again = await ledger(host, "demo")
+      const line = fallback(again)[0]
+
+      expect(stopped.reason).toBe(`C2 flagged contradictory: ${REASON.slice(0, 160)}`) // today's stop, word for word
+      expect(JSON.parse(await host.readProject(`${STORE}/run.json`)).status).toBe("needs_review")
+      expect(again.some((e) => ["aborted", "retire-decided", "summary"].includes(e.type))).toBe(false)
+      expect(w.summaries).toEqual([])
+      // the decider was asked all three questions and found the run moot
+      expect(internal(again).map((e) => [e.answer, e.confidence, e.question === FLAG_QUESTIONS.routine ? "routine" : e.question === FLAG_QUESTIONS.holds ? "holds" : "moot"])).toEqual([[true, 0.9, "routine"], [false, 0.9, "holds"], [true, 0.85, "moot"]])
+      // and the ledger says why that finding was not applied
+      expect(fallback(again)).toHaveLength(1)
+      expect(line).toMatchObject({ criterion: "C2", kind: "contradictory", flag: REASON, stage: "moot", decider: "system-one", answer: "yes", reason: "retire-not-decided", answers: { routine: "yes", holds: "no", moot: "yes" } })
+      expect(line.decisionId).toMatch(/^D\d+$/)
+      expect(line.detail).toBe(`the decider found the run moot for C2 (decision ${line.decisionId}, confidence 0.85) but this contract does not decide retires inside the system`)
+      // today's owner decision appears, as for any flag the system did not decide: the review notice, not a form
+      expect(w.notices.map((n) => String(n.text)).some((t) => t.startsWith(`Goal needs review: ${stopped.reason}.`))).toBe(true)
+      expect(w.notices.some((n) => /retired inside the system/i.test(String(n.text)))).toBe(false)
+      expect(w.decisions).toEqual([])
+      expect(await transcriptHas(host, sessionID, `◎ C2 flag not decided inside the system (retire-not-decided ${line.decisionId}: the decider found the run moot for C2`)).toBe(true)
+      expect((await cleoCalls(host)).filter((c) => c.startsWith("decide ask"))).toHaveLength(3)
+      w.off()
+    } finally {
+      await host.stop()
+    }
+  }, 150000)
+
+  // Review round 2 on AC2: a plain subagent the worker spawned never ran a goal, so no run record names it.
+  test("AC2: the request's exclude holds every session the worker spawned, and a council vote from one of them is refused", async () => {
+    const host = await flagHost(flagWorker(), { CLEO_FIXTURE_Q1: "no 0.95" })
+    try {
+      const worker = await newSession(host)
+      // the harness parents sessions: a subagent the worker spawned, one that subagent spawned in turn, and a stranger's child
+      const sub = await childSession(host, worker)
+      const deep = await childSession(host, sub)
+      const stranger = await newSession(host)
+      const strangerChild = await childSession(host, stranger)
+      await host.client.session.command({ sessionID: worker, name: "goal", text: "start demo" } as any)
+      await waitStatus(host, ["needs_review"], 60000)
+      const events = await waitLedger(host, "demo", (all) => all.some((e) => e.type === "flag-fallback"))
+      // the list the request carried is journaled with the decision
+      const excluded: string[] = fallback(events)[0].excluded
+
+      expect(Array.isArray(excluded)).toBe(true)
+      expect(excluded).toEqual(expect.arrayContaining([worker, sub, deep]))
+      expect(excluded).not.toContain(stranger)
+      expect(excluded).not.toContain(strangerChild)
+      expect(new Set(excluded).size).toBe(excluded.length)
+      // so a panel vote from the subagent, or from what it spawned, buys nothing: the council adapter refuses it and records nothing
+      const { runCleo, calls } = recordingCleo()
+      const ask = (voter: string) => councilDecider({ panel: { convene: async () => panelVotes(voter) }, runCleo }).decide({ question: FLAG_QUESTIONS.routine, state: "s", threshold: 0.75, author: worker, exclude: excluded, goal: { slug: "demo", runId: "run-1" } })
+      expect(await ask(sub)).toMatchObject({ decided: false, decider: "council", reason: "invalid-verdict", detail: expect.stringContaining(`${sub} is the question's author or in its lineage and cannot sit on its panel`) })
+      expect(await ask(deep)).toMatchObject({ decided: false, decider: "council", reason: "invalid-verdict" })
+      expect(calls).toEqual([])
     } finally {
       await host.stop()
     }

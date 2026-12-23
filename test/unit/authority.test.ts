@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { actRefusal, goalLineage, isParentAct, parentOf, standingOf, workerSessions, type Standing } from "../../src/engine/authority"
+import { actRefusal, goalLineage, isParentAct, parentOf, spawnedSessions, standingOf, workerSessions, type Standing } from "../../src/engine/authority"
 import type { RunState } from "../../src/engine/state"
 
 // T207 — separation of duties. Each owner rule is pinned here; the wiring on a
@@ -128,5 +128,51 @@ describe("rule 5: a worker-spawned child cannot be used to bless the worker's ow
     expect(actRefusal({ action: "approve", standing: s, slug: "g3", criterionKind: "human" })).toBeUndefined()
     expect(actRefusal({ action: "approve", standing: s, slug: "g3", criterionKind: "file" })).toBeTruthy()
     expect(actRefusal({ action: "bless", standing: s, slug: "g3", protectedChange: true })).toBeTruthy()
+  })
+})
+
+// T297 review round 2 — a plain subagent the worker spawned never ran a goal, so no run record names it and the
+// lineage above cannot see it. The host's session list can: every session whose parentID chain reaches the lineage.
+describe("T297: every session spawned below the lineage is found from the host's session list", () => {
+  const SESSIONS = [
+    { id: "W2" },
+    { id: "L" },
+    { id: "W1", parentID: "L" },
+    { id: "sub-a", parentID: "W2" }, // a subagent of the worker that never ran a goal
+    { id: "sub-a-1", parentID: "sub-a" },
+    { id: "sub-a-1-x", parentID: "sub-a-1" }, // three levels below the worker
+    { id: "sub-b", parentID: "W2" },
+    { id: "verifier", parentID: "sub-b" },
+    { id: "STRANGER" },
+    { id: "stranger-child", parentID: "STRANGER" },
+    { id: "cycle-1", parentID: "cycle-2" },
+    { id: "cycle-2", parentID: "cycle-1" },
+    { id: "cycle-child", parentID: "cycle-1" },
+    { id: "", parentID: "W2" },
+    { id: "null-parent", parentID: null },
+  ]
+  const sorted = (ids: string[]) => [...ids].sort()
+  const BELOW_W2 = ["W2", "sub-a", "sub-a-1", "sub-a-1-x", "sub-b", "verifier"]
+
+  test("the worker, its subagents and everything they spawned, however deep", () => {
+    expect(sorted(spawnedSessions(["W2"], SESSIONS))).toEqual(BELOW_W2)
+    expect(sorted(spawnedSessions(["W2", "L", "W1"], SESSIONS))).toEqual(["L", "W1", ...BELOW_W2].sort())
+    expect(sorted(spawnedSessions(["L"], SESSIONS))).toEqual(["L", "W1"]) // down from an ancestor too
+  })
+
+  test("a session outside the lineage's spawn tree stays out, even as a child of a stranger", () => {
+    const barred = spawnedSessions(["W2"], SESSIONS)
+    expect(barred).not.toContain("STRANGER")
+    expect(barred).not.toContain("stranger-child")
+    expect(barred).not.toContain("cycle-1")
+  })
+
+  test("no roots, a blank root, an empty list, an unknown root, a parent cycle, and a root already inside the tree", () => {
+    expect(spawnedSessions([], SESSIONS)).toEqual([])
+    expect(spawnedSessions([""], SESSIONS)).toEqual([])
+    expect(spawnedSessions(["W2"], [])).toEqual(["W2"])
+    expect(spawnedSessions(["nobody"], SESSIONS)).toEqual(["nobody"])
+    expect(sorted(spawnedSessions(["cycle-1"], SESSIONS))).toEqual(["cycle-1", "cycle-2", "cycle-child"])
+    expect(sorted(spawnedSessions(["W2", "sub-a"], SESSIONS))).toEqual(BELOW_W2)
   })
 })

@@ -12,7 +12,7 @@
 // write. No Bun, no OpenCode; node:fs only reads the run's own host receipts.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
-import type { Contract, Criterion } from "../contract/types"
+import type { Autonomy, Contract, Criterion } from "../contract/types"
 import type { Decider, DeciderName, DeciderOutcome, DeciderRequest, UndecidedReason } from "./decider"
 import type { RunState } from "./state"
 import type { LedgerInput } from "./store"
@@ -203,9 +203,10 @@ export type FlagDecision =
       /** The question the decision stopped at. */
       stage: FlagStage
       decider: DeciderName
-      answer: "no" | "undecided"
-      /** The decider's own reason: "answered-no", or why it declined. */
-      reason: UndecidedReason | "answered-no"
+      /** The decider's answer there; "yes" only when the contract overruled it (a retirement it does not decide). */
+      answer: "yes" | "no" | "undecided"
+      /** The decider's own reason: "answered-no", why it declined, or "retire-not-decided" when the contract kept the run from being retired. */
+      reason: UndecidedReason | "answered-no" | "retire-not-decided"
       detail: string
       decisionId?: string
     }
@@ -258,6 +259,30 @@ export async function decideFlag(decider: Decider, criterion: string, request: (
   return aye(moot) ? decided("retired", moot) : fallback("moot", moot)
 }
 
+/**
+ * T297 (AC2): what the engine may apply of the decider's outcome under this
+ * contract. The engine decides at most what `autonomy.decide` lists
+ * (src/contract/types.ts), so a retirement — the run ended — needs `retire`
+ * there. Without it the moot finding goes to the owner exactly as any fallback
+ * does, and the fallback line says why it was not applied. Every other outcome
+ * passes through: a flag needs `flag`, which `decidableFlag` already asked.
+ * Pure; applied by the caller before any outcome touches the run.
+ */
+export function gateFlagDecision(decision: FlagDecision, autonomy: Pick<Autonomy, "decide">): FlagDecision {
+  if (decision.kind !== "retired" || autonomy.decide?.includes("retire")) return decision
+  return {
+    kind: "fallback",
+    criterion: decision.criterion,
+    stage: "moot",
+    answers: decision.answers,
+    decider: decision.decider,
+    answer: "yes",
+    reason: "retire-not-decided",
+    detail: `the decider found the run moot for ${decision.criterion} (decision ${decision.decisionId}, confidence ${decision.confidence}) but this contract does not decide retires inside the system`,
+    decisionId: decision.decisionId,
+  }
+}
+
 /** What run.json and the status show for a criterion the decider passed. */
 export const decidedDetail = (d: { decider: DeciderName; decisionId: string; confidence: number }) =>
   `decided internally by ${d.decider}, decision ${d.decisionId}, confidence ${d.confidence}`
@@ -268,8 +293,19 @@ export const deciderFinding = (rationale: string) => rationale.split(/ Raised by
 /** The run's reason when it is retired: the decision id and the decider's finding, ending in exactly one period. */
 export const retireReason = (d: { decisionId: string; rationale: string }) => `retired by internal decision ${d.decisionId}: ${deciderFinding(d.rationale).replace(/[.\s]+$/, "")}.`
 
-/** What every flag event of this decision names: the run and the worker's flag. */
-export type FlagEventFacts = { runId: string; lock: string; turn: number; kind: string; reason: string }
+/** What every flag event of this decision names: the run, the worker's flag, and who was barred from deciding it. */
+export type FlagEventFacts = {
+  runId: string
+  lock: string
+  turn: number
+  kind: string
+  reason: string
+  /** T297 (AC2): the request's `exclude` — the goal's lineage and every session spawned below it — journalled as `excluded`, so who may not decide is on the record with the decision. */
+  exclude?: string[]
+}
+
+/** The excluded sessions of a decision, when the caller named them. */
+const excluded = (facts: FlagEventFacts): { excluded?: string[] } => (facts.exclude ? { excluded: facts.exclude } : {})
 
 /** The line that proves a criterion was passed by the internal decider: verification honours the pass only with it. */
 export function criterionDecidedEvent(d: Extract<FlagDecision, { kind: "passed" }>, facts: FlagEventFacts, threshold: number): LedgerInput {
@@ -288,6 +324,7 @@ export function criterionDecidedEvent(d: Extract<FlagDecision, { kind: "passed" 
     threshold,
     rationale: d.rationale,
     answers: d.answers,
+    ...excluded(facts),
   }
 }
 
@@ -308,6 +345,7 @@ export function retireDecidedEvent(d: Extract<FlagDecision, { kind: "retired" }>
     rationale: d.rationale,
     answers: d.answers,
     reason: retireReason(d),
+    ...excluded(facts),
   }
 }
 
@@ -328,6 +366,7 @@ export function flagFallbackEvent(d: Extract<FlagDecision, { kind: "fallback" }>
     detail: d.detail,
     answers: d.answers,
     ...(d.decisionId ? { decisionId: d.decisionId } : {}),
+    ...excluded(facts),
   }
 }
 

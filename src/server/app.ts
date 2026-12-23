@@ -54,7 +54,7 @@ import { applyOwnerAction, ownerActionGuard, type OwnerActionHost } from "../eng
 import { onEnqueued, onFailed, onInterrupted, onTurnEnd, type LoopHost, type SessionFacts } from "../engine/turn-application"
 import { flagCriterion, recordClaim, recordProgress, reportBlocker, scheduleWait, type WorkerToolHost } from "../engine/worker-tools"
 import { deciderChain, systemOneDecider, type Decider } from "../engine/decider"
-import { criterionDecidedEvent, decidableFlag, decidedDetail, deciderFinding, decideFlag, flagFallbackEvent, flagStateText, readHostReceipts, retireDecidedEvent, retireReason } from "../engine/flag-decision"
+import { criterionDecidedEvent, decidableFlag, decidedDetail, deciderFinding, decideFlag, flagFallbackEvent, flagStateText, gateFlagDecision, readHostReceipts, retireDecidedEvent, retireReason } from "../engine/flag-decision"
 
 /** Decisions whose native form has already been presented in THIS process.
  *  Kept at module scope so a re-run of `setup` (which creates a new GoalApp)
@@ -88,7 +88,7 @@ import { blobAt, changedSince, commitObjects, filesBetween, gitDigest, headCommi
 import { AttributionStore, opencodeDataDir, writeStartRecord, type AttributionRecord } from "../engine/attribution-store"
 import { HostGuard } from "./host-guard"
 import { githubProof, proofPrefix, proofTools, type ProofTools, type ReviewLineage } from "./github-proof"
-import { actRefusal, goalLineage, isParentAct, isSensitive, parentOf, standingOf, type ActFacts, type Standing } from "../engine/authority"
+import { actRefusal, goalLineage, isParentAct, isSensitive, parentOf, spawnedSessions, standingOf, type ActFacts, type SessionLink, type Standing } from "../engine/authority"
 import { delegationDecision, isDelegable, repoPath, reviewedDecision, type CommitFacts } from "../engine/delegation"
 import { LineageStore, lineageAtSight as sightOf, lineageKey, lineageOf, type Lineage } from "../engine/lineage-store"
 import { verifyClaim, type VerifierVerdict } from "../verify/pipeline"
@@ -3487,20 +3487,68 @@ export class GoalApp {
   }
 
   /**
+   * T297 (AC2): the sessions the host lists, each with the session that
+   * spawned it, paged to the end. A plain subagent the worker spawned never
+   * ran a goal, so no run record names it; only the host's list does. The
+   * directory filter is trusted only when it answers with `mustInclude` (the
+   * worker's own session): a directory spelled differently from the one the
+   * host files the worker under would silently hide its subagents. A host
+   * whose session surface has no `list` (the 2.0.22 typed API has none), or a
+   * failed call, lists none: the exclude then holds the lineage alone.
+   */
+  private async hostSessions(mustInclude: string): Promise<SessionLink[]> {
+    const session = this.ctx.session as any
+    if (typeof session?.list !== "function") return []
+    const read = async (query: Record<string, unknown>) => {
+      const out: SessionLink[] = []
+      const seen = new Set<string>()
+      let cursor: string | undefined
+      // 50 pages of 100: the last page of a listing comes back empty, and a page that adds nothing ends it.
+      for (let page = 0; page < 50; page++) {
+        const result: any = await session.list({ limit: 100, ...query, ...(cursor ? { cursor } : {}) })
+        const items: any[] = Array.isArray(result) ? result : Array.isArray(result?.data) ? result.data : []
+        let fresh = 0
+        for (const item of items) {
+          const id = typeof item?.id === "string" ? item.id : ""
+          if (!id || seen.has(id)) continue
+          seen.add(id)
+          fresh++
+          out.push({ id, ...(typeof item.parentID === "string" && item.parentID ? { parentID: item.parentID } : {}) })
+        }
+        const next = result?.cursor?.next
+        if (!fresh || typeof next !== "string" || !next) break
+        cursor = next
+      }
+      return out
+    }
+    try {
+      const here = await read({ directory: this.root })
+      return here.some((s) => s.id === mustInclude) ? here : await read({})
+    } catch {
+      return []
+    }
+  }
+
+  /**
    * T297: goal_flag, on a run the guard let flag. A flag the contract lets the
    * run decide goes to the internal decider first; src/engine/flag-decision.ts
-   * says which, asks and maps the outcome. A pass or a retirement is applied
-   * here and the owner is TOLD (a notice and a transcript line), never asked.
-   * Everything else is today's stop for the owner (flagCriterion), with the
-   * decider's reason journalled. Called inside `serial`.
+   * says which, asks, gates and maps the outcome. A pass, or a retirement the
+   * contract also decides, is applied here and the owner is TOLD (a notice and
+   * a transcript line), never asked. Everything else is today's stop for the
+   * owner (flagCriterion), with the decider's reason journalled. Called
+   * inside `serial`.
    */
   private async flagGoal(host: WorkerToolHost, state: RunState, args: any): Promise<string> {
     const contract = this.contractOf(state)
     const flag = decidableFlag(contract, args)
     if (!flag.ok || !contract) return flagCriterion(host, state, args)
     const { criterion } = flag
-    const facts = { runId: state.runId, lock: state.lock, turn: state.turn, kind: flag.kind, reason: flag.reason }
     const threshold = decideThreshold(contract.autonomy)
+    // Nobody from the goal's lineage may decide its flag: not the worker, not what it spawned, not what is above it.
+    // The lineage is read from run records; what the worker spawned without ever running a goal only the host's session list names.
+    const lineage = goalLineage(state, this.knownRuns())
+    const exclude = spawnedSessions([state.sessionID, ...lineage.workers, ...lineage.descendants, ...lineage.ancestors], await this.hostSessions(state.sessionID))
+    const facts = { runId: state.runId, lock: state.lock, turn: state.turn, kind: flag.kind, reason: flag.reason, exclude }
     const text = flagStateText({
       contract,
       state,
@@ -3511,18 +3559,18 @@ export class GoalApp {
     })
     // The CLEO task the criterion proves, when it names one: the recorded decision is linked to it.
     const task = criterion.proves?.[0]?.split("#")[0]
-    // Nobody from the goal's lineage may decide its flag: not the worker, not what it spawned, not what is above it.
-    const lineage = goalLineage(state, this.knownRuns())
-    const exclude = [...new Set([state.sessionID, ...lineage.workers, ...lineage.descendants, ...lineage.ancestors])].filter(Boolean)
-    const decision = await decideFlag(this.internalDecider(state.slug), criterion.id, (question) => ({
-      question,
-      state: text,
-      threshold,
-      author: state.sessionID,
-      exclude,
-      ...(task ? { task } : {}),
-      goal: { slug: state.slug, runId: state.runId },
-    }))
+    const decision = gateFlagDecision(
+      await decideFlag(this.internalDecider(state.slug), criterion.id, (question) => ({
+        question,
+        state: text,
+        threshold,
+        author: state.sessionID,
+        exclude,
+        ...(task ? { task } : {}),
+        goal: { slug: state.slug, runId: state.runId },
+      })),
+      contract.autonomy,
+    )
     // The engine was disposed under the decision (a reload): nothing it held is current any more.
     if (this.disposed) throw new Error("The goal engine stopped while deciding this flag; nothing was recorded. Call goal_flag again.")
     if (decision.kind === "fallback") {

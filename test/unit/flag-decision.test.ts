@@ -4,8 +4,10 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BUNDLED_PROVIDER, withDecide } from "../../src/contract/provider"
 import { parseContract, type ParseResult } from "../../src/contract/parse"
-import { DECIDE_THRESHOLD_DEFAULT, decideThreshold } from "../../src/contract/types"
-import { deciderChain, type Decider, type DeciderOutcome, type DeciderRequest } from "../../src/engine/decider"
+import { DECIDE_THRESHOLD_DEFAULT, decideThreshold, type Autonomy } from "../../src/contract/types"
+import { councilDecider, deciderChain, validateVerdict, type Decider, type DeciderOutcome, type DeciderRequest } from "../../src/engine/decider"
+import { goalLineage, spawnedSessions } from "../../src/engine/authority"
+import type { CleoRun } from "../../src/engine/cleo-bridge"
 import {
   FLAG_QUESTIONS,
   RECEIPT_BYTES,
@@ -17,6 +19,7 @@ import {
   deciderFinding,
   flagFallbackEvent,
   flagStateText,
+  gateFlagDecision,
   readHostReceipts,
   receiptExcerpt,
   retireDecidedEvent,
@@ -459,5 +462,92 @@ describe("AC7: the ledger line a decided pass is honoured by", () => {
     expect(decidedPassRow([{ type: "criterion-decided", criterion: "C1", outcome: "retired" }], "C1", "run-1")).toBeUndefined()
     expect(decidedPassRow([line("C2")], "C1", "run-1")).toBeUndefined()
     expect(decidedPassRow([], "C1", "run-1")).toBeUndefined()
+  })
+})
+
+// Review round 2 on AC2. src/contract/types.ts says the engine decides at most
+// what `autonomy.decide` lists: a contract that decides flags and not retires
+// must not be ended by the flag path, however moot the decider found the run.
+describe("AC2: a retirement needs `retire` in autonomy.decide (the pure mapping)", () => {
+  const answers = { routine: "yes", holds: "no", moot: "yes" } as const
+  const retired: FlagDecision = { kind: "retired", criterion: "C1", decider: "system-one", decisionId: "D704", confidence: 0.85, rationale: "System One (jev/default) answered yes with confidence 0.85 (threshold 0.75). Raised by ses_worker. State: everything", answers }
+  const passed: FlagDecision = { kind: "passed", criterion: "C1", decider: "system-one", decisionId: "D702", confidence: 0.9, rationale: "System One answered yes", answers: { routine: "yes", holds: "yes", moot: "not asked" } }
+  const stopped: FlagDecision = { kind: "fallback", criterion: "C1", stage: "routine", answers: { routine: "no", holds: "not asked", moot: "not asked" }, decider: "system-one", answer: "no", reason: "answered-no", detail: "System One answered no", decisionId: "D701" }
+  const facts = { runId: "run-1", lock: "a".repeat(64), turn: 4, kind: "impossible", reason: "the notes cannot exist" }
+
+  test("under a contract without retire, a moot finding is a fallback for the owner that says why", () => {
+    const gated = gateFlagDecision(retired, { decide: ["flag"] })
+    expect(gated).toEqual({
+      kind: "fallback",
+      criterion: "C1",
+      stage: "moot",
+      answers,
+      decider: "system-one",
+      answer: "yes",
+      reason: "retire-not-decided",
+      detail: "the decider found the run moot for C1 (decision D704, confidence 0.85) but this contract does not decide retires inside the system",
+      decisionId: "D704",
+    })
+    expect(gateFlagDecision(retired, {})).toMatchObject({ kind: "fallback", reason: "retire-not-decided" }) // no decide list at all
+    expect(gateFlagDecision(retired, { decide: [] })).toMatchObject({ kind: "fallback", reason: "retire-not-decided" })
+  })
+
+  test("with retire listed the retirement passes through untouched, as every other outcome does whatever the contract lists", () => {
+    expect(gateFlagDecision(retired, { decide: ["flag", "retire"] })).toBe(retired)
+    expect(gateFlagDecision(retired, { decide: ["retire"] })).toBe(retired)
+    const listed: Pick<Autonomy, "decide">[] = [{}, { decide: ["flag"] }, { decide: ["retire"] }]
+    for (const other of [passed, stopped]) for (const autonomy of listed) expect(gateFlagDecision(other, autonomy)).toBe(other)
+  })
+
+  test("the gated outcome is journaled as a fallback line that names the decider's decision and the reason it was not applied", () => {
+    const gated = gateFlagDecision(retired, { decide: ["flag"] }) as Extract<FlagDecision, { kind: "fallback" }>
+    const line = flagFallbackEvent(gated, facts)
+    expect(line).toMatchObject({ type: "flag-fallback", runId: "run-1", criterion: "C1", stage: "moot", decider: "system-one", answer: "yes", reason: "retire-not-decided", decisionId: "D704", answers, detail: expect.stringContaining("does not decide retires inside the system") })
+    expect(retireDecidedEvent(retired as Extract<FlagDecision, { kind: "retired" }>, facts, 0.75)).toMatchObject({ type: "retire-decided" }) // what the engine would have written had it applied the retirement
+  })
+})
+
+// Review round 2 on AC2: `goalLineage` sees sessions that ran a goal. A plain
+// subagent the worker spawned never did, so it was missing from the request's
+// exclude and the reviewer showed a council vote from it was accepted.
+describe("AC2: a subagent the worker spawned may not sit on the deciding panel", () => {
+  const goal = { slug: "flagged", runId: "run-1", sessionID: "ses_worker", parentSessionID: "ses_lead", handoff: { fromSessionID: "ses_lead", toSessionID: "ses_worker" } } as RunState
+  const sessions = [{ id: "ses_worker" }, { id: "ses_lead" }, { id: "ses_sub", parentID: "ses_worker" }, { id: "ses_sub_deep", parentID: "ses_sub" }, { id: "ses_owner" }]
+  const votes = (voter: string) => ({
+    votes: [
+      { voter, answer: true, confidence: 0.9, rationale: "read the tag history", evidence: ["git tag --list v0.13.*"] },
+      { voter: "outsider", answer: true, confidence: 0.9, rationale: "read the tag history", evidence: ["git tag --list v0.13.*"] },
+      { voter: "executor", answer: true, confidence: 0.9, rationale: "read the tag history", evidence: ["git tag --list v0.13.*"] },
+    ],
+  })
+
+  test("the lineage alone names no plain subagent; the spawn tree below the lineage names the worker's subagent and what it spawned", () => {
+    const lineage = goalLineage(goal, [goal])
+    const alone = [...new Set([goal.sessionID, ...lineage.workers, ...lineage.descendants, ...lineage.ancestors])] // the request's exclude as flagGoal built it from the lineage
+    expect(alone).toEqual(["ses_worker", "ses_lead"])
+    expect([...spawnedSessions(alone, sessions)].sort()).toEqual(["ses_lead", "ses_sub", "ses_sub_deep", "ses_worker"])
+    expect(spawnedSessions(alone, sessions)).not.toContain("ses_owner")
+  })
+
+  test("with the spawn tree in exclude the council refuses a vote from the subagent, however deep; the lineage alone let it sit", () => {
+    const barred = spawnedSessions(["ses_worker", "ses_lead"], sessions)
+    expect(validateVerdict(votes("ses_sub"), { author: "ses_worker", exclude: ["ses_lead"] }, 3)).toMatchObject({ ok: true }) // the hole
+    expect(validateVerdict(votes("ses_sub_deep"), { author: "ses_worker", exclude: barred }, 3)).toEqual({ ok: false, error: "ses_sub_deep is the question's author or in its lineage and cannot sit on its panel" })
+    expect(validateVerdict(votes("contrarian"), { author: "ses_worker", exclude: barred }, 3)).toMatchObject({ ok: true }) // a voter outside the tree still may
+  })
+
+  test("through the council adapter, as the engine chains it: nothing is decided and nothing is recorded", async () => {
+    const calls: string[][] = []
+    const runCleo: CleoRun = async (argv) => {
+      calls.push(argv)
+      return { stdout: JSON.stringify({ success: true, data: { id: "D1" } }), exit: 0 }
+    }
+    const council = councilDecider({ panel: { convene: async () => votes("ses_sub") }, runCleo })
+    const outcome = await council.decide({ ...request(FLAG_QUESTIONS.routine), author: "ses_worker", exclude: spawnedSessions(["ses_worker", "ses_lead"], sessions) })
+    expect(outcome).toMatchObject({ decided: false, decider: "council", reason: "invalid-verdict", detail: expect.stringContaining("ses_sub is the question's author or in its lineage") })
+    expect(calls).toEqual([])
+    // and with the spawn tree absent the same panel decides: that is the hole the host session list closes
+    expect(await council.decide({ ...request(FLAG_QUESTIONS.routine), author: "ses_worker", exclude: ["ses_lead"] })).toMatchObject({ decided: true, decider: "council", answer: true })
+    expect(calls).toHaveLength(1)
   })
 })
