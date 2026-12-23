@@ -6,7 +6,7 @@ import type { Contract } from "../contract/types"
 import { budgetUse, newestRun, type CriterionStatus, type RunState, type Status } from "../engine/state"
 import type { HarnessIdentity } from "../engine/harness-identity"
 import { aggregate, workstreamRows } from "../engine/workstreams"
-import { cleoReader, readRollup, type CleoReader, type CleoRollup, type CleoRollupTargets, type GoalCriterionRollup } from "../engine/cleo-rollup"
+import { cleoReader, readRollup, rollupInput, type CleoReader, type CleoRollup, type CleoRollupTargets, type GoalCriterionRollup } from "../engine/cleo-rollup"
 import { Store } from "../engine/store"
 import { cleoRunner } from "./cleo-runner"
 import { goalState, type GoalStateJson } from "./goal-state"
@@ -33,27 +33,16 @@ export type GoalStatusJson = {
   title: string
   status: Status | "none"
   priority?: "low" | "medium" | "high"
-  /**
-   * v0.9.5: which harness produced this run and what it can do. Optional and
-   * additive: `schemaVersion` stays 1 and a run that predates the field simply
-   * omits it, so an older CLEO reads the same shape it always did.
-   */
+  /** Which harness produced this run and what it can do; optional, so a run without it keeps schemaVersion 1. */
   harness?: HarnessIdentity
   turn: number
   reason: string | null
   criteria: StatusCriterion[]
   proven: number
   total: number
-  /**
-   * T171: the read-only CLEO evidence rollup for this goal's saga/epics/tasks.
-   * Optional and additive like `harness`: present only when the contract has a
-   * `cleo:` block and the CLEO CLI answered; `schemaVersion` stays 1.
-   */
+  /** The read-only CLEO evidence rollup; present only when the contract has a `cleo:` block and CLEO answered. */
   cleo?: CleoRollup
-  /**
-   * T169: declared workstreams. Optional and additive — `schemaVersion` stays 1
-   * and a run without workstreams omits the field entirely.
-   */
+  /** Declared workstreams; a run without workstreams omits the field. */
   workstreams?: Array<{ id: string; title: string; task: string; worker: string; done_when: string; status: string; reason?: string; at?: number }>
   workstreamsProven?: { total: number; accepted: number; rejected: number; pending: number; proven: boolean }
   budget: { ratio: number; parts: Array<{ name: string; used: number; limit: number }> }
@@ -96,11 +85,7 @@ function lockedContract(store: Store, run: RunState): Contract | undefined {
   }
 }
 
-/**
- * T324: the run status reports and the contract it locked, read once. readStatus
- * passes one view to both the rollup input and the reply, so a call reads each
- * run.json and parses the contract once; the view lives only for that call.
- */
+/** The run and its locked contract, read once per call and shared by the rollup input and the reply. */
 export type StatusView = { run: RunState; contract: Contract | undefined } | undefined
 
 export function statusView(store: Store): StatusView {
@@ -152,45 +137,21 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
   }
 }
 
-/**
- * T171 — the read-only inputs the CLI passes to `readRollup`: the contract's
- * saga/epics/tasks and this run's criteria with the ACs each one claims. Pure
- * read of the locked contract + run state; no CLEO call happens here.
- */
+/** T171 — the read-only inputs the CLI passes to `readRollup`, from the locked contract and run state; no CLEO call happens here. */
 export function statusRollupInput(store: Store, view: StatusView = statusView(store)): { targets: CleoRollupTargets; goal: GoalCriterionRollup[] } | undefined {
-  if (!view) return undefined
-  const { run, contract } = view
-  const cleo = contract?.cleo
-  if (!cleo) return undefined
-  const targets: CleoRollupTargets = { ...(cleo.saga ? { saga: cleo.saga } : {}), epics: cleo.epics ?? [], tasks: cleo.tasks.map((task) => task.id) }
-  if (!targets.saga && !targets.epics.length && !targets.tasks.length) return undefined
-  const declared = [...(contract?.criteria ?? []), ...(contract?.invariants ?? [])]
-  const goal: GoalCriterionRollup[] = declared.map((c) => ({
-    id: c.id,
-    statement: c.statement,
-    status: run.criteria[c.id]?.status ?? "unknown",
-    essential: c.essential,
-    proves: c.proves ?? [],
-  }))
-  return { targets, goal }
+  return view ? rollupInput(view.contract, view.run) : undefined
 }
 
 /** T290: the schemaVersion 1 object `ocg status --json` prints (no slug), as CLEO names it. */
 export type GoalRuntimeStatus = GoalStatusJson
 
-/**
- * T290: readStatus options: one goal's slug, and the environment (OCGOAL_CLEO_BIN names the cleo CLI).
- * T292: cleo is a typed CleoReader that answers the rollup's reads in-process instead of spawning the CLI.
- */
+/** readStatus options: one goal's slug, the environment (OCGOAL_CLEO_BIN names the cleo CLI), and a CleoReader that answers rollup reads in-process. */
 export type ReadStatusOptions = { slug?: string; env?: Readonly<Record<string, string | undefined>>; cleo?: CleoReader }
 
 /**
- * T290: the object `ocg status --json [<slug>]` prints, read in-process (the bin
- * calls this too, so there is one code path). Without a slug: the live goal,
- * schemaVersion 1, with the CLEO rollup when the contract has a `cleo:` block.
- * With a slug: that goal's open-goal.status/v1 state. Read-only, plain Node,
- * never loads @cleocode/core. Throws GoalStateError (E_STATUS, E_STATE_CORRUPT)
- * or any I/O error; the bin turns those into its error lines.
+ * The object `ocg status --json [<slug>]` prints, read in-process: without a slug the live goal (schemaVersion 1, with the CLEO
+ * rollup when the contract has a `cleo:` block); with a slug that goal's open-goal.status/v1 state. Read-only, never loads
+ * @cleocode/core. Throws GoalStateError (E_STATUS, E_STATE_CORRUPT) or any I/O error.
  */
 export async function readStatus(projectRoot: string, opts: ReadStatusOptions & { slug: string }): Promise<GoalStateJson>
 export async function readStatus(projectRoot: string, opts?: ReadStatusOptions & { slug?: undefined }): Promise<GoalRuntimeStatus>
@@ -198,10 +159,7 @@ export async function readStatus(projectRoot: string, opts?: ReadStatusOptions):
 export async function readStatus(projectRoot: string, { slug, env = process.env, cleo }: ReadStatusOptions = {}): Promise<GoalRuntimeStatus | GoalStateJson> {
   const store = new Store(projectRoot)
   if (slug !== undefined) return goalState(store, slug)
-  // T171: no cleo block means no CLI spawn and the exact shape callers already rely on.
-  // T324: without a cleo block the runs are read and the contract parsed once. With one,
-  // the reply is read again after the rollup's await, as before: a run that moved while
-  // CLEO answered is reported as it is now, never as the snapshot the rollup started from.
+  // No cleo block: no CLI spawn. With one, re-read after the rollup's await so a run that moved meanwhile is reported as it is now.
   const view = statusView(store)
   const input = statusRollupInput(store, view)
   const rollup = input ? await readRollup(input.targets, cleo ?? cleoReader(cleoRunner(env.OCGOAL_CLEO_BIN ?? "cleo", undefined, projectRoot)), input.goal) : undefined

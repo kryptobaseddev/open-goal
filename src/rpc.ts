@@ -40,8 +40,7 @@ export const GoalRpc = {
       input: { type: "object", properties: { sessionID: { type: "string", minLength: 1, maxLength: 256 }, confirm: { type: "boolean" } }, required: ["sessionID"], additionalProperties: false },
       output: anyObject,
     },
-    // T197: open a native form listing every owner act that applies to the
-    // session's goal (or the goal named by key), each with its context.
+    // Open a native form listing every owner act that applies to the session's goal (or the goal named by key).
     acts: {
       input: { type: "object", properties: { sessionID: { type: "string", minLength: 1, maxLength: 256 }, key: { type: "string", minLength: 1, maxLength: 256 } }, required: ["sessionID"], additionalProperties: false },
       output: anyObject,
@@ -83,8 +82,7 @@ export const GoalRpc = {
         additionalProperties: true,
       },
     },
-    // T075: whichever surface answered a decision (native form or TUI
-    // dialog) — live TUIs close their open dialog on it (suppression).
+    // Whichever surface answered a decision (native form or TUI dialog): live TUIs close their open dialog on it.
     "decision.resolved": {
       schema: {
         type: "object",
@@ -118,8 +116,7 @@ export type CriterionView = {
 
 export type TimelineEntry = { t: number; kind: string; text: string }
 
-/** T187: the store the SERVER resolved for this project, project-relative
- *  POSIX. The TUI prints these paths; it never derives one of its own. */
+/** The store the SERVER resolved for this project, project-relative POSIX; the TUI prints these and never derives its own. */
 export type StorePaths = { goalsRel: string; archiveRel: string }
 
 export type GoalView = {
@@ -132,8 +129,7 @@ export type GoalView = {
   /** Actual run identity for correlating admission attempts, not version labels. */
   sessionID?: string
   lock?: string
-  /** T106: the tuple goal_manage accepts, so a caller never loses a round to
-   * discovery after a generation change — key, runId, sessionID and lock. */
+  /** The tuple goal_manage accepts (key, runId, sessionID, lock), so a caller never loses a round to discovery after a generation change. */
   target?: GoalTarget
   /** v0.9.5: the harness that produced this run (absent on older runs). */
   harness?: HarnessIdentity

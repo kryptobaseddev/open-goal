@@ -1,8 +1,4 @@
-// T027 — optional first-class CLEO linkage. When the project carries a CLEO
-// workspace, the goal records the linkage THROUGH THE CLI ONLY (never by
-// reading .cleo/*.db); the project-context.json config file may be read as a
-// presence signal and fallback. No CLEO → the goal system behaves identically;
-// there is no hard dependency either way.
+// Optional CLEO linkage, recorded THROUGH THE CLI ONLY (never .cleo/*.db; project-context.json only as a presence signal). No CLEO: identical behaviour.
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 
@@ -52,10 +48,7 @@ export function cleoLinkEvent(facts: CleoFacts | undefined) {
   return facts ? { type: "cleo-linked" as const, via: facts.source, ...(facts.projectId ? { projectId: facts.projectId } : {}), ...(facts.projectTypes.length ? { projectTypes: facts.projectTypes } : {}) } : undefined
 }
 
-// v0.5.0 — the CLEO health surface. Three states, no more: the CLI is absent,
-// the CLI is present but this project is not initialized, or both are present.
-// OCG never installs or initializes anything by itself: it reports the state and
-// the EXACT command, and runs that command only when the owner asks for it.
+// The CLEO health surface: CLI absent, present but uninitialized, or both; OCG reports the exact command and runs it only when the owner asks.
 
 export type CleoHealthState = "cli-absent" | "uninitialized" | "initialized"
 

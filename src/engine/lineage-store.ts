@@ -1,43 +1,25 @@
-// T214 — the lineage the engine OBSERVES, kept outside the project.
+// The lineage the engine OBSERVES (who launched a goal and which sessions worked it, which
+// decides who may act as its parent), kept outside the project. A run record can be written by a
+// worker on another harness that shares the project, so neither the record nor memory filled from
+// it may be believed. This file, beside the goal registry, is written only by the engine and keyed
+// by project, goal and run. While the engine runs, every record read from disk takes these lines
+// and none of its own (Store.readRun). At startup each run's lineage comes from here; a run the
+// file holds nothing for (started before the file existed, or arrived from another machine) is
+// adopted at first sight so a lead driving existing goals keeps its standing, but not when the
+// file already holds another run of the same goal (what an accidentally restored record looks
+// like). A run with no lineage has no parent: a parent act by tool is refused; the owner acts
+// from the composer.
 //
-// Who launched a goal, and which sessions worked it, decides who may act on
-// it as its parent. Those lines live in the run record, and a run record can
-// be written from outside OpenCode by a worker on another harness that shares
-// the project. Reading them from the record let a forged parent be believed;
-// reading them from memory that had been filled from the record, at startup or
-// through the reconcile, let a forged parent complete the goal after a reload.
+// Boundary: these guards stop accidental changes, not a deliberate same-user forger, who can write
+// any file the user can (this one included) and whose record is believed at a restart: the
+// accepted limit. The tool write guard denies OpenCode's tools this path (src/engine/write-guard.ts).
 //
-// So the engine keeps what it observed, in its own file beside the goal
-// registry under OpenCode's data directory: written only by the engine, keyed
-// by project, goal and run. While the engine runs, every record read from
-// disk takes these lines and none of its own (Store.readRun), so a parent
-// written into a record, or a run folder planted beside a goal, changes
-// nothing. At startup the lineage of every run is taken from this file; and
-// a run the file holds nothing for (one started before the file existed, or
-// arrived by disk from another machine) is adopted at that first sight, so a
-// lead that drives existing goals keeps its standing. It is not adopted when
-// the file already holds another run of the same goal, which is what an
-// accidentally restored or rewritten record looks like. A run that ends up
-// with no lineage has no parent here: a parent act on it by tool is refused,
-// and the owner acts from the composer.
-//
-// The boundary, stated: these guards stop an agent accidentally changing goal
-// state while trying to help. They are not airtight against a deliberate
-// same-user forger, who can write any file the user can, this one included,
-// and whose record is believed at a restart: that is the accepted limit
-// (ADR-097 O1). The tool write guard denies OpenCode's tools this path
-// (src/engine/write-guard.ts).
-//
-// The lock's residual race, accepted (T291; owner rule: guard against
-// accidents, not adversaries; docs/DEFECTS.md D15). With crash leftovers (a
-// dead lock and a dead `.break` beside it) plus several writers pausing at
-// exact points between a judgement and the rename that acts on it, a writer
-// whose witness() already returned true can still lose its entry to a merge
-// that never saw it; it is remembered for this engine's life and written
-// again at the next witness. And a lock moved aside and put back by
-// removeIfSame can name an owner that has finished but whose process still
-// lives: it is never judged stale, so it blocks other writers (witness()
-// returns false after the wait) until that process exits.
+// Accepted lock race: with crash leftovers (a dead lock and a dead `.break`) plus several writers
+// pausing at exact points between a judgement and its rename, a writer whose witness() returned
+// true can still lose its entry to a merge that never saw it; it is remembered for this engine's
+// life and written again at the next witness. And a lock moved aside and put back by removeIfSame
+// can name an owner that finished but whose process lives: never judged stale, it blocks other
+// writers (witness() returns false after the wait) until that process exits.
 import { basename, dirname, join, resolve } from "node:path"
 import { closeSync, linkSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { execFileSync } from "node:child_process"
@@ -54,8 +36,7 @@ export type Witnessed = Lineage & { slug: string; lock?: string; witnessedAt: nu
 
 export type LineageData = { version: 1; projects: Record<string, { runs: Record<string, Record<string, Witnessed>>; updatedAt: number }> }
 
-/** In OpenCode's data directory (XDG_DATA_HOME/opencode, as OpenCode resolves it, T273), beside the
- *  goal registry (src/engine/registry.ts). OCGOAL_LINEAGE may move it, and tests move this one too. */
+/** In OpenCode's data directory (XDG_DATA_HOME/opencode), beside the goal registry; OCGOAL_LINEAGE may move it. */
 export const lineagePath = (env: Record<string, string | undefined> = process.env) => join(opencodeDataDir(env), "goal-lineage.json")
 
 /** T263: how long a lock file that names no owner may stand before it is taken as left by a writer that died creating it. */
@@ -165,10 +146,7 @@ function left(raw: string, path: string): boolean {
   }
 }
 
-/** T263: break a lock left by a writer that is gone. A breaker first claims `<lock>.break`, so
- *  one at a time judges the lock, and checks the break is still its own before it breaks it. The
- *  lock (or a break whose breaker is gone) is removed only by removeIfSame: what is removed is the
- *  very file judged, never one that took its name after the judgement. */
+/** Break a lock left by a writer that is gone: one breaker at a time claims `<lock>.break`, and removes only the very file judged (removeIfSame). */
 export function breakStale(path: string, judged: (what: string) => void = () => {}): void {
   const guard = `${path}.break`
   const token = randomUUID()
@@ -300,8 +278,7 @@ export function lineageKey(root: string): string {
 export class LineageStore {
   /** The last file read, by its modification time, size and inode: two engines may write one file. */
   private cached?: { stamp: string; data: LineageData }
-  /** The file as last found unreadable (or of a version this engine does not know), by its generation, so it
-   *  is moved aside or logged once and not on every read. Cleared by a later good read (T263). */
+  /** The file as last found unreadable or of an unknown version, by generation, so it is moved aside or logged once; cleared by a later good read. */
   private corrupt?: { stamp: string; aside: boolean }
   /** What this engine witnessed during its life, by project, goal and run. Used whenever the file holds
    *  no entry, so a corrupt or unwritable file never costs a lead its sign-off while this engine lives. */
@@ -350,8 +327,7 @@ export class LineageStore {
     }
     if (readable) this.corrupt = undefined
     else if (version !== undefined) {
-      // T263: a valid file of a version this engine does not know (a newer engine's) is not corrupt:
-      // it is left where it is, read as holding nothing, and never written over.
+      // A valid file of an unknown (newer) version is not corrupt: left in place, read as empty, never overwritten.
       this.corrupt = { stamp, aside: false }
       this.log(`[goal] the lineage store ${this.path} is version ${JSON.stringify(version).slice(0, 40)}, which this engine does not know; it is left as it is and not written. Only what this engine witnessed is used.`)
     } else {
@@ -446,13 +422,8 @@ export class LineageStore {
     return false
   }
 
-  /** T263: hold `<path>.lock` around a read-merge-write, so two writers never both merge onto one
-   *  generation and drop the other's entry. The lock is created exclusively (O_EXCL) and names its
-   *  owner: pid, start time and a token of its own. A lock whose owner is a live process is never
-   *  broken; one whose owner is gone (or that names none and is older than LINEAGE_LOCK_STALE_MS) is
-   *  broken by one breaker at a time (breakStale). Resolves `owns` (whether the lock is still
-   *  this writer's) and `release` (removes it only while it is), or undefined when it cannot be
-   *  taken (an unwritable directory, or a live owner that holds it past the wait). */
+  /** Hold `<path>.lock` (O_EXCL, naming pid, start time and token) around a read-merge-write so two writers never drop each other's entry;
+   *  a live owner's lock is never broken (breakStale). Resolves `owns` and `release`, or undefined when it cannot be taken. */
   private lock(): { owns: () => boolean; release: () => void } | undefined {
     const path = `${this.path}.lock`
     const token = randomUUID()

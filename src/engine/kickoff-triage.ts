@@ -1,23 +1,11 @@
-// T167 — kickoff triage. Before a new goal is admitted, compare it with this
-// project's existing goals (the same inventory goal_inventory reports) and
-// answer one question: should the owner continue, repair or consolidate an
-// existing goal, or is this genuinely new? Pure and deterministic — no I/O and
-// no model call, so the answer can be tested and replayed.
-//
-// Rules:
-// - The candidate's own folder is never a duplicate of itself; launching an
-//   existing draft is not a new goal.
-// - Archived generations are history and never block; a terminal generation
-//   (complete/failed/aborted/superseded) does not block a new attempt either.
-// - `supersedes: <slug>@<lock-prefix>` is an explicit owner replacement, so
-//   the predecessor is not treated as a duplicate.
-// - Overlap is near-identical intent OR outcome (the fields a duplicate goal
-//   would share), or an identical title when neither contract is readable.
-// - One overlapping goal routes to continue (a live run or valid draft) or
-//   repair (stopped, blocked, divergent or unreadable); two or more route to
-//   consolidate so duplicates are merged before another goal is written.
-// - `includeDrafts: false` is the direct-start rule: the owner named an
-//   existing goal to run, so other drafts are alternatives, not blockers.
+// Kickoff triage, pure and deterministic: route a new goal to continue, repair or consolidate an overlapping existing goal, or admit it as new.
+// - The candidate's own folder is never its duplicate; launching an existing draft is not a new goal.
+// - Archived and terminal (complete/failed/aborted/superseded) generations never block.
+// - `supersedes: <slug>@<lock-prefix>` is an explicit owner replacement, so the predecessor is not a duplicate.
+// - Overlap is near-identical intent OR outcome, or an identical title when neither contract is readable.
+// - One overlap routes to continue (live run or valid draft) or repair (stopped, blocked, divergent, unreadable);
+//   two or more route to consolidate, so duplicates merge before another goal is written.
+// - `includeDrafts: false` is the direct-start rule: the owner named a goal, so other drafts are alternatives, not blockers.
 
 import { similarity } from "./similarity"
 import { isTerminal } from "./state"

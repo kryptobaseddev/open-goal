@@ -42,20 +42,11 @@ export type ParseResult = { contract?: Contract; issues: Issue[]; lock: string }
 export type ParseOptions = {
   slug?: string
   tolerateUnknownBudgetKeys?: boolean
-  /**
-   * T180 — the project root holding the ADR projection
-   * (`docs/adr/decisions.json`). Absent ⇒ the current working directory, which
-   * is the project being validated for the CLI and the tick. A root with no
-   * projection behaves exactly as before (one stat, no warning).
-   */
+  /** Project root holding the ADR projection (`docs/adr/decisions.json`); absent ⇒ cwd. A root with no projection changes nothing. */
   projectRoot?: string
   /** T180 — decisions to check instead of the on-disk projection (tests, or a caller that already loaded them). */
   decisions?: readonly AdrDecision[]
-  /**
-   * T307 — where the portable YAML parser's warnings go (an unresolved tag, say).
-   * Absent ⇒ process.emitWarning, as before; given, nothing reaches the host's
-   * stderr. Bun's built-in parser has no warnings.
-   */
+  /** Sink for the portable YAML parser's warnings; absent ⇒ process.emitWarning. Bun's built-in parser emits none. */
   onWarning?: (message: string) => void
 }
 
@@ -87,10 +78,7 @@ const VAGUE = [
   "works",
 ]
 const ACTIVITY = /^(keep|continue|improve|investigate|explore|work on|look into|try to|help|refactor as needed|clean up)\b/i
-/**
- * v0.5.1 - the three CLEO `satisfies:` AC-reference forms a `proves:` entry may
- * take: `T123#AC2`, `T123#<uuid>` and `T123#AC2@<14-digit pin>`.
- */
+/** The three CLEO `satisfies:` AC-reference forms a `proves:` entry may take: `T123#AC2`, `T123#<uuid>`, `T123#AC2@<14-digit pin>`. */
 export const AC_REF = /^T\d+#(?:AC\d{1,4}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:@\d{14})?$/
 
 export const lockOf = (text: string) => createHash("sha256").update(text).digest("hex")
@@ -147,9 +135,7 @@ function parseCheck(raw: unknown, path: string, issues: Issue[]): Check | undefi
   switch (kind) {
     case "command": {
       const expect = isRecord(raw.expect) ? raw.expect : {}
-      // v0.8.0 D6: an unimplemented expectation key is an ERROR, never silently
-      // dropped. `stderr_contains` used to collapse a criterion to bare
-      // `exit: 0`, which passes while proving nothing.
+      // An unimplemented expectation key is an error, never dropped: dropping it would pass while proving nothing.
       const supported = ["exit", "stdout_contains", "stdout_regex"] as const
       for (const key of Object.keys(expect))
         if (!(supported as readonly string[]).includes(key))
@@ -166,11 +152,7 @@ function parseCheck(raw: unknown, path: string, issues: Issue[]): Check | undefi
         ...(raw.runs !== undefined ? { runs: Math.max(1, Math.min(10, Number(raw.runs) || 1)) } : {}),
         ...(raw.live === true ? { live: true } : {}),
       }
-      // T021: a newline in a command check is usually a YAML folded-scalar
-      // accident (>- keeps literal newlines before more-indented lines), which
-      // made run 0ffe5ac6e001 C3 unrunnable — the host shell executed the
-      // skill directory as a command. Intentional multi-line shell is legal,
-      // so warn, and always rehearse the exact stored command before claiming.
+      // A newline in a command is usually a YAML folded-scalar accident; multi-line shell is legal, so warn only.
       if (typeof out.run === "string" && out.run.includes("\n"))
         issues.push({ level: "warning", path: `${path}.run`, message: "command check spans lines: YAML folded scalars (>-) keep literal newlines before more-indented lines, and the host shell will execute each line separately — keep the command on one line unless the newlines are intentional, and rehearse the stored command before claiming" })
       if (out.expect && out.expect.exit === undefined && !out.expect.stdout_contains && !out.expect.stdout_regex) out.expect.exit = 0
@@ -222,8 +204,7 @@ function parseCriteria(raw: unknown, path: string, prefix: "C" | "I", issues: Is
     if (prefix === "I" && check && !(HOST_KINDS as readonly string[]).includes(check.kind))
       issues.push({ level: "error", path: `${at}.check.kind`, message: "invariants must be host-checkable (command, file, contains, absent or diff)" })
     if (!check) return []
-    // v0.5.1 - the precise per-criterion CLEO binding: any of the three
-    // satisfies forms (bare AC, uuid, or pinned AC).
+    // The precise per-criterion CLEO binding: bare AC, uuid, or pinned AC.
     const provesRaw = strings(item.proves)
     for (const ref of provesRaw) if (!AC_REF.test(ref)) issues.push({ level: "error", path: `${at}.proves`, message: `AC reference must be one of T123#AC2, T123#<uuid> or T123#AC2@<14-digit pin> (got "${ref}")` })
     const proves = provesRaw.filter((ref) => AC_REF.test(ref))
@@ -366,8 +347,7 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
     err(path, `must be one of ${allowed.join(", ")}`)
     return fallback
   }
-  // T170: the owner-set ceiling. An explicit flag may narrow it, never widen
-  // it; an absent level keeps the legacy per-flag behaviour byte-for-byte.
+  // The owner-set ceiling: a flag may narrow it, never widen it; absent keeps per-flag behaviour.
   let level: AutonomyLevel | undefined
   const levelRaw = str(autonomyRaw.level)
   if (levelRaw) {
@@ -387,8 +367,7 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
       else err("autonomy.amend", `unknown change class "${String(value)}"; allowed: ${AMEND_CLASSES.join(", ")}`)
     }
   }
-  // T197: owner act classes delegated to a non-worker lead. Owner-set, like the
-  // rest of autonomy: no agent amendment can change it (policy.ts).
+  // Owner act classes delegated to a non-worker lead; owner-set, so no agent amendment can change it.
   const delegate: DelegableAct[] = []
   if (autonomyRaw.delegate !== undefined) {
     if (!Array.isArray(autonomyRaw.delegate)) err("autonomy.delegate", `delegate must be a list of ${DELEGABLE_ACTS.join(", ")}`)
@@ -398,8 +377,7 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
       else err("autonomy.delegate", `unknown owner act class "${String(value)}"; delegable: ${DELEGABLE_ACTS.join(", ")}`)
     }
   }
-  // T299: routine decision classes the run decides itself. The routine list is
-  // the ceiling; a core-direction class is refused with the reason, never dropped.
+  // Routine decision classes the run decides itself; a core-direction class is refused with the reason, never dropped.
   const decide: DecisionClass[] = []
   if (autonomyRaw.decide !== undefined) {
     if (!Array.isArray(autonomyRaw.decide)) err("autonomy.decide", `decide must be a list of ${ROUTINE_DECISIONS.join(", ")}`)
@@ -410,10 +388,7 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
       else err("autonomy.decide", `unknown decision class "${String(value)}"; routine classes: ${ROUTINE_DECISIONS.join(", ")}`)
     }
   }
-  // T297: the least confidence an internal decision needs. Absent is the
-  // default; outside [0.5, 1) it is an error naming the field, because a
-  // threshold at or under a coin flip would let a guess pass a criterion and
-  // 1 itself can never be met by a typed answer.
+  // Least confidence an internal decision needs, in [0.5, 1): a coin flip would let a guess pass, and 1 is unreachable.
   const decideThreshold = typeof autonomyRaw.decide_threshold === "number" || typeof autonomyRaw.decide_threshold === "string" ? Number(autonomyRaw.decide_threshold) : NaN
   if (autonomyRaw.decide_threshold !== undefined && !(decideThreshold >= 0.5 && decideThreshold < 1))
     err("autonomy.decide_threshold", `decide_threshold must be a number from 0.5 (inclusive) to below 1 (got ${String(autonomyRaw.decide_threshold)})`)
@@ -447,14 +422,10 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
   const verifierRead = strings(verificationRaw.read)
   if (verificationRaw.read !== undefined && !Array.isArray(verificationRaw.read)) err("verification.read", "read must be a list of folders the verifier may read")
   for (const path of verifierRead) if (/[*?[\]{}]/.test(path)) err("verification.read", `"${path}" must be a plain folder or file path, not a glob`)
-  // T107: the contract may name the verifier child's model and effort. The
-  // strings are kept verbatim; the engine decides validity at run time and
-  // falls back with a recorded reason, so a bad value never blocks a launch.
+  // Verifier model/effort kept verbatim; the engine validates at run time and falls back, so a bad value never blocks a launch.
   const verifierModel = str(verificationRaw.model)
   const verifierEffort = str(verificationRaw.effort)
-  // T100: an optional exact-run execution workspace (root-relative). A plain
-  // directory inside the project — no absolute path, no "..", no glob. The host
-  // additionally requires it to be a git work tree before the run starts.
+  // Optional root-relative run workspace: no absolute path, ".." or glob; the host also requires a git work tree.
   const workspace = str(raw.workspace)
   if (workspace && (workspace.startsWith("/") || workspace.split("/").includes("..") || /[*?[\]{}]/.test(workspace)))
     err("workspace", `"${workspace}" must be a plain folder inside the project (no absolute path, ".." or glob)`)
@@ -478,11 +449,7 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
   }
 
   if (issues.some((i) => i.level === "error")) return { issues, lock }
-  // T180 — owner-approved contract memory. The outcome and the stop rules are
-  // the statements that decide what the loop may conclude, so they are compared
-  // against the project's projection of accepted ADRs. A WARNING and a read-only
-  // comparison: no error, no rewrite, and no projection means no change at all.
-  // Nothing here touches the .cleo store or shells out to the cleo CLI.
+  // Warn only (read-only, no store access) when the outcome or stop rules conflict with the project's accepted ADRs.
   const decisions = options.decisions ?? loadAdrDecisions(options.projectRoot ?? process.cwd())
   if (decisions.length) {
     const fields = [
@@ -495,8 +462,7 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
     ]
     issues.push(...adrIssues(fields, decisions))
   }
-  // T031: supersession pointer — "<slug>@<lock-prefix>", validated but only
-  // enforced at /goal start (existence, lock match, mid-flight admission).
+  // Supersession pointer "<slug>@<lock-prefix>": validated here, enforced only at /goal start.
   const supersedes = str(raw.supersedes)
   if (supersedes && !/^[a-z0-9][a-z0-9-]{0,63}@[0-9a-f]{8,64}$/.test(supersedes))
     err("supersedes", "must look like \"<slug>@<lock-prefix>\" (the predecessor slug and the first bytes of its run lock)")
@@ -505,10 +471,7 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
   if (rawPriority && !PRIORITIES.includes(rawPriority as Priority))
     err("priority", `priority must be one of low, medium, high (or omitted) — got "${rawPriority}"`)
 
-  // v0.5.0 — the optional CLEO linkage. `cleo.tasks` is a list whose entries are
-  // either a bare task id (link for reporting) or `{id, acs}` declaring which
-  // gate's evidence proves which AC alias. Absent ⇒ no CLEO behaviour change.
-  // T171 — `cleo.saga`/`cleo.epics` name the rollup scope, nothing more.
+  // Optional CLEO linkage: task ids or {id, acs}; saga/epics only name the rollup scope. Absent ⇒ no CLEO behaviour.
   const cleoTasks: CleoTaskLink[] = []
   let cleoSaga: string | undefined
   const cleoEpics: string[] = []
@@ -538,8 +501,7 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
         const acsRaw = isRecord(entry) && isRecord((entry as Record<string, unknown>).acs) ? (entry as Record<string, unknown>).acs as Record<string, unknown> : undefined
         const acs: Partial<Record<CleoGate, string[]>> = {}
         if (acsRaw) {
-          // v0.5.1 - `acs` is legacy: the precise per-criterion `proves:` binding
-          // replaces it. Still read for compatibility, but warned as deprecated.
+          // `acs` is deprecated in favour of `proves:`; still read for compatibility, with a warning.
           warn(`${at}.acs`, "cleo.tasks[].acs is deprecated - declare the binding on the criterion instead, e.g. proves: [\"T123#AC2\"]; the acs map is still read for compatibility")
           for (const [gate, value] of Object.entries(acsRaw)) {
             if (!(CLEO_GATES as readonly string[]).includes(gate)) { err(`${at}.acs.${gate}`, `unknown gate "${gate}"; allowed: ${CLEO_GATES.join(", ")}`); continue }
@@ -554,9 +516,7 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
     }
   }
 
-  // T171 — the criterion → task map must resolve. `proves: ["T123#AC2"]` on a task
-  // that `cleo.tasks` does not name is dead: the bridge only ever visits declared
-  // tasks, so the AC would silently stay open. Say so at validation time instead.
+  // A `proves:` on a task `cleo.tasks` does not name is dead (the bridge never visits it), so flag it now.
   const linkedTaskIds = new Set(cleoTasks.map((t) => t.id))
   // Only a goal that declares a CLEO block is held to the map: without one the
   // refs are inert, and a contract that predates the block must still parse.
@@ -575,9 +535,7 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
       if (cleoTasks.length && !criterion.proves?.length && gateForCheck(criterion.check))
         warn(`${at}.proves`, `declares no CLEO AC, so this criterion's evidence is not written to any of ${cleoTasks.map((t) => t.id).join(", ")} — add proves: ["T123#AC1"] if it should be`)
     }
-  // T169 — optional declared workstreams. A workstream is one CLEO task under
-  // this goal, a named worker, and a return the host can check. The task must
-  // already be linked in `cleo.tasks`, so the saga mapping lives in one place.
+  // Optional workstreams: one linked CLEO task, a named worker and a checkable return; the task must be in `cleo.tasks`.
   const workstreams: Workstream[] = []
   const rawWorkstreams = (raw as Record<string, unknown>).workstreams
   if (rawWorkstreams !== undefined) {
@@ -673,8 +631,7 @@ function yamlHint(text: string): string {
 
 export const formatIssues = (issues: Issue[]) => {
   const lines = issues.map((i) => `${i.level === "error" ? "✗" : "!"} ${i.path || "goal.yaml"}: ${i.message}`)
-  // A contract with warnings is still valid. Say so, so `validate` never looks
-  // like a failure just because it reported an advisory issue (T171).
+  // A contract with warnings is still valid; say so, so an advisory never looks like a failure.
   if (!issues.some((i) => i.level === "error")) lines.push(`✓ goal.yaml is valid${issues.length ? " (with warnings)" : ""}`)
   return lines.join("\n")
 }

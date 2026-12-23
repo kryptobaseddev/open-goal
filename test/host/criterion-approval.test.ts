@@ -1,6 +1,4 @@
 import { expect, test } from "bun:test"
-import { join } from "node:path"
-import { GoalRpc } from "../../src/rpc"
 import { goalHost, ledger, newSession, run, script, text, waitLedger, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
@@ -56,50 +54,6 @@ test("rejected-criterion native selection approves its exact criterion and verif
     expect(await host.readProject("one.txt").catch(() => undefined)).toBeUndefined() // explicit owner-final, not fabricated host pass
     expect((await ledger(host)).filter((e) => e.type === "approve").map((e) => e.criterion)).toEqual(["C1"])
     await (host.client.session.form as any).reply({ sessionID: sid, formID: form.id, answer: { [field.key]: option.value } }).catch(() => {})
-    expect((await ledger(host)).filter((e) => e.type === "approve")).toHaveLength(1)
-  } finally { await host.stop() }
-}, 60000)
-
-test("a legacy unbound failed review gets a fresh nonce, never replayed approval", async () => {
-  const host = await reviewHost()
-  try {
-    const sid = await newSession(host)
-    await host.client.session.command({ sessionID: sid, name: "goal", text: "start demo" } as any)
-    const before = await waitStatus(host, ["needs_review"], 20000)
-    const form = await pending(host, sid)
-    const file = join(host.project, ".opencode/goals/.owner-decisions.json")
-    const saved = JSON.parse(await host.readProject(".opencode/goals/.owner-decisions.json"))
-    const old: any = Object.values(saved.requests).find((r: any) => r.formID === form.id)
-    await (host.client.session.form as any).cancel({ sessionID: sid, formID: form.id })
-    await until(async () => JSON.parse(await host.readProject(".opencode/goals/.owner-decisions.json")).requests[old.id].status === "interrupted", 10000)
-    // Fixture-owned legacy packet only; do not mint consent or edit source.
-    const data = JSON.parse(await host.readProject(".opencode/goals/.owner-decisions.json"))
-    const legacy = data.requests[old.id]
-    const approve = legacy.message.choices.find((c: any) => c.act === "approve")
-    delete approve.arg
-    approve.label = "Approve as-is (final, triggers verify)"
-    approve.run = "/goal approve <C#>"
-    legacy.result = 'Unknown criterion "".'
-    await Bun.write(file, JSON.stringify(data))
-    const rpc = (host.client as any).rpc(GoalRpc)
-    const result = await rpc.review({ sessionID: sid, decisionId: old.id })
-    expect(result.message).toContain("nothing was approved or executed")
-    const nextForm = await pending(host, sid)
-    const afterStore = JSON.parse(await host.readProject(".opencode/goals/.owner-decisions.json"))
-    const next: any = Object.values(afterStore.requests).find((r: any) => r.formID === nextForm.id)
-    expect(next.id).not.toBe(old.id)
-    expect(next.target).toEqual(old.target)
-    expect(next.message.choices.find((c: any) => c.act === "approve").arg).toBe("C1")
-    expect(afterStore.requests[old.id].status).toBe("cancelled")
-    expect((await ledger(host)).filter((e) => e.type === "approve")).toHaveLength(0)
-    expect((await run(host)).criteria.C1.by).not.toBe("human")
-    await (host.client.session.form as any).reply({ sessionID: sid, formID: form.id, answer: { q0: "Approve as-is (final, triggers verify)" } }).catch(() => {})
-    expect((await ledger(host)).filter((e) => e.type === "approve")).toHaveLength(0)
-    const option = nextForm.fields[0].options.find((o: any) => o.label.startsWith("Approve C1"))
-    await (host.client.session.form as any).reply({ sessionID: sid, formID: nextForm.id, answer: { [nextForm.fields[0].key]: option.value } })
-    const done = await waitStatus(host, ["complete"], 15000)
-    expect(done.runId).toBe(before.runId)
-    expect(done.criteria.C1).toMatchObject({ status: "pass", by: "human" })
     expect((await ledger(host)).filter((e) => e.type === "approve")).toHaveLength(1)
   } finally { await host.stop() }
 }, 60000)

@@ -1,21 +1,12 @@
-// T297 — the retire path's internal decision (AC5). Owner ruling 2026-12-22: a
-// goal brings something to the human only when it vastly changes the core
-// direction. An abort or an archive of a run that is moot, superseded or
-// cannot meet its outcome changes no direction, so under `autonomy.decide:
-// [retire]` the engine asks its internal decider (T298) one yes/no question
-// before it would confirm with the owner, and a confident yes retires the run
-// with no owner form.
-//
-// This module is the pure part: which retires are decidable, the question, the
-// state text the decider judges (built from what the HOST recorded, with the
-// caller's word labelled as its claim), the outcome mapping, the ledger events
-// and what the caller is told. src/server/app.ts wires it: it supplies the
-// decider, runs the act on the owner-act path and owns every write. No Bun, no
+// Pure internal decision for retiring (abort/archive) a moot, superseded or unmeetable run, which changes no direction:
+// under `autonomy.decide: [retire]` the decider gets one yes/no question before the owner would confirm, and a confident
+// yes retires with no owner form. The state text is built from what the HOST recorded, the caller's word labelled as its
+// claim. src/server/app.ts supplies the decider, runs the act on the owner-act path and owns every write. No Bun, no
 // OpenCode, no file access.
 import type { Contract } from "../contract/types"
 import type { Standing } from "./authority"
 import type { Decider, DeciderName, DeciderOutcome, DeciderRequest, UndecidedReason } from "./decider"
-import { deciderFinding, retireReason } from "./flag-decision"
+import { deciderFinding, excluded, notDecided, oneLine, recordLine, retireReason, when } from "./flag-decision"
 import type { RunState } from "./state"
 import type { LedgerInput } from "./store"
 
@@ -28,13 +19,9 @@ export const isRetireAction = (action: string): action is RetireAction => (RETIR
 export const RETIRE_QUESTION = "Is this run moot, superseded or unable to meet its outcome, so that retiring it changes no core direction?"
 
 /**
- * Which abort or archive calls go to the decider. Everything else is today's
- * native confirmation: the contract does not list `retire` in `autonomy.decide`
- * (T299: absent means nothing is decided internally), or a `kind: human`
- * criterion still waits for the owner (CORE_DIRECTION's "human-criterion"): the
- * contract named the owner. A human criterion waits until the owner approves
- * it; the host records an unsigned one as `by: "human"` with another status
- * ("awaiting owner sign-off"). Pure.
+ * Which aborts/archives go to the decider: only when `autonomy.decide` lists `retire` and no `kind: human` criterion still waits
+ * for the owner (the contract named the owner). An unsigned human criterion is recorded as `by: "human"` with another status
+ * ("awaiting owner sign-off"), so it still waits. Everything else gets the native confirmation. Pure.
  */
 export function decidableRetire(contract: Contract | undefined, state: Pick<RunState, "criteria">): { ok: true } | { ok: false; why: string } {
   if (!contract?.autonomy.decide?.includes("retire")) return { ok: false, why: "the contract does not decide retires inside the system" }
@@ -54,8 +41,6 @@ export type RetireStateInput = {
   reason?: string
 }
 
-const oneLine = (text: string) => text.replace(/\s+/g, " ").trim()
-const when = (at: number | undefined) => (at === undefined ? "" : ` at ${new Date(at).toISOString()}`)
 
 /**
  * The state the decider judges, built by the engine from what the host
@@ -82,9 +67,7 @@ export function retireStateText(input: RetireStateInput): string {
     ...(criteria.length
       ? criteria.map((c) => {
           const recorded = state.criteria[c.id] ?? { status: "unknown" as const, rejections: 0 }
-          return `  - ${c.id} (${c.check.kind}${contract.invariants.includes(c) ? ", invariant" : c.essential ? ", essential" : ", optional"}): ${recorded.status}${recorded.by ? ` by ${recorded.by}` : ""}${when(recorded.at)}${
-            recorded.detail ? `; ${oneLine(recorded.detail)}` : ""
-          }; rejected ${recorded.rejections} time(s).`
+          return `  - ${c.id} (${c.check.kind}${contract.invariants.includes(c) ? ", invariant" : c.essential ? ", essential" : ", optional"}): ${recordLine(recorded)}`
         })
       : ["  (none)"]),
     "Plan steps:",
@@ -122,24 +105,11 @@ export async function decideRetire(decider: Decider, request: DeciderRequest): P
     outcome = { decided: false, decider: "system-one", reason: "unavailable", detail: `the internal decider failed: ${error instanceof Error ? error.message : String(error)}` }
   }
   if (outcome.decided && outcome.answer) return { kind: "retired", decider: outcome.decider, decisionId: outcome.decisionId, confidence: outcome.confidence, rationale: outcome.rationale }
-  return {
-    kind: "fallback",
-    decider: outcome.decider,
-    answer: outcome.decided ? "no" : "undecided",
-    reason: outcome.decided ? "answered-no" : outcome.reason,
-    detail: outcome.decided ? outcome.rationale : outcome.detail,
-    ...(outcome.decided ? { decisionId: outcome.decisionId } : {}),
-  }
+  return { kind: "fallback", ...notDecided(outcome) }
 }
 
 /** What every retire event of this decision names: the run, the act asked for, who asked from where, and who was barred from deciding. */
 export type RetireEventFacts = { runId: string; lock: string; turn: number; action: RetireAction; actorSessionID: string; standing: Standing | "unknown"; /** The request's `exclude`: the goal's lineage and every session spawned below it, journalled as `excluded` with the decision. */ exclude?: string[]; /** Why `exclude` may be incomplete (the host's session list failed closed), journalled as `excludeIncomplete`. */ excludeIncomplete?: string }
-
-/** The sessions barred from the deciding panel, when the caller named them, and whether that list is whole. */
-const excluded = (facts: RetireEventFacts): { excluded?: string[]; excludeIncomplete?: string } => ({
-  ...(facts.exclude ? { excluded: facts.exclude } : {}),
-  ...(facts.excludeIncomplete ? { excludeIncomplete: facts.excludeIncomplete } : {}),
-})
 
 /** The decision an abort or archive runs on when the decider, not the owner, authorized it: what the act's own authority line names. */
 export type DeciderAct = { decider: DeciderName; decisionId: string; confidence: number; standing: Standing | "unknown"; /** The run's reason and transcript line: who decided, and what was found. */ reason: string }

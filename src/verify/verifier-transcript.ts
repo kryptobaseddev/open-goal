@@ -2,9 +2,7 @@
 import { relative } from "node:path"
 import type { VerifierVerdict } from "./pipeline"
 
-/** T107: parse the contract's verifier model/effort. Never throws — an unusable
- * value returns a `reason` so the caller falls back to the resolved default and
- * journals why. `#variant` on the model wins over a separate `effort`. */
+/** Parse the contract's verifier model/effort; never throws: an unusable value returns a `reason`, and `#variant` on the model wins over `effort`. */
 export function contractVerifierModel(v: { model?: string; effort?: string }): { ref?: { providerID: string; id: string; variant?: string }; label?: string; requested?: string; reason?: string } {
   const raw = (v.model ?? "").trim()
   const effort = (v.effort ?? "").trim()
@@ -90,12 +88,7 @@ export function compactTranscript(messages: unknown[]): unknown[] {
   })
 }
 
-/**
- * T044: an exchange is empty when the child's turn ended without any
- * assistant text or tool call after the last user message — the silent
- * GLM/zai failure mode observed on the main host (four rounds, no parts,
- * no tools, no text). Empty exchanges are retried once and always recorded.
- */
+/** True when the child's turn ended with no assistant text or tool call after the last user message (a silent provider failure); retried once, recorded. */
 export function exchangeEmpty(messages: unknown[]): boolean {
   let lastUser = messages.length
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -118,13 +111,8 @@ export function exchangeEmpty(messages: unknown[]): boolean {
 }
 
 /**
- * T016 fallback: when the verifier child ends without calling goal_verdict,
- * accept a fenced ```json block from its final assistant message as the
- * verdict. Same shape and normalization as the tool handler; recorded
- * distinctly as by:"verifier-fallback" so the audit trail never lies about
- * how the verdict arrived. Guards: only assistant messages (the prompt itself
- * demonstrates a fenced example), and at least one verdict id must belong to
- * the criteria this round asked about.
+ * When the verifier ends without goal_verdict, accept a fenced ```json block from its final assistant message, recorded as
+ * by:"verifier-fallback". Assistant messages only (the prompt shows a fenced example); some id must be one this round asked.
  */
 export function parseFallbackVerdicts(messages: unknown[], ids: Set<string>): VerifierVerdict[] {
   const valid = new Set(["proven", "not_proven", "contradicted"])

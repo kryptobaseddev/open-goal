@@ -10,7 +10,6 @@ import {
   TICK_CAPABILITIES,
   adapterFor,
   capabilityList,
-  isHarnessAdapter,
   tickAdapter,
   type HarnessAdapter,
 } from "../../src/engine/harness"
@@ -40,7 +39,6 @@ function surfaces(adapter: HarnessAdapter) {
 describe("the HarnessAdapter seam (C1)", () => {
   test("both paths are one interface, with identity and capabilities", () => {
     for (const adapter of [OPENCODE_ADAPTER, tick]) {
-      expect(isHarnessAdapter(adapter)).toBe(true)
       const identity = adapter.identity()
       expect(HARNESS_NAMES).toContain(identity.name)
       expect(identity.name).toBe(adapter.name)
@@ -96,7 +94,6 @@ describe("the HarnessAdapter seam (C1)", () => {
     for (const name of HARNESS_NAMES) {
       const adapter = adapterFor(name)
       const s = surfaces(adapter)
-      expect(isHarnessAdapter(adapter)).toBe(true)
       expect(adapter.name).toBe(name)
       expect(adapter.identity().name).toBe(name)
       expect(adapter.capabilities.start).toBe(s.admission.kind === "in-process")
@@ -125,7 +122,6 @@ describe("the HarnessAdapter seam (C1)", () => {
       const ctx = { location: { directory: root }, options: {} } as any
       const app = new GoalApp(ctx)
       expect(app.adapter).toBe(OPENCODE_ADAPTER)
-      expect(isHarnessAdapter(app.adapter)).toBe(true)
       const tickApp = new GoalApp(ctx, tickAdapter({ CLEO_HOOK_PROVIDER: "claude-code" }))
       await expect(tickApp.start()).rejects.toThrow("cannot admit a goal into the in-process engine")
     } finally {

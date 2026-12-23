@@ -2,6 +2,7 @@
 // cache); everything that changes per turn lives in the tail note.
 import type { Check, Contract, Criterion } from "./types"
 import { budgetUse, type RunState } from "../engine/state"
+import { fmtTokens } from "../util/tokens"
 
 const describeCheck = (check: Check): string => {
   switch (check.kind) {
@@ -59,9 +60,7 @@ export function renderSystemBlock(contract: Contract, lock: string, goalsRel = "
   if (contract.constraints.length) out.push(`Constraints: ${contract.constraints.join("; ")}`)
   if (contract.cleo?.tasks.length || contract.cleo?.saga || contract.cleo?.epics?.length) {
     const cleo = contract.cleo
-    // T171 — render the criterion → task map in the direction the worker needs:
-    // per task, which criterion's AC its gate evidence proves. Derived from the
-    // criteria's own `proves:`, never assigned by position.
+    // Per task, which criterion its gate evidence proves: derived from the criteria's own `proves:`, never assigned by position.
     const provesByTask = new Map<string, string[]>()
     for (const c of [...contract.criteria, ...contract.invariants])
       for (const ref of c.proves ?? []) {
@@ -81,8 +80,7 @@ export function renderSystemBlock(contract: Contract, lock: string, goalsRel = "
       : "no task is linked, so no evidence is written; the saga/epics above are a read-only rollup scope"
     out.push(`CLEO ${scope.length ? `${scope.join(" · ")} — ` : ""}${head}`)
   }
-  // v0.5.2 - a multi-task goal's run commits must cite every linked task id, or a
-  // later `cleo goal close` cannot bind the ones no commit names.
+  // A multi-task goal's commits must cite every linked task id, or a later `cleo goal close` cannot bind the uncited ones.
   const linked = contract.cleo?.tasks.map((t) => t.id) ?? []
   if (linked.length > 1)
     out.push(`Commit citation (REQUIRED, ${linked.length} linked tasks): because this work lands on main with no PR or task branch, every RUN COMMIT message must cite ALL of these ids — ${linked.join(", ")} — e.g. \`feat(${linked.join(",")}): …\` or a trailer listing them. A commit that cites only some of them leaves the rest open with a "neither cites" blocker when the tasks are closed through the bridge.`)
@@ -125,7 +123,6 @@ const fmtMs = (ms: number) => {
   const m = Math.round(ms / 60000)
   return m < 60 ? `${m}m` : `${Math.floor(m / 60)}h${m % 60 ? ` ${m % 60}m` : ""}`
 }
-export const fmtTokens = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n))
 
 export function boardLine(state: RunState, contract: Contract): string {
   return [...contract.criteria, ...contract.invariants]

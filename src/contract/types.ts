@@ -29,25 +29,13 @@ export type Criterion = {
   statement: string
   essential: boolean
   check: Check
-  /**
-   * v0.5.0 — the CLEO acceptance criteria this criterion's evidence demonstrates,
-   * `T<id>#AC<n>` (the same form as a `satisfies:` atom). This is the PRECISE,
-   * non-positional binding: when the criterion passes, the bridge links its
-   * evidence to exactly these ACs. Absent ⇒ the criterion proves no CLEO AC.
-   */
+  /** The CLEO ACs (`T<id>#AC<n>`) this criterion's evidence proves when it passes; a precise, non-positional binding. Absent ⇒ proves none. */
   proves?: GoalAcRef[]
 }
 
 /**
- * A CLEO acceptance-criterion reference (`proves:` on a criterion). Three
- * `satisfies:` forms are accepted and validated by the parser:
- *   `T1234#AC2`  a bare AC alias
- *   `T1234#<uuid>`  a criterion id
- *   `T1234#AC2@<14-digit pin>`  a pinned AC alias
- * CLEO widened GoalAcRef to all three (agreed 2026-10-16); a locked contract
- * should PREFER the uuid or pinned form, because a bare `AC2` drifts when a
- * task's criteria are renumbered. The type is deliberately loose; the parser
- * (`AC_REF` in parse.ts) is the authority.
+ * A CLEO acceptance-criterion reference (`proves:`): `T1234#AC2`, `T1234#<uuid>` or `T1234#AC2@<14-digit pin>`. Prefer the uuid or pinned form,
+ * since a bare `AC2` drifts when criteria are renumbered. The type is deliberately loose; the parser (`AC_REF` in parse.ts) is the authority.
  */
 export type GoalAcRef = `T${number}#${string}`
 
@@ -86,20 +74,11 @@ export type AmendClass = "timeout" | "budget" | "plan" | "recover"
 export const AMEND_CLASSES: readonly AmendClass[] = ["timeout", "budget", "plan", "recover"]
 
 /**
- * T170 — the owner-set autonomy ceiling. One explicit field instead of a
- * hand-tuned bundle, so "how much needs asking?" is a nameable choice.
- *
- * A level is a CEILING, never a grant: an explicit flag in the same block may
- * narrow what the level allows (e.g. `level: standard` + `on_stall: pause`), but
- * it can never widen it (`level: conservative` + `amend: [timeout]` still
- * grants nothing). Absent ⇒ today's behaviour exactly, so no existing contract
- * changes.
- *
- * No level touches the safety stops (src/engine/loop-stop.ts): a human
- * criterion, an outward/destructive act, a real blocker, and a contract/oracle
- * change always stop and ask. Budget and new-project stops keep their own
- * explicit waivers (`continue_past_budget`, `visit_new_projects`) rather than
- * being inferred from a level.
+ * The owner-set autonomy ceiling. A level is a CEILING, never a grant: an explicit flag in the same block may narrow it
+ * (`level: standard` + `on_stall: pause`) but never widen it (`level: conservative` + `amend: [timeout]` grants nothing).
+ * Absent ⇒ today's behaviour, so no existing contract changes. No level touches the safety stops (src/engine/loop-stop.ts):
+ * a human criterion, an outward/destructive act, a real blocker and a contract/oracle change always stop and ask. Budget
+ * and new-project stops keep their own explicit waivers (`continue_past_budget`, `visit_new_projects`), never inferred.
  */
 export type AutonomyLevel = "conservative" | "standard" | "full"
 export const AUTONOMY_LEVELS: readonly AutonomyLevel[] = ["conservative", "standard", "full"]
@@ -117,38 +96,22 @@ export const AUTONOMY_LEVEL_POLICY: Record<AutonomyLevel, { on_stall: "pause" | 
 }
 
 /**
- * T197 — owner act classes the contract may delegate to a lead agent
- * (`autonomy.delegate`). A delegate is a non-worker lead session: the goal's
- * recorded parent, a lead above it, or a session outside its lineage. It runs
- * the act through goal_manage, journaled with the delegation it used. The
- * goal's worker, and anything spawned below it, is never a delegate. A
- * delegated bless or protected rebase still needs every protected-path commit
- * in its range to carry the GitHub proof: merged on the pinned default branch
- * through a PR reviewed from outside the goal's lineage (src/engine/delegation.ts).
+ * Owner act classes a contract may delegate to a non-worker lead (`autonomy.delegate`); the worker lineage is never a delegate, and a protected
+ * act still needs GitHub proof for each protected-path commit (src/engine/delegation.ts).
  */
 export type DelegableAct = "rebase" | "bless"
 export const DELEGABLE_ACTS: readonly DelegableAct[] = ["rebase", "bless"]
 
 /**
- * T299 (owner ruling 2026-12-22): decision classes a run may decide inside the
- * system (`autonomy.decide`) instead of stopping for the owner. The routine
- * list is the CEILING, like autonomy.level: a contract lists at most these, the
- * engine decides at most what is listed (and may still fall back to the owner),
- * and absent ⇒ nothing is decided internally, exactly today's behaviour. The
- * classes follow the T296 escalation map (docs: escalation-map): flag (a cause
- * outside the criterion statement), block (the decision kind only), dispute
- * (host against verifier), stuck (repeated rejections inside the budget), amend
- * (the repair classes: timeout, recover, a check whose reference moved),
- * supersede, resume (restart, recovery, continuation, a failed owner-requested
- * verification), complete (follow-ups) and retire (abort or archive of a moot run).
+ * Decision classes a run may decide internally (`autonomy.decide`) instead of stopping for the owner. The list is a CEILING: a contract lists at most
+ * these, the engine decides at most what is listed (and may still ask the owner), and absent ⇒ nothing is decided internally. Classes
+ * (docs: escalation-map): flag (a cause outside the criterion statement), block (the decision kind only), dispute (host against verifier),
+ * stuck (repeated rejections inside the budget), amend (timeout, recover, a check whose reference moved), supersede, resume (restart,
+ * recovery, continuation, a failed owner-requested verification), complete (follow-ups) and retire (abort or archive of a moot run).
  */
 export const ROUTINE_DECISIONS = ["flag", "block", "dispute", "stuck", "amend", "supersede", "resume", "complete", "retire"] as const
 export type DecisionClass = (typeof ROUTINE_DECISIONS)[number]
-/**
- * T299: core-direction classes (class → what it changes), never decided inside
- * the run. `autonomy.decide` naming one is refused at parse time with the
- * reason, and the write-goal skill never writes one.
- */
+/** Core-direction classes (class → what it changes), never decided inside the run; naming one in `autonomy.decide` is refused at parse time. */
 export const CORE_DIRECTION: Readonly<Record<string, string>> = {
   outcome: "the outcome",
   scope: "the scope",
@@ -173,8 +136,7 @@ export type Autonomy = {
   /** Owner-set: what the stall detector does. `pause` (default) stops for the
    * owner; `continue` keeps a stalled-but-active run going with a report. */
   on_stall: "pause" | "continue"
-  /** v0.8.0: a first visit to a project this loop has never worked in does not
-   * stop it. Default false (the contract's stop rule applies). */
+  /** A first visit to a project this loop has never worked in does not stop it. Default false. */
   visit_new_projects?: boolean
   /** v0.8.0: an exhausted budget does not stop the loop. Default false. */
   continue_past_budget?: boolean
@@ -203,20 +165,12 @@ export type CleoGate = (typeof CLEO_GATES)[number]
  */
 export type CleoTaskLink = { id: string; acs?: Partial<Record<CleoGate, string[]>> }
 
-/**
- * T171 — the optional CLEO block, extended with the rollup scope. `saga`/`epics`
- * name where the goal's work lands in CLEO's hierarchy so the read-only rollup
- * can report proven vs unproven work for that saga and its epics. They add
- * nothing to what is written: evidence still goes through `cleo verify` only.
- */
+/** The optional CLEO block; `saga`/`epics` scope the read-only rollup and add nothing to what is written (evidence goes through `cleo verify` only). */
 export type CleoLinks = { saga?: string; epics?: string[]; tasks: CleoTaskLink[] }
 
 /**
- * T171 — the gate whose evidence CAN demonstrate a criterion, decided by the
- * criterion's OWN check (never its position). Kept beside the types so the
- * parser can warn about a `proves:` binding no gate can ever satisfy, and the
- * bridge uses the same rule. `diff` (a pass means paths are UNCHANGED), a
- * verifier verdict and a human sign-off prove no CLEO gate.
+ * The gate whose evidence CAN demonstrate a criterion, decided by its own check (never position); shared by parser and bridge. `diff`, a verifier
+ * verdict and a human sign-off prove no CLEO gate.
  */
 export const gateForCheck = (check: Check): CleoGate | undefined => {
   if (check.kind === "command") return /\btypecheck\b|\blint\b/.test(check.run) ? "qaPassed" : "testsPassed"
@@ -224,11 +178,7 @@ export const gateForCheck = (check: Check): CleoGate | undefined => {
   return undefined
 }
 
-/**
- * T169 — one declared workstream: a CLEO task under this goal, a named worker to
- * do it, and what that worker must return to be believed. Optional and additive:
- * a contract without workstreams behaves exactly as it did before.
- */
+/** One declared workstream: a CLEO task under this goal, a named worker, and what it must return to be believed. Optional and additive. */
 export type Workstream = {
   /** Stable handle inside the goal; unique, lowercase kebab-case. */
   id: string
@@ -260,9 +210,7 @@ export type Contract = {
   constraints: string[]
   criteria: Criterion[]
   invariants: Criterion[]
-  /** T100: the exact-run execution workspace (root-relative). Host checks, the
-   *  protect/diff base and the fingerprint resolve here; default is the project
-   *  root. `.opencode/goals/**` still resolves at the project root. */
+  /** The exact-run workspace (root-relative) for host checks, the protect/diff base and the fingerprint; default root. `.opencode/goals/**` stays at root. */
   workspace?: string
   /** v0.5.0 — the tasks this goal serves; T171 adds the rollup scope. */
   cleo?: CleoLinks

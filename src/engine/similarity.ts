@@ -1,9 +1,4 @@
-// T033 — admission-time existence and similarity probes (council
-// 20261003T162655Z-800c52ca): before a new slug is formed, /goal new checks
-// whether this intent already exists (exact slug or title) and surfaces
-// similar goals ranked, so duplicate intent is caught at the door. Pure and
-// unit-tested; the registry supplies candidates across live AND archived
-// goals (existence must survive archiving).
+// Admission-time existence and similarity probes for /goal new, over live AND archived goals (existence must survive archiving). Pure.
 
 const STOP = new Set([
   "the", "a", "an", "to", "for", "of", "and", "or", "in", "on", "at", "is", "are", "be", "it", "its",

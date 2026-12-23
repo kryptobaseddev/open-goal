@@ -1,16 +1,8 @@
-// T180 — owner-approved contract memory. A goal must not silently contradict a
-// decision the owner already accepted, so contract validation compares its
-// outcome and stop rules against a plain, text-readable projection of accepted
-// ADRs. The projection is optional and advisory:
-//
-//   * absent  → validation behaves exactly as today (one stat, no read);
-//   * present → a contradiction is a WARNING, never an error, so a contract that
-//               parses today keeps parsing, and the contract is never rewritten.
-//
-// The plugin stays CLEO-optional: nothing here reads `.cleo/cleo.db` or runs the
-// `cleo` CLI. The projection is `docs/adr/decisions.json` (format documented in
-// `docs/research/adr-guard.md`) and `scripts/adr-guard.ts` compiles it from the
-// ADR markdown sources.
+// Owner-approved contract memory: validation compares a contract's outcome and stop rules against accepted ADRs
+// projected to docs/adr/decisions.json (format: docs/research/adr-guard.md; compiled by scripts/adr-guard.ts).
+//   * absent  → one stat, no read, validation unchanged;
+//   * present → a contradiction is a WARNING, never an error: a contract that parses keeps parsing and is never rewritten.
+// CLEO-optional: nothing here reads .cleo/cleo.db or runs the cleo CLI.
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import type { Issue } from "./types"

@@ -14,11 +14,7 @@ import { bindingNote, captureFileDigests, demotionReason, inside, staleBindings,
 /** T214: the rows of a run's ledger that can decide a recorded human pass. T297: `outcome` reads a `criterion-decided` line. */
 export type LedgerRow = { type: string; criterion?: string; runId?: string; outcome?: unknown }
 
-/**
- * T179: both sides of a host/verifier disagreement, kept verbatim. The old
- * code replaced the host result with a verifier fail, so the verdict could not
- * say what the host had actually observed.
- */
+/** Both sides of a host/verifier disagreement, kept verbatim so the verdict says what the host observed. */
 export type Dispute = { host: string; verifier: string; verdict: "not_proven" | "contradicted"; reason?: string }
 
 export type CheckResult = {
@@ -80,16 +76,13 @@ export async function runHostCheck(check: Check, root: string, base: string | un
     case "absent": {
       const paths = check.paths?.length ? check.paths : ["."]
       const quoted = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
-      // T182: goal state is not evidence — the same resolved exclusion set the
-      // fingerprint uses, so a criterion can never be satisfied (or broken) by
-      // a run.json or ledger line.
+      // Goal state is not evidence: exclude the fingerprint's resolved store paths so no run.json or ledger line satisfies or breaks a criterion.
       const excludes = storeExcludePaths(root).map((rel) => quoted(`:(exclude)${rel}`)).join(" ")
       const cmd = isRepo(root, env)
         ? `git grep -n -I -E -e ${quoted(check.pattern)} -- ${paths.map(quoted).join(" ")} ${excludes}`
         : `grep -rnIE --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=goals -e ${quoted(check.pattern)} ${paths.map(quoted).join(" ")}`
       const result = await shell(cmd, root, 120)
-      // T212: a search that was stopped did not search. Its empty output is not
-      // "no matches", and a negative status means no process exited at all.
+      // A stopped search did not search: its empty output is not "no matches".
       if (result.stopped) return { pass: false, detail: result.stopped }
       if (result.exit < 0 || result.exit > 1) return { pass: false, detail: `search failed (exit ${result.exit}): ${tail(result.stderr, 3)}` }
       const matches = result.stdout.trim().split("\n").filter(Boolean)
@@ -105,9 +98,7 @@ export async function runHostCheck(check: Check, root: string, base: string | un
 }
 
 function failure(check: Extract<Check, { kind: "command" }>, result: ShellResult): string | undefined {
-  // T212: a stopped command is not a verdict about the command. Its status and
-  // output are empty by construction and must not be compared with what the
-  // check expects.
+  // A stopped command is no verdict: its empty status and output must not be compared with the expectation.
   if (result.stopped) return result.stopped
   if (result.timedOut) return `timed out after ${check.timeout ?? 300}s`
   const e = check.expect ?? { exit: 0 }
@@ -119,10 +110,7 @@ function failure(check: Extract<Check, { kind: "command" }>, result: ShellResult
 
 const collapse = (s: string) => s.replace(/\s+/g, " ").trim()
 
-/** T108: JUnit/XML bytes carry entity escapes (`&#10;`, `&quot;`, `&lt;`). A
- * verifier that quotes the *decoded* line it read (a newline, a quote mark) did
- * not match the raw XML, so a correct round was rejected as "quoted text not
- * found" — the live C5 failure. Decode both sides before comparing. */
+/** Decode JUnit/XML entity escapes so a verifier quoting the decoded line still matches the raw bytes; decode both sides before comparing. */
 export function decodeEntities(s: string): string {
   return s
     .replace(/&#x([0-9a-fA-F]+);/g, (m, h) => { try { return String.fromCodePoint(parseInt(h, 16)) } catch { return m } })
@@ -156,10 +144,7 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
   const { root } = deps
   const integrity: string[] = []
   const lock = await checkLock(deps.contractText, state.lock, deps.loadCore)
-  // T279: with core missing or broken only one provider could check. When the
-  // ledger names another provider (a core) as the one that wrote the current
-  // lock (T283: the amendment that wrote it, else the start), its lock algorithm
-  // may differ, so the mismatch is not proof of an edit; otherwise it is a changed contract.
+  // With only one lock provider able to check, a mismatch is no proof of an edit when the ledger names another provider as the current lock's writer.
   const started = !lock.ok && lock.sole ? deps.lockProvider?.() : undefined
   if (!lock.ok)
     integrity.push(
@@ -168,19 +153,14 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
         : "goal.yaml changed since the run started: the contract is sha256-locked for this run. The owner re-locks an amended contract with /goal amend confirm (audit-trailed, generation-bound) or aborts and starts fresh; a worker must never edit .opencode/goals/.",
     )
   if (contract.protect.length) {
-    // T193: an owner-blessed path is exempt only while it still holds the exact
-    // blob the owner blessed, so a later edit is caught again.
+    // An owner-blessed path is exempt only while it holds the exact blessed blob, so a later edit is caught again.
     const blessed = (f: string) => !!state.blessed?.some((b) => b.path === f && worktreeBlob(root, f, deps.env) === b.blob)
     const touched = changedSince(root, state.base.commit, deps.env).filter((f) => matchesAny(f, contract.protect) && !blessed(f))
     if (touched.length) integrity.push(`protected paths were modified: ${touched.slice(0, 10).join(", ")}. Restore them; do not change the oracle to make it pass.`)
   }
 
   const results: CheckResult[] = []
-  // T178: a verifier proof is bound to the bytes it quoted. Before anything
-  // re-runs, name every previously proven criterion whose cited files moved —
-  // and demote it in the state so the old pass cannot stand for bytes nobody
-  // checked. A host check is exempt: it runs again below and re-establishes its
-  // own result, so it is never bound to verifier evidence.
+  // A verifier proof binds the bytes it quoted: before anything re-runs, demote every proven verifier criterion whose cited files moved.
   const verifierIDs = new Set(contract.criteria.filter((c) => c.check.kind === "verifier").map((c) => c.id))
   const demotions = staleBindings(root, state.criteria, verifierIDs)
   for (const binding of demotions) {
@@ -193,15 +173,9 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
       detail: demotionReason(binding).slice(0, 600),
     }
   }
-  // T057: an owner-approved criterion is final against HOST re-checks too —
-  // a stale check (the live C15 needle case) must never stomp an explicit
-  // sign-off. The owner outranks every automated re-verification.
-  // T214: a pass recorded by a human is honoured only with a receipt the engine
-  // journaled for it, and only where the worker cannot write the store. Without
-  // that a worker on a harness with no write guard could grant itself a pass by
-  // writing run.json, and the host would take it as the owner's word. The caller
-  // says whether the worker can write the store: the run's own `harness` field
-  // cannot say it, because that field is in the same file.
+  // An owner-approved criterion is final even against host re-checks: a stale check must never stomp an explicit sign-off.
+  // A human pass is honoured only with a receipt the engine journaled, and only where the worker cannot write the store
+  // (else it could grant itself a pass by writing run.json). The caller says which: the run's own `harness` field cannot, being in the same file.
   const guarded = deps.guarded === true
   const signedOff = (id: string) => state.criteria[id]?.status === "pass" && state.criteria[id]?.by === "human"
   // The ledger is the audit: the owner's last word on a criterion within THIS
@@ -211,12 +185,7 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
   const start = events.findIndex((e) => e.type === "start" && e.runId === state.runId)
   const mine = start < 0 ? [] : events.slice(start)
   const lastWord = (id: string) => mine.findLast((e) => (e.type === "approve" || e.type === "reject") && e.criterion === id && (e.runId === undefined || e.runId === state.runId))
-  // T214: and an approval counts only when THIS process saw the owner give it.
-  // Both files above can be written by a worker on another harness that shares
-  // the project and has no write guard, so they are not proof on their own: a
-  // forged pass with a forged approve line, verified once on OpenCode, used to
-  // complete the goal. A process that has just restarted holds no receipt, so a
-  // pass recorded before it is not honoured and the owner is asked again.
+  // An approval counts only when THIS process saw it: both files are writable by an unguarded worker, so a restarted process asks the owner again.
   const seen = (id: string) => deps.receipts?.(id)
   const ownerFinal = (id: string) => signedOff(id) && guarded && seen(id) === "approve" && lastWord(id)?.type === "approve"
   /** Why a recorded human pass is not honoured; undefined when it is honoured, or when none is recorded. */
@@ -229,12 +198,7 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
     if (seen(id) === undefined) return "a human pass is not honoured without an approval this engine process saw the owner give: it was recorded before a restart, or written by someone else. Approve it again."
     return undefined
   }
-  // T297: a pass the internal decider gave a routine flag is honoured only
-  // for a criterion the flag path may decide, only with the run's own
-  // `criterion-decided` line AND only where the worker cannot write the store
-  // (T214): on an unguarded harness both files are the worker's to write, so
-  // neither is proof there. Never for an invariant or a human criterion: the
-  // flag path decides neither, so such a record was written by hand.
+  // A decider pass is honoured only for a flag-decidable criterion, with the run's `criterion-decided` line, on a guarded harness; never for invariants or human criteria.
   const decidable = new Set(contract.criteria.filter((c) => c.check.kind !== "human").map((c) => c.id))
   const recordedDecider = (id: string) => state.criteria[id]?.status === "pass" && state.criteria[id]?.by === "decider"
   const deciderFinal = (id: string) => decidable.has(id) && recordedDecider(id) && guarded && decidedPassRow(mine, id, state.runId) !== undefined
@@ -265,10 +229,7 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
 
   const semantic = contract.criteria.filter((c) => c.check.kind === "verifier")
   const strictExtra = contract.verification.mode === "strict" ? contract.criteria.filter((c) => isHostCheck(c.check) && results.find((r) => r.id === c.id)?.pass) : []
-  // T051: an owner-approved criterion (pass by:human) is final — the owner
-  // outranks the verifier, so re-verification must respect it permanently
-  // instead of re-running a child that can stomp an explicit sign-off.
-  // T297: a criterion the internal decider passed (and verification honours) is not re-judged either.
+  // An owner-approved or honoured decider pass is final: re-verification never re-runs a child that could stomp it.
   const toVerify = (contract.verification.mode === "host" ? [] : [...semantic, ...strictExtra]).filter((c) => !ownerFinal(c.id) && !deciderFinal(c.id))
   for (const c of [...semantic, ...strictExtra]) {
     if (results.some((r) => r.id === c.id)) continue
@@ -285,8 +246,7 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
         const checked = v ? checkQuotes(root, v) : { ok: false, why: run.error ? `verifier failed: ${run.error}` : "verifier returned no verdict" }
         const prior = results.findIndex((r) => r.id === c.id)
         const by: CheckResult["by"] = run.by === "verifier-fallback" ? "verifier-fallback" : "verifier"
-        // T178: a proven verdict is bound to the exact bytes the host just
-        // re-read. The digests ride in the result so the state can hold them.
+        // A proven verdict is bound to the bytes the host just re-read; the digests ride in the result.
         const evidence = checked.ok && v ? { files: captureFileDigests(root, v.evidence.map((e) => e.path)), at: Date.now() } : undefined
         const entry: CheckResult = {
           id: c.id,
@@ -298,10 +258,7 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
         }
         if (prior >= 0) {
           const hostSide = results[prior]!
-          // T179: the host ran its check and passed; the verifier then said the
-          // criterion is not proven. That is a disagreement between two honest
-          // machines — record both sides as `disputed` and let the owner decide,
-          // instead of folding it into a plain verifier fail.
+          // Host passed but the verifier says not proven: a disagreement for the owner, recorded as `disputed`, not a plain fail.
           if (v && (v.verdict === "not_proven" || v.verdict === "contradicted")) {
             results[prior] = {
               id: c.id,
@@ -328,8 +285,7 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
 
   const required = new Set([...contract.criteria.filter((c) => c.essential).map((c) => c.id), ...contract.invariants.map((c) => c.id)])
   const failed = results.filter((r) => required.has(r.id) && !r.pass && r.by !== "human")
-  // T179: a host/verifier disagreement is not a plain fail — it is a question
-  // for the owner. `passed` still cannot be true while one is open.
+  // A disagreement is a question for the owner, not a fail; `passed` cannot be true while one is open.
   const disputed = results.filter((r) => r.by === "disputed" && required.has(r.id)).map((r) => r.id)
   // T178: a demoted criterion only blocks when this round did not re-prove it.
   const reProven = new Set(results.filter((r) => r.pass).map((r) => r.id))
@@ -365,8 +321,7 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
     const c = [...contract.criteria, ...contract.invariants].find((x) => x.id === r.id)
     lines.push(`${r.id} ${required.has(r.id) ? "FAILED" : "not met (optional)"} [${r.by}] ${c?.statement ?? ""}\n    ${r.detail.replace(/\n/g, "\n    ")}`)
   }
-  // T297: a recorded decider pass that was not honoured is named, never
-  // silently skipped: the criterion was checked again as if no pass existed.
+  // A recorded decider pass that was not honoured is named, never silently skipped.
   for (const c of [...contract.criteria, ...contract.invariants]) {
     const why = deciderNotHonoured(c.id)
     if (!why) continue

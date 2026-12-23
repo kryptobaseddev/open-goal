@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { GoalView } from "../../src/rpc"
-import { cardAffordanceTab, cardCompactLines, cardExpandedLines, dashboardLines, wrap } from "../../src/tui/dashboard"
+import { cardAffordanceTab, cardCompactLines, dashboardLines, wrap } from "../../src/tui/dashboard"
 
 // T073 — card readability (the v0.3.1 completion's live defect: rows cut off
 // with no way to expand). Pinned here:
@@ -8,9 +8,7 @@ import { cardAffordanceTab, cardCompactLines, cardExpandedLines, dashboardLines,
 //      explicit expand affordance naming where the full rows live;
 //   2. truncated rows carry a `tab` click-through target — the matching
 //      panel tab holds their full text;
-//   3. the expanded view (the panel) renders every row FULLY at any width:
-//      statements wrap, never `…`;
-//   4. compact and expanded rendering are snapshot-tested.
+//   3. compact rendering is snapshot-tested.
 
 const at = 1_700_000_000_000
 
@@ -50,8 +48,6 @@ const view: GoalView = {
   flags: 0,
   updatedAt: at,
 }
-
-const render = (lines: { text: string }[]) => lines.map((l) => l.text).join("\n")
 
 describe("card readability (T073)", () => {
   test("wrap: long text becomes full-width lines, never an ellipsis", () => {
@@ -104,28 +100,8 @@ describe("card readability (T073)", () => {
     expect(progress).not.toContain("…")
   })
 
-  test("the expanded view renders every row fully at any width", () => {
-    const flat = (s: string) => s.replace(/\n/g, " ")
-    for (const width of [24, 40, 60, 100]) {
-      const lines = cardExpandedLines(view, at, width)
-      const text = render(lines)
-      expect(text).not.toContain("…")
-      // every criterion statement appears in full (as wrapped fragments)
-      for (const c of view.criteria) {
-        for (const w of c.statement.split(" ")) expect(text).toContain(w)
-      }
-      expect(flat(text)).toContain(view.title)
-      expect(text).toContain("plan")
-      expect(text).toContain("last verdict — failed")
-      // the plan is complete: every step, not just the active one
-      for (const s of view.steps) expect(flat(text)).toContain(s.title)
-    }
-  })
-
-  test("compact and expanded rendering are snapshot-tested", () => {
+  test("compact rendering is snapshot-tested", () => {
     expect(cardCompactLines(view, at, 40)).toMatchSnapshot("compact-40")
     expect(cardCompactLines(view, at, 60)).toMatchSnapshot("compact-60")
-    expect(cardExpandedLines(view, at, 46)).toMatchSnapshot("expanded-46")
-    expect(cardExpandedLines(view, at, 80)).toMatchSnapshot("expanded-80")
   })
 })

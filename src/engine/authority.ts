@@ -1,26 +1,17 @@
-// T207 — separation of duties for goal acts.
-//
-// Goals run without a human: a lead or orchestrator acts on the goals it
-// launched, and agents manage their own goals. Security comes from separation
-// of duties plus the independent verifier, never from proving a human:
-//
-//   - the WORKER of a goal (every session that has run it) and anything it
-//     spawned may never bless, approve, reject or rebase that goal by tool (a
-//     typed /goal command or an RPC act in its session is the owner's
-//     composer or TUI: the worker model only has tools, so those shipped
-//     flows stay, audited);
-//   - the goal's LINEAGE (its worker, the host-recorded parent chain above it
-//     and every goal spawned below it) may sign off a kind:human criterion only
-//     from the parent side, and never makes a protected change (bless, or a
-//     rebase over a range that touches a protected path). A merge alone proves
-//     nothing; an exception backed by an out-of-lineage review verdict is a
-//     follow-up;
+// Separation of duties for goal acts. Goals run without a human; security comes from
+// separation of duties plus the independent verifier, never from proving a human:
+//   - the WORKER of a goal (every session that has run it) and anything it spawned may never
+//     bless, approve, reject or rebase that goal by tool (a typed /goal command or an RPC act
+//     in its session is the owner's composer or TUI, since the worker model only has tools,
+//     so those flows stay, audited);
+//   - the goal's LINEAGE (its worker, the host-recorded parent chain above it and every goal
+//     spawned below it) may sign off a kind:human criterion only from the parent side, and
+//     never makes a protected change (bless, or a rebase over a range touching a protected
+//     path). A merge alone proves nothing;
 //   - a session OUTSIDE the lineage (the owner, another lead) may always act.
-//
-// The parent is only ever what the host observed: the session that invoked a
-// fresh start (handoff.fromSessionID). No tool argument, contract field or
-// environment variable can name one; every session ID here is the OpenCode
-// session the command or tool event was delivered on. Pinned by test/unit/authority.test.ts.
+// The parent is only what the host observed: the session that invoked a fresh start
+// (handoff.fromSessionID). No tool argument, contract field or environment variable can name
+// one; every session ID here is the session the command or tool event was delivered on.
 import type { RunState } from "./state"
 
 /** The acts that judge work: refused to the worker, restricted for lineage. */
@@ -82,14 +73,8 @@ export function goalLineage(target: RunLink, runs: readonly RunLink[]): Lineage 
 /** T297: a session as the host lists it, with the session that spawned it. */
 export type SessionLink = { id: string; parentID?: string | null }
 
-/**
- * T297 (AC2): every session spawned below `roots` — a session whose parentID
- * chain reaches any of them, however deep — plus the roots themselves. The
- * lineage above is read from run records, and a plain subagent never ran a
- * goal: no record names it, so it is not in `goalLineage` and its vote on the
- * goal's deciding panel was accepted. The host's session list is the source
- * (`sessions`); a parent cycle in that list is followed no further. Pure.
- */
+/** Every session spawned below `roots` at any depth, plus the roots, from the host's `sessions` list; a parent cycle stops the walk. Pure.
+ *  Needed because a plain subagent never ran a goal: no run record names it, so it is not in `goalLineage`. */
 export function spawnedSessions(roots: Iterable<string>, sessions: readonly SessionLink[]): string[] {
   const children = new Map<string, string[]>()
   for (const s of sessions) {
@@ -114,15 +99,10 @@ export type HostSessionList = { sessions: SessionLink[]; complete: true } | { se
 export const HOST_LIST_DEADLINE_MS = 2000
 
 /**
- * T297 (AC2): every session the host lists, each with the session that spawned
- * it, paged to the end, under one deadline. It fails closed: a host with no
- * `session.list` (the 2.0.22 typed API has none), a call that throws or
- * rejects on any page, a malformed page or entry, a listing that does not end
- * within 50 pages, or one that does not settle within `deadlineMs` yields
- * `complete: false` with why. The list is read filtered to `directory` and
- * unfiltered, and merged: the worker may sit under this directory while a
- * subagent it spawned is filed under another. A merged list that does not
- * name `mustInclude` (the worker's own session) is incomplete too.
+ * Every host-listed session with its spawner, paged under one deadline, read filtered to `directory` and unfiltered, then merged
+ * (the worker may sit under this directory while a subagent it spawned is filed under another).
+ * Fails closed (`complete: false` with why): no `session.list` (the 2.0.22 typed API has none), a throw or rejection on any page,
+ * a malformed page or entry, over 50 pages, past `deadlineMs`, or a merged list that does not name `mustInclude` (the worker's session).
  */
 export async function listHostSessions(session: unknown, directory: string, mustInclude: string, deadlineMs = HOST_LIST_DEADLINE_MS): Promise<HostSessionList> {
   const host = session as { list?: (query: Record<string, unknown>) => unknown } | null | undefined

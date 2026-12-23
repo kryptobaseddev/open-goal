@@ -1,24 +1,10 @@
-// T213 — one start, in the engine, free of Bun, OpenCode and ctx, that BOTH
-// callers use: the in-process engine (src/server/app.ts) and the runtime's bin
-// (cli/ocg.ts). Until this the bin had a thin start of its own, and each side
-// checked only its own view: a start after a finished run reported success
-// after a refused write, and the in-process engine overwrote a live run the bin
-// had started. Admission is therefore one function with the same checks in the
-// same order for both, and nothing is journaled as started until the run's row
-// is on disk.
-//
-// What is admission, and is shared: the slug's shape; one live goal per
-// session and one live run per goal, in memory and on disk; the locked
-// contract; the kickoff triage over the project's inventory; what the contract
-// needs from its harness; the supersedes pointer; the workspace; the rehearsal
-// of every command check; the lock re-check; the run itself; and last
-// supersession, which re-checks its predecessor before it writes. Every
-// refusal of admission comes before supersession, the one step that does
-// work, so a start admission refuses leaves the project as it found it. The
-// commit (commitStart) can still refuse after a predecessor was archived: a
-// live run found, or a refused write, just before the row is written. What
-// stays with the in-process engine is its richer kickoff on the admitted run:
-// workstreams, the handoff, the CLEO linkage and the kickoff prompt.
+// The one goal start (no Bun, OpenCode or ctx) shared by the in-process engine and the bin, same checks in the same order,
+// and nothing journaled as started until the run's row is on disk. Admission, in order: slug shape; one live goal per
+// session and one live run per goal (memory and disk); the locked contract; kickoff triage; harness needs; the supersedes
+// pointer; the workspace; rehearsal of every command check; the lock re-check; the run; last, supersession (which
+// re-checks its predecessor before writing). Every admission refusal precedes supersession, so a refused start leaves the
+// project as found. Accepted limit: commitStart can still refuse after a predecessor was archived (a live run found, or a
+// refused write, just before the row). The in-process engine keeps its richer kickoff (workstreams, handoff, CLEO, prompt).
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { contractProvider } from "../contract/provider"
@@ -109,11 +95,7 @@ export type StartAdmitted = {
   rehearsal: RehearsalRow[]
 }
 
-/**
- * T266: the stable code of each refusal, by its kind, so a caller that cannot
- * read prose (`cleo goal start`, through `ocg start --json`) can branch on it.
- * The reason stays the host's own words; the code never depends on them.
- */
+/** Stable code per refusal kind, so a caller that cannot read prose (`ocg start --json`) can branch on it; never derived from the reason text. */
 export type StartRefusalCode =
   | "E_SLUG"
   | "E_SESSION_BUSY"
@@ -166,11 +148,9 @@ const unrunnableSignature = (result: { raw?: unknown }): { unrunnable: boolean; 
 export async function admitStart(ports: StartPorts, request: StartRequest): Promise<StartAdmitted | StartRefused> {
   const { slug, sessionID, store, runs } = { ...request, store: ports.store, runs: ports.runs }
   const refuse = (code: StartRefusalCode, reason: string, supersedeAck?: StartRefused["supersedeAck"]): StartRefused => ({ ok: false, code, reason, ...(supersedeAck ? { supersedeAck } : {}) })
-  // T213: the id is a path segment of the goal folder and of every ledger and
-  // evidence path below it, so it is checked before the store is touched.
+  // The id is a path segment of the goal folder and every ledger/evidence path, so it is checked before the store is touched.
   if (!SLUG_SHAPE.test(slug)) return refuse("E_SLUG", `Refused: "${slug}" is not a goal id. Use lower-case letters, digits and dashes, starting with a letter or a digit.`)
-  // One live goal per session, and one live run per goal, in what the caller
-  // holds and on disk. Each side used to check only its own view.
+  // One live goal per session, and one live run per goal, both in what the caller holds and on disk.
   const current = runs.get(sessionID)
   if (current && !isTerminal(current.status))
     return refuse(
@@ -191,38 +171,22 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
       return refuse("E_SESSION_BUSY", `Launch refused: this session already owns "${onDisk.slug}" (${onDisk.status}), a run started outside this engine; no new run was started and that run is unchanged.`)
   }
   const elsewhere = live(slug)
-  // T203: callers read this result by its prefix — `Goal "` means "a run was
-  // created" (resolveLaunch, startClean, the picker's start act and
-  // /goal start). A refusal therefore begins with `Refused`.
+  // Callers read the result by prefix (`Goal "` means a run was created), so a refusal begins with `Refused`.
   if (elsewhere && elsewhere.sessionID !== sessionID) return refuse("E_GOAL_LIVE", `Refused: goal "${slug}" is already ${elsewhere.status} in another session (${elsewhere.sessionID}).`)
   const loaded = loadContract(store, ports.cache, slug)
   if ("error" in loaded) return refuse("E_CONTRACT", loaded.error)
   const { contract, lock, text } = loaded
   if (request.expectedLock && lock !== request.expectedLock) return refuse("E_LOCK", "Refused: contract changed after launch review; review the new locked bytes before starting.")
-  // T167: the same project inventory comparison that gates goal_prepare_launch
-  // gates every direct start, so a duplicate cannot slip past the review by
-  // name. It runs here, over a store-built inventory, so a start through the
-  // runtime's bin is gated exactly like one through the in-process engine. A
-  // `supersedes` pointer excludes its predecessor: that is replacement. A
-  // draft is not work in flight: starting THIS named goal is the owner's
-  // route, so other drafts (alternatives) do not block it.
+  // The inventory triage that gates goal_prepare_launch gates every direct start; a supersedes pointer excludes its predecessor, and drafts do not block.
   const assessment = kickoffTriage(projectInventory(store, runs.values(), ports.launches ? { launches: ports.launches() } : {}), slug, contract, { includeDrafts: false })
   store.ledger(slug, { type: "kickoff-triage", surface: `start:${request.source}`, decision: assessment.decision, mode: decideInterviewMode({ triage: assessment }).mode, sessionID, ...(assessment.targets.length ? { targets: assessment.targets } : {}) })
   if (assessment.decision !== "new") return refuse("E_TRIAGE", triageRefusal(assessment))
-  // T213: a contract says what it needs from its harness. A need this adapter
-  // cannot meet refuses the start, by name and with the way out, before any
-  // work is done: before a predecessor is superseded, and before the command
-  // rehearsal below.
+  // A harness need this adapter cannot meet refuses the start before any work (supersession, rehearsal).
   for (const need of missingCapabilities(request.adapter, contract)) {
     store.ledger(slug, { type: "capability-unsupported", lock, harness: request.adapter.identity().name, capability: need.capability, neededBy: need.neededBy, remedy: need.remedy })
     return refuse("E_CAPABILITY", unsupportedCapability(request.adapter, need))
   }
-  // T031: the supersession admission rule — a supersedes pointer must
-  // resolve, match the predecessor's lock, and the predecessor must be
-  // terminal (or the owner explicitly acknowledges superseding mid-flight).
-  // T258: only the pointer is checked here; the predecessor is superseded
-  // after the workspace, the rehearsal and the lock re-check, as the last
-  // step, so a refused start never archives it.
+  // Only the supersedes pointer is checked here (resolves, matches the lock, predecessor terminal or acknowledged); superseding is last, so a refused start never archives it.
   let supersession: { oldSlug: string; lockPrefix: string; predecessorRun: RunState | undefined } | undefined
   if (contract.supersedes) {
     const [oldSlug, lockPrefix] = contract.supersedes.split("@") as [string, string]
@@ -235,16 +199,9 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
       return refuse("E_SUPERSEDES", `Refused: "${oldSlug}" is still ${predecessorRun.status}. Superseding a live predecessor forks the audit trail — abort it first, or start with /goal start ${slug} acknowledge-supersede to record your explicit acknowledgment.`, { predecessor: oldSlug, status: predecessorRun.status })
     supersession = { oldSlug, lockPrefix, predecessorRun }
   }
-  // T036: start-time rehearsal — run every command check once BEFORE
-  // locking. A check whose text cannot run at all refuses the start; a
-  // legitimate red check is recorded as the baseline (a bug-fix goal
-  // SHOULD start red). The unrunnable signature is the shell's own
-  // failure (exit 126/127 or a zsh:/bash: diagnostic) — never a tool's
-  // stderr, so `grep missing-file` stays a valid red baseline.
+  // Rehearse every command check before locking: an unrunnable one (shell exit 126/127 or a zsh:/bash: diagnostic) refuses; a red one is the baseline.
   const commandChecks = [...contract.criteria, ...contract.invariants].filter((c) => c.check.kind === "command")
-  // T100: resolve the exact-run execution workspace. Checks, the protect base
-  // and the fingerprint all depend on git, so a workspace that is not itself a
-  // git work-tree root inside the project refuses the start.
+  // The workspace must be a git work-tree root inside the project: checks, the protect base and the fingerprint all depend on git.
   const workspace = contract.workspace?.trim()
   const exec = workspace && workspace !== "." ? resolve(ports.root, workspace) : ports.root
   if (exec !== ports.root && canonical(topLevel(exec) ?? "") !== canonical(exec))
@@ -266,8 +223,7 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
       return refuse("E_REHEARSAL", `Refused to start "${slug}": the check command for ${c.id} cannot run — ${diagnostic.trim()}. Command checks must be runnable from the project root; keep each on ONE line (YAML folded scalars keep newlines before indented lines) and rehearse the stored command. Fix goal.yaml and /goal start again.`)
     }
   }
-  // T268: the fingerprint is awaited here, before the last interrupt and lock
-  // checks, so nothing awaits between those checks and the commit below.
+  // Await the fingerprint before the last interrupt and lock checks, so nothing awaits between those checks and the commit.
   const startFingerprint = await fingerprint(exec)
   if (request.interrupted?.()) return refuse("E_INTERRUPTED", "Launch admission interrupted by host reload; no run created. Inspect the receipt and prepare a new review.")
   if (request.expectedLock) {
@@ -278,12 +234,7 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
   // run and the adapter can never disagree.
   const state = initialRun(contract, { sessionID, runId: runId(), lock, commit: headCommit(exec), harness: request.adapter.identity() })
   state.fingerprint = startFingerprint
-  // The one step that does work: flip the predecessor terminal, archive it
-  // (demote never delete), ledger both sides. T258: the rehearsal awaited, so
-  // the predecessor is read again and checked again here, with no await
-  // between that read, its write and its archive. Another start may have
-  // archived it, restarted it, or advanced or amended it meanwhile; then this
-  // start is refused and the predecessor is left exactly as it is.
+  // Supersede the predecessor (terminal, archived, ledgered) after re-reading and re-checking it with no await before the write; if it changed meanwhile, refuse and leave it.
   if (supersession) {
     const { oldSlug, lockPrefix, predecessorRun } = supersession
     const changed = (what: string) =>

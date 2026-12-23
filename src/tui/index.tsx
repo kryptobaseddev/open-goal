@@ -44,9 +44,7 @@ export default {
     let goalsDirectory: string | undefined
     let disposed = false
     let focusManagerSection: (() => void) | undefined
-    // OpenCode 2.0.26 can render a fullscreen session.panel while
-    // ui.panel.current() is null. Track the real mounted slot, not a guessed
-    // global toggle flag, and use its own documented close capability.
+    // The host can render a fullscreen panel while ui.panel.current() is null: track the mounted slot and use its own close.
     const mountedPanels = new Map<string, { close: () => void }>()
     const currentMountedPanel = () => {
       const route = context.ui.router.current()
@@ -84,17 +82,10 @@ export default {
         if (!disposed && goalsRefreshAgain) { goalsRefreshAgain = false; void ensureGoals(true) }
       }
     }
-    // T058: events are the fast path, not the only path. A subscription that
-    // attaches before the plugin registers, a dropped stream, or a reconnect
-    // must never freeze the dashboard at its first snapshot (the live defect:
-    // stuck on S1, 0/N criteria for a whole run). Renders and a periodic
-    // ticker re-fetch snapshots that went stale, so the view converges.
+    // Events are only the fast path: renders and a periodic ticker re-fetch stale snapshots, so a dropped stream never freezes the view.
     const STALE_MS = 4000
     const fetchedAt = new Map<string, number>()
-    // T317: after a reconnect the open decisions are taken from the server's snapshot (set below).
-    // T318: openDecisions replays the events that arrived while that snapshot was in flight. Only a
-    // snapshot requested after the reconnect (it takes the resync's token when it starts) ends the resync;
-    // a failed one leaves it open for the next refresh, so the session stays held meanwhile.
+    // After a reconnect, only a snapshot requested after it (replaying events that raced it) ends the resync; a failed one keeps it open.
     const openDecisions = new OpenDecisions()
     let resyncDecisions: (sessionID: string, decisionIds: string[], token: number) => void = () => {}
     const fetchView = async (sessionID: string) => {
@@ -139,13 +130,7 @@ export default {
       if (data.attention)
         void context.attention.notify({ title: "Goal", message: String(data.text ?? ""), notification: { when: "blurred" }, sound: { name: data.attention, when: "blurred" } })
     })
-    // T045: the post-goal summary lands as a dialog for the owner (headline
-    // as the toast, full text — provenance caveats, scope audit, follow-ups —
-    // in the dialog), only for the session the goal belongs to.
-    // T065: dialogs are not scrollable — the full text once overflowed off
-    // the screen; dialogs carry a screen-fit digest, the panel keeps the rest.
-    // A summary must not displace an unanswered native Composer decision.
-    // T317: a session can hold more than one open decision (a worker request beside an engine review; openDecisions above).
+    // The post-goal summary is a screen-fit dialog (dialogs don't scroll) for its own session, never displacing an open Composer decision.
     const pendingSummaries = new Map<string, { headline: string; text: string; status: string; title?: string; digest?: string }>()
     const summaryTitle = (data: any) => {
       const label = String(data.status ?? "summary").replace(/_/g, " ")
@@ -183,8 +168,7 @@ export default {
     // never synthesizes an answer or remembers a second popup choice.
     const offData = context.data.listen(({ details }: any) => {
       if (details?.type === "server.connected") {
-        // T317: a reconnect (a server crash, say) may have missed every decision.resolved;
-        // hold nothing seen before it, and take the open decisions from the snapshot.
+        // A reconnect may have missed every decision.resolved: hold nothing seen before it; take open decisions from the snapshot.
         openDecisions.clear()
         for (const id of [...pendingSummaries.keys()]) if (!requested.has(id)) flushSummary(id)
         for (const id of requested) { openDecisions.begin(id); void fetchView(id) }
@@ -212,11 +196,7 @@ export default {
       if (goalsRequested) void ensureGoals()
     }, STALE_MS)
 
-    // T056: the panel opens ON DEMAND (the v0.2 auto-open displaced the
-    // sidebar); the toggle command is keybindable beside OpenCode's
-    // session.sidebar toggle. T073: opening from the card's expand affordance
-    // lands on the tab whose content the sidebar truncated — the affordance
-    // is a click-through, not a dead hint.
+    // The panel opens on demand only (auto-open displaced the sidebar); opening from the card's expand lands on the truncated tab.
     let panelFocusPending = false
     const openPanel = () => {
       panelFocusPending = true // T074 sign-off fix: the panel TAKES focus on open so tab/↑↓/enter reach it (with the composer focused, tab cycled nothing)
@@ -403,8 +383,7 @@ export default {
           // PanelInput.width/focused are reactive host props; capturing a
           // number once leaves every wrapped line stale after a resize.
           const width = () => typeof input.width === "number" ? input.width : 46
-          // T074 sign-off fix: focus the panel once on open (the composer
-          // otherwise keeps swallowing tab/↑↓)
+          // Focus the panel once on open; otherwise the composer keeps swallowing tab/↑↓.
           if (input.name === PANEL_NAME && panelFocusPending && typeof input.focus === "function") {
             panelFocusPending = false
             try {
@@ -413,8 +392,7 @@ export default {
               // focus is best-effort; the palette/palette-command still works
             }
           }
-          // T074 sign-off fix: the Decisions tab is ALWAYS interactive —
-          // open decision rows first, then the always-applicable quick acts
+          // The Decisions tab is always interactive: open decision rows first, then the always-applicable quick acts.
           const rows = () => view() && tab() === "decisions" ? [...decisionRows(view()!), ...quickActRows(view()!)] : []
           const managerRows = () => orderedGoals(goalsList(), input.sessionID)
           const actions = () => { const g = selectedGoal(); return g ? managerActions(g, input.sessionID, !!view() && !isTerminal(view()!.status)) : [] }
@@ -540,15 +518,7 @@ export default {
       } as any),
     )
 
-    // Palette commands live in a keymap layer owned by the app slot's render
-    // component (createComponent gives it a stable owner; T050). T064: the
-    // layer MUST be mode:"global" — a layer without a mode defaults to
-    // "base", and base-mode layers are unreachable whenever a modal is open
-    // (the command palette itself registers mode:"modal",
-    // packages/tui/src/ui/dialog-select.tsx), so the palette listed zero
-    // Goal commands live. Proven by pty A/B: mode:"global" lists all 8,
-    // mode-less lists none. Matches the host's own palette layer (app.tsx
-    // Keymap.createLayer(() => ({ mode: "global", ... }))).
+    // The palette keymap layer must be mode:"global": base-mode layers are unreachable while a modal (the palette itself) is open.
     const currentSession = () => {
       const route = context.ui.router.current()
       return route.type === "session" ? route.sessionID : undefined
@@ -568,8 +538,7 @@ export default {
       const id = currentSession()
       return !!(id && views[id])
     }
-    // Owner-approved T086: lifecycle choices belong only in native Composer ask forms.
-    // Preserve attention/result notifications, never open a duplicate dialog.
+    // Lifecycle choices belong only in native Composer ask forms; keep notifications, never open a duplicate dialog.
     const offDecision = rpc.events.on("decision", (event: any) => {
       const data = event.data ?? {}
       const choices = (data.choices ?? []) as Array<{ label: string; act?: string; arg?: string; run?: string }>
@@ -628,14 +597,8 @@ export default {
                 title: "Goal: Toggle dashboard",
                 group: "Goal",
                 palette: true,
-                // T056/T074: the documented default was leader+g, but OpenCode
-                // 2.0.22 plugin keymap binds cannot join the leader chord
-                // (spike S28: leader+g / ctrl+x g / bare g never dispatch —
-                // the host's which-key table lists only host commands; a
-                // host tui.json bind for a plugin id did not dispatch
-                // either). F9 is the proven direct default (pty A/B); owners
-                // can rebind via their own tui.json on upgrades that fix the
-                // leader table.
+                // F9 by default: plugin keymap binds cannot join the host's leader chord (leader+g, ctrl+x g, bare g never dispatch,
+                // nor does a host tui.json bind for a plugin id); owners can rebind in their own tui.json once the leader table allows.
                 bind: "f9",
                 enabled: () => true,
                 run: () => togglePanel(),

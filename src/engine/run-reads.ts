@@ -1,7 +1,4 @@
-// Disk-backed run reads over the engine's in-memory run map and the store
-// (T173): which copy of a run a read sees. Pure apart from the store reads: no
-// host effect, no Bun, no ledger or run.json write. Moved out of app.ts
-// unchanged (T219, slice 3 of docs/research/app-split-plan.md).
+// Disk-backed run reads over the in-memory run map and the store: which copy a read sees. Pure apart from store reads: no host effect, no Bun, no writes.
 import { isTerminal, type RunState, type Status } from "./state"
 import type { Store } from "./store"
 
@@ -31,8 +28,7 @@ export function runIsFresh(store: RunStoreReader, state: RunState | undefined): 
   return recency(disk) <= recency(state)
 }
 
-/** T072 rule shared by every read path: a terminal in-memory sibling never
- *  shadows a live run. */
+/** Rule shared by every read path: a terminal in-memory sibling never shadows a live run. */
 export function shadowSafe(memory: RunState, disk: RunState): boolean {
   return !isTerminal(memory.status) && isTerminal(disk.status)
 }
@@ -57,10 +53,10 @@ export function findRunForSession(store: RunStoreReader, sessionID: string): Run
   return best
 }
 
-/** T173: resolve THIS session's run for a READ. Memory wins only when it is
- *  the generation on disk; an empty or stale memory falls back to disk. The
- *  lookup mutates nothing — no ledger write, no run.json write, no resume
- *  decision. Write paths adopt explicitly through adopt() after their guards. */
+/**
+ * Resolve THIS session's run for a READ. Memory wins only when it is the generation on disk; empty or stale memory falls back to disk.
+ * Mutates nothing (no ledger, run.json or resume decision); write paths adopt explicitly through adopt() after their guards.
+ */
 export function stateFor(reads: RunReads, sessionID: string | undefined): RunState | undefined {
   if (!sessionID) return undefined
   const held = reads.runs.get(sessionID)

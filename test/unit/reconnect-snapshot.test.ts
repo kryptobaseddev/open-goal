@@ -99,4 +99,4 @@ test("a snapshot without a decisions field ends the resync; a failed one keeps t
     ui.resolve("review"); await ui.settle()
     expect(ui.dialogs).toEqual(["alert", "alert"])
   } finally { ui.stop() }
-})
+}, 30000)

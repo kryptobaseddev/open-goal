@@ -1,15 +1,11 @@
-// Every CLEO process spawn the server makes, in one module: the cleo runner,
-// git, the scoped `bun test` report, the goal→CLEO evidence bridge, the
-// per-task link and the read-only rollup. Bun-only (`Bun.spawn`), so it lives
-// in src/server/, never src/engine/. `root` replaces `this.root`. Moved out of
-// app.ts unchanged (T220, slice 4 of docs/research/app-split-plan.md).
+// Every CLEO process spawn the server makes (cleo, git, scoped bun test, evidence bridge, task link, rollup); Bun-only, so it lives in src/server/.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { constants as osConstants } from "node:os"
 import { join, relative, resolve } from "node:path"
 import type { CleoTaskLink, Contract } from "../contract/types"
 import { CLEO_INSTALL_COMMAND, type Runner } from "../engine/cleo-link"
 import { acsByGateFromProves, readJunit, runBridge, sha256Hex, type BridgeReport, type CleoRun, type JunitRead, type TaskOutcome, type VitestReport } from "../engine/cleo-bridge"
-import { cleoReader, readRollup, type CleoRollup } from "../engine/cleo-rollup"
+import { cleoReader, readRollup, rollupInput, type CleoRollup } from "../engine/cleo-rollup"
 import type { RunState } from "../engine/state"
 import { runShell } from "../util/shell"
 import { why } from "../util/why"
@@ -38,9 +34,7 @@ export async function gitText(root: string, args: string[]): Promise<string> {
 
 /** The cleo CLI as a subprocess — the engine NEVER opens .cleo or its database. */
 export const cleoRun: CleoRun = async (argv) => {
-  // T198: with no cleo CLI on PATH the spawn itself rejects. Report that as
-  // a refusal the bridge and rollup render as the task's blocker, instead of
-  // failing the whole /goal command with a raw host error.
+  // No cleo CLI on PATH rejects the spawn: report it as a refusal shown as the task's blocker, not a raw host error that fails the command.
   try {
     const { stdout, exit } = await defaultRunner("cleo", argv, 120_000)
     return { stdout, exit }
@@ -143,26 +137,12 @@ export function cleoLinkFor(contract: Contract | undefined, task: CleoTaskLink):
   return { id: task.id, ...(acs ? { acs } : {}) }
 }
 
-/**
- * T171 — the read-only rollup for a live goal. Returns undefined when the
- * contract names no CLEO scope (so /goal status pays nothing and stays the
- * same view for a goal that never touched CLEO). Every failed read is carried
- * in `unread`; this never throws and never writes.
- */
+/** The read-only rollup for a live goal; undefined when the contract names no CLEO scope. Failed reads go to `unread`; never throws, never writes. */
 export async function cleoRollupFor(contract: Contract | undefined, state: RunState): Promise<CleoRollup | undefined> {
-  const cleo = contract?.cleo
-  if (!cleo) return undefined
-  const targets = { ...(cleo.saga ? { saga: cleo.saga } : {}), epics: cleo.epics ?? [], tasks: cleo.tasks.map((t) => t.id) }
-  if (!targets.saga && !targets.epics.length && !targets.tasks.length) return undefined
-  const goal = [...(contract?.criteria ?? []), ...(contract?.invariants ?? [])].map((c) => ({
-    id: c.id,
-    statement: c.statement,
-    status: state.criteria[c.id]?.status ?? ("unknown" as const),
-    essential: c.essential,
-    proves: c.proves ?? [],
-  }))
+  const input = rollupInput(contract, state)
+  if (!input) return undefined
   try {
-    return await readRollup(targets, cleoReader((argv) => cleoRun(argv)), goal)
+    return await readRollup(input.targets, cleoReader((argv) => cleoRun(argv)), input.goal)
   } catch {
     return undefined
   }

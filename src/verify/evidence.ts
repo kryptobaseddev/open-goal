@@ -1,10 +1,4 @@
-// T178 — a verifier verdict is bound to the bytes it read. The host re-reads
-// every quote at proof time (checkQuotes), but the proof used to survive the
-// file itself: a later round could carry an old "pass" whose cited line no
-// longer exists. This module captures the sha256 of every cited file at proof
-// time and, on the next verification, names the files that moved.
-//
-// Pure computation: reads files, never writes.
+// Binds a verifier verdict to the bytes it read: sha256 of every cited file at proof time, so the next round names files that moved. Pure: never writes.
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync } from "node:fs"
 import { isAbsolute, join, normalize, relative } from "node:path"

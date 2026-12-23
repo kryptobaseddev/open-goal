@@ -1,20 +1,9 @@
-// v0.7.0 - RECORDING a turn at Stop time, for a harness that is not OpenCode.
-//
-// The OpenCode adapter records a turn from its own event stream: the turn
-// counter, the repository fingerprint, whether the agent called the progress
-// tool, and whether a plan step moved. A CLI at a Stop event cannot see the
-// session - so this module records ONLY what a Stop-time observer can honestly
-// know, and says what it could not see:
-//
-//   always      the turn increment; the repository fingerprint (a move counts
-//               as progress); a claim the run already carries
-//   from the    a transcript the Stop payload points at, mined best-effort for
-//   payload     tool calls and a progress call - OPTIONAL, and its absence is
-//               never an error
-//
-// It never invents a tool call, a progress call or a live-check transition that
-// it did not observe. Everything is written through OCG's own store afterwards,
-// so records, ledger and schema stay identical to the adapter's.
+// Stop-time turn recording for a non-OpenCode harness, which cannot see the session: record only what a Stop observer can know.
+//   always        the turn increment; the repository fingerprint (a move counts as progress); a claim the run carries
+//   from payload  tool calls and a progress call mined best-effort from the transcript the Stop payload points at;
+//                 OPTIONAL, its absence is never an error
+// Never invents a tool call, progress call or live-check transition; writes through OCG's own store, so records, ledger
+// and schema match the adapter's.
 
 import { createHash } from "node:crypto"
 import { closeSync, fstatSync, openSync, readSync } from "node:fs"
@@ -30,11 +19,7 @@ export type RecordInputs = {
   payload?: string
   /** Read a transcript the payload points at. Absent/unreadable is fine. */
   readTranscript?: (path: string) => string | undefined
-  /**
-   * T270: read a transcript's bytes from `offset` to its end (see
-   * `readTranscriptFrom`). Preferred over `readTranscript`: the run keeps a
-   * cursor, so a tick parses only what was appended since the last one.
-   */
+  /** Reads a transcript from `offset` to its end (`readTranscriptFrom`); preferred over `readTranscript` so a tick parses only appended bytes. */
   readTranscriptFrom?: (path: string, offset: number, ino?: number) => TranscriptBytes | undefined
   now?: number
 }
@@ -42,11 +27,7 @@ export type RecordInputs = {
 /** T270: how many bytes each half of a cursor's content anchor covers. */
 const ANCHOR = 4096
 
-/**
- * T270: one read of a transcript. `bytes` run from `from` to the end of the
- * file; `before` is the up-to-ANCHOR bytes just before `from`, and `head` the
- * file's first up-to-ANCHOR bytes, so the caller can check its cursor's anchor.
- */
+/** One transcript read: `bytes` from `from` to EOF; `before` and `head` are the up-to-ANCHOR bytes before `from` and at the start, for the anchor check. */
 export type TranscriptBytes = { bytes: Uint8Array; from: number; ino: number; before: Uint8Array; head: Uint8Array }
 
 /** Up to `length` bytes of `fd` at `position`; fewer when the file ends first. */
@@ -61,12 +42,7 @@ function readAt(fd: number, length: number, position: number): Uint8Array {
   return out.subarray(0, got)
 }
 
-/**
- * T270: the bytes of `path` from `offset` to its end. The inode and size are
- * checked before any byte is read: another inode than `ino`, or a file shorter
- * than `offset`, is read from 0. A read that comes back short (the file shrank
- * after its size was taken) is read again from 0. Undefined when unreadable.
- */
+/** Bytes of `path` from `offset` to EOF, read from 0 on another inode, a file shorter than `offset` or a short read; undefined when unreadable. */
 export function readTranscriptFrom(path: string, offset: number, ino?: number): TranscriptBytes | undefined {
   let fd: number | undefined
   try {
@@ -88,11 +64,7 @@ export function readTranscriptFrom(path: string, offset: number, ino?: number): 
   }
 }
 
-/**
- * T270: a cursor's content anchor at `offset`: sha256 of the file's first
- * min(ANCHOR, offset) bytes, then of the min(ANCHOR, offset) bytes ending at
- * `offset` (the tail of `tail`'s parts, joined).
- */
+/** A cursor's content anchor at `offset`: sha256 of the first min(ANCHOR, offset) bytes, then of as many bytes ending at `offset`. */
 function anchorAt(head: Uint8Array, offset: number, ...tail: Uint8Array[]): string {
   const hash = createHash("sha256").update(head.subarray(0, Math.min(ANCHOR, offset)))
   let skip = tail.reduce((n, part) => n + part.length, 0) - Math.min(ANCHOR, offset)
@@ -136,17 +108,9 @@ function usableCursor(cursor: TranscriptCursor | undefined, path: string): Trans
 }
 
 /**
- * T270: the transcript's totals, parsing only the bytes after the run's cursor.
- * The file is read again from the start when it is another inode, is shorter
- * than the offset, shrank during the read, or no longer matches the cursor's
- * content anchor (its first 4 KB and the 4 KB before the offset), as after a
- * copytruncate rotation or a truncate that grew back past the offset or to
- * exactly the offset's length (T274). A cursor
- * without its totals or its anchor (an older run) gets one full read that
- * writes them. Not detected: a same-inode rewrite that keeps both anchored
- * windows byte for byte and changes only bytes between them. The cursor stops
- * at the last newline, so a line still being written is counted now and read
- * again next tick.
+ * The transcript's totals, parsing only bytes after the run's cursor. Reads from the start on another inode, a shorter file, a shrink mid-read,
+ * or a content-anchor mismatch (first 4 KB, 4 KB before the offset), as after copytruncate; a cursor lacking totals or anchor gets one full read.
+ * Not detected: a same-inode rewrite only between the anchored windows. The cursor stops at the last newline, so a partial line is read again next tick.
  */
 function minedIncrementally(state: RunState, path: string, read: NonNullable<RecordInputs["readTranscriptFrom"]>): Totals | undefined {
   const cursor = usableCursor(state.transcript, path)

@@ -1,29 +1,10 @@
-// v0.10.0 - the HarnessAdapter seam.
-//
-// One interface, two paths: the OpenCode in-process engine (`src/server/app.ts`)
-// and the CLEO Stop-time tick (`src/engine/tick.ts`). Before this module the two
-// paths were two code shapes with implicit differences; a harness was "whatever
-// OpenCode does" plus an env var for everything else. The seam makes the
-// difference explicit and declarative:
-//
-//   identity      who the harness is, in the shape the run records
-//   capabilities  what this harness can actually deliver, declared (never sniffed)
-//   admission     how a goal is admitted into a session
-//   continuation  how the host keeps the agent working after a turn
-//   events        how the host observes a turn ending
-//   forms         the native owner form surface, or null
-//   verification  whether the independent verifier child can run here
-//
-// A capability is a claim about behaviour, so the two must never disagree: the
-// surfaces are what a capability means, and `test/unit/harness-adapter.test.ts`
-// fails when a profile declares a capability it has no surface for. The matrix
-// (what each named harness can do) lives in `HARNESS_NAMES` / `adapterFor` and is
-// documented in docs/research/harness-adapter.md; `test/unit/harness-matrix.test.ts`
-// pins the table so the note cannot drift from the code.
-//
-// The TUI stays OpenCode-specific by owner decision (assumptions A1/A4 of the
-// adapter-seam contract): a harness with no TUI declares no TUI, it is never
-// asked to invent one.
+// The HarnessAdapter seam: one interface for the OpenCode in-process engine (src/server/app.ts) and the CLEO Stop tick
+// (src/engine/tick.ts), each harness declaring, never sniffed:
+//   identity, capabilities, admission (how a goal enters a session), continuation (how the host keeps the agent working),
+//   events (how a turn end is observed), forms (native owner forms, or null), verification (can the verifier child run)
+// A capability must have its surface: test/unit/harness-adapter.test.ts fails otherwise. The matrix (HARNESS_NAMES /
+// adapterFor) is documented in docs/research/harness-adapter.md and pinned by test/unit/harness-matrix.test.ts.
+// The TUI stays OpenCode-only by owner decision: a harness with no TUI declares none and is never asked to invent one.
 
 import type { TailKind } from "../contract/render"
 
@@ -58,13 +39,7 @@ export type HarnessCapabilities = {
   readonly transcript: boolean
   /** The harness reports its own version. */
   readonly version: boolean
-  /**
-   * T213: the owner can approve a criterion through a channel the worker cannot
-   * write. OpenCode has it: the write guard keeps the store from the agent's
-   * tools, and the engine honours only the approvals it watched the owner give
-   * (T214). A tick harness has none yet; T246 turns it on here, and the start
-   * reads this declaration and nothing else.
-   */
+  /** The owner can approve a criterion through a channel the worker cannot write; the start reads only this declaration. */
   readonly humanApproval: boolean
 }
 
@@ -74,21 +49,12 @@ export type HarnessIdentity = {
   version: string | null
   /** Null means "not known on this path" — never an empty array pretending to be a set. */
   capabilities: string[] | null
-  /**
-   * T211: the most times the harness re-triggers the agent from a Stop hook,
-   * where its documentation states a number (Kimi: 1). Absent means none is
-   * declared on this path, never that there is none.
-   */
+  /** The most Stop-hook re-triggers the harness documents (Kimi: 1); absent means none is declared, never that there is none. */
   continuationLimit?: number
 }
 
 /**
- * T214: whether a harness keeps the goal store out of the worker's reach with a
- * tool write guard. Only OpenCode installs one today (`execute.before` denies a
- * write under the store for every session). It is asked of the adapter that is
- * EXECUTING, never of a run's recorded producer: that record is in the file a
- * worker on an unguarded harness can write. When an adapter installs a guard,
- * declare it here.
+ * Whether the EXECUTING harness guards the goal store from worker tool writes (only OpenCode does); never ask a run's recorded producer, which a worker can write.
  * @param identity - The executing adapter's identity.
  * @returns True when a record in the store was written by the engine, not the worker.
  */
@@ -228,16 +194,8 @@ export const TICK_CAPABILITIES: HarnessCapabilities = {
 }
 
 /**
- * T211 — Kimi Code cannot continue a goal, and says so.
- *
- * Kimi Code's documentation: "Stop hooks can only re-trigger once to prevent
- * infinite loops" (Kimi Code CLI, Hooks (Beta), "Stop Hook Anti-Loop":
- * https://moonshotai.github.io/kimi-cli/en/customization/hooks.html, read
- * 2026-12-21). One re-trigger is not a loop, so `continuation` — keeping the
- * agent working turn after turn — is a capability Kimi does not have. The
- * profile withholds it, the limit is declared beside it for a caller to read,
- * and `tick()` refuses a goal that needs continuing instead of emitting a Stop
- * block that Kimi would honour only once.
+ * Kimi Code: Stop hooks re-trigger only once (https://moonshotai.github.io/kimi-cli/en/customization/hooks.html),
+ * so the profile withholds `continuation` and `tick()` refuses a goal that needs continuing.
  */
 export const KIMI_STOP_RETRIGGER_LIMIT = 1
 
@@ -260,10 +218,7 @@ function tickAdapterFor(name: DispatchedHarness): HarnessAdapter {
     verification: { kind: "host-only", reason: "the tick has no session to spawn the independent verifier child in" },
   }
   if (name !== "kimi") return tick
-  // Declared differences, not accidental ones (T211): the profile without
-  // continuation, no continuation surface, and an identity that records what
-  // Kimi can do — `continuation` is not in the list — and the limit. A name
-  // alone would not tell a reader of the run that this harness cannot continue.
+  // Declared, not accidental: no continuation capability or surface, and the identity records the limit for a reader of the run.
   return {
     ...tick,
     capabilities: KIMI_TICK_CAPABILITIES,
@@ -287,24 +242,3 @@ export function adapterFor(name: HarnessName): HarnessAdapter {
   return name === "opencode" ? OPENCODE_ADAPTER : tickAdapterFor(name)
 }
 
-/**
- * A runtime conformance check. TypeScript proves shape at compile time; this
- * proves the object the engine actually holds answers every member, which is
- * what the host test and the seam tests assert.
- */
-export function isHarnessAdapter(value: unknown): value is HarnessAdapter {
-  if (!value || typeof value !== "object") return false
-  const a = value as Partial<HarnessAdapter>
-  return (
-    HARNESS_NAMES.includes(a.name as HarnessName) &&
-    typeof a.capabilities === "object" &&
-    a.capabilities !== null &&
-    typeof a.identity === "function" &&
-    typeof a.admission === "function" &&
-    typeof a.continuation === "function" &&
-    typeof a.events === "function" &&
-    (a.forms === null || typeof a.forms === "object") &&
-    typeof a.verification === "object" &&
-    a.verification !== null
-  )
-}

@@ -10,6 +10,7 @@ import type { RunState, RunWriter } from "./state"
 import { type Lineage, withLineage } from "./lineage-store"
 import type { AmendmentRequest } from "./amendments"
 import { resolveStoreRoots, type StoreRoots } from "./store-root"
+import { writeAtomic } from "../util/atomic"
 
 export type LedgerEvent = { t: number; type: string; [key: string]: unknown }
 
@@ -27,15 +28,8 @@ export type RunGeneration = {
 /** A ledger event before its timestamp is stamped. */
 export type LedgerInput = { type: string; t?: number; [key: string]: unknown }
 
-/**
- * T233: the ledger event that announces a run.json transition is appended
- * AFTER that write, and only when the write landed, so "the ledger shows X"
- * implies "run.json reflects X" for every reader (resume, the board,
- * goal_status, verifiers, peers, the summary). A write the T172 guard refused
- * is a transition that never happened: its only line is the stale-write
- * receipt. A crash between the two writes leaves state without its event; the
- * ledger is the audit, and its readers tolerate a missing line.
- */
+/** Append a run.json transition's ledger events only AFTER the write landed, so "the ledger shows X" implies "run.json reflects X"; a refused
+ *  write's only line is its stale-write receipt, and a crash between the two leaves state without its event (readers tolerate that). */
 export function announceAfterWrite(ledger: (event: LedgerInput) => void, written: boolean, events: LedgerInput[] = []) {
   if (written) for (const event of events) ledger(event)
 }
@@ -85,8 +79,7 @@ export class Store {
   readonly roots: StoreRoots
   /** T172: this process's identity as a run writer. */
   private readonly writerStartedAt = Date.now() - Math.round(process.uptime() * 1000)
-  /** T172: one durable receipt per (writer, disk) generation pair per process,
-   * so a refused burst cannot fill the ledger with the same refusal. */
+  /** One durable receipt per (writer, disk) generation pair per process, so a refused burst cannot flood the ledger. */
   private readonly refused = new Set<string>()
   private readonly logLine: (line: string) => void
   /** T307: how readContract parses: the ADR projection root and where YAML warnings go; absent means the working directory and process.emitWarning, as always. */
@@ -103,12 +96,7 @@ export class Store {
     return join(this.goalsDir, slug)
   }
 
-  /**
-   * T150: the folder an existing goal actually lives in — the active store or,
-   * for a pre-flip run, the readable legacy store. Reads and run-state writes
-   * follow the bytes they belong to, so resuming a legacy run never silently
-   * copies it into the new store; a brand-new slug resolves to the active store.
-   */
+  /** The folder an existing goal lives in (active or legacy store), so resuming a legacy run never copies it; a new slug resolves to the active store. */
   locate(slug: string, options: { archived?: boolean } = {}): string {
     const base = options.archived ? this.archiveDir : this.goalsDir
     const legacyBase = options.archived ? this.roots.legacy.archive : this.roots.legacy.goals
@@ -163,10 +151,7 @@ export class Store {
     return { ...parseContract(text, { slug, ...this.contractOptions }), text }
   }
 
-  /** T108: the raw bytes plus any duplicated object keys. JSON.parse silently
-   * keeps the last duplicate, so a hand merge (the reported shape: two
-   * "updatedAt", "tokens", "tools", "lastUsageEmit") would otherwise become the
-   * run's state without anyone writing it on purpose. */
+  /** The raw bytes plus any duplicated object keys, since JSON.parse silently keeps the last duplicate of a hand merge. */
   readRunRaw(slug: string, options: { archived?: boolean } = {}): { text: string; duplicates: string[] } | undefined {
     const path = join(options.archived ? this.archivedPath(slug) : this.locate(slug), "run.json")
     if (!existsSync(path)) return undefined
@@ -174,14 +159,7 @@ export class Store {
     return { text, duplicates: duplicateJsonKeys(text) }
   }
 
-  /**
-   * T214: the lineage lines a record read from disk may carry into the
-   * engine: what the engine witnessed for its run (src/engine/lineage-store.ts),
-   * or nothing. A record can be written from outside OpenCode, by a worker on
-   * a harness that shares the project and has no write guard, so its own lines
-   * are never returned; everything else is as read. Unset where no lineage is
-   * judged (the bin), which reads the record as written.
-   */
+  /** Lineage a disk record carries: what the engine witnessed for its run, never the record's own lines (an unguarded worker may write them); unset: as written. */
   lineageOf?: (run: RunState) => Lineage | undefined
 
   readRun(slug: string, options: { archived?: boolean } = {}): RunState | undefined {
@@ -201,26 +179,9 @@ export class Store {
   }
 
   /**
-   * T172: write the run row, but never over a newer VALID generation.
-   *
-   * This is a real defect, seen twice in a sibling project: a dying engine's
-   * final `run.json` write landed after the owner had repaired the file and
-   * undid the repair. `revision` is a monotonic generation stamped by every
-   * accepted write, so the snapshot a writer holds names the generation it has
-   * seen. A write is refused when the disk row it would replace is valid and
-   *
-   *   - belongs to another run (a successor already took the row), or
-   *   - carries a higher revision (this writer's snapshot is behind).
-   *
-   * A malformed or partially-written disk file is NOT newer: it is the
-   * existing corruption path, and the repair must still write. A writer that is
-   * ahead (or level with) the disk is forward progress and writes normally.
-   *
-   * Refusal leaves the disk bytes untouched and journals one `stale-write`
-   * receipt naming both generations; nothing is a silent no-op.
-   *
-   * `replace` is the explicit new-run path (a different runId deliberately
-   * takes the row over); only the host's start path passes it.
+   * Write the run row, but never over a newer VALID generation: refused when the valid disk row belongs to another run or carries a higher
+   * revision (a dying engine's late write once undid an owner's repair). A malformed disk file is not newer, so a repair still writes.
+   * A refusal leaves disk untouched and journals one `stale-write` receipt. `replace` is the start path's explicit new-run takeover.
    */
   writeRun(state: RunState, options: { replace?: boolean } = {}): RunWriteOutcome {
     const slug = state.slug
@@ -285,7 +246,7 @@ export class Store {
     mkdirSync(dir, { recursive: true })
     const path = join(dir, `contract-${lock}.yaml`)
     if (existsSync(path)) return
-    this.writeAtomic(path, text)
+    writeAtomic(path, text)
   }
 
   /** Redo an accepted generation from a durable host write-ahead receipt.
@@ -303,21 +264,17 @@ export class Store {
     if (!read || !holds(read.text, request.lock) && !holds(read.text, request.nextLock)) throw new Error("Amendment disk contract changed outside the reviewed generation")
     if (request.commit.state.lock !== request.nextLock || request.commit.state.runId !== state.runId) throw new Error("Invalid host write-ahead state")
     const result = state.lock === request.nextLock ? state : request.commit.state
-    // T172: the commit re-read the run above and bound this exact runId/lock.
-    // Carry that just-read generation so a legitimate amendment commit is
-    // forward progress even when its write-ahead snapshot predates it.
+    // Carry the commit's just-read generation, so a legitimate amendment commit is forward progress even when its snapshot predates it.
     result.revision = Math.max(result.revision ?? 0, state.revision ?? 0)
     // Everything fallible that writes nothing is prepared before beforeAdopt.
     const lockedText = holds(read.text, request.lock) ? read.text : this.lockedText(request.slug, request.runId, request.lock)
     const writesContract = !holds(read.text, request.nextLock)
-    // T309: what the new generation supersedes is persisted before any reader
-    // can see it adopted (goal.yaml, run.json), never after; a write that then
-    // fails or is refused before the run adopts the lock hands it back.
+    // Persist what the new generation supersedes before any reader can see it adopted; a write that then fails or is refused hands it back.
     try {
       hooks.beforeAdopt?.()
       this.writeContractSnapshot(request.slug, request.runId, request.lock, lockedText)
       this.writeContractSnapshot(request.slug, request.runId, request.nextLock, request.nextText)
-      if (writesContract) this.writeAtomic(this.contractPath(request.slug), request.nextText)
+      if (writesContract) writeAtomic(this.contractPath(request.slug), request.nextText)
       if (state.lock !== request.nextLock) {
         const write = this.writeRun(result)
         if (!write.written) throw new Error(`The run row on disk is a newer generation (${write.disk.revision}) than this accepted amendment (${write.mine.revision}); the accepted generation was not written over it`)
@@ -344,10 +301,10 @@ export class Store {
     const dir = join(this.locate(slug), "evidence", runId)
     mkdirSync(dir, { recursive: true })
     const kept = join(dir, `divergent-${discarded.lock}-${Date.now()}.yaml`)
-    this.writeAtomic(kept, discarded.text)
+    writeAtomic(kept, discarded.text)
     const current = this.readContract(slug)
     if (!current || !checkLockSettled(current.text, discarded.lock).ok) throw new Error("Disk contract changed again during restore; nothing written")
-    this.writeAtomic(this.contractPath(slug), locked)
+    writeAtomic(this.contractPath(slug), locked)
     return kept
   }
 
@@ -360,16 +317,7 @@ export class Store {
     return text
   }
 
-  private writeAtomic(path: string, text: string) {
-    const tmp = `${path}.${process.pid}.${Date.now()}.tmp`
-    const fd = openSync(tmp, "wx", 0o600)
-    try { writeSync(fd, text); fsyncSync(fd) } finally { closeSync(fd) }
-    renameSync(tmp, path)
-  }
-
-  /** The last n ledger events, oldest first; tolerant of a torn final line. T288: a line that is
-   *  JSON but not an object (null, a number, a string, an array) is skipped like a torn one, so a
-   *  reader such as ocg tick never reads a field of it. */
+  /** The last n ledger events, oldest first; a torn final line or a non-object JSON line is skipped. */
   recent(slug: string, n: number): LedgerEvent[] {
     const path = join(this.locate(slug), "ledger.jsonl")
     if (!existsSync(path)) return []

@@ -1,14 +1,8 @@
-// T056 — the dashboard rework. The v0.2 panel streamed raw ledger actions:
-// a wall of text, programmatic, not designed for human use — and the sidebar
-// was completely overtaken. Everything here is PURE: the compact card is
-// capped at 12 lines, the panel is organized into Now / Progress / Decisions
-// / Goals tabs with plain-language criteria and a C/I/S legend footer, and
-// actionable rows become keyboard-selectable models the TUI renders as
-// native Select components. The raw ledger timeline is gone from the UI (it
-// stays in the file).
+// Pure dashboard models: a 12-line sidebar card, a tabbed panel, and keyboard-selectable rows the TUI renders as native Selects.
 import type { GoalSummary, GoalView, StorePaths, TimelineEntry } from "../rpc"
-import { bar, byLabel, elapsed, endStateCopy, fit, fmtTokens, goalFolder, statusOf, type Line, type Tone } from "./format"
+import { bar, byLabel, endStateCopy, fit, goalFolder, statusOf, type Line, type Tone } from "./format"
 import { tracerLines } from "./tracer"
+import { fmtTokens } from "../util/tokens"
 import { isTerminal } from "../engine/state"
 
 
@@ -17,11 +11,7 @@ export const DASHBOARD_TABS: DashboardTab[] = ["now", "progress", "decisions", "
 
 const provenCount = (view: GoalView) => view.criteria.filter((c) => c.status === "pass").length
 
-/** (A) The sidebar card: hard-capped at 12 lines. Status, one progress bar,
- *  the current step, the next action, ONE action-required line — never a
- *  timeline. T073: rows that the width truncates carry a `tab` hint naming
- *  the panel tab that holds their full text, and the card always ends with
- *  an explicit expand affordance (F9 opens it). */
+/** The sidebar card, capped at 12 lines: truncated rows name the panel tab holding their full text; the last line is the expand affordance. */
 export function cardCompactLines(view: GoalView, now: number, width = 40): Line[] {
   const st = statusOf(view.status)
   const lines: Line[] = []
@@ -46,67 +36,17 @@ export function cardCompactLines(view: GoalView, now: number, width = 40): Line[
   }
   const tokens = view.usage.tokens ? ` · ${fmtTokens(view.usage.tokens)} tok` : ""
   lines.push({ text: fit(`turn ${view.turn}${tokens}`, width), tone: view.budgetRatio >= 0.8 ? "warning" : "muted" })
-  // T071: at a terminal state the card says the loop stopped and where the
-  // follow-ups live (the progress note is moot then). Compact form: the slug
-  // path fits the sidebar; the full line lives in the banner and the panel.
+  // At a terminal state the card says the loop stopped and where the follow-ups live, compact enough for the sidebar.
   const stopped = endStateCopy(view.status, view.slug, view.store)
   if (stopped) lines.push({ text: fit(`■ loop stopped — follow-ups: ${goalFolder(view.store, view.slug)}`, width), tone: stopped.tone })
   else if (view.progress) lines.push({ text: fit(`↻ ${view.progress.note}`, width), tone: "muted", tab: "now" })
-  // T073: the expand affordance always occupies the card's last line — the
-  // cap stays 12; the sections the width truncated name their panel tab so
-  // the affordance is a click-through, not a dead hint. Short enough to stay
-  // readable at the narrowest sidebar.
+  // The expand affordance always takes the card's last line (the cap stays 12), short enough for the narrowest sidebar.
   const tabs = [...new Set(lines.filter((l) => l.tab && l.text.includes("…")).map((l) => l.tab!))]
   const affordance = tabs.length
     ? `↳ F9 → ${TAB_LABEL[tabs[0] as DashboardTab]}${tabs.length > 1 ? ` (+${tabs.length - 1})` : ""}`
     : "↳ full card — F9"
   lines.push({ text: fit(affordance, width), tone: "info" })
   return lines.slice(0, 12)
-}
-
-/** (T073) The expanded card: the same shape as the compact card but EVERY
- *  row rendered fully — statements wrap to the width instead of truncating
- *  with `…`, and nothing is dropped for line count. Rendered in the panel
- *  (the compact card's affordance opens it at the matching tab); pure and
- *  snapshot-tested alongside the compact card. */
-export function cardExpandedLines(view: GoalView, now: number, width = 46): Line[] {
-  const st = statusOf(view.status)
-  const lines: Line[] = []
-  const emit = (text: string, tone: Tone, opts: { bold?: boolean; tab?: DashboardTab } = {}) => {
-    const [first, ...rest] = wrap(text, width)
-    if (first === undefined) return
-    lines.push({ text: first, tone, ...(opts.bold ? { bold: true } : {}), ...(opts.tab ? { tab: opts.tab } : {}) })
-    for (const r of rest) lines.push({ text: r, tone })
-  }
-  emit(`◎ GOAL ${st.icon} ${st.label}${view.reason ? ` — ${view.reason}` : ""}`, st.tone, { bold: true })
-  const stopped = endStateCopy(view.status, view.slug, view.store)
-  if (stopped) emit(stopped.text, stopped.tone)
-  emit(view.title, "base", { bold: true, tab: "now" })
-  if (view.actionRequired) emit(`⚑ ${view.actionRequired}`, "error", { bold: true, tab: "decisions" })
-  lines.push({ text: `criteria ${bar(provenCount(view), view.criteria.length)} ${provenCount(view)}/${view.criteria.length}`, tone: provenCount(view) === view.criteria.length && view.criteria.length ? "success" : "muted", tab: "progress" })
-  // every criterion, failing first — the compact card's 3-row focus set
-  // fully expanded here
-  const ordered = [...view.criteria].sort((a, b) => (a.status === "fail" || a.status === "disputed" ? -1 : b.status === "fail" || b.status === "disputed" ? 1 : a.status === "stale" ? -1 : b.status === "stale" ? 1 : 0))
-  for (const c of ordered) {
-    const mark = c.status === "pass" ? "✓" : c.status === "fail" ? "✗" : c.status === "claimed" ? "◐" : c.status === "stale" ? "⚠" : c.status === "disputed" ? "⚖" : "·"
-    const tone: Tone = c.status === "pass" ? "success" : c.status === "fail" || c.status === "disputed" ? "error" : c.status === "stale" ? "warning" : "muted"
-    emit(`${mark} ${c.invariant ? "I" : "C"} ${c.id} — ${c.statement}`, tone, { tab: "progress" })
-    if (c.detail && c.status !== "pass") emit(`  ${c.detail}`, tone)
-  }
-  if (view.steps.length) {
-    lines.push({ text: "plan", tone: "base", bold: true })
-    for (const s of view.steps) emit(`S ${s.id} ${s.status === "done" ? "✓" : s.status === "active" ? "▸" : "·"} ${s.title}`, s.status === "active" ? "info" : s.status === "done" ? "success" : "muted", { tab: "now" })
-  }
-  const elapsedMs = elapsed(view, now)
-  const tokens = view.usage.tokens ? ` · ${fmtTokens(view.usage.tokens)} tok` : ""
-  const spend = view.usage.cost ? ` · $${view.usage.cost.toFixed(2)}` : ""
-  lines.push({ text: `turn ${view.turn} · ${Math.floor(elapsedMs / 60000)}m${tokens}${spend}`, tone: view.budgetRatio >= 0.8 ? "warning" : "muted" })
-  if (view.progress) emit(`↻ ${view.progress.note}${view.progress.next ? ` → ${view.progress.next}` : ""}`, "muted", { tab: "now" })
-  if (view.verdict) {
-    lines.push({ text: `last verdict — ${view.verdict.passed ? "passed" : "failed"}`, tone: view.verdict.passed ? "success" : "warning", bold: true })
-    for (const l of view.verdict.lines.slice(0, 5)) emit(`  ${l.split("\n")[0]}`, view.verdict.passed ? "success" : "warning")
-  }
-  return lines
 }
 
 /** Word-wrap text to width: the expanded view's "every row fully" guarantee —
@@ -132,10 +72,7 @@ export const wrap = (text: string, width: number): string[] => {
 
 const TAB_LABEL: Record<DashboardTab, string> = { now: "Now", progress: "Progress", decisions: "Decisions", goals: "Goals" }
 
-/** T073: the panel tab the compact card's expand affordance opens on — the
- *  highest-priority section the sidebar width truncated (decisions first,
- *  then criteria, then step/progress). Undefined when nothing truncated:
- *  F9 opens the panel where it was. */
+/** The panel tab the card's expand affordance opens on: the highest-priority truncated section; undefined when nothing truncated. */
 export function cardAffordanceTab(view: GoalView, now: number, width = 40): DashboardTab | undefined {
   const order: DashboardTab[] = ["decisions", "progress", "now"]
   const truncated = new Set(cardCompactLines(view, now, width).filter((l) => l.tab && l.text.includes("…")).map((l) => l.tab!))
@@ -144,10 +81,7 @@ export function cardAffordanceTab(view: GoalView, now: number, width = 40): Dash
 
 const humanKinds = new Set(["verdict", "approve", "reject", "amend-proposed", "amended", "blocked", "complete", "summary", "flag", "attached", "paused", "resumed", "aborted", "budget_limited", "backstop_limited", "superseded-by", "approve ", "reject ", "criterion-decided", "retire-decided", "flag-fallback", "retire-fallback"])
 
-/** (T074 sign-off fix) Quick acts: owner actions that ALWAYS make sense for
- *  the goal's current state — the Decisions tab is interactive even when no
- *  decision is open (the owner's "nothing to select" defect: a wall of text
- *  whenever the run is quiet). */
+/** Quick acts: owner actions that always fit the goal's state, so the Decisions tab stays interactive with no open decision. */
 export function quickActRows(view: GoalView): ActionRow[] {
   const rows: ActionRow[] = []
   if (["running", "waiting", "verifying"].includes(view.status)) {
@@ -208,10 +142,7 @@ export function decisionRows(view: GoalView): ActionRow[] {
   return rows
 }
 
-/** (T065) Dialogs are not scrollable on the real TUI: a full post-goal
- *  summary (~50 lines) overflowed off the owner's screen. Everything shown
- *  in a dialog goes through this digest: headline, the first lines, and a
- *  pointer to where the rest lives. */
+/** Screen-fit digest for everything in a dialog (TUI dialogs don't scroll): headline, first lines, and where the rest lives. */
 export function dialogDigest(title: string, text: string, maxLines = 14, maxCols = 100, store?: StorePaths): string {
   const lines = text.split("\n").map((l) => (l.length > maxCols ? `${l.slice(0, maxCols - 1)}…` : l))
   const head = lines.slice(0, maxLines)
@@ -219,13 +150,7 @@ export function dialogDigest(title: string, text: string, maxLines = 14, maxCols
   return [title, ...head, ...(rest > 0 ? [`… +${rest} more lines — full text: the Goal panel (F9) or ${goalFolder(store)} evidence` ] : [])].join("\n")
 }
 
-/** (B) the tabbed panel body. Pure; snapshot-tested. T073: the panel is the
- *  expanded view of the compact card — every row wraps to the width instead
- *  of truncating with `…`, so nothing the card cut off is unreadable here at
- *  any width (the TUI passes the panel's real width). T074 sign-off fixes:
- *  the ACTIVE tab is bracketed (visual structure beyond a wall of text),
- *  section headers carry rules, and the Decisions tab ALWAYS renders a
- *  keyboard-selectable act list (open decisions first, then quick acts). */
+/** The tabbed panel body (pure): rows wrap instead of truncating, the active tab is bracketed, and Decisions always lists selectable acts. */
 export function dashboardLines(view: GoalView, tab: DashboardTab, now: number, width = 46, goals: GoalSummary[] = []): Line[] {
   const st = statusOf(view.status)
   const lines: Line[] = []
@@ -303,8 +228,7 @@ export function dashboardLines(view: GoalView, tab: DashboardTab, now: number, w
   }
 
   lines.push({ text: "", tone: "base" })
-  // T073: the legend wraps to two short lines so it never truncates at the
-  // panel's narrowest width
+  // The legend wraps to two short lines so it never truncates at the panel's narrowest width.
   lines.push({ text: fit("C criterion · I invariant · S plan step", width), tone: "muted" })
   lines.push({ text: fit("↑↓/tab/enter to act", width), tone: "muted" })
   return lines

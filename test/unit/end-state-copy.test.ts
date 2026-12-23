@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import type { Contract } from "../../src/contract/types"
 import { initialRun } from "../../src/engine/state"
 import { bannerText } from "../../src/tui/format"
-import { cardCompactLines, cardExpandedLines, dialogDigest } from "../../src/tui/dashboard"
+import { cardCompactLines, dialogDigest } from "../../src/tui/dashboard"
 import { buildPostGoalSummary } from "../../src/summary/build"
 import { M } from "../../src/server/messages"
 import type { GoalView } from "../../src/rpc"
@@ -77,9 +77,6 @@ describe("end-state copy (T071)", () => {
       const compact = cardCompactLines(view, 1, 60).map((l) => l.text).join("\n")
       expect(compact.toLowerCase()).toContain("stopped")
       expect(compact).toContain(".cleo/goals/demo/")
-
-      const expanded = cardExpandedLines(view, 1, 60).map((l) => l.text).join("\n")
-      expect(expanded.toLowerCase()).toContain("stopped")
     }
     // a live goal never claims the loop stopped
     const running = bannerText(viewOf("running"))

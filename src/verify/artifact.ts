@@ -69,12 +69,8 @@ export function artifactDiscrepancies(actual: RuntimeProvenance, expected: {
   lock?: string
   minVersion?: string
   /**
-   * T124: a package installed from the npm registry cannot report the release
-   * tag's Git revision in `source.version` (it reports the version label), so
-   * the owner accepted that channel for this project. When set, the revision
-   * label is replaced by `packageVersion === releaseVersion`; every other rule
-   * (package source, outdated, caller binding, every artifact byte, version
-   * floor) still applies, so the proof is the bytes, not the channel.
+   * An npm-installed package reports its version label, not the tag's Git revision, so the owner accepted that channel: the
+   * revision check becomes `packageVersion === releaseVersion`; every other rule still applies, so the proof is the bytes.
    */
   acceptPackageAtTag?: boolean
   /** The release version the tag was cut for; required with `acceptPackageAtTag`. */
