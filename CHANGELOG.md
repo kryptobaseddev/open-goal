@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **`readStatus` for the live goal is about twice as fast (T324, #145).** Without a slug, `readStatus` (`@cleocode/goal/status`, and `ocg status --json`, which calls it) read every goal's run.json and parsed the locked contract twice per call, once for the CLEO rollup input and once for the reply. It now reads them once per call and passes that view to both; nothing is cached across calls. The duplicate-key scan every run.json read goes through copies plain string runs in one slice and tests ASCII whitespace without a regex, with the same result. On a 20-goal fixture (`scripts/bench-status.ts`, median of 20 runs) the all-goals read went from about 1.5 ms to about 0.7 ms, about 190x the spawned `ocg status --json` (about 135 ms) where it was about 87x; one goal stays about 0.09 ms. The output is unchanged.
+
 ## 0.14.2 — 2026-12-23
 
 A run can now retire a moot goal inside the system: under `autonomy.decide: retire`, an abort or an archive asked through `goal_manage` goes to the internal decider before the owner, and a session can withdraw an owner decision its own request raised. Owner decisions are kept apart from worker requests: a worker's request no longer cancels an open engine decision or a confirmation the owner started, and while a confirmation the owner started is pending on a run, whatever its status, the decider is not asked past it, and a `goal_flag` the decider could settle, `goal_propose_amendment` and `goal_recover_divergence` are refused. Decisions a run's end makes moot close, every settled decision is announced once, after its write, and a TUI reconnect keeps the decisions raised or closed while its snapshot is in flight. A release tag must now contain `origin/main`, and the release loop documents how to recover when main moves after tagging.
