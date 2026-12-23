@@ -470,6 +470,24 @@ describe("HostGuard with one file guarded (T214)", () => {
     expect(guard.check("shell", sh(nest(40, "ls")), project)).toContain("nested too deeply")
   })
 
+  test("T306: a distinct relative cd at each of 16 nested process substitutions is bounded by the check budget", () => {
+    const { data, project, guard } = withLineage()
+    const STORE = join(data, "opencode", "open-goal")
+    const nest = (levels: number, body: string) => {
+      let command = body
+      for (let i = levels; i >= 1; i--) command = `cd d${i}; cat <(${command})`
+      return command
+    }
+    const started = performance.now()
+    // Each level doubles the directories to read from, so 16 levels pass the budget and fail closed.
+    expect(guard.check("shell", sh(nest(16, "ls")), project)).toContain("too many to read")
+    expect(guard.check("shell", sh(nest(16, `rm -rf ${STORE}`)), project)).toBeString()
+    expect(performance.now() - started).toBeLessThan(500)
+    // Within the budget the same shape is still judged.
+    expect(guard.check("shell", sh(nest(4, "ls")), project)).toBeUndefined()
+    expect(guard.check("shell", sh(nest(4, `rm -rf ${STORE}`)), project)).toBeString()
+  })
+
   test("the store keeps its rule, the file keeps its own, and neither borrows the other's", () => {
     const { data, project, file, guard } = withLineage()
     const store = join(data, "opencode", "open-goal")
