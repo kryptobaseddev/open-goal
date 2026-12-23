@@ -8,7 +8,7 @@ import { join, relative } from "node:path"
 import type { CleoTaskLink, Contract } from "../contract/types"
 import { CLEO_INSTALL_COMMAND, type Runner } from "../engine/cleo-link"
 import { acsByGateFromProves, junitToVitestJson, runBridge, sha256Hex, type BridgeReport, type CleoRun, type TaskOutcome } from "../engine/cleo-bridge"
-import { cleoReader, readRollup, type CleoRollup } from "../engine/cleo-rollup"
+import { cleoReader, readRollup, rollupInput, type CleoRollup } from "../engine/cleo-rollup"
 import type { RunState } from "../engine/state"
 import { runShell } from "../util/shell"
 import { why } from "../util/why"
@@ -93,19 +93,10 @@ export function cleoLinkFor(contract: Contract | undefined, task: CleoTaskLink):
  * in `unread`; this never throws and never writes.
  */
 export async function cleoRollupFor(contract: Contract | undefined, state: RunState): Promise<CleoRollup | undefined> {
-  const cleo = contract?.cleo
-  if (!cleo) return undefined
-  const targets = { ...(cleo.saga ? { saga: cleo.saga } : {}), epics: cleo.epics ?? [], tasks: cleo.tasks.map((t) => t.id) }
-  if (!targets.saga && !targets.epics.length && !targets.tasks.length) return undefined
-  const goal = [...(contract?.criteria ?? []), ...(contract?.invariants ?? [])].map((c) => ({
-    id: c.id,
-    statement: c.statement,
-    status: state.criteria[c.id]?.status ?? ("unknown" as const),
-    essential: c.essential,
-    proves: c.proves ?? [],
-  }))
+  const input = rollupInput(contract, state)
+  if (!input) return undefined
   try {
-    return await readRollup(targets, cleoReader((argv) => cleoRun(argv)), goal)
+    return await readRollup(input.targets, cleoReader((argv) => cleoRun(argv)), input.goal)
   } catch {
     return undefined
   }

@@ -7,8 +7,9 @@
 // native Select components. The raw ledger timeline is gone from the UI (it
 // stays in the file).
 import type { GoalSummary, GoalView, StorePaths, TimelineEntry } from "../rpc"
-import { bar, byLabel, elapsed, endStateCopy, fit, fmtTokens, goalFolder, statusOf, type Line, type Tone } from "./format"
+import { bar, byLabel, endStateCopy, fit, goalFolder, statusOf, type Line, type Tone } from "./format"
 import { tracerLines } from "./tracer"
+import { fmtTokens } from "../contract/render"
 import { isTerminal } from "../engine/state"
 
 
@@ -62,51 +63,6 @@ export function cardCompactLines(view: GoalView, now: number, width = 40): Line[
     : "↳ full card — F9"
   lines.push({ text: fit(affordance, width), tone: "info" })
   return lines.slice(0, 12)
-}
-
-/** (T073) The expanded card: the same shape as the compact card but EVERY
- *  row rendered fully — statements wrap to the width instead of truncating
- *  with `…`, and nothing is dropped for line count. Rendered in the panel
- *  (the compact card's affordance opens it at the matching tab); pure and
- *  snapshot-tested alongside the compact card. */
-export function cardExpandedLines(view: GoalView, now: number, width = 46): Line[] {
-  const st = statusOf(view.status)
-  const lines: Line[] = []
-  const emit = (text: string, tone: Tone, opts: { bold?: boolean; tab?: DashboardTab } = {}) => {
-    const [first, ...rest] = wrap(text, width)
-    if (first === undefined) return
-    lines.push({ text: first, tone, ...(opts.bold ? { bold: true } : {}), ...(opts.tab ? { tab: opts.tab } : {}) })
-    for (const r of rest) lines.push({ text: r, tone })
-  }
-  emit(`◎ GOAL ${st.icon} ${st.label}${view.reason ? ` — ${view.reason}` : ""}`, st.tone, { bold: true })
-  const stopped = endStateCopy(view.status, view.slug, view.store)
-  if (stopped) emit(stopped.text, stopped.tone)
-  emit(view.title, "base", { bold: true, tab: "now" })
-  if (view.actionRequired) emit(`⚑ ${view.actionRequired}`, "error", { bold: true, tab: "decisions" })
-  lines.push({ text: `criteria ${bar(provenCount(view), view.criteria.length)} ${provenCount(view)}/${view.criteria.length}`, tone: provenCount(view) === view.criteria.length && view.criteria.length ? "success" : "muted", tab: "progress" })
-  // every criterion, failing first — the compact card's 3-row focus set
-  // fully expanded here
-  const ordered = [...view.criteria].sort((a, b) => (a.status === "fail" || a.status === "disputed" ? -1 : b.status === "fail" || b.status === "disputed" ? 1 : a.status === "stale" ? -1 : b.status === "stale" ? 1 : 0))
-  for (const c of ordered) {
-    const mark = c.status === "pass" ? "✓" : c.status === "fail" ? "✗" : c.status === "claimed" ? "◐" : c.status === "stale" ? "⚠" : c.status === "disputed" ? "⚖" : "·"
-    const tone: Tone = c.status === "pass" ? "success" : c.status === "fail" || c.status === "disputed" ? "error" : c.status === "stale" ? "warning" : "muted"
-    emit(`${mark} ${c.invariant ? "I" : "C"} ${c.id} — ${c.statement}`, tone, { tab: "progress" })
-    if (c.detail && c.status !== "pass") emit(`  ${c.detail}`, tone)
-  }
-  if (view.steps.length) {
-    lines.push({ text: "plan", tone: "base", bold: true })
-    for (const s of view.steps) emit(`S ${s.id} ${s.status === "done" ? "✓" : s.status === "active" ? "▸" : "·"} ${s.title}`, s.status === "active" ? "info" : s.status === "done" ? "success" : "muted", { tab: "now" })
-  }
-  const elapsedMs = elapsed(view, now)
-  const tokens = view.usage.tokens ? ` · ${fmtTokens(view.usage.tokens)} tok` : ""
-  const spend = view.usage.cost ? ` · $${view.usage.cost.toFixed(2)}` : ""
-  lines.push({ text: `turn ${view.turn} · ${Math.floor(elapsedMs / 60000)}m${tokens}${spend}`, tone: view.budgetRatio >= 0.8 ? "warning" : "muted" })
-  if (view.progress) emit(`↻ ${view.progress.note}${view.progress.next ? ` → ${view.progress.next}` : ""}`, "muted", { tab: "now" })
-  if (view.verdict) {
-    lines.push({ text: `last verdict — ${view.verdict.passed ? "passed" : "failed"}`, tone: view.verdict.passed ? "success" : "warning", bold: true })
-    for (const l of view.verdict.lines.slice(0, 5)) emit(`  ${l.split("\n")[0]}`, view.verdict.passed ? "success" : "warning")
-  }
-  return lines
 }
 
 /** Word-wrap text to width: the expanded view's "every row fully" guarantee —

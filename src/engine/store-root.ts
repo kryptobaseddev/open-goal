@@ -6,7 +6,7 @@
 // default, ADR-001) and keeps `.opencode/goals` readable as the legacy path, so
 // a project mid-transition still sees its old runs. See
 // docs/research/agnostic-goal-store-seam.md for the seam and what is left.
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs"
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path"
 
 /** Bumped only when the on-disk shape changes: `<goals>/<slug>/goal.yaml` +
@@ -23,10 +23,6 @@ export const LEGACY_ARCHIVE_REL = ".opencode/goals-archive"
 export const CANONICAL_GOALS_REL = ".cleo/goals"
 export const CANONICAL_ARCHIVE_REL = ".cleo/goals-archive"
 
-/** The layout new runs target: the canonical `.cleo/goals` store. Kept separate
- *  from the resolved default on purpose, so a test can name the target layout
- *  without depending on which default this build resolves. */
-export const DEFAULT_TARGET_LAYOUT: StoreLayout = "cleo"
 /** The layout this build resolves when no override is configured. T150: the
  *  0.11.0 release shipped the override with the legacy default; this release
  *  flips the default to the canonical store (ADR-001). */
@@ -240,35 +236,3 @@ export function storePathKind(roots: StoreRoots, rel: string): "active" | "activ
   return undefined
 }
 
-const goalFolders = (dir: string): string[] => {
-  if (!existsSync(dir)) return []
-  return readdirSync(dir, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && existsSync(join(dir, d.name, "goal.yaml")))
-    .map((d) => d.name)
-}
-
-/** A read-only description another harness (or the CLI) can print: which root
- *  this project resolved, under which layout, and what currently lives there. */
-export type StoreDescriptor = {
-  protocolVersion: typeof STORE_PROTOCOL_VERSION
-  layout: StoreLayout
-  explicit: boolean
-  goals: string
-  archive: string
-  legacy: { goals: string; archive: string }
-  live: number
-  archived: number
-}
-
-export function describeStore(roots: StoreRoots): StoreDescriptor {
-  return {
-    protocolVersion: roots.protocolVersion,
-    layout: roots.layout,
-    explicit: roots.explicit,
-    goals: roots.goalsRel,
-    archive: roots.archiveRel,
-    legacy: { goals: roots.legacy.goalsRel, archive: roots.legacy.archiveRel },
-    live: goalFolders(roots.goals).length,
-    archived: goalFolders(roots.archive).length,
-  }
-}

@@ -341,5 +341,3 @@ export function ownerTargetRefusal(action: string, owned: ReadonlyArray<{ slug: 
   return `No goal is bound to this session and this session has no recorded stake in the ${liveCount} live goal${liveCount === 1 ? "" : "s"}, and none is waiting on the owner. /goal list shows them — /goal ${action} <slug> names one, or /goal attach <slug> works on it here.`
 }
 
-/** Every engine notice comes from M — the unit suite pins none is actionless. */
-export const MESSAGE_BUILDERS = Object.keys(M)

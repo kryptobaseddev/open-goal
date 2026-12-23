@@ -5,8 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { goalStatus } from "../../src/cli/status"
 import { parseContract } from "../../src/contract/parse"
-import { adapterFor } from "../../src/engine/harness"
-import { opencodeIdentity } from "../../src/engine/harness-identity"
+import { OPENCODE_ADAPTER, adapterFor } from "../../src/engine/harness"
 import { initialRun } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
 
@@ -29,7 +28,7 @@ function project(name: string, harness: "present" | "absent" | "kimi") {
   const parsed = parseContract(CONTRACT, { slug: "demo" })
   const run = initialRun(parsed.contract!, {
     sessionID: "ses_x", runId: "r1", lock: parsed.lock, now: 1000,
-    ...(harness === "present" ? { harness: opencodeIdentity("0.9.5") } : harness === "kimi" ? { harness: adapterFor("kimi").identity() } : {}),
+    ...(harness === "present" ? { harness: OPENCODE_ADAPTER.identity({ version: "0.9.5" }) } : harness === "kimi" ? { harness: adapterFor("kimi").identity() } : {}),
   })
   store.writeRun(run)
   return { root, store, runPath: join(store.dir("demo"), "run.json") }

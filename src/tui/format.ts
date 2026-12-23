@@ -3,6 +3,7 @@
 // without a terminal.
 import type { GoalView, StorePaths } from "../rpc"
 import { decidedNote } from "../engine/state"
+import { fmtTokens } from "../contract/render"
 import { tracerLines } from "./tracer"
 
 export type Tone = "base" | "muted" | "success" | "warning" | "error" | "info"
@@ -40,8 +41,6 @@ export function fmtDuration(ms: number): string {
   const h = Math.floor(m / 60)
   return `${h}h${m % 60 ? ` ${String(m % 60).padStart(2, "0")}m` : ""}`
 }
-
-export const fmtTokens = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n))
 
 export const elapsed = (view: GoalView, now: number) => view.activeMs + (view.activeSince !== null ? Math.max(0, now - view.activeSince) : 0)
 

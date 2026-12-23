@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { HostGuard, caseInsensitive, shellTargets } from "../../src/server/host-guard"
+import { HostGuard, shellTargets } from "../../src/server/host-guard"
 
 // T197 round 3, HIGH 1: the host store (records with the pinned remote, and
 // the GitHub mirror) is refused by every spelling; an unresolvable shell write
@@ -170,7 +170,7 @@ describe("HostGuard (T197 round 3)", () => {
       "HOME=/tmp; printf x > $HOME/.local/share/opencode/open-goal/r.json",
       'git -C "$HOME/../data/opencode/open-goal/delegation/p/mirror.git" update-ref refs/heads/main HEAD',
       ...(real.startsWith("/private/") ? [`printf x > ${real.slice(8)}/r.json`] : []),
-      ...(caseInsensitive(real) ? [`printf x > ${real.toUpperCase()}/r.json`] : []),
+      ...(real.toUpperCase() !== real && existsSync(real.toUpperCase()) ? [`printf x > ${real.toUpperCase()}/r.json`] : []),
     ]
     for (const command of refused) expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
     for (const command of ["printf x > out.txt", "git -c user.name=a -c user.email=b commit -qam x", "cp a b && mv b c", "printf x > /dev/null 2>&1", "git config core.hooksPath .githooks", "printf x > .git/hooks/post-commit", "ls ~/.local/share"])

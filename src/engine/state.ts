@@ -3,6 +3,8 @@
 // host acting on owner policy) can start, resume, pause, abort or approve.
 import type { Contract } from "../contract/types"
 import type { HarnessIdentity } from "./harness-identity"
+import type { LockSkew } from "../contract/provider"
+import type { LedgerInput } from "./store"
 
 export type Status =
   | "running"
@@ -306,4 +308,11 @@ export const budgetUse = (state: RunState, contract: Contract, now = Date.now())
   if (b.cost_usd) parts.push({ name: "cost", used: state.usage.cost, limit: b.cost_usd })
   const ratio = parts.reduce((max, p) => Math.max(max, p.used / p.limit), 0)
   return { active, parts, ratio }
+}
+
+/** T276: a lock only the other provider reproduces is accepted; journal the skew once per run. */
+export function noteLockSkew(run: RunState, skew: LockSkew | undefined, store: { ledger(slug: string, event: LedgerInput): unknown }, source: "tick" | "engine"): void {
+  if (!skew || run.lockSkew === skew.core) return
+  run.lockSkew = skew.core
+  store.ledger(run.slug, { type: "contract-lock-skew", runId: run.runId, ...skew, source })
 }

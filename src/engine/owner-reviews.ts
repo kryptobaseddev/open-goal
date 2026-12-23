@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync } from "node:fs"
 import { dirname } from "node:path"
+import { writeAtomic } from "../util/atomic"
 import { breakStale, claim, processStart, removeIfSame, startedAfter } from "./lineage-store"
 
 export type ReviewRequest = {
@@ -125,10 +126,8 @@ export class OwnerReviewStore<T extends ReviewRequest> {
   }
   /** Write the whole store atomically (a temporary file renamed over it). */
   protected commit(data: ReviewData<T>): void {
-    const tmp = `${this.file}.${randomUUID()}.tmp`
-    const output = openSync(tmp, "wx", 0o600)
-    try { writeFileSync(output, `${JSON.stringify(data, null, 2)}\n`); fsyncSync(output) } finally { closeSync(output) }
-    renameSync(tmp, this.file)
+    writeAtomic(this.file, `${JSON.stringify(data, null, 2)}\n`)
+
   }
   /** T317: called once for each record a write of this store settled (it left pending, interrupted or executing). */
   protected settled(_request: T): void {}

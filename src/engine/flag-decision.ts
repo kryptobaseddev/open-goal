@@ -14,7 +14,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 import type { Autonomy, Contract, Criterion } from "../contract/types"
 import type { Decider, DeciderName, DeciderOutcome, DeciderRequest, UndecidedReason } from "./decider"
-import type { RunState } from "./state"
+import type { CriterionState, RunState } from "./state"
 import type { LedgerInput } from "./store"
 
 /** The questions, asked in this order; the first "no" or undecided answer ends the decision. */
@@ -153,8 +153,21 @@ export type FlagStateInput = {
   receipts?: HostReceipt[]
 }
 
-const oneLine = (text: string) => text.replace(/\s+/g, " ").trim()
-const when = (at: number | undefined) => (at === undefined ? "" : ` at ${new Date(at).toISOString()}`)
+/** Free text on one line. */
+export const oneLine = (text: string) => text.replace(/\s+/g, " ").trim()
+/** " at <ISO time>", or nothing when the time is unknown. */
+export const when = (at: number | undefined) => (at === undefined ? "" : ` at ${new Date(at).toISOString()}`)
+/** The host's record of one criterion, as the decider reads it. */
+export const recordLine = (r: Pick<CriterionState, "status" | "rejections"> & Partial<Pick<CriterionState, "by" | "at" | "detail">>) =>
+  `${r.status}${r.by ? ` by ${r.by}` : ""}${when(r.at)}${r.detail ? `; ${oneLine(r.detail)}` : ""}; rejected ${r.rejections} time(s).`
+/** What a fallback names of an outcome that was not a yes. */
+export const notDecided = (outcome: DeciderOutcome) => ({
+  decider: outcome.decider,
+  answer: outcome.decided ? ("no" as const) : ("undecided" as const),
+  reason: outcome.decided ? ("answered-no" as const) : outcome.reason,
+  detail: outcome.decided ? outcome.rationale : outcome.detail,
+  ...(outcome.decided ? { decisionId: outcome.decisionId } : {}),
+})
 
 /**
  * The state the decider judges, built by the engine from what the host
@@ -172,9 +185,7 @@ export function flagStateText(input: FlagStateInput): string {
     `Outcome the owner wants: ${contract.outcome}`,
     `Criterion ${criterion.id} (${criterion.essential ? "essential" : "optional"}): ${criterion.statement}`,
     `Check: ${JSON.stringify(criterion.check)}`,
-    `Host's record for ${criterion.id}: ${recorded.status}${recorded.by ? ` by ${recorded.by}` : ""}${when(recorded.at)}${
-      recorded.detail ? `; ${oneLine(recorded.detail)}` : ""
-    }; rejected ${recorded.rejections} time(s).`,
+    `Host's record for ${criterion.id}: ${recordLine(recorded)}`,
     `Host's last verdict lines for ${criterion.id}${verdict ? ` (turn ${verdict.turn})` : ""}:`,
     ...(lines.length ? lines.map((l) => `  ${l}`) : ["  (none recorded)"]),
     `Host receipts under evidence/${state.runId}/ (written by the host; at most ${RECEIPT_FILES} files, each cut at ${RECEIPT_BYTES} bytes):`,
@@ -233,11 +244,7 @@ export async function decideFlag(decider: Decider, criterion: string, request: (
     criterion,
     stage,
     answers: { ...answers },
-    decider: outcome.decider,
-    answer: outcome.decided ? "no" : "undecided",
-    reason: outcome.decided ? "answered-no" : outcome.reason,
-    detail: outcome.decided ? outcome.rationale : outcome.detail,
-    ...(outcome.decided ? { decisionId: outcome.decisionId } : {}),
+    ...notDecided(outcome),
   })
   const decided = (kind: "passed" | "retired", outcome: Aye): FlagDecision => ({
     kind,
@@ -307,8 +314,8 @@ export type FlagEventFacts = {
   excludeIncomplete?: string
 }
 
-/** The excluded sessions of a decision, when the caller named them. */
-const excluded = (facts: FlagEventFacts): { excluded?: string[]; excludeIncomplete?: string } => ({
+/** The sessions barred from deciding, when the caller named them, and whether that list is whole. */
+export const excluded = (facts: Pick<FlagEventFacts, "exclude" | "excludeIncomplete">): { excluded?: string[]; excludeIncomplete?: string } => ({
   ...(facts.exclude ? { excluded: facts.exclude } : {}),
   ...(facts.excludeIncomplete ? { excludeIncomplete: facts.excludeIncomplete } : {}),
 })

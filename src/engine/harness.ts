@@ -287,24 +287,3 @@ export function adapterFor(name: HarnessName): HarnessAdapter {
   return name === "opencode" ? OPENCODE_ADAPTER : tickAdapterFor(name)
 }
 
-/**
- * A runtime conformance check. TypeScript proves shape at compile time; this
- * proves the object the engine actually holds answers every member, which is
- * what the host test and the seam tests assert.
- */
-export function isHarnessAdapter(value: unknown): value is HarnessAdapter {
-  if (!value || typeof value !== "object") return false
-  const a = value as Partial<HarnessAdapter>
-  return (
-    HARNESS_NAMES.includes(a.name as HarnessName) &&
-    typeof a.capabilities === "object" &&
-    a.capabilities !== null &&
-    typeof a.identity === "function" &&
-    typeof a.admission === "function" &&
-    typeof a.continuation === "function" &&
-    typeof a.events === "function" &&
-    (a.forms === null || typeof a.forms === "object") &&
-    typeof a.verification === "object" &&
-    a.verification !== null
-  )
-}

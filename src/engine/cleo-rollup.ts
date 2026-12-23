@@ -18,8 +18,8 @@
 //     `saga members`, `saga rollup`); the engine never opens `.cleo` or its DB.
 
 import { cleoRefusal, type CleoRun } from "./cleo-bridge"
-import type { CriterionStatus } from "./state"
-import { CLEO_GATES, type CleoGate } from "../contract/types"
+import type { CriterionStatus, RunState } from "./state"
+import { CLEO_GATES, type CleoGate, type Contract } from "../contract/types"
 import { why } from "../util/why"
 
 /** Where a goal's work lands: the saga it rolls into, its epics and its tasks. */
@@ -33,6 +33,16 @@ export type GoalCriterionRollup = {
   essential: boolean
   /** `T123#AC2` references from the criterion's own `proves:` — never positional. */
   proves: string[]
+}
+
+/** What a rollup reads for a run: the contract's saga/epics/tasks and each criterion with the ACs it proves; undefined when the contract names no CLEO scope. Pure. */
+export function rollupInput(contract: Contract | undefined, run: Pick<RunState, "criteria">): { targets: CleoRollupTargets; goal: GoalCriterionRollup[] } | undefined {
+  const cleo = contract?.cleo
+  if (!contract || !cleo) return undefined
+  const targets: CleoRollupTargets = { ...(cleo.saga ? { saga: cleo.saga } : {}), epics: cleo.epics ?? [], tasks: cleo.tasks.map((task) => task.id) }
+  if (!targets.saga && !targets.epics.length && !targets.tasks.length) return undefined
+  const goal = [...contract.criteria, ...contract.invariants].map((c) => ({ id: c.id, statement: c.statement, status: run.criteria[c.id]?.status ?? "unknown", essential: c.essential, proves: c.proves ?? [] }))
+  return { targets, goal }
 }
 
 export type CleoTaskProof = {

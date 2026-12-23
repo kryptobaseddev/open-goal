@@ -10,6 +10,7 @@ import type { RunState, RunWriter } from "./state"
 import { type Lineage, withLineage } from "./lineage-store"
 import type { AmendmentRequest } from "./amendments"
 import { resolveStoreRoots, type StoreRoots } from "./store-root"
+import { writeAtomic } from "../util/atomic"
 
 export type LedgerEvent = { t: number; type: string; [key: string]: unknown }
 
@@ -285,7 +286,7 @@ export class Store {
     mkdirSync(dir, { recursive: true })
     const path = join(dir, `contract-${lock}.yaml`)
     if (existsSync(path)) return
-    this.writeAtomic(path, text)
+    writeAtomic(path, text)
   }
 
   /** Redo an accepted generation from a durable host write-ahead receipt.
@@ -317,7 +318,7 @@ export class Store {
       hooks.beforeAdopt?.()
       this.writeContractSnapshot(request.slug, request.runId, request.lock, lockedText)
       this.writeContractSnapshot(request.slug, request.runId, request.nextLock, request.nextText)
-      if (writesContract) this.writeAtomic(this.contractPath(request.slug), request.nextText)
+      if (writesContract) writeAtomic(this.contractPath(request.slug), request.nextText)
       if (state.lock !== request.nextLock) {
         const write = this.writeRun(result)
         if (!write.written) throw new Error(`The run row on disk is a newer generation (${write.disk.revision}) than this accepted amendment (${write.mine.revision}); the accepted generation was not written over it`)
@@ -344,10 +345,10 @@ export class Store {
     const dir = join(this.locate(slug), "evidence", runId)
     mkdirSync(dir, { recursive: true })
     const kept = join(dir, `divergent-${discarded.lock}-${Date.now()}.yaml`)
-    this.writeAtomic(kept, discarded.text)
+    writeAtomic(kept, discarded.text)
     const current = this.readContract(slug)
     if (!current || !checkLockSettled(current.text, discarded.lock).ok) throw new Error("Disk contract changed again during restore; nothing written")
-    this.writeAtomic(this.contractPath(slug), locked)
+    writeAtomic(this.contractPath(slug), locked)
     return kept
   }
 
@@ -358,13 +359,6 @@ export class Store {
     const text = readFileSync(existsSync(keyed) ? keyed : first, "utf8")
     if (!checkLockSettled(text, lock).ok) throw new Error("Prior locked amendment snapshot is unavailable")
     return text
-  }
-
-  private writeAtomic(path: string, text: string) {
-    const tmp = `${path}.${process.pid}.${Date.now()}.tmp`
-    const fd = openSync(tmp, "wx", 0o600)
-    try { writeSync(fd, text); fsyncSync(fd) } finally { closeSync(fd) }
-    renameSync(tmp, path)
   }
 
   /** The last n ledger events, oldest first; tolerant of a torn final line. T288: a line that is

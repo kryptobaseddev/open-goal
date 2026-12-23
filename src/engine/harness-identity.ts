@@ -27,7 +27,7 @@
 // the full matrix per harness is documented in `docs/research/harness-adapter.md`
 // and pinned by `test/unit/harness-matrix.test.ts`.
 
-import { HARNESS_NAMES, OPENCODE_ADAPTER, tickAdapter, type HarnessIdentity, type HarnessName } from "./harness"
+import { HARNESS_NAMES, OPENCODE_ADAPTER, type HarnessIdentity, type HarnessName } from "./harness"
 
 export { CLEO_HOOK_PROVIDER, harnessFromHookProvider } from "./harness"
 export type { HarnessIdentity, HarnessName }
@@ -38,20 +38,6 @@ export type { HarnessIdentity, HarnessName }
  * `OPENCODE_CAPABILITIES` in `src/engine/harness.ts` for the annotated set.
  */
 export const OPENCODE_CAPABILITIES: readonly string[] = OPENCODE_ADAPTER.identity().capabilities ?? []
-
-/** The identity the OpenCode engine records at goal start. */
-export function opencodeIdentity(version: string | null | undefined): HarnessIdentity {
-  return OPENCODE_ADAPTER.identity({ version: version ?? null })
-}
-
-/**
- * The identity a Stop-dispatched tick records: the declared name only. CLEO does
- * not tell the dispatcher the harness version or its capabilities, so they stay
- * null rather than being invented from what the payload happens to contain.
- */
-export function dispatcherIdentity(env: Record<string, string | undefined> = {}): HarnessIdentity {
-  return tickAdapter(env).identity()
-}
 
 /** A recorded identity is usable only if it has the documented shape. */
 export function isHarnessIdentity(value: unknown): value is HarnessIdentity {

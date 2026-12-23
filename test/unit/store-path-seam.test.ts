@@ -6,13 +6,11 @@ import {
   CANONICAL_ARCHIVE_REL,
   CANONICAL_GOALS_REL,
   DEFAULT_RESOLVED_LAYOUT,
-  DEFAULT_TARGET_LAYOUT,
   LEGACY_ARCHIVE_REL,
   LEGACY_GOALS_REL,
   STORE_CONFIG_REL,
   STORE_PROTOCOL_VERSION,
   StoreRootError,
-  describeStore,
   resolveStoreRoots,
   storePathKind,
 } from "../../src/engine/store-root"
@@ -56,7 +54,6 @@ describe("the store root with nothing configured", () => {
   })
 
   test("the default IS the canonical target after the flip", () => {
-    expect(DEFAULT_TARGET_LAYOUT).toBe("cleo")
     expect(DEFAULT_RESOLVED_LAYOUT).toBe("cleo")
     expect(CANONICAL_GOALS_REL).toBe(".cleo/goals")
     expect(CANONICAL_ARCHIVE_REL).toBe(".cleo/goals-archive")
@@ -197,41 +194,5 @@ describe("path classification for the write guard", () => {
     expect(storePathKind(roots, ".cleo/goals-archive/demo")).toBe("active-archive")
     expect(storePathKind(roots, ".opencode/goals/demo")).toBe("legacy")
     expect(storePathKind(roots, ".opencode/goals-archive/demo")).toBe("legacy-archive")
-  })
-})
-
-describe("the store descriptor", () => {
-  test("names the resolved layout and counts what lives there, without writing", () => {
-    const root = project("descriptor")
-    const roots = resolveStoreRoots(root, { goalsDir: CANONICAL_GOALS_REL })
-    for (const slug of ["one", "two"]) {
-      mkdirSync(join(roots.goals, slug), { recursive: true })
-      writeFileSync(join(roots.goals, slug, "goal.yaml"), "schema: goal/v1\n")
-    }
-    mkdirSync(join(roots.archive, "old"), { recursive: true })
-    writeFileSync(join(roots.archive, "old", "goal.yaml"), "schema: goal/v1\n")
-    expect(describeStore(roots)).toMatchObject({
-      protocolVersion: STORE_PROTOCOL_VERSION,
-      layout: "cleo",
-      explicit: true,
-      goals: CANONICAL_GOALS_REL,
-      archive: CANONICAL_ARCHIVE_REL,
-      legacy: { goals: LEGACY_GOALS_REL, archive: LEGACY_ARCHIVE_REL },
-      live: 2,
-      archived: 1,
-    })
-  })
-
-  test("an absent store reports zero, not an error", () => {
-    const root = project("descriptor-empty")
-    expect(describeStore(resolveStoreRoots(root))).toMatchObject({
-      layout: "cleo",
-      explicit: false,
-      goals: CANONICAL_GOALS_REL,
-      archive: CANONICAL_ARCHIVE_REL,
-      legacy: { goals: LEGACY_GOALS_REL, archive: LEGACY_ARCHIVE_REL },
-      live: 0,
-      archived: 0,
-    })
   })
 })

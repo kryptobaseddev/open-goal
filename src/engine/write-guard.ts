@@ -69,18 +69,3 @@ export function shellWriteTargets(command: string, goalsRel: readonly string[] =
   return [...found]
 }
 
-export function globMatch(file: string, glob: string): boolean {
-  let re = ""
-  const g = glob.replace(/^\.\//, "")
-  for (let i = 0; i < g.length; i++) {
-    const c = g[i]!
-    if (c === "*") {
-      if (g[i + 1] === "*") {
-        re += g[i + 2] === "/" ? "(?:.*/)?" : ".*"
-        i += g[i + 2] === "/" ? 2 : 1
-      } else re += "[^/]*"
-    } else if (c === "?") re += "[^/]"
-    else re += c.replace(/[.+^${}()|[\]\\]/g, "\\$&")
-  }
-  return new RegExp(`^${re}$`).test(file)
-}

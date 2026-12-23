@@ -6,7 +6,7 @@ import type { Contract } from "../contract/types"
 import { budgetUse, newestRun, type CriterionStatus, type RunState, type Status } from "../engine/state"
 import type { HarnessIdentity } from "../engine/harness-identity"
 import { aggregate, workstreamRows } from "../engine/workstreams"
-import { cleoReader, readRollup, type CleoReader, type CleoRollup, type CleoRollupTargets, type GoalCriterionRollup } from "../engine/cleo-rollup"
+import { cleoReader, readRollup, rollupInput, type CleoReader, type CleoRollup, type CleoRollupTargets, type GoalCriterionRollup } from "../engine/cleo-rollup"
 import { Store } from "../engine/store"
 import { cleoRunner } from "./cleo-runner"
 import { goalState, type GoalStateJson } from "./goal-state"
@@ -152,27 +152,9 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
   }
 }
 
-/**
- * T171 — the read-only inputs the CLI passes to `readRollup`: the contract's
- * saga/epics/tasks and this run's criteria with the ACs each one claims. Pure
- * read of the locked contract + run state; no CLEO call happens here.
- */
+/** T171 — the read-only inputs the CLI passes to `readRollup`, from the locked contract and run state; no CLEO call happens here. */
 export function statusRollupInput(store: Store, view: StatusView = statusView(store)): { targets: CleoRollupTargets; goal: GoalCriterionRollup[] } | undefined {
-  if (!view) return undefined
-  const { run, contract } = view
-  const cleo = contract?.cleo
-  if (!cleo) return undefined
-  const targets: CleoRollupTargets = { ...(cleo.saga ? { saga: cleo.saga } : {}), epics: cleo.epics ?? [], tasks: cleo.tasks.map((task) => task.id) }
-  if (!targets.saga && !targets.epics.length && !targets.tasks.length) return undefined
-  const declared = [...(contract?.criteria ?? []), ...(contract?.invariants ?? [])]
-  const goal: GoalCriterionRollup[] = declared.map((c) => ({
-    id: c.id,
-    statement: c.statement,
-    status: run.criteria[c.id]?.status ?? "unknown",
-    essential: c.essential,
-    proves: c.proves ?? [],
-  }))
-  return { targets, goal }
+  return view ? rollupInput(view.contract, view.run) : undefined
 }
 
 /** T290: the schemaVersion 1 object `ocg status --json` prints (no slug), as CLEO names it. */

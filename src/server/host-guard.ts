@@ -117,11 +117,6 @@ function globLinks(dir: string, parts: string[]): boolean {
 }
 
 const swapCase = (s: string) => s.replace(/[a-z]/gi, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase()))
-/** Whether the volume holding `dir` (which exists) ignores letter case. */
-export function caseInsensitive(dir: string): boolean {
-  const swapped = swapCase(dir)
-  return swapped !== dir && existsSync(swapped)
-}
 
 /** Expand ~, $HOME, $XDG_DATA_HOME (and ${...}) from the pinned env; undefined
  *  when anything else dynamic is left (another variable, a substitution, a glob). */

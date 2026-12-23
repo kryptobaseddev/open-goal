@@ -11,10 +11,10 @@ import type { TailKind } from "../contract/render"
 import type { Contract } from "../contract/types"
 import { decideThreshold, isHostCheck } from "../contract/types"
 import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageAction } from "../rpc"
-import { account, isActive, isTerminal, modelCan, ownerCan, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
+import { account, isActive, isTerminal, modelCan, noteLockSkew, ownerCan, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
 import { Store, announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "../engine/store"
 import { storePathKind } from "../engine/store-root"
-import { globMatch, targetPaths } from "../engine/write-guard"
+import { targetPaths } from "../engine/write-guard"
 import { migrationPlanDigest } from "../engine/store-migration"
 import { describeMigrationPlan, migrateStoreLocked, storeMigrationPlan } from "../engine/store-migration-surface"
 import { ownerStatePath, ownerStateReadPaths } from "../engine/owner-state"
@@ -1437,22 +1437,6 @@ export class GoalApp {
       throw new Error(`${stale.reason}. No decision was re-presented; inspect the current goal status or request a fresh review.`)
     }
     if (current.lock !== request.target.lock || current.runId !== request.target.runId || current.sessionID !== request.target.sessionID || (!this.survivesStatusMove(request) && current.status !== request.target.status)) throw new Error("The reviewed target changed; old choices cannot be reused. Inspect current goal status.")
-    // Legacy rejected-criterion forms offered approval without its ID. A
-    // failed choice is not consent for a newly inferred argument: replace
-    // only the exact stopped target with a fresh criterion-bound question.
-    if (request.kind === "needs_review" && request.message.choices.some((c) => c.act === "approve" && !c.arg)) {
-      const state = [...this.runs.values()].find((s) => s.slug === request.slug)
-      const contract = state && this.contractOf(state)
-      const ids = request.extra.criteria
-      if (!state || state.status !== "needs_review" || !contract || !Array.isArray(ids) || !ids.length
-        || ids.some((id) => typeof id !== "string" || !contract.criteria.some((c) => c.id === id)))
-        throw new Error("The legacy review lacks validated criterion identities; no approval or new review was inferred.")
-      if (request.formID) await (this.ctx.session as any).form?.cancel?.({ sessionID, formID: request.formID }).catch(() => {})
-      this.pendingFormDecisions.delete(sessionID)
-      this.decide(sessionID, request.slug, "needs_review", M.needsReview(state.reason ?? "criterion review", [...new Set(ids)]), request.extra)
-      this.store.ledger(request.slug, { type: "decision-review-replaced", previousDecision: request.id, reason: "legacy approval missing criterion; new explicit owner choice required" })
-      return "Legacy unbound approval replaced with a new criterion-specific native review. The old answer was not replayed; nothing was approved or executed."
-    }
     if (request.status === "pending" && request.formID) return "The exact review is already present in the native composer. No operation was authorized or executed."
     this.decisions.reopenForm(request.id)
     this.pendingFormDecisions.delete(sessionID)
@@ -2112,11 +2096,7 @@ export class GoalApp {
       environment: environmentLines,
     })
     state.environment = environment
-    // T276: a lock only the other provider reproduces is accepted; name the skew once per run.
-    if (outcome.lockSkew && state.lockSkew !== outcome.lockSkew.core) {
-      state.lockSkew = outcome.lockSkew.core
-      this.store.ledger(state.slug, { type: "contract-lock-skew", runId: state.runId, ...outcome.lockSkew, source: "engine" })
-    }
+    noteLockSkew(state, outcome.lockSkew, this.store, "engine")
     const now = Date.now()
     // T178: the demotion happened inside verifyClaim (the state is the same
     // object). Name it in the ledger whether or not this round re-proved it, so
@@ -3720,7 +3700,7 @@ export class GoalApp {
             throw new Error("The goal contract and run state are owned by the owner and the host. Do not edit a live goal folder, owner consent records or archived history. Run state changes go through goal_progress, goal_wait, goal_block, goal_flag, goal_claim, goal_manage or goal_recover_divergence; a contract change goes through goal_propose_amendment for native owner acceptance.")
           // A goal-less manager session may propose a diff, but it is not a
           // loophole for editing another session's protected oracle.
-          if (live.some((s) => this.contractOf(s)?.protect.some((g) => globMatch(rel, g))))
+          if (live.some((s) => matchesAny(rel, this.contractOf(s)?.protect ?? [])))
             throw new Error(`${rel} is protected by the goal contract (an oracle the worker may not change). If it is wrong, call goal_flag.`)
         }
         // T197: the host store (record, pinned remote, mirror), by every
