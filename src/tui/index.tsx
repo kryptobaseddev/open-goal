@@ -92,18 +92,23 @@ export default {
     const STALE_MS = 4000
     const fetchedAt = new Map<string, number>()
     // T317: after a reconnect the open decisions are taken from the server's snapshot (set below).
-    const resyncing = new Set<string>()
-    let resyncDecisions: (sessionID: string, decisionIds: string[]) => void = () => {}
+    // T318: openDecisions replays the events that arrived while that snapshot was in flight. Only a
+    // snapshot requested after the reconnect (it takes the resync's token when it starts) ends the resync;
+    // a failed one leaves it open for the next refresh, so the session stays held meanwhile.
+    const openDecisions = new OpenDecisions()
+    let resyncDecisions: (sessionID: string, decisionIds: string[], token: number) => void = () => {}
     const fetchView = async (sessionID: string) => {
       fetchedAt.set(sessionID, Date.now())
+      const resync = openDecisions.current(sessionID)
       try {
         const location = locationOf(sessionID)
         const result = await rpc.snapshot({ sessionID }, location ? { location } : undefined)
         setViews(sessionID, reconcile((result?.view ?? null) as GoalView | null))
         if (Array.isArray(result?.launches)) setLaunches(sessionID, reconcile(result.launches as LaunchView[]))
-        if (resyncing.delete(sessionID) && Array.isArray(result?.decisions)) resyncDecisions(sessionID, result.decisions.filter((id: unknown) => typeof id === "string"))
+        // A server without the decisions field: hold only what arrived since the reconnect.
+        if (resync !== undefined) resyncDecisions(sessionID, Array.isArray(result?.decisions) ? result.decisions.filter((id: unknown) => typeof id === "string") : [], resync)
       } catch {
-        // the server plugin may not be loaded for this location; show nothing
+        // the server plugin may not be loaded for this location; show nothing (a resync stays open for the ticker)
       }
     }
     const ensure = (sessionID: string) => {
@@ -140,8 +145,7 @@ export default {
     // T065: dialogs are not scrollable — the full text once overflowed off
     // the screen; dialogs carry a screen-fit digest, the panel keeps the rest.
     // A summary must not displace an unanswered native Composer decision.
-    // T317: a session can hold more than one open decision (a worker request beside an engine review).
-    const openDecisions = new OpenDecisions()
+    // T317: a session can hold more than one open decision (a worker request beside an engine review; openDecisions above).
     const pendingSummaries = new Map<string, { headline: string; text: string; status: string; title?: string; digest?: string }>()
     const summaryTitle = (data: any) => {
       const label = String(data.status ?? "summary").replace(/_/g, " ")
@@ -183,7 +187,7 @@ export default {
         // hold nothing seen before it, and take the open decisions from the snapshot.
         openDecisions.clear()
         for (const id of [...pendingSummaries.keys()]) if (!requested.has(id)) flushSummary(id)
-        for (const id of requested) { resyncing.add(id); void fetchView(id) }
+        for (const id of requested) { openDecisions.begin(id); void fetchView(id) }
         if (goalsRequested) void ensureGoals(true)
       }
     })
@@ -588,7 +592,7 @@ export default {
 
     /** The summary queued behind a session's decisions opens once the last of them closes. */
     const closeDecision = (sessionID: string, decisionId: string) => { if (openDecisions.close(sessionID, decisionId)) flushSummary(sessionID) }
-    resyncDecisions = (sessionID, decisionIds) => { if (openDecisions.reset(sessionID, decisionIds)) flushSummary(sessionID) }
+    resyncDecisions = (sessionID, decisionIds, token) => { if (openDecisions.reset(sessionID, decisionIds, token)) flushSummary(sessionID) }
     // Only engine resolution closes pending review state. Never dismiss an
     // unrelated host dialog or synthesize native answers from notifications.
     const offResolved = rpc.events.on("decision.resolved", (event: any) => {
