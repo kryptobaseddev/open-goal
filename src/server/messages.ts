@@ -1,10 +1,4 @@
-// T054 — actionable message content. Owner directive: "treat users like
-// they need everything spelled out — actionable, option-based." Every
-// engine notice carries the CAUSE plus CONCRETE CHOICES: what to run, what
-// to approve, what to read. This module owns the wording of every notice
-// the engine emits; app.ts renders nothing raw. The choices render inline
-// (a plain toast stays actionable) and ride the rpc payload as structured
-// choices the T050 dialogs wire to rpc.act.
+// The wording of every engine notice: each states the cause plus concrete choices (run, approve, read), shown inline and sent as structured rpc choices.
 export type Choice = {
   /** short imperative label for a dialog button, e.g. "Resume goal" */
   label: string
@@ -100,9 +94,7 @@ export const M = {
   // T193: the owner blessed one protected path at one commit.
   protectedBlessed: (slug: string, path: string, commit: string) =>
     msg("goal.protected.blessed", "success", `Protected path ${path} of ${slug} blessed at ${commit.slice(0, 12)}. Verification accepts it while it holds exactly that commit's bytes; any later edit is caught again. The contract and its protect list are unchanged.`, [status, verify]),
-  // T197: integrity failed only on protected paths changed in committed
-  // history since the baseline. One click blesses one exact path at the exact
-  // commit; the provenance (commits, authors, diff size) is in the question.
+  // Integrity failed only on protected paths changed in committed history: one click blesses one exact path at the exact commit.
   protectedCommitted: (slug: string, base: string, head: string, paths: ReadonlyArray<{ path: string; added: number; removed: number; commits: ReadonlyArray<{ sha: string; author: string; subject: string }> }>, extra: Choice[] = []) =>
     msg("goal.protected.committed", "warning", [
       `INTEGRITY on ${slug}: protected path${paths.length === 1 ? "" : "s"} changed in committed history since the run baseline ${base.slice(0, 12)}, not in the worker's uncommitted edits.`,
@@ -136,8 +128,7 @@ export const M = {
       abort,
       archive,
     ], "question"),
-  // D9: a turn backstop is not an exhausted budget. Say what actually happened
-  // and name the one key that turns it into an owner-set limit.
+  // A turn backstop is not an exhausted budget: say what happened and name the key that makes it an owner-set limit.
   backstopStopped: (title: string, turns: number) =>
     msg("goal.backstop.stopped", "warning", `Goal stopped at the ${turns}-turn backstop: ${title}. No contract budget was set, so the run had no limit to raise. Set budget.turns in goal.yaml and amend, or abort.`, [
       { label: "Set budget.turns (amend)", run: "reply in the Composer with `budget: {turns: <n>}`; the agent stages a reviewed amendment" },
@@ -156,9 +147,7 @@ export const M = {
       { label: "Keep steering", run: "keep replying in the session" },
       abort,
     ], "error"),
-  // T111: the stall notice names the owner-set autonomy.on_stall option and the
-  // owner's choices, so a stalled run points at /goal resume and at the policy
-  // that would have auto-continued a genuinely working run.
+  // The stall notice names the autonomy.on_stall option and /goal resume.
   pausedStalled: (why: string, onStall: "pause" | "continue" = "pause") =>
     msg("goal.paused.stalled", "info", `Goal paused — ${why}. Your autonomy.on_stall is "${onStall}". Choices: /goal resume to continue, /goal abort to stop, or set autonomy.on_stall: continue in goal.yaml so a stalled-but-active run keeps going with a recorded report.`, [resume, abort]),
   verifying: () => msg("goal.verifying", "info", `Verifying the goal: host checks run first, then the independent verifier child. Nothing to do until goal.summary lands.`, [{ label: "Show status", run: "/goal status" }]),
@@ -166,13 +155,7 @@ export const M = {
     msg("goal.complete", "success", `Goal complete: ${title}.${caveats ? ` ${caveats} caveat${caveats > 1 ? "s" : ""} in the summary (provenance/unproven scope).` : ""} Every required criterion was verified. The loop has stopped — nothing further runs on its own; follow-ups live in the summary dialog and the goal folder.`, [
       { label: "Archive goal", run: "/goal archive", act: "archive" },
     ], "done"),
-  /**
-   * D5: the completion fallback. Auto-continuation already reports a started
-   * successor; this notice is what an owner sees when nothing was started. It
-   * never offers "Start the next goal" — that offer was stale at v0.7.1 — and it
-   * names a successor that is already live so the owner is not asked to start
-   * what is already running.
-   */
+  /** The completion fallback when no successor started: never offers "Start the next goal" and names a successor that is already live. */
   completeFallback: (title: string, caveats: number, successor?: string) =>
     msg("goal.complete.notice", "success", successor
       ? `Goal complete: ${title}.${caveats ? ` ${caveats} caveat${caveats > 1 ? "s" : ""} in the summary.` : ""} A successor goal "${successor}" is already live, so no next-goal question is offered.`
@@ -193,8 +176,7 @@ export const M = {
       { label: "Amend the check", run: "start a Composer interview for the check change; no contract changes before reviewed acceptance", act: "amend", arg: "interview" },
       abort,
     ], "question"),
-  /** T179: the host passed its check and the verifier did not. The owner sees
-   *  both sides and decides; nothing is folded into a silent fail. */
+  /** The host passed its check and the verifier did not: the owner sees both sides and decides, never a silent fail. */
   disputed: (ids: string[]) =>
     msg("goal.needs-review.disputed", "warning", `Goal needs your decision on ${ids.join(", ")}: the host check passed, but the independent verifier did not prove the criterion. Both sides are named in the verdict — approve the criterion (final, never re-checked), reject it with a reason, or amend the check.`, [
       ...ids.map((id) => ({ label: `Approve ${id} (final, triggers verify)`, run: `/goal approve ${id}`, act: "approve", arg: id })),
@@ -291,23 +273,15 @@ export const M = {
     ),
   completeDecision: (title: string, cleoPresent: boolean, unproven: number) =>
     msg("goal.complete.decision", "success", `Goal complete: ${title}.${unproven ? ` ${unproven} discussed-but-unproven item(s) are flagged in the summary.` : ""} The loop has stopped. What next?`, [
-      // D5: no "Start the next goal" here. The completion offer was stale when a
-      // successor was already running (v0.7.1) and it is never needed: the owner
-      // can run /goal new at any time. Archive and Decompose remain real acts.
-      // T070: "Decompose with CLEO" was a dead-end guidance row — it is a
-      // real act now, dispatching the decomposition prompt into the session.
+      // No "Start the next goal": it goes stale while a successor runs, and /goal new is always available.
       ...(cleoPresent
         ? [{ label: "Decompose with CLEO", run: "file the follow-ups as CLEO tasks in this session", act: "decompose" }]
         : []),
       archive,
-      // guidance rows carry no act — the TUI renders them as visible rows
-      // instead of dropping them (T067: "why was I only offered Archive?");
-      // with CLEO linked, Decompose is act-able, so only the install case
-      // stays guidance
+      // Guidance rows carry no act and render as visible rows; with CLEO linked only the install case stays guidance.
       ...(cleoPresent ? [] : [{ label: "Install CLEO for tracking", run: "install CLEO — no .cleo workspace in this project yet" }]),
     ], "done"),
-  /* T188: the store-migration review. The act carries the plan digest, so the
-   * move can only execute the exact folders the owner reviewed. */
+  // The store-migration review: the act carries the plan digest, so the move executes only the folders the owner reviewed.
   storeMigration: (plan: { source: { goals: string }; target: { goals: string }; totals: { goals: number; migratable: number } }, digest: string) =>
     msg("goal.store.migration", "warning", `Move ${plan.totals.migratable} of ${plan.totals.goals} goal folder(s) from ${plan.source.goals}/ into ${plan.target.goals}/? Finished and draft goals are copied; live, unreadable and conflicting runs are skipped. The legacy copies stay in place; nothing moves until you choose.`, [
       { label: `Move into ${plan.target.goals}/`, run: "answer with this option to confirm the exact reviewed migration; nothing else moves", act: "migrate", arg: digest },
@@ -316,10 +290,7 @@ export const M = {
     ], "question"),
 }
 
-// T194 — owner-command target resolution. These return as the command's result
-// text ({ ok, message }), so they are plain strings rather than M builders; the
-// exact commands are the choices. The order itself lives in
-// src/engine/owner-target.ts.
+// Owner-command target resolution: plain { ok, message } strings, not M builders; the order lives in src/engine/owner-target.ts.
 
 /** The command that names a candidate. Verdicts take the criterion first;
  *  bless takes the protected path and an optional commit after the slug. */
@@ -341,5 +312,3 @@ export function ownerTargetRefusal(action: string, owned: ReadonlyArray<{ slug: 
   return `No goal is bound to this session and this session has no recorded stake in the ${liveCount} live goal${liveCount === 1 ? "" : "s"}, and none is waiting on the owner. /goal list shows them — /goal ${action} <slug> names one, or /goal attach <slug> works on it here.`
 }
 
-/** Every engine notice comes from M — the unit suite pins none is actionless. */
-export const MESSAGE_BUILDERS = Object.keys(M)

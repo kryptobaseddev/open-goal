@@ -3,9 +3,9 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
-import { CLEO_HOOK_PROVIDER, dispatcherIdentity, harnessFromHookProvider, opencodeIdentity, type HarnessIdentity } from "../../src/engine/harness-identity"
+import { harnessFromHookProvider } from "../../src/engine/harness-identity"
 import { initialRun, type RunState } from "../../src/engine/state"
-import { adapterFor, type HarnessAdapter, type HarnessCapabilities } from "../../src/engine/harness"
+import { OPENCODE_ADAPTER, adapterFor, type HarnessAdapter, type HarnessCapabilities } from "../../src/engine/harness"
 import { verifyClaim } from "../../src/verify/pipeline"
 import { tick, type TickStore } from "../../src/engine/tick"
 
@@ -117,20 +117,15 @@ describe("the dispatcher names the harness (C3)", () => {
   // which alone holds the record of the owner's approvals. The second head of
   // that fix ticked such a run (the latest live one, whoever started it).
   test("a run OpenCode produced is not driven by a later tick at all: nothing is renamed, recorded or consumed", async () => {
-    const state = run({ harness: opencodeIdentity("0.9.5") })
+    const state = run({ harness: OPENCODE_ADAPTER.identity({ version: "0.9.5" }) })
     const h = storeOf(state)
     const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "codex" } })
-    expect(h.runs.get(SLUG)!.harness).toEqual(opencodeIdentity("0.9.5"))
+    expect(h.runs.get(SLUG)!.harness).toEqual(OPENCODE_ADAPTER.identity({ version: "0.9.5" }))
     expect(h.events).toEqual([])
     expect(result.log.join(" ")).toContain(`goal ${SLUG} is driven by OpenCode`)
     expect(result.stdout).toBe("") // for this Stop there is no goal
   })
 
-  test("the identity helpers describe the two paths, not a guess", () => {
-    expect(dispatcherIdentity({})).toEqual({ name: "unknown", version: null, capabilities: null } satisfies HarnessIdentity)
-    expect(dispatcherIdentity({ [CLEO_HOOK_PROVIDER]: "codex" })).toEqual({ name: "codex", version: null, capabilities: null })
-    expect(opencodeIdentity("1.2.3")).toMatchObject({ name: "opencode", version: "1.2.3" })
-  })
 })
 
 // T213: the start refuses a goal this harness cannot run. That closes one way

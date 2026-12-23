@@ -1,15 +1,9 @@
-// The amendment and divergence state machine (v0.7/v0.8, T106, T124, T232):
-// propose, apply by policy, recover, resolve, revert and retire contract
-// generations. Pattern B: one class, because the members call each other
-// (proposeAmendment → applyByPolicy → cancelSuperseded →
-// invalidateOldDecision; resolveAmendment → resolveRecovery). The host port
-// carries the serial queue, the shared maps (runs, the contract cache, the
-// timers, the pending-decision maps — the SAME objects GoalApp uses), the three
-// owner-review stores, persist/journal/notice/transcript, and six narrow
-// callbacks that replace the moved code's ctx.session calls one for one. The
-// native presentation (presentAmendment) stays in src/server/app.ts and is
-// reached through the port. No Bun, no OpenCode. Moved out of app.ts unchanged
-// (T225, slice 9 of docs/research/app-split-plan.md).
+// The amendment and divergence state machine: propose, apply by policy, recover, resolve, revert and retire contract
+// generations. One class, because the members call each other (proposeAmendment → applyByPolicy → cancelSuperseded →
+// invalidateOldDecision; resolveAmendment → resolveRecovery). The host port carries the serial queue and the shared maps
+// (runs, contract cache, timers, pending decisions: the SAME objects GoalApp uses), the owner-review stores,
+// persist/journal/notice/transcript and narrow ctx.session callbacks; presentAmendment stays in src/server/app.ts.
+// No Bun, no OpenCode.
 import { statSync } from "node:fs"
 import { checkLockSettled, formatIssues, parseContract } from "../contract/provider"
 import type { Contract } from "../contract/types"
@@ -92,11 +86,7 @@ export class AmendmentFlow {
 
   async proposeAmendment(sessionID: string, input: { slug: string; expectedLock: string; yaml: string; rationale: string }) {
     const outcome = await this.host.serial(() => {
-      // T124/A: a paused run may exist only on disk — during the reload window,
-      // or when another session recovered it. Fall back to run.json exactly as
-      // goal_manage does; otherwise a one-key repair is unreachable even though
-      // the run is intact. Mirror it so the later review acceptance binds to
-      // this exact run, but never shadow a different live run of that session.
+      // A paused run may exist only on disk: fall back to run.json as goal_manage does, but never shadow a different live run of that session.
       const mirrored = [...this.host.runs.values()].find((s) => s.slug === input.slug)
       const state = mirrored ?? this.host.store.readRun(input.slug)
       if (!state) throw new Error("No live run for the selected goal")
@@ -222,8 +212,7 @@ export class AmendmentFlow {
    * that includes `recover`, an in-policy difference is adopted directly. */
   async recoverDivergence(sessionID: string, input: { slug: string; expectedLock: string }) {
     const outcome = await this.host.serial(async () => {
-      // T173: recovery is a read of disk state too — a hot-loaded engine must
-      // find the run from run.json, not require it to be mirrored in memory.
+      // Recovery reads disk state too: a hot-loaded engine finds the run from run.json, not from memory.
       const state = liveRunOf(this.reads, input.slug)
       if (!state) throw new Error("No live run for the selected goal")
       if (!adopt(this.host.runs, state)) throw new Error("The selected goal's session is running another goal; nothing recovered")
@@ -368,10 +357,7 @@ export class AmendmentFlow {
     if (request.issuerPID !== process.pid && processAlive(request.issuerPID)) throw new Error("Another live server owns this amendment review; inspect it there.")
     if (!["pending", "interrupted", "expired"].includes(request.status)) throw new Error(`Amendment review is ${request.status}; old approval cannot be replayed.`)
     const state = this.host.runs.get(request.targetSessionID), disk = this.host.store.readContract(request.slug)
-    // T106/C2: when the disk differs from the lock the acceptance review
-    // cannot apply, so re-presenting it only burns rounds. This cause is named
-    // BEFORE the generic target-changed refusal, and only for this exact
-    // run/lock generation.
+    // A disk that differs from the lock means the acceptance review cannot apply; name that before the generic target-changed refusal.
     const divergent = state && state.runId === request.runId && state.lock === request.lock ? divergenceOf(this.host.store, state) : undefined
     if (state && divergent) {
       this.host.store.ledger(request.slug, { type: "amendment-review-divergent", decisionId: request.id, lock: request.lock, diskLock: divergent.diskLock, actionExecuted: false })
@@ -511,8 +497,7 @@ export class AmendmentFlow {
         this.host.amendmentReviews.update(request.id, { status: "succeeded", result: `Amended ${state.slug} to ${state.lock}; the goal resumes.` })
         if (ownerChat) this.host.journal(request.slug, amended, [{ type: "amendment-chat-resolved", decisionId: request.id, ownerMessageID: ownerChat.messageID, lock: state.lock, ok: true }])
         this.invalidateOldDecision(state)
-        // v0.8.0 C2: an accepted amendment resumes in the same act. No second
-        // owner decision is created; the acceptance was the decision.
+        // An accepted amendment resumes in the same act; the acceptance was the owner decision.
         await this.host.resumeAccepted(state, request.id)
         this.host.notice(request.sessionID, M.amended(state.amendments.filter((a) => a.status === "accepted").length, request.diff.summary))
       } catch (error) {
@@ -537,8 +522,7 @@ export class AmendmentFlow {
       // Conflicting third-generation bytes fail setup rather than admitting
       // a worker with an inconsistent approved contract/state pair.
       this.host.store.commitAmendment(claimed, this.supersedeHooks(claimed, []))
-      // T232: only a commit that itself resumes the run (an owner acceptance)
-      // resumes it after the restart; any other receipt keeps the run as is.
+      // Only a commit that itself resumes the run (an owner acceptance) resumes it after the restart; other receipts keep it as is.
       const resumes = claimed.commit.resumes === true
       this.host.amendmentReviews.update(p.id, { status: "succeeded", result: resumes ? "Recovered owner-accepted amendment; the goal resumes." : "Recovered the accepted amendment; the goal keeps its recorded status." })
       if (resumes) this.host.recoveredAmendmentRuns.add(p.runId)
@@ -555,9 +539,7 @@ export class AmendmentFlow {
     this.releaseSuperseded(accepted, this.cancelSuperseded(accepted))
   }
 
-  /** Cancel the unanswered proposals an accepted generation supersedes and
-   * return them as they were. A live commit calls it from commitAmendment,
-   * before the run adopts the lock (T309). */
+  /** Cancel the unanswered proposals an accepted generation supersedes and return them as they were; called before the run adopts the lock. */
   private cancelSuperseded(accepted: AmendmentRequest, cancelled: AmendmentRequest[] = []): AmendmentRequest[] {
     for (const other of this.host.amendmentReviews.all()) {
       if (other.id === accepted.id || other.slug !== accepted.slug || other.runId !== accepted.runId || other.lock !== accepted.lock
@@ -572,8 +554,7 @@ export class AmendmentFlow {
     return cancelled
   }
 
-  /** The commit failed or was refused before the run adopted the lock: the
-   * proposals cancelled for it get their previous status back (T309). */
+  /** The commit failed or was refused before the run adopted the lock: the proposals cancelled for it get their previous status back. */
   private restoreSuperseded(accepted: AmendmentRequest, cancelled: AmendmentRequest[], error: unknown) {
     for (const other of cancelled) {
       try {
@@ -591,10 +572,7 @@ export class AmendmentFlow {
     }
   }
 
-  /** T309: a review cancelled for a generation that run.json does not hold and
-   * whose acceptance never succeeded (a crash between the cancel and the run
-   * write) gets its previous status back. A commit recovered after this
-   * cancels it again just before it writes. */
+  /** A review cancelled for a generation run.json lacks, whose acceptance never succeeded (a crash mid-commit), gets its status back. */
   private restoreUnadopted() {
     for (const { request, by, lock } of this.host.amendmentReviews.restoreUnadopted(this.adopted))
       this.host.store.ledger(request.slug, { type: "amendment-review-restored", decisionId: request.id, acceptedDecisionId: by,
@@ -620,8 +598,7 @@ export class AmendmentFlow {
     }
   }
 
-  /** T322: a staged review would cancel the owner's card (invalidateOldDecision), and an applied
-   *  generation moves the lock it is bound to, so the decider could then retire past it. */
+  /** A staged review would cancel the owner's card, and an applied generation moves its bound lock, so the decider could retire past it. */
   private refuseHeld(state: RunState, tool: string) {
     const held = this.host.heldDecision(state)
     if (held) throw new Error(`Decision ${held.id} is a confirmation on this run that the owner started and that is still pending. A new contract generation would cancel it or move the run's lock from under it, so this ${tool} request was refused: nothing was staged or applied. It stands until the owner answers it.`)

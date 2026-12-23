@@ -2,9 +2,10 @@
 // v2 config (`.opencode/opencode.json`, key `plugins`). Idempotent. Never the
 // user-global config: `opencode plugin add` only writes the global file, which is
 // why this exists.
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, writeSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
+import { writeAtomic } from "../util/atomic"
 import { why } from "../util/why"
 
 export const INSTALL_SCHEMA_VERSION = 1
@@ -92,18 +93,6 @@ function readPlugins(path: string): { config: Record<string, unknown>; plugins: 
   return { config: record, plugins: plugins as PluginEntry[] }
 }
 
-function writeAtomic(path: string, text: string) {
-  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`
-  const fd = openSync(tmp, "wx", 0o644)
-  try {
-    writeSync(fd, text)
-    fsyncSync(fd)
-  } finally {
-    closeSync(fd)
-  }
-  renameSync(tmp, path)
-}
-
 /** Add (or move to `spec`) this plugin in `<root>/.opencode/opencode.json`. */
 export function installProject(root: string, spec: string, options: { dryRun?: boolean; home?: string } = {}): InstallResult {
   assertProjectScoped(root, options.home ?? homedir())
@@ -120,7 +109,7 @@ export function installProject(root: string, spec: string, options: { dryRun?: b
   if (action !== "already-present") {
     mkdirSync(join(root, ".opencode"), { recursive: true })
     // A symlinked opencode.json inside the project is written through, never replaced by a file.
-    writeAtomic(existsSync(path) ? canonical(path) : path, `${JSON.stringify({ ...config, plugins: next }, null, 2)}\n`)
+    writeAtomic(existsSync(path) ? canonical(path) : path, `${JSON.stringify({ ...config, plugins: next }, null, 2)}\n`, 0o644)
   }
   return { ...result, action }
 }

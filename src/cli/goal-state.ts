@@ -1,8 +1,4 @@
-// T266 — `ocg status --json <slug>`: one goal's state in a stable schema,
-// `open-goal.status/v1`, for CLEO to read without parsing prose. Read-only: it
-// reads through the engine store and writes nothing. A live goal, a finished one
-// (still in the store or archived) and a missing one all answer in the same
-// shape; a field that does not apply is null, never absent.
+// `ocg status --json <slug>`: one goal's state as `open-goal.status/v1`, read-only; every case answers the same shape, inapplicable fields null, never absent.
 import { isTerminal, type RunState, type StartProvenance, type Status } from "../engine/state"
 import type { LedgerEvent, Store } from "../engine/store"
 import { SLUG_SHAPE } from "../engine/start"
@@ -12,11 +8,8 @@ import { join } from "node:path"
 export const GOAL_STATE_SCHEMA = "open-goal.status/v1"
 
 /**
- * A status read that has no honest answer. E_STATUS: the slug is not a goal id.
- * E_STATE_CORRUPT: a run.json exists but is not a readable run (invalid JSON,
- * duplicated keys, not version 1, or missing a field status/v1 reports: T275),
- * so it is never reported as missing. Any
- * other failure (an I/O error on the run or its ledger) is the bin's E_INTERNAL.
+ * A status read with no honest answer. E_STATUS: the slug is not a goal id. E_STATE_CORRUPT: a run.json exists but is not
+ * a readable v1 run, so it is never reported as missing. Any other failure (I/O on the run or its ledger) is the bin's E_INTERNAL.
  */
 export class GoalStateError extends Error {
   constructor(readonly code: "E_STATUS" | "E_STATE_CORRUPT", message: string) {

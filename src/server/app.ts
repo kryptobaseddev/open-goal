@@ -1,6 +1,4 @@
-// The goal engine: owns run state for this location, drives continuations from
-// session.execution.* events, injects the contract into every request, and runs
-// verification. Spike findings referenced as S1-S9 live in docs/spikes.md.
+// The goal engine: owns run state for this location, drives continuations from session.execution.* events, injects the contract and runs verification.
 import { createHash, randomUUID } from "node:crypto"
 import { existsSync, readFileSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
@@ -11,10 +9,10 @@ import type { TailKind } from "../contract/render"
 import type { Contract } from "../contract/types"
 import { decideThreshold, isHostCheck } from "../contract/types"
 import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageAction } from "../rpc"
-import { account, isActive, isTerminal, modelCan, ownerCan, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
+import { account, isActive, isTerminal, modelCan, noteLockSkew, ownerCan, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
 import { Store, announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "../engine/store"
 import { storePathKind } from "../engine/store-root"
-import { globMatch, targetPaths } from "../engine/write-guard"
+import { targetPaths } from "../engine/write-guard"
 import { migrationPlanDigest } from "../engine/store-migration"
 import { describeMigrationPlan, migrateStoreLocked, storeMigrationPlan } from "../engine/store-migration-surface"
 import { ownerStatePath, ownerStateReadPaths } from "../engine/owner-state"
@@ -63,9 +61,7 @@ import { RETIRE_QUESTION, decidableRetire, decideRetire, isRetireAction, retireD
  *  documented "reload restores it once" path. */
 const askedDecisionIds = new Set<string>()
 
-// T173: setup can run more than once and announceSurface() reloads agents,
-// which re-runs their transform. Granting the same permission twice would
-// grow the list without changing the effective policy.
+// setup can run more than once and announceSurface() reloads agents: never grant the same permission twice.
 const grant = (list: any[], entry: any) => {
   if (!list.some((p) => p?.action === entry.action && p?.resource === entry.resource && p?.effect === entry.effect)) list.push(entry)
 }
@@ -123,10 +119,7 @@ export type Options = {
   verifierGraceMs: number
   liveChecks: boolean
   launchApprovalMs: number
-  /** T198: create owner review forms through the server plugin's native form API
-   * when it has one (OpenCode 2.6 exposes ctx.session.form; 2.0.22 does not).
-   * false pins the question-tool presentation 2.0.22 uses, so a host test can
-   * exercise that path, and its pre-form window, on a newer server. */
+  /** Create owner review forms through the host's native ctx.session.form when it has one; false pins the question-tool path for host tests. */
   nativeForms: boolean
 }
 
@@ -169,26 +162,17 @@ export class GoalApp {
   private loaded: ContractCache = new Map()
   private notes = new Map<string, string>()
   private facts = new Map<string, SessionFacts>()
-  /** T198: review forms this process created through OpenCode 2.6's native
-   *  ctx.session.form. No tool call holds them, so an owner chat that
-   *  supersedes one cancels the form instead of interrupting a turn. */
+  /** Review forms created through native ctx.session.form; no tool call holds them, so a superseding owner chat cancels the form. */
   private nativeReviewForms = new Set<string>()
   /** T197: decision forms this process created natively (ctx.session.form). */
   private nativeDecisionForms = new Set<string>()
-  /** T197 (audit only): turns in flight, with the commit objects that existed
-   *  in each delegating run's execution root when the turn began, so the
-   *  commits created during it are journaled as its session's. A turn that
-   *  overlapped another is tainted: its commits stay unattributed. Lost on
-   *  reload. No act is ever granted on this record. */
+  /** Audit only: open turns and the commits present at turn start; an overlapping turn is tainted. Lost on reload; no act is ever granted on it. */
   private openTurns = new Map<string, { objects: Map<string, Set<string>>; tainted: boolean }>()
-  /** T310: each open turn's starting commit set, read when its start event
-   *  arrived (start) or, before one did, at its first tool (beginTurn). */
+  /** Each open turn's starting commit set, read at its start event or, before one, at its first tool (beginTurn). */
   private turnBegins = new Map<string, { begun: Promise<Map<string, Set<string> | undefined>>; start: boolean }>()
   /** T310: sessions whose turn this engine marked open in the record ahead of turnStarted. */
   private begunHere = new Set<string>()
-  /** T197: the host-owned record store (start commit, pinned remote, audit
-   *  attribution, mirror), outside the worktree, and the guard over it: both
-   *  pinned at start from the host process's own environment. */
+  /** The host-owned record store outside the worktree and its guard, both pinned at start from the host process's environment. */
   private readonly attr: AttributionStore
   private readonly hostGuard: HostGuard
   /** T197 round 5: the GitHub proof's binaries, environment and gh config, pinned at start. */
@@ -198,8 +182,7 @@ export class GoalApp {
   private pendingDecisions = new Map<string, { id: string; kind: string; slug: string; at: number; message: EngineMessage }>()
   /** T317: runs whose verified completion is in progress (moot decisions close at its end). */
   private readonly completing = new Set<string>()
-  /** T075: the decision whose native form is (being) asked in the composer —
-   *  a reply dispatches the same act the TUI dialog would. */
+  /** The decision whose native form is (being) asked in the composer; a reply dispatches the same act the TUI dialog would. */
   private pendingFormDecisions = new Map<string, { decisionId: string; kind: string; slug: string; choices: Array<{ label: string; act?: string; arg?: string }>; formID?: string; askedAt: number }>()
   private verifierInbox = new Map<string, VerifierVerdict[]>()
   /** Per-scope verifier agents (base agent + contract-listed read roots). */
@@ -209,9 +192,7 @@ export class GoalApp {
   private rpc?: { events: { emit: (name: any, data: any) => Promise<void> } }
   private controller = new AbortController()
   private disposed = false
-  /** T173: no goal entry may act until recovery has finished and the whole
-   *  surface is registered. Tools are only registered after recovery anyway;
-   *  this flag is the second lock on the same door. */
+  /** No goal entry may act until recovery finished and the whole surface is registered (second lock behind tool registration). */
   private ready = false
   private queue = Promise.resolve()
   private readonly packageRoot = join(dirname(fileURLToPath(import.meta.url)), "../..")
@@ -219,23 +200,12 @@ export class GoalApp {
   private readonly artifacts = captureArtifactHashes(this.packageRoot)
   private readonly packageVersion: string = JSON.parse(readFileSync(join(this.packageRoot, "package.json"), "utf8")).version
   private launchRecoveryTimer?: ReturnType<typeof setTimeout>
-  /** T234: which engine instance answers the RPC, and whether its deferred
-   *  startup recovery has settled. Read-only diagnostics on the snapshot;
-   *  nothing acts on them. After a reload, two instances can share one
-   *  process, so a waiter names the instance it means. T236: startupRecovered
-   *  waits for the owner-review recovery AND every clean-restart resume job
-   *  to settle (fulfilled or rejected), and never flips on a disposed engine. */
+  /** Read-only diagnostics: which engine instance answers the RPC (two may share a process after reload), and whether startup recovery settled. */
   private readonly instanceId = randomUUID()
   private startupRecovered = false
   /** Runs a clean restart decided to resume; admitted after setup completes. */
   private pendingResumes: RunState[] = []
-  /**
-   * T214: what this process saw the owner decide on each criterion of a run,
-   * by run and lock. It is the only approval verification honours: the store
-   * can be written by a worker on a harness without a write guard, so a file
-   * is not proof on its own. It lives in memory and does not survive a
-   * restart, after which the owner is asked again.
-   */
+  /** Owner decisions this process saw, by run and lock: the only approval verification honours, since a worker may write the store. Lost on restart. */
   private readonly ownerReceipts = new Map<string, Map<string, "approve" | "reject">>()
   /** Runs whose owner-accepted amendment was committed during startup recovery. */
   private recoveredAmendmentRuns = new Set<string>()
@@ -254,8 +224,7 @@ export class GoalApp {
     this.store = new Store(this.root)
     // T214: every record read from disk carries the lines this engine witnessed for its run, and none of its own.
     this.store.lineageOf = (run) => this.witnessedOf(run)
-    // T185: owner-state sidecars resolve through the same store the project's
-    // runs use; the other root stays a read source for a pre-flip record.
+    // Owner-state sidecars resolve through the runs' store; the other root stays a read source for a pre-flip record.
     this.launches = new LaunchStore(ownerStatePath(this.root, this.store.roots, ".owner-launches.json"), ownerStateReadPaths(this.root, this.store.roots, ".owner-launches.json").slice(1))
     this.amendmentReviews = new AmendmentStore(ownerStatePath(this.root, this.store.roots, ".owner-amendments.json"), ownerStateReadPaths(this.root, this.store.roots, ".owner-amendments.json").slice(1))
     this.decisions = new DecisionStore(ownerStatePath(this.root, this.store.roots, ".owner-decisions.json"), ownerStateReadPaths(this.root, this.store.roots, ".owner-decisions.json").slice(1))
@@ -323,10 +292,7 @@ export class GoalApp {
     // accident and silently run half an engine.
     const admission = this.adapter.admission()
     if (admission.kind !== "in-process") throw new Error(`${this.adapter.name} cannot admit a goal into the in-process engine: ${admission.reason}`)
-    // T173: recovery finishes BEFORE any tool, command or TUI surface exists.
-    // A hot-load that fails here never replaces a working surface, and a
-    // half-registered one is impossible (see the rollback below).
-    // T239: pick the contract runtime (core peer or bundled) before any read.
+    // Recovery finishes before any surface exists, so a failed hot-load never replaces a working surface; pick the contract runtime before any read.
     await loadContractProvider()
     this.amendmentFlow.recoverAmendmentCommits()
     recoverRuns({ store: this.store, runs: this.runs, amendmentReviews: this.amendmentReviews, recoveredAmendmentRuns: this.recoveredAmendmentRuns, pendingResumes: this.pendingResumes, lineageOf: (state) => this.lineageAtSight(state), notice: (sessionID, message) => this.noticeM(sessionID, message) })
@@ -345,16 +311,10 @@ export class GoalApp {
       throw error
     }
     this.ready = true
-    // T173: a plugin hot-load re-runs setup while sessions already exist.
-    // Re-announce the derived surface so those sessions are not left with the
-    // surface they were created under.
+    // A hot-load re-runs setup while sessions exist: re-announce the surface so they do not keep the old one.
     await this.announceSurface()
     void this.eventLoop()
-    // Prompt admission waits for location plugins to finish setup. Awaiting
-    // a recovery prompt here would wait for our own setup and deadlock.
-    // T236: the snapshot's `recovered` flips only once BOTH the owner-review
-    // recovery and every clean-restart resume have settled; flipping it on the
-    // reviews alone announced a recovery whose resumes were still queued.
+    // Awaiting a recovery prompt here would wait for our own setup and deadlock; `recovered` flips only after reviews AND resumes settle.
     this.launchRecoveryTimer = setTimeout(() => void this.deferredRecovery(), 0)
   }
 
@@ -374,25 +334,16 @@ export class GoalApp {
     return `${state.runId}\n${state.lock}`
   }
 
-  /** T214: this process saw the owner give its word on a criterion. The
-   *  receipt is kept here, once, wherever an approve or a reject is applied
-   *  (typed command, native form, TUI, a parent's act); a human pass recorded
-   *  in the run counts only with it. */
+  /** Record that this process saw the owner's word on a criterion; a recorded human pass counts only with this receipt. */
   private rememberOwnerWord(state: RunState, criterion: string, action: "approve" | "reject"): void {
     const receipts = this.ownerReceipts.get(this.receiptKey(state)) ?? new Map()
     receipts.set(criterion, action)
     this.ownerReceipts.set(this.receiptKey(state), receipts)
   }
 
-  /**
-   * v0.8.0 C1: a clean restart's runs resume without an owner decision. The
-   * work is deferred until setup is complete (admitting during setup would wait
-   * on our own hooks). A run that was verifying a claim re-verifies; a run that
-   * was waiting re-arms its deadline; anything else receives the same
-   * continuation it had pending, or an ordinary continue. T236: settles once
-   * every resume job has settled; a rejected job is ledgered on its goal as
-   * resume-recovery-error, never swallowed.
-   */
+  /** Resume a clean restart's runs without an owner decision, deferred until setup completes (admitting during setup would wait on our own hooks).
+   *  A verifying run re-verifies, a waiting run re-arms its deadline, anything else gets its pending continuation or a plain continue.
+   *  Settles once every job settles; a rejected job is ledgered on its goal as resume-recovery-error, never swallowed. */
   private resumeRestarted() {
     return Promise.allSettled(this.pendingResumes.splice(0).map((state) =>
       this.serial(async () => {
@@ -406,10 +357,7 @@ export class GoalApp {
           return
         }
         this.store.ledger(live.slug, { type: "restart-resume", runId: live.runId, lock: live.lock, status: live.status, turn: live.turn })
-        // A claim that was mid-verification is re-verified, never skipped. Recovery
-        // leaves its recorded human passes as they are (T214); this verification
-        // honours none that this process saw no approval for, retires each such
-        // pass to unknown and asks the owner again.
+        // A mid-verification claim is re-verified; human passes this process saw no approval for are retired to unknown and asked again.
         if (live.claim) return this.verify(live, contract, "claim")
         if (live.status === "verifying") {
           // No claim survives: the checks were interrupted and their partial
@@ -448,13 +396,7 @@ export class GoalApp {
     for (const r of this.registrations.splice(from).reverse()) await Promise.resolve(r.dispose()).catch(() => {})
   }
 
-  /**
-   * T173: make a hot-loaded surface reach sessions that already exist. Adding
-   * a transform is not enough on every host: a session can keep the surface it
-   * was created under. Each domain's reload() re-derives and re-announces the
-   * effective set. Failure is recorded but never fatal — the tools registered
-   * above are still real.
-   */
+  /** Make a hot-loaded surface reach existing sessions (a session can keep the surface it was created under); failure is recorded, never fatal. */
   private async announceSurface(): Promise<string[]> {
     const steps: Array<[string, () => Promise<unknown>]> = [
       ["tools", async () => (this.ctx.tool as any).reload?.()],
@@ -516,25 +458,18 @@ export class GoalApp {
   /** The contract this run is locked to (src/engine/locked-contract.ts). */
   private contractOf(state: RunState): Contract | undefined { return lockedContract(this.store, this.loaded, state) }
 
-  /** T233: `announce` names the ledger events of this transition; they are
-   * appended only after run.json holds it, never after a refused write
-   * (see `announceAfterWrite`). */
+  /** `announce` names this transition's ledger events, appended only after run.json holds it, never after a refused write. */
   private persist(state: RunState, options: { replace?: boolean; announce?: LedgerInput[] } = {}): RunWriteOutcome {
     account(state)
     if (!isActive(state.status)) state.activity = undefined // T053: no stale tracer on stopped/terminal states
     const outcome = this.store.writeRun(state, options.replace ? { replace: true } : {})
     this.journal(state.slug, outcome, options.announce)
     if (!outcome.written) {
-      // T172: a newer VALID run.json exists (an owner repair, or a successor
-      // run). The store left the disk bytes untouched and journalled the
-      // receipt; never refresh the derived index or the UI from a snapshot the
-      // disk has already superseded. The owner is told once per generation.
+      // A newer valid run.json superseded this snapshot: never refresh the index or UI from it; the owner is told once per generation.
       if (outcome.journalled) this.noticeM(state.sessionID, M.staleWrite(state.slug, outcome.mine.revision, outcome.disk.revision))
       return outcome
     }
-    // T026: every persisted transition refreshes the derived machine-level
-    // index (skipped when nothing changed, since usage bursts persist often).
-    // T061: priority rides the registry entry (absent stays absent).
+    // Every persisted transition refreshes the machine-level index (skipped when unchanged); priority rides the registry entry.
     this.registry.update(this.rootReal, state.slug, { title: state.title, status: state.status, ...(state.runId ? { runId: state.runId } : {}), ...(state.lock ? { lock: state.lock } : {}), ...(state.priority ? { priority: state.priority } : {}), updatedAt: Date.now() })
     this.emitUpdate(state)
     // T317: a completion closes them itself, after its complete card is published.
@@ -553,19 +488,13 @@ export class GoalApp {
     return f
   }
 
-  /** T100: the run's exact execution root. With a contract `workspace` the host
-   *  checks, the protect/diff base and the fingerprint resolve here; otherwise
-   *  this is the project root (today's behaviour). `.opencode/goals/**` always
-   *  resolves at the project root. */
+  /** The run's exact execution root: the contract `workspace` when set, else the project root; `.opencode/goals/**` always resolves at the project root. */
   private executionRoot(contract: Contract | undefined): string {
     const ws = contract?.workspace?.trim()
     return ws && ws !== "." ? resolve(this.root, ws) : this.root
   }
 
-  /** T069: /goal commands issued while the session is mid-turn (or holding a
-   *  form) used to land invisibly — the owner sent them and nothing visibly
-   *  happened until the turn ended. They now acknowledge IMMEDIATELY (a
-   *  notice) and execute when the turn/form resolves — never silent. */
+  /** /goal commands sent while the session is mid-turn or holding a form are acknowledged at once and run when it resolves, never silently. */
   private deferIfHeld(sessionID: string, text: string, sub: string): boolean {
     const f = this.factsOf(sessionID)
     if (!f.busy && f.forms.size === 0) return false
@@ -629,12 +558,7 @@ export class GoalApp {
     void this.rpc?.events.emit("updated", { sessionID: state.sessionID, view: view ?? null }).catch(() => {})
   }
 
-  /**
-   * T045: the post-goal summary, emitted on every complete / needs_review /
-   * budget_limited / backstop_limited transition. Built from data the run already has, shown to
-   * the owner (rpc event → TUI dialog) and the agent (one-line transcript
-   * notice), and persisted under evidence/ with a ledger event.
-   */
+  /** The post-goal summary on every terminal transition: shown to the owner and the agent, and persisted under evidence/ with a ledger event. */
   private async summarize(state: RunState, contract: Contract, continued = false) {
     try {
       const summary = buildPostGoalSummary({
@@ -662,9 +586,7 @@ export class GoalApp {
     void this.rpc?.events.emit("notice", { ...(sessionID ? { sessionID } : {}), level, text, ...(attention ? { attention } : {}) }).catch(() => {})
   }
 
-  /** T054: every engine notice is an actionable message — cause plus concrete
-   *  choices, rendered inline for toasts and attached as structured choices
-   *  for the T050 decision dialogs (wired to rpc.act). */
+  /** Every engine notice is actionable: cause plus concrete choices, inline for toasts and structured for the decision dialogs. */
   private noticeM(sessionID: string | undefined, message: EngineMessage) {
     void this.rpc?.events
       .emit("notice", {
@@ -677,16 +599,7 @@ export class GoalApp {
       .catch(() => {})
   }
 
-  /**
-   * T050: every owner decision point emits a DECISION payload — rpc event,
-   * actionable notice with desktop attention — that the TUI renders as a
-   * selectable dialog wired to rpc.act. Slash commands remain the power-user
-   * path; nobody has to type an approval by hand.
-   */
-  /** T066: every decision emission leaves a ledger trace — the payload, and
-   *  later its resolution (the next owner act on that session). */
-  /** T325: the target is the given run, else the slug's current generation (the
-   *  live run first), never whichever run of the slug the session map holds first. */
+  /** Every owner decision point emits a decision payload the TUI renders as a dialog wired to rpc.act, and leaves a ledger trace of it and its resolution; the target is the given run, else the slug's current generation. */
   private decisionTarget(slug: string, state: RunState | undefined = currentRunOf(this.reads, slug)): DecisionTarget {
     const draft = this.store.readContract(slug)
     return { slug, lock: state?.lock ?? draft?.lock ?? "", status: state?.status ?? "draft", ...(state ? { runId: state.runId, sessionID: state.sessionID } : {}) }
@@ -695,16 +608,11 @@ export class GoalApp {
   /** Resolves whether a form was asked (the TUI dialog is offered either way). */
   private decide(sessionID: string | undefined, slug: string, kind: DecisionKind, message: EngineMessage, extra: Record<string, unknown> = {}, origin?: DecisionOrigin, state?: RunState): Promise<boolean> {
     if (!sessionID) { this.noticeM(sessionID, message); return Promise.resolve(false) }
-    // T317: a session's own request never removes an engine-raised decision or
-    // a confirmation the owner started, and an engine decision never removes the
-    // owner's confirmation: each stands beside the new one, its form untouched.
-    // Supersede is not reversible (a withdrawal cannot bring a cancelled card
-    // back), so the card is never cancelled in the first place.
+    // A session's request never removes an engine-raised decision or an owner-started confirmation, nor an engine decision the owner's: supersede is irreversible.
     const sessionRequest = origin === "tool" || extra.raisedBy === "session"
     const keep = (open: DecisionRequest) => sessionRequest ? open.kind !== "owner-operation" || this.isOwnerRaised(open)
       : kind !== "owner-operation" && open.kind === "owner-operation" && this.isOwnerRaised(open)
-    // T197: a new decision supersedes the session's other open ones (create cancels
-    // them); a native form this host created for one is withdrawn with it.
+    // A new decision supersedes the session's other open ones; a native form this host created for one is withdrawn with it.
     const superseded: DecisionRequest[] = []
     for (const open of this.decisions.all(sessionID)) {
       if (!["pending", "interrupted"].includes(open.status)) continue
@@ -731,10 +639,7 @@ export class GoalApp {
     // T317: the decisions create superseded are announced after this one is published (DecisionStore.onSettled).
     const decisionId = request.id
     this.publishDecision(request)
-    // T070: guidance-only rows (no act) are MARKED as guidance in the payload
-    // itself — every surface that renders the decision (TUI dialog, native
-    // form) shows them as advice, not buttons. Keys are only present when
-    // set: an explicit `act: undefined` fails the event schema.
+    // Guidance-only rows (no act) are marked as guidance in the payload; keys are only present when set (`act: undefined` fails the event schema).
     this.store.ledger(slug, {
       type: "decision",
       decisionId,
@@ -759,16 +664,7 @@ export class GoalApp {
       ...(request.expiryPolicy === "target" ? { expiryPolicy: "target" } : { expiresAt: request.expiresAt, expiryPolicy: "time" }), choices, ...request.extra }).catch(() => {})
   }
 
-  /**
-   * T075: re-ask the native form for a still-unanswered decision whose first
-   * ask was skipped because the session was mid-turn (e.g. the decision
-   * landed while the owner was answering the previous form).
-   */
-  /**
-   * After a reload the in-memory pending map is empty. Recover the latest
-   * genuinely pending decision for this session so the owner's next turn
-   * re-presents it once (the explicit "reload restores it" path).
-   */
+  /** Re-present, once, the latest genuinely pending decision for this session (after a reload or a skipped mid-turn ask). */
   private restorePendingDecision(sessionID: string) {
     if (this.pendingDecisions.has(sessionID)) return
     const latest = this.decisions.all(sessionID)
@@ -807,13 +703,7 @@ export class GoalApp {
     void this.askDecisionForm(sessionID, pending.slug, pending.kind, pending.id, pending.message)
   }
 
-  /**
-   * T075: dispatch the question-tool prompt for a decision. The model asks
-   * the owner in the composer; form.replied maps the picked label back to
-   * the choice's act and dispatches it (see onEvent). Skipped when the
-   * session is busy or already holding a form — the TUI dialog remains the
-   * other surface either way.
-   */
+  /** Ask the owner for a decision in the composer; skipped when the session is busy or holding a form (the TUI dialog remains). */
   private async askDecisionForm(sessionID: string | undefined, slug: string, kind: string, decisionId: string, message: EngineMessage): Promise<boolean> {
     if (!sessionID) return false
     const f = this.factsOf(sessionID)
@@ -828,9 +718,7 @@ export class GoalApp {
     this.pendingFormDecisions.set(sessionID, { decisionId, kind, slug, choices: message.choices.map((c) => ({ label: c.label, act: c.act, arg: c.arg })), askedAt: Date.now() })
     askedDecisionIds.add(decisionId)
     if (native) {
-      // T197: the host creates the form itself (OpenCode 2.6), as launch and
-      // amendment reviews do. Each option's value is its label, so typed
-      // commentary never selects an act. 2.0 hosts take the question-tool path.
+      // The host creates the form itself; each option's value is its label, so typed commentary never selects an act.
       try {
         const form = await nativeForm.create({ sessionID, title: `Goal ${slug}: owner decision`, metadata: { goalDecisionID: decisionId },
           fields: [{ key: "action", title: request.question, type: "string", custom: true, options: decisionChoices(request).map((c) => ({ value: c.label, label: c.label, description: c.description })) }] })
@@ -863,10 +751,7 @@ export class GoalApp {
     return true
   }
 
-  /** T197: withdraw the form of a decision that is settled or superseded
-   *  elsewhere, so it never holds the session: the native form this host
-   *  created, or with `any` whatever form is bound to it (a question-tool
-   *  form a superseding decision replaces). */
+  /** Withdraw a settled or superseded decision's form so it never holds the session (with `any`, whatever form is bound to it). */
   private withdrawDecisionForm(request: Pick<DecisionRequest, "sessionID" | "formID" | "id">, options: { any?: boolean } = {}) {
     if (!request.formID || (!options.any && !this.nativeDecisionForms.has(request.formID))) return
     const formID = request.formID
@@ -884,8 +769,7 @@ export class GoalApp {
     void this.rpc?.events.emit("updated", { sessionID: request.sessionID, launch: launchView(request) }).catch(() => {})
   }
 
-  /** T293: every record (receipt, ledger, and the admission's launch-resolved
-   *  when given) is persisted before the outcome is announced. */
+  /** Every record is persisted before the outcome is announced. */
   private async launchDisposition(request: LaunchRequest, status: LaunchRequest["status"], result: string, type: string, resolved?: Record<string, unknown>) {
     const settled = this.launches.update(request.id, { status, result })
     this.store.ledger(request.slug, { type, decisionId: request.id, sessionID: request.sessionID, lock: request.lock, fresh: request.fresh, status, result })
@@ -914,8 +798,7 @@ export class GoalApp {
     if ([...this.runs.values()].some((s) => s.slug === slug && !isTerminal(s.status))) throw new Error(`Goal ${slug} is already live; manage it instead of launching again.`)
     if (this.launches.all().some((p) => p.status === "executing" && (p.slug === slug || p.sessionID === sessionID))) throw new Error("A launch admission is already starting; inspect its receipt before preparing another review.")
     const { contract, lock } = loaded
-    // T167: goal_inventory + intent/outcome comparison runs BEFORE a new goal
-    // is staged. A duplicate is refused here, naming the existing target.
+    // Inventory and intent/outcome triage run before a new goal is staged: a duplicate is refused, naming the existing target.
     const assessment = kickoffTriage(this.list(), slug, contract)
     this.store.ledger(slug, { type: "kickoff-triage", surface: "prepare_launch", decision: assessment.decision, mode: decideInterviewMode({ triage: assessment }).mode, sessionID, ...(assessment.targets.length ? { targets: assessment.targets } : {}) })
     if (assessment.decision !== "new") throw new Error(triageRefusal(assessment))
@@ -951,8 +834,7 @@ export class GoalApp {
     if (typeof nativeForm?.create === "function") {
       const form = await nativeForm.create({
         sessionID, title: `Launch ${slug}?`, metadata: { goalDecisionID: request.id },
-        // T198: each option's value is its label, as on the question-tool path, so a typed
-        // custom answer such as "launch" can never equal a consent value.
+        // Each option's value is its label, so a typed custom answer such as "launch" can never equal a consent value.
         fields: [{ key: "action", title: request.question, type: "string", custom: true, options: launchChoices.map((c) => ({ value: c.label, label: c.label, description: c.description })) }],
       })
       this.nativeReviewForms.add(form.id)
@@ -1079,10 +961,7 @@ export class GoalApp {
       if ([...this.runs.values()].some((state) => state.slug === slug && !isTerminal(state.status))) throw new Error("That goal is already live; no new run or approval was created.")
       const here = this.runs.get(sessionID)
       if (here && !isTerminal(here.status)) throw new Error("This session owns a live goal; manage it or choose an exact native fresh-session review. No chat launch or replacement was inferred.")
-      // T198: on the 2.0 path interrupting the question tool removed the
-      // displayed review's form before this ran. A native form (2.6) holds no
-      // turn and stays open, so only it is set aside here; any other pending
-      // form still refuses. It is cancelled once the owner message is bound.
+      // A native form holds no turn and stays open, so only it is set aside here (any other pending form still refuses); it is cancelled once the owner message is bound.
       const reviewForm = reviewed.formID && this.nativeReviewForms.has(reviewed.formID) ? reviewed.formID : undefined
       if ([...this.factsOf(sessionID).forms].some((id) => id !== reviewForm)) throw new Error("An owner form is still pending; its dismissal is not launch consent.")
       const now = Date.now()
@@ -1220,11 +1099,7 @@ export class GoalApp {
     }
   }
 
-  /**
-   * v0.8.0 C3: a stale decision is silenced, never re-presented. "Stale" is
-   * answered/expired/superseded or bound to a generation that moved; a merely
-   * dismissed review (interrupted) is still unanswered and is restored.
-   */
+  /** Silence a stale decision (answered, expired, superseded or generation moved); a merely dismissed review is still unanswered and is restored. */
   private silenceDecision(request: DecisionRequest, stale: { code: string; reason: string }) {
     if (stale.code === "answered") return
     const status = stale.code === "expired" ? "expired" : stale.code === "superseded" || stale.code === "moot" ? "cancelled" : "failed"
@@ -1233,18 +1108,14 @@ export class GoalApp {
     this.store.ledger(request.slug, { type: "decision-silenced", decision: request.id, kind: request.kind, code: stale.code, reason: stale.reason, actionExecuted: false })
   }
 
-  /** T317: every settled decision, by any path (DecisionStore.close, create's
-   *  supersede, withdraw, reserve's expiry), is announced here and only here; the
-   *  session's pending maps let it go, so no surface keeps holding it. */
+  /** Every settled decision, by any path, is announced here and only here; the session's pending maps let it go. */
   private announceSettled(request: DecisionRequest, close: { via: string; message?: string }) {
     if (this.pendingDecisions.get(request.sessionID)?.id === request.id) this.pendingDecisions.delete(request.sessionID)
     if (this.pendingFormDecisions.get(request.sessionID)?.decisionId === request.id) this.pendingFormDecisions.delete(request.sessionID)
     void this.rpc?.events.emit("decision.resolved", { sessionID: request.sessionID, kind: request.kind, decisionId: request.id, via: close.via, ...(close.message ? { message: close.message } : {}) }).catch(() => {})
   }
 
-  /** T317: a run that reached a terminal state leaves the open decisions raised
-   *  about it live moot (an owner abort left open when the run completes cannot
-   *  execute): each is closed, and announced, as moot. */
+  /** A run in a terminal state leaves the open decisions about it moot: each is closed and announced as moot. */
   private closeMootDecisions(state: RunState) {
     for (const p of this.decisions.all()) {
       if (p.slug !== state.slug || p.target.runId !== state.runId || p.kind === "complete" || !["pending", "interrupted"].includes(p.status)) continue
@@ -1280,14 +1151,9 @@ export class GoalApp {
     }
   }
 
-  /**
-   * T313: the session that raised a pending owner-operation decision (a
-   * confirmation its own goal_manage call asked for), or a lead above it, withdraws it
-   * before the owner answers. Engine-raised decisions (a review, a protected
-   * change, completion) are the owner's and are not withdrawn here. Withdrawn
-   * is final: the form closes, the decision is never re-presented, and its old
-   * form, nonce or dialog is refused as withdrawn. Nothing executes.
-   */
+  /** The raiser of a pending owner-operation decision, or a lead above it, withdraws it before the owner answers; engine-raised decisions
+   *  (a review, a protected change, completion) are the owner's. Withdrawn is final: never re-presented, its old form, nonce or dialog is
+   *  refused as withdrawn, and nothing executes. */
   private async withdrawDecision(sessionID: string, decisionId: string): Promise<string> {
     return this.serial(async () => {
       const request = this.decisions.get(decisionId)
@@ -1323,15 +1189,12 @@ export class GoalApp {
     return ownerRaised(request, this.store.all(request.slug).find((e) => e.type === "decision" && e.decisionId === request.id)?.origin)
   }
 
-  /** T317: a decision whose choices stay valid while the run's status moves: a
-   *  status-free kind, or a confirmation the owner started. */
+  /** A decision whose choices stay valid while the run's status moves: a status-free kind, or an owner-started confirmation. */
   private survivesStatusMove(request: DecisionRequest): boolean {
     return STATUS_FREE_KINDS.has(request.kind) || request.kind === "owner-operation" && this.isOwnerRaised(request)
   }
 
-  /** T316: a pending confirmation the owner raised in this session. A new
-   *  decision would cancel it (T197 supersede), so a session's own request is
-   *  refused while it stands. */
+  /** A pending owner-raised confirmation in this session; a new decision would cancel it, so a session's own request is refused while it stands. */
   private ownerHeldDecision(sessionID: string): DecisionRequest | undefined {
     return this.decisions.all(sessionID).find((p) => {
       if (!["pending", "interrupted"].includes(p.status) || reviewExpired(p) || p.kind !== "owner-operation" || !this.isOwnerRaised(p)) return false
@@ -1350,8 +1213,7 @@ export class GoalApp {
     if (this.pendingFormDecisions.get(request.sessionID)?.decisionId === request.id) this.pendingFormDecisions.delete(request.sessionID)
   }
 
-  /** T317: once a session's request closes, the decision it stood beside (pending, or
-   *  dismissed) is the session's open card again; a question that never opened is asked. */
+  /** Once a session's request closes, the decision it stood beside is the open card again; a question that never opened is asked. */
   private republishOpenDecision(sessionID: string) {
     const request = this.decisions.all(sessionID).filter((p) => ["pending", "interrupted"].includes(p.status) && !reviewExpired(p))
       .sort((a, b) => b.createdAt - a.createdAt)[0]
@@ -1366,9 +1228,7 @@ export class GoalApp {
     }
   }
 
-  /** T317: a granted decision that moved the run on closes the decisions it stood
-   *  beside that it left unanswerable (their run status moved; status-free kinds and
-   *  owner-started confirmations stay), as superseded; the rest is published again. */
+  /** A granted decision that moved the run closes, as superseded, the beside-decisions it left unanswerable; the rest is published again. */
   private settleBeside(sessionID: string, granted: string) {
     for (const p of this.decisions.all(sessionID)) {
       if (p.id === granted || !["pending", "interrupted"].includes(p.status) || this.survivesStatusMove(p)) continue
@@ -1381,12 +1241,7 @@ export class GoalApp {
     this.republishOpenDecision(sessionID)
   }
 
-  /** T297: a pending confirmation the owner started on this run, in any session.
-   *  The internal decider never retires past it: a decided abort would end the run
-   *  under a card the owner still holds. It holds across status moves (T320, T317).
-   *  Engine-raised decisions are not considered by this check. T321: one made stale
-   *  meanwhile (the run ended under it) is closed as moot and holds nothing, as in
-   *  ownerHeldDecision. */
+  /** A pending owner-started confirmation on this run, in any session: the internal decider never retires past it. A stale one is closed as moot and holds nothing. */
   private heldDecisionForRun(selected: Pick<GoalSummary, "key">, state: RunState): DecisionRequest | undefined {
     return this.decisions.all().find((p) => {
       if (!["pending", "interrupted"].includes(p.status) || reviewExpired(p) || p.kind !== "owner-operation" || !this.isOwnerRaised(p)
@@ -1397,9 +1252,7 @@ export class GoalApp {
     })
   }
 
-  /** T313: "raiser" for the session that raised it; "lead" for a session above
-   *  the raiser: its host parent chain, or the parent or a lead above the goal
-   *  the raiser works. Undefined for anyone else. */
+  /** "raiser" for the session that raised it; "lead" for a session above the raiser; undefined for anyone else. */
   private async withdrawerOf(request: DecisionRequest, sessionID: string): Promise<"raiser" | "lead" | undefined> {
     if (sessionID === request.sessionID) return "raiser"
     for (let id = request.sessionID, hops = 0; hops < 16; hops++) {
@@ -1430,32 +1283,13 @@ export class GoalApp {
     if (!["pending", "interrupted", "expired"].includes(request.status))
       throw new Error(`Decision review is ${request.status}; old choices cannot be replayed. ${request.result ?? "Inspect the recorded outcome; no operation executed."}`)
     const current = this.decisionTarget(request.slug)
-    // v0.8.0 C3: expired / superseded / already-answered decisions are never
-    // re-presented. The caller can request a fresh review only through the
-    // operation that creates a new decision, never by replaying this one.
+    // Expired, superseded or answered decisions are never re-presented; a fresh review comes only from the operation that creates a new decision.
     const stale = staleDecision(request, request.target, current)
     if (stale.stale) {
       this.silenceDecision(request, stale)
       throw new Error(`${stale.reason}. No decision was re-presented; inspect the current goal status or request a fresh review.`)
     }
     if (current.lock !== request.target.lock || current.runId !== request.target.runId || current.sessionID !== request.target.sessionID || (!this.survivesStatusMove(request) && current.status !== request.target.status)) throw new Error("The reviewed target changed; old choices cannot be reused. Inspect current goal status.")
-    // Legacy rejected-criterion forms offered approval without its ID. A
-    // failed choice is not consent for a newly inferred argument: replace
-    // only the exact stopped target with a fresh criterion-bound question.
-    if (request.kind === "needs_review" && request.message.choices.some((c) => c.act === "approve" && !c.arg)) {
-      const state = runOf(this.reads, request.slug, request.target.runId)
-      const contract = state && this.contractOf(state)
-      const ids = request.extra.criteria
-      if (!state || state.status !== "needs_review" || !contract || !Array.isArray(ids) || !ids.length
-        || ids.some((id) => typeof id !== "string" || !contract.criteria.some((c) => c.id === id)))
-        throw new Error("The legacy review lacks validated criterion identities; no approval or new review was inferred.")
-      if (request.formID) await (this.ctx.session as any).form?.cancel?.({ sessionID, formID: request.formID }).catch(() => {})
-      this.pendingFormDecisions.delete(sessionID)
-      // T325: re-read the exact run after the form cancel; another process may have moved it meanwhile.
-      this.decide(sessionID, request.slug, "needs_review", M.needsReview(state.reason ?? "criterion review", [...new Set(ids)]), request.extra, undefined, runOf(this.reads, state.slug, state.runId) ?? state)
-      this.store.ledger(request.slug, { type: "decision-review-replaced", previousDecision: request.id, reason: "legacy approval missing criterion; new explicit owner choice required" })
-      return "Legacy unbound approval replaced with a new criterion-specific native review. The old answer was not replayed; nothing was approved or executed."
-    }
     if (request.status === "pending" && request.formID) return "The exact review is already present in the native composer. No operation was authorized or executed."
     this.decisions.reopenForm(request.id)
     this.pendingFormDecisions.delete(sessionID)
@@ -1476,9 +1310,7 @@ export class GoalApp {
     try {
       if (typeof nativeForm?.create === "function") {
         const form = await nativeForm.create({ sessionID: request.sessionID, title: `${request.recovery ? "Recover" : "Amend"} ${request.slug}?`, metadata: { goalDecisionID: request.id }, fields: [{ key: "action", title: request.question, type: "string", custom: true,
-          // T198: offer each option under its label, as the question tool does. Bare
-          // internal values ("accept") equal what an owner may type as custom
-          // commentary, and a typed answer must never select consent.
+          // Offer each option under its label: bare values ("accept") equal what an owner may type, and typed text must never select consent.
           options: this.amendmentReviews.choicesFor(request).map((c) => ({ value: c.label, label: c.label, description: c.description })) }] })
         this.nativeReviewForms.add(form.id)
         this.amendmentReviews.bind(form)
@@ -1496,14 +1328,7 @@ export class GoalApp {
 
   // ───────────────────────────── starting and admitting turns
 
-  /**
-   * T059: start clean. The engine creates a NEW session owned by the goal,
-   * pins the run to that session (T049: the run map keys the new session) and
-   * the kickoff admission prompts there — a fresh context with none of the
-   * writing session's accumulated history. The invoking session is never
-   * cleared (OpenCode exposes no clear-in-place API; that is a TUI command)
-   * and stays untouched apart from one notice naming where to look.
-   */
+  /** Start clean: a new goal-owned session gets the run and the kickoff; the invoking session is never cleared (no clear-in-place API) and gets one notice. */
   private async startClean(fromSessionID: string, slug: string, options: StartOptions = {}): Promise<string> {
     // Not wrapped in serial(): startGoal below takes the queue, and the queue
     // is not reentrant — nesting would deadlock. session.create is safe
@@ -1538,12 +1363,7 @@ export class GoalApp {
   /** The start path without the queue lock — callable from inside ownerAct,
    *  which already holds it (the queue is not reentrant). */
   private async startGoalLocked(sessionID: string, slug: string, source: "command" | "tool", options: StartOptions = {}): Promise<string> {
-    // T213: admission is shared with the runtime's bin (src/engine/start.ts):
-    // every check is made there, in the same order, for both callers, and the
-    // run's row is written before anything that announces it. Each side used to
-    // check only its own view of the store. What stays here is this engine's
-    // richer kickoff on the admitted run: workstreams, the handoff, the CLEO
-    // linkage and the kickoff prompt.
+    // Admission is shared with the runtime's bin (src/engine/start.ts): same checks, same order, row written before anything announces it.
     const ports: StartPorts = { root: this.root, runs: this.runs, store: this.store, cache: this.loaded, launches: () => this.launches.all(), witness: (state) => this.witnessLineage(state), hostRecord: (state, exec) => void writeStartRecord(this.attr, state, exec) }
     const admitted = await admitStart(ports, {
       slug,
@@ -1567,21 +1387,16 @@ export class GoalApp {
       return admitted.reason
     }
     const { state, contract, exec, rehearsal } = admitted
-    // T169: a declared workstream belongs to the run from the start — pending
-    // until its brief is sent. No workstream means the run is unchanged.
+    // A declared workstream belongs to the run from the start, pending until its brief is sent.
     const plannedWorkstreams = planWorkstreams(contract)
     if (plannedWorkstreams.length)
       state.workstreams = Object.fromEntries(plannedWorkstreams.map((workstream) => [workstream.id, { id: workstream.id, task: workstream.task, worker: workstream.worker, status: "pending" as const }]))
     if (options.handoff) state.handoff = options.handoff
-    // T207: the parent is the session the host saw invoke this fresh start;
-    // a session that starts its own goal in place is its worker, not parent.
+    // The parent is the session the host saw invoke this fresh start; a session starting its own goal in place is its worker.
     if (options.handoff?.fromSessionID && options.handoff.fromSessionID !== sessionID) state.parentSessionID = options.handoff.fromSessionID
-    // v0.8.0 D1: a fresh launch carries a handoff built from what the host
-    // already knows, so the new session does not have to rediscover it.
+    // A fresh launch carries a handoff built from what the host already knows.
     if (options.handoff) this.workstreams.writeHandoff(state, contract, options.handoff, exec, rehearsal)
-    // T027 / v0.5.0: record the CLEO linkage and health (CLI-only). A project
-    // with no CLEO CLI records nothing and behaves EXACTLY as before; a project
-    // with the CLI gets an honest state, and nothing is ever installed here.
+    // Record CLEO linkage and health via the CLI only; without the CLI nothing is recorded, and nothing is ever installed.
     const events: LedgerInput[] = []
     const health = await cleoHealth(this.root, defaultRunner)
     if (health.state !== "cli-absent") {
@@ -1606,13 +1421,7 @@ export class GoalApp {
     this.emitUpdate(state)
   }
 
-  /**
-   * T038: owner-approved amendment. The owner edits goal.yaml out-of-band, then
-   * `/goal amend` proposes (diff summary) and `/goal amend confirm` re-locks:
-   * atomic generation-bound records, ledger trail, and the explicit branch
-     * decision — prior evidence is retained for unchanged oracle semantics;
-     * changed statements, checks or roles reset to unknown and re-verify.
-   */
+  /** Owner-approved amendment: propose, then confirm re-locks; evidence is kept for unchanged oracle semantics, changed ones reset to unknown. */
   private async amendGoal(state: RunState, confirmed: boolean): Promise<string> {
     const read = this.store.readContract(state.slug)
     if (!read) return `no contract on disk for ${state.slug}`
@@ -1651,13 +1460,7 @@ export class GoalApp {
     return `Amended ${state.slug} (generation ${generation}): ${summary}. Changed criteria reset to unknown and re-verify on the next claim.`
   }
 
-  /**
-   * v0.8.0 C2: the accepted generation continues immediately. The run was
-   * paused while its review was staged; this clears that pause, records the
-   * resume, and admits the ordinary continuation — all in the acceptance act.
-   * A verifying run is left alone (its verdict decides), and a terminal run is
-   * never revived.
-   */
+  /** The accepted generation continues at once: clear the review pause and admit the continuation; a verifying run is left alone, a terminal one never revived. */
   private async resumeAccepted(state: RunState, decisionId: string) {
     const live = this.runs.get(state.sessionID)
     if (!live || live.runId !== state.runId || isTerminal(live.status) || live.status === "verifying") return false
@@ -1689,14 +1492,11 @@ export class GoalApp {
     if (state.status !== "running") setStatus(state, "running")
     state.activity = { kind: "turn", since: Date.now(), detail: kind }
     let note = renderTailNote(state, contract, kind as TailKind, Date.now(), this.store.roots.goalsRel)
-    // The seam: the continuation this path sends is the OpenCode adapter's
-    // session-prompt surface. The text is the same as before; the seam owns the
-    // mechanism, so a harness without one can say so instead of inventing it.
+    // The continuation goes through the adapter's session-prompt seam, so a harness without one can say so instead of inventing it.
     const continuation = this.adapter.continuation(kind as TailKind, note)
     if (continuation.kind === "session-prompt") note = continuation.reason
     else this.store.ledger(state.slug, { type: "continuation-unsupported", harness: this.adapter.name, kind })
-    // v0.8.0 D1: the kickoff carries the handoff digest. It is volatile tail
-    // content for turn 1 only, so the system block stays byte-stable.
+    // The handoff digest is volatile tail content for turn 1 only, so the system block stays byte-stable.
     if (kind === "kickoff" && state.handoff?.file) {
       try {
         const digest = handoffDigest(readFileSync(join(this.store.locate(state.slug), state.handoff.file), "utf8"))
@@ -1711,10 +1511,7 @@ export class GoalApp {
       this.store.ledger(state.slug, { type: "workstream-dispatch-error", error: String(error).slice(0, 300) }),
     )
     try {
-      // S2 + T041: a fixed id makes a retried admission idempotent, and the
-      // continuation lands as ONE synthetic notice row in the transcript
-      // (research §0.6) instead of a user message; resume drives the turn.
-      // Falls back to a plain prompt on hosts without synthetic resume.
+      // A fixed id makes a retried admission idempotent and lands one synthetic notice row; plain prompt on hosts without synthetic resume.
       const payload = {
         sessionID: state.sessionID,
         id: state.pending.messageID,
@@ -1728,9 +1525,7 @@ export class GoalApp {
       } catch {
         await this.ctx.session.prompt(payload as any)
       }
-      // An accepted prompt is not a successful model execution. Reducing
-      // the failure streak here cancelled every execution failure and made
-      // provider errors retry forever (observed turns 10–36 in dogfood).
+      // An accepted prompt is not a successful execution: resetting the failure streak here made provider errors retry forever.
     } catch (error) {
       state.counters.failures += 1
       this.persist(state, { announce: [{ type: "admit-failed", turn: state.turn, error: String(error) }] })
@@ -1813,8 +1608,7 @@ export class GoalApp {
         const sid = data.form?.sessionID
         if (!sid) return
         this.factsOf(sid).forms.add(data.form.id)
-        // T198: a native review form was already bound by its creator, so
-        // bind() finds nothing left to bind; it is still this review's form.
+        // A native review form was already bound by its creator, so bind() finds nothing; it is still this review's form.
         const launch = this.launches.bind(data.form) ?? this.launches.byForm(sid, data.form.id)
         if (launch) {
           this.store.ledger(launch.slug, { type: "launch-form-bound", decisionId: launch.id, formID: launch.formID, sessionID: sid, lock: launch.lock, fresh: launch.fresh })
@@ -1836,9 +1630,7 @@ export class GoalApp {
           return
         }
         this.bindLegacyLaunchForm(data.form)
-        // T075: this form answers the session's pending decision (the
-        // question-tool prompt askDecisionForm sent) — remember the id so
-        // only ITS reply dispatches the act
+        // This form answers the session's pending decision: remember the id so only its reply dispatches the act.
         const state = this.runs.get(sid)
         if (state && isActive(state.status)) {
           this.noticeM(sid, M.awaitingAnswer(String(data.form?.question ?? "a question from the worker")))
@@ -1863,16 +1655,14 @@ export class GoalApp {
           this.flushDeferred(data.sessionID)
           return
         }
-        // T075: a reply to a DECISION form dispatches the same rpc act the
-        // TUI dialog carries — answering either surface resolves both.
+        // A reply to a decision form dispatches the same rpc act as the TUI dialog, resolving both.
         const decision = this.decisions.byForm(data.sessionID, data.id)
         if (decision) {
           await this.resolveDecisionForm(decision, data.answer ?? {})
           this.flushDeferred(data.sessionID)
           return
         }
-        // T069: commands that deferred behind the form run now — unless the
-        // reply itself started a new turn (busy flips before the flush)
+        // Commands deferred behind the form run now, unless the reply itself started a new turn.
         this.flushDeferred(data.sessionID)
         // The recommended suffix remains supported, but commentary or a
         // label in a different field/form cannot mint approval. Seal the
@@ -1922,24 +1712,19 @@ export class GoalApp {
       facts.busy = true
       // T313: a withdrawal names only the interrupt of the turn it closed, never a later turn's.
       facts.withdrawn = undefined
-      // T198: a turn belongs to the run only if the run was active when the
-      // turn started; an owner chat or read in a paused session is not the run's.
+      // A turn belongs to the run only if the run was active when it started; an owner chat in a paused session is not the run's.
       const run = this.runs.get(sid)
       facts.drives = run ? isActive(run.status) : undefined
-      // T197: serialized like turnEnded, so a start never interleaves an end.
-      // T310: its starting commit set is read now (beginTurn), not then.
+      // Serialized like turnEnded so a start never interleaves an end; its starting commit set is read now (beginTurn).
       const begun = this.beginTurn(sid, true)
       void this.serial(() => this.turnStarted(sid, begun))
     }
     if (type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted") {
       this.factsOf(sid).busy = false
       this.factsOf(sid).drives = undefined
-      // T069: deferred /goal commands run the moment the turn ends — the
-      // ack promised exactly that. Before any goal handling so commands for
-      // goal-less sessions flush too.
+      // Deferred /goal commands run the moment the turn ends, before goal handling so goal-less sessions flush too.
       this.flushDeferred(sid)
-      // T075: a decision whose form-ask was skipped because the session was
-      // mid-turn gets its native form now (the decision is still unanswered)
+      // A decision whose form-ask was skipped mid-turn gets its native form now.
       this.reaskDecisionForm(sid)
     }
     if (type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted") {
@@ -1948,9 +1733,7 @@ export class GoalApp {
     }
     const state = this.runs.get(sid)
     if (!state) return
-    // T198: turns the run did not drive (an owner chat or read while it is
-    // paused) accrue no turn accounting. A turn already in flight when this
-    // engine loaded has no start event here; the run's status decides.
+    // Turns the run did not drive accrue no accounting; a turn in flight at load has no start event, so the run's status decides.
     const drives = this.factsOf(sid).drives ?? isActive(state.status)
     switch (type) {
       case "session.inbox.enqueued":
@@ -1959,12 +1742,7 @@ export class GoalApp {
         if (drives) state.turnFacts.tools += 1
         return
       case "session.usage.updated": {
-        // T013: this event fires per message with cumulative session totals
-        // (probed live on 2.0.22 — see docs/dogfood-1.md). The old handler
-        // updated memory only, so run.json and the TUI froze at the values
-        // captured at goal start (the sentinel 1) for the whole kickoff
-        // execution of run 0ffe5ac6e001. Baseline = the cumulative total at
-        // goal start; persist and re-render throttled so counters stay live.
+        // The event carries cumulative session totals per message: baseline at goal start, persist and re-render throttled so counters stay live.
         const total = (data.tokens?.input ?? 0) + (data.tokens?.output ?? 0) + (data.tokens?.reasoning ?? 0)
         if (state.usage.baseTokens === null || !drives) {
           // Undriven turns move the baseline, so the run's own count stays put.
@@ -2026,37 +1804,22 @@ export class GoalApp {
   // ───────────────────────────── verification
 
 
-  /** The verified completion: the terminal write, the CLEO bridge, continuation,
-   *  the summary and, when nothing continued, the complete card (T317: split out of
-   *  verify so the decisions it leaves moot close after the card is published). */
+  /** The verified completion: terminal write, CLEO bridge, continuation, summary and complete card; moot decisions close after the card is published. */
   private async completeVerified(state: RunState, contract: Contract) {
     setStatus(state, "complete", "all required criteria verified")
-    // T072: the terminal write happens BEFORE the reporting layer. The
-    // complete state used to reach disk only inside summarize()'s try —
-    // a reporting failure stranded the run as a zombie "running" on disk,
-    // and the next server reload recovered it into "paused" while the run
-    // had actually finished: the stale paused/20-of-22 card. persist() also
-    // pushes the final `updated` event, so a live TUI converges even if it
-    // never sees another transition.
+    // The terminal write happens before the reporting layer, so a reporting failure can never strand a finished run as running on disk.
     this.persist(state, { announce: [{ type: "complete", turn: state.turn }] })
-    // v0.5.0: automatic at goal completion — a contract that names CLEO tasks
-    // records genuine per-gate evidence and completes them through the cleo CLI
-    // only. A refusal is journalled and shown verbatim; a closure is never faked.
+    // A contract naming CLEO tasks records per-gate evidence and completes them via the cleo CLI; a refusal is journalled verbatim, never faked.
     const linkedCleo = contract.cleo?.tasks ?? []
     if (linkedCleo.length) {
       const outcomes = await runCleoBridge({ root: this.root, tasks: linkedCleo.map((t) => t.id), links: new Map(linkedCleo.map((t) => [t.id, cleoLinkFor(contract, t)] as const)) })
       this.store.ledger(state.slug, { type: "cleo-bridge", results: outcomes.map((o) => ({ task: o.task, completed: o.completed, blocker: o.blocker ?? null, openAcs: o.openAcs })) })
       await this.transcript(state.sessionID, `◎ CLEO bridge — ${bridgeReport(outcomes)}`)
     }
-    // v0.8.0 C4/C5: look for the next work BEFORE the completion is reported.
-    // A started CLEO item means no owner question; otherwise the announcement
-    // policy runs and the existing completion decision stands.
+    // Look for the next work before the completion is reported; a started CLEO item means no owner question.
     const continued = await this.workstreams.continueWork(state, contract)
     const summary = await this.summarize(state, contract, continued)
-    // D5: a completion must never offer a stale "Start the next goal". When
-    // auto-continuation started a successor, continueWork already reported it;
-    // otherwise this is a notification that names a successor already live or
-    // says honestly that nothing was started. No completion decision is made.
+    // A completion never offers a stale "Start the next goal": it names a live successor or says nothing was started.
     if (!continued) {
       const successor = this.workstreams.liveSuccessor(state)
       const caveats = summary ? summary.caveats.length + summary.scopeAudit.length : 0
@@ -2065,8 +1828,7 @@ export class GoalApp {
         this.store.ledger(state.slug, { type: "complete-decision-suppressed", successor: successor.slug, runId: successor.runId ?? null })
       } else {
         this.store.ledger(state.slug, { type: "complete-notification", reason: "no ready item and no live successor" })
-        // The fallback keeps Archive/Decompose as real acts, but never offers
-        // "Start the next goal": that offer is the stale one D5 removed.
+        // The fallback keeps Archive/Decompose as real acts but never offers the stale "Start the next goal".
         this.decide(state.sessionID, state.slug, "complete", M.completeDecision(contract.title, Boolean(await cleoFacts(this.root, defaultRunner)), caveats), {}, undefined, state)
       }
     }
@@ -2081,10 +1843,7 @@ export class GoalApp {
     this.persist(state, { announce: [{ type: "verify-start", source, turn: state.turn }] })
     this.noticeM(state.sessionID, M.verifying())
     const text = existsSync(this.store.contractPath(state.slug)) ? readFileSync(this.store.contractPath(state.slug), "utf8") : ""
-    // The host records its own serving artifact before checks start. The
-    // shell check is explicitly bound to this run and process, not the
-    // globally discoverable OpenCode service (which may be another server).
-    // T115: provenance() itself is read-only; the host owns this evidence write.
+    // The host records its own serving artifact before checks start, bound to this run and process rather than any discoverable service.
     const runtime = await this.provenance(state.sessionID)
     if (!isTerminal(state.status)) this.store.evidence(state.slug, state.runId, "engine-provenance", runtime)
     const checkContext = JSON.stringify({ slug: state.slug, runId: state.runId, sessionID: state.sessionID, lock: state.lock, serverPID: process.pid })
@@ -2106,8 +1865,7 @@ export class GoalApp {
       // harness without one never reaches this line with a verifier criterion:
       // pipeline.ts fails such criteria closed rather than pretending.
       ...(this.adapter.verification.kind === "verifier-child" ? { verifier: (input: Parameters<typeof this.runVerifier>[0]) => this.runVerifier(input) } : {}),
-      // T063: every host check refreshes the activity so the tracer shows
-      // live progress (check C7 · 7/22) instead of a static "verifying" line
+      // Every host check refreshes the activity so the tracer shows live progress.
       onProgress: (activity) => {
         state.activity = activity
         this.persist(state)
@@ -2115,15 +1873,9 @@ export class GoalApp {
       environment: environmentLines,
     })
     state.environment = environment
-    // T276: a lock only the other provider reproduces is accepted; name the skew once per run.
-    if (outcome.lockSkew && state.lockSkew !== outcome.lockSkew.core) {
-      state.lockSkew = outcome.lockSkew.core
-      this.store.ledger(state.slug, { type: "contract-lock-skew", runId: state.runId, ...outcome.lockSkew, source: "engine" })
-    }
+    noteLockSkew(state, outcome.lockSkew, this.store, "engine")
     const now = Date.now()
-    // T178: the demotion happened inside verifyClaim (the state is the same
-    // object). Name it in the ledger whether or not this round re-proved it, so
-    // the history shows the old pass was retired instead of silently replaced.
+    // The demotion happened inside verifyClaim; ledger it either way so a retired pass is never silently replaced.
     const demoted = new Map((outcome.demotions ?? []).map((d) => [d.criterion, d] as const))
     const verdictEvents: LedgerInput[] = (outcome.demotions ?? []).map((d) => ({ type: "criterion-stale", criterion: d.criterion, path: d.path, was: d.was, now: d.now, turn: state.turn }))
     const retired: string[] = []
@@ -2131,14 +1883,9 @@ export class GoalApp {
       const prev = state.criteria[r.id] ?? { status: "unknown" as const, rejections: 0 }
       const claimed = source === "claim" && !r.pass && r.by !== "human"
       const stale = demoted.get(r.id)
-      // T179: a disagreement between the two honest machines is its own state.
-      // T178: a demoted proof whose fresh verdict did not re-prove stays stale —
-      // never a `fail` that hides the real reason, and never the old `pass`.
-      // T214: a recorded human pass that verification would not honour is retired
-      // to `unknown`, never left standing as a pass the board would show. That is
-      // also where a pass recorded before a restart, or written from outside, is
-      // retired: this process saw no approval for it, and nothing at startup
-      // touches run records, so a second server cannot wipe the first's real ones.
+      // Disputed is its own state; a demoted proof not re-proved stays stale (never a `fail` hiding the reason, never the old `pass`);
+      // a human pass this process saw no approval for (recorded before a restart, or written from outside) is retired to unknown here,
+      // never at startup: nothing at startup touches run records, so a second server cannot wipe the first's real ones.
       const refused = !r.pass && r.by === "human" && prev.by === "human" && prev.status === "pass"
       if (refused) retired.push(r.id)
       const status = r.pass ? "pass" : r.by === "human" ? (refused ? "unknown" : prev.status) : r.by === "disputed" ? "disputed" : stale ? "stale" : "fail"
@@ -2164,8 +1911,7 @@ export class GoalApp {
     if (retired.length) verdictEvents.push({ type: "criterion-reapproval-needed", criteria: retired, why: "recorded without an approval this engine process saw the owner give" })
     this.persist(state, { announce: verdictEvents })
 
-    // T179: a disputed criterion is a question for the owner, not a verdict the
-    // worker can fix. Stop the loop and present the exact disagreement.
+    // A disputed criterion is a question for the owner, not a verdict the worker can fix: stop and present the disagreement.
     const disputed = outcome.results.filter((r) => r.by === "disputed" && this.required(contract).has(r.id)).map((r) => r.id)
     if (disputed.length) {
       setStatus(state, "needs_review", `host and verifier disagree on ${disputed.join(", ")}`)
@@ -2177,8 +1923,7 @@ export class GoalApp {
     }
 
     if (outcome.passed) {
-      // T317: the decisions this completion leaves moot close after the complete card
-      // is published (the ordering rule of decide), so a queued summary never opens before it.
+      // Decisions this completion leaves moot close after the complete card is published, so a queued summary never opens before it.
       this.completing.add(state.runId)
       try { await this.completeVerified(state, contract) } finally {
         this.completing.delete(state.runId)
@@ -2201,15 +1946,12 @@ export class GoalApp {
       if (!(await this.summarize(state, contract))) this.persist(state)
       return
     }
-    // T197: integrity failed only on protected paths changed in committed
-    // history since the baseline (not the worker's edits): offer the owner a
-    // one-click bless of the exact path at the exact commit, or a rebase.
+    // Integrity failed only on protected paths changed in committed history: offer a bless of the exact path at the commit, or a rebase.
     const committed = outcome.integrity.length > 0 && outcome.integrity.every((l) => l.startsWith("protected paths were modified"))
       ? this.committedProtectedChange(state, contract) : undefined
     if (source === "owner") {
       setStatus(state, "paused", "verification did not pass; resume to keep working")
-      // T050: an owner-requested verify that fails is a decision point —
-      // resume with the verdict in hand, amend the check, or abort.
+      // An owner-requested verify that fails is a decision point: resume, amend the check, or abort.
       if (committed) this.offerProtectedChange(state, committed, [{ label: "Resume goal", run: "/goal resume", act: "resume" }])
       else this.decide(state.sessionID, state.slug, "paused-after-verdict", M.pausedAfterVerdict(state.verdict?.lines[0] ?? "see the verdict lines"), {}, undefined, state)
       return this.persist(state)
@@ -2217,8 +1959,7 @@ export class GoalApp {
     setStatus(state, "running")
     if (committed) this.offerProtectedChange(state, committed)
     this.noticeM(state.sessionID, M.claimRejected(state.verdict?.lines?.find((l) => !l.startsWith("INTEGRITY"))?.split("\n")[0] ?? "see the HOST VERDICT lines"))
-    // T052: the verdict lands as a transcript notice row the agent reads next
-    // turn — persistent, not a toast.
+    // The verdict lands as a persistent transcript notice the agent reads next turn, not a toast.
     await this.transcript(state.sessionID, `◎ HOST VERDICT — did not pass: ${state.verdict?.lines.find((l) => !l.startsWith("INTEGRITY"))?.split("\n")[0] ?? "see the verdict lines"}.\n${state.verdict?.lines.slice(0, 5).join("\n")}\nFix the failed criteria, then goal_claim again.${committed ? `\nThe protected change to ${committed.paths.map((p) => p.path).join(", ")} is committed history, not your edit: the owner was offered a one-click bless. Do not restore or edit those paths; work on the other criteria or goal_wait.` : ""}`)
     await this.admit(state, "verdict")
   }
@@ -2230,14 +1971,7 @@ export class GoalApp {
   /** S7: a hidden read-only agent in a child session; its only extra tool is goal_verdict. */
   private async runVerifier(input: { contract: Contract; state: RunState; criteria: Contract["criteria"]; host: Array<{ id: string; pass: boolean; detail: string; by: string }> }) {
     const { contract, state, criteria, host } = input
-    // T044: the child request carries an explicitly resolved model. On the
-    // owner's main host the hidden agent's implicit resolution produced four
-    // entirely empty exchanges (no text, no tool call) with GLM via zai;
-    // an explicit model rides on every child create so the request can never
-    // depend on the agent's own (possibly absent) resolution.
-    // T107: the contract may name the verifier's model and effort. A name that
-    // cannot be parsed falls back to the resolved default with the reason
-    // journalled, so a typo never blocks verification.
+    // Every child request carries an explicit model (implicit resolution produced empty exchanges); an unparseable contract name falls back, journalled.
     const named = contractVerifierModel(contract.verification)
     let model: { ref: { providerID: string; id: string; variant?: string }; label: string } | undefined = named.ref ? { ref: named.ref, label: named.label! } : undefined
     if (!model) {
@@ -2255,10 +1989,7 @@ export class GoalApp {
     const childID: string = child?.id ?? child?.data?.id
     this.verifierInbox.delete(childID)
     this.store.ledger(state.slug, { type: "verifier-model", turn: state.turn, model: model?.label ?? null })
-    // T109: the verifier has only read/glob/grep, so a criterion that asks about
-    // commit history was unanswerable and burned the round budget. The host
-    // supplies a digest in the prompt AND saves a quotable copy inside the
-    // project, so the verifier needs no shell and no external path.
+    // The verifier cannot run git, so the host supplies a commit digest in the prompt and a quotable copy inside the project.
     const digest = await gitDigest(this.root)
     let digestRel: string | undefined
     try {
@@ -2281,18 +2012,12 @@ export class GoalApp {
     if (readRoots.length) lines.push(`Besides the project, the owner lets you READ (never write) these paths: ${readRoots.join(", ")}. Every other path outside the project is denied.`)
     lines.push("Use read, glob and grep to inspect the repository. Then call goal_verdict exactly once with one entry per criterion above: verdict proven, not_proven or contradicted; a one-line reason; and for proven, evidence items with the file path (relative to the project root) and a verbatim quote of at least one full line. Do not answer in prose instead of calling the tool. If the tool is unavailable or fails, reply with ONLY a fenced json block as your final message: ```json {\"verdicts\":[{\"id\":\"C1\",\"verdict\":\"proven\",\"reason\":\"...\",\"evidence\":[{\"path\":\"relative/path\",\"quote\":\"verbatim line\"}]}]} ```")
     try {
-      // T044: empty exchanges are retried once and always recorded — a silent
-      // empty round is never accepted as an answer. Housekeeping (v0.3.1):
-      // verifierTimeoutMs is the PER-ROUND budget (240s default — the two
-      // provider hangs of the last run each burned a 120s round and were
-      // retried too late); each of the two rounds gets the full budget, and
-      // plugin/project config overrides it (ctx.options merge in the ctor).
+      // Empty exchanges are retried once and always recorded; verifierTimeoutMs is the per-round budget, each round gets it in full.
       const perRoundMs = Math.max(Math.max(1, this.options.verifierMinRoundMs), this.options.verifierTimeoutMs)
       let round = 0
       let verdicts: VerifierVerdict[] = []
       let by: "verifier" | "verifier-fallback" = "verifier"
-      // T016: persist the child transcript so a silent or prose-answering
-      // verifier is diagnosable from the evidence, never a mystery again.
+      // Persist the child transcript so a silent or prose-answering verifier is diagnosable.
       let messages: unknown[] = []
       let outcome: "done" | "timeout" = "done"
       let retried = false
@@ -2367,12 +2092,7 @@ export class GoalApp {
     }
   }
 
-  /**
-   * T044: resolve the model the verifier child runs on, explicitly. Prefers
-   * the parent session's live model (it is answering the worker's turns, so
-   * it works on this host), then the location default. Returns the ref for
-   * session.create plus a human-readable label for the ledger.
-   */
+  /** Resolve the verifier's model explicitly: the parent session's live model, else the location default; returns the ref and a ledger label. */
   private async resolveVerifierModel(sessionID: string): Promise<{ ref: { providerID: string; id: string; variant?: string }; label: string } | undefined> {
     const of = (m: unknown) => {
       const model = m as { providerID?: string; id?: string; variant?: string } | null | undefined
@@ -2399,9 +2119,7 @@ export class GoalApp {
 
   // ───────────────────────────── owner actions (command, RPC)
 
-  /** T194: the goals this session has a recorded stake in — it launched the
-   *  goal (a fresh start or a launch review), authored an amendment for it, or
-   *  an owner decision for it is open here. Nothing is inferred. */
+  /** The goals this session has a recorded stake in (launched, amended, or an open owner decision here); nothing is inferred. */
   private ownedSlugs(sessionID: string, live: RunState[]): Set<string> {
     return new Set([
       ...this.launches.all(sessionID),
@@ -2424,8 +2142,7 @@ export class GoalApp {
         if (!["pending", "interrupted"].includes(request.status)) return { ok: false, message: "Decision already resolved, expired or executing; nothing executed." }
         const target = action === "start" && arg ? request.candidates[arg] ?? request.target : request.target
         const current = this.decisionTarget(target.slug)
-        // T197: status-free kinds stay bound to the exact run and lock; each act checks its own status.
-        // T317: so do confirmations the owner started; an engine decision raised beside one (needs_review) does not void it.
+        // Status-free kinds and owner-started confirmations stay bound to the exact run and lock; each act checks its own status.
         const statusMoved = !this.survivesStatusMove(request) && current.status !== target.status
         // ...and to the baseline they were offered on: a bless or rebase offered
         // before the baseline moved must not move it again (or back).
@@ -2467,21 +2184,9 @@ export class GoalApp {
     })
   }
 
-  /** T207: where the acting session stands in the goal's spawn lineage, from
-   *  host-recorded parents and the session's own parentID chain. "unknown"
-   *  when that chain cannot be read: a sensitive act then fails closed.
-   *
-   *  T214: the lineage is the engine's own record and nothing else. A run
-   *  record on disk can be written from outside OpenCode, and its lines say
-   *  who may act: a forged `parentSessionID` used to turn another session into
-   *  the goal's parent, whose approval was then journaled. So the lines of
-   *  every record are those this engine witnessed (src/engine/lineage-store.ts),
-   *  and only a run it witnessed takes part in a lineage at all. A run it
-   *  witnessed nowhere has no parent here: the standing is unknown. The run
-   *  need not be held in memory, though: one started through the bin after
-   *  startup, or by another engine, is read from disk, and that read has
-   *  already given it the store's lines. What is judged is the record as
-   *  resolved, not whether this engine holds it. */
+  /** Where the acting session stands in the goal's spawn lineage, from engine-witnessed lineage only (a disk record can be forged); "unknown"
+   *  fails closed. Only a witnessed run takes part in a lineage. A run not held in memory (started via the bin, or by another engine) is read
+   *  from disk, and that read already gave it the store's lines: what is judged is the record as resolved, not whether this engine holds it. */
   private async standingIn(state: RunState, sessionID: string): Promise<Standing | "unknown"> {
     if (!this.witnessed.has(this.witnessKey(state))) return "unknown"
     const chain = [sessionID]
@@ -2513,9 +2218,7 @@ export class GoalApp {
     })
   }
 
-  /** T197: a turn started. Every turn already in flight (here, or recorded
-   *  by an earlier engine) taints it and is tainted by it; the commit objects
-   *  that exist now are read, so only those created during it are its own. */
+  /** A turn started: every turn in flight taints it and is tainted by it; the commit objects present now are read so only later ones are its own. */
   private async turnStarted(sid: string, begun?: Promise<Map<string, Set<string> | undefined>>) {
     const early = begun ? await begun : new Map<string, Set<string> | undefined>()
     const objects = new Map<string, Set<string>>()
@@ -2534,12 +2237,7 @@ export class GoalApp {
     for (const { state, record } of runs) if (record && !record.openTurns.includes(sid)) this.attr.write(state.runId, { ...record, openTurns: [...record.openTurns, sid] })
   }
 
-  /** T310: a turn's starting commit set is read when its start event arrives
-   *  (or, failing that, before its first tool runs: execute.before awaits it),
-   *  never when the serial queue reaches turnStarted: by then the turn may
-   *  have committed, and its commit would count as already there. The turn is
-   *  also marked open in the record now, so the record never shows it closed
-   *  before turnEnded journals it. */
+  /** Read a turn's starting commit set at its start event (or before its first tool), never when the serial queue gets there; mark it open in the record now. */
   private beginTurn(sid: string, start = false): Promise<Map<string, Set<string> | undefined>> | undefined {
     const known = this.turnBegins.get(sid)
     // A set begun by an earlier start event whose end never arrived is stale:
@@ -2563,12 +2261,7 @@ export class GoalApp {
     return begun
   }
 
-  /** T197: a turn ended. The commit objects created during it are journaled
-   *  as the worker's when its session stands in the worker lineage, else as
-   *  the lead's when no other turn overlapped it; anything else stays
-   *  unattributed. Audit only: no act is granted on it (it only widens the
-   *  identities a GitHub reviewer must stand outside of). A worker mark is
-   *  never replaced. */
+  /** A turn ended: its new commits are journaled as the worker's or, if unoverlapped, the lead's; else unattributed. Audit only; a worker mark is never replaced. */
   private async turnEnded(sid: string) {
     const turn = this.openTurns.get(sid)
     this.openTurns.delete(sid)
@@ -2579,8 +2272,7 @@ export class GoalApp {
       const now = before ? await commitObjects(root) : undefined
       const created = before && now ? [...now].filter((sha) => !before.has(sha)) : []
       const standing = created.length ? await this.standingIn(state, sid) : "unknown"
-      // T310: read after the awaits, so a turn another start event began
-      // meanwhile (beginTurn) is not written away.
+      // Read after the awaits, so a turn another start event began meanwhile is not written away.
       const record = this.attr.read(state.runId)
       if (!record) continue
       const wasOpen = record.openTurns.includes(sid)
@@ -2594,9 +2286,7 @@ export class GoalApp {
       const attribution = Object.fromEntries(Object.entries(record.attribution).filter(([sha]) => !kept || kept.has(sha)))
       for (const sha of credited) if (attribution[sha]?.as !== "worker") attribution[sha] = { by: sid, as }
       const left = created.filter((sha) => !credited.includes(sha))
-      // T310: journaled before the record closes the turn, so a reader that
-      // sees the turn closed (another process) also sees its journal entry.
-      // A stop in between leaves the turn open: the next engine taints.
+      // Journaled before the record closes the turn, so a reader seeing it closed also sees the entry; a stop in between leaves it open (tainted).
       this.store.ledger(state.slug, { type: "commits-attributed", runId: state.runId, sessionID: sid, as: credited.length ? as : "none",
         ...(left.length ? { unattributed: left.slice(0, 50), why: standing === "unknown" ? "standing unknown" : "another turn overlapped" } : {}),
         commits: credited.slice(0, 50), count: credited.length })
@@ -2604,10 +2294,7 @@ export class GoalApp {
     }
   }
 
-  /** T216: who counts as the goal's lineage for a cleo review verdict: its
-   *  sessions (worker, below it, above it), and the Cleo-Session/Cleo-Agent
-   *  trailers of the protected commits and of every commit the host credited
-   *  to one of those sessions. */
+  /** The goal's lineage for a cleo review verdict: its sessions and the Cleo-Session/Cleo-Agent trailers of protected and credited commits. */
   private reviewLineage(state: RunState, contract: Contract, record: AttributionRecord | undefined, commits: CommitFacts[]): ReviewLineage {
     const lineage = goalLineage(state, this.knownRuns())
     const sessions = new Set([...lineage.workers, ...lineage.descendants, ...lineage.ancestors])
@@ -2620,14 +2307,10 @@ export class GoalApp {
     return { sessions, cleo }
   }
 
-  /** T197/T216: the GitHub proof for the act's target, computed in the host
-   *  mirror (src/server/github-proof.ts): the credited steps, or one refused
-   *  entry. Nothing to prove when the target changes no protected path. The
-   *  worktree's commits only widen the lineage a reviewer must stand outside. */
+  /** The GitHub proof for the act's target, computed in the host mirror: credited steps or one refused entry; nothing to prove without a protected path. */
   private async withGithubProof(state: RunState, contract: Contract, record: AttributionRecord | undefined, range: { from?: string; to?: string; protectedChange?: boolean; commits: CommitFacts[] }): Promise<CommitFacts[]> {
     if (!range.protectedChange || !range.from || !range.to) return []
-    // A run that recorded no package prefix is proven at the repository top
-    // only when it runs there; in a subdirectory it is refused (round 8).
+    // A run with no recorded package prefix is proven at the repository top only when it runs there; in a subdirectory it is refused.
     const root = this.executionRoot(contract)
     const pinned = proofPrefix(record?.prefix, showPrefix(root))
     if ("why" in pinned) return [{ sha: range.to, trailers: "", github: { verified: false, why: pinned.why } }]
@@ -2635,11 +2318,7 @@ export class GoalApp {
     return githubProof({ root, mirror: this.attr.mirror, remote: record?.remote, base: range.from, to: range.to, protect: contract.protect, prefix, lineage: this.reviewLineage(state, contract, record, range.commits), tools: this.proofTools })
   }
 
-  /** T197: the protected-path commits a delegated act covers: base..target for
-   *  a rebase, base..commit touching that one path for a bless (merges
-   *  included, diffed against each parent). The range is unknown when git
-   *  cannot list it or the target does not descend from the baseline (a
-   *  rewind), so the act is refused, never waved through on an empty list. */
+  /** The protected-path commits a delegated act covers; unknown when git cannot list it or the target does not descend from the baseline, so the act is refused. */
   private delegationRange(state: RunState, contract: Contract, action: string, arg: string | undefined): { known: boolean; why?: string; from?: string; to?: string; protectedChange?: boolean; commits: CommitFacts[] } {
     const root = this.executionRoot(contract)
     const from = state.base.commit
@@ -2660,10 +2339,7 @@ export class GoalApp {
     return { known: true, ...ends, protectedChange: changed.some(guarded), commits: listed.filter((c) => c.paths.some(guarded)).map((c) => ({ sha: c.sha, trailers: c.trailers })) }
   }
 
-  /** T197: protected paths whose ONLY change since the baseline is committed
-   *  history (the working copy equals HEAD), with each one's provenance.
-   *  undefined when any changed protected path has an uncommitted edit, was
-   *  deleted, or is untracked: that is the worker's to restore. */
+  /** Protected paths whose only change since the baseline is committed history, with provenance; undefined when any is uncommitted, deleted or untracked. */
   private committedProtectedChange(state: RunState, contract: Contract) {
     if (!contract.protect.length) return undefined
     const root = this.executionRoot(contract)
@@ -2683,9 +2359,7 @@ export class GoalApp {
     return touched.length > 8 ? undefined : { base, head, paths }
   }
 
-  /** T197: offer the one-click bless/rebase form for a committed protected
-   *  change, once per distinct change; the question names every path, the
-   *  commit and its provenance. */
+  /** Offer the one-click bless/rebase form for a committed protected change, once per distinct change. */
   private offerProtectedChange(state: RunState, change: NonNullable<ReturnType<GoalApp["committedProtectedChange"]>>, extra: Array<{ label: string; run: string; act?: string; arg?: string }> = []) {
     const message = M.protectedCommitted(state.slug, change.base, change.head, change.paths, extra)
     const same = this.decisions.all(state.sessionID).find((p) => p.kind === "protected-change" && p.slug === state.slug && ["pending", "interrupted"].includes(p.status)
@@ -2694,8 +2368,7 @@ export class GoalApp {
     this.decide(state.sessionID, state.slug, "protected-change", message, { paths: change.paths.map((p) => p.path), commit: change.head, base: change.base }, undefined, state)
   }
 
-  /** T197: after a bless or rebase, close the committed-change reviews it
-   *  answered, and offer a fresh one for any path still left. */
+  /** After a bless or rebase, close the committed-change reviews it answered and offer a fresh one for any path left. */
   private settleProtectedReviews(state: RunState, contract: Contract) {
     for (const p of this.decisions.all()) {
       if ((p.kind !== "protected-change" && p.kind !== "owner-acts") || p.slug !== state.slug || !["pending", "interrupted"].includes(p.status)) continue
@@ -2708,10 +2381,7 @@ export class GoalApp {
     if (left) setTimeout(() => { if (!this.disposed) this.offerProtectedChange(state, left) }, 0)
   }
 
-  /** T197 (AC3): one native form with every owner act that applies to the
-   *  session's goal now (or the goal named by key), each with its context:
-   *  resume, approve/reject per open criterion, bless per committed protected
-   *  path, and rebase. Typed /goal commands and the RPC stay. */
+  /** One native form with every owner act that applies to the session's goal now (or the goal named by key); typed commands and the RPC stay. */
   async presentOwnerActs(sessionID: string, key?: string): Promise<{ ok: boolean; message: string; decisionId?: string }> {
     const live = [...this.runs.values()].filter((r) => !isTerminal(r.status))
     const summary = key ? this.list().find((g) => g.key === key) : undefined
@@ -2765,14 +2435,7 @@ export class GoalApp {
   /** T214: a run's key among the witnessed: its goal and its run. */
   private witnessKey(state: RunState): string { return `${state.slug}\u0000${state.runId}` }
 
-  /**
-   * T214: what this engine witnessed of a run's lineage, or undefined when it
-   * witnessed nothing (src/engine/lineage-store.ts). This is the gate every
-   * record passes as it enters memory from disk: the lines that say who
-   * launched a run and who worked it are the engine's own, never a record's,
-   * because a record can be written from outside OpenCode. A run with nothing
-   * witnessed has no parent here.
-   */
+  /** What this engine witnessed of a run's lineage, or undefined: lineage is the engine's own, never a record's, since a record can be written from outside. */
   private witnessedOf(state: RunState): Lineage | undefined {
     const seen = this.lineage.get(this.lineageProject, state.slug, state.runId)
     if (!seen) return undefined
@@ -2780,20 +2443,13 @@ export class GoalApp {
     return lineageOf(seen)
   }
 
-  /**
-   * T214: the lineage a run loaded at startup carries. What this engine
-   * witnessed for it, or, on first sight, the record's own, adopted and
-   * journaled: the store holds nothing for a run started before it existed or
-   * arrived by disk from another machine, and a lead that drives existing
-   * goals keeps its standing. From then on the store is authoritative, and a
-   * later edit of the record changes nothing. A forgery planted before first
-   * sight is the accepted limit.
-   */
+  /** The lineage a run loaded at startup carries: what this engine witnessed, or on first sight the record's own, adopted and journaled, so a lead
+   *  driving existing goals keeps its standing. From then on the store is authoritative and a later record edit changes nothing; a forgery
+   *  planted before first sight is the accepted limit. */
   private lineageAtSight(state: RunState): Lineage | undefined {
     const sight = sightOf(this.lineage, this.lineageProject, state)
     if (sight.refused) {
-      // another run of this goal is already witnessed: this record is not adopted, and that entry stays.
-      // T263: what the record claimed, and was dropped, is journaled so the owner can see what was lost.
+      // Another run of this goal is already witnessed: this record is not adopted, and what it claimed is journaled so the owner sees what was dropped.
       this.store.ledger(state.slug, {
         type: "lineage-adoption-refused", source: "record", sight: "first", runId: state.runId, lock: state.lock, heldRuns: sight.refused, reason: "the store already holds another run of this goal",
         dropped: lineageFields(lineageOf(state)),
@@ -2810,8 +2466,7 @@ export class GoalApp {
     return sight.lineage
   }
 
-  /** T214: record what the engine just observed of a run: a fresh start, an
-   *  attach, a handoff. The engine is the lineage store's only writer. */
+  /** Record what the engine just observed of a run (fresh start, attach, handoff); the engine is the lineage store's only writer. */
   private witnessLineage(state: RunState): void {
     this.witnessed.add(this.witnessKey(state))
     try {
@@ -2882,17 +2537,12 @@ export class GoalApp {
   }
 
   private async ownerActLocked(sessionID: string, action: Parameters<GoalApp["ownerAct"]>[1], arg?: string, expectedLock?: string, selected?: GoalSummary, act: { decided?: boolean; source?: "command" | "tool" | "rpc" | "form"; agent?: string; decider?: DeciderAct } = {}): Promise<{ ok: boolean; message: string }> {
-      // T067: the complete decision's "start the next goal" dispatches the
-      // write-goal interview right here — the owner picks the next goal from
-      // the dialog instead of typing /goal new.
+      // "Start the next goal" dispatches the write-goal interview right here.
       if (action === "start-next") {
         await this.ctx.session.prompt({ sessionID, text: `Start the next goal: interview the owner for what they want done next (the write-goal skill guides the frontier rounds; no draft exists yet).`, skills: [{ id: "write-goal" }] } as any).catch(() => {})
         return { ok: true, message: "Dispatched the write-goal interview — the next question lands in this session." }
       }
-      // T070: "Decompose with CLEO" was a dead-end guidance row at the
-      // complete decision — picking it only toasted. It is a real act now:
-      // the decomposition prompt lands in THIS session, and the next turn
-      // files the completed goal's follow-ups as CLEO tasks.
+      // "Decompose with CLEO" lands the decomposition prompt in this session; the next turn files follow-ups as CLEO tasks.
       if (action === "decompose") {
         const state0 = this.runs.get(sessionID)
         const slug = state0?.slug ?? (arg ?? "").trim()
@@ -2904,8 +2554,7 @@ export class GoalApp {
           .prompt({
             sessionID,
             text: [
-              // T204: the folder THIS goal lives in — the active store, or the
-              // legacy one for a pre-flip goal that stays readable in place.
+              // The folder this goal lives in: the active store, or the legacy one for a pre-flip goal readable in place.
               `CLEO-DECOMPOSE the goal "${slug}": read ${relative(this.root, this.store.locate(slug)).split(sep).join("/")}/ (the latest summary under evidence/, the ledger, and goal.yaml) and decompose the follow-ups into CLEO tasks.`,
               "For each follow-up (the summary's Follow-ups section, any discussed-but-unproven plan steps, and the non-goals the owner may want next): run `cleo add --type task --title <summary> --acceptance <how to prove it>` (plus `--parent <epic>` when the board has one), then link related tasks with `cleo relates add` where order matters.",
               "The goal folder is owner-owned history — read it, never edit it. Report the filed task ids when done.",
@@ -2914,23 +2563,16 @@ export class GoalApp {
           .catch(() => {})
         return { ok: true, message: `Dispatched the CLEO decomposition of "${slug}" — the next turn files the follow-ups as tasks.` }
       }
-      // T188: a store migration is a project-level move, not a per-run
-      // transition. The native review is bound to the exact plan digest, and
-      // the move copies only what that review listed. It runs before goal
-      // resolution because the folders it moves are history, not this run.
+      // A store migration is a project-level move bound to the reviewed plan digest; it runs before goal resolution because it moves history.
       if (action === "migrate") return migrateStoreLocked({ root: this.root, roots: this.store.roots }, (arg ?? "").trim())
-      // T060: the start picker's dialog dispatches act "start" with the slug
-      // as arg — the standard start path, in THIS session. startGoalLocked,
-      // not startGoal: ownerAct already holds the queue (not reentrant).
+      // Start the picked slug in this session; startGoalLocked, not startGoal: ownerAct already holds the queue (not reentrant).
       if (action === "start") {
         const slug = selected?.slug ?? (arg ?? "").trim().split(/\s+/)[0]
         if (!slug) return { ok: false, message: "Which goal? /goal start with no argument opens the picker." }
         const message = await this.startGoalLocked(sessionID, slug, "command", { expectedLock })
         return { ok: message.startsWith('Goal "'), message }
       }
-      // T049: attach pulls a live goal into THIS session so every surface
-      // (palette, card, panel, /goal commands) works here. The run keeps its
-      // ledger, evidence and progress; only the owning session moves.
+      // Attach pulls a live goal into this session; the run keeps its ledger, evidence and progress, only the owning session moves.
       if (action === "attach") {
         const currentHere = this.runs.get(sessionID)
         if (currentHere && !isTerminal(currentHere.status)) return { ok: false, message: `This session already has goal "${currentHere.slug}" (${currentHere.status}). Abort it first with /goal abort.` }
@@ -2969,20 +2611,11 @@ export class GoalApp {
       }
        let state = selected ? runOf(this.reads, selected.slug, selected.runId) : this.stateFor(sessionID)
        if (selected && !state) return { ok: false, message: "The selected goal has no live run to manage." }
-      // T173: an owner action may have resolved the generation from disk (a
-      // hot-load never witnessed it). Mirror it only now, after the action's
-      // own guards, so the continuation and hooks share one object.
-      // T214: a record resolved from disk already carries the engine's own
-      // lineage lines and none of its own (Store.readRun), so a forged parent
-      // is neither believed nor written back by this act.
+      // Mirror a disk-resolved generation only after the action's own guards; it carries engine lineage only, so a forged parent is never written back.
       if (state && !adopt(this.runs, state) && this.runs.get(state.sessionID)?.runId !== state.runId)
         return { ok: false, message: `Session ${state.sessionID} already owns a different live goal; nothing executed.` }
       if (!state) {
-        // T049: goals escape their session, so with no goal here the target is
-        // inferred before the owner is asked for a slug (T194): the goal the
-        // owner names, else the unique goal this session has a recorded stake
-        // in that needs the owner, else the project's unique live goal. A
-        // refusal names only this session's candidates.
+        // With no goal here, infer the target before asking: the named goal, else the unique staked goal needing the owner, else the unique live goal.
         const live = [...this.runs.values()].filter((r) => !isTerminal(r.status))
         const target = resolveOwnerTarget({ action, arg, live, owned: this.ownedSlugs(sessionID, live), known: new Set([...this.store.slugs(), ...this.store.archivedSlugs()]) })
         if ("state" in target) { state = target.state; arg = target.arg }
@@ -2993,25 +2626,13 @@ export class GoalApp {
       const refused = await ownerActionGuard(this.ownerActionHost, { sessionID, action, arg, state })
       if (refused) return refused
       const contract = this.contractOf(state)
-      // T207: separation of duties for the agent surface. The worker model
-      // reaches a goal only through tools, so a TOOL act from the worker (or
-      // anything it spawned) never judges its own goal, and a tool act from
-      // the lineage above it signs off kind:human criteria only and never
-      // accepts a protected change. A typed /goal command (the composer), an
-      // RPC act (the TUI and owner surface) and a native decision the host
-      // bound and reserved keep the shipped owner flow, audited.
+      // Separation of duties: a worker tool act never judges its own goal; a lineage-above tool act signs only kind:human and never accepts a protected change.
       const run = state
       const typed = act.source !== "tool"
       const standing = isSensitive(action) || act.source === "tool" ? await this.standingIn(run, sessionID) : "outside"
       const verdictId = (arg ?? "").trim().split(/\s+/)[0]?.toUpperCase()
       const unknownCriterion = (action === "approve" || action === "reject") && !contract?.criteria.some((c) => c.id === verdictId)
-      // T197: the contract may delegate rebase and bless to a non-worker lead.
-      // A delegated tool act from the parent, a lead above it, or a session
-      // outside the lineage runs when every protected-path commit in its range
-      // has the GitHub proof (merged on the pinned default branch through a PR
-      // reviewed from outside the lineage), and is journaled with the
-      // delegation it used. The worker and its descendants are refused by
-      // actRefusal before delegation.
+      // A contract may delegate rebase and bless to a non-worker lead; it runs only when every protected commit in range has the GitHub proof, journaled.
       let delegation: Record<string, unknown> | undefined
       if (isSensitive(action) && !act.decided && !typed && !unknownCriterion) {
         const facts = standing === "unknown" ? undefined : this.actFacts(run, contract, action, arg, standing)
@@ -3022,8 +2643,7 @@ export class GoalApp {
         const delegated = !!contract && isDelegable(action) && !!contract.autonomy.delegate?.includes(action)
         let entry = "autonomy.delegate"
         if (facts && lead && act.source === "tool" && contract && isDelegable(action) && (delegated || lineageLead)) {
-          // T216: a lineage lead with no delegation may still act over a
-          // protected change on the GitHub proof alone (reviewedDecision).
+          // A lineage lead with no delegation may still act over a protected change on the GitHub proof alone.
           const record = this.attr.read(run.runId)
           const range = this.delegationRange(run, contract, action, arg)
           const commits = range.known ? await this.withGithubProof(run, contract, record, range) : range.commits
@@ -3046,9 +2666,7 @@ export class GoalApp {
         }
       }
       const ownerSurface = typed && isSensitive(action) && (standing === "worker" || standing === "descendant")
-      // T297: an abort or an archive the internal decider judged routine (manageGoal's decided retire).
-      // Only those two acts ever run on a decider's word: every sensitive act keeps each check above,
-      // which is keyed on isSensitive(action) and never consults act.decider.
+      // Only an abort or archive ever runs on the internal decider's word; every sensitive act keeps the checks above, which never consult act.decider.
       const deciderAct = act.decider && isRetireAction(action) ? act.decider : undefined
       const parentAct = (ok?: boolean) => {
         const base = { action, actorSessionID: sessionID, ...(act.agent ? { agent: act.agent } : {}), source: act.source ?? "rpc", authority: "guardrail",
@@ -3090,10 +2708,7 @@ export class GoalApp {
       features: { server: entry?.features?.server === true, tui: entry?.features?.tui === true, rpc: entry?.features?.rpc === true },
       ...(state ? { sessionID: state.sessionID, runId: state.runId, lock: state.lock, ...(state.harness ? { harness: state.harness } : {}) } : {}),
     }
-    // T115: this is a READ-ONLY probe. It returns the runtime identity and
-    // writes NOTHING under .opencode/goals, so no read can look like an agent
-    // hand-edit. The host records the evidence itself during verification
-    // (verify() → recordProvenance), where a write is expected and owned.
+    // Read-only probe: writes nothing under .opencode/goals, so no read can look like a hand-edit; verify() records the evidence.
     return result
   }
 
@@ -3196,8 +2811,7 @@ export class GoalApp {
         return say([live, archivedText].filter(Boolean).join("\n"))
       }
       case "migrate": {
-        // T188: the dry run prints the plan and writes nothing; `confirm`
-        // offers the native owner decision that performs the reviewed move.
+        // The dry run writes nothing; `confirm` offers the native owner decision that performs the reviewed move.
         const result = await this.migrateStore(sessionID, arg === "confirm")
         if ("dryRun" in result) return say(describeMigrationPlan(result), "info")
         return say(result.message, result.ok ? "success" : "warning")
@@ -3211,9 +2825,7 @@ export class GoalApp {
       case "new":
       case "write": {
         if (!arg) return this.goalIntent(sessionID, "")
-        // T033: admission probe before the interview — exact existence and
-        // ranked similarity over live + archived goals, prepended for the
-        // write-goal interview to surface as owner options.
+        // Admission probe before the interview: exact existence and ranked similarity over live and archived goals, surfaced as owner options.
         const candidates = [
           ...this.store.slugs().map((slug) => {
             const runState = this.store.readRun(slug)
@@ -3229,9 +2841,7 @@ export class GoalApp {
         const deduped = [...new Map(candidates.map((c) => [c.slug, c])).values()]
         const slugHint = arg.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64)
         const note = admissionNote(arg, slugHint, deduped)
-        // T168: the /goal new entry point uses the one shared interview engine.
-        // It sees the project inventory before asking, so an existing goal is
-        // continued or optimized rather than duplicated.
+        // The shared interview engine sees the project inventory first, so an existing goal is continued rather than duplicated.
         const engine = "Before asking anything, call goal_interview with the owner's words (and the named goal, if any). It returns mode new/continue/optimize and ONLY the decisions still open; follow its directive and never re-ask what an existing contract answers."
         const first = [arg, engine, note].filter(Boolean).join("\n\n")
         await this.ctx.session.prompt({ sessionID, text: first, skills: [{ id: "write-goal" }] } as any)
@@ -3239,11 +2849,7 @@ export class GoalApp {
       }
       case "start": {
         if (!arg) {
-          // T060: no-arg /goal start used to be a dead usage line; it now
-          // opens the startable-goal picker — a keyboard-selectable dialog
-          // (the T050 decision machinery) wired to the start path via
-          // act "start". Startable = contract here, not archived, no live
-          // run anywhere (starting a goal another session owns is refused).
+          // No-arg /goal start opens the startable-goal picker: contract here, not archived, no live run anywhere.
           const startable = this.store.slugs()
             .filter((slug) => {
               const live = [...this.runs.values()].some((r) => r.slug === slug && !isTerminal(r.status))
@@ -3275,9 +2881,7 @@ export class GoalApp {
         const acknowledgeSupersede = tokens.includes("acknowledge-supersede")
         if (!this.store.slugs().includes(slug0) && this.store.archivedSlugs().includes(slug0))
           return say(`"${slug0}" exists, archived at .opencode/goals-archive/${slug0}/ (history intact; it WAS a goal here). Move it back or write a superseding goal.`, "warning")
-        // T059: start clean — the engine opens a NEW session owned by the
-        // goal, pins the run to it and prompts the kickoff there. Nothing
-        // clears the current session (no such API exists); it stays untouched.
+        // Start clean in a new goal-owned session; the current session is never cleared (no such API).
         if (tokens.includes("fresh") && this.store.slugs().includes(slug0)) {
           const message = await this.startClean(sessionID, slug0)
           return say(message, message.startsWith("Started") ? "success" : "error")
@@ -3331,9 +2935,7 @@ export class GoalApp {
         }
         if (what === "sync") {
           const rest = parts.slice(1)
-          // T### links a task; T###@<sha> supplies the implementing commit for a
-          // legacy task no commit message names (the case that defeated the
-          // manual pass).
+          // T### links a task; T###@<sha> supplies the implementing commit for a legacy task no commit message names.
           const refs = rest.filter((p) => /^[A-Z]{1,4}\d+(?:@[0-9a-f]{4,40})?$/.test(p))
           const taskIds = refs.map((r) => r.split("@")[0]!)
           const commitByTask: Record<string, string> = {}
@@ -3410,15 +3012,7 @@ export class GoalApp {
 
   // ───────────────────────────── store migration (T188)
 
-  /**
-   * T188: the goal-side migration surface.
-   *
-   * Without `confirm` this is the `ocg migrate` dry run: it returns the plan
-   * and writes nothing. With `confirm` it offers a NATIVE owner decision bound
-   * to the exact plan digest; only the owner's form answer (the same authority
-   * path as pause/resume/amend) executes the copy. A worker tool call can
-   * never supply that confirmation.
-   */
+  /** The migration surface: without `confirm` a dry run that writes nothing; with it, a native owner decision bound to the plan digest (a worker can never confirm). */
   private async migrateStore(sessionID: string, confirm: boolean) {
     return this.serial(async () => {
       const planned = storeMigrationPlan(this.approvalStore)
@@ -3465,17 +3059,12 @@ export class GoalApp {
         return { ok: false, actionExecuted: false, ...(selected ? { target: { key: selected.key, runId: selected.runId, sessionID: selected.sessionID, lock: selected.lock } } : {}),
           message: `Selected goal identity changed; the goal is a NEW generation since the tuple you passed${selected?.runId === target.runId ? ` (lock ${target.lock.slice(0, 12)} → ${String(selected?.lock).slice(0, 12)})` : ""}. The goal KEY is live:<slug>:<runId>, not the bare slug. Retry goal_manage with the refreshed target above, or read it from goal_status.` }
       if (!selected.valid || selected.archived || !selected.runId) {
-        // T106: a goal whose only fault is that the disk differs from its lock
-        // is not "read-only"; the divergence has exactly one supported fix and
-        // it must be named here instead of a generic refusal.
+        // A goal whose only fault is disk differing from its lock is not read-only: name the one supported fix.
         const liveGoal = [...this.runs.values()].find((s) => s.slug === selected.slug && !isTerminal(s.status))
         const divergent = liveGoal && divergenceOf(this.store, liveGoal)
         if (liveGoal && divergent)
           return { ok: false, actionExecuted: false, target: targetOf(liveGoal), message: `${divergenceRefusal(liveGoal, divergent)} No ${action} was executed.` }
-        // T163/D9 repair: the locked bytes themselves may fail the CURRENT
-        // validator even though the disk was never edited (a generation locked
-        // by an older, laxer parser). That is not a read-only draft and not a
-        // divergence; name the invalid key and the one supported fix.
+        // The locked bytes may fail the current validator (locked by a laxer parser): not a draft, not a divergence; name the invalid key and fix.
         if (liveGoal) {
           const disk = this.store.readContract(liveGoal.slug)
           if (disk && disk.lock === liveGoal.lock && !disk.contract)
@@ -3486,14 +3075,10 @@ export class GoalApp {
       }
       const state = selected ? runOf(this.reads, selected.slug, selected.runId) : this.stateFor(sessionID)
       if (!state) return { ok: false, message: "The selected run is unavailable; no other goal was used as a fallback." }
-      // T183/T207: a tool call may rebase, bless, approve or reject only from
-      // the goal's host-recorded parent or a lead above it. A worker could
-      // otherwise launder its own claim (rebase after an INTEGRITY failure,
-      // approve its own work).
+      // A tool may rebase, bless, approve or reject only from the recorded parent or a lead above it, so a worker cannot launder its own claim.
       const standing = forceReview && isParentAct(action) ? await this.standingIn(state, sessionID) : "outside"
       const asParent = forceReview && (standing === "parent" || standing === "ancestor")
-      // T197: a session outside the lineage runs an act the contract delegates
-      // (autonomy.delegate) through this tool; ownerActLocked checks the range.
+      // A session outside the lineage runs an act the contract delegates (autonomy.delegate); ownerActLocked checks the range.
       const delegate = forceReview && !asParent && standing === "outside" && isDelegable(action) && !!this.contractOf(state)?.autonomy.delegate?.includes(action)
       if (forceReview && isSensitive(action) && !asParent && !delegate) {
         const refusal = standing === "worker" || standing === "descendant"
@@ -3506,9 +3091,7 @@ export class GoalApp {
       if (unavailable) return { ok: false, message: unavailable }
       if (action === "verify" && state.status === "verifying") return { ok: false, message: "The selected goal is already verifying." }
       if (action === "resume" || action === "verify") {
-        // T106/C2: a divergence is its own cause with its own fix; offering
-        // the impossible amendment review (or a resume choice) first wastes
-        // the round. The staged review stays pending and revives after recovery.
+        // A divergence is its own cause with its own fix; the staged review stays pending and revives after recovery.
         const divergent = divergenceOf(this.store, state)
         if (divergent) return { ok: false, actionExecuted: false, target: targetOf(state),
           message: `${divergenceRefusal(state, divergent)} No ${action} question or amendment review was offered.` }
@@ -3529,8 +3112,7 @@ export class GoalApp {
             : `Resolve amendment ${amendment.id} in its authoring session ${amendment.sessionID} before ${action}. If that session is unavailable, stage the validated diff in a live session for a NEW owner review; no old approval transfers. No ${action} question was offered.` }
         }
       }
-      // T207: the recorded parent (or a lead above it) executes directly, with
-      // no human: the same owner transition, journaled as a parent-act.
+      // The recorded parent (or a lead above it) executes directly, with no human, journaled as a parent-act.
       if (asParent || delegate) {
         const argument = action === "rebase" ? commit : action === "bless" || action === "approve" || action === "reject" ? extra.arg : undefined
         const result = await this.ownerActLocked(sessionID, action, argument, undefined, selected, { source: "tool", ...(extra.agent ? { agent: extra.agent } : {}) })
@@ -3583,9 +3165,7 @@ export class GoalApp {
         const held = forceReview ? this.ownerHeldDecision(sessionID) : undefined
         if (held) return { ok: false, actionExecuted: false, pendingDecisionId: held.id,
           message: `Decision ${held.id} (${held.title}) is a confirmation the owner started and is still pending; a new request from this session would cancel it, so this ${action} request was refused and nothing was raised. It stands until the owner answers it.` }
-        // T297 AC5: a routine retire a session asked for is decided inside the system first; the owner's
-        // confirmation is created only when the decider did not decide it, and then says why. The owner's
-        // own click (the RPC, the TUI manager) never meets the decider: it is the owner's act, recorded as such.
+        // A session's routine retire goes to the internal decider first; the owner's confirmation is created only when it did not decide, saying why.
         const retire = forceReview && isRetireAction(action) ? await this.decideRetireAct(sessionID, state, action, selected, extra, "tool") : undefined
         if (retire?.kind === "held") return { ok: false, actionExecuted: false, pendingDecisionId: retire.decisionId,
           message: `Decision ${retire.decisionId} is a confirmation on this run that the owner or the engine started and that is still pending in another session. The internal decider never retires past it, so this ${action} request was refused: nothing was raised or decided. It stands until the owner answers it.` }
@@ -3700,11 +3280,9 @@ export class GoalApp {
         const live = [...this.runs.values()].filter((s) => !isTerminal(s.status))
         const contract = state && this.contractOf(state)
         if (event.tool === "question" && state && contract && isActive(state.status) && contract.autonomy.questions === "defer" && !this.ownsQuestion(event.sessionID, event.input))
-          // T075 exception: the ENGINE-initiated decision form (askDecisionForm's
-          // prompt) is the owner's ask — the worker's own questions stay deferred.
+          // Exception: the engine-initiated decision form is the owner's ask; the worker's own questions stay deferred.
           throw new Error("Goal mode defers questions to the owner during a run. Make the most reasonable reversible choice and note it as an assumption in goal_progress, or call goal_block if this truly needs the owner.")
-        // T037/T150: the goal folder and protected paths. (T197: the host's
-        // record and GitHub mirror live outside the worktree; HostGuard below.)
+        // The goal folder and protected paths (the host record and mirror live outside the worktree; HostGuard below).
         const paths = targetPaths(event.tool, event.input, [this.store.roots.goalsRel, this.store.roots.legacy.goalsRel], [this.lineage.path])
         for (const p of paths) {
           // T214: the lineage store is outside the project and written only by the engine.
@@ -3712,9 +3290,7 @@ export class GoalApp {
             throw new Error("The goal lineage store is written only by the engine: who launched and worked a goal is the engine's record, not a file to edit. Nothing changed.")
           const rel = relative(this.root, resolve(this.root, p))
           if (rel === ".." || rel.startsWith("../")) continue
-          // T037/T150: the goal folder stays untouchable for the whole life of
-          // the run — including stopped states — in BOTH stores during the
-          // transition. The classifier names which root a path belongs to.
+          // The goal folder stays untouchable for the run's whole life, stopped states included, in both stores; the classifier names the root.
           const kind = storePathKind(this.store.roots, rel)
           const ownedRunPath = live.some((s) => {
             const dirRel = relative(this.root, this.store.locate(s.slug))
@@ -3725,11 +3301,10 @@ export class GoalApp {
             throw new Error("The goal contract and run state are owned by the owner and the host. Do not edit a live goal folder, owner consent records or archived history. Run state changes go through goal_progress, goal_wait, goal_block, goal_flag, goal_claim, goal_manage or goal_recover_divergence; a contract change goes through goal_propose_amendment for native owner acceptance.")
           // A goal-less manager session may propose a diff, but it is not a
           // loophole for editing another session's protected oracle.
-          if (live.some((s) => this.contractOf(s)?.protect.some((g) => globMatch(rel, g))))
+          if (live.some((s) => matchesAny(rel, this.contractOf(s)?.protect ?? [])))
             throw new Error(`${rel} is protected by the goal contract (an oracle the worker may not change). If it is wrong, call goal_flag.`)
         }
-        // T197: the host store (record, pinned remote, mirror), by every
-        // canonical spelling (src/server/host-guard.ts).
+        // The host store (record, pinned remote, mirror), by every canonical spelling (src/server/host-guard.ts).
         const hostRefusal = this.hostGuard.check(event.tool, event.input, this.root)
         if (hostRefusal) throw new Error(hostRefusal)
       }),
@@ -3767,36 +3342,18 @@ export class GoalApp {
 
   // ───────────────────────────── T297: the flag path's internal decision
 
-  /**
-   * T297: the internal decider the flag path asks — System One through the
-   * cleo CLI (T298). No council panel runs in-process yet, so the chain holds
-   * that one adapter; every attempt is journalled on the goal as it is made.
-   */
+  /** The internal decider the flag path asks (System One via the cleo CLI); every attempt is journalled on the goal. */
   private internalDecider(slug: string): Decider {
     return deciderChain([systemOneDecider({ runCleo: cleoRun })], (event) => this.store.ledger(slug, event))
   }
 
-  /**
-   * T297 (AC2): the sessions the host lists, each with the session that
-   * spawned it (engine/authority.ts listHostSessions). A plain subagent the
-   * worker spawned never ran a goal, so no run record names it; only the
-   * host's list does. The result says whether the list is whole: a missing,
-   * failed, malformed or unsettled list (2 s deadline) is incomplete, and the
-   * decider request then says so, so a panel declines rather than trust it.
-   */
+  /** The host's session list with each spawner (only it names a plain subagent, which never ran a goal); a missing, failed, malformed or
+   *  unsettled (2 s) list is incomplete, so a panel declines rather than trust it. */
   private hostSessions(mustInclude: string): Promise<HostSessionList> {
     return listHostSessions(this.ctx.session, this.root, mustInclude)
   }
 
-  /**
-   * T297: goal_flag, on a run the guard let flag. A flag the contract lets the
-   * run decide goes to the internal decider first; src/engine/flag-decision.ts
-   * says which, asks, gates and maps the outcome. A pass, or a retirement the
-   * contract also decides, is applied here and the owner is TOLD (a notice and
-   * a transcript line), never asked. Everything else is today's stop for the
-   * owner (flagCriterion), with the decider's reason journalled. Called
-   * inside `serial`.
-   */
+  /** goal_flag on a guard-admitted run: a decidable flag goes to the internal decider and the owner is told; otherwise the owner stop, reason journalled. Called inside `serial`. */
   private async flagGoal(host: WorkerToolHost, state: RunState, args: any): Promise<string> {
     const contract = this.contractOf(state)
     const flag = decidableFlag(contract, args)
@@ -3869,17 +3426,10 @@ export class GoalApp {
   // ───────────────────────────── T297: the retire path's internal decision (AC5)
 
   /**
-   * T297 AC5: the abort or archive goal_manage would confirm with the owner.
-   * When the contract lists `retire` in autonomy.decide and no kind:human
-   * criterion waits for the owner, the internal decider is asked first
-   * (src/engine/retire-decision.ts says which, asks and maps the answer). A
-   * confident yes runs the act on the owner-act path with NO owner form — the
-   * one way a run's own worker retires it — and journals the decision; the
-   * decider's word authorizes an abort or an archive and nothing else. A no,
-   * an undecided answer or a failed decider is today's confirmation, with the
-   * reason journaled. undefined: the retire is not decidable; nothing changed
-   * and the decider was not asked. Called inside `serial`, after manageGoal's
-   * authority checks for the act, and before any confirmation is created.
+   * The abort or archive goal_manage would confirm: when the contract lets the run decide `retire` and no kind:human criterion waits,
+   * a confident decider yes runs it on the owner-act path with no form (the one way a run's own worker retires it); the decider's word
+   * authorizes an abort or an archive and nothing else. A no, an undecided answer or a failed decider gets the owner confirmation, reason journaled.
+   * undefined: not decidable, decider not asked. Called inside `serial`, after authority checks, before any confirmation.
    */
   private async decideRetireAct(sessionID: string, state: RunState, action: RetireAction, selected: GoalSummary, extra: { arg?: string; agent?: string }, source: "tool" | "rpc"): Promise<{ kind: "executed"; result: { ok: boolean; actionExecuted: boolean; decisionId: string; message: string } } | { kind: "fallback"; decision: RetireFallback; facts: RetireEventFacts } | { kind: "held"; decisionId: string } | undefined> {
     const contract = this.contractOf(state)
@@ -3930,9 +3480,7 @@ export class GoalApp {
       this.store.ledger("_errors", { type: "tools-unsupported", harness: this.adapter.name })
       return
     }
-    // T062: goal tools are registered codemode:false — they never exist in
-    // Code Mode's catalog. A live run mis-routed goal_claim through `execute`
-    // and got a misleading Unknown-tool error, so every description says so.
+    // Goal tools are registered codemode:false (never in Code Mode's catalog), so every description says to call them by name.
     const hint = " Called directly by name — never available inside Code Mode/execute."
     const tool = (name: string, description: string, input: Record<string, unknown>, execute: (args: any, context: any) => Promise<string | Record<string, unknown>>, extra: Record<string, unknown> = {}) => ({
       name,
@@ -3940,8 +3488,7 @@ export class GoalApp {
       options: { namespace: "goal", codemode: false, ...extra },
       input: { type: "object", additionalProperties: false, ...input },
       execute: async (args: any, context: any) => {
-        // T173: nothing may act on a half-recovered engine. Tools are only
-        // registered after recovery, so this is a second lock, not the gate.
+        // Nothing may act on a half-recovered engine (second lock; tools register only after recovery).
         if (!this.ready) throw new Error("The goal engine is not ready to act: it is still recovering this project's runs, or shutting down. Nothing was changed.")
         const out = await execute(args ?? {}, context)
         return typeof out === "string" ? { content: out } : { content: json(out), metadata: out }
@@ -4007,9 +3554,7 @@ export class GoalApp {
       }, args)),
       tool("prepare_launch", "Validate and stage an exact goal contract for native owner review and same/fresh-session launch. Runs the project goal inventory + intent/outcome triage first and refuses a duplicate as continue/repair/consolidate with the existing goal/run/lock named; only genuinely new work reaches owner review. The host executes the owner's choice directly, including after reload or an interrupted question result. Preparation is not permission to start or approve yourself.", { properties: { slug: { type: "string", pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$", maxLength: 64 }, fresh: { type: "boolean" } }, required: ["slug"] }, async (args, context) => this.prepareLaunch(context.sessionID, String(args.slug), args.fresh === true)),
       tool("provenance", "Report the actual server PID, location, installed Git revision and loaded server/UI/skill artifact hashes for this goal session. Never substitute an unscoped shared-service or newest-cache lookup for this evidence.", { properties: {} }, async (_args, context) => ({ ...await this.provenance(context.sessionID) })),
-      // T188: read-only on purpose. A migration relocates owner-owned history;
-      // only the owner's native confirmation can authorize the move, so a
-      // confirm argument from the worker is refused instead of executed.
+      // Read-only on purpose: only the owner's native confirmation may relocate owner-owned history, so a worker confirm is refused.
       tool("migrate", "Read-only store-migration plan: what /goal migrate would copy from the legacy store into the active one. Finished and draft goals are listed as movable; live, unreadable and conflicting runs are skipped. A move requires the OWNER's native confirmation — a worker cannot supply it.", { properties: { confirm: { type: "boolean", description: "Ignored and refused: only a native owner decision can authorize the move." } } }, async (args) => {
         if (args.confirm === true)
           return { ok: false, refused: true, actionExecuted: false,
@@ -4018,11 +3563,9 @@ export class GoalApp {
         return "refusal" in planned ? { ok: false, actionExecuted: false, message: planned.refusal } : planned.plan
       }),
       tool("status", "Show the active goal: status, criteria board, plan, budget, last verdict. Cheap; use it after a compaction or when unsure what remains.", { properties: {} }, async (_args, context) => {
-        // T173: after a hot-load this process may never have witnessed the run.
-        // The read resolves from disk instead of claiming no goal is running.
+        // After a hot-load this process may never have witnessed the run: resolve from disk.
         const state = this.stateFor(context.sessionID)
-        // T242: which contract runtime serves (and why the bundled copy does) is
-        // visible even with no goal running.
+        // Which contract runtime serves is visible even with no goal running.
         if (!state) return { status: "none", message: "No goal is running in this session.", ...contractProviderStatus() }
         const view = this.view(state) ?? { status: state.status }
         // T207: the most recent authority acts (parent acts and guardrail refusals).
@@ -4138,11 +3681,7 @@ export class GoalApp {
           if (chat !== undefined) return chat
           const approval = launchApproval(this.approvalStore, context.sessionID, this.options.launchApprovalMs)
           if (!approval) {
-            // T068: a refusal names what was observed so the agent can
-            // self-correct instead of guessing between never-asked, wrong
-            // label and expired. An expired approval leaves its record on
-            // disk (any age); a wrong label is known from the last form
-            // answer in memory.
+            // A refusal names what was observed (never asked, wrong label, expired) so the agent can self-correct.
             const seen = this.factsOf(context.sessionID).lastFormAnswer
             const diskRecord = readLaunchApprovals(this.approvalStore)[context.sessionID]
             const matched = (label?: string) => !!label && (label === LAUNCH_LABEL || label.startsWith(LAUNCH_LABEL))

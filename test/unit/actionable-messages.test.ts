@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
-import { M, MESSAGE_BUILDERS, renderMessage, type Choice, type EngineMessage } from "../../src/server/messages"
+import { M, renderMessage, type Choice, type EngineMessage } from "../../src/server/messages"
 
 // T054 — actionable message content. Owner directive: every toast, banner
 // and dialog carries the CAUSE plus CONCRETE CHOICES. This suite pins that
@@ -78,7 +78,7 @@ const concrete = (c: Choice) =>
 
 describe("no engine notice is actionless (T054)", () => {
   test("the registry covers every builder in M", () => {
-    expect(new Set(MESSAGE_BUILDERS)).toEqual(new Set(Object.keys(samples)))
+    expect(new Set(Object.keys(M))).toEqual(new Set(Object.keys(samples)))
   })
 
   test("every message carries a cause and ≥1 concrete choice", () => {
@@ -127,6 +127,6 @@ describe("app.ts renders no raw engine notices (drift guard)", () => {
   test("every M.<builder> referenced in app.ts exists in the registry", () => {
     const used = new Set([...source.matchAll(/\bM\.([a-zA-Z]+)/g)].map((m) => m[1]!))
     expect(used.size).toBeGreaterThanOrEqual(12)
-    for (const name of used) expect(MESSAGE_BUILDERS, name).toContain(name)
+    for (const name of used) expect(Object.keys(M), name).toContain(name)
   })
 })

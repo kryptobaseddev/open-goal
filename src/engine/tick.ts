@@ -1,24 +1,11 @@
-// v0.7.0 - the `ocg tick` entry point: RECORD the turn, DECIDE, then act.
-//
-// CLEO's Stop dispatcher spawns `ocg tick` with the harness's Stop JSON on stdin
-// and reads JSON ONLY from stdout:
+// The `ocg tick` Stop entry point: RECORD the turn, DECIDE, then act. CLEO's dispatcher reads JSON only from stdout:
 //   {"decision":"block","reason":"<continuation>"}  keep the agent working
 //   {"final":false}                                 hold the session open
-//   anything else (including non-JSON, or nothing)  no live goal
-// Logs go to stderr. It runs only where `.opencode/goals/` exists.
-//
-// T211 - continuing is a capability, not a default. Under a harness that
-// declares none (Kimi: its Stop hook re-triggers the agent only once) the tick
-// never sends a block; it holds the session, refuses the goal by name on stderr
-// and in the ledger, and leaves the run as it is.
-//
-// v0.6.0 made the tick decide; it was read-only, so nothing advanced the counters
-// the stall, recovery, wrap-up and claim decisions read - a goal could never be
-// driven to an end outside OpenCode. v0.7.0 records the turn first (through OCG's
-// own store, in the adapter's own shape) and RUNS the verification of a claim, so
-// a host-only goal can actually reach `complete`. Everything it records is what a
-// Stop-time observer can know or recover from the payload - never a guess, and a
-// missing payload, transcript or store is a stated degradation, not an error.
+//   anything else (non-JSON, or nothing)            no live goal
+// Logs go to stderr. Continuing is a capability: under a harness that declares none (Kimi) the tick never blocks; it holds
+// the session, refuses the goal by name on stderr and in the ledger, and leaves the run. It records the turn first and runs
+// a claim's verification, so a host-only goal can reach `complete`; a missing payload, transcript or store is a stated
+// degradation, never a guess or an error.
 
 import { existsSync } from "node:fs"
 import { join } from "node:path"
@@ -26,7 +13,7 @@ import type { Contract } from "../contract/types"
 import { renderTailNote } from "../contract/provider"
 import type { TailKind } from "../contract/render"
 import { missingCapabilities, unsupportedCapability } from "./capabilities"
-import { budgetUse, isTerminal, newestRun, setStatus, type RunState } from "./state"
+import { budgetUse, isTerminal, newestRun, noteLockSkew, setStatus, type RunState } from "./state"
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
 import { type RecordInputs, recordTurn, unseenFingerprint } from "./tick-record"
 import { tickAdapter, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
@@ -71,16 +58,9 @@ export type TickDeps = {
   now?: number
   /** Milliseconds, for time actually spent (T212). `now` is the ledger clock and may be fixed in tests. */
   clock?: () => number
-  /**
-   * T212: the instant, in `clock`'s ms, the dispatcher kills this tick. Defaults
-   * to the rule's duration from this tick's entry; the CLI passes
-   * `tickDeadlineAt`, the process's true deadline.
-   */
+  /** The instant, in `clock`'s ms, the dispatcher kills this tick; defaults to the rule's duration from entry (the CLI passes `tickDeadlineAt`). */
   deadlineAt?: number
-  /**
-   * T212: the last n ledger events of a goal, oldest first. Only a store that
-   * can show them lets the tick recover a run left verifying (see below).
-   */
+  /** The last n ledger events of a goal, oldest first; only a store that shows them lets the tick recover a run left verifying. */
   recentEvents?: (slug: string, n: number) => Array<{ type: string; [key: string]: unknown }>
   /** The declared harness. Defaults to the tick adapter for the real environment. */
   harness?: HarnessAdapter
@@ -128,13 +108,7 @@ function refusalLine(refusal: ContinuationRefusal): string {
   return `${refusal.harness} cannot keep an agent working turn after turn (${why}). ${refusal.remedy}`
 }
 
-// T212: CLEO's Stop dispatcher kills the tick at its deadline, 30 s by default
-// and 60 s at most, and treats a killed tick as "no goal". A verification whose
-// host checks outlived that deadline died with the tick and left the run in
-// `verifying` forever: the loop decision ignores that status, and nothing
-// resumed it. The tick therefore learns its deadline by the dispatcher's own
-// rule, bounds every host check by the time that remains, and returns a run it
-// finds stuck in `verifying` to one the agent can continue.
+// The dispatcher kills the tick at its deadline (30 s default, 60 s max), so host checks are bounded by the time left and a run stuck in `verifying` is returned to the agent.
 export const TICK_DEFAULT_DEADLINE_MS = 30_000
 export const TICK_MAX_DEADLINE_MS = 60_000
 /** Time kept after the last check for folding the verdict and writing it. */
@@ -151,15 +125,8 @@ export function tickDeadlineMs(env: Record<string, string | undefined> = process
 export const TICK_DEADLINE_AT = "CLEO_GOAL_TICK_DEADLINE_MS"
 
 /**
- * T212: the instant the dispatcher kills this tick at, in epoch ms. When the
- * dispatcher states it (TICK_DEADLINE_AT) that is the answer, kept within the
- * longest deadline any tick can have: never before now, so a stated instant
- * that has passed leaves nothing to spend instead of a negative budget, and
- * never after this process's start plus the cap, so a stated instant far in
- * the future cannot hand the tick an endless budget. Otherwise it is the
- * process's own start plus the rule's duration, because loading the module and
- * reading the Stop payload from stdin run on the dispatcher's clock too. A
- * tick that started its clock on entry had already spent some of its budget.
+ * The instant the dispatcher kills this tick, in epoch ms: TICK_DEADLINE_AT clamped to [now, origin + cap], else the process start plus the rule's
+ * duration (module load and stdin read already run on the dispatcher's clock).
  * @param env - The dispatcher's environment.
  * @param origin - The process's start, in epoch ms.
  * @param now - The present, in epoch ms.
@@ -214,10 +181,7 @@ function liveRun(store: TickStore, log: string[]): { live?: RunState; unreadable
       continue
     }
     if (!state?.slug || isTerminal(state.status)) continue
-    // T214: a run produced by OpenCode has its own driver, the in-process
-    // engine, which alone holds the record of the owner's approvals. The only
-    // way a tick meets one is another agent's Stop in the same project, and
-    // that agent is not this goal's worker. Nothing is written to its store.
+    // An OpenCode run's in-process engine alone holds the owner's approvals; a Stop here is another agent's, so nothing is written to its store.
     if (state.harness?.name === "opencode") {
       foreign.push(slug)
       continue
@@ -248,10 +212,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     if (surface.kind !== "stop-block") throw new Error(`${adapter.name} cannot continue a session through the Stop dispatcher`)
     return surface.payload
   }
-  // T172: the tick must never overwrite a run row it has not observed. A
-  // refusal is a stated stop, not a silent no-op: the store journals the
-  // receipt and this line carries the same fact to the dispatcher's log.
-  // T233: the events that announce a transition are appended after its write.
+  // Never overwrite an unobserved run row; a refusal is a stated stop, logged here as well, and transition events are appended after the write.
   const write = (state: RunState, announce: LedgerInput[] = []): boolean => {
     const outcome = deps.store.writeRun(state)
     const written = !outcome || outcome.written
@@ -261,9 +222,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       log.push(`refused to overwrite a newer run.json for ${state.slug}: this tick holds generation ${outcome.mine.revision}, disk is generation ${outcome.disk.revision} (${outcome.reason}); the disk bytes were left untouched and a stale-write receipt was journalled`)
     return false
   }
-  // Outside a goal project there is nothing to tick at all - print nothing.
-  // T150: the active store is canonical by default; a project that has not
-  // migrated yet still lives in the legacy store, so either one counts.
+  // Outside a goal project print nothing; the canonical or the not-yet-migrated legacy store both count.
   let storeRoots: ReturnType<typeof resolveStoreRoots>
   try {
     storeRoots = resolveStoreRoots(deps.root)
@@ -299,18 +258,11 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   }
   const contract = read.contract
 
-  // ── 0. ASK whether this harness can give the goal what only the owner can.
-  // T213: a contract says what it needs from its harness, and the start refuses
-  // a goal this harness cannot run. That closes one way round; this closes the
-  // other: a goal started where it could run (OpenCode) and continued by a Stop
-  // here, where its human criterion cannot be met honestly, since a worker on
-  // this harness has no approval it cannot forge. The other two needs are
-  // already refused or failed closed further down, each with a reason the agent
-  // sees: a harness without a loop refuses by name (T211), and a verifier
-  // criterion is failed closed at verification rather than pretended to (T147).
-  // Keyed on the declared capability, never on a harness name. Nothing is
-  // recorded and the run is left as it is; the reason is said in the ledger and
-  // in the log, and the session is held.
+  // ── 0. ASK whether this harness can give the goal what only the owner can. A goal started where it could run and continued
+  // by a Stop here cannot meet a human criterion honestly (a worker here has no approval it cannot forge). The other needs are
+  // handled further down: a harness without a loop refuses by name, a verifier criterion fails closed at verification.
+  // Keyed on the declared capability, never a harness name. Nothing is recorded, the run is left as is, the reason goes to
+  // the ledger and the log, and the session is held.
   const unmet = missingCapabilities(adapter, contract).filter((need) => need.capability === "humanApproval")
   if (unmet.length) {
     // A Stop arrives many times for a held run; the reason is said once per
@@ -322,15 +274,9 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     return { stdout: HOLD, log, harness }
   }
 
-  // T212: a run still `verifying` is one an earlier tick left behind. It wrote
-  // the status and then died before it could write a verdict, which is what the
-  // dispatcher's kill at the deadline does. Only a verification a TICK started
-  // qualifies: the run's last `verify-start` was written by a tick. An owner's
-  // Verify in the OpenCode server, for a run another harness produced, verifies
-  // for as long as it needs and is left alone, whatever the run's producer and
-  // the run's own files say. And only once no tick could still be verifying.
-  // The claim was consumed, so the run goes back to `running` with a verdict
-  // that says what happened, and the agent claims again.
+  // A run left `verifying` by a tick killed at the deadline before its verdict goes back to `running`, with a verdict saying what
+  // happened, once no tick could still be verifying; the claim was consumed, so the agent claims again. Only when the run's last
+  // `verify-start` was written by a tick: an owner's Verify in the server is left alone, whatever the run's producer or files say.
   const lastVerifyStart = deps.recentEvents?.(live.slug, 500).findLast((e) => e.type === "verify-start")
   if (live.status === "verifying" && lastVerifyStart?.by === "tick" && now - (live.updatedAt ?? 0) > TICK_STALE_VERIFY_MS) {
     const since = live.updatedAt ?? 0
@@ -392,11 +338,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   }
   const action = decide(live, signals, limits)
 
-  // ── 3. ACT.
-  // T211: a harness that declares no continuation never gets a Stop block it
-  // cannot honour. The goal is refused by name instead — the harness, the goal
-  // and the way out — once, in the ledger and in the log; the run is left as it
-  // is. The decision keys on the declared capability, never on a harness name.
+  // ── 3. ACT. A harness that declares no continuation never gets a block: the goal is refused by name once and the run left as is (keyed on capability).
   const canContinue = adapter.capabilities.continuation
   const refuse = (tail: TailKind): TickResult => {
     const refusal = continuationRefusal(identity, live.slug)
@@ -416,25 +358,18 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       if (!write(live, [{ type: "verify-start", source: "claim", turn: live.turn, by: "tick" }])) return { stdout: HOLD, log, harness }
       // T212: the checks get only the time this tick has left, so a slow one fails by name instead of being cut off with the tick.
       const outcome = await deps.verify(live, contract, read.text, tickBudget(deadlineAt, clock, deadlineMs))
-      // T276: a lock only core reproduces is accepted; name the skew once per run.
-      if (outcome.lockSkew && live.lockSkew !== outcome.lockSkew.core) {
-        live.lockSkew = outcome.lockSkew.core
-        deps.store.ledger(live.slug, { type: "contract-lock-skew", runId: live.runId, ...outcome.lockSkew, source: "tick" })
-      }
+      noteLockSkew(live, outcome.lockSkew, deps.store, "tick")
       const demoted = new Set((outcome.demotions ?? []).map((d) => d.criterion))
       for (const r of outcome.results) {
         const prev = live.criteria[r.id]
-        // T214: a recorded human pass that verification would not honour is retired
-        // to `unknown`, as the in-process engine retires it, never left as a pass or
-        // written as a `fail` that would mean the owner rejected it.
+        // A human pass verification would not honour is retired to `unknown`, never kept as a pass or written as an owner `fail`.
         const refused = !r.pass && r.by === "human" && prev?.by === "human" && prev.status === "pass"
         const status = r.pass ? "pass" : refused ? "unknown" : r.by === "disputed" ? "disputed" : demoted.has(r.id) ? "stale" : "fail"
         live.criteria[r.id] = { status, by: r.by, at: now, detail: r.detail.slice(0, 600), rejections: prev?.rejections ?? 0, ...(r.evidence ? { evidence: r.evidence } : !r.pass && prev?.evidence ? { evidence: prev.evidence } : {}) }
       }
       live.verdict = { passed: outcome.passed, lines: outcome.lines.slice(0, 20), at: now, turn: live.turn }
       deps.store.evidence(live.slug, live.runId, `verify-tick-${live.turn}`, outcome)
-      // T179: no verifier child here, but a disputed outcome (from a verify that
-      // did run one) still stops for the owner instead of folding into a fail.
+      // A disputed outcome still stops for the owner instead of folding into a fail.
       const disputed = outcome.results.filter((r) => r.by === "disputed").map((r) => r.id)
       if (disputed.length) {
         setStatus(live, "needs_review", `host and verifier disagree on ${disputed.join(", ")}`)

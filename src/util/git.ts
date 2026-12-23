@@ -6,15 +6,10 @@ import { existsSync, statSync } from "node:fs"
 import { join } from "node:path"
 import { CANONICAL_ARCHIVE_REL, CANONICAL_GOALS_REL, LEGACY_ARCHIVE_REL, LEGACY_GOALS_REL, goalStatePaths, resolveStoreRoots } from "../engine/store-root"
 
-/** Pre-T182 rule, still used by `changedSince` where a protect/diff check must
- *  keep reporting edits made through the legacy path. */
+/** The legacy goal-state exclude, still used by `changedSince` so a protect/diff check keeps reporting edits made through the legacy path. */
 const LEGACY_GOAL_STATE = ":(exclude).opencode/goals"
 
-/** T182: the goal-state paths this project resolves, as project-relative POSIX
- *  paths — active store, its archive, and the legacy pair. Resolved, never
- *  hardcoded, so a project pinning its own root through `.cleo/goal-store.json`
- *  is covered. A config the resolver rejects falls back to the built-in roots
- *  instead of breaking the measurement. */
+/** The resolved goal-state paths (active, archive, legacy) as project-relative POSIX paths; a config the resolver rejects falls back to the built-in roots. */
 export function storeExcludePaths(cwd: string): string[] {
   try {
     return goalStatePaths(resolveStoreRoots(cwd))
@@ -31,20 +26,12 @@ export type GitEnv = Readonly<Record<string, string | undefined>>
 const envOption = (env: GitEnv | undefined) => (env ? { env: env as NodeJS.ProcessEnv } : {})
 
 function git(cwd: string, args: string[], env?: GitEnv): { ok: boolean; out: string; code: number | null } {
-  // node:child_process so the bin also runs on plain Node (Bun implements it too).
-  // core.quotePath=false: paths come back as written (UTF-8), never octal-quoted,
-  // so a non-ASCII protected path still matches its glob.
-  // --no-replace-objects (T197 round 6): every read is of the objects as they
-  // are; a refs/replace entry in the worktree cannot stand in for a commit or
-  // tree (it emptied filesBetween and rangeCommits).
+  // node:child_process so Node runs it too; quotePath=false keeps non-ASCII paths matchable; --no-replace-objects stops refs/replace standing in for a commit or tree.
   const result = spawnSync("git", ["--no-replace-objects", "-c", "core.quotePath=false", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024, ...envOption(env) })
   return { ok: result.status === 0, out: result.stdout ?? "", code: result.status }
 }
 
-/** T289: git printed more than the 64 MiB cap, so what was read is not all of
- *  it. A hash of the first 64 MiB moves whenever the cut does (the sync reader
- *  cut elsewhere), so a fingerprint that needs this output is unknown, which
- *  never counts as progress, instead of a hash of a prefix. */
+/** Git output exceeded the 64 MiB cap: a fingerprint needing it is unknown (never progress), not a hash of a prefix that moves with the cut. */
 export class GitOutputOverflow extends Error {
   /** How a turn record and a stall reason name it (T289): a repo that stays over the cap says why it stalls. */
   get gap(): string {
@@ -52,9 +39,7 @@ export class GitOutputOverflow extends Error {
   }
 }
 
-/** T268: `git` without blocking the event loop — the same argv and encoding as
- *  the sync form, so a fingerprint built from it is byte-identical. T289: output
- *  over the cap rejects with GitOutputOverflow, never resolves truncated. */
+/** Non-blocking git with the sync form's argv and encoding (byte-identical fingerprints); output over the cap rejects with GitOutputOverflow. */
 function gitAsync(cwd: string, args: string[], env?: GitEnv): Promise<{ ok: boolean; out: string; code: number | null }> {
   const max = 64 * 1024 * 1024
   return new Promise((resolve, reject) => {
@@ -95,9 +80,7 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 
 export const isRepo = (cwd: string, env?: GitEnv) => git(cwd, ["rev-parse", "--is-inside-work-tree"], env).out.trim() === "true"
 
-/** T100: the working-tree root for `cwd` (the linked worktree's own root when
- *  cwd is inside one). Used to require a bound workspace to BE a work-tree root
- *  rather than any subdirectory of the project. */
+/** The work-tree root for `cwd` (a linked worktree's own root), so a bound workspace must BE a work-tree root, not a subdirectory. */
 export const topLevel = (cwd: string): string | undefined => {
   const r = git(cwd, ["rev-parse", "--show-toplevel"])
   return r.ok ? r.out.trim() : undefined
@@ -108,9 +91,7 @@ export const headCommit = (cwd: string): string | undefined => {
   return r.ok ? r.out.trim() : undefined
 }
 
-/** T183: resolve a revision (HEAD, a sha, a ref) to one full commit sha.
- *  `--end-of-options` keeps a revision from being read as a git option; a
- *  leading "-" is refused before git ever sees it. */
+/** Resolve a revision to one full commit sha; a leading "-" is refused and `--end-of-options` keeps it from reading as an option. */
 export const resolveCommit = (cwd: string, rev: string): string | undefined => {
   const trimmed = rev.trim()
   if (!trimmed || trimmed.startsWith("-") || !isRepo(cwd)) return undefined
@@ -118,9 +99,7 @@ export const resolveCommit = (cwd: string, rev: string): string | undefined => {
   return r.ok ? r.out.trim() || undefined : undefined
 }
 
-/** Hash of one worktree's staged/unstaged diff plus untracked file sizes and
- *  mtimes, excluding every goal store root (T182: goal-state writes are not
- *  progress, whichever layout the project resolved). */
+/** Hash of one worktree's staged/unstaged diff plus untracked file sizes and mtimes, excluding every goal store root (goal-state writes are not progress). */
 export async function treeState(cwd: string, env?: GitEnv): Promise<string> {
   const exclude = storePathspecs(cwd)
   const [diff, untracked] = (await Promise.all([gitAsync(cwd, ["diff", "HEAD", "--no-color", "--", ".", ...exclude], env), gitAsync(cwd, ["ls-files", "--others", "--exclude-standard", "--", ".", ...exclude], env)])).map((r) => r.out)
@@ -139,15 +118,9 @@ export async function treeState(cwd: string, env?: GitEnv): Promise<string> {
   return createHash("sha256").update(diff).update(contents.join("\n")).digest("hex").slice(0, 20)
 }
 
-/** T116: linked worktrees live under the project but their work is invisible to
- *  the root worktree's diff, so a run recorded changed:false and tripped the
- *  stall auto-pause. `git worktree list --porcelain` names every worktree; the
- *  signature now carries HEAD/branch AND the dirty state of each linked
- *  worktree, so uncommitted work counts as progress too, not only commits.
- *  The cwd worktree is skipped because `fingerprint` hashes it separately.
- *  T268: async, and the worktrees are read `concurrency` at a time (1 is the
- *  old sequential order); the joined text is identical either way.
- *  T267: `top` is the cwd's work-tree root when the caller already read it. */
+/** HEAD/branch and dirty state of every linked worktree except cwd's (hashed by `fingerprint`): their work is invisible to the root diff,
+ *  and without this uncommitted work there would not count as progress and would trip the stall auto-pause.
+ *  Read `concurrency` at a time with identical output; `top` is cwd's work-tree root when the caller already has it. */
 export async function worktreeSignature(cwd: string, concurrency = 8, top?: string, env?: GitEnv): Promise<string> {
   const [root, list] = await Promise.all([top === undefined ? gitAsync(cwd, ["rev-parse", "--show-toplevel"], env) : undefined, gitAsync(cwd, ["worktree", "list", "--porcelain"], env)])
   const self = top ?? (root!.ok ? root!.out.trim() : cwd)
@@ -162,9 +135,7 @@ export async function worktreeSignature(cwd: string, concurrency = 8, top?: stri
   return signed.join("\n\n")
 }
 
-/** Hash of HEAD + staged/unstaged diff + untracked file list + every linked
- *  worktree's HEAD and dirty state, excluding goal state. T289: undefined (not
- *  taken, so no progress) when any git output it needs is over 64 MiB. */
+/** Hash of HEAD, diff, untracked files and every linked worktree's state, excluding goal state; undefined (no progress) when git output exceeds 64 MiB. */
 export async function fingerprint(cwd: string): Promise<string | undefined> {
   try {
     return await measuredFingerprint(cwd)
@@ -176,10 +147,7 @@ export async function fingerprint(cwd: string): Promise<string | undefined> {
 
 /** T289: `fingerprint` that rejects with GitOutputOverflow instead of answering undefined, for a turn that names why it could not see. */
 export async function measuredFingerprint(cwd: string, env?: GitEnv): Promise<string | undefined> {
-  // T267: one rev-parse prints all three facts, a line each: inside-work-tree,
-  // the work-tree root, then HEAD (the sha, or "HEAD" verbatim when unborn, as
-  // the separate call printed). It stops at the first failing option, so fewer
-  // than three lines falls back to the separate calls.
+  // One rev-parse prints inside-work-tree, root and HEAD a line each; it stops at the first failing option, so fewer than three lines falls back.
   const lines = (await gitAsync(cwd, ["rev-parse", "--is-inside-work-tree", "--show-toplevel", "HEAD"], env)).out.split("\n")
   if (lines[0]?.trim() !== "true") return undefined
   lines.pop()
@@ -189,10 +157,7 @@ export async function measuredFingerprint(cwd: string, env?: GitEnv): Promise<st
   return createHash("sha256").update(headOut).update(tree).update(worktrees).digest("hex").slice(0, 20)
 }
 
-/** T109: a bounded, host-computed git history digest. The verifier child has only
- * read/glob/grep (no shell), so a criterion that asks about commit history was
- * unanswerable and burned the round budget. The host supplies this text; the
- * verifier judges from it and from the copy the host saves under evidence/. */
+/** A bounded, host-computed git history digest: the verifier has no shell, so the host supplies commit history for it to judge. */
 export async function gitDigest(cwd: string, limit = 20): Promise<string> {
   if (!isRepo(cwd)) return "(not a git repository)"
   const head = git(cwd, ["rev-parse", "HEAD"]).out.trim()
@@ -205,9 +170,7 @@ export async function gitDigest(cwd: string, limit = 20): Promise<string> {
   return [`HEAD ${head}`, `branch ${branch}`, log, trees ? `linked worktrees:\n${trees}` : ""].filter(Boolean).join("\n")
 }
 
-/** T193: the blob id of `path` at `commit`, or undefined when it is absent there.
- *  `path` is relative to `cwd` (as worktreeBlob reads it), so it is read as
- *  "commit:./path": a bare "commit:path" is git-root-relative. */
+/** The blob id of `path` at `commit` (undefined when absent), read as "commit:./path" because a bare "commit:path" is git-root-relative. */
 export const blobAt = (cwd: string, commit: string, path: string): string | undefined => {
   if (path.startsWith("-") || commit.startsWith("-")) return undefined
   const r = git(cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${commit}:./${path}`])
@@ -221,21 +184,15 @@ export const worktreeBlob = (cwd: string, path: string, env?: GitEnv): string | 
   return r.ok ? r.out.trim() || undefined : undefined
 }
 
-/** T207: the files that differ between two commits, relative to `cwd`.
- *  `--relative` keeps them project-relative (the base protect globs use) when
- *  the project sits below the git root, and drops files outside it. */
+/** Files that differ between two commits, project-relative via `--relative` (the protect globs' base), dropping files outside the project. */
 export function filesBetween(cwd: string, from: string, to: string): string[] | undefined {
   if (from.startsWith("-") || to.startsWith("-")) return undefined
   const r = git(cwd, ["diff", "--name-only", "--relative", "--end-of-options", from, to, "--"])
   return r.ok ? r.out.split("\n").filter(Boolean) : undefined
 }
 
-/** T197: the commits in `from..to` (newest first) with their author, subject,
- *  raw trailer block and the project-relative files each touched. A merge is
- *  diffed against EACH parent (`-m`), so every path it introduces is listed,
- *  an evil merge's included; renames list both names. undefined when git
- *  fails (an unreadable object, an unknown revision): the range is unknown,
- *  never empty. */
+/** The commits in `from..to` (newest first) with author, subject, raw trailers and project-relative files touched. A merge is diffed
+ *  against EACH parent (`-m`), so an evil merge's paths are listed; undefined when git fails: the range is unknown, never empty. */
 export type RangeCommit = { sha: string; author: string; subject: string; trailers: string; paths: string[] }
 export function rangeCommits(cwd: string, from: string, to: string): RangeCommit[] | undefined {
   if (from.startsWith("-") || to.startsWith("-") || !isRepo(cwd)) return undefined
@@ -256,8 +213,7 @@ export function rangeCommits(cwd: string, from: string, to: string): RangeCommit
   return [...bySha.values()]
 }
 
-/** T197: whether `ancestor` is reachable from `descendant` (a commit is its
- *  own ancestor). undefined when git cannot tell. */
+/** Whether `ancestor` is reachable from `descendant` (a commit is its own ancestor); undefined when git cannot tell. */
 export function isAncestor(cwd: string, ancestor: string, descendant: string): boolean | undefined {
   if (ancestor.startsWith("-") || descendant.startsWith("-")) return undefined
   const r = git(cwd, ["merge-base", "--is-ancestor", "--end-of-options", ancestor, descendant])
@@ -265,8 +221,7 @@ export function isAncestor(cwd: string, ancestor: string, descendant: string): b
   return r.code === 1 ? false : undefined
 }
 
-/** T197: which of `shas` are NOT ancestors of `base` (one rev-list).
- *  undefined when git fails. */
+/** Which of `shas` are NOT ancestors of `base` (one rev-list); undefined when git fails. */
 export function notAncestors(cwd: string, shas: string[], base: string): Set<string> | undefined {
   if (!shas.length) return new Set()
   if (base.startsWith("-") || shas.some((s) => s.startsWith("-"))) return undefined
@@ -276,13 +231,8 @@ export function notAncestors(cwd: string, shas: string[], base: string): Set<str
   return new Set(shas.filter((s) => out.has(s)))
 }
 
-/** T197: every commit object in the repository now, packed or loose,
- *  reachable or not (a commit-tree result, a deleted branch's commits),
- *  streamed (cat-file --batch-all-objects --unordered; measured on this repo:
- *  ~90 ms for 5.3k objects, cheaper than rev-list --all --reflog plus
- *  fsck --unreachable). A commit absent from a turn's starting set was
- *  created during that turn. undefined, so nothing is credited, when git
- *  fails, times out, or the repository holds more than `cap` commits. */
+/** Every commit object in the repository, packed or loose, reachable or not, streamed via cat-file --batch-all-objects (cheaper than rev-list
+ *  plus fsck). A commit absent from a turn's starting set was created in it; undefined (nothing credited) on failure, timeout or over `cap`. */
 export function commitObjects(cwd: string, cap = 2_000_000, timeoutMs = 120_000): Promise<Set<string> | undefined> {
   return new Promise((resolve) => {
     const out = new Set<string>()
@@ -311,9 +261,7 @@ export function commitObjects(cwd: string, cap = 2_000_000, timeoutMs = 120_000)
   })
 }
 
-/** T197: the URL configured for `origin`, as written (url.insteadOf is not
- *  applied). The GitHub proof only takes owner/repo from it and fetches the
- *  https URL with its own built environment (src/server/github-proof.ts). */
+/** The URL configured for `origin`, as written (url.insteadOf not applied); the GitHub proof takes only owner/repo from it. */
 export function remoteUrl(cwd: string, remote = "origin"): string | undefined {
   if (remote.startsWith("-")) return undefined
   const r = git(cwd, ["config", "--get", `remote.${remote}.url`])

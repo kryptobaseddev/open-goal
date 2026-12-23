@@ -1,11 +1,4 @@
-// T025 — the /goal help surface: one pure builder producing an agent-forward
-// guide (commands with arguments, the worker/owner permission split, storage
-// layout, mid-run rules). Rendered by /goal help and pinned by a unit test so
-// it cannot drift from the engine's real semantics.
-//
-// T187: the storage section names the store THIS project resolved, passed in
-// by the caller from `resolveStoreRoots`. The legacy path is named only to keep
-// history distinct from the active store; neither path is derived here.
+// The /goal help surface: a pure builder pinned by a unit test so it cannot drift; it names the store the caller resolved, never deriving a path.
 
 export type HelpFacts = {
   version: string

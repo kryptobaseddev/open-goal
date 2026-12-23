@@ -1,22 +1,10 @@
-// T298 — the internal decider: routine goal decisions answered without the owner.
-//
-// Owner ruling 2026-12-22: the goal system never brings a mundane decision to a
-// human. A routine question goes to CLEO's own decision tooling instead, behind
-// ONE typed interface (`Decider`), so the flag path (T297) can consume it
-// without knowing which adapter answered:
-//
-//   1. System One through the cleo CLI (`cleo decide status`, then
-//      `cleo decide ask`): a bounded deadline, a bounded spend, and only a
+// The internal decider: routine goal decisions answered through CLEO's decision tooling behind one `Decider` interface:
+//   1. System One via the cleo CLI (`cleo decide status`, then `cleo decide ask`): bounded deadline and spend, and only a
 //      well-formed typed provider answer at or above the threshold is honoured.
-//   2. A non-author council panel: the panel runner is a port; its verdict is
-//      validated (ct-consensus-voter rules: rationale and evidence per vote,
-//      confidence in [0, 1], contested within 0.1) before it decides anything.
-//
-// Every honoured answer is recorded in the CLEO decision system
-// (`cleo memory decision-store`), and only a recorded decision is honoured; the
-// goal ledger entry names that decision id. CLI only: the engine never opens
-// .cleo, and this module holds no Bun or OpenCode import (the host supplies the
-// cleo runner and the panel).
+//   2. A non-author council panel (a port), its verdict validated first (ct-consensus-voter rules: rationale and evidence
+//      per vote, confidence in [0, 1], contested within 0.1).
+// Every honoured answer is recorded with `cleo memory decision-store` and only a recorded decision is honoured; the ledger
+// entry names its id. CLI only, never .cleo; no Bun or OpenCode (the host supplies the cleo runner and the panel).
 
 import { cleoRefusal, type CleoRun } from "./cleo-bridge"
 import { envelope } from "./cleo-rollup"

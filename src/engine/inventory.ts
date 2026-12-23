@@ -10,10 +10,7 @@ import { launchView, type LaunchRequest } from "./launches"
 
 const readableRun = (value?: RunState): value is RunState => !!value && typeof value.slug === "string" && typeof value.runId === "string" && typeof value.lock === "string" && typeof value.sessionID === "string" && typeof value.status === "string" && !!value.criteria && typeof value.criteria === "object" && !Array.isArray(value.criteria) && !!value.steps && typeof value.steps === "object"
 
-/** T173: memory is a cache of the run; run.json is the truth a reload must be
- * able to serve. An in-memory copy is stale when the disk generation (runId or
- * lock) differs, or when the disk wrote later within the same generation. A
- * terminal in-memory sibling never shadows a live disk run (the T072 rule). */
+/** Memory caches run.json: prefer disk when its generation differs or it wrote later, and never let a terminal memory sibling shadow a live disk run. */
 export function preferredRun(disk: RunState | undefined, memory: RunState | undefined): RunState | undefined {
   if (!disk) return memory
   if (!memory) return disk
@@ -26,13 +23,7 @@ export function preferredRun(disk: RunState | undefined, memory: RunState | unde
   return disk
 }
 
-/** T191: `goal_inventory`'s default budget. A cold recovery once got 1091
- * lines for 10+ goals (6 terminal) when it needed one; the default answer now
- * lists only live goals as compact identity rows with a one-line summary and
- * collapses terminal/archived goals into a count. Each row is capped at
- * INVENTORY_SUMMARY_MAX summary chars (~120 tokens with its identity fields),
- * and at most INVENTORY_LIVE_LIMIT rows are listed, so the default output stays
- * under ~3.5k tokens however many goals the project holds. */
+/** `goal_inventory`'s default row cap; with INVENTORY_SUMMARY_MAX it keeps the default answer (live goals, terminal counted) under ~3.5k tokens. */
 export const INVENTORY_LIVE_LIMIT = 25
 export const INVENTORY_SUMMARY_MAX = 200
 
@@ -53,11 +44,7 @@ export function inventoryRow(goal: GoalSummary): InventoryRow {
   }
 }
 
-/** T191: live-first inventory. Live = not archived and not terminal (drafts,
- * running/waiting/verifying, paused, blocked, needs_review, limited). Terminal
- * and archived goals are only counted unless `includeTerminal` asks for them.
- * Both lists show at most INVENTORY_LIVE_LIMIT rows from `offset`; what is
- * left is counted (moreLive/moreTerminal) and the hint names the next offset. */
+/** Live-first inventory: terminal and archived goals only counted unless `includeTerminal`; at most INVENTORY_LIVE_LIMIT rows from `offset`, the rest counted. */
 export function inventoryDigest(goals: readonly GoalSummary[], options: { includeTerminal?: boolean; offset?: number } = {}) {
   const offset = Math.max(0, Math.floor(options.offset ?? 0))
   const isDone = (g: GoalSummary) => !!g.archived || !!g.terminal
@@ -94,9 +81,7 @@ export function projectInventory(store: Store, live: Iterable<RunState> = [], op
       const run = readableRun(saved) ? saved : undefined
       if (existsSync(join(dir, "run.json")) && !run) issues.push("Run state is unreadable; status/progress/session cannot be inferred")
       let contract: Contract | undefined = read?.contract
-      // The locked generation, not an unaccepted disk edit, defines the
-      // started goal's title, oracle count, plan and relationship metadata.
-      // T279: a lock only the other contract provider reproduces is skew, not a differing disk contract.
+      // The locked generation defines the started goal's metadata; a lock only the other provider reproduces is skew, not a differing disk contract.
       if (run && !(read && checkLockSettled(read.text, run.lock).ok)) {
         contract = undefined
         for (const name of [`contract-${run.lock}.yaml`, "contract.yaml"]) {

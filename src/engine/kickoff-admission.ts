@@ -1,9 +1,4 @@
-// Kickoff triage and interview admission (T167, T168): the store-backed
-// adapter over the pure `kickoff-triage.ts` and `interview.ts`. Pattern A:
-// the host passes the project inventory as a callback (read fresh at every
-// call, exactly as before) plus the contract/run readers and the ledger write.
-// No Bun, no OpenCode. Moved out of app.ts unchanged (T222, slice 6 of
-// docs/research/app-split-plan.md).
+// Store-backed adapter over the pure kickoff-triage and interview modules; the inventory is read fresh at every call. No Bun, no OpenCode.
 import type { Contract } from "../contract/types"
 import type { GoalSummary } from "../rpc"
 import { INTERVIEW_TOPICS, decideInterviewMode, planInterview, type GoalAnswers, type InterviewMode, type InterviewTopic } from "./interview"
@@ -20,9 +15,7 @@ export type InterviewDeps = {
   ledger(slug: string, event: LedgerInput): void
 }
 
-/** T167: the same project inventory `goal_inventory` reports, reduced to the
- *  fields kickoff triage needs. Read fresh at every kickoff: a goal created
- *  since the last launch must be able to stop a duplicate. */
+/** Kickoff triage over the `goal_inventory` summaries, read fresh each kickoff so a goal created since the last launch can stop a duplicate. */
 export function kickoffTriage(summaries: GoalSummary[], slug: string, contract: Contract, options: { includeDrafts?: boolean } = {}): TriageAssessment {
   const goals: TriageGoal[] = summaries.map((g) => ({
     slug: g.slug,
@@ -46,10 +39,7 @@ export function kickoffTriage(summaries: GoalSummary[], slug: string, contract: 
   )
 }
 
-/** T168: the existing goal's answers, as the shared interview sees them.
- *  Only an explicitly stated field counts: a parser default is not an owner
- *  decision, so `verification`, `budget` and `autonomy` are read from the raw
- *  text while criteria/protect/non-goals/escalation come from the contract. */
+/** The existing goal's interview answers; only stated fields count, so `verification`, `budget` and `autonomy` come from the raw text, not parser defaults. */
 export function interviewAnswers(deps: InterviewDeps, slug: string): GoalAnswers | undefined {
   const row = deps.list().find((g) => !g.archived && g.slug === slug)
   if (!row) return undefined
@@ -80,11 +70,7 @@ export function interviewAnswers(deps: InterviewDeps, slug: string): GoalAnswers
   }
 }
 
-/** T168: ONE question/decision engine for new, continue and optimize. It is
- *  read-only: it decides the mode (T167 triage and/or the owner's explicit
- *  choice), resolves what an existing contract already answers, and returns
- *  only the open decisions plus the one supported next step. It never writes
- *  a contract — a live change still goes through goal_propose_amendment. */
+/** Read-only interview plan for new, continue and optimize: the mode, the open decisions and one next step; never writes a contract (amendments do). */
 export function interviewPlan(deps: InterviewDeps, args: {
   mode?: InterviewMode
   slug?: string

@@ -1,12 +1,5 @@
-// The goal store is a PROJECT setting, not an accident of which harness started
-// the run. This module is the ONE place a goal path is derived, so the engine,
-// the CLI, the tick and the write guard can agree on a single root.
-//
-// This build resolves `.cleo/goals` when nothing is configured (the canonical
-// default, ADR-001) and keeps `.opencode/goals` readable as the legacy path, so
-// a project mid-transition still sees its old runs. See
-// docs/research/agnostic-goal-store-seam.md for the seam and what is left.
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs"
+// The ONE place a goal path is derived, so engine, CLI, tick and write guard agree on a root: `.cleo/goals` by default, `.opencode/goals` still read as legacy.
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path"
 
 /** Bumped only when the on-disk shape changes: `<goals>/<slug>/goal.yaml` +
@@ -23,17 +16,10 @@ export const LEGACY_ARCHIVE_REL = ".opencode/goals-archive"
 export const CANONICAL_GOALS_REL = ".cleo/goals"
 export const CANONICAL_ARCHIVE_REL = ".cleo/goals-archive"
 
-/** The layout new runs target: the canonical `.cleo/goals` store. Kept separate
- *  from the resolved default on purpose, so a test can name the target layout
- *  without depending on which default this build resolves. */
-export const DEFAULT_TARGET_LAYOUT: StoreLayout = "cleo"
-/** The layout this build resolves when no override is configured. T150: the
- *  0.11.0 release shipped the override with the legacy default; this release
- *  flips the default to the canonical store (ADR-001). */
+/** The layout this build resolves when no override is configured: the canonical store (ADR-001). */
 export const DEFAULT_RESOLVED_LAYOUT: StoreLayout = "cleo"
 
-/** The project setting that selects a non-default store root (ADR-001). One
- *  JSON file, read by the engine, the CLI and the tick through this resolver. */
+/** The project setting that selects a non-default store root (ADR-001), read by the engine, the CLI and the tick through this resolver. */
 export const STORE_CONFIG_REL = ".cleo/goal-store.json"
 
 export type StoreConfig = { goalsDir?: string; archiveDir?: string }
@@ -84,10 +70,7 @@ const inside = (child: string, parent: string) => {
 /** True when a project-relative POSIX path is the directory itself or inside it. */
 export const insideRel = (rel: string, dirRel: string) => rel === dirRel || rel.startsWith(`${dirRel}/`)
 
-/** Normalize a configured, project-relative store directory. Rejects every
- *  shape that could escape the project, collide with source, or write inside
- *  the legacy store — an invalid root fails closed rather than resolving to
- *  something close (T152/T153). */
+/** Normalize a configured project-relative store dir; any shape that could escape the project, hit source or the legacy store fails closed. */
 function configuredRel(value: string): string {
   if (typeof value !== "string" || !value.trim()) throw new StoreRootError("the configured goal-store root is empty")
   const raw = value.trim()
@@ -155,10 +138,7 @@ export type StoreRoots = {
   readonly legacy: { readonly goals: string; readonly archive: string; readonly goalsRel: string; readonly archiveRel: string }
 }
 
-/** Every project-relative POSIX path that holds goal state for this project:
- *  the active store and its archive, plus the legacy pair. T182 keeps this as
- *  one set because progress fingerprints and evidence greps must exclude the
- *  same paths, whichever layout the project resolved. */
+/** Every project-relative POSIX path holding goal state (active, archive, legacy): one set, so fingerprints and evidence greps exclude the same paths. */
 export function goalStatePaths(roots: StoreRoots): string[] {
   return [...new Set([roots.goalsRel, roots.archiveRel, roots.legacy.goalsRel, roots.legacy.archiveRel])]
 }
@@ -191,8 +171,7 @@ export function resolveStoreRoots(root: string, options: StoreRootOptions = {}):
   }
   const base = { protocolVersion: STORE_PROTOCOL_VERSION, root: absoluteRoot, legacy } as const
 
-  // Explicit options win; otherwise the project's own `.cleo/goal-store.json`
-  // is the one override (ADR-001). A malformed file throws, never falls back.
+  // Explicit options win; otherwise `.cleo/goal-store.json` is the one override (ADR-001). A malformed file throws, never falls back.
   const fromFile = options.goalsDir === undefined && options.archiveDir === undefined ? readStoreConfig(absoluteRoot) : undefined
   const goalsOption = options.goalsDir ?? fromFile?.goalsDir
   const archiveOption = options.archiveDir ?? fromFile?.archiveDir
@@ -240,35 +219,3 @@ export function storePathKind(roots: StoreRoots, rel: string): "active" | "activ
   return undefined
 }
 
-const goalFolders = (dir: string): string[] => {
-  if (!existsSync(dir)) return []
-  return readdirSync(dir, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && existsSync(join(dir, d.name, "goal.yaml")))
-    .map((d) => d.name)
-}
-
-/** A read-only description another harness (or the CLI) can print: which root
- *  this project resolved, under which layout, and what currently lives there. */
-export type StoreDescriptor = {
-  protocolVersion: typeof STORE_PROTOCOL_VERSION
-  layout: StoreLayout
-  explicit: boolean
-  goals: string
-  archive: string
-  legacy: { goals: string; archive: string }
-  live: number
-  archived: number
-}
-
-export function describeStore(roots: StoreRoots): StoreDescriptor {
-  return {
-    protocolVersion: roots.protocolVersion,
-    layout: roots.layout,
-    explicit: roots.explicit,
-    goals: roots.goalsRel,
-    archive: roots.archiveRel,
-    legacy: { goals: roots.legacy.goalsRel, archive: roots.legacy.archiveRel },
-    live: goalFolders(roots.goals).length,
-    archived: goalFolders(roots.archive).length,
-  }
-}

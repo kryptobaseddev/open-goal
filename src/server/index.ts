@@ -4,12 +4,7 @@ import type { Plugin } from "@opencode/plugin"
 import { GoalApp } from "./app"
 import { OPENCODE_ADAPTER } from "../engine/harness"
 
-// S6/T173: setup can run more than once for a location. The replacement engine
-// is built to completion — recovery, then the whole tool/command/skill surface —
-// BEFORE the previous one is retired, so a hot-load whose recovery fails keeps
-// the working surface instead of leaving the location with none. Setups for the
-// same location are serialized so two concurrent loads cannot each stop the
-// other's engine or leave a second event loop attached.
+// Build the replacement engine fully before retiring the old one, so a failed hot-load keeps a working surface; setups per location are serialized.
 const instances = new Map<string, GoalApp>()
 const chains = new Map<string, Promise<unknown>>()
 

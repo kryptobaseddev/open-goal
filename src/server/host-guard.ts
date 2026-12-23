@@ -1,43 +1,27 @@
-// T197 (rounds 3 and 5, HIGH): the paths only the host may write. The host
-// store (run records with the pinned remote, the GitHub mirror and the proof's
-// empty HOME) feeds the GitHub proof a delegated or lineage act needs, so no
-// agent tool call may write it, or point a tool at it, by ANY spelling. Deny by
-// default: every argument of a shell command that is not on a small read-only
-// list counts as a target, and so does every redirection, every environment
-// assignment's value (GIT_DIR=, GIT_WORK_TREE=, any VAR=) and the call's
-// workdir. Every target is canonicalised (~, $HOME, $XDG_DATA_HOME expanded
-// from the host's own environment pinned at start; resolved against the cwd;
-// realpath of the target or of its nearest existing ancestor, so a symlink,
-// /var vs /private/var and ".." all collapse; case-folded per path component
-// where that directory ignores case). A write, move or remove whose target
-// is an ANCESTOR of the store is refused too (round 8: ln -s, mv or rm of a
-// parent reaches it); a cd, workdir or VAR= value only when it is in the store. A target that cannot be resolved statically
-// (command substitution, another variable, a glob, eval, an inline
-// interpreter write) is refused when the command's words name a guarded
+// The paths only the host may write. The host store (run records with the pinned remote, the
+// GitHub mirror, the proof's empty HOME) feeds the GitHub proof, so no agent tool call may write
+// it, or point a tool at it, by ANY spelling. Deny by default: every argument of a shell command
+// off a small read-only list is a target, as is every redirection, every env assignment's value
+// (GIT_DIR=, any VAR=) and the call's workdir. Each target is canonicalised (~, $HOME,
+// $XDG_DATA_HOME expanded from the host env pinned at start; resolved against the cwd; realpath of
+// it or its nearest existing ancestor, so symlinks, /var vs /private/var and ".." collapse;
+// case-folded per component where the directory ignores case). A write, move or remove of an
+// ANCESTOR of the store is refused too (ln -s, mv or rm of a parent reaches it); a cd, workdir or
+// VAR= value only when in the store. A target not resolvable statically (substitution, another
+// variable, a glob, eval, an inline interpreter write) is refused when the words name a guarded
 // spelling.
 //
-// Scope (owner decision, round 9; residual E, ADR-097 O1): this guard stops
-// ACCIDENTAL agent writes into the store. It is not a sandbox against a
-// deliberate same-user worker: piping text into a shell (echo ... | sh),
-// sh -ec, eval, xargs, env -C, an inline interpreter (node -e, python -c), a
-// here-string or substitution building the path, find -delete, git clean and
-// similar can still reach the store, and are accepted as that limit. The
-// GitHub proof re-fetches what it proves into the mirror, but the run
-// record's pinned remote and package prefix (<runId>.json) are trusted
-// inputs read from the store; this guard keeps accidental writes off them.
-// Also in that accepted deliberate class (round 11): a symlink created
-// earlier in the same command and then written through (the guard resolves
-// paths before the command runs), and cd -P .. out of a symlinked sibling
-// directory. A dangling symlink is followed (round 12), so it is not.
-// Also in that class (T291): a zsh or extglob alternation glob (open-(goal|x),
-// @(a|b)) is refused only at the top level of a command; one nested inside a
-// subshell, a quoted $( ) or a zsh -c string is not read, and main never read
-// any of them. Owner rule: guard against accidents, not adversaries.
-// Also in that class (T294 follow-up): a process substitution (<( ), >( ))
-// inside a double-quoted $( ) or a bash -c string is not read, and main allowed
-// those too. Process substitutions nested more than 16 deep, or needing more than
-// 256 (directory, body) checks in one call, are refused unread.
-// Required check for any HostGuard change (T308): bun scripts/guard-compare.ts (exits 1 on any lost refusal against origin/main).
+// Scope: this stops ACCIDENTAL agent writes; it is not a sandbox against a deliberate same-user
+// worker. Accepted limits: piping into a shell (echo ... | sh), sh -ec, eval, xargs, env -C, inline
+// interpreters (node -e, python -c), a here-string or substitution building the path, find -delete,
+// git clean and similar; a symlink created earlier in the same command and written through (paths
+// resolve before the command runs); cd -P .. out of a symlinked sibling; a zsh or extglob
+// alternation glob (open-(goal|x), @(a|b)) nested in a subshell, a quoted $( ) or a zsh -c string
+// (refused only at top level); a process substitution inside a double-quoted $( ) or bash -c string.
+// A dangling symlink is followed, so it is not a limit. Process substitutions nested over 16 deep,
+// or needing over 256 (directory, body) checks in one call, are refused unread. The run record's
+// pinned remote and package prefix (<runId>.json) are trusted inputs read from the store.
+// Required check for any HostGuard change: bun scripts/guard-compare.ts (exits 1 on any lost refusal against origin/main).
 import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { targetPaths } from "../engine/write-guard"
@@ -117,11 +101,6 @@ function globLinks(dir: string, parts: string[]): boolean {
 }
 
 const swapCase = (s: string) => s.replace(/[a-z]/gi, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase()))
-/** Whether the volume holding `dir` (which exists) ignores letter case. */
-export function caseInsensitive(dir: string): boolean {
-  const swapped = swapCase(dir)
-  return swapped !== dir && existsSync(swapped)
-}
 
 /** Expand ~, $HOME, $XDG_DATA_HOME (and ${...}) from the pinned env; undefined
  *  when anything else dynamic is left (another variable, a substitution, a glob). */
@@ -202,14 +181,11 @@ function commandName(words: string[]): string {
   return (w[0] ?? "").split("/").pop() ?? ""
 }
 
-/** T291: the static text before each zsh or extglob glob group in a command (open-(goal|x), @(a|b),
- *  +(…), !(…), *(…), ?(…), zsh's (a|b) as an argument), read from the raw command with quotes and
- *  escapes skipped when matching its parentheses. A group glued to a word counts; one standing
- *  alone counts when it holds a "|" and follows an argument, never a keyword. $( and =( are not
- *  groups, nor is an empty (). Only a word that may be written counts (round 3): an output
- *  redirection's target (round 4: an input one is read), or a word of a command that is not read-only (cat, ls, head and the like may read the
- *  store); a heredoc's body is text, never read. This only feeds a refusal: the command is still
- *  parsed as before. */
+/** The static text before each zsh or extglob glob group (open-(goal|x), @(a|b), +(…), !(…), *(…), ?(…), zsh's (a|b) as an argument),
+ *  matching parentheses with quotes and escapes skipped. A group glued to a word counts; one standing alone counts when it holds a "|"
+ *  and follows an argument, never a keyword. $( and =( are not groups, nor is an empty (). Only a writable word counts: an output
+ *  redirection's target (an input one is read) or a word of a command that is not read-only; a heredoc body is text.
+ *  Only feeds a refusal: the command is still parsed as before. */
 export function globGroups(command: string): string[] {
   const out: string[] = []
   let start = 0
@@ -292,10 +268,7 @@ export function globGroups(command: string): string[] {
   return out
 }
 
-/** T294: each <( … ) and >( … ) process substitution of a command (outermost only: a body may hold
- *  more), and the command with each replaced by the /dev/fd path the shell passes; undefined when it
- *  has none. Quotes, escapes and comments are skipped when matching parentheses; an unclosed one runs
- *  to the end. This only feeds a refusal: the command is still parsed as before. */
+/** Each outermost <( ) / >( ) process substitution, and the command with each replaced by its /dev/fd path; undefined when none. Only feeds a refusal. */
 export function processSubstitutions(command: string): { inner: string[]; outer: string } | undefined {
   const n = command.length
   // The end of the quote, escape or comment at i, or undefined when there is none.
@@ -375,10 +348,7 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
       if (expanded === undefined || (!isAbsolute(expanded) && !base)) return undefined
       return isAbsolute(expanded) ? expanded : `${base}/${expanded}`
     }
-    // A glob or bracket (round 6): its literal directory and the pattern below
-    // it decide. It is a target only when that directory can reach a guarded
-    // path (it is in the store, or the pattern can name the way down to it,
-    // T273); otherwise it is ordinary text, not a target.
+    // A glob is a target only when its literal directory can reach a guarded path (in the store, or the pattern can name the way down); otherwise plain text.
     const lit = word.slice(0, glob.index)
     const cut = lit.includes("/") ? lit.lastIndexOf("/") + 1 : 0
     const dir = cut ? lit.slice(0, cut) : "."
@@ -411,13 +381,11 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
     const args = w.slice(1)
     if (!name) return
     if (name === "cd" || name === "pushd" || name === "popd") {
-      // After "--" the next word is the directory, dash or not (round 12); a "--"
-      // after the directory (cd slink --) does not unset it (T260).
+      // After "--" the next word is the directory, dash or not; a "--" after the directory does not unset it.
       const end = args.indexOf("--")
       const first = args.findIndex((a) => a === "-" || !a.startsWith("-"))
       const dir = end >= 0 && (first < 0 || end < first) ? args[end + 1] : first >= 0 ? args[first] : undefined
-      // T262: "cd -" and "cd -- -" go to OLDPWD, which the guard cannot know:
-      // the directory is unknown (as for cd $VAR), never <cwd>/- or HOME.
+      // "cd -" goes to OLDPWD, which the guard cannot know: the directory is unknown, never <cwd>/- or HOME.
       if (dir === "-") {
         result.unresolved.push(`${name} -`)
         base = undefined
@@ -524,8 +492,7 @@ export class HostGuard {
   private root(path: string, file: boolean, what: string): Root {
     const dir = realOrParent(path)
     const parts = dir.split("/").filter(Boolean)
-    // A part that is not there (the lineage file before its first write) folds
-    // as the nearest existing directory above it does, T273.
+    // A missing part (the lineage file before its first write) folds as its nearest existing directory does.
     let missing: boolean | undefined
     const folds = parts.map((name, i) => {
       if (missing !== undefined) return missing
@@ -550,19 +517,11 @@ export class HostGuard {
     }
     return p.length >= root.parts.length ? "in" : "above"
   }
-  /** The guarded path a glob reaches: `real` is its literal directory and
-   *  `pattern` the rest. A directory inside the store reaches it. A directory
-   *  above a guarded path reaches it when each part of the pattern can name
-   *  the next part on the way down to it, matched by name (T273), so
-   *  goal-lineage.json.corrupt-* beside the lineage file is not the file, and
-   *  a pattern deeper than a file names nothing in it. What the match cannot
-   *  read for sure fails closed. */
+  /** The guarded path a glob (literal dir `real`, rest `pattern`) reaches, matched part by part by name; what the match cannot read for sure fails closed. */
   private reach(real: string, pattern = ""): string | undefined {
     const depth = real.split("/").filter(Boolean).length
     const parts = pattern.split("/").filter(Boolean)
-    // Fail closed, as before T273 (round 2 review): a pattern the name match cannot read for sure
-    // (a character class, a brace, which may hold a slash, a "." or ".." part, "**"), or one that
-    // can match a symlink, reaches every guarded path its directory is above.
+    // Fail closed: a pattern the name match cannot read for sure (class, brace, "."/"..", "**", or one that can match a symlink) reaches every guarded path below its directory.
     let opaque: boolean | undefined
     const unsure = () => (opaque ??= /[[\]{}]/.test(pattern) || parts.some((p) => p === "." || p === ".." || p === "**") || globLinks(real, parts))
     for (const root of this.roots) {
@@ -615,10 +574,7 @@ export class HostGuard {
       // spelling like open''-goal still counts.
       if (found.unresolved.length && this.sensitive.test((shellWords(command) ?? [command]).join(" ")))
         return `${refuse(this.roots[0]!)} This command writes a target the host cannot resolve before it runs (${found.unresolved.slice(0, 2).join(", ").slice(0, 120)}); write it with a plain path.`
-      // T291: a separate pass that only refuses. A zsh or extglob group (open-(goal|x), @(a|b))
-      // is read above as a subshell, so its word is judged here: its static directory, resolved
-      // against the workdir and every directory the command points at, may not be in or above a
-      // guarded path. A directory that cannot be read statically fails closed on a guarded spelling.
+      // Refuse-only pass: a zsh or extglob group parses as a subshell, so its static directory is judged here; an unreadable one fails closed on a guarded spelling.
       const trustEnv = !/(?:^|[\s;&|(])(?:export\s+)?(?:HOME|XDG_DATA_HOME)=/.test(command)
       for (const prefix of globGroups(command)) {
         const words = shellWords(prefix)
@@ -631,13 +587,7 @@ export class HostGuard {
         if (root) return `${refuse(root)} (${glob})`
         if (expanded === undefined && this.sensitive.test((shellWords(command) ?? [command]).join(" "))) return `${refuse(this.roots[0]!)} (${glob})`
       }
-      // T294: a separate pass that only refuses. Each process substitution's command is checked on
-      // its own, from the workdir and every directory the command points at, and so is the command
-      // around it with the /dev/fd path in its place. Neither changes the outer parse or its cwd.
-      // Each (directory, body) pair is judged once per call. Nesting deeper than
-      // MAX_SUBSTITUTION_DEPTH, or more than MAX_SUBSTITUTION_CHECKS checks in one call, is refused
-      // unread (fail closed). Distinct directories (a relative cd at each level) can still double the
-      // pairs per level, so the check budget, not the de-duplication, is what bounds the work.
+      // Refuse-only pass: each process substitution and its /dev/fd-replaced outer command are checked; the check budget, not de-duplication, bounds the work (fail closed past it).
       const subs = processSubstitutions(command)
       if (subs) {
         if (nest.depth >= MAX_SUBSTITUTION_DEPTH) return `${refuse(this.roots[0]!)} (process substitutions nested too deeply to read, over ${MAX_SUBSTITUTION_DEPTH} levels; unnest them)`

@@ -1,22 +1,8 @@
-// T194 — which goal an owner command acts on when no run is bound to the
-// session.
-//
-// Before this the only inference was the project's unique live goal (T049), so
-// a session facing nine live goals — one of them waiting on the owner for a
-// month — was told "Several live goals … Name one". The command it was told to
-// run did not even work: "/goal approve <slug> <C#>" is parsed as
-// "<C#> <slug>", and "/goal rebase <slug>" handed the slug to the handler as
-// the commit ref.
-//
-// Order, pinned by test/unit/owner-target.test.ts:
-//   1. the run bound to the session (stateFor, before this is called);
-//   2. the slug the owner names, removed from the argument it leaves behind;
-//   3. the unique goal this session has a recorded stake in that needs the
-//      owner;
-//   4. the project's unique live goal (T049, unchanged);
-//   5. otherwise a refusal naming only this session's candidates — or, for a
-//      session with no stake, the goals waiting on the owner. Nothing acts on
-//      a goal nobody named.
+// Which goal an owner command acts on, in order (pinned by test/unit/owner-target.test.ts):
+//   1. the run bound to the session; 2. the slug the owner names, removed from the remaining argument;
+//   3. the unique goal this session has a stake in that needs the owner; 4. the project's unique live goal;
+//   5. else a refusal naming only this session's candidates (or, with no stake, the goals waiting on the owner).
+// Nothing acts on a goal nobody named.
 import { ownerCan, type RunState } from "./state"
 
 /** Every owner action that reaches the resolver. `attach`, `start`,

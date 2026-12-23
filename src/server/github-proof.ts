@@ -1,21 +1,15 @@
-// T197/T216 (owner decisions): the GitHub proof a delegated or lineage bless
-// or rebase needs. It reads NOTHING from the worktree's object store: the
-// pinned repository's default branch (and each reviewed PR's head) is fetched
-// fresh into a host-owned bare mirror, and every set of protected paths is
-// computed there (--no-replace-objects). The act's target must carry exactly
-// the protected set (all of it, not only the touched paths) that a merged PR
-// left on the default branch at its GitHub merge commit, and every
-// first-parent step back to the baseline's protected set must belong to a PR
-// whose every closed criterion has a met cleo review verdict, on the PR head
-// GitHub reports, from a reviewer outside the goal's lineage. Every proof
-// process runs with an environment the host builds, never the inherited one:
-// no GIT_*, no system or global git config, HOME and XDG_CONFIG_HOME in an
-// empty host-owned dir, only https, no fsmonitor, hooks or replace objects;
-// gh gets the host's own config dir and an explicit repository; git, gh and
-// cleo are resolved once at host start (root-owned directories first, then
-// absolute PATH entries, or the host's own OPEN_GOAL_PROOF_PATH) and pinned
-// by realpath and sha256, re-verified before every proof process. Every failure (gh, network, git, cleo) is unknown,
-// and unknown is never a proof.
+// The GitHub proof a delegated or lineage bless or rebase needs. It reads NOTHING from the
+// worktree's object store: the pinned repository's default branch (and each reviewed PR's head)
+// is fetched fresh into a host-owned bare mirror, and every protected-path set is computed there
+// (--no-replace-objects). The target must carry exactly the protected set (all of it) a merged PR
+// left on the default branch at its merge commit, and every first-parent step back to the
+// baseline's protected set must belong to a PR whose every closed criterion has a met cleo review
+// verdict, on the PR head GitHub reports, from a reviewer outside the goal's lineage.
+// Every proof process runs in an environment the host builds, never the inherited one: no GIT_*,
+// no system or global git config, HOME and XDG_CONFIG_HOME in an empty host-owned dir, only https,
+// no fsmonitor, hooks or replace objects; gh gets the host's own config dir and an explicit repo.
+// git, gh and cleo are resolved once at host start and pinned by realpath and sha256, re-verified
+// before every proof process. Every failure (gh, network, git, cleo) is unknown, never a proof.
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"

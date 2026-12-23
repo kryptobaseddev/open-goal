@@ -1,21 +1,10 @@
-// v0.5.0 — the goal→CLEO evidence bridge.
-//
-// Turns a goal's PROVEN work into genuine per-gate CLEO evidence and completes
-// the linked tasks, THROUGH THE `cleo` CLI ONLY — the engine never opens `.cleo`
-// or reads its database.
-//
-// Honesty rules (adopted from the CLEO maintainer, mbx 01M530W19PFBY97GZ8QRYC7FVJ):
-//  1. An AC is attached to a gate ONLY when the evidence on that gate actually
-//     demonstrates that AC. ACs are NEVER spread across gates by position — a
-//     positional mapping fabricates linkage.
+// The goal→CLEO evidence bridge: turns PROVEN work into per-gate CLEO evidence and completes linked tasks through the
+// `cleo` CLI only; the engine never opens .cleo or its database. Honesty rules:
+//  1. An AC rides a gate ONLY when that gate's evidence demonstrates it; never spread by position (that fabricates linkage).
 //  2. Several ACs may sit on one gate; a single AC may be proven by the goal.
-//  3. An AC that no evidence proves stays OPEN and is reported as the exact
-//     blocker. The task is then not completed.
-//  4. Every refusal from CLEO is reported verbatim. A closure is never faked.
-//
-// The module is pure where it can be (planning, parsing, report conversion) so
-// it is unit/host testable with injected `git` and `cleo` runners and no real
-// CLI, and it is the same code the real `/goal cleo sync` path executes.
+//  3. An AC no evidence proves stays OPEN and is reported as the exact blocker; the task is then not completed.
+//  4. Every CLEO refusal is reported verbatim. A closure is never faked.
+// Pure where it can be, testable with injected git and cleo runners; the same code `/goal cleo sync` runs.
 
 import { createHash } from "node:crypto"
 import { gateForCheck, type CleoGate } from "../contract/types"
@@ -30,11 +19,7 @@ export type CleoStep = { argv: string[]; gate?: CleoGate; acs: string[] }
 export type EvidencePlan = {
   task: string
   steps: CleoStep[]
-  /**
-   * T171 — gates whose evidence CLEO already holds, with every AC this plan
-   * would cite already mapped. They are NOT rewritten: one write per
-   * (task, gate), so a second sync cannot duplicate evidence.
-   */
+  /** Gates CLEO already holds with every cited AC mapped; never rewritten (one write per task and gate), so a resync cannot duplicate evidence. */
   reused: CleoGate[]
   /** ACs no evidence proves — left open and reported, never positionally bound. */
   openAcs: string[]
@@ -131,11 +116,7 @@ export function planEvidence(input: {
   /** True when the task's typed REQ gate has no cached pass yet. */
   runTyped?: boolean
   acsByGate?: Partial<Record<CleoGate, string[]>>
-  /**
-   * T171 — gates CLEO already reports as passed, and the AC aliases it already
-   * reports as mapped (from `cleo done --plan`). A gate whose every planned AC
-   * is already mapped is REUSED, never written again.
-   */
+  /** Gates CLEO reports passed and the AC aliases it reports mapped (`cleo done --plan`); a fully mapped gate is reused, never rewritten. */
   provenGates?: CleoGate[]
   mappedAcs?: string[]
   changeSet?: ChangeSet
@@ -172,9 +153,7 @@ export function planEvidence(input: {
   for (const gate of CLEO_GATES) {
     const acs = input.acsByGate?.[gate] ?? []
     if (!acs.length) continue
-    // T171 — one evidence write per (task, gate). When CLEO already holds the
-    // gate's proof and every AC it would cite is already mapped, reusing is the
-    // honest action: a second identical write duplicates the same evidence.
+    // One evidence write per (task, gate): reuse a gate CLEO already proves with every AC mapped instead of duplicating it.
     if (alreadyProven.has(gate) && acs.every((ac) => alreadyMapped.has(ac))) {
       reused.push(gate)
       continue
@@ -193,9 +172,7 @@ export function planEvidence(input: {
 export async function executePlan(plan: EvidencePlan, runCleo: CleoRun): Promise<TaskOutcome> {
   const steps: StepResult[] = []
   if (plan.blocker) return { task: plan.task, completed: false, steps, reused: plan.reused, openAcs: plan.openAcs, blocker: plan.blocker }
-  // T171 — no closure without evidence. A task with nothing to record (no gate
-  // write, no typed-gate run, no gate CLEO already proves) is refused rather
-  // than closed on the strength of a `cleo complete` alone.
+  // No closure without evidence: a task with nothing to record is refused, never closed on `cleo complete` alone.
   if (!plan.steps.length && !plan.reused.length)
     return {
       task: plan.task,
@@ -260,8 +237,7 @@ export function suggestLinkedTasks(subjects: string[]): string[] {
 
 /**
  * Map a contract's per-criterion `proves: ["T123#AC2"]` bindings to the gate whose
- * evidence demonstrates each AC. The gate follows the criterion's OWN check, not
- * its position (agreed with the CLEO maintainer, mbx 01M532QTTHFWRWT62HEMK278M8):
+ * evidence demonstrates each AC. The gate follows the criterion's OWN check, not its position:
  *
  *  - `command` running tests           → `testsPassed`
  *  - `command` running typecheck/lint  → `qaPassed` (CLEO records it through its own
@@ -286,8 +262,7 @@ export function acsByGateFromProves(
     for (const ref of criterion.proves ?? []) {
       const [refTask, ac] = ref.split("#")
       if (refTask !== task || !ac) continue
-      // T171 — a criterion and a plan step may both cite the same AC; one
-      // `satisfies:` atom is enough. Never emit the same AC twice.
+      // A criterion and a plan step may cite the same AC; emit one `satisfies:` atom, never the same AC twice.
       const seenForGate = seen[gate] ?? new Set<string>()
       seen[gate] = seenForGate
       if (seenForGate.has(ac)) continue
@@ -338,8 +313,7 @@ export async function runBridge(input: BridgeInputs): Promise<TaskOutcome[]> {
       const mapping: Array<{ alias: string; mapped: boolean }> = parsed?.data?.acMapping ?? []
       acs = mapping.filter((a) => !a.mapped).map((a) => a.alias)
       mappedAcs = mapping.filter((a) => a.mapped).map((a) => a.alias)
-      // T171 — CLEO's own gate state, read from the read-only plan. A gate it
-      // already proves is never rewritten (one evidence write per task+gate).
+      // CLEO's own gate state, from the read-only plan: a gate it already proves is never rewritten.
       const gates: Array<{ gate: CleoGate; passed: boolean }> = parsed?.data?.gates ?? []
       provenGates = gates.filter((g) => g.passed).map((g) => g.gate)
       const typed: Array<{ alias: string; status?: string }> = parsed?.data?.typedGates ?? []

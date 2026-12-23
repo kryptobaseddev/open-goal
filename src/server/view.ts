@@ -1,6 +1,4 @@
-// The server→TUI view (`GoalView`) and the `/goal status`, `/goal list` and
-// Timeline text, built from run state. Pure: no host effect, no Bun. Moved out of
-// app.ts unchanged (T217, slice 1 of docs/research/app-split-plan.md).
+// The server→TUI view (`GoalView`) and the `/goal status`, `/goal list` and Timeline text, built from run state. Pure: no host effect, no Bun.
 import type { Contract } from "../contract/types"
 import type { GoalSummary, GoalTarget, GoalView } from "../rpc"
 import { budgetUse, decidedNote, type RunState } from "../engine/state"
@@ -56,8 +54,7 @@ export function buildGoalView({ state, contract, timeline, awaitingUser, store }
     ...(state.wait ? { wait: state.wait } : {}),
     ...(state.activity ? { activity: state.activity } : {}),
     awaitingUser,
-    // T052: derived from the persisted status — the sidebar keeps showing it
-    // until the owner resolves the decision, never a transient toast.
+    // Derived from the persisted status, so the sidebar shows it until the owner resolves the decision, never a transient toast.
     ...(state.status === "needs_review"
       ? { actionRequired: `sign-off needed: ${state.reason?.replace("owner sign-off needed: ", "") ?? "criteria await your decision"} (/goal approve <C#>)` }
       : state.status === "blocked"
@@ -70,8 +67,7 @@ export function buildGoalView({ state, contract, timeline, awaitingUser, store }
     amendments: state.amendments.filter((a) => a.status === "proposed").length,
     flags: state.flags.length,
     updatedAt: state.updatedAt,
-    // T187: the resolved store travels with the view, so every TUI surface
-    // names the real folder instead of a layout guess.
+    // The resolved store travels with the view, so every TUI surface names the real folder instead of a layout guess.
     store: { goalsRel: store.roots.goalsRel, archiveRel: store.roots.archiveRel },
   }
 }

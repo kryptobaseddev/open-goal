@@ -1,10 +1,4 @@
-// The worker tools' bodies (goal_progress, goal_claim, goal_block, goal_flag,
-// goal_wait): what each records on the run once its guard has passed. Pattern
-// B in function form: the host port carries contractOf, persist, notice and the
-// blocker-repeat limit. Every `tool("name", …)` registration, its schema, the
-// `modelCan` guard and the readiness check stay in src/server/app.ts, which
-// calls these inside its serial queue. No Bun, no OpenCode. Moved out of
-// app.ts unchanged (T224, slice 8 of docs/research/app-split-plan.md).
+// Worker tool bodies (goal_progress/claim/block/flag/wait) run after their guard; registration, schemas and guards stay in app.ts. No Bun, no OpenCode.
 import type { Contract } from "../contract/types"
 import { M, type EngineMessage } from "../server/messages"
 import { setStatus, type RunState } from "./state"
@@ -34,8 +28,7 @@ export function recordProgress(host: WorkerToolHost, state: RunState, args: any)
   }
   state.progress = { note: String(args.note).slice(0, 400), ...(args.next ? { next: String(args.next).slice(0, 400) } : {}), at: Date.now(), turn: state.turn }
   state.turnFacts.goalCalls += 1
-  // T108: a recorded progress note is host-visible work, so it counts
-  // as progress for the stall detector.
+  // A recorded progress note is host-visible work, so it counts as progress for the stall detector.
   state.turnFacts.progressRecorded = true
   host.persist(state, { announce: [{ type: "progress", turn: state.turn, step: args.step, done: !!args.step_done, note: state.progress.note, next: state.progress.next }] })
   return { ok: true, recorded: true, status: state.status, slug: state.slug, runId: state.runId, message: "Recorded. Plan progress does not approve completion criteria." }

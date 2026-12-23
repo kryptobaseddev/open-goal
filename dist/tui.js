@@ -111,6 +111,9 @@ var TERMINAL = ["complete", "failed", "aborted", "superseded"];
 var isTerminal = (s) => TERMINAL.includes(s);
 var decidedNote = (c) => c?.status === "pass" && c?.by === "decider" ? c.detail?.trim() || "decided internally" : undefined;
 
+// src/util/tokens.ts
+var fmtTokens = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
+
 // src/tui/format.ts
 var STATUS = {
   running: { icon: "\u25B6", label: "running", tone: "success" },
@@ -141,7 +144,6 @@ function fmtDuration(ms) {
   const h = Math.floor(m / 60);
   return `${h}h${m % 60 ? ` ${String(m % 60).padStart(2, "0")}m` : ""}`;
 }
-var fmtTokens = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
 var elapsed = (view, now) => view.activeMs + (view.activeSince !== null ? Math.max(0, now - view.activeSince) : 0);
 function bar(done, total, width = 10) {
   if (total <= 0)

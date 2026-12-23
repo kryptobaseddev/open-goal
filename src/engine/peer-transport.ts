@@ -1,9 +1,4 @@
-// v0.8.0 — the AgentMBX transport behind the pure announcement policy.
-//
-// One process boundary, one place that can fail. Every failure is returned as
-// "no id"/"no replies" and journalled by the caller; it is never invented. The
-// channel is only constructed when an identity is configured, so a project with
-// no mailbox does not shell out to a command whose side effects nobody asked for.
+// The AgentMBX transport: every failure is "no id"/"no replies", never invented; built only when an identity is configured, so no unasked side effects.
 
 import type { PeerChannel, PeerReply } from "./peer-announce"
 
@@ -42,8 +37,7 @@ export function createPeerChannel(options: PeerTransportOptions): PeerChannel {
   const timeoutMs = options.timeoutMs ?? 10_000
   const run = async (args: string[]): Promise<{ stdout: string; exit: number }> =>
     new Promise((resolve) => {
-      // T243: a spawn that throws (e.g. ENOENT for a missing binary) is the same
-      // failure as a non-zero exit, so the header's no id / no replies holds.
+      // A spawn that throws (e.g. ENOENT) is the same failure as a non-zero exit.
       let child: ReturnType<PeerSpawn>
       try { child = options.spawn([options.bin, ...args]) } catch {
         resolve({ stdout: "", exit: 1 })
@@ -71,8 +65,7 @@ export function createPeerChannel(options: PeerTransportOptions): PeerChannel {
       return id ? { id } : undefined
     },
     async send(input) {
-      // T169: one bounded brief to the worker the contract names. The subject is
-      // capped like every other outbound line; the body is the dispatch brief.
+      // One bounded brief to the worker the contract names; the subject is capped like every outbound line.
       const result = await run([
         "send", "--as", options.identity, "--to", input.to,
         "--subject", input.subject.slice(0, 200), "--kind", input.kind ?? "request",

@@ -1,16 +1,4 @@
-// T169 — declared workstreams: one goal, several CLEO tasks, named workers.
-//
-// A contract may declare `workstreams`: each is one CLEO task under this goal's
-// saga, an explicit worker address, and the return the host will believe. The
-// pure rules live here so the dispatch brief, the acceptance bar and the
-// aggregate status are one testable model; the transport (AgentMBX), the ledger
-// and the persisted run state stay in the host.
-//
-// Two rules carry the safety:
-//   - the worker address is explicit in the contract, so the owner's consent to
-//     send outward is written down, never inferred;
-//   - a return is accepted only with machine-checkable evidence atoms the task
-//     declared, so prose alone can never mark a workstream proven.
+// Pure workstream rules (one goal, several CLEO tasks, named workers): the worker address is explicit consent, and only declared evidence atoms prove a return.
 
 import { CLEO_GATES, type CleoGate, type Contract, type Workstream } from "../contract/types"
 

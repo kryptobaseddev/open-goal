@@ -1,20 +1,13 @@
-// T297 — the flag path's internal decision. Owner ruling 2026-12-22: a goal
-// brings something to the human only when it vastly changes the core
-// direction. A flag whose cause lies OUTSIDE the criterion's statement (a check
-// that compares against a version that moved on) is routine, and the engine
-// decides it inside the system instead of stopping for the owner.
-//
-// This module is the pure part: which flags are decidable, the three yes/no
-// questions and their order, the state text the decider judges (built from
-// what the HOST recorded, with the worker's word labelled as its claim), the
-// outcome mapping and the ledger events. src/server/app.ts wires it: it
-// supplies the decider (T298), applies an outcome to the run and owns every
+// Pure internal decision for a flag whose cause lies outside its criterion's statement (e.g. a check comparing against a
+// version that moved on): routine, no direction change. Here: which flags are decidable, the three ordered yes/no
+// questions, the state text the decider judges (from what the HOST recorded, the worker's word labelled as its claim),
+// the outcome mapping and ledger events. src/server/app.ts supplies the decider, applies the outcome and owns every
 // write. No Bun, no OpenCode; node:fs only reads the run's own host receipts.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 import type { Autonomy, Contract, Criterion } from "../contract/types"
 import type { Decider, DeciderName, DeciderOutcome, DeciderRequest, UndecidedReason } from "./decider"
-import type { RunState } from "./state"
+import type { CriterionState, RunState } from "./state"
 import type { LedgerInput } from "./store"
 
 /** The questions, asked in this order; the first "no" or undecided answer ends the decision. */
@@ -153,8 +146,21 @@ export type FlagStateInput = {
   receipts?: HostReceipt[]
 }
 
-const oneLine = (text: string) => text.replace(/\s+/g, " ").trim()
-const when = (at: number | undefined) => (at === undefined ? "" : ` at ${new Date(at).toISOString()}`)
+/** Free text on one line. */
+export const oneLine = (text: string) => text.replace(/\s+/g, " ").trim()
+/** " at <ISO time>", or nothing when the time is unknown. */
+export const when = (at: number | undefined) => (at === undefined ? "" : ` at ${new Date(at).toISOString()}`)
+/** The host's record of one criterion, as the decider reads it. */
+export const recordLine = (r: Pick<CriterionState, "status" | "rejections"> & Partial<Pick<CriterionState, "by" | "at" | "detail">>) =>
+  `${r.status}${r.by ? ` by ${r.by}` : ""}${when(r.at)}${r.detail ? `; ${oneLine(r.detail)}` : ""}; rejected ${r.rejections} time(s).`
+/** What a fallback names of an outcome that was not a yes. */
+export const notDecided = (outcome: DeciderOutcome) => ({
+  decider: outcome.decider,
+  answer: outcome.decided ? ("no" as const) : ("undecided" as const),
+  reason: outcome.decided ? ("answered-no" as const) : outcome.reason,
+  detail: outcome.decided ? outcome.rationale : outcome.detail,
+  ...(outcome.decided ? { decisionId: outcome.decisionId } : {}),
+})
 
 /**
  * The state the decider judges, built by the engine from what the host
@@ -172,9 +178,7 @@ export function flagStateText(input: FlagStateInput): string {
     `Outcome the owner wants: ${contract.outcome}`,
     `Criterion ${criterion.id} (${criterion.essential ? "essential" : "optional"}): ${criterion.statement}`,
     `Check: ${JSON.stringify(criterion.check)}`,
-    `Host's record for ${criterion.id}: ${recorded.status}${recorded.by ? ` by ${recorded.by}` : ""}${when(recorded.at)}${
-      recorded.detail ? `; ${oneLine(recorded.detail)}` : ""
-    }; rejected ${recorded.rejections} time(s).`,
+    `Host's record for ${criterion.id}: ${recordLine(recorded)}`,
     `Host's last verdict lines for ${criterion.id}${verdict ? ` (turn ${verdict.turn})` : ""}:`,
     ...(lines.length ? lines.map((l) => `  ${l}`) : ["  (none recorded)"]),
     `Host receipts under evidence/${state.runId}/ (written by the host; at most ${RECEIPT_FILES} files, each cut at ${RECEIPT_BYTES} bytes):`,
@@ -233,11 +237,7 @@ export async function decideFlag(decider: Decider, criterion: string, request: (
     criterion,
     stage,
     answers: { ...answers },
-    decider: outcome.decider,
-    answer: outcome.decided ? "no" : "undecided",
-    reason: outcome.decided ? "answered-no" : outcome.reason,
-    detail: outcome.decided ? outcome.rationale : outcome.detail,
-    ...(outcome.decided ? { decisionId: outcome.decisionId } : {}),
+    ...notDecided(outcome),
   })
   const decided = (kind: "passed" | "retired", outcome: Aye): FlagDecision => ({
     kind,
@@ -260,13 +260,8 @@ export async function decideFlag(decider: Decider, criterion: string, request: (
 }
 
 /**
- * T297 (AC2): what the engine may apply of the decider's outcome under this
- * contract. The engine decides at most what `autonomy.decide` lists
- * (src/contract/types.ts), so a retirement — the run ended — needs `retire`
- * there. Without it the moot finding goes to the owner exactly as any fallback
- * does, and the fallback line says why it was not applied. Every other outcome
- * passes through: a flag needs `flag`, which `decidableFlag` already asked.
- * Pure; applied by the caller before any outcome touches the run.
+ * Gates the decider's outcome by `autonomy.decide`: a retirement needs `retire`, else the moot finding goes to the owner like any
+ * fallback, with the reason. Other outcomes pass through (a flag needs `flag`, already asked by `decidableFlag`). Pure, applied first.
  */
 export function gateFlagDecision(decision: FlagDecision, autonomy: Pick<Autonomy, "decide">): FlagDecision {
   if (decision.kind !== "retired" || autonomy.decide?.includes("retire")) return decision
@@ -307,8 +302,8 @@ export type FlagEventFacts = {
   excludeIncomplete?: string
 }
 
-/** The excluded sessions of a decision, when the caller named them. */
-const excluded = (facts: FlagEventFacts): { excluded?: string[]; excludeIncomplete?: string } => ({
+/** The sessions barred from deciding, when the caller named them, and whether that list is whole. */
+export const excluded = (facts: Pick<FlagEventFacts, "exclude" | "excludeIncomplete">): { excluded?: string[]; excludeIncomplete?: string } => ({
   ...(facts.exclude ? { excluded: facts.exclude } : {}),
   ...(facts.excludeIncomplete ? { excludeIncomplete: facts.excludeIncomplete } : {}),
 })

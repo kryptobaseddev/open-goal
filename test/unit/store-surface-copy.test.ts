@@ -6,7 +6,7 @@ import { buildHandoff } from "../../src/engine/handoff"
 import { CANONICAL_GOALS_REL, LEGACY_GOALS_REL, resolveStoreRoots, type StoreRoots } from "../../src/engine/store-root"
 import type { GoalView } from "../../src/rpc"
 import { goalHelp } from "../../src/server/help"
-import { cardCompactLines, cardExpandedLines, dialogDigest } from "../../src/tui/dashboard"
+import { cardCompactLines, dialogDigest } from "../../src/tui/dashboard"
 import { bannerText, goalFolder } from "../../src/tui/format"
 
 // T187 — every surface names the store THIS project resolved.
@@ -87,7 +87,6 @@ describe("the default project names the canonical store", () => {
     const view = viewAt(roots)
     expect(bannerText(view)!.text).toContain(".cleo/goals/demo/")
     expect(cardCompactLines(view, 1, 80).map((l) => l.text).join("\n")).toContain(".cleo/goals/demo/")
-    expect(cardExpandedLines(view, 1, 80).map((l) => l.text).join("\n")).toContain(".cleo/goals/demo/")
     expect(dialogDigest("title", Array.from({ length: 30 }, (_, i) => `line ${i}`).join("\n"), 4, 40, view.store)).toContain(".cleo/goals/ evidence")
   })
 

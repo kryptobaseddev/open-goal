@@ -1,13 +1,7 @@
-// Declared workstreams, peer polling, continue-work and the launch handoff
-// (T169, v0.8.0 C4/C5, D1, D5): what the loop does around a goal's admission
-// and after it completes. Pattern B: one class, because the members call each
-// other in both directions (continueWork → announceAvailability →
-// schedulePeerPoll → consumeWorkstreamReplies). The host port carries the
-// store, the serial queue, persist/notice/transcript, the engine's timer map
-// (the SAME object the loop and stop() clear), the cleo runner and the two
-// Bun process spawns, which stay in src/server/. The process.env reads stay
-// here and are read at call time. No Bun, no OpenCode. Moved out of app.ts
-// unchanged (T223, slice 7 of docs/research/app-split-plan.md).
+// Workstreams, peer polling, continue-work and the launch handoff as one class (members call each other both ways:
+// continueWork → announceAvailability → schedulePeerPoll → consumeWorkstreamReplies). The host port's timer map is the
+// SAME object the loop and stop() clear; the Bun process spawns stay in src/server/; process.env is read at call time.
+// No Bun, no OpenCode.
 import { existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { dirname, join, relative, sep } from "node:path"
 import { parseContract } from "../contract/provider"
@@ -83,12 +77,7 @@ export class WorkstreamsFlow {
     return Number.isFinite(value) && value > 0 ? value : 30_000
   }
 
-  /**
-   * D5: is another goal already live in this project? The completion must not ask
-   * the owner to start what is already running. Reads the same inventory
-   * goal_inventory reports (disk + this process's live runs), so a successor
-   * started in another session counts.
-   */
+  /** Is another goal live in this project (goal_inventory's view, so another session's successor counts)? Completion never offers to start it. */
   liveSuccessor(state: RunState): GoalSummary | undefined {
     const active = new Set(["running", "waiting", "verifying"])
     return this.host.list()
@@ -222,15 +211,7 @@ export class WorkstreamsFlow {
     return consumed
   }
 
-  /**
-   * v0.8.0 C4/C5: after a goal completes the loop looks for the next work
-   * before it stops. Sources, in order: a ready CLEO item in this project, then
-   * peer replies to an availability announcement. The decision is the pure
-   * `nextWork`; this method only gathers the facts and applies the action.
-   *
-   * Returns true only when a NEW goal was actually started — that is the case
-   * where the completion must not create an owner question.
-   */
+  /** After completion, look for next work (a ready CLEO item, then peer replies) via the pure `nextWork`; true only when a NEW goal started, so no owner question. */
   async continueWork(state: RunState, contract: Contract): Promise<boolean> {
     const candidates: WorkCandidate[] = []
 
@@ -313,9 +294,7 @@ export class WorkstreamsFlow {
       this.host.notice(state.sessionID, M.continueStopped(`the contract generated from ${candidate.taskId} did not validate`))
       return false
     }
-    // T186: the successor lives in the SAME store as the run it continues, so a
-    // legacy run never mints a canonical folder behind the owner's back (and a
-    // canonical run does not fall back to the legacy root).
+    // The successor lives in the same store as the run it continues, so a legacy run never mints a canonical folder behind the owner's back.
     const dir = join(dirname(this.host.store.locate(state.slug)), slug)
     mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, "goal.yaml"), text)
@@ -388,10 +367,7 @@ export class WorkstreamsFlow {
     this.host.timers.set(key, timer)
   }
 
-  /**
-   * v0.8.0 D1: write the launch handoff beside the contract. Facts only, with
-   * their sources; a failed probe is omitted, never invented.
-   */
+  /** Write the launch handoff beside the contract: facts with their sources only; a failed probe is omitted, never invented. */
   writeHandoff(state: RunState, contract: Contract, handoff: Handoff, exec: string, rehearsal: Array<{ id: string; pass: boolean }>) {
     try {
       const prior = this.host.store.slugs()
@@ -401,8 +377,7 @@ export class WorkstreamsFlow {
         .sort((a, b) => (b.run.updatedAt ?? 0) - (a.run.updatedAt ?? 0))[0]
       const branch = this.host.spawnSync(["git", "branch", "--show-current"], exec)
       const status = this.host.spawnSync(["git", "-c", "core.quotePath=false", "status", "--porcelain"], exec)
-      // T187: the store may be `.cleo/goals` (default) or a pinned root, and a
-      // legacy run is not dirty state — filter every store the guard owns.
+      // The store may be `.cleo/goals` or a pinned root, and a legacy run is not dirty state, so filter every store the guard owns.
       const storeDirs = [this.host.store.roots.goalsRel, this.host.store.roots.archiveRel, this.host.store.roots.legacy.goalsRel, this.host.store.roots.legacy.archiveRel]
       const posix = (path: string) => path.split(sep).join("/")
       const evidenceDir = (slug: string, runId: string) => `${posix(relative(this.host.root, this.host.store.locate(slug)))}/evidence/${runId}/`

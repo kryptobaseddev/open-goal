@@ -1,10 +1,4 @@
-// T046 — the completion scope audit. The owner's 2026-10-04 gap: a contract's
-// criteria can all pass while a plan step that proves nothing (proves:[])
-// never happened and a scope.in line maps to no criterion at all — the run
-// "completed" a smaller goal than the one discussed. Per the council
-// decision this ships as a FLAGGED CAVEAT in the post-goal summary: items
-// are surfaced as discussed-but-unproven, completion is never blocked by
-// them (deliberately loose plans must not deadlock).
+// The completion scope audit: unproven plan steps and unmapped scope.in lines are flagged caveats, never blocking (loose plans must not deadlock).
 import type { Contract, Criterion } from "../contract/types"
 import type { RunState } from "../engine/state"
 import type { ScopeAuditFlag } from "./build"

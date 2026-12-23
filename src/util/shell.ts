@@ -10,11 +10,7 @@ export type ShellResult = {
   stderr: string
   timedOut: boolean
   ms: number
-  /**
-   * T212: set when the command produced no result because a budget stopped it.
-   * A stopped result is never a verdict about the command, whatever its exit
-   * status or output say, so every reader checks this first.
-   */
+  /** Set when a budget stopped the command: the result is never a verdict on it, so every reader checks this first. */
   stopped?: string
 }
 
@@ -411,15 +407,8 @@ export async function runShell(command: string, cwd: string, timeoutSeconds = 30
 const MIN_COMMAND_MS = 1000
 
 /**
- * T212: a shell that never lets one command outlive a deadline. The Stop
- * dispatcher kills a goal tick at its deadline, so a host check that ran longer
- * than the time left was cut off with the tick: the run stayed in `verifying`
- * and nothing said why. Through this wrapper a check gets at most the time that
- * remains, and when the budget runs out it is STOPPED: the result carries the
- * reason in `stopped`, a negative exit status (no process exited) and no
- * output. It must never be read as the command's own result. The first head
- * returned exit 1 with empty output, which an `absent` check read as "no
- * matches" and a check expecting exit 1 read as a pass.
+ * A shell that never lets one command outlive the deadline: past the budget a command is STOPPED (reason in `stopped`,
+ * negative exit status, no output) and never read as its own result, since exit 1 with no output would pass some checks.
  * @param shell - The runner to bound (the real one, or a test's).
  * @param remainingMs - Milliseconds left before the deadline, read just before each command.
  * @param clock - Milliseconds, for the duration on a synthetic result.

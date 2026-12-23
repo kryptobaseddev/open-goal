@@ -1,12 +1,6 @@
-// Turn application (v0.6.0, T108, T198, T233): what the engine does when a
-// session's turn ends, fails or is interrupted, and when a prompt enters it.
-// The DECISION is the pure `decide` in src/engine/loop.ts; these functions
-// gather its signals and APPLY its side effects. Pattern B in function form:
-// the host port carries persist/notice/transcript/decide, the continuation
-// effects (admit, schedule, verify, summarize) and the engine's shared notes,
-// timer and session-facts maps (the SAME objects admit, schedule and the
-// context hook use). No Bun, no OpenCode. Moved out of app.ts unchanged
-// (T224, slice 8 of docs/research/app-split-plan.md).
+// Turn application: when a turn ends, fails or is interrupted, or a prompt enters, gather the signals for the pure `decide`
+// (loop.ts) and apply its side effects through the host port, whose notes, timer and session-facts maps are the SAME
+// objects admit, schedule and the context hook use. No Bun, no OpenCode.
 import type { Contract } from "../contract/types"
 import { M, type EngineMessage } from "../server/messages"
 import { GitOutputOverflow, measuredFingerprint } from "../util/git"
@@ -79,8 +73,7 @@ export async function onTurnEnd(host: LoopHost, state: RunState) {
   // Started from a tool call while the session was busy: kick off now.
   if (state.turn === 0) return host.admit(state, "kickoff")
 
-  // Progress is authoritative state change, not activity (R3).
-  // T289: over 64 MiB of git output is no change (the last fingerprint is kept), and the stall reason names it.
+  // Progress is authoritative state change, not activity; over 64 MiB of git output counts as no change.
   let fp: string | undefined
   const couldNotSee: string[] = []
   try {
@@ -92,22 +85,16 @@ export async function onTurnEnd(host: LoopHost, state: RunState) {
   }
   const changed = fp !== undefined && fp !== state.fingerprint
   state.fingerprint = fp
-  // T108: recording progress with goal_progress is the supported way for an
-  // agent to say what it did; it must count, or agents are pushed to editing
-  // run.json to make their work visible. Host-visible activity is recorded
-  // too, so a stalled-but-working run is never described as idle.
+  // goal_progress must count as progress, or agents edit run.json to be seen; host-visible activity counts too, so a working run is never called idle.
   const turnFacts = { ...state.turnFacts }
   let progress = changed || turnFacts.stepsChanged || turnFacts.progressRecorded
   if (changed && host.options.liveChecks) progress = (await liveChecks(host, state, contract)) || progress
   state.counters.noProgress = progress ? 0 : state.counters.noProgress + 1
   state.turnFacts = { tools: 0, goalCalls: 0, stepsChanged: false, progressRecorded: false }
-  // T233: the turn's counters reach run.json before its ledger line; the
-  // stall check below reads that line back.
+  // The turn's counters reach run.json before its ledger line, which the stall check below reads back.
   host.persist(state, { announce: [{ type: "turn", turn: state.turn, kind, tools: turnFacts.tools, activity: turnFacts.tools > 0, changed, progress, noProgress: state.counters.noProgress }] })
 
-  // v0.6.0: the DECISION is the extracted pure function (src/engine/loop.ts).
-  // This method only APPLIES its side effects, which are unchanged - the
-  // OpenCode adapter and the `ocg tick` entry point share one decision.
+  // Apply only the side effects of the pure decision, which the OpenCode adapter and `ocg tick` share.
   const use = budgetUse(state, contract)
   const backstop = !contract.budget.turns && state.turn >= host.options.backstopTurns
   const stallTurns = state.counters.noProgress
@@ -215,8 +202,7 @@ export async function liveChecks(host: LoopHost, state: RunState, contract: Cont
   let transitioned = false
   for (const c of [...contract.criteria, ...contract.invariants]) {
     if (c.check.kind !== "command" || !c.check.live) continue
-    // T297: a pass the internal decider gave a routine flag is final against live
-    // re-checks too (T057, as an owner's sign-off): the check is what was wrong.
+    // A decider's pass on a routine flag is final against live re-checks, like an owner's sign-off: the check was what was wrong.
     if (state.criteria[c.id]?.status === "pass" && state.criteria[c.id]?.by === "decider") continue
     const r = await runHostCheck({ ...c.check, runs: 1 }, host.executionRoot(contract), state.base.commit)
     const prev = state.criteria[c.id]

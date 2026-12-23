@@ -1,12 +1,4 @@
-// v0.8.0 — the launch handoff.
-//
-// A fresh launch used to give the new session the contract and nothing else:
-// no prior run, no red baseline, no "start here". This builder turns facts the
-// host ALREADY holds into a bounded document the kickoff can carry. It is
-// context, not authority: it cannot approve, resume or change anything.
-//
-// Pure so the content is testable without a host. The adapter supplies the
-// facts (prior run, repo head, rehearsal, plan) and writes the two files.
+// The launch handoff: a pure builder turning facts the host already holds into a bounded kickoff document. Context, not authority: it changes nothing.
 
 export type PriorRun = {
   slug: string
@@ -23,8 +15,7 @@ export type HandoffFacts = {
   title: string
   fromSessionID: string
   toSessionID: string
-  /** T187: the store this project resolved, project-relative POSIX. The
-   *  document names it instead of guessing a path the run does not use. */
+  /** The store this project resolved, project-relative POSIX, so the document never guesses a path the run does not use. */
   store: { goalsRel: string }
   prior?: PriorRun
   repo: { head?: string; branch?: string; dirty?: string[] }

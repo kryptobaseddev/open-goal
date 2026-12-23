@@ -1,75 +1,46 @@
-// T197/T216 — delegated and lineage owner acts over protected changes.
+// Delegated and lineage owner acts over protected changes. The owner may delegate named act
+// classes (rebase, bless) to a lead (contract `autonomy.delegate`) so a goal never waits on a
+// human. Two rules:
+//   - the worker of a goal, and anything spawned below it, is never a delegate (it would bless
+//     its own oracle edits);
+//   - a delegated act over a protected path needs every protected-path commit in its range
+//     proven outside the goal's lineage.
+// Only GitHub proves it (delegated or lineage bless/rebase), read in a host-owned mirror freshly
+// fetched over https from the pinned repository, never the worktree's object store
+// (src/server/github-proof.ts). The target must carry exactly the protected set (all protected
+// paths) a merged PR left on the default branch at its merge commit, and every first-parent step
+// back to the baseline's protected set must belong to a PR whose every closed criterion (Closes:
+// lines; Refs: never counts) has a met cleo review verdict, on the PR head GitHub reports, from a
+// session outside the lineage. No ancestry or blob match credits a commit. A gh, network, git or
+// cleo failure is unknown, and refused. The owner keeps their own rebase and bless.
 //
-// The owner may delegate named act classes (rebase, bless) to a lead agent so
-// a goal never waits on a human (contract `autonomy.delegate`). ADR-097 A1
-// section 8 keeps two rules:
+// Delegation ENFORCES against accidental misbehaviour, and only DETECTS AND AUDITS a same-user
+// worker that forges review verdicts in .cleo/ (a same-user process can write it). Binding each
+// verdict to GitHub's PR head and the target to GitHub's merged tree limits a forgery to content
+// a PR on the pinned repository actually merged; the ledger records every act with its proof.
 //
-//   - the worker of a goal, and anything spawned below it, is never a
-//     delegate (it would bless its own oracle edits);
-//   - a delegated act over a protected path needs every protected-path commit
-//     in its range proven outside the goal's lineage.
+// Proof binaries, trust on first use: git, gh and cleo resolve at host start from
+// OPEN_GOAL_PROOF_PATH if set, else the host's PATH (root-owned directories first, then other
+// ABSOLUTE entries; never a relative one), pinned by realpath and sha256 and re-verified before
+// every proof process; a mismatch refuses the act. What the host trusted at start is not re-judged.
 //
-// What proves it (owner decisions, T197 review rounds 2, 4, 5 and 6): only
-// GitHub, for a delegated bless AND a delegated rebase, and for T216's lineage
-// bless or rebase, read in a host-owned mirror freshly fetched over https from
-// the pinned repository, never in the worktree's object store
-// (src/server/github-proof.ts). The act's target must carry exactly the
-// protected set (all protected paths, not only the touched ones) that a
-// merged PR left on the default branch at its GitHub merge commit, and every
-// first-parent step back to the baseline's protected set must belong to a PR
-// whose every closed criterion (Closes: lines; Refs: never counts) has a met
-// cleo review verdict, on the PR head GitHub reports, from a session outside
-// the goal's lineage. No ancestry or blob match credits a commit. A gh,
-// network, git or cleo failure is unknown, and refused. The owner keeps their
-// own rebase and bless.
-//
-// What this enforces, and what it does not (owner decision, round 6; ADR-097
-// O1): delegation ENFORCES against accidental misbehaviour, and only DETECTS
-// AND AUDITS a same-user worker that forges CLEO review verdicts in the
-// project's .cleo/ store. It does not prevent that forgery: the verdicts are
-// read from that store, which a process running as the same OS user can
-// write. Binding every verdict to GitHub's PR head and the target to GitHub's
-// merged tree limits a forged verdict to content a PR on the pinned
-// repository actually merged, and the ledger records every delegated act
-// with the proof it used.
-//
-// The proof's binaries (lead decision, round 6), trust on first use: git, gh
-// and cleo are resolved when the host starts, from OPEN_GOAL_PROOF_PATH if the
-// host's environment sets it, else from the host's PATH (root-owned
-// directories first, then any other ABSOLUTE entry, such as a user-owned
-// Homebrew prefix; never a relative entry). Each is pinned by realpath and
-// sha256 at start and both are re-verified before every proof process; a
-// mismatch refuses the act with the reason. A worker cannot change the host
-// process's start environment, and a later swap of a binary is caught by the
-// hash. What the host trusted at start is not re-judged.
-//
-// The host's local commit attribution (src/engine/attribution-store.ts) is
-// audit only: it journals which session's turn made which commits
-// (commits-attributed) and widens the lineage a reviewer must stand outside
-// of; it never grants an act.
+// Local commit attribution (src/engine/attribution-store.ts) is audit only: it journals which
+// session's turn made which commits and widens the lineage a reviewer must stand outside of.
 //
 // Residual limits (documented on purpose):
-//   1. the shell guard (src/server/host-guard.ts) denies by default: every
-//      redirection, environment assignment value, workdir, and argument of a
-//      command off a small read-only list that resolves under the host store
-//      is refused, by every literal, symlinked, aliased or $HOME/~/XDG
-//      spelling; a glob counts when its literal directory can reach the store.
-//      A target computed at run time (a variable, a substitution) is refused
-//      only when the command's words name a guarded spelling;
-//   2. "outside the goal's lineage" for a cleo reviewer is judged against the
-//      identities the host knows for the lineage: its OpenCode session ids and
-//      the Cleo-Session / Cleo-Agent trailers of the range's commits, of the
-//      credited steps and of the PR's own commits, and of commits the host
-//      attributed to a lineage session. A lineage agent reviewing under an
-//      unrelated CLEO identity it never committed with is not recognised;
-//   3. accepted (above): the verdict half reads .cleo/, which a same-user
-//      worker can write. Detected and audited, not prevented. In the same
-//      class (round 8): a pinned binary is hashed and then executed, so a
-//      same-user swap in the instant between the two is not caught (a
-//      hash-then-exec TOCTOU window); and only the cleo entry file is hashed,
-//      not the JavaScript it imports, nor node beyond its start-time pin.
-//
-// Pure on purpose; pinned by test/unit/delegation.test.ts.
+//   1. the shell guard (src/server/host-guard.ts) denies by default every redirection, env
+//      assignment value, workdir and non-read-only argument resolving under the host store, by
+//      any spelling; a target computed at run time is refused only when the words name a guarded
+//      spelling;
+//   2. "outside the lineage" for a cleo reviewer is judged against identities the host knows:
+//      lineage session ids and the Cleo-Session / Cleo-Agent trailers of the range's, credited
+//      steps' and PR's commits, and of commits attributed to a lineage session. A lineage agent
+//      reviewing under an unrelated CLEO identity it never committed with is not recognised;
+//   3. accepted: the verdict half reads .cleo/, which a same-user worker can write (detected and
+//      audited, not prevented). Same class: a pinned binary is hashed then executed (a
+//      hash-then-exec TOCTOU window), and only the cleo entry file is hashed, not the JavaScript it
+//      imports, nor node beyond its start-time pin.
+// Pure on purpose.
 import { posix } from "node:path"
 import type { RangeCommit } from "../util/git"
 import { DELEGABLE_ACTS, type DelegableAct } from "../contract/types"
@@ -140,12 +111,7 @@ export function delegationDecision(input: {
   return { allowed: true, act: action, judged }
 }
 
-/**
- * T216: a lineage lead (the recorded parent or a lead above it) with no
- * delegation may bless or rebase over a protected change only when every
- * protected-path commit in range has the GitHub proof. undefined when the
- * act is not a lineage act over a protected change.
- */
+/** A lineage lead without delegation may bless or rebase over a protected change only when every protected-path commit has the GitHub proof; undefined when not such an act. */
 export function reviewedDecision(input: {
   action: string
   standing: Standing | "unknown"
