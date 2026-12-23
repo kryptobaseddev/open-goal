@@ -230,4 +230,4 @@ Gates must be proven with real atoms, and this repo's evidence configuration is 
 
 ## Releasing (the owner's iteration loop)
 
-Bump `package.json` version + `CHANGELOG.md` → commit → `git tag -a vX.Y.Z[-alpha.N]` → `git push origin main --follow-tags` → git-install test against the new tag → `opencode plugin remove "github:kryptobaseddev/open-goal#<old>"` → `opencode plugin add "github:kryptobaseddev/open-goal#<new>"` → `opencode reload` → `opencode plugin list`. The owner's OpenCode runs the **installed tag**, not this working tree.
+Bump `package.json` version + `CHANGELOG.md` → commit → `git tag -a vX.Y.Z[-alpha.N]` → `git push origin main --follow-tags` → git-install test against the new tag → `opencode plugin remove "github:kryptobaseddev/open-goal#<old>"` → `opencode plugin add "github:kryptobaseddev/open-goal#<new>"` → `opencode reload` → `opencode plugin list`. The owner's OpenCode runs the **installed tag**, not this working tree. Before tagging, `bun scripts/check-changelog-ancestry.ts X.Y.Z` must pass (every PR the CHANGELOG section cites is merged into HEAD); release.yml runs it, and `check-release-ancestry.ts`, against the tag before npm publish.

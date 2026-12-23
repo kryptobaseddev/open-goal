@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read # gh pr view for the CHANGELOG ancestry guard
   id-token: write # OIDC token for npm trusted publishing and provenance
 
 jobs:
@@ -49,6 +50,13 @@ jobs:
         run: |
           git fetch --no-tags origin main
           bun scripts/check-release-ancestry.ts --tag "$GITHUB_REF_NAME" --main origin/main
+      # Every PR the version's CHANGELOG section cites must be in the tag: its
+      # merge commit has to be an ancestor of the tagged commit.
+      - name: CHANGELOG PRs are in the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bun scripts/check-changelog-ancestry.ts "${GITHUB_REF_NAME#v}" --ref "$GITHUB_REF_NAME"
       - name: Skip an already-published version
         id: published
         run: |
