@@ -37,6 +37,7 @@
 // inside a double-quoted $( ) or a bash -c string is not read, and main allowed
 // those too. Process substitutions nested more than 16 deep, or needing more than
 // 256 (directory, body) checks in one call, are refused unread.
+// Required check for any HostGuard change (T308): bun scripts/guard-compare.ts (exits 1 on any lost refusal against origin/main).
 import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { targetPaths } from "../engine/write-guard"
