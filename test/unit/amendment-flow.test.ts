@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
@@ -397,6 +397,82 @@ describe("resolveRecovery", () => {
     expect(f.store.readRun("demo")?.lock).toBe(next.lock)
     expect(f.reviews.get(other.id)?.status).toBe("cancelled")
     expect(f.ledger().filter((e) => e.type === "amendment-review-restored")).toEqual([])
+  })
+
+  /** A healthy project: a normal adoption left the superseded proposal cancelled, with its stamp. */
+  async function healthyAdoption(f: ReturnType<typeof fixture>) {
+    const state = f.goal()
+    const { request, next } = f.divergence(state)
+    const other = f.reviews.create({ ...request, sessionID: "ses_c", recovery: undefined, question: "Amend?" } as Omit<AmendmentRequest, "id" | "status">, { keepOthers: true })
+    await f.flow.resolveRecovery(request, { action: "Adopt disk version" })
+    expect(f.reviews.get(request.id)?.status).toBe("succeeded")
+    expect(f.reviews.get(other.id)).toMatchObject({ status: "cancelled", cancelledFor: { lock: next.lock, by: request.id } })
+    return { request, next, other }
+  }
+  /** Another live process holds the review store lock for `ms`. */
+  async function holdStoreLock(root: string, ms: number) {
+    const lock = join(root, ".owner-amendments.json.lock")
+    const holder = Bun.spawn(["bun", "-e", `require("node:fs").writeFileSync(${JSON.stringify(lock)}, String(process.pid)); setTimeout(() => { require("node:fs").unlinkSync(${JSON.stringify(lock)}); process.exit(0) }, ${ms})`])
+    for (let i = 0; i < 200 && !existsSync(lock); i++) await Bun.sleep(10)
+    expect(existsSync(lock)).toBe(true)
+    return holder
+  }
+
+  test("T309: a healthy project starts while another process holds the review store lock", async () => {
+    const f = fixture()
+    const { other } = await healthyAdoption(f)
+    const holder = await holdStoreLock(f.root, 5000)
+    try {
+      const before = readFileSync(join(f.root, ".owner-amendments.json"), "utf8")
+      expect(() => f.flow.recoverAmendmentCommits()).not.toThrow()
+      expect(readFileSync(join(f.root, ".owner-amendments.json"), "utf8")).toBe(before)
+      expect(f.reviews.get(other.id)?.status).toBe("cancelled")
+    } finally { holder.kill(); await holder.exited }
+  })
+
+  test("T309: a restore that needs the review store lock waits for a briefly held lock", async () => {
+    const f = fixture()
+    const { other } = await crashBetweenCancelAndRunWrite(f)
+    writeFileSync(f.store.contractPath("demo"), YAML.replace("title: demo goal", "title: edited again"))
+    const holder = await holdStoreLock(f.root, 400)
+    let error: unknown
+    try { f.flow.recoverAmendmentCommits() } catch (e) { error = e }
+    await holder.exited
+    // The recovered commit itself is refused (goal.yaml was edited), never the lock.
+    expect(String(error)).toContain("changed outside the reviewed generation")
+    expect(f.reviews.get(other.id)?.status).toBe("pending")
+  })
+
+  test("T309: 25 simultaneous two-process starts of a healthy project all recover", async () => {
+    const f = fixture()
+    await healthyAdoption(f)
+    const script = join(import.meta.dir, "../fixtures/amendment-recovery-peer/recover.ts")
+    const start = async () => {
+      const child = Bun.spawn(["bun", script, f.root], { stdout: "pipe", stderr: "pipe" })
+      const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+      if (code !== 0) return { error: err }
+      return JSON.parse(out.trim().split("\n").pop()!) as { error?: string }
+    }
+    const failures: string[] = []
+    for (let round = 0; round < 25; round++)
+      for (const r of await Promise.all([start(), start()])) if (r.error) failures.push(`round ${round}: ${r.error}`)
+    expect(failures).toEqual([])
+  }, 120000)
+
+  test("T309: a receipt whose pid was reused by a newer process is recovered, not taken as owned", async () => {
+    const f = fixture()
+    const { request, next } = await crashBetweenCancelAndRunWrite(f)
+    const reused = Bun.spawn(["sleep", "30"])
+    try {
+      const file = join(f.root, ".owner-amendments.json")
+      const data = JSON.parse(readFileSync(file, "utf8"))
+      // The issuer started ten minutes ago; the live process with that pid started just now.
+      Object.assign(data.requests[request.id], { issuerPID: reused.pid, issuerStartedAt: Date.now() - 600_000 })
+      writeFileSync(file, JSON.stringify(data, null, 2))
+      f.flow.recoverAmendmentCommits()
+      expect(f.store.readRun("demo")?.lock).toBe(next.lock)
+      expect(f.reviews.get(request.id)).toMatchObject({ status: "succeeded", issuerPID: process.pid })
+    } finally { reused.kill(); await reused.exited }
   })
 
   test("a changed binding fails the review and applies nothing", async () => {

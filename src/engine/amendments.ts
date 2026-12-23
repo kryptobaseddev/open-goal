@@ -1,4 +1,4 @@
-import { OwnerReviewStore, processAlive, reviewExpired, type ReviewRequest } from "./owner-reviews"
+import { issuerStart, ownedElsewhere, OwnerReviewStore, processAlive, reviewExpired, type ReviewRequest } from "./owner-reviews"
 import type { RunState } from "./state"
 import type { amendmentDiff } from "./amendment"
 
@@ -59,6 +59,10 @@ function restoreCancelled(p: AmendmentRequest): AmendmentRequest | undefined {
 
 export class AmendmentStore extends OwnerReviewStore<AmendmentRequest> {
   constructor(file: string, fallback: readonly string[] = []) { super(file, amendmentChoices, fallback) }
+  /** T309: a review this process issues records its start time beside its pid. */
+  override create(input: Omit<AmendmentRequest, "id" | "status">, options: { keepOthers?: boolean } = {}): AmendmentRequest {
+    return super.create(input.issuerPID === process.pid && input.issuerStartedAt === undefined ? { ...input, issuerStartedAt: issuerStart() } : input, options)
+  }
   protected override reviewChoices(request: AmendmentRequest) { return request.recovery ? recoveryChoices : amendmentChoices }
   choicesFor(request: AmendmentRequest) { return this.reviewChoices(request) }
 
@@ -107,12 +111,16 @@ export class AmendmentStore extends OwnerReviewStore<AmendmentRequest> {
    * cancelled for a generation whose acceptance never succeeded, has no live
    * owner, and that run.json does not hold (`adopted`, re-read under the lock). */
   restoreUnadopted(adopted: (p: AmendmentRequest) => boolean): Array<{ request: AmendmentRequest; by: string; lock: string }> {
+    // Stamps stay after a normal adoption: read first, unlocked, and take the
+    // lock only when a stamp's acceptance has not succeeded (T309).
+    const all = this.all()
+    if (!all.some((p) => p.status === "cancelled" && p.cancelledFor && all.find((by) => by.id === p.cancelledFor!.by)?.status !== "succeeded")) return []
     return this.mutate((data) => {
       const restored: Array<{ request: AmendmentRequest; by: string; lock: string }> = []
       for (const p of Object.values(data.requests)) {
         if (p.status !== "cancelled" || !p.cancelledFor) continue
         const by = data.requests[p.cancelledFor.by]
-        if (by?.status === "succeeded" || by?.status === "executing" && by.issuerPID !== process.pid && processAlive(by.issuerPID) || adopted(p)) continue
+        if (by?.status === "succeeded" || by?.status === "executing" && ownedElsewhere(by) || adopted(p)) continue
         const { by: id, lock } = p.cancelledFor
         const back = restoreCancelled(p)
         if (back) restored.push({ request: back, by: id, lock })
@@ -126,8 +134,9 @@ export class AmendmentStore extends OwnerReviewStore<AmendmentRequest> {
   claimRecovery(id: string): AmendmentRequest | undefined {
     return this.mutate((data) => {
       const p = data.requests[id]
-      if (!p || p.status !== "executing" || p.issuerPID !== process.pid && processAlive(p.issuerPID)) return undefined
+      if (!p || p.status !== "executing" || ownedElsewhere(p)) return undefined
       p.issuerPID = process.pid
+      p.issuerStartedAt = issuerStart()
       return structuredClone(p)
     })
   }

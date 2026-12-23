@@ -21,7 +21,7 @@ import type { DecisionStore } from "./decisions"
 import { processAlive, type LaunchStore } from "./launches"
 import { divergenceOf, divergenceRefusal, lockedContract, priorContract, type ContractCache } from "./locked-contract"
 import { ownerAmendmentMessage } from "./owner-intent"
-import { reviewExpired, selectedReviewChoice } from "./owner-reviews"
+import { ownedElsewhere, reviewExpired, selectedReviewChoice } from "./owner-reviews"
 import { classifyChange, policyAllows } from "./policy"
 import { adopt, liveRunOf, type RunReads } from "./run-reads"
 import { isActive, isTerminal, ownerCan, setStatus, type RunState } from "./state"
@@ -522,7 +522,7 @@ export class AmendmentFlow {
     this.restoreUnadopted()
     for (const p of this.host.amendmentReviews.all()) {
       if (p.status === "succeeded" && p.commit) { this.retireAmendmentReviews(p); continue }
-      if (p.status !== "executing" || p.issuerPID !== process.pid && processAlive(p.issuerPID)) continue
+      if (p.status !== "executing" || ownedElsewhere(p)) continue
       // T309: claim the receipt first, so a peer starting now sees a live owner.
       const claimed = this.host.amendmentReviews.claimRecovery(p.id)
       if (!claimed) continue

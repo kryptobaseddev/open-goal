@@ -122,6 +122,12 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 /** When the process with `pid` started, in epoch ms, from `ps -o lstart=` (macOS and Linux), or
  *  undefined when it cannot be read. Kept a second, so a writer waiting on a lock does not run ps
  *  on every poll. */
+/** Whether the live process with `pid` started after `at` (epoch ms): the pid was reused. False when its start cannot be read. */
+export function startedAfter(pid: number, at: number): boolean {
+  const start = processStart(pid)
+  return start !== undefined && start > at + START_TOLERANCE_MS
+}
+
 export function processStart(pid: number): number | undefined {
   const known = starts.get(pid)
   if (known && Date.now() - known.at < 1000) return known.start
@@ -148,8 +154,7 @@ function left(raw: string, path: string): boolean {
   // This process never holds a lock between calls, so its own pid names one left behind.
   if (owner) {
     if (owner.pid === process.pid || !alive(owner.pid)) return true
-    const start = typeof owner.startedAt === "number" ? processStart(owner.pid) : undefined
-    return start !== undefined && start > owner.startedAt + START_TOLERANCE_MS
+    return typeof owner.startedAt === "number" && startedAfter(owner.pid, owner.startedAt)
   }
   try {
     return Date.now() - statSync(path).mtimeMs > LINEAGE_LOCK_STALE_MS
