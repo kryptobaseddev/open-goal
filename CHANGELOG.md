@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- **An owner-started confirmation stays the owner's (T316, #137).** A pending `owner-operation` confirmation whose record has no `raisedBy` (written before T313) is judged from the `origin` of its ledger `decision` line: `tool` (a session's own `goal_manage` call) can be withdrawn by that session or a lead above it; `tui` (the TUI manager) and `migrate` are the owner's, and so is a line with no origin (fail closed). New `owner-operation` decisions record that origin, and a session's own request now carries `raisedBy: "session"`. A session's new `goal_manage` request no longer supersedes (T197) a pending confirmation the owner started in that session: it is refused with `ok: false`, `pendingDecisionId` and a message naming the owner's decision, nothing is raised, and the owner's confirmation stands until the owner answers it.
 - **A release tag must contain main, not only be on it (T303, #134).** `scripts/check-release-ancestry.ts` now also refuses a tag whose commit does not contain `origin/main`, naming the newest main commit the tag lacks and how many, so a release cut before a merged fix cannot publish (v0.14.0 was tagged from a main older than #114). `release.yml` runs it against the tag before npm publish, and the AGENTS.md release loop runs both release checks before the tag is pushed.
 
 ## 0.14.1 — 2026-12-23
