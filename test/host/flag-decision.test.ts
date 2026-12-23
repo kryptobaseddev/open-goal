@@ -8,7 +8,7 @@ import type { CleoRun } from "../../src/engine/cleo-bridge"
 import { FLAG_QUESTIONS } from "../../src/engine/flag-decision"
 import { initialRun } from "../../src/engine/state"
 import { GoalRpc } from "../../src/rpc"
-import { goalHost, ledger, newSession, script, text, waitLedger, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, run, script, text, waitLedger, waitStatus } from "./goal.helpers"
 import { toolNames, until } from "./harness"
 
 // T297 AC1-AC5, AC7, AC8 — the flag path's internal decision at the process
@@ -183,6 +183,25 @@ const flagWorker = (kind = "contradictory") =>
     if (!made.includes("goal_flag")) return { toolCalls: [call("goal_flag", { criterion: "C2", kind, reason: REASON })] }
     return { text: "Nothing else to do." }
   })
+
+/** A worker that writes the files and waits; on a FLAG_NOW prompt it flags C2. */
+const heldWorker = () =>
+  script((req: any, turn) => {
+    if (turn.trigger.includes("FLAG_NOW") && turn.results === 0) return { toolCalls: [FLAG] }
+    const { made } = history(req)
+    if (!made.includes("write")) return { toolCalls: WRITES }
+    if (!made.includes("goal_wait")) return { toolCalls: [call("goal_wait", { seconds: 300, reason: "idle while the owner decides" })] }
+    return { text: "Nothing else to do." }
+  })
+
+/** Waits until the model has been asked nothing new for a while: the worker's turn is over. */
+async function quiescent(host: Host, quiet = 1500, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs
+  for (let seen = host.fixture.requests.length; ; seen = host.fixture.requests.length) {
+    await Bun.sleep(quiet)
+    if (host.fixture.requests.length === seen || Date.now() > deadline) return
+  }
+}
 
 const internal = (events: any[]) => events.filter((e) => e.type === "internal-decision")
 const fallback = (events: any[]) => events.filter((e) => e.type === "flag-fallback")
@@ -433,6 +452,37 @@ describe("the flag path's internal decision (T297)", () => {
   }, 150000)
 
   // Review round 2 on AC2: a plain subagent the worker spawned never ran a goal, so no run record names it.
+  test("T322: an abort card the owner started stands: the worker's goal_flag is refused naming it, the decider is never asked, and the card stays pending", async () => {
+    // Unguarded, these answers would retire the run as moot (routine yes, holds no, moot yes).
+    const host = await flagHost(heldWorker(), { CLEO_FIXTURE_Q2: "no 0.9", CLEO_FIXTURE_Q3: "yes 0.85" })
+    try {
+      const sessionID = await newSession(host)
+      await host.client.session.command({ sessionID, name: "goal", text: "start demo" } as any)
+      const waiting = await waitStatus(host, ["waiting"], 60000)
+      await quiescent(host)
+      // the owner clicks Abort in the TUI manager
+      const rpc: any = (host.client as any).rpc(GoalRpc)
+      const clicked = await rpc.manage({ sessionID, action: "abort", target: { key: `live:demo:${waiting.runId}`, runId: waiting.runId, lock: waiting.lock, sessionID: waiting.sessionID } })
+      expect(clicked).toMatchObject({ ok: true, pending: true })
+      await quiescent(host)
+      // then the worker flags C2
+      await host.client.session.prompt({ sessionID, text: "FLAG_NOW" } as any)
+      const refused = await until(() => toolTexts(host).find((t) => t.includes(`Decision ${clicked.decisionId}`) && t.includes("still pending")), 30000)
+      expect(refused).toContain("goal_flag on C2 was refused")
+      expect(refused).toContain("It stands until the owner answers it.")
+      await quiescent(host)
+      await Bun.sleep(1500) // a decided retire would land here
+      const events = await ledger(host, "demo")
+      expect((await run(host)).status).toBe("waiting")
+      expect(events.filter((e) => ["flag", "flag-fallback", "criterion-decided", "retire-decided", "aborted", "internal-decision"].includes(e.type))).toEqual([])
+      expect((await cleoCalls(host)).filter((c) => c.startsWith("decide ask"))).toEqual([])
+      const card = JSON.parse(await host.readProject(".opencode/goals/.owner-decisions.json")).requests[clicked.decisionId]
+      expect(card.status).toBe("pending")
+    } finally {
+      await host.stop()
+    }
+  }, 240000)
+
   test("AC2: the request's exclude holds every session the worker spawned, and a council vote from one of them is refused", async () => {
     const host = await flagHost(flagWorker(), { CLEO_FIXTURE_Q1: "no 0.95" })
     try {
