@@ -54,36 +54,189 @@ export type VitestReport = {
   testResults: Array<{ name: string; status: "passed" | "failed"; assertionResults: Array<{ status: "passed" | "failed"; fullName: string }> }>
 }
 
+/** Raised when a JUnit report is not well-formed XML, naming what and where. */
+export class JunitError extends Error {}
+
+const XML_ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" }
+/** Decode the five XML entities and character references in an attribute value. */
+function decodeXml(value: string, at: number): string {
+  if (value.indexOf("&") === -1) return value
+  let out = ""
+  let from = 0
+  for (let amp = value.indexOf("&"); amp !== -1; amp = value.indexOf("&", from)) {
+    const semi = value.indexOf(";", amp)
+    const ref = semi === -1 ? "" : value.slice(amp + 1, semi)
+    const code = ref[0] === "#" ? (ref[1] === "x" ? Number.parseInt(ref.slice(2), 16) : Number(ref.slice(1))) : Number.NaN
+    const text = XML_ENTITIES[ref] ?? (Number.isInteger(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : undefined)
+    if (text === undefined) throw new JunitError(`not valid XML: bad entity reference at offset ${at}`)
+    out += value.slice(from, amp) + text
+    from = semi + 1
+  }
+  return out + value.slice(from)
+}
+
+const isSpace = (c: number) => c === 32 || c === 9 || c === 10 || c === 13
+/** True for the characters that end an XML name: space, `/`, `>`, `=`. */
+const endsName = (c: number) => isSpace(c) || c === 47 || c === 62 || c === 61 || Number.isNaN(c)
+
+/** A JUnit report read once: the vitest-shaped report and every file it names (skipped-only files too). */
+export type JunitRead = { report: VitestReport; files: string[] }
+
 /**
- * Convert a real `bun test --reporter=junit` report into the vitest-shaped JSON
- * that `test-run:<json>` expects. A faithful transform: every count and status
- * comes from the actual run; nothing is invented. Pure.
+ * Read a real `bun test --reporter=junit` report: one linear scan with
+ * `indexOf` and no regex, so 10,000 cases parse in milliseconds. It checks the
+ * structure as it goes (balanced, matching tags; terminated comments, CDATA,
+ * declarations and quoted attributes; one root element that is `<testsuites>`
+ * or `<testsuite>`) and throws a `JunitError` naming the fault and its offset,
+ * so a truncated or garbled report is never read as zero passing tests. Every
+ * count and status comes from the actual run; nothing is invented. Pure.
  */
-export function junitToVitestJson(xml: string, startTime: number): VitestReport {
+export function readJunit(xml: string, startTime: number): JunitRead {
   // Count the <testcase> elements themselves: bun nests a <testsuite> per describe
   // and may write none at all, so suite attributes double-count or miss cases.
   const files = new Map<string, VitestReport["testResults"][number]["assertionResults"]>()
+  const seen = new Set<string>()
+  const stack: string[] = []
+  const suites: string[] = [] // the name of each open <testsuite>, innermost last
   let total = 0, failed = 0, skipped = 0
-  const caseRe = /<testcase\b([^>]*?)(\/?)>/g
-  for (let c = caseRe.exec(xml); c; c = caseRe.exec(xml)) {
-    const attrs = c[1] ?? ""
-    const end = c[2] === "/" ? caseRe.lastIndex : xml.indexOf("</testcase>", caseRe.lastIndex)
-    const inner = xml.slice(caseRe.lastIndex, end === -1 ? xml.length : end)
+  let root = false
+  // The open <testcase>, if any: its attributes and what its children said.
+  let inCase = false, caseName: string | undefined, caseFile: string | undefined, caseBad = false, caseSkipped = false
+  const fail = (what: string, at: number): never => {
+    // A garbage name or value is quoted, so cap the fault at about 120 chars.
+    throw new JunitError(`not valid XML: ${what.length > 120 ? `${what.slice(0, 117)}...` : what} at offset ${at}`)
+  }
+  const closeCase = () => {
     total++
-    if (/<skipped\b/.test(inner)) {
+    const file = caseFile ?? suites[suites.length - 1] ?? "suite"
+    seen.add(file)
+    inCase = false
+    if (caseSkipped) {
       skipped++
+      return
+    }
+    if (caseBad) failed++
+    const list = files.get(file)
+    const result = { status: caseBad ? ("failed" as const) : ("passed" as const), fullName: caseName ?? file }
+    if (list) list.push(result)
+    else files.set(file, [result])
+  }
+  const n = xml.length
+  let i = 0
+  while (i < n) {
+    const lt = xml.indexOf("<", i)
+    const textEnd = lt === -1 ? n : lt
+    // Text outside the root element must be whitespace.
+    if (!stack.length) for (let k = i; k < textEnd; k++) if (!isSpace(xml.charCodeAt(k))) fail("text outside the root element", k)
+    if (lt === -1) break
+    const next = xml.charCodeAt(lt + 1)
+    if (next === 63 /* ? */) {
+      const end = xml.indexOf("?>", lt + 2)
+      if (end === -1) fail("unterminated processing instruction", lt)
+      i = end + 2
       continue
     }
-    const bad = /<failure\b|<error\b/.test(inner)
-    if (bad) failed++
-    // bun names the file on each case; other writers name it on the enclosing suite.
-    const suite = /<testsuite\b[^>]*?\bname="([^"]*)"/.exec(xml.slice(xml.lastIndexOf("<testsuite ", c.index)))
-    const file = (/\bfile="([^"]*)"/.exec(attrs) ?? suite ?? [, "suite"])[1] as string
-    const fullName = (/\bname="([^"]*)"/.exec(attrs) ?? [, file])[1] as string
-    files.set(file, [...(files.get(file) ?? []), { status: bad ? "failed" : "passed", fullName }])
+    if (next === 33 /* ! */) {
+      if (xml.startsWith("<!--", lt)) {
+        const end = xml.indexOf("-->", lt + 4)
+        if (end === -1) fail("unterminated comment", lt)
+        i = end + 3
+      } else if (xml.startsWith("<![CDATA[", lt)) {
+        if (!stack.length) fail("CDATA outside the root element", lt)
+        const end = xml.indexOf("]]>", lt + 9)
+        if (end === -1) fail("unterminated CDATA section", lt)
+        i = end + 3
+      } else if (xml.startsWith("<!DOCTYPE", lt) && !root) {
+        const end = xml.indexOf(">", lt)
+        if (end === -1) fail("unterminated DOCTYPE", lt)
+        i = end + 1
+      } else fail("unexpected markup declaration", lt)
+      continue
+    }
+    if (next === 47 /* / */) {
+      let k = lt + 2
+      while (!endsName(xml.charCodeAt(k))) k++
+      const name = xml.slice(lt + 2, k)
+      while (isSpace(xml.charCodeAt(k))) k++
+      if (xml.charCodeAt(k) !== 62) fail(`malformed closing tag </${name}>`, lt)
+      const open = stack.pop()
+      if (open !== name) fail(open === undefined ? `closing tag </${name}> with no open element` : `</${name}> closes <${open}>`, lt)
+      if (name === "testcase") closeCase()
+      else if (name === "testsuite") suites.pop()
+      i = k + 1
+      continue
+    }
+    // A start tag: the name, then name="value" attributes, then > or />.
+    let k = lt + 1
+    while (!endsName(xml.charCodeAt(k))) k++
+    const name = xml.slice(lt + 1, k)
+    if (!name) fail("a '<' that starts no tag", lt)
+    if (!stack.length) {
+      if (root) fail(`a second root element <${name}>`, lt)
+      if (name !== "testsuites" && name !== "testsuite") fail(`root element <${name}> is not <testsuites> or <testsuite>`, lt)
+      root = true
+    }
+    let attrName: string | undefined, attrFile: string | undefined
+    let selfClosing = false
+    for (;;) {
+      const c0 = xml.charCodeAt(k)
+      if (isSpace(c0)) {
+        k++
+        continue
+      }
+      if (c0 === 62) {
+        k++
+        break
+      }
+      if (c0 === 47 && xml.charCodeAt(k + 1) === 62) {
+        selfClosing = true
+        k += 2
+        break
+      }
+      if (Number.isNaN(c0)) fail(`unterminated <${name}> tag`, lt)
+      const a0 = k
+      while (!endsName(xml.charCodeAt(k))) k++
+      const attr = xml.slice(a0, k)
+      if (!attr) fail(`malformed attribute in <${name}>`, k)
+      while (isSpace(xml.charCodeAt(k))) k++
+      if (xml.charCodeAt(k) !== 61) fail(`attribute ${attr} in <${name}> has no value`, k)
+      k++
+      while (isSpace(xml.charCodeAt(k))) k++
+      const q = xml.charCodeAt(k)
+      if (q !== 34 && q !== 39) fail(`attribute ${attr} in <${name}> is not quoted`, k)
+      const close = xml.indexOf(q === 34 ? '"' : "'", k + 1)
+      if (close === -1) fail(`unterminated value of ${attr} in <${name}>`, k)
+      if (attr === "name") attrName = decodeXml(xml.slice(k + 1, close), k)
+      else if (attr === "file") attrFile = decodeXml(xml.slice(k + 1, close), k)
+      k = close + 1
+    }
+    if (name === "testcase") {
+      if (inCase) fail("a <testcase> inside a <testcase>", lt)
+      inCase = true
+      caseName = attrName
+      caseFile = attrFile
+      caseBad = false
+      caseSkipped = false
+      if (selfClosing) closeCase()
+    } else if (inCase && name === "skipped") caseSkipped = true
+    else if (inCase && (name === "failure" || name === "error")) caseBad = true
+    else if (name === "testsuite" && !selfClosing) suites.push(attrName ?? "suite")
+    if (!selfClosing) stack.push(name)
+    i = k
   }
+  if (stack.length) fail(`<${stack[stack.length - 1]}> is never closed`, n)
+  if (!root) fail("no root element", 0)
   const testResults = [...files].map(([name, assertionResults]) => ({ name, status: assertionResults.some((a) => a.status === "failed") ? ("failed" as const) : ("passed" as const), assertionResults }))
-  return { numTotalTests: total, numPassedTests: total - failed - skipped, numFailedTests: failed, numPendingTests: skipped, success: failed === 0, startTime, testResults }
+  return { report: { numTotalTests: total, numPassedTests: total - failed - skipped, numFailedTests: failed, numPendingTests: skipped, success: failed === 0, startTime, testResults }, files: [...seen] }
+}
+
+/**
+ * Convert a real `bun test --reporter=junit` report into the vitest-shaped JSON
+ * that `test-run:<json>` expects (see `readJunit`; throws `JunitError` on a
+ * report that is not well-formed XML). Pure.
+ */
+export function junitToVitestJson(xml: string, startTime: number): VitestReport {
+  return readJunit(xml, startTime).report
 }
 
 /** The LAFS error message from a `cleo` refusal, else the raw tail. Pure. */
@@ -283,6 +436,8 @@ export type BridgeReport = {
   passed: boolean
   total: number
   failed: number
+  /** Why a red report is red, in words: failing tests, an unreadable report, or bun's exit. */
+  reason?: string
 }
 
 /** Everything the bridge needs, injected so it is testable without a real CLI. */
@@ -328,7 +483,7 @@ export async function runBridge(input: BridgeInputs): Promise<TaskOutcome[]> {
     const link = input.links.get(task)
     const declaredTests = link?.acs?.testsPassed?.length ?? 0
     if (report && !report.passed && declaredTests)
-      outcomes.push({ task, completed: false, steps: [], openAcs: [], blocker: `the scoped report for ${task} did not pass (${report.failed}/${report.total} failed) — refusing to record testsPassed evidence on a red run` })
+      outcomes.push({ task, completed: false, steps: [], openAcs: [], blocker: `the scoped report for ${task} did not pass (${report.reason ?? `${report.failed}/${report.total} failed`}) — refusing to record testsPassed evidence on a red run` })
     else {
       const outcome = await executePlan(
         planEvidence({ task, acs, typedAcs, runTyped, acsByGate: link?.acs, provenGates, mappedAcs, changeSet, reportPath: report?.reportPath }),
