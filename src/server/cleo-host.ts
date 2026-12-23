@@ -58,9 +58,11 @@ export async function scopedCleoReport(root: string, testFiles: string[]): Promi
   const json = join(dir, `report-${stamp}.json`)
   const quote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`
   const command = `bun test ${testFiles.map(quote).join(" ")} --reporter=junit --reporter-outfile=${quote(xml)}`
-  await runShell(command, root, 1800)
+  const run = await runShell(command, root, 1800)
   let report
   try { report = junitToVitestJson(readFileSync(xml, "utf8"), Date.now()) } catch { return undefined }
+  // T327: bun leaves a file that fails to load out of the XML, so a red exit stays red.
+  if (run.exit !== 0 || run.timedOut || run.stopped) report.success = false
   const bytes = JSON.stringify(report, null, 2)
   try { writeFileSync(json, bytes) } catch { return undefined }
   return { reportPath: relative(root, json), reportSha256: sha256Hex(bytes), passed: report.success, total: report.numTotalTests, failed: report.numFailedTests }

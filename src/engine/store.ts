@@ -427,6 +427,9 @@ export class Store {
   }
 }
 
+/** T324: what /\s/ matches, without the regex for the ASCII characters a run.json is made of. */
+const isSpace = (code: number, ch: string) => code === 32 || (code >= 9 && code <= 13) || (code > 127 && /\s/.test(ch))
+
 /** Duplicated keys inside any JSON object, as dotted paths. A tiny scanner,
  * because JSON itself cannot report them. */
 export function duplicateJsonKeys(text: string): string[] {
@@ -436,17 +439,19 @@ export function duplicateJsonKeys(text: string): string[] {
   while (i < text.length) {
     const ch = text[i]!
     if (ch === '"') {
-      let j = i + 1, raw = ""
+      // T324: copy each run of plain characters in one slice; an escape still keeps only the character after the backslash.
+      let j = i + 1, raw = "", from = j
       while (j < text.length) {
-        if (text[j] === "\\") { raw += text[j + 1] ?? ""; j += 2; continue }
-        if (text[j] === '"') break
-        raw += text[j]
+        const c = text.charCodeAt(j)
+        if (c === 92) { raw += text.slice(from, j) + (text[j + 1] ?? ""); j += 2; from = j; continue }
+        if (c === 34) break
         j++
       }
+      raw += text.slice(from, Math.min(j, text.length))
       i = j + 1
       // A string is a key when the next non-space character is ':'.
       let k = i
-      while (k < text.length && /\s/.test(text[k]!)) k++
+      while (k < text.length && isSpace(text.charCodeAt(k), text[k]!)) k++
       if (text[k] === ":" && stack.length) {
         const level = stack[stack.length - 1]!
         const path = level.path ? `${level.path}.${raw}` : raw

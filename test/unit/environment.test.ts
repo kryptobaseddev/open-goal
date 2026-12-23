@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { compareEnvironment, captureEnvironment, environmentLine } from "../../src/verify/environment"
 import { parseContract } from "../../src/contract/parse"
@@ -94,4 +95,27 @@ criteria:
   })
   expect(outcome.passed).toBe(true)
   expect(outcome.lines[0]).toBe("ENVIRONMENT changed since the last verdict: package.json 0.12.1 → 0.12.2")
+})
+
+// T327 AC2: git must read the project it is given, not whatever directory the process runs in.
+test("captureEnvironment reads HEAD and the tag from the root it is given, from another cwd", () => {
+  const repo = realpathSync(mkdtempSync(join(tmpdir(), "ocgoal-env-repo-")))
+  const elsewhere = realpathSync(mkdtempSync(join(tmpdir(), "ocgoal-env-cwd-")))
+  const cwd = process.cwd()
+  try {
+    const git = (...args: string[]) => Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", ...args], { cwd: repo })
+    git("init", "-q")
+    writeFileSync(join(repo, "package.json"), JSON.stringify({ version: "9.9.9" }))
+    git("add", "package.json")
+    git("commit", "-qm", "init")
+    git("tag", "v9.9.9")
+    const head = git("rev-parse", "HEAD").stdout.toString().trim()
+    expect(head).toMatch(/^[0-9a-f]{40}$/)
+    process.chdir(elsewhere)
+    expect(captureEnvironment(repo, 1)).toEqual({ at: 1, packageVersion: "9.9.9", head, tagCommit: head, tagOnHead: true })
+  } finally {
+    process.chdir(cwd)
+    rmSync(repo, { recursive: true, force: true })
+    rmSync(elsewhere, { recursive: true, force: true })
+  }
 })

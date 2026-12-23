@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test"
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs"
+import { mkdtempSync, mkdirSync, readdirSync, writeFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DEFAULT_REGISTRY_PATH, Registry } from "../../src/engine/registry"
@@ -135,4 +135,17 @@ describe("goal registry (T026)", () => {
     expect(first.registry.list().map((g) => g.slug)).toEqual(["one"])
     expect(second.registry.list().map((g) => g.slug)).toEqual(["two"])
   })
+})
+
+// T327 AC3: the temp file is written beside the registry, so the rename never
+// crosses a filesystem (EXDEV). An unusable TMPDIR proves the write never goes there.
+test("a registry write never touches os.tmpdir(): the temp file sits beside the target", () => {
+  const { path } = freshRegistry()
+  const src = join(import.meta.dir, "../../src/engine/registry.ts")
+  const script = `import { Registry } from ${JSON.stringify(src)}; new Registry(${JSON.stringify(path)}).update("/p", "g", { title: "g", status: "running", updatedAt: 1 })`
+  const child = Bun.spawnSync(["bun", "-e", script], { env: { ...process.env, TMPDIR: join(path, "..", "no-such-tmpdir") } })
+  expect(child.stderr.toString()).toBe("")
+  expect(child.exitCode).toBe(0)
+  expect(new Registry(path).list().map((g) => g.slug)).toEqual(["g"])
+  expect(readdirSync(join(path, ".."))).toEqual(["registry.json"])
 })
