@@ -28,7 +28,7 @@ export type TargetLike = {
 
 export type Staleness =
   | { stale: false }
-  | { stale: true; code: "answered" | "expired" | "superseded" | "target-changed" | "missing"; reason: string }
+  | { stale: true; code: "answered" | "expired" | "superseded" | "target-changed" | "missing" | "moot"; reason: string }
 
 const OPEN = ["pending", "interrupted"]
 
@@ -56,7 +56,7 @@ export function sameTarget(
 /** The full check the engine uses before re-presenting: staleness + tuple. */
 export function staleDecision(
   request: DecisionLike,
-  bound: { slug: string; runId?: string; sessionID?: string; lock: string },
+  bound: { slug: string; runId?: string; sessionID?: string; lock: string; status?: string },
   current: TargetLike | undefined,
   now = Date.now(),
 ): Staleness {
@@ -64,5 +64,8 @@ export function staleDecision(
   if (base.stale) return base
   if (!sameTarget(bound, current))
     return { stale: true, code: "target-changed", reason: "the goal generation or owning session changed; the old review is invalid" }
+  // T317: a decision about a live run is moot once the run was aborted (by a lead acting directly, say).
+  if (bound.status !== undefined && bound.status !== "aborted" && current?.status === "aborted")
+    return { stale: true, code: "moot", reason: "the run was aborted after this decision was raised; it is moot" }
   return { stale: false }
 }

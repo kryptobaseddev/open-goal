@@ -687,10 +687,18 @@ export class GoalApp {
   /** Resolves whether a form was asked (the TUI dialog is offered either way). */
   private decide(sessionID: string | undefined, slug: string, kind: DecisionKind, message: EngineMessage, extra: Record<string, unknown> = {}, origin?: DecisionOrigin): Promise<boolean> {
     if (!sessionID) { this.noticeM(sessionID, message); return Promise.resolve(false) }
-    // T197: a new decision supersedes the session's open ones (create cancels
+    // T317: a session's own request never removes an engine-raised decision or
+    // a confirmation the owner started, and an engine decision never removes the
+    // owner's confirmation: each stands beside the new one, its form untouched.
+    // Supersede is not reversible (a withdrawal cannot bring a cancelled card
+    // back), so the card is never cancelled in the first place.
+    const sessionRequest = origin === "tool" || extra.raisedBy === "session"
+    const keep = (open: DecisionRequest) => sessionRequest ? open.kind !== "owner-operation" || this.isOwnerRaised(open)
+      : kind !== "owner-operation" && open.kind === "owner-operation" && this.isOwnerRaised(open)
+    // T197: a new decision supersedes the session's other open ones (create cancels
     // them); a native form this host created for one is withdrawn with it.
     for (const open of this.decisions.all(sessionID)) {
-      if (!["pending", "interrupted"].includes(open.status)) continue
+      if (!["pending", "interrupted"].includes(open.status) || keep(open)) continue
       // Any form bound to it closes too (a question-tool form included), or it
       // would hold the session and the new decision would never be asked.
       this.withdrawDecisionForm(open, { any: true })
@@ -703,7 +711,7 @@ export class GoalApp {
       candidates: Object.fromEntries(message.choices.filter((c) => c.act === "start" && c.arg).map((c) => [c.arg!, this.decisionTarget(c.arg!)])),
       title: message.id, message, extra, createdAt: now, expiresAt: 0, expiryPolicy: "target", issuerPID: process.pid,
       question: `${message.id}\n${renderMessage(message)}\nGoal: ${slug}; run: ${target.runId ?? "draft"}; lock: ${target.lock || "picker"}.\nOnly an offered option executes its described operation; commentary is not consent.`,
-    })
+    }, { keep })
     const decisionId = request.id
     this.publishDecision(request)
     // T070: guidance-only rows (no act) are MARKED as guidance in the payload
@@ -1187,6 +1195,7 @@ export class GoalApp {
         if (this.pendingFormDecisions.get(request.sessionID)?.decisionId === request.id) this.pendingFormDecisions.delete(request.sessionID)
         this.store.ledger(request.slug, { type: "decision-declined", decision: request.id, actionExecuted: false })
         void this.rpc?.events.emit("decision.resolved", { sessionID: request.sessionID, kind: request.kind, decisionId: request.id, via: "form-guidance" }).catch(() => {})
+        this.republishOpenDecision(request.sessionID)
         return
       }
       this.decisions.interruptForm(request.id)
@@ -1204,7 +1213,7 @@ export class GoalApp {
    */
   private silenceDecision(request: DecisionRequest, stale: { code: string; reason: string }) {
     if (stale.code === "answered") return
-    const status = stale.code === "expired" ? "expired" : stale.code === "superseded" ? "cancelled" : "failed"
+    const status = stale.code === "expired" ? "expired" : stale.code === "superseded" || stale.code === "moot" ? "cancelled" : "failed"
     this.decisions.update(request.id, { status: status as any, result: stale.reason })
     this.store.ledger(request.slug, { type: "decision-silenced", decision: request.id, kind: request.kind, code: stale.code, reason: stale.reason, actionExecuted: false })
   }
@@ -1268,6 +1277,7 @@ export class GoalApp {
       const message = `Owner decision ${withdrawn.id} (${withdrawn.title}, goal ${withdrawn.slug}) was withdrawn by ${by} before it was answered; nothing executed and it will not be asked again.`
       void this.rpc?.events.emit("decision.resolved", { sessionID: withdrawn.sessionID, kind: withdrawn.kind, decisionId: withdrawn.id, via: "withdrawn", message }).catch(() => {})
       await this.transcript(withdrawn.sessionID, `◎ ${message}`)
+      this.republishOpenDecision(withdrawn.sessionID)
       return message
     })
   }
@@ -1281,8 +1291,34 @@ export class GoalApp {
    *  decision would cancel it (T197 supersede), so a session's own request is
    *  refused while it stands. */
   private ownerHeldDecision(sessionID: string): DecisionRequest | undefined {
-    return this.decisions.all(sessionID).find((p) => ["pending", "interrupted"].includes(p.status) && !reviewExpired(p)
-      && p.kind === "owner-operation" && this.isOwnerRaised(p))
+    return this.decisions.all(sessionID).find((p) => {
+      if (!["pending", "interrupted"].includes(p.status) || reviewExpired(p) || p.kind !== "owner-operation" || !this.isOwnerRaised(p)) return false
+      // T317: one made stale meanwhile (a lead aborted or archived the run directly) is closed as moot and holds nothing.
+      const stale = staleDecision(p, p.target, this.decisionTarget(p.slug))
+      if (stale.stale) this.closeStale(p, stale)
+      return !stale.stale
+    })
+  }
+
+  /** T317: silence a stale open decision and close every surface showing it. */
+  private closeStale(request: DecisionRequest, stale: { code: string; reason: string }) {
+    this.silenceDecision(request, stale)
+    this.withdrawDecisionForm(request, { any: true })
+    if (this.pendingDecisions.get(request.sessionID)?.id === request.id) this.pendingDecisions.delete(request.sessionID)
+    if (this.pendingFormDecisions.get(request.sessionID)?.decisionId === request.id) this.pendingFormDecisions.delete(request.sessionID)
+    const message = `Owner decision ${request.id} (${request.title}, goal ${request.slug}) was closed: ${stale.reason}. Nothing executed.`
+    void this.rpc?.events.emit("decision.resolved", { sessionID: request.sessionID, kind: request.kind, decisionId: request.id, via: "moot", message }).catch(() => {})
+  }
+
+  /** T317: once a session's request closes, the decision it stood beside is the session's open card again. */
+  private republishOpenDecision(sessionID: string) {
+    this.restorePendingDecision(sessionID)
+    const pending = this.pendingDecisions.get(sessionID)
+    const request = pending ? this.decisions.get(pending.id) : undefined
+    if (!request) return
+    const stale = staleDecision(request, request.target, this.decisionTarget(request.slug))
+    if (stale.stale) return this.closeStale(request, stale)
+    this.publishDecision(request)
   }
 
   /** T297: a pending confirmation the owner or the engine started on this run, in any
@@ -2309,7 +2345,8 @@ export class GoalApp {
         const target = action === "start" && arg ? request.candidates[arg] ?? request.target : request.target
         const current = this.decisionTarget(target.slug)
         // T197: status-free kinds stay bound to the exact run and lock; each act checks its own status.
-        const statusMoved = !STATUS_FREE_KINDS.has(request.kind) && current.status !== target.status
+        // T317: so do confirmations the owner started; an engine decision raised beside one (needs_review) does not void it.
+        const statusMoved = !STATUS_FREE_KINDS.has(request.kind) && !(request.kind === "owner-operation" && this.isOwnerRaised(request)) && current.status !== target.status
         // ...and to the baseline they were offered on: a bless or rebase offered
         // before the baseline moved must not move it again (or back).
         const baseMoved = STATUS_FREE_KINDS.has(request.kind) && typeof request.extra.base === "string"

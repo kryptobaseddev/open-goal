@@ -132,10 +132,11 @@ export class OwnerReviewStore<T extends ReviewRequest> {
       return p
     })
   }
-  create(input: Omit<T, "id" | "status">, options: { keepOthers?: boolean } = {}): T {
+  /** `keep` (T317) names open reviews of the session the new one stands beside instead of cancelling. */
+  create(input: Omit<T, "id" | "status">, options: { keepOthers?: boolean; keep?: (p: T) => boolean } = {}): T {
     return this.mutate((data) => {
       if (!options.keepOthers) for (const p of Object.values(data.requests))
-        if (p.sessionID === input.sessionID && ["pending", "interrupted"].includes(p.status)) p.status = "cancelled"
+        if (p.sessionID === input.sessionID && ["pending", "interrupted"].includes(p.status) && !options.keep?.(p)) p.status = "cancelled"
       // T309: a record this process issues carries its start time beside its pid.
       const p = { ...input, ...(input.issuerPID === process.pid && input.issuerStartedAt === undefined ? { issuerStartedAt: issuerStart() } : {}), id: randomUUID(), status: "pending" } as T
       // The nonce is in the displayed question and must match the actual
