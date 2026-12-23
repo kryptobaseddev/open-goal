@@ -33,6 +33,9 @@
 // @(a|b)) is refused only at the top level of a command; one nested inside a
 // subshell, a quoted $( ) or a zsh -c string is not read, and main never read
 // any of them. Owner rule: guard against accidents, not adversaries.
+// Also in that class (T294 follow-up): a process substitution (<( ), >( ))
+// inside a double-quoted $( ) or a bash -c string is not read, and main allowed
+// those too. Process substitutions nested more than 16 deep are refused unread.
 import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { targetPaths } from "../engine/write-guard"
@@ -328,6 +331,9 @@ export function processSubstitutions(command: string): { inner: string[]; outer:
   return inner.length ? { inner, outer: outer + command.slice(from) } : undefined
 }
 
+/** How deeply process substitutions may nest before the guard refuses instead of reading them. */
+const MAX_SUBSTITUTION_DEPTH = 16
+
 const SEPARATORS = new Set([";", "&&", "||", "|", "&", "(", ")", ";;"])
 /** Commands that never write: their path arguments may name the host store (to read it). Everything else is deny by default. */
 const READ_ONLY = new Set(["ls", "cat", "head", "tail", "less", "more", "stat", "wc", "file", "grep", "egrep", "fgrep", "rg", "du", "df", "realpath", "readlink", "basename", "dirname", "test", "[", "echo", "printf", "diff", "cmp", "shasum", "sha256sum", "md5", "md5sum", "jq", "true", "false", "pwd", "which", "type"])
@@ -582,8 +588,9 @@ export class HostGuard {
     return this.guarded(p, cwd, above) !== undefined
   }
 
-  /** The refusal for one tool call, or undefined. */
-  check(tool: string, input: any, cwd: string): string | undefined {
+  /** The refusal for one tool call, or undefined. `nest` is internal: the process-substitution
+   *  depth reached, and the (directory, command) pairs already judged harmless in this call. */
+  check(tool: string, input: any, cwd: string, nest: { depth: number; seen: Set<string> } = { depth: 0, seen: new Set() }): string | undefined {
     const refuse = (root: Root) => `That path belongs to ${root.what}. No agent may write it, by any spelling.`
     if (tool === "shell" || tool === "bash" || tool === "execute") {
       const command = typeof input?.command === "string" ? input.command : ""
@@ -621,13 +628,20 @@ export class HostGuard {
       // T294: a separate pass that only refuses. Each process substitution's command is checked on
       // its own, from the workdir and every directory the command points at, and so is the command
       // around it with the /dev/fd path in its place. Neither changes the outer parse or its cwd.
+      // Each (directory, body) pair is judged once per call, and nesting deeper than
+      // MAX_SUBSTITUTION_DEPTH is refused unread (fail closed), so nesting cannot multiply the work.
       const subs = processSubstitutions(command)
       if (subs) {
-        for (const inner of subs.inner) for (const dir of [workdir, ...found.points!]) {
-          const r = this.check(tool, { command: inner, workdir: dir }, cwd)
+        if (nest.depth >= MAX_SUBSTITUTION_DEPTH) return `${refuse(this.roots[0]!)} (process substitutions nested too deeply to read, over ${MAX_SUBSTITUTION_DEPTH} levels; unnest them)`
+        const deeper = { depth: nest.depth + 1, seen: nest.seen }
+        for (const inner of subs.inner) for (const dir of new Set([workdir, ...found.points!.map((p) => resolve(workdir, p))])) {
+          const key = `${dir}\0${inner}`
+          if (nest.seen.has(key)) continue
+          const r = this.check(tool, { command: inner, workdir: dir }, cwd, deeper)
           if (r) return r
+          nest.seen.add(key)
         }
-        return this.check(tool, { command: subs.outer, workdir }, cwd)
+        return this.check(tool, { command: subs.outer, workdir }, cwd, nest)
       }
       return undefined
     }
