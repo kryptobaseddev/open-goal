@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
+import { breakStale, claim, processStart, removeIfSame, startedAfter } from "./lineage-store"
 
 export type ReviewRequest = {
   id: string
@@ -15,6 +16,8 @@ export type ReviewRequest = {
    * and sealed launch approvals remain timed by default. */
   expiryPolicy?: "time" | "target"
   issuerPID: number
+  /** T309: when the issuing process started (epoch ms), so a reused pid is not taken for it. */
+  issuerStartedAt?: number
   status: "pending" | "interrupted" | "executing" | "succeeded" | "rejected" | "commented" | "cancelled" | "expired" | "failed"
   formID?: string
   fieldKey?: string
@@ -43,6 +46,20 @@ export const processAlive = (pid: number): boolean => {
   try { process.kill(pid, 0); return true } catch (error: any) { return error?.code === "EPERM" }
 }
 
+let ownStart: number | undefined
+/** This process's start time, as ps reports it (read once). */
+export const issuerStart = (): number => ownStart ??= processStart(process.pid) ?? Date.now()
+
+/** T309: another live process, still the one that wrote the record (not a reused pid), owns it.
+ * A record with no issuerStartedAt is judged by its pid alone, never as reused. */
+export function ownedElsewhere(p: Pick<ReviewRequest, "issuerPID" | "issuerStartedAt">): boolean {
+  return p.issuerPID !== process.pid && processAlive(p.issuerPID) && !(p.issuerStartedAt !== undefined && startedAfter(p.issuerPID, p.issuerStartedAt))
+}
+
+/** Lock contention is waited out, briefly, rather than failed (T309). */
+const LOCK_WAIT_MS = 2000
+const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+
 /** The host-owned sidecar is outside individual runs, so authoring sessions
  * can recover approvals before any run exists. A short cross-process lock
  * makes reservation one-use even when two servers share a project folder.
@@ -69,15 +86,24 @@ export class OwnerReviewStore<T extends ReviewRequest> {
   protected mutate<R>(fn: (data: ReviewData<T>) => R): R {
     mkdirSync(dirname(this.file), { recursive: true })
     const lock = `${this.file}.lock`
-    // Do not steal an active lock. An abandoned lock can be recovered only
-    // after its recorded process has exited, never merely because it is old.
-    if (existsSync(lock)) {
-      const pid = Number(readFileSync(lock, "utf8"))
-      if (Number.isInteger(pid) && pid > 0 && !processAlive(pid)) unlinkSync(lock)
+    // Do not steal an active lock. T311: the lock names its owner (pid, start
+    // time, token), as the lineage lock does (T263); it is broken only when that
+    // owner is gone or its pid was reused, by one breaker at a time (breakStale),
+    // and released only while it is still this writer's (removeIfSame).
+    // T309: a live holder is waited for, with backoff, for up to LOCK_WAIT_MS.
+    const token = randomUUID()
+    const started = Date.now()
+    let raw: string | undefined
+    for (let delay = 5; raw === undefined; delay = Math.min(delay * 2, 200)) {
+      try {
+        raw = claim(lock, token)
+      } catch (error: any) {
+        if (error?.code !== "EEXIST" || Date.now() - started >= LOCK_WAIT_MS) throw error
+        breakStale(lock)
+        if (existsSync(lock)) pause(delay)
+      }
     }
-    const fd = openSync(lock, "wx", 0o600)
     try {
-      writeFileSync(fd, String(process.pid))
       const data = this.read()
       const result = fn(data)
       const tmp = `${this.file}.${randomUUID()}.tmp`
@@ -85,7 +111,7 @@ export class OwnerReviewStore<T extends ReviewRequest> {
       try { writeFileSync(output, `${JSON.stringify(data, null, 2)}\n`); fsyncSync(output) } finally { closeSync(output) }
       renameSync(tmp, this.file)
       return result
-    } finally { closeSync(fd); unlinkSync(lock) }
+    } finally { removeIfSame(lock, raw, token) }
   }
   all(sessionID?: string): T[] {
     return Object.values(this.read().requests).filter((p) => !sessionID || p.sessionID === sessionID)
@@ -108,7 +134,8 @@ export class OwnerReviewStore<T extends ReviewRequest> {
     return this.mutate((data) => {
       if (!options.keepOthers) for (const p of Object.values(data.requests))
         if (p.sessionID === input.sessionID && ["pending", "interrupted"].includes(p.status)) p.status = "cancelled"
-      const p = { ...input, id: randomUUID(), status: "pending" } as T
+      // T309: a record this process issues carries its start time beside its pid.
+      const p = { ...input, ...(input.issuerPID === process.pid && input.issuerStartedAt === undefined ? { issuerStartedAt: issuerStart() } : {}), id: randomUUID(), status: "pending" } as T
       // The nonce is in the displayed question and must match the actual
       // question field. A matching label in an unrelated form is not enough.
       p.question += `\nDecision: ${p.id}`
@@ -182,6 +209,7 @@ export class OwnerReviewStore<T extends ReviewRequest> {
       if (p.issuerPID !== process.pid && processAlive(p.issuerPID)) return undefined
       p.status = "executing"
       p.issuerPID = process.pid
+      p.issuerStartedAt = issuerStart()
       return p
     })
   }

@@ -180,6 +180,11 @@ export class GoalApp {
    *  overlapped another is tainted: its commits stay unattributed. Lost on
    *  reload. No act is ever granted on this record. */
   private openTurns = new Map<string, { objects: Map<string, Set<string>>; tainted: boolean }>()
+  /** T310: each open turn's starting commit set, read when its start event
+   *  arrived (start) or, before one did, at its first tool (beginTurn). */
+  private turnBegins = new Map<string, { begun: Promise<Map<string, Set<string> | undefined>>; start: boolean }>()
+  /** T310: sessions whose turn this engine marked open in the record ahead of turnStarted. */
+  private begunHere = new Set<string>()
   /** T197: the host-owned record store (start commit, pinned remote, audit
    *  attribution, mirror), outside the worktree, and the guard over it: both
    *  pinned at start from the host process's own environment. */
@@ -1727,7 +1732,9 @@ export class GoalApp {
       const run = this.runs.get(sid)
       facts.drives = run ? isActive(run.status) : undefined
       // T197: serialized like turnEnded, so a start never interleaves an end.
-      void this.serial(() => this.turnStarted(sid))
+      // T310: its starting commit set is read now (beginTurn), not then.
+      const begun = this.beginTurn(sid, true)
+      void this.serial(() => this.turnStarted(sid, begun))
     }
     if (type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted") {
       this.factsOf(sid).busy = false
@@ -1740,7 +1747,10 @@ export class GoalApp {
       // mid-turn gets its native form now (the decision is still unanswered)
       this.reaskDecisionForm(sid)
     }
-    if (type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted") void this.serial(() => this.turnEnded(sid))
+    if (type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted") {
+      this.turnBegins.delete(sid)
+      void this.serial(() => this.turnEnded(sid))
+    }
     const state = this.runs.get(sid)
     if (!state) return
     // T198: turns the run did not drive (an owner chat or read while it is
@@ -2296,18 +2306,51 @@ export class GoalApp {
   /** T197: a turn started. Every turn already in flight (here, or recorded
    *  by an earlier engine) taints it and is tainted by it; the commit objects
    *  that exist now are read, so only those created during it are its own. */
-  private async turnStarted(sid: string) {
+  private async turnStarted(sid: string, begun?: Promise<Map<string, Set<string> | undefined>>) {
+    const early = begun ? await begun : new Map<string, Set<string> | undefined>()
+    const objects = new Map<string, Set<string>>()
+    for (const { root } of this.delegatingRuns()) if (!objects.has(root)) { const o = early.has(root) ? early.get(root) : await commitObjects(root); if (o) objects.set(root, o) }
+    // Records are read after the awaits, so a turn begun meanwhile is kept.
     const runs = this.delegatingRuns().map((r) => ({ ...r, record: this.attr.read(r.state.runId) }))
     if (!runs.length) return
-    const recorded = new Set(runs.flatMap((r) => r.record?.openTurns ?? []))
+    // Turns this engine began are judged from its own serialized view
+    // (this.openTurns), never from the record its start events wrote ahead.
+    const recorded = new Set(runs.flatMap((r) => r.record?.openTurns ?? []).filter((s) => !this.begunHere.has(s)))
     recorded.delete(sid) // a new turn of a session means its earlier one ended
     const others = new Set([...this.openTurns.keys(), ...recorded])
     others.delete(sid)
     for (const [other, turn] of this.openTurns) if (other !== sid) turn.tainted = true
-    const objects = new Map<string, Set<string>>()
-    for (const { root } of runs) if (!objects.has(root)) { const o = await commitObjects(root); if (o) objects.set(root, o) }
     this.openTurns.set(sid, { objects, tainted: others.size > 0 })
-    for (const { state, record } of runs) if (record) this.attr.write(state.runId, { ...record, openTurns: [...new Set([...record.openTurns, sid])] })
+    for (const { state, record } of runs) if (record && !record.openTurns.includes(sid)) this.attr.write(state.runId, { ...record, openTurns: [...record.openTurns, sid] })
+  }
+
+  /** T310: a turn's starting commit set is read when its start event arrives
+   *  (or, failing that, before its first tool runs: execute.before awaits it),
+   *  never when the serial queue reaches turnStarted: by then the turn may
+   *  have committed, and its commit would count as already there. The turn is
+   *  also marked open in the record now, so the record never shows it closed
+   *  before turnEnded journals it. */
+  private beginTurn(sid: string, start = false): Promise<Map<string, Set<string> | undefined>> | undefined {
+    const known = this.turnBegins.get(sid)
+    // A set begun by an earlier start event whose end never arrived is stale:
+    // a new start reads afresh. One begun by this turn's first tool is kept.
+    if (known && !(start && known.start)) return known.begun
+    const runs = this.delegatingRuns()
+    if (!runs.length) return undefined
+    // A turn the record already lists as open was opened by an earlier engine
+    // (a reload mid-turn): it keeps tainting the turns that overlap it.
+    if (!runs.some(({ state }) => this.attr.read(state.runId)?.openTurns.includes(sid))) this.begunHere.add(sid)
+    for (const { state } of runs) {
+      const record = this.attr.read(state.runId)
+      if (record && !record.openTurns.includes(sid)) this.attr.write(state.runId, { ...record, openTurns: [...record.openTurns, sid] })
+    }
+    const begun = (async () => {
+      const objects = new Map<string, Set<string> | undefined>()
+      for (const { root } of runs) if (!objects.has(root)) objects.set(root, await commitObjects(root))
+      return objects
+    })()
+    this.turnBegins.set(sid, { begun, start })
+    return begun
   }
 
   /** T197: a turn ended. The commit objects created during it are journaled
@@ -2319,16 +2362,20 @@ export class GoalApp {
   private async turnEnded(sid: string) {
     const turn = this.openTurns.get(sid)
     this.openTurns.delete(sid)
+    this.begunHere.delete(sid)
     for (const { state, root } of this.delegatingRuns()) {
+      if (!this.attr.read(state.runId)) continue
+      const before = turn?.objects.get(root)
+      const now = before ? await commitObjects(root) : undefined
+      const created = before && now ? [...now].filter((sha) => !before.has(sha)) : []
+      const standing = created.length ? await this.standingIn(state, sid) : "unknown"
+      // T310: read after the awaits, so a turn another start event began
+      // meanwhile (beginTurn) is not written away.
       const record = this.attr.read(state.runId)
       if (!record) continue
       const wasOpen = record.openTurns.includes(sid)
       record.openTurns = record.openTurns.filter((s) => s !== sid)
-      const before = turn?.objects.get(root)
-      const now = before ? await commitObjects(root) : undefined
-      const created = before && now ? [...now].filter((sha) => !before.has(sha)) : []
       if (!created.length) { if (wasOpen) this.attr.write(state.runId, record); continue }
-      const standing = await this.standingIn(state, sid)
       const worker = standing === "worker" || standing === "descendant"
       const lead = !worker && !turn!.tainted && standing !== "unknown"
       const credited = worker || lead ? created : []
@@ -2336,11 +2383,14 @@ export class GoalApp {
       const kept = state.base.commit ? notAncestors(root, Object.keys(record.attribution), state.base.commit) : undefined
       const attribution = Object.fromEntries(Object.entries(record.attribution).filter(([sha]) => !kept || kept.has(sha)))
       for (const sha of credited) if (attribution[sha]?.as !== "worker") attribution[sha] = { by: sid, as }
-      this.attr.write(state.runId, { ...record, attribution })
       const left = created.filter((sha) => !credited.includes(sha))
+      // T310: journaled before the record closes the turn, so a reader that
+      // sees the turn closed (another process) also sees its journal entry.
+      // A stop in between leaves the turn open: the next engine taints.
       this.store.ledger(state.slug, { type: "commits-attributed", runId: state.runId, sessionID: sid, as: credited.length ? as : "none",
         ...(left.length ? { unattributed: left.slice(0, 50), why: standing === "unknown" ? "standing unknown" : "another turn overlapped" } : {}),
         commits: credited.slice(0, 50), count: credited.length })
+      this.attr.write(state.runId, { ...record, attribution })
     }
   }
 
@@ -3407,7 +3457,9 @@ export class GoalApp {
       }),
     )
     this.registrations.push(
-      await this.ctx.tool.hook("execute.before", (event: any) => {
+      await this.ctx.tool.hook("execute.before", async (event: any) => {
+        // T310: no tool of a turn runs before the turn's starting commit set is read.
+        await this.beginTurn(event.sessionID)
         const state = this.runs.get(event.sessionID)
         const live = [...this.runs.values()].filter((s) => !isTerminal(s.status))
         const contract = state && this.contractOf(state)

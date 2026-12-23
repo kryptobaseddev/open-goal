@@ -1,7 +1,7 @@
 // Parses and validates goal.yaml. Every rule here is one the write-goal skill
 // relies on to tell a loop-verifiable goal from a wish.
 import { createHash } from "node:crypto"
-import { parse as parseYamlPortable } from "yaml"
+import { parse as parseYamlPortable, parseDocument } from "yaml"
 import { type AdrDecision, adrIssues, loadAdrDecisions } from "./adr-guard"
 import { why } from "../util/why"
 import {
@@ -51,6 +51,12 @@ export type ParseOptions = {
   projectRoot?: string
   /** T180 — decisions to check instead of the on-disk projection (tests, or a caller that already loaded them). */
   decisions?: readonly AdrDecision[]
+  /**
+   * T307 — where the portable YAML parser's warnings go (an unresolved tag, say).
+   * Absent ⇒ process.emitWarning, as before; given, nothing reaches the host's
+   * stderr. Bun's built-in parser has no warnings.
+   */
+  onWarning?: (message: string) => void
 }
 
 const VAGUE = [
@@ -225,17 +231,25 @@ function parseCriteria(raw: unknown, path: string, prefix: "C" | "I", issues: Is
   })
 }
 
-type YamlParse = (text: string) => unknown
+type YamlParse = (text: string, onWarning?: (message: string) => void) => unknown
 /** Bun's built-in parser inside OpenCode (unchanged behaviour); the portable `yaml` package on plain Node (the npm bin). */
 const bunYaml = (globalThis as { Bun?: { YAML?: { parse: YamlParse } } }).Bun?.YAML
-const parseYaml: YamlParse = (text) => (bunYaml ? bunYaml.parse(text) : parseYamlPortable(text))
+const parseYaml: YamlParse = (text, onWarning) => {
+  if (bunYaml) return bunYaml.parse(text)
+  if (!onWarning) return parseYamlPortable(text)
+  // T307: what yaml's parse() does, with its warnings handed to the caller instead of process.emitWarning.
+  const doc = parseDocument(text, { logLevel: "error" })
+  for (const warning of doc.warnings) onWarning(warning.message)
+  if (doc.errors.length) throw doc.errors[0]
+  return doc.toJS()
+}
 
 export function parseContract(text: string, options: ParseOptions = {}): ParseResult {
   const issues: Issue[] = []
   const lock = lockOf(text)
   let raw: unknown
   try {
-    raw = parseYaml(text)
+    raw = parseYaml(text, options.onWarning)
   } catch (error) {
     issues.push({ level: "error", path: "", message: `not valid YAML: ${why(error)}${yamlHint(text)}` })
     return { issues, lock }

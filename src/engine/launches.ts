@@ -1,4 +1,4 @@
-import { OwnerReviewStore, processAlive, type ReviewRequest } from "./owner-reviews"
+import { issuerStart, OwnerReviewStore, processAlive, type ReviewRequest } from "./owner-reviews"
 export { processAlive } from "./owner-reviews"
 
 export type LaunchActivity = { phase: "starting" | "rehearsal" | "check"; since: number; detail: string; completed: number; total: number; checkId?: string }
@@ -63,6 +63,7 @@ export class LaunchStore extends OwnerReviewStore<LaunchRequest> {
       if (Object.values(data.requests).some((other) => other.id !== id && other.status === "executing" && (other.slug === p.slug || other.sessionID === p.sessionID))) return undefined
       p.status = "executing"
       p.issuerPID = process.pid
+      p.issuerStartedAt = issuerStart()
       p.updatedAt = Date.now()
       return p
     })

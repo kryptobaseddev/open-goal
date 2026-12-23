@@ -1,7 +1,7 @@
 // The amendment and divergence state machine (v0.7/v0.8, T106, T124, T232):
 // propose, apply by policy, recover, resolve, revert and retire contract
 // generations. Pattern B: one class, because the members call each other
-// (proposeAmendment → applyByPolicy → retireAmendmentReviews →
+// (proposeAmendment → applyByPolicy → cancelSuperseded →
 // invalidateOldDecision; resolveAmendment → resolveRecovery). The host port
 // carries the serial queue, the shared maps (runs, the contract cache, the
 // timers, the pending-decision maps — the SAME objects GoalApp uses), the three
@@ -21,7 +21,7 @@ import type { DecisionStore } from "./decisions"
 import { processAlive, type LaunchStore } from "./launches"
 import { divergenceOf, divergenceRefusal, lockedContract, priorContract, type ContractCache } from "./locked-contract"
 import { ownerAmendmentMessage } from "./owner-intent"
-import { reviewExpired, selectedReviewChoice } from "./owner-reviews"
+import { ownedElsewhere, reviewExpired, selectedReviewChoice } from "./owner-reviews"
 import { classifyChange, policyAllows } from "./policy"
 import { adopt, liveRunOf, type RunReads } from "./run-reads"
 import { isActive, isTerminal, ownerCan, setStatus, type RunState } from "./state"
@@ -78,7 +78,9 @@ export class AmendmentFlow {
 
   /** Commit an approved generation into the live run and the contract cache, then persist the run. */
   private commitGeneration(state: RunState, approved: AmendmentRequest, contract: Contract, lock: string, text: string): RunWriteOutcome {
-    Object.assign(state, this.host.store.commitAmendment(approved))
+    const cancelled: AmendmentRequest[] = []
+    Object.assign(state, this.host.store.commitAmendment(approved, this.supersedeHooks(approved, cancelled)))
+    this.releaseSuperseded(approved, cancelled)
     delete state.claim
     delete state.verdict
     if (!contract.priority) delete state.priority
@@ -188,7 +190,6 @@ export class AmendmentFlow {
       throw new Error(`Policy amendment commit interrupted; its journal is kept for recovery on reload: ${String(error)}`)
     }
     this.host.amendmentReviews.update(p.id, { status: "succeeded", result: `Applied by the agent under the owner-set policy (${classes.join(", ")}); the owner may undo it with /goal revert ${state.slug}.` })
-    this.retireAmendmentReviews(approved)
     this.invalidateOldDecision(state)
     if (recovery) this.host.journal(state.slug, adopted, [{ type: "divergence-adopted", by: "agent-policy", decisionId: p.id, oldLock, newLock: nextLock, policyClasses: classes }])
     this.host.notice(state.sessionID, M.policyApplied(kind, classes.join(", "), diff.summary, state.slug))
@@ -295,7 +296,6 @@ export class AmendmentFlow {
         try {
           const adopted = this.commitGeneration(state, approved, next.contract!, next.lock, request.nextText)
           this.host.amendmentReviews.update(request.id, { status: "succeeded", result: `Adopted the disk contract as ${state.lock}; the goal stays paused.` })
-          this.retireAmendmentReviews(approved)
           this.invalidateOldDecision(state)
           this.host.journal(request.slug, adopted, [{ type: "divergence-adopted", by: "owner", decisionId: request.id, oldLock: request.lock, newLock: request.nextLock }])
           this.host.notice(request.sessionID, M.divergenceAdopted(request.slug))
@@ -346,7 +346,10 @@ export class AmendmentFlow {
     this.host.amendmentReviews.reserve(p.id)
     const result = amendedState(state, current, prior.contract, prior.lock, `owner reverted agent-policy change ${last.id}`, now)
     const approved = this.host.amendmentReviews.writeAhead(p.id, { state: result, acceptedAt: now })
-    const applied = this.host.store.commitAmendment(approved)
+    // T311: the same supersede hooks as commitGeneration.
+    const cancelled: AmendmentRequest[] = []
+    const applied = this.host.store.commitAmendment(approved, this.supersedeHooks(approved, cancelled))
+    this.releaseSuperseded(approved, cancelled)
     const from = state.lock
     Object.assign(state, applied)
     this.host.loaded.set(state.slug, { contract: prior.contract, lock: prior.lock, text: priorText })
@@ -502,7 +505,6 @@ export class AmendmentFlow {
       try {
         const amended = this.commitGeneration(state, approved, next.contract, next.lock, request.nextText)
         this.host.amendmentReviews.update(request.id, { status: "succeeded", result: `Amended ${state.slug} to ${state.lock}; the goal resumes.` })
-        this.retireAmendmentReviews(approved)
         if (ownerChat) this.host.journal(request.slug, amended, [{ type: "amendment-chat-resolved", decisionId: request.id, ownerMessageID: ownerChat.messageID, lock: state.lock, ok: true }])
         this.invalidateOldDecision(state)
         // v0.8.0 C2: an accepted amendment resumes in the same act. No second
@@ -519,16 +521,21 @@ export class AmendmentFlow {
   }
 
   recoverAmendmentCommits() {
+    // T309: first, before any commit below can throw or refuse.
+    this.restoreUnadopted()
     for (const p of this.host.amendmentReviews.all()) {
       if (p.status === "succeeded" && p.commit) { this.retireAmendmentReviews(p); continue }
-      if (p.status !== "executing" || p.issuerPID !== process.pid && processAlive(p.issuerPID)) continue
-      if (!p.commit) { this.host.amendmentReviews.update(p.id, { status: "failed", result: "Host interrupted before acceptance was journalled; review again." }); continue }
+      if (p.status !== "executing" || ownedElsewhere(p)) continue
+      // T309: claim the receipt first, so a peer starting now sees a live owner.
+      const claimed = this.host.amendmentReviews.claimRecovery(p.id)
+      if (!claimed) continue
+      if (!claimed.commit) { this.host.amendmentReviews.update(p.id, { status: "failed", result: "Host interrupted before acceptance was journalled; review again." }); continue }
       // Conflicting third-generation bytes fail setup rather than admitting
       // a worker with an inconsistent approved contract/state pair.
-      this.host.store.commitAmendment(p)
+      this.host.store.commitAmendment(claimed, this.supersedeHooks(claimed, []))
       // T232: only a commit that itself resumes the run (an owner acceptance)
       // resumes it after the restart; any other receipt keeps the run as is.
-      const resumes = p.commit.resumes === true
+      const resumes = claimed.commit.resumes === true
       this.host.amendmentReviews.update(p.id, { status: "succeeded", result: resumes ? "Recovered owner-accepted amendment; the goal resumes." : "Recovered the accepted amendment; the goal keeps its recorded status." })
       if (resumes) this.host.recoveredAmendmentRuns.add(p.runId)
       this.retireAmendmentReviews(p)
@@ -541,12 +548,64 @@ export class AmendmentFlow {
     const state = this.host.store.readRun(accepted.slug)
     if (!accepted.commit || this.host.amendmentReviews.get(accepted.id)?.status !== "succeeded"
       || state?.runId !== accepted.runId || state.lock !== accepted.nextLock) return
+    this.releaseSuperseded(accepted, this.cancelSuperseded(accepted))
+  }
+
+  /** Cancel the unanswered proposals an accepted generation supersedes and
+   * return them as they were. A live commit calls it from commitAmendment,
+   * before the run adopts the lock (T309). */
+  private cancelSuperseded(accepted: AmendmentRequest, cancelled: AmendmentRequest[] = []): AmendmentRequest[] {
     for (const other of this.host.amendmentReviews.all()) {
       if (other.id === accepted.id || other.slug !== accepted.slug || other.runId !== accepted.runId || other.lock !== accepted.lock
         || !["pending", "interrupted"].includes(other.status)) continue
-      this.host.amendmentReviews.update(other.id, { status: "cancelled", result: `Generation accepted by ${accepted.id}; this unanswered proposal was superseded, not replayed.` })
+      const done = this.host.amendmentReviews.supersede(other.id, accepted, `Generation accepted by ${accepted.id}; this unanswered proposal was superseded, not replayed.`)
+      if (!done) continue
+      // Recorded as it happens, so a throw from here on still restores it.
+      cancelled.push(done)
       this.host.store.ledger(accepted.slug, { type: "amendment-review-superseded", decisionId: other.id, acceptedDecisionId: accepted.id,
         lock: accepted.lock, nextLock: accepted.nextLock, actionExecuted: false })
+    }
+    return cancelled
+  }
+
+  /** The commit failed or was refused before the run adopted the lock: the
+   * proposals cancelled for it get their previous status back (T309). */
+  private restoreSuperseded(accepted: AmendmentRequest, cancelled: AmendmentRequest[], error: unknown) {
+    for (const other of cancelled) {
+      try {
+        const back = this.host.amendmentReviews.unsupersede(other.id, this.adopted)
+        if (back) this.host.store.ledger(accepted.slug, { type: "amendment-review-restored", decisionId: other.id, acceptedDecisionId: accepted.id,
+          status: back.status, reason: `the accepted generation was not adopted: ${String(error)}` })
+      } catch { /* its cancelledFor stamp lets startup recovery restore it */ }
+    }
+  }
+
+  private supersedeHooks(accepted: AmendmentRequest, cancelled: AmendmentRequest[]) {
+    return {
+      beforeAdopt: () => { this.cancelSuperseded(accepted, cancelled) },
+      adoptFailed: (error: unknown) => this.restoreSuperseded(accepted, cancelled, error),
+    }
+  }
+
+  /** T309: a review cancelled for a generation that run.json does not hold and
+   * whose acceptance never succeeded (a crash between the cancel and the run
+   * write) gets its previous status back. A commit recovered after this
+   * cancels it again just before it writes. */
+  private restoreUnadopted() {
+    for (const { request, by, lock } of this.host.amendmentReviews.restoreUnadopted(this.adopted))
+      this.host.store.ledger(request.slug, { type: "amendment-review-restored", decisionId: request.id, acceptedDecisionId: by,
+        status: request.status, reason: `run.json does not hold the generation ${lock} it was cancelled for, and its acceptance never succeeded` })
+  }
+
+  /** run.json (re-read now) holds the generation this review was cancelled for: never restore it. */
+  private readonly adopted = (p: AmendmentRequest) => {
+    const run = this.host.store.readRun(p.slug)
+    return !!p.cancelledFor && run?.runId === p.runId && run.lock === p.cancelledFor.lock
+  }
+
+  /** Once the lock is adopted, release the native forms of cancelled proposals. */
+  private releaseSuperseded(accepted: AmendmentRequest, cancelled: AmendmentRequest[]) {
+    for (const other of cancelled) {
       const forms = this.host.factsOf(other.sessionID).forms
       // Plugin contexts can lack Core's form.cancel capability. Release
       // only a sole nonce-bound obsolete review, never an unrelated form.

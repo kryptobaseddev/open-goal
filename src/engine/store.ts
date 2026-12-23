@@ -4,7 +4,7 @@
 // configured, it is still `.opencode/goals`, so existing projects are untouched.
 import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { dirname, join } from "node:path"
-import type { ParseResult } from "../contract/parse"
+import type { ParseOptions, ParseResult } from "../contract/parse"
 import { checkLockSettled, contractProvider, parseContract } from "../contract/provider"
 import type { RunState, RunWriter } from "./state"
 import { type Lineage, withLineage } from "./lineage-store"
@@ -89,11 +89,14 @@ export class Store {
    * so a refused burst cannot fill the ledger with the same refusal. */
   private readonly refused = new Set<string>()
   private readonly logLine: (line: string) => void
-  constructor(readonly root: string, roots: StoreRoots = resolveStoreRoots(root), options: { log?: (line: string) => void } = {}) {
+  /** T307: how readContract parses: the ADR projection root and where YAML warnings go; absent means the working directory and process.emitWarning, as always. */
+  private readonly contractOptions: Pick<ParseOptions, "projectRoot" | "onWarning">
+  constructor(readonly root: string, roots: StoreRoots = resolveStoreRoots(root), options: { log?: (line: string) => void; contract?: Pick<ParseOptions, "projectRoot" | "onWarning"> } = {}) {
     this.roots = roots
     this.goalsDir = roots.goals
     this.archiveDir = roots.archive
     this.logLine = options.log ?? ((line) => process.stderr.write(`${line}\n`))
+    this.contractOptions = options.contract ?? {}
   }
 
   dir(slug: string) {
@@ -157,7 +160,7 @@ export class Store {
     const path = options.archived ? join(this.archivedPath(slug), "goal.yaml") : this.contractPath(slug)
     if (!existsSync(path)) return undefined
     const text = readFileSync(path, "utf8")
-    return { ...parseContract(text, { slug }), text }
+    return { ...parseContract(text, { slug, ...this.contractOptions }), text }
   }
 
   /** T108: the raw bytes plus any duplicated object keys. JSON.parse silently
@@ -288,7 +291,7 @@ export class Store {
   /** Redo an accepted generation from a durable host write-ahead receipt.
    * Recovery runs before hooks admit work: consumers cannot see half of a
    * generation. Neither a new run nor an unexpected third lock is overwritten. */
-  commitAmendment(request: AmendmentRequest): RunState {
+  commitAmendment(request: AmendmentRequest, hooks: { beforeAdopt?: () => void; adoptFailed?: (error: unknown) => void } = {}): RunState {
     if (!request.commit || request.status !== "executing") throw new Error("Amendment has no host-recorded acceptance")
     const read = this.readContract(request.slug), state = this.readRun(request.slug)
     const next = parseContract(request.nextText, { slug: request.slug })
@@ -304,12 +307,24 @@ export class Store {
     // Carry that just-read generation so a legitimate amendment commit is
     // forward progress even when its write-ahead snapshot predates it.
     result.revision = Math.max(result.revision ?? 0, state.revision ?? 0)
-    this.writeContractSnapshot(request.slug, request.runId, request.lock, holds(read.text, request.lock) ? read.text : this.lockedText(request.slug, request.runId, request.lock))
-    this.writeContractSnapshot(request.slug, request.runId, request.nextLock, request.nextText)
-    if (!holds(read.text, request.nextLock)) this.writeAtomic(this.contractPath(request.slug), request.nextText)
-    if (state.lock !== request.nextLock) {
-      const write = this.writeRun(result)
-      if (!write.written) throw new Error(`The run row on disk is a newer generation (${write.disk.revision}) than this accepted amendment (${write.mine.revision}); the accepted generation was not written over it`)
+    // Everything fallible that writes nothing is prepared before beforeAdopt.
+    const lockedText = holds(read.text, request.lock) ? read.text : this.lockedText(request.slug, request.runId, request.lock)
+    const writesContract = !holds(read.text, request.nextLock)
+    // T309: what the new generation supersedes is persisted before any reader
+    // can see it adopted (goal.yaml, run.json), never after; a write that then
+    // fails or is refused before the run adopts the lock hands it back.
+    try {
+      hooks.beforeAdopt?.()
+      this.writeContractSnapshot(request.slug, request.runId, request.lock, lockedText)
+      this.writeContractSnapshot(request.slug, request.runId, request.nextLock, request.nextText)
+      if (writesContract) this.writeAtomic(this.contractPath(request.slug), request.nextText)
+      if (state.lock !== request.nextLock) {
+        const write = this.writeRun(result)
+        if (!write.written) throw new Error(`The run row on disk is a newer generation (${write.disk.revision}) than this accepted amendment (${write.mine.revision}); the accepted generation was not written over it`)
+      }
+    } catch (error) {
+      hooks.adoptFailed?.(error)
+      throw error
     }
     const generation = result.amendments.filter((a) => a.status === "accepted").length
     this.evidence(request.slug, request.runId, `amendment-${generation}-${request.id}`, {

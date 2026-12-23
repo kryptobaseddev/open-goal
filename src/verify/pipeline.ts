@@ -6,7 +6,7 @@ import type { Check, Contract, Criterion } from "../contract/types"
 import { isHostCheck } from "../contract/types"
 import { checkLock, type ContractProvider, type LockSkew } from "../contract/provider"
 import type { RunState } from "../engine/state"
-import { changedSince, isRepo, matchesAny, storeExcludePaths, worktreeBlob } from "../util/git"
+import { changedSince, isRepo, matchesAny, storeExcludePaths, worktreeBlob, type GitEnv } from "../util/git"
 import { runShell, tail, type ShellResult } from "../util/shell"
 import { decidedPassRow } from "../engine/flag-decision"
 import { bindingNote, captureFileDigests, demotionReason, inside, staleBindings, type StaleBinding } from "./evidence"
@@ -50,7 +50,7 @@ export type VerifyOutcome = {
   lockSkew?: LockSkew
 }
 
-export async function runHostCheck(check: Check, root: string, base: string | undefined, shell = runShell): Promise<{ pass: boolean; detail: string; raw?: unknown }> {
+export async function runHostCheck(check: Check, root: string, base: string | undefined, shell = runShell, env?: GitEnv): Promise<{ pass: boolean; detail: string; raw?: unknown }> {
   switch (check.kind) {
     case "command": {
       const runs: ShellResult[] = []
@@ -84,7 +84,7 @@ export async function runHostCheck(check: Check, root: string, base: string | un
       // fingerprint uses, so a criterion can never be satisfied (or broken) by
       // a run.json or ledger line.
       const excludes = storeExcludePaths(root).map((rel) => quoted(`:(exclude)${rel}`)).join(" ")
-      const cmd = isRepo(root)
+      const cmd = isRepo(root, env)
         ? `git grep -n -I -E -e ${quoted(check.pattern)} -- ${paths.map(quoted).join(" ")} ${excludes}`
         : `grep -rnIE --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=goals -e ${quoted(check.pattern)} ${paths.map(quoted).join(" ")}`
       const result = await shell(cmd, root, 120)
@@ -96,7 +96,7 @@ export async function runHostCheck(check: Check, root: string, base: string | un
       return { pass: matches.length === 0, detail: matches.length ? `${matches.length} match(es) remain, e.g.\n${matches.slice(0, 5).join("\n")}` : "no matches" }
     }
     case "diff": {
-      const changed = changedSince(root, base).filter((f) => matchesAny(f, check.paths))
+      const changed = changedSince(root, base, env).filter((f) => matchesAny(f, check.paths))
       return { pass: changed.length === 0, detail: changed.length ? `changed since start: ${changed.slice(0, 10).join(", ")}` : "unchanged since start" }
     }
     default:
@@ -152,7 +152,7 @@ export function checkQuotes(root: string, verdict: VerifierVerdict): { ok: boole
   return { ok: true }
 }
 
-export async function verifyClaim(contract: Contract, state: RunState, deps: { root: string; contractText: string; verifier?: VerifierRun; shell?: typeof runShell; onProgress?: (activity: RunState["activity"]) => void; environment?: string[]; loadCore?: () => Promise<ContractProvider>; /** T214: whether the store is out of the worker's reach where this verification runs. The caller declares it from its own adapter, never from the run record: that is in the same file a worker on an unguarded harness can write. Absent means no guard. */ guarded?: boolean; /** T214: the run's ledger, oldest first. The last owner word on a criterion within THIS run decides whether its recorded human pass counts. */ ledger?: () => LedgerRow[]; /** T214: what THIS PROCESS saw the owner decide on a criterion of this run: the typed command, the form, the TUI or a parent's act, each journaled as it was given. The only approval verification honours. Absent means none can be shown. */ receipts?: (criterionId: string) => "approve" | "reject" | undefined ; /** T283: the contract provider that wrote the run's current lock (lockProviderOf). */ lockProvider?: () => string | undefined }): Promise<VerifyOutcome> {
+export async function verifyClaim(contract: Contract, state: RunState, deps: { root: string; contractText: string; verifier?: VerifierRun; shell?: typeof runShell; onProgress?: (activity: RunState["activity"]) => void; environment?: string[]; loadCore?: () => Promise<ContractProvider>; /** T214: whether the store is out of the worker's reach where this verification runs. The caller declares it from its own adapter, never from the run record: that is in the same file a worker on an unguarded harness can write. Absent means no guard. */ guarded?: boolean; /** T214: the run's ledger, oldest first. The last owner word on a criterion within THIS run decides whether its recorded human pass counts. */ ledger?: () => LedgerRow[]; /** T214: what THIS PROCESS saw the owner decide on a criterion of this run: the typed command, the form, the TUI or a parent's act, each journaled as it was given. The only approval verification honours. Absent means none can be shown. */ receipts?: (criterionId: string) => "approve" | "reject" | undefined ; /** T283: the contract provider that wrote the run's current lock (lockProviderOf). */ lockProvider?: () => string | undefined; /** T307: the environment git runs in for diff, absent and protect checks; absent means this process's. */ env?: GitEnv }): Promise<VerifyOutcome> {
   const { root } = deps
   const integrity: string[] = []
   const lock = await checkLock(deps.contractText, state.lock, deps.loadCore)
@@ -170,8 +170,8 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
   if (contract.protect.length) {
     // T193: an owner-blessed path is exempt only while it still holds the exact
     // blob the owner blessed, so a later edit is caught again.
-    const blessed = (f: string) => !!state.blessed?.some((b) => b.path === f && worktreeBlob(root, f) === b.blob)
-    const touched = changedSince(root, state.base.commit).filter((f) => matchesAny(f, contract.protect) && !blessed(f))
+    const blessed = (f: string) => !!state.blessed?.some((b) => b.path === f && worktreeBlob(root, f, deps.env) === b.blob)
+    const touched = changedSince(root, state.base.commit, deps.env).filter((f) => matchesAny(f, contract.protect) && !blessed(f))
     if (touched.length) integrity.push(`protected paths were modified: ${touched.slice(0, 10).join(", ")}. Restore them; do not change the oracle to make it pass.`)
   }
 
@@ -259,7 +259,7 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
     // T063: the tracer shows live per-criterion progress through the checks
     state.activity = { kind: "verifying", since: state.activity?.since ?? Date.now(), detail: `check ${c.id} · ${index + 1}/${checkable.length}` }
     deps.onProgress?.(state.activity)
-    const r = await runHostCheck(c.check, root, state.base.commit, deps.shell)
+    const r = await runHostCheck(c.check, root, state.base.commit, deps.shell, deps.env)
     results.push({ id: c.id, pass: r.pass, by: "host", detail: r.detail, raw: r.raw })
   }
 
