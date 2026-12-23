@@ -265,7 +265,7 @@ export function dashboardLines(view: GoalView, tab: DashboardTab, now: number, w
       if (!items.length) continue
       lines.push({ text: label, tone, bold: true })
       rule()
-      for (const c of items) emit(`${c.invariant ? "I" : "C"} ${c.id} — ${c.statement}${c.by ? ` (${byLabel(c.by)})` : ""}`, tone)
+      for (const c of items) emit(`${c.invariant ? "I" : "C"} ${c.id} — ${c.statement}${c.by ? ` (${byLabel(c)})` : ""}`, tone)
     }
     if (view.steps.length) {
       lines.push({ text: "plan", tone: "base", bold: true })

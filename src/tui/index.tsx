@@ -479,7 +479,7 @@ export default {
                       <Show when={launchStatusText(goal().launch, goal())}>{(line) => <text fg={color("warning")} wrapMode="word">{line()}</text>}</Show>
                       <Show when={goal().details?.criteria?.length}><text fg={color("base")}><b>Evidence</b></text></Show>
                       <For each={goal().details?.criteria ?? []}>{(criterion) => (
-                        <text fg={color(criterion.status === "fail" ? "error" : "muted")} wrapMode="word">{`${criterion.id} [${criterion.status}] ${criterion.statement}${criterion.by ? ` (${byLabel(criterion.by)})` : ""}`}</text>
+                        <text fg={color(criterion.status === "fail" ? "error" : "muted")} wrapMode="word">{`${criterion.id} [${criterion.status}] ${criterion.statement}${criterion.by ? ` (${byLabel(criterion)})` : ""}`}</text>
                       )}</For>
                       <For each={goal().issues ?? []}>{(issue) => <text fg={color("error")} wrapMode="word">{issue}</text>}</For>
                       </scrollbox>

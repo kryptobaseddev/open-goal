@@ -137,5 +137,11 @@ describe("server view (T217)", () => {
       { type: "flag-fallback", criterion: "C2", reason: "below-threshold", stage: "routine" },
     ]
     expect(events.map((e) => timelineText(e))).toEqual(["C2 passed by internal decision (system-one, D1)", "retired by internal decision D2: the tag moved on", "flag on C2 goes to the owner: below-threshold at routine"])
+    // Review round 2: the /goal status text names the decider, its decision and its confidence durably.
+    expect(statusText(view)).toContain("✓ C2 the suite SHALL pass (decided internally by system-one, decision D1, confidence 0.9)")
+    expect(statusText(view)).toContain("✓ C1 proof.txt SHALL exist\n") // a host pass reads exactly as before
+    // a pass with no recorded detail still carries the label
+    const bare = buildGoalView({ state: { ...decided, criteria: { ...decided.criteria, C2: { ...decided.criteria.C2!, detail: undefined } } }, contract, timeline: [], awaitingUser: false, store })
+    expect(statusText(bare)).toContain("✓ C2 the suite SHALL pass (decided internally)")
   })
 })

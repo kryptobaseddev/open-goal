@@ -196,10 +196,15 @@ describe("the tabbed panel (T056 B/E)", () => {
       5,
     )
     expect(events.map((e) => e.kind)).toEqual(["flag-fallback", "retire-decided", "criterion-decided"])
-    const decided = { ...view, status: "running", reason: undefined, actionRequired: undefined, criteria: view.criteria.map((c) => (c.id === "C2" ? { ...c, status: "pass" as const, by: "decider" } : c)) }
+    // Review round 2: the progress tab names the decider, its decision and its confidence durably.
+    const detail = "decided internally by system-one, decision D1, confidence 0.9"
+    const decided = { ...view, status: "running", reason: undefined, actionRequired: undefined, criteria: view.criteria.map((c) => (c.id === "C2" ? { ...c, status: "pass" as const, by: "decider", detail } : c)) }
     const text = dashboardLines(decided, "progress", at, 200).map((l) => l.text).join("\n")
-    expect(text).toContain("C2 — p95 stays under 250ms across 3 runs (decided internally)")
-    expect(text).toContain("C1 — checkout tests green (host)")
+    expect(text).toContain(`C2 — p95 stays under 250ms across 3 runs (${detail})`)
+    expect(text).toContain("C1 — checkout tests green (host)") // another provenance reads exactly as before
+    // a pass with no recorded detail still carries the label
+    const bare = { ...decided, criteria: decided.criteria.map((c) => (c.id === "C2" ? { ...c, detail: undefined } : c)) }
+    expect(dashboardLines(bare, "progress", at, 200).map((l) => l.text).join("\n")).toContain("C2 — p95 stays under 250ms across 3 runs (decided internally)")
   })
 
   test("T065: dialogs carry a screen-fit digest, never the full text", () => {
