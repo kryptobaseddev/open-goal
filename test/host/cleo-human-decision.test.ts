@@ -72,16 +72,22 @@ const NONE_ACCEPTED = `no recorder agent is accepted, so a stored decision prove
 
 /**
  * A host whose goal has stopped for a human sign-off (C2), with the handles its steps need. `env` is the
- * server's own environment: which recorder agents it accepts (OCGOAL_DECIDER_AGENTS) is read there.
+ * server's own environment: which recorder agents it accepts (OCGOAL_DECIDER_AGENTS) and its own CLEO identity
+ * (CLEO_AGENT_ID, CLEO_SESSION_ID; T335) are read there. A variable set to undefined is removed, which is how
+ * a test starts a server that carries neither.
  */
-async function stoppedForSignOff(env: Record<string, string>) {
+async function stoppedForSignOff(env: Record<string, string | undefined>) {
   const worker = script((_req, turn) => {
     if (turn.trigger.includes("goal started") && turn.results === 0) return { toolCalls: [{ name: "write", args: { path: "done.txt", content: "status: ok\n" } }] }
     if (turn.trigger.includes("goal started") && turn.results === 1)
       return { toolCalls: [{ name: "goal_claim", args: { summary: "demo asks a reviewer to approve done.txt", evidence: { C1: "done.txt exists", C2: "a reviewer approved it" } } }] }
     return { text: "Nothing else to do." }
   })
-  const host = await goalHost(worker, { ".bin/cleo": CLEO, [`${STORE}/goal.yaml`]: GOAL }, { env: { PATH: `.bin:${process.env.PATH}`, ...env }, executable: [".bin/cleo"] })
+  const server: Record<string, string> = { PATH: `.bin:${process.env.PATH}` }
+  for (const [name, value] of Object.entries(env)) {
+    if (value !== undefined) server[name] = value
+  }
+  const host = await goalHost(worker, { ".bin/cleo": CLEO, [`${STORE}/goal.yaml`]: GOAL }, { env: server, executable: [".bin/cleo"] })
   const dir = join(host.project, STORE)
   const runFile = join(dir, "run.json")
   const ledgerFile = join(dir, "ledger.jsonl")
@@ -238,6 +244,60 @@ function one(stdout: string): string {
   expect(stdout.trimEnd().split("\n")).toHaveLength(1)
   return stdout
 }
+
+// T335: the engine refuses a stored decision recorded under its own CLEO_AGENT_ID or CLEO_SESSION_ID. A worker shell
+// inherits the server's environment, so a cleo call from it records under exactly those, which no run record names: such a
+// record passed every check before. Here the server carries exactly the record's agent and session; the lead's own
+// `ocg approve` (the rule is not the bin's, and it is run from a process that carries neither variable) proves the record
+// and writes the receipt; the engine then refuses it at verification, naming CLEO_SESSION_ID: the session is checked
+// first, so a server carrying both is refused by its session. The second step is the control: a server started without the
+// two variables honours the same steps, as before.
+test.skipIf(!NODE)("T335: the engine refuses a stored decision recorded under its own CLEO_AGENT_ID and CLEO_SESSION_ID, though the bin proved it; a server started without them honours the same steps", async () => {
+  const SESSION = "ses_lead_outside"
+  /** What the bin writes into run.json for C2, verbatim; the engine's own verdict replaces it. */
+  const RECEIPT = "approved through CLEO decision D-own by decider"
+  type SignOff = Awaited<ReturnType<typeof stoppedForSignOff>>
+  /** The lead's steps: the record, `ocg approve` from a process that carries neither variable (the two removed by name), and the receipt it writes. */
+  const approve = async (s: SignOff) => {
+    s.answer("decision-get", "D-own", { id: "D-own", confirmationState: "accepted", decidedBy: "agent", decision: `${s.question} → yes`, sessionId: SESSION, agent: LEAD_AGENT })
+    const approved = await s.ocg(["approve", "demo", ...s.flags, "--decision", "D-own"], { CLEO_AGENT_ID: undefined, CLEO_SESSION_ID: undefined })
+    expect(approved.code).toBe(0)
+    expect(JSON.parse(readFileSync(s.runFile, "utf8")).criteria.C2).toMatchObject({ status: "pass", by: "human", detail: RECEIPT })
+  }
+  /** The owner's Verify, then the run as it stands once the engine has re-judged the receipt (C2's detail is no longer the bin's). */
+  const verified = async (s: SignOff) => {
+    await s.host.client.session.command({ sessionID: s.sid, name: "goal", text: "verify" } as any)
+    await until(async () => ((await run(s.host)).criteria.C2?.detail === RECEIPT ? undefined : true), 60000)
+    return run(s.host)
+  }
+  const barred = await stoppedForSignOff({ OCGOAL_DECIDER_AGENTS: LEAD_AGENT, CLEO_AGENT_ID: LEAD_AGENT, CLEO_SESSION_ID: SESSION })
+  try {
+    await approve(barred)
+    // the engine, whose own environment names exactly that agent and session, does not honour the receipt
+    const after = await verified(barred)
+    expect(after.status).toBe("needs_review")
+    expect(after.criteria.C2).toMatchObject({ status: "unknown", by: "human" })
+    expect(after.criteria.C2.detail).toBe(
+      `A human pass routed through CLEO decision D-own is not honoured: cleo ask show → exit 4: decision D-own not found; cleo memory decision-get D-own: its recorder session "${SESSION}" is the CLEO_SESSION_ID of the process verifying it, which every shell it spawned inherited, so the record may be a worker's`,
+    )
+    const line = (await barred.verdicts()).at(-1)!.lines.join("\n")
+    expect(line).toContain("CLEO_SESSION_ID")
+    expect(line).not.toContain("CLEO_AGENT_ID")
+  } finally {
+    await barred.host.stop()
+  }
+  // the control: a server started without the two variables honours the same receipt
+  const clean = await stoppedForSignOff({ OCGOAL_DECIDER_AGENTS: LEAD_AGENT, CLEO_AGENT_ID: undefined, CLEO_SESSION_ID: undefined })
+  try {
+    await approve(clean)
+    const done = await verified(clean)
+    expect(done.status).toBe("complete")
+    expect(done.criteria.C2).toMatchObject({ status: "pass", by: "human" })
+    expect(done.criteria.C2.detail).toBe(`approved through CLEO decision D-own by decider (agent ${SESSION} (${LEAD_AGENT}))`)
+  } finally {
+    await clean.host.stop()
+  }
+}, 240000)
 
 // Review round 1: the engine fails closed while the host's session list is incomplete. A run that arrived by
 // disk (its worker session is one this host never had) is the one case a real host reports as incomplete from

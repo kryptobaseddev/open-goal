@@ -44,6 +44,9 @@ export const DECISION_USAGE = [
   `       env ${ACCEPTED_DECISION_AGENTS_VAR}=<id,id,…>   the CLEO agent ids whose stored decisions may settle a routine human criterion (owner configuration in this process's environment, never a contract; empty by default, so only the owner's own answer settles anything)`,
   "                                            list only agent ids that no worker in this project runs as: any process can set CLEO_AGENT_ID for its own cleo call.",
   "                                            the engine's own decider records carry no identity, and are refused as stored decisions until CLEO can attest the recorder",
+  "                                            the engine and the tick refuse a record under their own CLEO_AGENT_ID or CLEO_SESSION_ID (every shell they spawned inherited",
+  "                                            it); this bin is not subject to that rule, since it runs in the caller's shell. An OpenCode server or a tick started",
+  "                                            from a shell that carries a listed CLEO_AGENT_ID refuses every record under it: start them without one",
 ].join("\n")
 
 /**
@@ -164,7 +167,12 @@ export async function decideThroughCleo(options: { root: string; slug: string; a
   // can show. The accepted-agent check is therefore the ONLY guard here against a subagent the worker spawned,
   // whose session no run record names: a stored decision must be recorded by an agent the owner's environment
   // accepts (OCGOAL_DECIDER_AGENTS, read from this process's environment, never from a contract or a record).
-  const request = { decisionId, act, goal: { slug: run.slug, runId: run.runId }, criterion: humanDecisionCriterion(criterion), lineage: humanLineage(run), acceptedAgents: acceptedDecisionAgents(options.env ?? process.env) }
+  // T335: the rule that refuses a record under the verifier's own CLEO identity is the engine's and the tick's,
+  // not this bin's, so it verifies with no identity of its own. The bin runs in the caller's shell and its
+  // environment is the caller's own (a lead records a decision, then approves it in that shell), so a match
+  // here says nothing about a worker; and every receipt the bin writes is re-verified by the engine under the
+  // engine's own environment before it is honoured.
+  const request = { decisionId, act, goal: { slug: run.slug, runId: run.runId }, criterion: humanDecisionCriterion(criterion), lineage: humanLineage(run), acceptedAgents: acceptedDecisionAgents(options.env ?? process.env), ownIdentity: {} }
   const proof = await verifyHumanDecision(cleoRunner(options.env?.OCGOAL_CLEO_BIN ?? "cleo", HUMAN_DECISION_TIMEOUT_MS, options.root), request, HUMAN_DECISION_TIMEOUT_MS)
   if (!proof.proven)
     throw new DecisionError("E_DECISION_UNPROVEN", `CLEO decision ${decisionId} does not prove ${act} for ${criterion.id} of run ${run.runId}: ${proof.why}. Nothing was written; the criterion stays with the owner.`)

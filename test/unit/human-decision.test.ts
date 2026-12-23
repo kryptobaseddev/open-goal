@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test"
-import { parseContract } from "../../src/contract/parse"
+import { join } from "node:path"
+import { lockOf, parseContract } from "../../src/contract/parse"
 import type { CleoRun } from "../../src/engine/cleo-bridge"
-import { HUMAN_DECISION_TIMEOUT_MS, acceptedDecisionAgents, humanAskRequest, humanLineage, humanQuestion, isHumanCriterion, pendingHumanDecisions, verifyHumanDecision, verifyOwnerAnswer, type HumanDecisionRequest } from "../../src/engine/human-decision"
+import { HUMAN_DECISION_TIMEOUT_MS, acceptedDecisionAgents, humanAskRequest, humanDecisionRequest, humanLineage, humanQuestion, isHumanCriterion, ownCleoIdentity, pendingHumanDecisions, verifyHumanDecision, verifyOwnerAnswer, type HumanDecisionProof, type HumanDecisionRequest } from "../../src/engine/human-decision"
 import { initialRun, type RunState } from "../../src/engine/state"
+import { verifyClaim, type LedgerRow } from "../../src/verify/pipeline"
 
 // T278 — a kind:human criterion decided through CLEO. One module binds a CLEO
 // decision to one criterion of one run and proves it through two read-only
@@ -60,7 +62,7 @@ const memoryOnly = (record: unknown) => stub((argv) => (argv[0] === "ask" ? miss
 /** A cleo that answers `record` for `ask show` (and is never asked for a stored decision when that proves the owner). */
 const askOnly = (record: unknown) => stub((argv) => (argv[0] === "ask" ? ok(record) : missing(DECISION)))
 
-/** The request as the engine, the bin or the tick would build it for a test: the agent every test record is under is accepted. */
+/** The request as the engine, the bin or the tick would build it for a test: the agent every test record is under is accepted, and the verifier carries no CLEO identity of its own. */
 const ACCEPTED = { OCGOAL_DECIDER_AGENTS: "open-goal-lead" }
 const request = (extra: Partial<HumanDecisionRequest> = {}): HumanDecisionRequest => ({
   decisionId: DECISION,
@@ -69,6 +71,7 @@ const request = (extra: Partial<HumanDecisionRequest> = {}): HumanDecisionReques
   criterion: { id: "C2", statement: C2.statement, ask: "Was the marker approved?", owner: false },
   lineage: ["ses_worker"],
   acceptedAgents: acceptedDecisionAgents(ACCEPTED),
+  ownIdentity: {},
   ...extra,
 })
 
@@ -238,6 +241,115 @@ describe("a stored decision needs a named, accepted recorder (T278: fail closed)
     expect(none.why).toContain("no recorder agent is accepted")
     // and it is the record that is refused, whatever else it says: the refusal does not depend on its other fields
     await refused(memoryOnly(stored({ confirmationState: "proposed" })), "no recorder agent is accepted", request({ acceptedAgents: [] }))
+  })
+})
+
+// T335 — the CLEO identity of the process that verifies (ownCleoIdentity, from its own environment). A worker shell
+// inherits the environment of the process that spawned it, so a cleo call from that shell records under that process's
+// CLEO_AGENT_ID or CLEO_SESSION_ID; the engine and the tick, whose children are workers, refuse such a record. The bin
+// runs in the caller's shell and passes no identity (test/host/human-decision-bin.test.ts pins that boundary).
+const ROOT = join(import.meta.dir, "..", "..")
+/** The refusal that names the record's session as the verifier's own CLEO_SESSION_ID (human-decision.ts storedDecisionWhy). */
+const BY_SESSION = `its recorder session "ses_lead" is the CLEO_SESSION_ID of the process verifying it, which every shell it spawned inherited, so the record may be a worker's`
+/** The refusal that names the record's agent as the verifier's own CLEO_AGENT_ID. */
+const BY_AGENT = `its recorder agent "open-goal-lead" is the CLEO_AGENT_ID of the process verifying it, which every shell it spawned inherited, so the record may be a worker's`
+/** A host shell that runs nothing: every command passes. */
+const NO_SHELL = (async () => ({ exit: 0, stdout: "", stderr: "", ms: 1 })) as never
+
+describe("the verifier's own CLEO identity (T335: ownCleoIdentity)", () => {
+  test("CLEO_AGENT_ID and CLEO_SESSION_ID, trimmed; unset or blank means the key is absent, and each key stands alone", () => {
+    expect(ownCleoIdentity({})).toEqual({})
+    expect(ownCleoIdentity({ CLEO_AGENT_ID: undefined, CLEO_SESSION_ID: undefined })).toEqual({})
+    expect(ownCleoIdentity({ CLEO_AGENT_ID: "", CLEO_SESSION_ID: "   " })).toEqual({})
+    expect(ownCleoIdentity({ CLEO_AGENT_ID: "open-goal-lead" })).toEqual({ agent: "open-goal-lead" })
+    expect(ownCleoIdentity({ CLEO_SESSION_ID: "ses_lead" })).toEqual({ session: "ses_lead" })
+    expect(ownCleoIdentity({ CLEO_AGENT_ID: " open-goal-lead ", CLEO_SESSION_ID: " ses_lead" })).toEqual({ agent: "open-goal-lead", session: "ses_lead" })
+    // no other variable is read
+    expect(ownCleoIdentity({ OCGOAL_DECIDER_AGENTS: "open-goal-lead", CLEO_HOOK_PROVIDER: "claude-code" })).toEqual({})
+  })
+})
+
+describe("a stored decision recorded under the verifier's own CLEO identity is refused (T335)", () => {
+  const PROVEN: HumanDecisionProof = { proven: true, decider: "decider", recorder: "agent ses_lead (open-goal-lead)" }
+  const lead = `cleo ask show → exit 4: decision ${DECISION} not found; cleo memory decision-get ${DECISION}: `
+  const refused = async (ownIdentity: { agent?: string; session?: string }, sentence: string) => {
+    expect(await verifyHumanDecision(memoryOnly(stored()).runCleo, request({ ownIdentity }))).toEqual({ proven: false, why: lead + sentence })
+  }
+
+  test("proven with no identity of its own; refused under its agent, its session, or both, each naming its variable; another identity, or none at all, refuses nothing", async () => {
+    // the record: by a listed agent, from a session outside the lineage, and the verifier carries no CLEO identity
+    expect(await verifyHumanDecision(memoryOnly(stored()).runCleo, request())).toEqual(PROVEN)
+    expect(await verifyHumanDecision(memoryOnly(stored()).runCleo, request({ ownIdentity: {} }))).toEqual(PROVEN)
+    // each match alone refuses, and both together (the session is named first)
+    await refused({ agent: "open-goal-lead" }, BY_AGENT)
+    await refused({ session: "ses_lead" }, BY_SESSION)
+    await refused({ agent: "open-goal-lead", session: "ses_lead" }, BY_SESSION)
+    // compared trimmed and exact, as the lineage is
+    await refused({ agent: " open-goal-lead ", session: "  " }, BY_AGENT)
+    // an own identity naming some other agent or session refuses nothing, a case-different spelling included
+    expect(await verifyHumanDecision(memoryOnly(stored()).runCleo, request({ ownIdentity: { agent: "someone-else", session: "ses_elsewhere" } }))).toEqual(PROVEN)
+    expect(await verifyHumanDecision(memoryOnly(stored()).runCleo, request({ ownIdentity: { agent: "Open-Goal-Lead", session: "SES_LEAD" } }))).toEqual(PROVEN)
+    // a request that carries no ownIdentity at all (one built before T335) is read as no identity of its own, and does not throw
+    const bare: Partial<HumanDecisionRequest> = request()
+    delete bare.ownIdentity
+    expect(await verifyHumanDecision(memoryOnly(stored()).runCleo, bare as HumanDecisionRequest)).toEqual(PROVEN)
+    // the owner's own answer is proven whatever identity the verifier carries: read 1 is never subject to the rule
+    const owner = askOnly(ownerAnswer())
+    for (const ownIdentity of [{}, { agent: "open-goal-lead", session: "ses_lead" }]) expect(await verifyHumanDecision(owner.runCleo, request({ ownIdentity }))).toEqual({ proven: true, decider: "owner", recorder: "owner via ask-tool" })
+    expect(owner.calls).toEqual([
+      ["ask", "show", DECISION, "--json"],
+      ["ask", "show", DECISION, "--json"],
+    ]) // the stored read is never made
+  })
+})
+
+describe("the tick refuses a stored decision recorded under its own CLEO identity (T335)", () => {
+  // The tick's call site (src/cli/tick.ts) builds its request with humanDecisionRequest, from the run record and the tick's
+  // own environment: that is the request-building code executed here, wired as the tick wires the verification (no guard,
+  // no receipt, the decision re-verified through the tick's own request). The call site itself is never reached with a
+  // stored decision: src/engine/tick.ts holds every Stop for a run whose contract has a kind:human criterion before any
+  // verification, because no dispatched harness declares humanApproval (test/unit/tick-harness.test.ts and
+  // test/host/tick-forged-approval.test.ts pin that), and a criterion that is not kind:human is refused before any cleo call.
+  test("with the tick's environment naming the record's agent and session, a routed human pass is not honoured and the reason names the variable; without them it is honoured", async () => {
+    const state = initialRun(contract, { sessionID: "ses_worker", runId: "run-1", lock: lockOf(TEXT), now: 0 })
+    state.criteria.C2 = { status: "pass", by: "human", at: 1, detail: "approved by the owner", rejections: 0 }
+    // the word routed through CLEO: the ledger's approve line names a decision, and the record says C2 passed by a human
+    const events: LedgerRow[] = [
+      { type: "start", runId: "run-1" },
+      { type: "approve", criterion: "C2", runId: "run-1", source: "ocg", decision: DECISION },
+    ]
+    const tick = { OCGOAL_DECIDER_AGENTS: "open-goal-lead", CLEO_AGENT_ID: "open-goal-lead", CLEO_SESSION_ID: "ses_lead" }
+    // the request carries the tick's own identity, read from the tick's environment
+    expect(humanDecisionRequest(state, tick, { decisionId: DECISION, act: "approve", criterion: C2 })).toEqual({
+      decisionId: DECISION,
+      act: "approve",
+      goal: GOAL,
+      criterion: { id: "C2", statement: C2.statement, ask: "Was the marker approved?", owner: false },
+      lineage: ["ses_worker"],
+      acceptedAgents: ["open-goal-lead"],
+      ownIdentity: { agent: "open-goal-lead", session: "ses_lead" },
+    })
+    const verify = async (env: Record<string, string | undefined>) => {
+      const cli = memoryOnly(stored())
+      const outcome = await verifyClaim(contract, state, {
+        root: ROOT,
+        contractText: TEXT,
+        shell: NO_SHELL,
+        guarded: false,
+        ledger: () => events,
+        decision: (asked) => verifyHumanDecision(cli.runCleo, humanDecisionRequest(state, env, asked)),
+      })
+      return outcome.results.find((r) => r.id === "C2")!
+    }
+    const barred = await verify(tick)
+    expect(barred).toMatchObject({ pass: false, by: "human" })
+    expect(barred.detail).toBe(`A human pass routed through CLEO decision ${DECISION} is not honoured: cleo ask show → exit 4: decision ${DECISION} not found; cleo memory decision-get ${DECISION}: ${BY_SESSION}`)
+    // only the agent in the tick's environment: that variable is named
+    const agentOnly = await verify({ OCGOAL_DECIDER_AGENTS: "open-goal-lead", CLEO_AGENT_ID: "open-goal-lead", CLEO_SESSION_ID: undefined })
+    expect(agentOnly.detail).toBe(`A human pass routed through CLEO decision ${DECISION} is not honoured: cleo ask show → exit 4: decision ${DECISION} not found; cleo memory decision-get ${DECISION}: ${BY_AGENT}`)
+    // neither variable in the tick's environment: the same routed pass is honoured
+    const clean = await verify({ OCGOAL_DECIDER_AGENTS: "open-goal-lead" })
+    expect(clean).toMatchObject({ pass: true, by: "human", detail: `approved through CLEO decision ${DECISION} by decider (agent ses_lead (open-goal-lead))` })
   })
 })
 

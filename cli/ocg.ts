@@ -154,6 +154,9 @@ const USAGE = [
   "                only the owner's own answer settles anything). List only agent ids that no worker in this project runs",
   "                as: any process can set CLEO_AGENT_ID for its own cleo call. The engine's own decider records carry no",
   "                identity, and are refused as stored decisions until CLEO can attest the recorder.",
+  "                The engine and the tick refuse a record under their own CLEO_AGENT_ID or CLEO_SESSION_ID (every shell they",
+  "                spawned inherited it); this bin is not subject to that rule, since it runs in the caller's shell. Start the",
+  "                OpenCode server and the tick without a listed CLEO_AGENT_ID: under one they refuse every record it names.",
   "       cleo-goal start <slug> --session <harness session id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--json]   (start a validated goal on this harness)",
 ]
 const usage = (): never => {

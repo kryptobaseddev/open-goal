@@ -521,6 +521,25 @@ describe.skipIf(!NODE)("which recorder agents are accepted is owner configuratio
   }, 60000)
 })
 
+// T335 AC2: the rule that refuses a stored decision recorded under the verifier's own CLEO_AGENT_ID or CLEO_SESSION_ID is
+// the engine's and the tick's, whose children are workers. It is not the bin's: the bin runs in the caller's shell, whose
+// environment is the caller's own, so a lead who records a decision there and approves it in that shell is not refused, and
+// every receipt the bin writes is re-verified by the engine under the engine's own environment (test/host/
+// cleo-human-decision.test.ts). This pins that boundary; it holds on main too.
+describe.skipIf(!NODE)("T335 AC2: the rule is the engine's and the tick's", () => {
+  test("the bin accepts a record under its caller's own CLEO identity", async () => {
+    const f = fixture()
+    // the lead's record: by the listed agent, from a session the run record does not name
+    f.cleo.answer("memory decision-get", "D-lead", { id: "D-lead", confirmationState: "accepted", decidedBy: "agent", decision: `${question(f.waiter)} → yes`, sessionId: "ses_lead", agent: "open-goal-lead" })
+    // the bin's environment carries exactly that CLEO_AGENT_ID and CLEO_SESSION_ID, as the lead's own shell does
+    const accepted = await bin(f.root, f.cleo.dir, ["approve", "waiter", ...flags(f, "C2", "D-lead")], { CLEO_AGENT_ID: "open-goal-lead", CLEO_SESSION_ID: "ses_lead" })
+    expect(accepted.code).toBe(0)
+    expect(one(accepted.stdout)).toEqual({ ok: true, criterion: "C2", act: "approve", decision: "D-lead", decider: "decider" })
+    expect(f.run().criteria.C2).toMatchObject({ status: "pass", by: "human", detail: "approved through CLEO decision D-lead by decider" })
+    expect(f.ledger().at(-1)).toMatchObject({ type: "approve", criterion: "C2", decision: "D-lead", recorder: "agent ses_lead (open-goal-lead)" })
+  }, 60000)
+})
+
 describe.skipIf(!NODE)("AC3 with CLEO ids: the run's own CLEO identity is inside the lineage (T278 review round 2)", () => {
   test("a stored decision recorded by the session and the agent the run's start named is refused, though that agent is accepted, and nothing is written", async () => {
     const f = fixture()
