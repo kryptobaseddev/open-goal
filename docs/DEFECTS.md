@@ -466,4 +466,5 @@ Writing one takes a deliberate spelling, the adversarial class the guard's heade
 **Also not read (T294 follow-up)** a process substitution (`<( )`, `>( )`) inside a double-quoted `$( )` or a
 `bash -c` string is not read either; main allows these too, and they sit in the same accepted class. Process
 substitutions nested more than 16 deep are refused unread (fail closed), and each body is judged once per
-directory, so nesting cannot multiply the guard's work.
+directory. Distinct directories (a relative `cd` at each level) can still double the (directory, body) pairs
+per level, so one call may make at most 256 such checks; past that it refuses (fail closed, T306).

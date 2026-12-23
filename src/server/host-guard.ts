@@ -35,7 +35,8 @@
 // any of them. Owner rule: guard against accidents, not adversaries.
 // Also in that class (T294 follow-up): a process substitution (<( ), >( ))
 // inside a double-quoted $( ) or a bash -c string is not read, and main allowed
-// those too. Process substitutions nested more than 16 deep are refused unread.
+// those too. Process substitutions nested more than 16 deep, or needing more than
+// 256 (directory, body) checks in one call, are refused unread.
 import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { targetPaths } from "../engine/write-guard"
@@ -333,6 +334,9 @@ export function processSubstitutions(command: string): { inner: string[]; outer:
 
 /** How deeply process substitutions may nest before the guard refuses instead of reading them. */
 const MAX_SUBSTITUTION_DEPTH = 16
+/** How many (directory, body) checks the process-substitution pass may make in one top-level call
+ *  before it refuses instead: a relative cd at each level can double the directories per level. */
+const MAX_SUBSTITUTION_CHECKS = 256
 
 const SEPARATORS = new Set([";", "&&", "||", "|", "&", "(", ")", ";;"])
 /** Commands that never write: their path arguments may name the host store (to read it). Everything else is deny by default. */
@@ -589,8 +593,9 @@ export class HostGuard {
   }
 
   /** The refusal for one tool call, or undefined. `nest` is internal: the process-substitution
-   *  depth reached, and the (directory, command) pairs already judged harmless in this call. */
-  check(tool: string, input: any, cwd: string, nest: { depth: number; seen: Set<string> } = { depth: 0, seen: new Set() }): string | undefined {
+   *  depth reached, the (directory, command) pairs already judged harmless in this call, and the
+   *  count of (directory, body) checks made in this call (shared across every level). */
+  check(tool: string, input: any, cwd: string, nest: { depth: number; seen: Set<string>; checks: { n: number } } = { depth: 0, seen: new Set(), checks: { n: 0 } }): string | undefined {
     const refuse = (root: Root) => `That path belongs to ${root.what}. No agent may write it, by any spelling.`
     if (tool === "shell" || tool === "bash" || tool === "execute") {
       const command = typeof input?.command === "string" ? input.command : ""
@@ -628,15 +633,18 @@ export class HostGuard {
       // T294: a separate pass that only refuses. Each process substitution's command is checked on
       // its own, from the workdir and every directory the command points at, and so is the command
       // around it with the /dev/fd path in its place. Neither changes the outer parse or its cwd.
-      // Each (directory, body) pair is judged once per call, and nesting deeper than
-      // MAX_SUBSTITUTION_DEPTH is refused unread (fail closed), so nesting cannot multiply the work.
+      // Each (directory, body) pair is judged once per call. Nesting deeper than
+      // MAX_SUBSTITUTION_DEPTH, or more than MAX_SUBSTITUTION_CHECKS checks in one call, is refused
+      // unread (fail closed). Distinct directories (a relative cd at each level) can still double the
+      // pairs per level, so the check budget, not the de-duplication, is what bounds the work.
       const subs = processSubstitutions(command)
       if (subs) {
         if (nest.depth >= MAX_SUBSTITUTION_DEPTH) return `${refuse(this.roots[0]!)} (process substitutions nested too deeply to read, over ${MAX_SUBSTITUTION_DEPTH} levels; unnest them)`
-        const deeper = { depth: nest.depth + 1, seen: nest.seen }
+        const deeper = { depth: nest.depth + 1, seen: nest.seen, checks: nest.checks }
         for (const inner of subs.inner) for (const dir of new Set([workdir, ...found.points!.map((p) => resolve(workdir, p))])) {
           const key = `${dir}\0${inner}`
           if (nest.seen.has(key)) continue
+          if (++nest.checks.n > MAX_SUBSTITUTION_CHECKS) return `${refuse(this.roots[0]!)} (process substitutions too many to read, over ${MAX_SUBSTITUTION_CHECKS} checks; simplify them)`
           const r = this.check(tool, { command: inner, workdir: dir }, cwd, deeper)
           if (r) return r
           nest.seen.add(key)
