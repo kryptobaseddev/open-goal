@@ -51,20 +51,24 @@ async function repo() {
   return root
 }
 
-/** Measures until a call is a probe hit (no spawn, the same answer), changes the repository, then expects the next call to run git and agree with an uncached measurement. */
-async function expectSeen(root: string, change: () => void | Promise<void>, moved = true) {
+/** Measures until a call is a probe hit (no spawn, the same answer), changes the repository, then expects the next call to run git
+ *  (or, for a content-only edit of a tracked file, T341, to derive it in-process with no spawn) and agree with an uncached measurement. */
+async function expectSeen(root: string, change: () => void | Promise<void>, moved = true, viaGit = true) {
   // A measurement may refresh the index (a file whose stat moved but not its content), which leaves that probe racy: settle once.
+  // So may the uncached one (T341: a derived edit leaves such an entry for it), so the probed one measures again after it.
   await probed(root)
+  await settle()
+  expect(await probed(root)).toBe((await truth(root))!)
   await settle()
   const before = await probed(root)
   expect(before).toMatch(/^[0-9a-f]{20}$/)
-  expect(before).toBe((await truth(root))!)
   writeFileSync(log, "")
   expect(await probed(root)).toBe(before!)
   expect(spawns()).toBe(0)
   await change()
   const after = await probed(root)
-  expect(spawns()).toBeGreaterThan(0)
+  if (viaGit) expect(spawns()).toBeGreaterThan(0)
+  else expect(spawns()).toBe(0)
   expect(after).toBe((await truth(root))!)
   if (moved) expect(after).not.toBe(before!)
   return after
@@ -83,7 +87,8 @@ test("an unchanged worktree is a probe hit: no git spawn, the same fingerprint",
 
 test("an unstaged same-size edit is seen, with its mtime moved and with its mtime put back", async () => {
   const root = await repo()
-  await expectSeen(root, () => writeFileSync(join(root, "sub", "b.txt"), "BBBB\n"))
+  // T341: a content-only edit of a tracked file is derived in-process, with no git spawn.
+  await expectSeen(root, () => writeFileSync(join(root, "sub", "b.txt"), "BBBB\n"), true, false)
   // Same size and the very same mtime: only the ctime (and the content) moves. Git compares whole-second ctimes on a build
   // without USE_NSEC, so the edit waits for the next second for git's own answer to move too.
   const stamp = 1_700_000_000.25
@@ -95,7 +100,7 @@ test("an unstaged same-size edit is seen, with its mtime moved and with its mtim
     writeFileSync(join(root, "a.txt"), "AAAA\n")
     utimesSync(join(root, "a.txt"), stamp, stamp)
     expect(statSync(join(root, "a.txt"), { bigint: true }).mtimeNs).toBe(mtimeNs)
-  })
+  }, true, false)
 })
 
 test("a new untracked file is seen in an existing directory, in a new directory and in a directory made empty earlier", async () => {
