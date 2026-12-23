@@ -408,13 +408,15 @@ export async function taskCommits(task: string, git: Git): Promise<string[]> {
 /**
  * Whether one commit-body line names `task` the way a commit does: shaped like a
  * subject (an optional `* ` or `- ` bullet, then `type(T1): `, `type(T1,T2)!: `
- * or `T1: `), or a `Closes`/`Refs`/`Fixes` trailer with or without a colon. A
- * bare mention in prose (`Follows up the T1 review.`) does not. Pure.
+ * or `T1: `), or a `Closes`/`Refs`/`Fixes` trailer with or without a colon whose
+ * words up to the id are only ids, AC labels and separators. A bare mention in prose (`Follows up the T1 review.`) does not. Pure.
  */
 export function namesTask(line: string, task: string): boolean {
   const id = `${task}(?![A-Za-z0-9])`
   const subject = new RegExp(`^\\s*(?:[*-]\\s+)?(?:[a-z][\\w-]*\\((?:[^)]*[^A-Za-z0-9])?${id}[^)]*\\)!?|${id}):\\s`, "i")
-  const trailer = new RegExp(`^\\s*(?:closes|refs|fixes)\\b:?\\s+(?:.*[^A-Za-z0-9])?${id}`, "i")
+  // Only ids, AC labels, #refs and separators may stand between the word and the id, so
+  // "Fixes a bug found while reviewing T1." is prose, not a trailer.
+  const trailer = new RegExp(`^\\s*(?:closes|refs|fixes)\\b:?\\s+(?:(?:[A-Za-z]{1,4}\\d+(?:#AC\\d+)?|#\\d+)[,;\\s]+)*${id}`, "i")
   return subject.test(line) || trailer.test(line)
 }
 

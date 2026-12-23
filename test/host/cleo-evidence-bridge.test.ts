@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { gitText, judgeJunit, mergeJudged, scopedCleoReport, testBatches } from "../../src/server/cleo-host"
@@ -517,7 +517,8 @@ test("scopedCleoReport: a single file that throws on load, and a killed bun, are
     writeFileSync(join(root, "kill.test.ts"), `import { test } from "bun:test"\ntest("killed", () => { process.kill(process.pid, "SIGKILL") })\n`)
     const boom = await scopedCleoReport(root, ["boom.test.ts"])
     expect([boom?.passed, boom?.total, boom?.failed]).toEqual([false, 0, 0])
-    expect(boom?.reason).toMatch(/^bun wrote no JUnit report; bun test exited [1-9]\d*; 1 of 1 selected files did not report \(boom\.test\.ts\)$/)
+    // T333: the sentinel beside it still reports, so bun writes XML and the file is named as not reporting.
+    expect(boom?.reason).toMatch(/^bun test exited [1-9]\d*; 1 of 1 selected files did not report \(boom\.test\.ts\)$/)
     // T329: a file that exits early did load; it is worded as not reporting.
     writeFileSync(join(root, "exit.test.ts"), `import { test } from "bun:test"\ntest("exits", () => { process.exit(3) })\n`)
     const early = await scopedCleoReport(root, ["exit.test.ts"])
@@ -804,6 +805,8 @@ describe("review of #154 (T333)", () => {
       writeFileSync(join(root, "none2.test.ts"), "export const y = 1\n")
       const mixed = await scopedCleoReport(root, ["ok.test.ts", "none.test.ts"], 1)
       expect([mixed?.passed, mixed?.total, mixed?.reason]).toEqual([true, 1, undefined])
+      // The sentinel's own case is subtracted and never reaches the report.
+      expect(readFileSync(join(root, mixed!.reportPath), "utf8")).not.toContain("ocgoal-sentinel")
       const empty = await scopedCleoReport(root, ["none.test.ts", "none2.test.ts"], 1)
       expect(empty?.passed).toBe(false)
       expect(empty?.reason).toBe("bun's JUnit report has no test cases for the selected file(s) in any of 2 batches")
@@ -860,9 +863,9 @@ describe("review of #154, round 3 (T333)", () => {
   })
 
   test("namesTask: subject-shaped body lines and Closes/Refs/Fixes trailers, never prose", () => {
-    for (const line of ["* fix(T900): one", "- test(T900): two", "feat(T899,T900)!: both", "T900: fix it", "Closes T900", "Closes: T900 AC1,AC2", "Refs T900", "fixes: T899, T900"])
+    for (const line of ["* fix(T900): one", "- test(T900): two", "feat(T899,T900)!: both", "T900: fix it", "Closes T900", "Closes: T900 AC1,AC2", "Refs T900", "fixes: T899, T900", "Closes: T899 AC1, AC2, T900 AC3", "Fixes #12, T900"])
       expect([line, namesTask(line, "T900")]).toEqual([line, true])
-    for (const line of ["Follows up the T900 review.", "* note that T900 was slow", "fix(T9000): no", "fix(T90): no", "Closes T9000"])
+    for (const line of ["Follows up the T900 review.", "* note that T900 was slow", "fix(T9000): no", "fix(T90): no", "Closes T9000", "Fixes a bug found while reviewing T900.", "Refs the T900 review"])
       expect([line, namesTask(line, "T900")]).toEqual([line, false])
   })
 
