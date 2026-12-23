@@ -361,7 +361,7 @@ describe("the flag path's internal decision (T297)", () => {
       await until(async () => (w.summaries.length ? true : undefined), 15000)
 
       expect(ended.status).toBe("aborted")
-      expect(ended.reason).toMatch(/^retired by internal decision D\d+: System One \(jev\/default, fixture\) answered yes with confidence 0\.85 \(threshold 0\.75\)\.$/)
+      expect(ended.reason).toMatch(/^retired by the internal decider \(system-one, confidence 0\.85, decision D\d+\): System One \(jev\/default, fixture\) answered yes with confidence 0\.85 \(threshold 0\.75\)\.$/)
       expect(events.find((e) => e.type === "retire-decided")).toMatchObject({
         runId: ended.runId,
         criterion: "C2",

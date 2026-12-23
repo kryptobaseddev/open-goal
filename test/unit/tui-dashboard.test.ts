@@ -191,11 +191,12 @@ describe("the tabbed panel (T056 B/E)", () => {
           { t: at + 1, kind: "criterion-decided", text: "C2 passed by internal decision (system-one, D1)" },
           { t: at + 2, kind: "retire-decided", text: "retired by internal decision D2: the outcome was superseded" },
           { t: at + 3, kind: "flag-fallback", text: "flag on C2 goes to the owner: below-threshold at routine" },
+          { t: at + 4, kind: "retire-fallback", text: "abort goes to the owner: answered-no (no)" },
         ],
       },
       5,
     )
-    expect(events.map((e) => e.kind)).toEqual(["flag-fallback", "retire-decided", "criterion-decided"])
+    expect(events.map((e) => e.kind)).toEqual(["retire-fallback", "flag-fallback", "retire-decided", "criterion-decided"])
     // Review round 2: the progress tab names the decider, its decision and its confidence durably.
     const detail = "decided internally by system-one, decision D1, confidence 0.9"
     const decided = { ...view, status: "running", reason: undefined, actionRequired: undefined, criteria: view.criteria.map((c) => (c.id === "C2" ? { ...c, status: "pass" as const, by: "decider", detail } : c)) }

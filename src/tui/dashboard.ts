@@ -142,7 +142,7 @@ export function cardAffordanceTab(view: GoalView, now: number, width = 40): Dash
   return order.find((t) => truncated.has(t))
 }
 
-const humanKinds = new Set(["verdict", "approve", "reject", "amend-proposed", "amended", "blocked", "complete", "summary", "flag", "attached", "paused", "resumed", "aborted", "budget_limited", "backstop_limited", "superseded-by", "approve ", "reject ", "criterion-decided", "retire-decided", "flag-fallback"])
+const humanKinds = new Set(["verdict", "approve", "reject", "amend-proposed", "amended", "blocked", "complete", "summary", "flag", "attached", "paused", "resumed", "aborted", "budget_limited", "backstop_limited", "superseded-by", "approve ", "reject ", "criterion-decided", "retire-decided", "flag-fallback", "retire-fallback"])
 
 /** (T074 sign-off fix) Quick acts: owner actions that ALWAYS make sense for
  *  the goal's current state — the Decisions tab is interactive even when no
