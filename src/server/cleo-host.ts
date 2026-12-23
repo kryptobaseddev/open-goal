@@ -1,9 +1,10 @@
 // Every CLEO process spawn the server makes (cleo, git, scoped bun test, evidence bridge, task link, rollup); Bun-only, so it lives in src/server/.
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { join, relative } from "node:path"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { constants as osConstants } from "node:os"
+import { join, relative, resolve } from "node:path"
 import type { CleoTaskLink, Contract } from "../contract/types"
 import { CLEO_INSTALL_COMMAND, type Runner } from "../engine/cleo-link"
-import { acsByGateFromProves, junitToVitestJson, runBridge, sha256Hex, type BridgeReport, type CleoRun, type TaskOutcome } from "../engine/cleo-bridge"
+import { acsByGateFromProves, readJunit, runBridge, sha256Hex, type BridgeReport, type CleoRun, type JunitRead, type TaskOutcome, type VitestReport } from "../engine/cleo-bridge"
 import { cleoReader, readRollup, rollupInput, type CleoRollup } from "../engine/cleo-rollup"
 import type { RunState } from "../engine/state"
 import { runShell } from "../util/shell"
@@ -42,8 +43,61 @@ export const cleoRun: CleoRun = async (argv) => {
   }
 }
 
+/**
+ * T329 — the verdict of a scoped run from its JUnit text and bun's exit: the
+ * vitest-shaped report, and why it is red in words when it is. A report that is
+ * not well-formed XML, or has no test case for the files selected, is red; a run
+ * red only by its exit says so (bun exited N, or K files did not report: bun leaves
+ * a file that fails to load out of the XML, T327). Pure.
+ */
+export function judgeJunit(root: string, testFiles: string[], xml: string | undefined, run: { exit: number; timedOut?: boolean; stopped?: string; signal?: string }): { report: VitestReport; reason?: string } {
+  const startTime = Date.now()
+  let read: JunitRead = { report: { numTotalTests: 0, numPassedTests: 0, numFailedTests: 0, numPendingTests: 0, success: false, startTime, testResults: [] }, files: [] }
+  let fault: string | undefined
+  if (xml === undefined) fault = "bun wrote no JUnit report"
+  else
+    try {
+      read = readJunit(xml, startTime)
+    } catch (error) {
+      fault = `bun's JUnit report is ${why(error)}`
+    }
+  const { report } = read
+  const key = (f: string) => relative(root, resolve(root, f))
+  const inReport = new Set(read.files.map(key))
+  const unloaded = testFiles.filter((f) => !inReport.has(key(f)))
+  // bun killed by a signal: named by runShell, or by the shell as exit 128+N.
+  const signal = run.signal ?? (run.exit > 128 ? Object.entries(osConstants.signals).find(([, n]) => n === run.exit - 128)?.[0] : undefined)
+  const exitText = run.stopped
+    ? `bun test was stopped (${run.stopped})`
+    : run.timedOut
+      ? "bun test timed out"
+      : signal
+        ? `bun test was killed by ${signal}${run.signal ? "" : ` (exit ${run.exit})`}`
+        : `bun test exited ${run.exit}`
+  const red = run.exit !== 0 || run.timedOut || run.stopped
+  const list = unloaded.join(", ")
+  const notLoaded = unloaded.length ? `${unloaded.length} of ${testFiles.length} selected files did not report (${list.length > 120 ? `${list.slice(0, 117)}...` : list})` : ""
+  const killed = Boolean(run.stopped || run.timedOut || signal)
+  // With no XML bun names no file. A red exit that was no kill means none loaded.
+  const parts = fault
+    ? [fault, ...(red || xml === undefined ? [exitText] : []), ...(xml === undefined && red && !killed && notLoaded ? [notLoaded] : [])]
+    : report.numFailedTests
+      ? [`${report.numFailedTests}/${report.numTotalTests} failed`, ...(notLoaded ? [notLoaded] : [])]
+      : red
+        ? [notLoaded ? exitText : `${exitText} with no failing test in its report`, ...(notLoaded ? [notLoaded] : [])]
+        : report.numTotalTests
+          ? []
+          : [`bun's JUnit report has no test cases for the ${testFiles.length} selected file(s)`]
+  const reason = parts.join("; ") || undefined
+  if (reason) report.success = false
+  return { report, ...(reason ? { reason } : {}) }
+}
+
 /** Run a task's changed test files and emit the vitest-shaped JSON `test-run:` parses. */
-export async function scopedCleoReport(root: string, testFiles: string[]): Promise<BridgeReport | undefined> {
+export async function scopedCleoReport(root: string, changedTestFiles: string[]): Promise<BridgeReport | undefined> {
+  // T329: a test file the change deleted has nothing to run. With none left there
+  // is no report, so CLEO's own testsPassed proof can still be reused.
+  const testFiles = changedTestFiles.filter((f) => existsSync(resolve(root, f)))
   if (!testFiles.length) return undefined
   const dir = join(root, ".opencode", "cleo-reports")
   try { mkdirSync(dir, { recursive: true }) } catch { return undefined }
@@ -53,13 +107,14 @@ export async function scopedCleoReport(root: string, testFiles: string[]): Promi
   const quote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`
   const command = `bun test ${testFiles.map(quote).join(" ")} --reporter=junit --reporter-outfile=${quote(xml)}`
   const run = await runShell(command, root, 1800)
-  let report
-  try { report = junitToVitestJson(readFileSync(xml, "utf8"), Date.now()) } catch { return undefined }
-  // T327: bun leaves a file that fails to load out of the XML, so a red exit stays red.
-  if (run.exit !== 0 || run.timedOut || run.stopped) report.success = false
+  // T329: bun writes no XML when no selected file loads or it is killed mid-run;
+  // that is a red report with a reason, not a missing one.
+  let text: string | undefined
+  try { text = readFileSync(xml, "utf8") } catch { text = undefined }
+  const { report, reason } = judgeJunit(root, testFiles, text, run)
   const bytes = JSON.stringify(report, null, 2)
   try { writeFileSync(json, bytes) } catch { return undefined }
-  return { reportPath: relative(root, json), reportSha256: sha256Hex(bytes), passed: report.success, total: report.numTotalTests, failed: report.numFailedTests }
+  return { reportPath: relative(root, json), reportSha256: sha256Hex(bytes), passed: report.success, total: report.numTotalTests, failed: report.numFailedTests, ...(reason ? { reason } : {}) }
 }
 
 /**
