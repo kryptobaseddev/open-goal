@@ -29,6 +29,10 @@
 // earlier in the same command and then written through (the guard resolves
 // paths before the command runs), and cd -P .. out of a symlinked sibling
 // directory. A dangling symlink is followed (round 12), so it is not.
+// Also in that class (T291): a zsh or extglob alternation glob (open-(goal|x),
+// @(a|b)) is refused only at the top level of a command; one nested inside a
+// subshell, a quoted $( ) or a zsh -c string is not read, and main never read
+// any of them. Owner rule: guard against accidents, not adversaries.
 import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { targetPaths } from "../engine/write-guard"
@@ -175,14 +179,37 @@ function groupEnd(command: string, open: number): number | undefined {
 const hasBar = (text: string) => /\|/.test(text.replace(/\\.|'[^']*'|"(?:\\.|[^"\\])*"/g, ""))
 const GROUP_KEYWORDS = /^(?:if|then|else|elif|fi|do|done|while|until|for|in|case|esac|function|time|coproc|repeat|select|exec|nohup|command|builtin|sudo|env|-p|[0-9]+|!|\{|\})$/
 
+/** The name of the command a simple command's words run (keywords, assignments and prefixes such as sudo or env skipped), or "" when none is left. */
+function commandName(words: string[]): string {
+  let w = words.map((x) => (shellWords(x) ?? [x]).join(""))
+  while (w.length && (KEYWORDS.has(w[0]!) || GROUP_KEYWORDS.test(w[0]!) || ASSIGNMENT.test(w[0]!))) w = w.slice(1)
+  while (w.length && PREFIXES.has(w[0]!)) {
+    w = w.slice(1)
+    while (w.length && (w[0]!.startsWith("-") || ASSIGNMENT.test(w[0]!) || /^[0-9]+[smhd]?$/.test(w[0]!))) w = w.slice(1)
+  }
+  return (w[0] ?? "").split("/").pop() ?? ""
+}
+
 /** T291: the static text before each zsh or extglob glob group in a command (open-(goal|x), @(a|b),
  *  +(…), !(…), *(…), ?(…), zsh's (a|b) as an argument), read from the raw command with quotes and
  *  escapes skipped when matching its parentheses. A group glued to a word counts; one standing
  *  alone counts when it holds a "|" and follows an argument, never a keyword. $( and =( are not
- *  groups, nor is an empty (). This only feeds a refusal: the command is still parsed as before. */
+ *  groups, nor is an empty (). Only a word that may be written counts (round 3): a redirection's
+ *  target, or a word of a command that is not read-only (cat, ls, head and the like may read the
+ *  store); a heredoc's body is text, never read. This only feeds a refusal: the command is still
+ *  parsed as before. */
 export function globGroups(command: string): string[] {
   const out: string[] = []
   let start = 0
+  let words: string[] = [] // the words read so far of the current simple command
+  let redirected = false // the word being read is a redirection's target
+  const heredocs: string[] = []
+  const word = (i: number) => {
+    const w = command.slice(start, i)
+    if (w) { if (redirected) redirected = false; else words.push(w) }
+    start = i + 1
+  }
+  const separate = (i: number) => { word(i); words = []; redirected = false }
   for (let i = 0; i < command.length; i++) {
     const c = command[i]!
     if (c === "\\") { i++; continue }
@@ -198,14 +225,51 @@ export function globGroups(command: string): string[] {
         const last = before.split(/\s+/).pop() ?? ""
         const glued = prefix !== "" && !GROUP_KEYWORDS.test(prefix)
         const alone = prefix === "" && before !== "" && !/[;&|(){}<>]$/.test(before) && !GROUP_KEYWORDS.test(last) && hasBar(command.slice(i + 1, end))
-        if (glued || alone || (at < i && hasBar(command.slice(i + 1, end)))) out.push(prefix)
+        const written = redirected || !READ_ONLY.has(commandName(words))
+        if ((glued || alone || (at < i && hasBar(command.slice(i + 1, end)))) && written) out.push(prefix)
         i = end
         continue
       }
-      start = i + 1
+      separate(i)
       continue
     }
-    if (/[\s;&|<>)]/.test(c)) start = i + 1
+    if (c === "<" && command.startsWith("<<", i) && command[i + 2] !== "<") {
+      // A heredoc: its body, from the next line to the delimiter, is skipped there.
+      word(i)
+      let j = i + 2
+      if (command[j] === "-") j++
+      while (command[j] === " " || command[j] === "\t") j++
+      let k = j
+      while (k < command.length && !/[\s;&|<>()]/.test(command[k]!)) k++
+      heredocs.push(command.slice(j, k).replace(/['"\\]/g, ""))
+      i = k - 1
+      start = k
+      continue
+    }
+    if (c === "\n" && heredocs.length) {
+      separate(i)
+      let at = i + 1
+      for (const delimiter of heredocs.splice(0)) {
+        for (;;) {
+          const nl = command.indexOf("\n", at)
+          const line = command.slice(at, nl < 0 ? command.length : nl)
+          at = nl < 0 ? command.length : nl + 1
+          if (line.replace(/^\t+/, "") === delimiter || nl < 0) break
+        }
+      }
+      i = at - 1
+      start = at
+      continue
+    }
+    if (c === ">" || c === "<") {
+      word(i)
+      if (command[i + 1] === "&" || command[i + 1] === ">" || command[i + 1] === "|") { i++; start = i + 1 }
+      redirected = true
+      continue
+    }
+    if (c === "&" && command[i + 1] === ">") { word(i); continue }
+    if (/[;&|\n)]/.test(c)) { separate(i); continue }
+    if (/\s/.test(c)) word(i)
   }
   return out
 }

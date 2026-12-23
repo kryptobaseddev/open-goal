@@ -394,6 +394,15 @@ describe("HostGuard with one file guarded (T214)", () => {
     ]) expect(refused(guard, command)).toEqual({ command, refused: true })
     for (const command of ["rm -rf $HOME/.local/share/opencode/open-(goal|x)", 'rm -rf "$HOME/.local/share/opencode"/(goal-lineage.json|x)', "rm -f ~/.local/share/opencode/@(goal-lineage.json|x)"])
       expect(refused(homeGuard, command)).toEqual({ command, refused: true })
+    // round 3: a write's redirection target counts whatever the command; a delete under HOME is refused
+    for (const command of ["rm -rf ~/@(a|b)", "cd ~ && rm -rf @(a|b)"]) expect(refused(homeGuard, command)).toEqual({ command, refused: true })
+    for (const command of [`echo x > ${dir}/(goal-lineage.json|x)`, `cat <<EOF > ${dir}/@(goal-lineage.json|x)\nbody\nEOF`, `cat <<'EOF'\nprint(1)\nEOF\nrm -rf ${dir}/@(open-goal|x)`])
+      expect(refused(guard, command)).toEqual({ command, refused: true })
+    // round 3: no false refusal of a heredoc body or a read-only command that main allows
+    for (const command of ["cd ~ && python3 - <<'EOF'\nprint(1)\nEOF", "cd ~ && cat <<-EOF\n\tsee open-(goal|x) and f(1)\n\tEOF", "ls ~/*(/)", "cat ~/.local/share/opencode/@(goal-lineage.json|x)"])
+      expect({ command, refused: homeGuard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+    for (const command of [`cat ${dir}/open-(goal|x)/f`, `ls ${dir}/@(open-goal|x)`, `head -n 3 ${dir}/@(goal-lineage.json|x)`, `grep -r x ${dir}/open-(goal|x) 2>&1 | wc -l`])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
     // harmless: a copy moved aside, project-local globs and groups, functions, subshells, prose
     for (const command of [
       `rm -f ${dir}/goal-lineage.json.corrupt-*`,

@@ -27,6 +27,7 @@ open.
 | D13 | The registry test flaked once in CI | low | **fixed on main after 0.11.0** (defect-hardening) |
 | D14 | The continue-work oracle races the automatic start | low | **fixed in 0.13.0 (T177)** |
 | D15 | The lineage lock's residual race: a witnessed entry can be lost, and a restored lock can block writers | low | **by design** (T291) |
+| D16 | The host guard reads a zsh or extglob alternation glob only at the top level of a command | low | **by design** (T291) |
 
 ---
 
@@ -444,3 +445,20 @@ several writers pausing at exact points between a judgement and the rename that 
 **Why it is accepted** both need a crash and a run of exact pauses together; neither is an agent
 accidentally changing goal state. The limit is stated in the header of
 `src/engine/lineage-store.ts`.
+
+---
+
+## D16 — glob alternation is read only at the top level of a command *(by design, T291)*
+
+**Severity** low. **Status** **by design**: an accepted limit under the owner's rule "guard against
+accidents, not adversaries".
+
+**What is refused** `HostGuard` (`src/server/host-guard.ts`) refuses a zsh or extglob alternation glob
+(`open-(goal|x)`, `@(a|b)`, `+(…)`, `!(…)`, `*(…)`, `?(…)`, zsh's `(a|b)` as an argument) in a
+word a command may write (a redirection's target, or an argument of a command that is not read-only)
+when its static directory is in or above a guarded path. Read-only commands (`cat`, `ls`, `head` and
+the like) and heredoc bodies are not judged by this pass, as main never judged them.
+
+**What is not** alternation nested inside a subshell, a quoted `$( )` or a `zsh -c` string is not read.
+Writing one takes a deliberate spelling, the adversarial class the guard's header already accepts
+(`echo … | sh`, `eval`, an inline interpreter), and main allowed every such form too.
