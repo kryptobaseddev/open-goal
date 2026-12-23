@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- **A stale owner card no longer holds a decided retire, and the owner can review a card after a status move (T321, #NNN).** The check that keeps the internal decider from retiring a run past a pending confirmation the owner started now applies the same staleness test as the worker-request guard: a card still pending on a run that has since ended is closed as moot and no longer blocks a decided archive until a reload. Engine-raised decisions are not considered by that check. `rpc.review` shows a confirmation the owner started again after the run's status moves (it survives status moves since #138), instead of refusing it with "The reviewed target changed".
+- **A stale owner card no longer holds a decided retire, and the owner can review a card after a status move (T321, #144).** The check that keeps the internal decider from retiring a run past a pending confirmation the owner started now applies the same staleness test as the worker-request guard: a card still pending on a run that has since ended is closed as moot and no longer blocks a decided archive until a reload. Engine-raised decisions are not considered by that check. `rpc.review` shows a confirmation the owner started again after the run's status moves (it survives status moves since #138), instead of refusing it with "The reviewed target changed".
 
 ## 0.14.2 — 2026-12-23
 
