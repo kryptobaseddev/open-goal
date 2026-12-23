@@ -3,7 +3,7 @@
 // app.ts unchanged (T217, slice 1 of docs/research/app-split-plan.md).
 import type { Contract } from "../contract/types"
 import type { GoalSummary, GoalTarget, GoalView } from "../rpc"
-import { budgetUse, type RunState } from "../engine/state"
+import { budgetUse, decidedNote, type RunState } from "../engine/state"
 import type { Store } from "../engine/store"
 import { cleoRollupSummary, type CleoRollup } from "../engine/cleo-rollup"
 import { aggregate, workstreamRows } from "../engine/workstreams"
@@ -78,7 +78,7 @@ export function buildGoalView({ state, contract, timeline, awaitingUser, store }
 
 export function statusText(v: GoalView, rollup?: CleoRollup): string {
   const proven = v.criteria.filter((c) => c.status === "pass").length
-  return [`◎ ${v.title} — ${v.status}${v.reason ? ` (${v.reason})` : ""}`, `criteria ${proven}/${v.criteria.length} · turn ${v.turn}`, ...v.criteria.map((c) => `${c.status === "pass" ? "✓" : c.status === "fail" ? "✗" : c.status === "stale" ? "⚠" : c.status === "disputed" ? "⚖" : "·"} ${c.id} ${c.statement}`), ...(rollup ? ["", cleoRollupSummary(rollup)] : [])].join("\n")
+  return [`◎ ${v.title} — ${v.status}${v.reason ? ` (${v.reason})` : ""}`, `criteria ${proven}/${v.criteria.length} · turn ${v.turn}`, ...v.criteria.map((c) => `${c.status === "pass" ? "✓" : c.status === "fail" ? "✗" : c.status === "stale" ? "⚠" : c.status === "disputed" ? "⚖" : "·"} ${c.id} ${c.statement}${decidedNote(c) ? ` (${decidedNote(c)})` : ""}`), ...(rollup ? ["", cleoRollupSummary(rollup)] : [])].join("\n")
 }
 
 export function listText(goals: GoalSummary[]): string {
@@ -119,6 +119,13 @@ export function timelineText(e: Record<string, unknown>): string {
       return `verifier round ${str(e.round, 4)} was empty — retrying`
     case "verifier-fallback":
       return `verifier answered in prose; ${str(e.count, 4)} verdict(s) parsed from it`
+    // T297: the internal decider's outcomes, said so the owner reads them without being asked.
+    case "criterion-decided":
+      return `${str(e.criterion, 8)} passed by internal decision (${str(e.decider, 20)}, ${str(e.decisionId, 24)})`
+    case "retire-decided":
+      return e.reason ? str(e.reason, 80) : "retired by internal decision"
+    case "flag-fallback":
+      return `flag on ${str(e.criterion, 8)} goes to the owner: ${str(e.reason, 40)} at ${str(e.stage, 12)}`
     default: {
       const extra = e.reason ?? e.error ?? e.note ?? e.text ?? ""
       return `${str(e.type, 24)}${extra ? `: ${str(extra, 60)}` : ""}`

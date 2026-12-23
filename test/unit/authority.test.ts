@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { actRefusal, goalLineage, isParentAct, parentOf, standingOf, workerSessions, type Standing } from "../../src/engine/authority"
+import { actRefusal, goalLineage, HOST_LIST_DEADLINE_MS, isParentAct, listHostSessions, parentOf, spawnedSessions, standingOf, workerSessions, type SessionLink, type Standing } from "../../src/engine/authority"
 import type { RunState } from "../../src/engine/state"
 
 // T207 — separation of duties. Each owner rule is pinned here; the wiring on a
@@ -128,5 +128,133 @@ describe("rule 5: a worker-spawned child cannot be used to bless the worker's ow
     expect(actRefusal({ action: "approve", standing: s, slug: "g3", criterionKind: "human" })).toBeUndefined()
     expect(actRefusal({ action: "approve", standing: s, slug: "g3", criterionKind: "file" })).toBeTruthy()
     expect(actRefusal({ action: "bless", standing: s, slug: "g3", protectedChange: true })).toBeTruthy()
+  })
+})
+
+// T297 review round 2 — a plain subagent the worker spawned never ran a goal, so no run record names it and the
+// lineage above cannot see it. The host's session list can: every session whose parentID chain reaches the lineage.
+describe("T297: every session spawned below the lineage is found from the host's session list", () => {
+  const SESSIONS = [
+    { id: "W2" },
+    { id: "L" },
+    { id: "W1", parentID: "L" },
+    { id: "sub-a", parentID: "W2" }, // a subagent of the worker that never ran a goal
+    { id: "sub-a-1", parentID: "sub-a" },
+    { id: "sub-a-1-x", parentID: "sub-a-1" }, // three levels below the worker
+    { id: "sub-b", parentID: "W2" },
+    { id: "verifier", parentID: "sub-b" },
+    { id: "STRANGER" },
+    { id: "stranger-child", parentID: "STRANGER" },
+    { id: "cycle-1", parentID: "cycle-2" },
+    { id: "cycle-2", parentID: "cycle-1" },
+    { id: "cycle-child", parentID: "cycle-1" },
+    { id: "", parentID: "W2" },
+    { id: "null-parent", parentID: null },
+  ]
+  const sorted = (ids: string[]) => [...ids].sort()
+  const BELOW_W2 = ["W2", "sub-a", "sub-a-1", "sub-a-1-x", "sub-b", "verifier"]
+
+  test("the worker, its subagents and everything they spawned, however deep", () => {
+    expect(sorted(spawnedSessions(["W2"], SESSIONS))).toEqual(BELOW_W2)
+    expect(sorted(spawnedSessions(["W2", "L", "W1"], SESSIONS))).toEqual(["L", "W1", ...BELOW_W2].sort())
+    expect(sorted(spawnedSessions(["L"], SESSIONS))).toEqual(["L", "W1"]) // down from an ancestor too
+  })
+
+  test("a session outside the lineage's spawn tree stays out, even as a child of a stranger", () => {
+    const barred = spawnedSessions(["W2"], SESSIONS)
+    expect(barred).not.toContain("STRANGER")
+    expect(barred).not.toContain("stranger-child")
+    expect(barred).not.toContain("cycle-1")
+  })
+
+  test("no roots, a blank root, an empty list, an unknown root, a parent cycle, and a root already inside the tree", () => {
+    expect(spawnedSessions([], SESSIONS)).toEqual([])
+    expect(spawnedSessions([""], SESSIONS)).toEqual([])
+    expect(spawnedSessions(["W2"], [])).toEqual(["W2"])
+    expect(spawnedSessions(["nobody"], SESSIONS)).toEqual(["nobody"])
+    expect(sorted(spawnedSessions(["cycle-1"], SESSIONS))).toEqual(["cycle-1", "cycle-2", "cycle-child"])
+    expect(sorted(spawnedSessions(["W2", "sub-a"], SESSIONS))).toEqual(BELOW_W2)
+  })
+})
+
+// T297 review round 3 — the host's session list fails closed: a list that is missing, throws, rejects on a later
+// page, returns a malformed page or never settles is incomplete, and so is one that hides a cross-directory subagent.
+describe("T297: listHostSessions says whether the host's list is whole", () => {
+  const ROOT = "/repo"
+  const WORKER = "ses_worker"
+  /** A host list answering from `byDir` (directory -> sessions; "" is the unfiltered listing), `size` per page. */
+  const pagedHost = (byDir: Record<string, SessionLink[]>, size = 2, calls: Record<string, unknown>[] = []) => ({
+    calls,
+    list: async (query: Record<string, unknown>) => {
+      calls.push(query)
+      const all = byDir[typeof query.directory === "string" ? query.directory : ""] ?? []
+      const from = Number(query.cursor ?? 0)
+      const page = all.slice(from, from + size)
+      return { data: page, cursor: { next: from + size < all.length ? String(from + size) : undefined } }
+    },
+  })
+  const TREE: SessionLink[] = [{ id: WORKER }, { id: "sub", parentID: WORKER }, { id: "deep", parentID: "sub" }, { id: "other" }]
+
+  test("a whole list, paged to the end, in this directory and unfiltered, is complete", async () => {
+    const host = pagedHost({ [ROOT]: TREE, "": TREE })
+    const listed = await listHostSessions(host, ROOT, WORKER)
+    expect(listed.complete).toBe(true)
+    expect(listed.sessions.map((s) => s.id).sort()).toEqual(["deep", "other", "sub", WORKER].sort())
+    expect(host.calls.filter((q) => q.directory === ROOT)).toHaveLength(2) // two pages of two
+  })
+
+  test("a host with no session.list is incomplete", async () => {
+    for (const session of [undefined, null, {}, { list: "not a function" }]) expect(await listHostSessions(session, ROOT, WORKER)).toEqual({ sessions: [], complete: false, why: "the host's session surface has no list" })
+  })
+
+  test("a list that throws, or rejects, is incomplete", async () => {
+    const throwing = { list: () => { throw new Error("boom") } }
+    expect(await listHostSessions(throwing, ROOT, WORKER)).toMatchObject({ complete: false, why: expect.stringContaining("failed: boom") })
+    const rejecting = { list: async () => { throw new Error("503") } }
+    expect(await listHostSessions(rejecting, ROOT, WORKER)).toMatchObject({ complete: false, why: expect.stringContaining("failed: 503") })
+  })
+
+  test("a later page that rejects is incomplete: the pages before it are not trusted as the whole list", async () => {
+    const host = pagedHost({ [ROOT]: TREE, "": TREE })
+    const list = host.list
+    const failing = { list: async (query: Record<string, unknown>) => (query.cursor ? Promise.reject(new Error("page 2 lost")) : list(query)) }
+    const listed = await listHostSessions(failing, ROOT, WORKER)
+    expect(listed).toMatchObject({ complete: false, sessions: [], why: expect.stringContaining("page 2 lost") })
+  })
+
+  test("a malformed page or entry is incomplete", async () => {
+    for (const page of [{ data: "nope" }, null, { data: [{ parentID: WORKER }] }, { data: [{ id: WORKER }, { id: "sub", parentID: 7 }] }]) {
+      expect(await listHostSessions({ list: async () => page }, ROOT, WORKER)).toMatchObject({ complete: false, why: expect.stringContaining("failed") })
+    }
+  })
+
+  test("a list that never settles is cut at the deadline and incomplete (default 2 s)", async () => {
+    expect(HOST_LIST_DEADLINE_MS).toBe(2000)
+    const started = Date.now()
+    const listed = await listHostSessions({ list: () => new Promise(() => {}) }, ROOT, WORKER, 50)
+    expect(Date.now() - started).toBeLessThan(1000)
+    expect(listed).toEqual({ sessions: [], complete: false, why: "the host's session list did not settle within 50 ms" })
+    // a later page that hangs is cut the same way
+    const host = pagedHost({ [ROOT]: TREE, "": TREE })
+    const list = host.list
+    const hangsLater = { list: (query: Record<string, unknown>) => (query.cursor ? new Promise(() => {}) : list(query)) }
+    expect(await listHostSessions(hangsLater, ROOT, WORKER, 50)).toMatchObject({ complete: false, why: expect.stringContaining("did not settle") })
+  })
+
+  test("cross-directory: the worker is in this directory's list, its subagent is filed under another; the unfiltered list finds it", async () => {
+    const here: SessionLink[] = [{ id: WORKER }, { id: "other" }]
+    const everywhere: SessionLink[] = [...here, { id: "sub", parentID: WORKER }, { id: "deep", parentID: "sub" }]
+    const listed = await listHostSessions(pagedHost({ [ROOT]: here, "": everywhere }), ROOT, WORKER)
+    expect(listed.complete).toBe(true)
+    expect(spawnedSessions([WORKER], listed.sessions).sort()).toEqual(["deep", "sub", WORKER].sort())
+    // and when the unfiltered listing fails the list is incomplete, never this directory's alone
+    const here_only = pagedHost({ [ROOT]: here })
+    const list = here_only.list
+    const unfilteredFails = { list: async (query: Record<string, unknown>) => (query.directory === undefined ? Promise.reject(new Error("unfiltered refused")) : list(query)) }
+    expect(await listHostSessions(unfilteredFails, ROOT, WORKER)).toMatchObject({ complete: false, why: expect.stringContaining("unfiltered refused") })
+  })
+
+  test("a list that does not name the worker's own session is incomplete", async () => {
+    expect(await listHostSessions(pagedHost({ [ROOT]: [{ id: "other" }], "": [{ id: "other" }] }), ROOT, WORKER)).toMatchObject({ complete: false, why: `the host's list does not name the worker's own session ${WORKER}` })
   })
 })

@@ -42,7 +42,8 @@ export type CriterionStatus = "unknown" | "pass" | "fail" | "claimed" | "stale" 
 
 export type CriterionState = {
   status: CriterionStatus
-  by?: "host" | "verifier" | "verifier-fallback" | "human" | "disputed"
+  /** T297: `decider` is a pass the internal decider gave a routine flag; verification honours it only with the run's `criterion-decided` ledger line. */
+  by?: "host" | "verifier" | "verifier-fallback" | "human" | "disputed" | "decider"
   at?: number
   detail?: string
   /**
@@ -53,6 +54,16 @@ export type CriterionState = {
   evidence?: { files: Record<string, string>; at?: number }
   rejections: number
 }
+
+/**
+ * T297 (AC2, review round 2): how a pass the internal decider gave reads
+ * wherever a criterion is listed — the status dialog, the dashboard's progress
+ * tab, the /goal status text. It is the recorded detail (the decider, its
+ * decision and its confidence), so nothing is lost when a toast is gone;
+ * undefined for every other criterion. Pure.
+ */
+export const decidedNote = (c: { status?: string; by?: string; detail?: string }): string | undefined =>
+  c?.status === "pass" && c?.by === "decider" ? c.detail?.trim() || "decided internally" : undefined
 
 export type PendingKind = "kickoff" | "continue" | "verdict" | "recovery" | "wrapup" | "resume"
 

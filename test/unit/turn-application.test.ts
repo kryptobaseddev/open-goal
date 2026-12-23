@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
 import { initialRun, setStatus } from "../../src/engine/state"
 import type { LedgerInput } from "../../src/engine/store"
-import { onTurnEnd, type LoopHost, type SessionFacts } from "../../src/engine/turn-application"
+import { liveChecks, onTurnEnd, type LoopHost, type SessionFacts } from "../../src/engine/turn-application"
 import { DEFAULTS } from "../../src/server/app"
 import { M } from "../../src/server/messages"
 
@@ -151,4 +151,56 @@ describe("turn application (T224)", () => {
     expect(effects[0]).toMatchObject(["persist", "running", undefined, [{ type: "turn", changed: false, progress: false }]])
     expect(JSON.stringify(effects)).toContain(`stalled: no change the host could see for ${DEFAULTS.stallTurns} turns (could not see the repository fingerprint (git diff printed more than 64 MiB in ${root}, so no change in it can be measured))`)
   }, 60000)
+
+  // T297: a pass the internal decider gave a routine flag is final against live
+  // re-checks too. The check is exactly what was wrong or moved, so re-running
+  // it after a turn would flip the decided pass back to a fail and send the run
+  // to the owner after all.
+  test("T297: liveChecks re-runs every live check but a decider pass, which stays final", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ocgoal-live-decided-"))
+    roots.push(root)
+    const live = parseContract(`schema: goal/v1
+id: live-decided
+title: live checks
+intent:
+  verbatim: v
+outcome: o
+non_goals: [x]
+verification:
+  mode: host
+criteria:
+  - id: C1
+    statement: passes
+    essential: true
+    check: {kind: command, run: "exit 0", live: true}
+  - id: C2
+    statement: a stale check
+    essential: true
+    check: {kind: command, run: "exit 3", live: true}
+`).contract!
+    const decided = { status: "pass" as const, by: "decider" as const, at: 1, detail: "decided internally by system-one, decision D1, confidence 0.9", rejections: 0 }
+    const state = initialRun(live, { sessionID: "ses", runId: "r1", lock: "x".repeat(64) })
+    setStatus(state, "running")
+    state.criteria = { C1: { status: "fail", by: "host", rejections: 0 }, C2: { ...decided } }
+    const host = {
+      options: { ...DEFAULTS, liveChecks: true },
+      store: { recent: () => [] },
+      notes: new Map(),
+      timers: new Map(),
+      factsOf: () => ({ busy: false, forms: new Set(), deferred: [] }) as SessionFacts,
+      contractOf: () => live,
+      executionRoot: () => root,
+      persist: () => ({ written: true, revision: 1 }) as any,
+      notice: () => {},
+      transcript: async () => {},
+      decide: () => {},
+      summarize: async () => undefined,
+      admit: async () => {},
+      schedule: () => {},
+      verify: async () => {},
+    } as LoopHost
+    expect(await liveChecks(host, state, live)).toBe(true) // C1 moved from fail to pass
+    expect(state.criteria.C1).toMatchObject({ status: "pass", by: "host" })
+    expect(state.criteria.C2).toEqual(decided) // the stale check that would fail was not re-run
+  })
 })

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { GoalView } from "../../src/rpc"
-import { bannerText, bar, fmtDuration, pillText, statusText } from "../../src/tui/format"
+import { decidedNote } from "../../src/engine/state"
+import { bannerText, bar, byLabel, fmtDuration, pillText, statusText } from "../../src/tui/format"
 
 const view: GoalView = {
   slug: "checkout-latency",
@@ -58,5 +59,27 @@ describe("tui formatting", () => {
     expect(fmtDuration(65 * 60_000)).toBe("1h 05m")
     expect(fmtDuration(30_000)).toBe("30s")
     expect(statusText(view, 0)).toMatch(/✗ C2 p95 under 250ms/)
+  })
+
+  // T297: a criterion the internal decider passed is labelled for what it is, never shown as a host pass.
+  // Review round 2: the status dialog names the decider, its decision and its confidence durably — a toast is
+  // gone in seconds, and this dialog is where the owner reads a criterion later.
+  test("a decider pass reads as decided internally, naming the decider, the decision and the confidence", () => {
+    const detail = "decided internally by system-one, decision D1, confidence 0.9"
+    const decided: GoalView = { ...view, criteria: view.criteria.map((c) => (c.id === "C1" ? { ...c, by: "decider", detail } : c)) }
+    const text = statusText(decided, 0)
+    expect(text).toContain(`✓ C1 checkout tests green — ${detail}\n`)
+    for (const part of ["decided internally by system-one", "decision D1", "confidence 0.9"]) expect(text).toContain(part)
+    expect(statusText(view, 0)).toContain("✓ C1 checkout tests green\n") // a host pass reads exactly as before
+    // the note every surface shares: only a pass the decider gave has one, and it never loses the label
+    expect(decidedNote({ status: "pass", by: "decider", detail })).toBe(detail)
+    expect(decidedNote({ status: "pass", by: "decider" })).toBe("decided internally")
+    expect(decidedNote({ status: "pass", by: "host", detail: "exit 0" })).toBeUndefined()
+    expect(decidedNote({ status: "fail", by: "decider", detail })).toBeUndefined()
+    expect(decidedNote({ status: "pass" })).toBeUndefined()
+    expect(byLabel({ status: "pass", by: "decider", detail })).toBe(detail)
+    expect(byLabel({ status: "pass", by: "decider" })).toBe("decided internally")
+    expect(byLabel({ by: "host" })).toBe("host")
+    expect(byLabel({})).toBe("")
   })
 })

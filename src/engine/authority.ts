@@ -79,6 +79,98 @@ export function goalLineage(target: RunLink, runs: readonly RunLink[]): Lineage 
   return { slug: target.slug, workers, descendants, ancestors, ...(parent ? { parent } : {}) }
 }
 
+/** T297: a session as the host lists it, with the session that spawned it. */
+export type SessionLink = { id: string; parentID?: string | null }
+
+/**
+ * T297 (AC2): every session spawned below `roots` — a session whose parentID
+ * chain reaches any of them, however deep — plus the roots themselves. The
+ * lineage above is read from run records, and a plain subagent never ran a
+ * goal: no record names it, so it is not in `goalLineage` and its vote on the
+ * goal's deciding panel was accepted. The host's session list is the source
+ * (`sessions`); a parent cycle in that list is followed no further. Pure.
+ */
+export function spawnedSessions(roots: Iterable<string>, sessions: readonly SessionLink[]): string[] {
+  const children = new Map<string, string[]>()
+  for (const s of sessions) {
+    if (!s?.id || !s.parentID) continue
+    children.set(s.parentID, [...(children.get(s.parentID) ?? []), s.id])
+  }
+  const barred = new Set<string>()
+  const queue = [...roots].filter(Boolean)
+  while (queue.length) {
+    const id = queue.shift()!
+    if (barred.has(id)) continue
+    barred.add(id)
+    queue.push(...(children.get(id) ?? []))
+  }
+  return [...barred]
+}
+
+/** T297 (AC2): the host's session list, and whether it is whole. An incomplete list may lack a session the worker spawned, so the exclude built from it may let that session vote: `why` says what was missing. */
+export type HostSessionList = { sessions: SessionLink[]; complete: true } | { sessions: SessionLink[]; complete: false; why: string }
+
+/** How long the whole host listing may take, ms: a list that never settles must not hold goal_flag and the engine queue. */
+export const HOST_LIST_DEADLINE_MS = 2000
+
+/**
+ * T297 (AC2): every session the host lists, each with the session that spawned
+ * it, paged to the end, under one deadline. It fails closed: a host with no
+ * `session.list` (the 2.0.22 typed API has none), a call that throws or
+ * rejects on any page, a malformed page or entry, a listing that does not end
+ * within 50 pages, or one that does not settle within `deadlineMs` yields
+ * `complete: false` with why. The list is read filtered to `directory` and
+ * unfiltered, and merged: the worker may sit under this directory while a
+ * subagent it spawned is filed under another. A merged list that does not
+ * name `mustInclude` (the worker's own session) is incomplete too.
+ */
+export async function listHostSessions(session: unknown, directory: string, mustInclude: string, deadlineMs = HOST_LIST_DEADLINE_MS): Promise<HostSessionList> {
+  const host = session as { list?: (query: Record<string, unknown>) => unknown } | null | undefined
+  if (typeof host?.list !== "function") return { sessions: [], complete: false, why: "the host's session surface has no list" }
+  const read = async (query: Record<string, unknown>, label: string) => {
+    const out: SessionLink[] = []
+    const seen = new Set<string>()
+    let cursor: string | undefined
+    // The last page of a listing comes back empty, and a page that adds nothing ends it.
+    for (let page = 1; page <= 50; page++) {
+      const result: any = await host.list!({ limit: 100, ...query, ...(cursor ? { cursor } : {}) })
+      const items: unknown = Array.isArray(result) ? result : result?.data
+      if (!Array.isArray(items)) throw new Error(`page ${page} of the ${label} listing is not a list of sessions`)
+      let fresh = 0
+      for (const item of items as any[]) {
+        if (typeof item?.id !== "string" || !item.id) throw new Error(`page ${page} of the ${label} listing holds a session with no id`)
+        if (item.parentID != null && typeof item.parentID !== "string") throw new Error(`page ${page} of the ${label} listing gives ${item.id} a parentID that is not a session id`)
+        if (seen.has(item.id)) continue
+        seen.add(item.id)
+        fresh++
+        out.push({ id: item.id, ...(item.parentID ? { parentID: item.parentID } : {}) })
+      }
+      const next = result?.cursor?.next
+      if (!fresh || typeof next !== "string" || !next) return out
+      cursor = next
+    }
+    throw new Error(`the ${label} listing did not end within 50 pages`)
+  }
+  const whole = (async (): Promise<HostSessionList> => {
+    const [here, all] = await Promise.all([read({ directory }, "directory"), read({}, "unfiltered")])
+    const merged = new Map<string, SessionLink>()
+    for (const s of [...here, ...all]) if (!merged.get(s.id)?.parentID) merged.set(s.id, s)
+    const sessions = [...merged.values()]
+    if (!merged.has(mustInclude)) return { sessions, complete: false, why: `the host's list does not name the worker's own session ${mustInclude}` }
+    return { sessions, complete: true }
+  })()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<HostSessionList>((resolve) => {
+    timer = setTimeout(() => resolve({ sessions: [], complete: false, why: `the host's session list did not settle within ${deadlineMs} ms` }), deadlineMs)
+  })
+  try {
+    // The listing is abandoned at the deadline, not awaited; a late rejection is caught here and goes nowhere.
+    return await Promise.race([whole.catch((error): HostSessionList => ({ sessions: [], complete: false, why: `the host's session list failed: ${error instanceof Error ? error.message : String(error)}` })), deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export type Standing = "worker" | "descendant" | "parent" | "ancestor" | "outside"
 
 /** Where the acting session stands. `chain` is the actor followed by its

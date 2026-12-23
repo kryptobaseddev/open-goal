@@ -182,7 +182,14 @@ export type Autonomy = {
   delegate?: DelegableAct[]
   /** T299: routine decision classes the run may decide itself (absent ⇒ none). */
   decide?: DecisionClass[]
+  /** T297: the least confidence an internal decision needs to be honoured, a number from 0.5 (inclusive) to below 1. Absent ⇒ DECIDE_THRESHOLD_DEFAULT. */
+  decide_threshold?: number
 }
+
+/** T297: the threshold a contract leaves unset: high enough that a guess never passes a criterion, and a quarter step so an averaged support lands on it exactly. */
+export const DECIDE_THRESHOLD_DEFAULT = 0.75
+/** T297: the threshold a run decides under: the contract's, else the default. */
+export const decideThreshold = (autonomy: Pick<Autonomy, "decide_threshold">): number => autonomy.decide_threshold ?? DECIDE_THRESHOLD_DEFAULT
 
 export type VerificationMode = "host" | "host+verifier" | "strict"
 

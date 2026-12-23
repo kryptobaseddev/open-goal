@@ -6,7 +6,7 @@ import type { Plugin } from "@opencode/plugin/tui"
 import { createEffect, createSignal, For, onCleanup, Show, untrack } from "solid-js"
 import { createStore, reconcile } from "solid-js/store"
 import { GoalRpc, type GoalSummary, type GoalView, type LaunchView } from "../rpc"
-import { bannerText, pillText, statusText, type Tone } from "./format"
+import { bannerText, byLabel, pillText, statusText, type Tone } from "./format"
 import { tracerLines } from "./tracer"
 import { cardAffordanceTab, dashboardLines, decisionRows, dialogDigest, DASHBOARD_TABS, quickActRows, type DashboardTab } from "./dashboard"
 import { fitColumns, goalKey, launchStatusText, managerActions, orderedGoals, sidebarCards, targetOf, wrapColumns, type ManagerAction } from "./manager"
@@ -479,7 +479,7 @@ export default {
                       <Show when={launchStatusText(goal().launch, goal())}>{(line) => <text fg={color("warning")} wrapMode="word">{line()}</text>}</Show>
                       <Show when={goal().details?.criteria?.length}><text fg={color("base")}><b>Evidence</b></text></Show>
                       <For each={goal().details?.criteria ?? []}>{(criterion) => (
-                        <text fg={color(criterion.status === "fail" ? "error" : "muted")} wrapMode="word">{`${criterion.id} [${criterion.status}] ${criterion.statement}${criterion.by ? ` (${criterion.by})` : ""}`}</text>
+                        <text fg={color(criterion.status === "fail" ? "error" : "muted")} wrapMode="word">{`${criterion.id} [${criterion.status}] ${criterion.statement}${criterion.by ? ` (${byLabel(criterion)})` : ""}`}</text>
                       )}</For>
                       <For each={goal().issues ?? []}>{(issue) => <text fg={color("error")} wrapMode="word">{issue}</text>}</For>
                       </scrollbox>

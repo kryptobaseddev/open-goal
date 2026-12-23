@@ -214,6 +214,9 @@ export async function liveChecks(host: LoopHost, state: RunState, contract: Cont
   let transitioned = false
   for (const c of [...contract.criteria, ...contract.invariants]) {
     if (c.check.kind !== "command" || !c.check.live) continue
+    // T297: a pass the internal decider gave a routine flag is final against live
+    // re-checks too (T057, as an owner's sign-off): the check is what was wrong.
+    if (state.criteria[c.id]?.status === "pass" && state.criteria[c.id]?.by === "decider") continue
     const r = await runHostCheck({ ...c.check, runs: 1 }, host.executionRoot(contract), state.base.commit)
     const prev = state.criteria[c.id]
     const status = r.pass ? "pass" : "fail"

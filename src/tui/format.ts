@@ -2,6 +2,7 @@
 // dashboard panel show is computed here from a GoalView, so it can be tested
 // without a terminal.
 import type { GoalView, StorePaths } from "../rpc"
+import { decidedNote } from "../engine/state"
 import { tracerLines } from "./tracer"
 
 export type Tone = "base" | "muted" | "success" | "warning" | "error" | "info"
@@ -68,6 +69,14 @@ const usageLine = (view: GoalView, now: number) => {
 
 const clock = (t: number) => new Date(t).toTimeString().slice(0, 8)
 
+/**
+ * T297: how a criterion's provenance reads in the TUI. The internal decider's
+ * pass is labelled for what it is — the decider, its decision and its
+ * confidence, as the host recorded them — never shown as a host pass and never
+ * as a bare "decided internally" when the detail is there.
+ */
+export const byLabel = (c: { status?: string; by?: string; detail?: string }) => decidedNote(c) ?? c?.by ?? ""
+
 export function pillText(view: GoalView, now: number): string {
   const st = statusOf(view.status)
   const steps = view.steps ?? []
@@ -131,7 +140,7 @@ export function bannerText(view: GoalView): { text: string; tone: Tone } | undef
 export function statusText(view: GoalView, now: number): string {
   const st = statusOf(view.status)
   const lines = [`${view.title} — ${st.icon} ${st.label}${view.reason ? ` (${view.reason})` : ""}`, `Outcome: ${view.outcome}`, usageLine(view, now), ""]
-  for (const c of view.criteria) lines.push(`${c.status === "pass" ? "✓" : c.status === "fail" ? "✗" : c.status === "claimed" ? "◐" : c.status === "stale" ? "⚠" : c.status === "disputed" ? "⚖" : "·"} ${c.id}${c.invariant ? " (invariant)" : ""} ${c.statement}${c.detail && c.status !== "pass" ? `\n    ${c.detail.split("\n")[0]}` : ""}`)
+  for (const c of view.criteria) lines.push(`${c.status === "pass" ? "✓" : c.status === "fail" ? "✗" : c.status === "claimed" ? "◐" : c.status === "stale" ? "⚠" : c.status === "disputed" ? "⚖" : "·"} ${c.id}${c.invariant ? " (invariant)" : ""} ${c.statement}${decidedNote(c) ? ` — ${decidedNote(c)}` : ""}${c.detail && c.status !== "pass" ? `\n    ${c.detail.split("\n")[0]}` : ""}`)
   if (view.steps.length) {
     lines.push("")
     for (const s of view.steps) lines.push(`${s.status === "done" ? "✓" : s.status === "active" ? "▸" : "·"} ${s.id} ${s.title}`)

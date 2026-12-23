@@ -410,6 +410,13 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
       else err("autonomy.decide", `unknown decision class "${String(value)}"; routine classes: ${ROUTINE_DECISIONS.join(", ")}`)
     }
   }
+  // T297: the least confidence an internal decision needs. Absent is the
+  // default; outside [0.5, 1) it is an error naming the field, because a
+  // threshold at or under a coin flip would let a guess pass a criterion and
+  // 1 itself can never be met by a typed answer.
+  const decideThreshold = typeof autonomyRaw.decide_threshold === "number" || typeof autonomyRaw.decide_threshold === "string" ? Number(autonomyRaw.decide_threshold) : NaN
+  if (autonomyRaw.decide_threshold !== undefined && !(decideThreshold >= 0.5 && decideThreshold < 1))
+    err("autonomy.decide_threshold", `decide_threshold must be a number from 0.5 (inclusive) to below 1 (got ${String(autonomyRaw.decide_threshold)})`)
   const ceiling = level ? AUTONOMY_LEVEL_POLICY[level] : undefined
   // Narrowing is allowed and named; widening is not possible through a level.
   for (const c of explicitAmend ?? []) if (ceiling && !ceiling.amend.includes(c)) warn("autonomy.amend", `"${c}" is outside autonomy.level ${level}; it is not granted`)
@@ -431,6 +438,7 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
     ...(autonomyRaw.continue_past_budget === true ? { continue_past_budget: true } : {}),
     ...(delegate.length ? { delegate } : {}),
     ...(decide.length ? { decide } : {}),
+    ...(autonomyRaw.decide_threshold !== undefined && decideThreshold >= 0.5 && decideThreshold < 1 ? { decide_threshold: decideThreshold } : {}),
   }
   const verificationRaw = isRecord(raw.verification) ? raw.verification : {}
   const mode = pick<VerificationMode>("verification.mode", verificationRaw.mode, ["host", "host+verifier", "strict"] as const, "host+verifier")
