@@ -2,11 +2,15 @@ import { afterAll, expect, test } from "bun:test"
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { parseContract } from "../../src/contract/parse"
+import { initialRun, setStatus } from "../../src/engine/state"
+import { onTurnEnd, type LoopHost, type SessionFacts } from "../../src/engine/turn-application"
+import { DEFAULTS } from "../../src/server/app"
 import { measuredFingerprint } from "../../src/util/git"
 
-// T339: measuredFingerprint returns the last fingerprint without spawning git when a stat probe of the paths that decide it reads
-// the same; any change, or a probe it cannot read, runs git. A git stub on PATH logs every spawn; each "truth" call uses a PATH no
-// earlier call used, so it never meets a cached probe and always measures with git.
+// T339: measuredFingerprint with `probe: true` (the tick's advance check) returns the last fingerprint without spawning git when a
+// stat probe of the paths that decide it reads the same; any change, or a probe it cannot read, runs git. Without it (onTurnEnd and
+// every other caller) it always measures with git. A git stub on PATH logs every spawn.
 
 const scratch = mkdtempSync(join(tmpdir(), "ocgoal-fp-probe-"))
 afterAll(() => {
@@ -21,8 +25,10 @@ writeFileSync(join(bin, "git"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexe
 chmodSync(join(bin, "git"), 0o755)
 const base = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" }
 const env = { ...base, PATH: `${bin}:${process.env.PATH}` }
-let fresh = 0
-const truth = (cwd: string) => measuredFingerprint(cwd, { ...base, PATH: `${process.env.PATH}:/nonexistent-${++fresh}` })
+/** The tick's call: a stat probe may stand in for git. */
+const probed = (cwd: string) => measuredFingerprint(cwd, env, { probe: true })
+/** Every other caller's: always git. */
+const truth = (cwd: string) => measuredFingerprint(cwd, base)
 const spawns = () => (readFileSync(log, "utf8").match(/\n/g) ?? []).length
 const git = (cwd: string, ...args: string[]) => {
   const r = Bun.spawnSync([real, ...args], { cwd, env: base, stdout: "pipe", stderr: "pipe" })
@@ -48,16 +54,16 @@ async function repo() {
 /** Measures until a call is a probe hit (no spawn, the same answer), changes the repository, then expects the next call to run git and agree with an uncached measurement. */
 async function expectSeen(root: string, change: () => void | Promise<void>, moved = true) {
   // A measurement may refresh the index (a file whose stat moved but not its content), which leaves that probe racy: settle once.
-  await measuredFingerprint(root, env)
+  await probed(root)
   await settle()
-  const before = await measuredFingerprint(root, env)
+  const before = await probed(root)
   expect(before).toMatch(/^[0-9a-f]{20}$/)
   expect(before).toBe((await truth(root))!)
   writeFileSync(log, "")
-  expect(await measuredFingerprint(root, env)).toBe(before!)
+  expect(await probed(root)).toBe(before!)
   expect(spawns()).toBe(0)
   await change()
-  const after = await measuredFingerprint(root, env)
+  const after = await probed(root)
   expect(spawns()).toBeGreaterThan(0)
   expect(after).toBe((await truth(root))!)
   if (moved) expect(after).not.toBe(before!)
@@ -67,12 +73,12 @@ async function expectSeen(root: string, change: () => void | Promise<void>, move
 test("an unchanged worktree is a probe hit: no git spawn, the same fingerprint", async () => {
   const root = await repo()
   writeFileSync(log, "")
-  const first = await measuredFingerprint(root, env)
+  const first = await probed(root)
   const spawned = spawns()
-  for (let i = 0; i < 5; i++) expect(await measuredFingerprint(root, env)).toBe(first!)
+  for (let i = 0; i < 5; i++) expect(await probed(root)).toBe(first!)
   expect(spawns()).toBe(spawned)
   // A subdirectory scope keeps its own probe.
-  expect(await measuredFingerprint(join(root, "sub"), env)).toBe((await truth(join(root, "sub")))!)
+  expect(await probed(join(root, "sub"))).toBe((await truth(join(root, "sub")))!)
 })
 
 test("an unstaged same-size edit is seen, with its mtime moved and with its mtime put back", async () => {
@@ -132,13 +138,13 @@ test("an edit in another linked worktree is seen", async () => {
 test("a probe it cannot read falls back to git", async () => {
   const root = await repo()
   writeFileSync(log, "")
-  const first = await measuredFingerprint(root, env)
+  const first = await probed(root)
   const spawned = spawns()
-  expect(await measuredFingerprint(root, env)).toBe(first!)
+  expect(await probed(root)).toBe(first!)
   expect(spawns()).toBe(spawned)
   chmodSync(join(root, "sub"), 0o000)
   try {
-    await measuredFingerprint(root, env)
+    await probed(root)
     expect(spawns()).toBeGreaterThan(spawned)
   } finally {
     chmodSync(join(root, "sub"), 0o755)
@@ -149,8 +155,90 @@ test("an environment that moves the repository never uses a probe", async () => 
   const root = await repo()
   const moved = { ...env, GIT_DIR: join(root, ".git") }
   writeFileSync(log, "")
-  await measuredFingerprint(root, moved)
+  await measuredFingerprint(root, moved, { probe: true })
   const spawned = spawns()
-  await measuredFingerprint(root, moved)
+  await measuredFingerprint(root, moved, { probe: true })
   expect(spawns()).toBe(spawned * 2)
+})
+
+test("a new untracked file two levels into an empty directory tree, and beside only ignored files, is seen", async () => {
+  const root = await repo()
+  mkdirSync(join(root, "x", "y"), { recursive: true })
+  await settle()
+  await expectSeen(root, () => writeFileSync(join(root, "x", "y", "f.txt"), "f\n"))
+  writeFileSync(join(root, ".gitignore"), "*.log\nnode_modules/\n")
+  git(root, "add", ".gitignore")
+  git(root, "commit", "-q", "-m", "ignore")
+  mkdirSync(join(root, "logs", "sub"), { recursive: true })
+  writeFileSync(join(root, "logs", "sub", "a.log"), "l\n")
+  await settle()
+  await expectSeen(root, () => writeFileSync(join(root, "logs", "sub", "n.txt"), "n\n"))
+  // A directory ignored by its own pattern is not walked: a file added inside it is no change, to git or to the probe.
+  mkdirSync(join(root, "node_modules", "p"), { recursive: true })
+  writeFileSync(join(root, "node_modules", "p", "i.js"), "i\n")
+  await settle()
+  const before = await probed(root)
+  await settle()
+  expect(await probed(root)).toBe(before!)
+  writeFileSync(log, "")
+  writeFileSync(join(root, "node_modules", "p", "j.js"), "j\n")
+  expect(await probed(root)).toBe(before!)
+  expect(spawns()).toBe(0)
+  expect(await truth(root)).toBe(before!)
+})
+
+test("a call without probe always measures with git, even with a probe cached for the same key", async () => {
+  const root = await repo()
+  await probed(root)
+  await settle()
+  const fp = await probed(root)
+  writeFileSync(log, "")
+  expect(await probed(root)).toBe(fp!)
+  expect(spawns()).toBe(0)
+  expect(await measuredFingerprint(root, env)).toBe(fp!)
+  expect(spawns()).toBeGreaterThan(0)
+})
+
+test("onTurnEnd never answers from a cached probe: it counts no-progress from git", async () => {
+  const root = await repo()
+  const contract = parseContract(readFileSync(join(import.meta.dir, "..", "fixtures", "valid.goal.yaml"), "utf8")).contract!
+  // onTurnEnd measures in this process's environment, so the logging stub goes on its PATH.
+  const path = process.env.PATH
+  process.env.PATH = env.PATH
+  try {
+    await measuredFingerprint(root, undefined, { probe: true })
+    await settle()
+    const fp = await measuredFingerprint(root, undefined, { probe: true })
+    writeFileSync(log, "")
+    expect(await measuredFingerprint(root, undefined, { probe: true })).toBe(fp!)
+    expect(spawns()).toBe(0)
+    const state = initialRun(contract, { sessionID: "ses", runId: "r1", lock: "x".repeat(64) })
+    setStatus(state, "running")
+    state.turn = 4
+    state.fingerprint = fp
+    state.turnFacts = { tools: 0, goalCalls: 0, stepsChanged: false, progressRecorded: false }
+    const host = {
+      options: { ...DEFAULTS, liveChecks: false },
+      store: { recent: () => [] },
+      notes: new Map(),
+      timers: new Map(),
+      factsOf: () => ({ busy: false, forms: new Set(), deferred: [] }) as SessionFacts,
+      contractOf: () => contract,
+      executionRoot: () => root,
+      persist: () => ({ written: true, revision: 1 }) as any,
+      notice: () => {},
+      transcript: async () => {},
+      decide: () => {},
+      summarize: async () => undefined,
+      admit: async () => {},
+      schedule: () => {},
+      verify: async () => {},
+    } as LoopHost
+    await onTurnEnd(host, state)
+    expect(readFileSync(log, "utf8")).toContain("rev-parse --is-inside-work-tree --show-toplevel HEAD")
+    expect(state.fingerprint).toBe(fp!)
+    expect(state.counters.noProgress).toBe(1)
+  } finally {
+    process.env.PATH = path
+  }
 })
