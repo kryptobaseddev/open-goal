@@ -96,11 +96,22 @@ function lockedContract(store: Store, run: RunState): Contract | undefined {
   }
 }
 
-/** Build the status reply for the project the store belongs to. */
-export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: CleoRollup } = {}): GoalStatusJson {
+/**
+ * T324: the run status reports and the contract it locked, read once. readStatus
+ * passes one view to both the rollup input and the reply, so a call reads each
+ * run.json and parses the contract once; the view lives only for that call.
+ */
+export type StatusView = { run: RunState; contract: Contract | undefined } | undefined
+
+export function statusView(store: Store): StatusView {
   const run = selectRun(store)
-  if (!run) return NONE
-  const contract = lockedContract(store, run)
+  return run ? { run, contract: lockedContract(store, run) } : undefined
+}
+
+/** Build the status reply for the project the store belongs to. */
+export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: CleoRollup } = {}, view: StatusView = statusView(store)): GoalStatusJson {
+  if (!view) return NONE
+  const { run, contract } = view
   const declared = contract
     ? [...contract.criteria.map((c) => ({ c, invariant: false })), ...contract.invariants.map((c) => ({ c, invariant: true }))]
     : []
@@ -146,10 +157,9 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
  * saga/epics/tasks and this run's criteria with the ACs each one claims. Pure
  * read of the locked contract + run state; no CLEO call happens here.
  */
-export function statusRollupInput(store: Store): { targets: CleoRollupTargets; goal: GoalCriterionRollup[] } | undefined {
-  const run = selectRun(store)
-  if (!run) return undefined
-  const contract = lockedContract(store, run)
+export function statusRollupInput(store: Store, view: StatusView = statusView(store)): { targets: CleoRollupTargets; goal: GoalCriterionRollup[] } | undefined {
+  if (!view) return undefined
+  const { run, contract } = view
   const cleo = contract?.cleo
   if (!cleo) return undefined
   const targets: CleoRollupTargets = { ...(cleo.saga ? { saga: cleo.saga } : {}), epics: cleo.epics ?? [], tasks: cleo.tasks.map((task) => task.id) }
@@ -189,7 +199,11 @@ export async function readStatus(projectRoot: string, { slug, env = process.env,
   const store = new Store(projectRoot)
   if (slug !== undefined) return goalState(store, slug)
   // T171: no cleo block means no CLI spawn and the exact shape callers already rely on.
-  const input = statusRollupInput(store)
+  // T324: without a cleo block the runs are read and the contract parsed once. With one,
+  // the reply is read again after the rollup's await, as before: a run that moved while
+  // CLEO answered is reported as it is now, never as the snapshot the rollup started from.
+  const view = statusView(store)
+  const input = statusRollupInput(store, view)
   const rollup = input ? await readRollup(input.targets, cleo ?? cleoReader(cleoRunner(env.OCGOAL_CLEO_BIN ?? "cleo", undefined, projectRoot)), input.goal) : undefined
-  return goalStatus(store, Date.now(), rollup ? { cleo: rollup } : {})
+  return goalStatus(store, Date.now(), rollup ? { cleo: rollup } : {}, input ? statusView(store) : view)
 }
