@@ -368,11 +368,13 @@ export async function deriveChangeSet(task: string, git: Git, explicitCommit?: s
   const isTest = (f: string) => /\.test\.[cm]?tsx?$/.test(f)
   const prefix = (await git(["rev-parse", "--show-prefix"])).trim()
   const local = (paths: string[]) => paths.flatMap((f) => (f.startsWith(prefix) ? [f.slice(prefix.length)] : []))
-  const files = local((await git(["show", "--name-only", "--format=", commit])).split("\n").map((s) => s.trim()).filter(Boolean))
+  // -z: a name git would quote (a tab, a quote, a backslash) comes back as it is.
+  const files = local((await git(["show", "--name-only", "-z", "--format=", commit])).split("\0").filter(Boolean))
   // CLEO binds a report to the TREE it ran on, so the change it judges is the
   // commit PLUS whatever the working tree changed. The report must therefore
   // also run the test files the working tree adds or edits, or CLEO refuses it.
-  const working = local(statusPaths(await git(["status", "--porcelain=v1", "-z"])).filter(isTest))
+  // --untracked-files=all: a wholly new directory is listed file by file, not as "?? dir/".
+  const working = local(statusPaths(await git(["status", "--porcelain=v1", "-z", "--untracked-files=all"])).filter(isTest))
   return { commit, files, testFiles: [...new Set([...files.filter(isTest), ...working])] }
 }
 

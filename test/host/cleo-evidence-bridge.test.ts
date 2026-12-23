@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { gitText, judgeJunit, scopedCleoReport } from "../../src/server/cleo-host"
@@ -168,8 +168,8 @@ describe("the goal→CLEO evidence bridge (v0.5.0)", () => {
   test("deriveChangeSet uses the referencing commit and git show; an explicit commit wins", async () => {
     const git = gitOf({
       "log --all --format=%H --grep T081": "deadbeef\ncafef00d",
-      "show --name-only --format= deadbeef": "src/engine/a.ts\ntest/host/a.test.ts\nREADME.md",
-      "show --name-only --format= facefeed": "test/unit/only.test.ts",
+      "show --name-only -z --format= deadbeef": "src/engine/a.ts\0test/host/a.test.ts\0README.md\0",
+      "show --name-only -z --format= facefeed": "test/unit/only.test.ts\0",
     })
     expect(await deriveChangeSet("T081", git)).toEqual({ commit: "deadbeef", files: ["src/engine/a.ts", "test/host/a.test.ts", "README.md"], testFiles: ["test/host/a.test.ts"] })
     expect(await deriveChangeSet("T080", git, "facefeed")).toEqual({ commit: "facefeed", files: ["test/unit/only.test.ts"], testFiles: ["test/unit/only.test.ts"] })
@@ -213,7 +213,7 @@ describe("the goal→CLEO evidence bridge (v0.5.0)", () => {
       if (argv[0] === "done") return { stdout: JSON.stringify({ data: { acMapping: [{ alias: "AC1", mapped: false }], typedGates: [] } }), exit: 0 }
       return { stdout: '{"success":true}', exit: 0 }
     }
-    const git = gitOf({ "log --all --format=%H --grep T500": "abc", "show --name-only --format= abc": "src/a.ts\ntest/a.test.ts", "status --porcelain=v1 -z": "" })
+    const git = gitOf({ "log --all --format=%H --grep T500": "abc", "show --name-only -z --format= abc": "src/a.ts\0test/a.test.ts\0", "status --porcelain=v1 -z --untracked-files=all": "" })
     const links = new Map([["T500", { id: "T500", acs: { testsPassed: ["AC1"] } }]])
     const report = { reportPath: ".opencode/cleo-reports/r.json", reportSha256: sha256Hex("{}"), passed: true, total: 1, failed: 0 }
     const ok = await runBridge({ tasks: ["T500"], links, runCleo: run, git, report: async () => report })
@@ -340,7 +340,7 @@ describe("the goal→CLEO evidence bridge (v0.5.0)", () => {
         }
       return { stdout: '{"success":true}', exit: 0 }
     }
-    const git = gitOf({ "log --all --format=%H --grep T171": "abc", "show --name-only --format= abc": "src/a.ts\ntest/a.test.ts", "status --porcelain=v1 -z": "" })
+    const git = gitOf({ "log --all --format=%H --grep T171": "abc", "show --name-only -z --format= abc": "src/a.ts\0test/a.test.ts\0", "status --porcelain=v1 -z --untracked-files=all": "" })
     const links = new Map([["T171", { id: "T171", acs: { implemented: ["AC1"], testsPassed: ["AC2"], qaPassed: ["AC3"] } }]])
     const report = { reportPath: "r.json", reportSha256: sha256Hex("{}"), passed: true, total: 1, failed: 0 }
     const outcomes = await runBridge({ tasks: ["T171"], links, runCleo: run, git, report: async () => report })
@@ -499,7 +499,7 @@ test("runBridge: with no scoped report, CLEO's held testsPassed proof is reused"
     if (argv[0] === "done") return { stdout: JSON.stringify({ data: { acMapping: [{ alias: "AC1", mapped: true }], gates: [{ gate: "testsPassed", passed: true }], typedGates: [] } }), exit: 0 }
     return { stdout: '{"success":true}', exit: 0 }
   }
-  const git = gitOf({ "log --all --format=%H --grep T501": "abc", "show --name-only --format= abc": "test/gone.test.ts", "status --porcelain=v1 -z": "" })
+  const git = gitOf({ "log --all --format=%H --grep T501": "abc", "show --name-only -z --format= abc": "test/gone.test.ts\0", "status --porcelain=v1 -z --untracked-files=all": "" })
   const links = new Map([["T501", { id: "T501", acs: { testsPassed: ["AC1"] } }]])
   const [outcome] = await runBridge({ tasks: ["T501"], links, runCleo: run, git, report: (files) => scopedCleoReport(mkdtempSync(join(tmpdir(), "ocgoal-gone-")), files) })
   expect(outcome!.blocker).toBeUndefined()
@@ -599,6 +599,61 @@ describe("deriveChangeSet reads staged renames by their new name (T331)", () => 
       }
       const links = new Map([["T502", { id: "T502", acs: { testsPassed: ["AC1"] } }]])
       const [outcome] = await runBridge({ tasks: ["T502"], links, runCleo: run, git, report: (files) => scopedCleoReport(root, files) })
+      expect(outcome!.completed).toBe(false)
+      expect(outcome!.blocker).toContain("refusing to record testsPassed evidence on a red run")
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+// T332: a test in a wholly untracked directory, and a committed test whose name git would quote, are selected.
+describe("deriveChangeSet sees untracked directories and quoted names (T332)", () => {
+  const heldProof: CleoRun = async (argv) => {
+    if (argv[0] === "done") return { stdout: JSON.stringify({ data: { acMapping: [{ alias: "AC1", mapped: true }], gates: [{ gate: "testsPassed", passed: true }], typedGates: [] } }), exit: 0 }
+    return { stdout: '{"success":true}', exit: 0 }
+  }
+  const links = new Map([["T502", { id: "T502", acs: { testsPassed: ["AC1"] } }]])
+
+  test("a test file in a wholly untracked new directory is selected", async () => {
+    const { root, git } = renameRepo({ "a.ts": "export {}\n" })
+    try {
+      mkdirSync(join(root, "newdir", "deep"), { recursive: true })
+      writeFileSync(join(root, "newdir", "deep", "x.test.ts"), FAILING)
+      expect((await deriveChangeSet("T502", git)).testFiles).toEqual(["newdir/deep/x.test.ts"])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test("runBridge: a failing test in an untracked new directory blocks a task with a held proof", async () => {
+    const { root, git } = renameRepo({ "a.ts": "export {}\n" })
+    try {
+      mkdirSync(join(root, "newdir"))
+      writeFileSync(join(root, "newdir", "x.test.ts"), FAILING)
+      const [outcome] = await runBridge({ tasks: ["T502"], links, runCleo: heldProof, git, report: (files) => scopedCleoReport(root, files) })
+      expect(outcome!.completed).toBe(false)
+      expect(outcome!.blocker).toContain("refusing to record testsPassed evidence on a red run")
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test("a committed test file with a tab and a quote in its name is selected", async () => {
+    const name = 'tab\there "q".test.ts'
+    const { root, git } = renameRepo({ [name]: FAILING })
+    try {
+      const change = await deriveChangeSet("T502", git)
+      expect([change.files, change.testFiles]).toEqual([[name], [name]])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test("runBridge: a failing committed test with a tab in its name blocks a task with a held proof", async () => {
+    const { root, git } = renameRepo({ "tab\there.test.ts": FAILING })
+    try {
+      const [outcome] = await runBridge({ tasks: ["T502"], links, runCleo: heldProof, git, report: (files) => scopedCleoReport(root, files) })
       expect(outcome!.completed).toBe(false)
       expect(outcome!.blocker).toContain("refusing to record testsPassed evidence on a red run")
     } finally {
