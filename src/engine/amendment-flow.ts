@@ -17,7 +17,7 @@ import { M, type EngineMessage } from "../server/messages"
 import { targetOf } from "../server/view"
 import { amendmentDiff, amendedState } from "./amendment"
 import { recoveryChoices, type AmendmentRequest, type AmendmentStore } from "./amendments"
-import type { DecisionStore } from "./decisions"
+import type { DecisionRequest, DecisionStore } from "./decisions"
 import { processAlive, type LaunchStore } from "./launches"
 import { divergenceOf, divergenceRefusal, lockedContract, priorContract, type ContractCache } from "./locked-contract"
 import { ownerAmendmentMessage } from "./owner-intent"
@@ -65,6 +65,8 @@ export type AmendmentHost = {
   cancelForm(sessionID: string, formID: string): Promise<void>
   /** session.interrupt with resume. */
   interruptSession(sessionID: string): Promise<unknown>
+  /** T322: a confirmation the owner started on this run, still pending in any session (GoalApp.heldDecisionForRun). */
+  heldDecision(state: RunState): DecisionRequest | undefined
   /** form.get when the host has it; undefined when it does not. */
   formState(sessionID: string, formID: string): Promise<{ state?: { status?: string; answer?: any } } | undefined>
 }
@@ -107,6 +109,7 @@ export class AmendmentFlow {
       if (unavailable) throw new Error(unavailable)
       if (this.host.amendmentReviews.all().some((p) => p.slug === state.slug && p.status === "executing")) throw new Error("An owner-accepted amendment is committing; recover it before another proposal")
       if (state.lock !== input.expectedLock) throw new Error("Amendment targets a stale lock; re-read the selected goal")
+      this.refuseHeld(state, "goal_propose_amendment")
       if (state.status === "verifying") throw new Error("The selected goal is verifying; wait for its verdict before proposing a generation")
       // An unanswered review holds a paused author's turn too; offering a
       // fresh diff there is not execution or transfer of the old consent.
@@ -225,6 +228,7 @@ export class AmendmentFlow {
       if (!state) throw new Error("No live run for the selected goal")
       if (!adopt(this.host.runs, state)) throw new Error("The selected goal's session is running another goal; nothing recovered")
       if (state.lock !== input.expectedLock) throw new Error("Recovery targets a stale lock; re-read the selected goal")
+      this.refuseHeld(state, "goal_recover_divergence")
       if (state.status === "verifying") throw new Error("The selected goal is verifying; wait for its verdict before recovering")
       if (this.host.amendmentReviews.all().some((p) => p.slug === state.slug && p.status === "executing")) throw new Error("An accepted amendment is committing; reload to recover it first")
       const disk = this.host.store.readContract(state.slug)
@@ -614,6 +618,13 @@ export class AmendmentFlow {
           this.host.store.ledger(accepted.slug, { type: "amendment-review-release-failed", decisionId: other.id, error: String(error) })
         })
     }
+  }
+
+  /** T322: a staged review would cancel the owner's card (invalidateOldDecision), and an applied
+   *  generation moves the lock it is bound to, so the decider could then retire past it. */
+  private refuseHeld(state: RunState, tool: string) {
+    const held = this.host.heldDecision(state)
+    if (held) throw new Error(`Decision ${held.id} is a confirmation on this run that the owner started and that is still pending. A new contract generation would cancel it or move the run's lock from under it, so this ${tool} request was refused: nothing was staged or applied. It stands until the owner answers it.`)
   }
 
   invalidateOldDecision(state: RunState, reason = "contract generation amended") {
