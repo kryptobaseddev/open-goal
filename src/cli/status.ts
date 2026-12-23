@@ -199,9 +199,11 @@ export async function readStatus(projectRoot: string, { slug, env = process.env,
   const store = new Store(projectRoot)
   if (slug !== undefined) return goalState(store, slug)
   // T171: no cleo block means no CLI spawn and the exact shape callers already rely on.
-  // T324: one view for the whole call: the runs are read and the contract parsed once.
+  // T324: without a cleo block the runs are read and the contract parsed once. With one,
+  // the reply is read again after the rollup's await, as before: a run that moved while
+  // CLEO answered is reported as it is now, never as the snapshot the rollup started from.
   const view = statusView(store)
   const input = statusRollupInput(store, view)
   const rollup = input ? await readRollup(input.targets, cleo ?? cleoReader(cleoRunner(env.OCGOAL_CLEO_BIN ?? "cleo", undefined, projectRoot)), input.goal) : undefined
-  return goalStatus(store, Date.now(), rollup ? { cleo: rollup } : {}, view)
+  return goalStatus(store, Date.now(), rollup ? { cleo: rollup } : {}, input ? statusView(store) : view)
 }

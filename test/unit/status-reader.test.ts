@@ -109,6 +109,37 @@ test("with a cleo: block, the rollup's cleo runs in projectRoot whatever the pro
   expect(JSON.parse(printed.stdout).cleo).toEqual(JSON.parse(JSON.stringify(status.cleo)))
 })
 
+// T324 review: readStatus reads the runs once when there is no rollup, but the reply
+// after a rollup's await is read again, as main did: a run.json that changed while
+// CLEO answered is reported as it is now. The stub cleo waits, then moves the run on.
+test("a run.json that changes while the rollup's cleo answers is reported as it is after the rollup", async () => {
+  const moved = join(scratch, "moved")
+  const store = new Store(moved)
+  const text = `${CONTRACT("demo")}cleo:\n  tasks: [T171]\n`
+  mkdirSync(store.dir("demo"), { recursive: true })
+  writeFileSync(store.contractPath("demo"), text)
+  const parsed = parseContract(text, { slug: "demo" })
+  store.writeRun(initialRun(parsed.contract!, { sessionID: "ses_x", runId: "r1", lock: parsed.lock, now: 1000 }))
+  const before = store.readRun("demo")!
+  const after = join(scratch, "moved-run.json")
+  writeFileSync(after, JSON.stringify({ ...before, turn: 5, updatedAt: 2000, criteria: { ...before.criteria, C1: { status: "pass", by: "host", detail: "exists", rejections: 0 } } }))
+  const bin = join(scratch, "moving-cleo")
+  writeFileSync(
+    bin,
+    `#!/usr/bin/env node
+const fs = require("node:fs")
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)
+fs.copyFileSync(${JSON.stringify(after)}, ${JSON.stringify(join(store.dir("demo"), "run.json"))})
+process.stdout.write('{"success":true,"data":{"task":{"id":"T171","title":"t","status":"pending"}}}')
+`,
+  )
+  chmodSync(bin, 0o755)
+  const status = await readStatus(moved, { env: { OCGOAL_CLEO_BIN: bin } })
+  expect(status.cleo).toMatchObject({ schemaVersion: 1, source: "cleo-cli" })
+  expect(status).toMatchObject({ goal: "demo", runId: "r1", turn: 5, proven: 1, updatedAt: 2000 })
+  expect(status.criteria[0]).toMatchObject({ id: "C1", status: "pass", by: "host" })
+})
+
 // T292: a caller that holds CLEO's data (CLEO, in-process) passes a typed reader
 // as opts.cleo, and readStatus then spawns nothing; without it the default reader
 // spawns the cleo CLI exactly as before. The fake bin below logs every spawn.
