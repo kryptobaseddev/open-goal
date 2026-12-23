@@ -163,8 +163,24 @@ goal's lineage (checked fresh with gh and git in a host-owned mirror; a failure
 refuses). Tell the owner plainly: this guards against accidental misbehaviour,
 and only detects and audits (it does not prevent) a worker running as the same
 user forging cleo verdicts in the project's .cleo/ store (ADR-097 O1). Offer it only
-when the owner wants a lead to unblock committed oracle changes with no human. Ask
-whether the verifier must read sibling folders; list them under
+when the owner wants a lead to unblock committed oracle changes with no human.
+
+`autonomy.launch` cites an answer the owner already gave CLEO
+(`{decision, question, option?}`), so the launch needs no card. The decision is
+one the owner answered in CLEO whose question names this kind of goal: an id the
+owner gave in this conversation, or one found with
+`cleo memory decision-find "<what the goal is about>" --json`, or kept from an
+earlier `cleo ask` the owner answered. A Yes to some other question is not a
+directive for this goal. If nothing clearly matches, leave `autonomy.launch` out
+and the owner gets the launch card as before. Never infer an id, never paraphrase
+the question or the option, and never ask the owner for one: copy the decision id,
+the exact question and the exact option. The engine re-proves the cited answer at
+every launch, and its internal decider must find, at or above the contract's
+threshold, that the contract continues that answer without adding scope; anything
+else still waits for the owner. Do not widen a contract past what the cited answer
+covers.
+
+Ask whether the verifier must read sibling folders; list them under
 `verification.read` (read-only) instead of letting rounds time out.
 
 If `goal_manage` returns `requiredReview` for an unresolved amendment, don't request

@@ -132,6 +132,19 @@ export const CORE_DIRECTION: Readonly<Record<string, string>> = {
   "human-criterion": "a kind:human criterion the owner wrote into the contract",
 }
 
+/**
+ * T297 AC6 — the owner's standing launch directive (`autonomy.launch`). The
+ * author cites, verbatim, an answer the OWNER already gave through CLEO:
+ * `decision` is that CLEO decision's id and `question` the exact question
+ * asked; `option` is the exact option the owner chose (default "Yes"). A
+ * launch of this contract then needs no card when the engine re-proves that
+ * answer (`cleo ask show`) and its internal decider finds, at or above the
+ * threshold, that the contract continues the directive without adding scope.
+ * Anything it cannot prove waits for the owner exactly as before. The parser
+ * takes these three keys and refuses any other by name.
+ */
+export type LaunchDirective = { decision: string; question: string; option?: string }
+
 export type Autonomy = {
   questions: "defer" | "allow"
   on_user_message: "steer" | "pause"
@@ -153,12 +166,17 @@ export type Autonomy = {
   decide?: DecisionClass[]
   /** T297: the least confidence an internal decision needs to be honoured, a number from 0.5 (inclusive) to below 1. Absent ⇒ DECIDE_THRESHOLD_DEFAULT. */
   decide_threshold?: number
+  /** T297 AC6: the owner's standing launch directive. Absent ⇒ every launch waits for the owner, exactly today's behaviour. */
+  launch?: LaunchDirective
 }
 
 /** T297: the threshold a contract leaves unset: high enough that a guess never passes a criterion, and a quarter step so an averaged support lands on it exactly. */
 export const DECIDE_THRESHOLD_DEFAULT = 0.75
 /** T297: the threshold a run decides under: the contract's, else the default. */
 export const decideThreshold = (autonomy: Pick<Autonomy, "decide_threshold">): number => autonomy.decide_threshold ?? DECIDE_THRESHOLD_DEFAULT
+
+/** T297 AC6: the option a launch directive leaves unset: the owner answered "Yes". */
+export const LAUNCH_DIRECTIVE_OPTION = "Yes"
 
 export type VerificationMode = "host" | "host+verifier" | "strict"
 

@@ -68,6 +68,9 @@ if (unavailable?.reason === "not-installed" && !corePresent && !inCI) {
       expect(tracked.length).toBeGreaterThanOrEqual(32)
       // T257: the corpus covers autonomy.delegate (core parses and renders it since 2026.12.18).
       expect(tracked).toContain("test/fixtures/delegate.goal.yaml")
+      // T297 AC6: the corpus covers the autonomy fields core does not parse (decide, decide_threshold, launch), so the
+      // provider overlay is held to byte parity with the real core on every run.
+      expect(tracked).toContain("test/fixtures/launch-directive.goal.yaml")
       // The fixture corpus ships only in a cleocode source checkout.
       if (coreDir) expect(corpus.length).toBeGreaterThan(tracked.length)
     })

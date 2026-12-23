@@ -1,8 +1,11 @@
+import type { Contract } from "../contract/types"
 import { issuerStart, OwnerReviewStore, processAlive, type ReviewRequest } from "./owner-reviews"
 export { processAlive } from "./owner-reviews"
 
 export type LaunchActivity = { phase: "starting" | "rehearsal" | "check"; since: number; detail: string; completed: number; total: number; checkId?: string }
-export type LaunchRequest = ReviewRequest & { fresh: boolean; activity?: LaunchActivity; updatedAt?: number; chatAdmissionMessageID?: string }
+/** T297 AC6: what a launch review carries when the owner's standing directive, proved and decided for this launch, authorized it: the CLEO decision the contract cites, and the decider's own. */
+export type StandingDirectiveBinding = { decision: string; decider: string; decisionId: string; confidence: number }
+export type LaunchRequest = ReviewRequest & { fresh: boolean; activity?: LaunchActivity; updatedAt?: number; chatAdmissionMessageID?: string; standingDirective?: StandingDirectiveBinding }
 /** Admission is not a run: expose the host receipt without inventing running state. */
 export type LaunchView = Pick<LaunchRequest, "slug" | "sessionID" | "lock" | "fresh" | "status" | "result" | "activity" | "updatedAt" | "expiresAt"> & { decisionId: string }
 export function launchView(p: LaunchRequest): LaunchView {
@@ -14,6 +17,19 @@ export const launchChoices = [
   { value: "revise", label: "Revise this goal", description: "Return to the interview with changes; nothing launches." },
   { value: "save", label: "Save for later", description: "Keep the validated draft; nothing launches." },
 ] as const
+
+/** The question every launch review shows: the exact contract, its mode, and that only a chosen option starts it. */
+export function launchQuestion(contract: Contract, slug: string, lock: string, fresh: boolean): string {
+  return [
+    `Review and launch: ${contract.title}`,
+    `Goal: ${slug}. Contract SHA256: ${lock}.`,
+    `Outcome: ${contract.outcome}`,
+    `Mode: ${fresh ? "new root session; the original session and history are NOT cleared" : "this session"}.`,
+    "Criteria:", ...contract.criteria.map((c) => `- ${c.id}: ${c.statement}`),
+    `Non-goals: ${contract.non_goals.join("; ")}`,
+    "Revise or save instead if anything should change. Only choosing the offered launch option starts this exact contract.",
+  ].join("\n")
+}
 
 export class LaunchStore extends OwnerReviewStore<LaunchRequest> {
   constructor(file: string, fallback: readonly string[] = []) { super(file, launchChoices, fallback) }

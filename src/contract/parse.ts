@@ -22,6 +22,7 @@ import {
   type GoalAcRef,
   gateForCheck,
   HOST_KINDS,
+  type LaunchDirective,
   PRIORITIES,
   SCHEMA,
   type Assumption,
@@ -404,6 +405,31 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
   const decideThreshold = typeof autonomyRaw.decide_threshold === "number" || typeof autonomyRaw.decide_threshold === "string" ? Number(autonomyRaw.decide_threshold) : NaN
   if (autonomyRaw.decide_threshold !== undefined && !(decideThreshold >= 0.5 && decideThreshold < 1))
     err("autonomy.decide_threshold", `decide_threshold must be a number from 0.5 (inclusive) to below 1 (got ${String(autonomyRaw.decide_threshold)})`)
+  // T297 AC6: the owner's standing launch directive. It cites an answer the
+  // owner already gave CLEO, so each of its keys is read strictly and refused
+  // by name: the engine re-proves what is cited, and a silently dropped or
+  // defaulted key would be cited as the owner's word. Absent, the contract
+  // parses as before.
+  const LAUNCH_KEYS = ["decision", "question", "option"] as const
+  let launch: LaunchDirective | undefined
+  if (autonomyRaw.launch !== undefined) {
+    if (!isRecord(autonomyRaw.launch)) err("autonomy.launch", `launch must be a mapping with ${LAUNCH_KEYS.slice(0, 2).join(", ")} and an optional ${LAUNCH_KEYS[2]}`)
+    else {
+      let sound = true
+      for (const key of Object.keys(autonomyRaw.launch)) {
+        if ((LAUNCH_KEYS as readonly string[]).includes(key)) continue
+        sound = false
+        err(`autonomy.launch.${key}`, `unknown key; allowed: ${LAUNCH_KEYS.join(", ")}`)
+      }
+      const decision = typeof autonomyRaw.launch.decision === "string" ? autonomyRaw.launch.decision.trim() : ""
+      if (!decision) { sound = false; err("autonomy.launch.decision", "decision is required: the id of the CLEO decision that holds the owner's answer") }
+      const question = typeof autonomyRaw.launch.question === "string" ? autonomyRaw.launch.question.trim() : ""
+      if (!question) { sound = false; err("autonomy.launch.question", "question is required: the exact question the owner answered") }
+      const option = autonomyRaw.launch.option === undefined ? undefined : typeof autonomyRaw.launch.option === "string" ? autonomyRaw.launch.option.trim() : ""
+      if (option === "") { sound = false; err("autonomy.launch.option", "option must be a non-empty string: the exact option the owner chose") }
+      if (sound) launch = { decision, question, ...(option !== undefined ? { option } : {}) }
+    }
+  }
   const ceiling = level ? AUTONOMY_LEVEL_POLICY[level] : undefined
   // Narrowing is allowed and named; widening is not possible through a level.
   for (const c of explicitAmend ?? []) if (ceiling && !ceiling.amend.includes(c)) warn("autonomy.amend", `"${c}" is outside autonomy.level ${level}; it is not granted`)
@@ -426,6 +452,7 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
     ...(delegate.length ? { delegate } : {}),
     ...(decide.length ? { decide } : {}),
     ...(autonomyRaw.decide_threshold !== undefined && decideThreshold >= 0.5 && decideThreshold < 1 ? { decide_threshold: decideThreshold } : {}),
+    ...(launch ? { launch } : {}),
   }
   const verificationRaw = isRecord(raw.verification) ? raw.verification : {}
   const mode = pick<VerificationMode>("verification.mode", verificationRaw.mode, ["host", "host+verifier", "strict"] as const, "host+verifier")
