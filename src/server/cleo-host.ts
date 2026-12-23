@@ -94,7 +94,7 @@ export function judgeJunit(root: string, testFiles: string[], xml: string | unde
 }
 
 /** Run a task's changed test files and emit the vitest-shaped JSON `test-run:` parses. */
-export async function scopedCleoReport(root: string, changedTestFiles: string[]): Promise<BridgeReport | undefined> {
+export async function scopedCleoReport(root: string, changedTestFiles: string[], batchChars = 64 * 1024): Promise<BridgeReport | undefined> {
   // T329: a test file the change deleted has nothing to run. With none left there
   // is no report, so CLEO's own testsPassed proof can still be reused.
   const testFiles = changedTestFiles.filter((f) => existsSync(resolve(root, f)))
@@ -102,19 +102,67 @@ export async function scopedCleoReport(root: string, changedTestFiles: string[])
   const dir = join(root, ".opencode", "cleo-reports")
   try { mkdirSync(dir, { recursive: true }) } catch { return undefined }
   const stamp = String(Date.now())
-  const xml = join(dir, `bun-${stamp}.xml`)
   const json = join(dir, `report-${stamp}.json`)
   const quote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`
-  const command = `bun test ${testFiles.map(quote).join(" ")} --reporter=junit --reporter-outfile=${quote(xml)}`
-  const run = await runShell(command, root, 1800)
-  // T329: bun writes no XML when no selected file loads or it is killed mid-run;
-  // that is a red report with a reason, not a missing one.
-  let text: string | undefined
-  try { text = readFileSync(xml, "utf8") } catch { text = undefined }
-  const { report, reason } = judgeJunit(root, testFiles, text, run)
+  // T333: one bun command line holding every file throws E2BIG past the OS
+  // argument limit (Linux caps one argument at 128 KiB), so run in batches.
+  const quoted = testFiles.map(quote)
+  const batches = testBatches(quoted, batchChars)
+  const judged: Array<{ report: VitestReport; reason?: string }> = []
+  for (const [n, batch] of batches.entries()) {
+    const xml = join(dir, `bun-${stamp}-${n}.xml`)
+    const files = batch.map((i) => testFiles[i]!)
+    const command = `bun test ${batch.map((i) => quoted[i]!).join(" ")} --reporter=junit --reporter-outfile=${quote(xml)}`
+    let run: Awaited<ReturnType<typeof runShell>>
+    try {
+      run = await runShell(command, root, 1800)
+    } catch (error) {
+      judged.push({ report: judgeJunit(root, files, undefined, { exit: 127 }).report, reason: `bun test could not start: ${why(error)}` })
+      continue
+    }
+    // T329: bun writes no XML when no selected file loads or it is killed mid-run;
+    // that is a red report with a reason, not a missing one.
+    let text: string | undefined
+    try { text = readFileSync(xml, "utf8") } catch { text = undefined }
+    judged.push(judgeJunit(root, files, text, run))
+  }
+  const { report, reason } = mergeJudged(judged)
   const bytes = JSON.stringify(report, null, 2)
   try { writeFileSync(json, bytes) } catch { return undefined }
   return { reportPath: relative(root, json), reportSha256: sha256Hex(bytes), passed: report.success, total: report.numTotalTests, failed: report.numFailedTests, ...(reason ? { reason } : {}) }
+}
+
+/** Indexes of `args` in order, cut into runs whose joined length stays within `maxChars` (one arg longer than that runs alone). Pure. */
+export function testBatches(args: string[], maxChars: number): number[][] {
+  const batches: number[][] = []
+  let size = Infinity
+  for (const [i, arg] of args.entries()) {
+    if (size + arg.length + 1 > maxChars) {
+      batches.push([])
+      size = 0
+    }
+    batches.at(-1)!.push(i)
+    size += arg.length + 1
+  }
+  return batches
+}
+
+/** One report from per-batch judgements: counts summed, red when any batch is, each red batch's reason named. Pure. */
+export function mergeJudged(judged: Array<{ report: VitestReport; reason?: string }>): { report: VitestReport; reason?: string } {
+  if (judged.length === 1) return judged[0]!
+  const sum = (k: "numTotalTests" | "numPassedTests" | "numFailedTests" | "numPendingTests") => judged.reduce((n, j) => n + j.report[k], 0)
+  const report: VitestReport = {
+    numTotalTests: sum("numTotalTests"),
+    numPassedTests: sum("numPassedTests"),
+    numFailedTests: sum("numFailedTests"),
+    numPendingTests: sum("numPendingTests"),
+    success: judged.every((j) => j.report.success),
+    startTime: judged[0]?.report.startTime ?? Date.now(),
+    testResults: judged.flatMap((j) => j.report.testResults),
+  }
+  const red = judged.flatMap((j, i) => (j.reason ? [`batch ${i + 1} of ${judged.length}: ${j.reason}`] : []))
+  const reason = red.length > 3 ? [...red.slice(0, 3), `${red.length - 3} more red batches`].join("; ") : red.join("; ")
+  return { report, ...(reason ? { reason } : {}) }
 }
 
 /**
