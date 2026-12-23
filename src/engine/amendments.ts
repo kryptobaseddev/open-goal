@@ -29,6 +29,10 @@ export type AmendmentRequest = ReviewRequest & {
   /** Divergence recovery: the disk contract is ahead of the lock. lock is the
    * locked generation, nextLock/nextText the disk bytes under review. */
   recovery?: { provenance: string[]; diskMtime?: number }
+  /** T309: set when this review was cancelled for another accepted generation:
+   * the lock it was cancelled for, the accepting review and what it was before.
+   * Startup recovery restores it when that generation was never adopted. */
+  cancelledFor?: { lock: string; by: string; status: "pending" | "interrupted"; result?: string }
 }
 
 export const amendmentChoices = [
@@ -68,6 +72,31 @@ export class AmendmentStore extends OwnerReviewStore<AmendmentRequest> {
       return true
     })
   }
+  /** Cancel an unanswered review for an accepted generation, stamped with what it was (T309). */
+  supersede(id: string, accepted: Pick<AmendmentRequest, "id" | "nextLock">, result: string): AmendmentRequest | undefined {
+    return this.mutate((data) => {
+      const p = data.requests[id]
+      if (!p || (p.status !== "pending" && p.status !== "interrupted")) return undefined
+      p.cancelledFor = { lock: accepted.nextLock, by: accepted.id, status: p.status, ...(p.result === undefined ? {} : { result: p.result }) }
+      p.status = "cancelled"
+      p.result = result
+      return structuredClone(p)
+    })
+  }
+
+  /** Undo supersede: the review gets its previous status and result back. */
+  unsupersede(id: string): AmendmentRequest | undefined {
+    return this.mutate((data) => {
+      const p = data.requests[id], mark = p?.cancelledFor
+      if (!p || !mark || p.status !== "cancelled") return undefined
+      p.status = mark.status
+      if (mark.result === undefined) delete p.result
+      else p.result = mark.result
+      delete p.cancelledFor
+      return structuredClone(p)
+    })
+  }
+
   writeAhead(id: string, commit: NonNullable<AmendmentRequest["commit"]>): AmendmentRequest {
     return this.mutate((data) => {
       const p = data.requests[id]

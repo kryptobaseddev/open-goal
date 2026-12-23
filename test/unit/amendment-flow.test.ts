@@ -266,6 +266,68 @@ describe("resolveRecovery", () => {
     expect(f.reviews.get(other.id)?.status).toBe("pending")
   })
 
+  test("T309: a cancel hook that throws at the second proposal restores the first", async () => {
+    const f = fixture()
+    const state = f.goal()
+    const { request } = f.divergence(state)
+    const others = ["ses_c", "ses_d"].map((sessionID) => f.reviews.create({ ...request, sessionID, recovery: undefined, question: "Amend?" } as Omit<AmendmentRequest, "id" | "status">, { keepOthers: true }))
+    const ledger = f.store.ledger.bind(f.store)
+    let superseded = 0
+    f.store.ledger = ((slug: string, event: any, options?: any) => {
+      if (event.type === "amendment-review-superseded" && ++superseded === 2) throw new Error("simulated ledger append failure")
+      return ledger(slug, event, options)
+    }) as typeof f.store.ledger
+    await f.flow.resolveRecovery(request, { action: "Adopt disk version" })
+    expect(f.store.readRun("demo")?.lock).toBe(f.parsed.lock)
+    for (const other of others) {
+      expect(f.reviews.get(other.id)?.status).toBe("pending")
+      expect(f.reviews.get(other.id)?.cancelledFor).toBeUndefined()
+    }
+    expect(f.ledger().filter((e) => e.type === "amendment-review-restored").map((e: any) => e.decisionId).sort()).toEqual(others.map((o) => o.id).sort())
+  })
+
+  /** Adopt, then "crash" between the cancel and the run.json write: no in-process restore runs. */
+  async function crashBetweenCancelAndRunWrite(f: ReturnType<typeof fixture>) {
+    const state = f.goal()
+    const { request, next } = f.divergence(state)
+    const other = f.reviews.create({ ...request, sessionID: "ses_c", recovery: undefined, question: "Amend?" } as Omit<AmendmentRequest, "id" | "status">, { keepOthers: true })
+    const writeRun = f.store.writeRun
+    const flow = f.flow as any
+    f.store.writeRun = ((run: RunState, options?: any) => {
+      if (run.lock === next.lock) throw new Error("simulated crash before run.json")
+      return writeRun.call(f.store, run, options)
+    }) as typeof f.store.writeRun
+    flow.restoreSuperseded = () => {}
+    await f.flow.resolveRecovery(request, { action: "Adopt disk version" })
+    expect(f.reviews.get(other.id)).toMatchObject({ status: "cancelled", cancelledFor: { lock: next.lock, by: request.id, status: "pending" } })
+    expect(f.store.readRun("demo")?.lock).toBe(f.parsed.lock)
+    // Reload: the dead process's in-memory hooks are gone.
+    f.store.writeRun = writeRun
+    delete flow.restoreSuperseded
+    return { request, next, other }
+  }
+
+  test("T309: a crash between the cancel and run.json, then a goal.yaml edit, restores the proposal on reload", async () => {
+    const f = fixture()
+    const { request, other } = await crashBetweenCancelAndRunWrite(f)
+    writeFileSync(f.store.contractPath("demo"), YAML.replace("title: demo goal", "title: edited again"))
+    expect(() => f.flow.recoverAmendmentCommits()).toThrow()
+    expect(f.reviews.get(other.id)?.status).toBe("pending")
+    expect(f.reviews.get(other.id)?.result).toBeUndefined()
+    expect(f.reviews.get(other.id)?.cancelledFor).toBeUndefined()
+    expect(f.ledger().find((e) => e.type === "amendment-review-restored")).toMatchObject({ decisionId: other.id, acceptedDecisionId: request.id, status: "pending" })
+    expect(f.store.readRun("demo")?.lock).toBe(f.parsed.lock)
+  })
+
+  test("T309: a crash between the cancel and run.json, then a normal reload, adopts the lock and keeps the proposal cancelled", async () => {
+    const f = fixture()
+    const { request, next, other } = await crashBetweenCancelAndRunWrite(f)
+    f.flow.recoverAmendmentCommits()
+    expect(f.store.readRun("demo")?.lock).toBe(next.lock)
+    expect(f.reviews.get(request.id)?.status).toBe("succeeded")
+    expect(f.reviews.get(other.id)).toMatchObject({ status: "cancelled", result: `Generation accepted by ${request.id}; this unanswered proposal was superseded, not replayed.` })
+  })
+
   test("a changed binding fails the review and applies nothing", async () => {
     const f = fixture()
     const state = f.goal()

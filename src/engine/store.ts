@@ -310,8 +310,8 @@ export class Store {
     // T309: what the new generation supersedes is persisted before any reader
     // can see it adopted (goal.yaml, run.json), never after; a write that then
     // fails or is refused before the run adopts the lock hands it back.
-    hooks.beforeAdopt?.()
     try {
+      hooks.beforeAdopt?.()
       this.writeContractSnapshot(request.slug, request.runId, request.lock, lockedText)
       this.writeContractSnapshot(request.slug, request.runId, request.nextLock, request.nextText)
       if (writesContract) this.writeAtomic(this.contractPath(request.slug), request.nextText)

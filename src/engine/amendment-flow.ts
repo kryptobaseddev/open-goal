@@ -78,11 +78,8 @@ export class AmendmentFlow {
 
   /** Commit an approved generation into the live run and the contract cache, then persist the run. */
   private commitGeneration(state: RunState, approved: AmendmentRequest, contract: Contract, lock: string, text: string): RunWriteOutcome {
-    let cancelled: AmendmentRequest[] = []
-    Object.assign(state, this.host.store.commitAmendment(approved, {
-      beforeAdopt: () => { cancelled = this.cancelSuperseded(approved) },
-      adoptFailed: (error) => this.restoreSuperseded(approved, cancelled, error),
-    }))
+    const cancelled: AmendmentRequest[] = []
+    Object.assign(state, this.host.store.commitAmendment(approved, this.supersedeHooks(approved, cancelled)))
     this.releaseSuperseded(approved, cancelled)
     delete state.claim
     delete state.verdict
@@ -521,13 +518,15 @@ export class AmendmentFlow {
   }
 
   recoverAmendmentCommits() {
+    // T309: first, before any commit below can throw or refuse.
+    this.restoreUnadopted()
     for (const p of this.host.amendmentReviews.all()) {
       if (p.status === "succeeded" && p.commit) { this.retireAmendmentReviews(p); continue }
       if (p.status !== "executing" || p.issuerPID !== process.pid && processAlive(p.issuerPID)) continue
       if (!p.commit) { this.host.amendmentReviews.update(p.id, { status: "failed", result: "Host interrupted before acceptance was journalled; review again." }); continue }
       // Conflicting third-generation bytes fail setup rather than admitting
       // a worker with an inconsistent approved contract/state pair.
-      this.host.store.commitAmendment(p)
+      this.host.store.commitAmendment(p, this.supersedeHooks(p, []))
       // T232: only a commit that itself resumes the run (an owner acceptance)
       // resumes it after the restart; any other receipt keeps the run as is.
       const resumes = p.commit.resumes === true
@@ -549,13 +548,14 @@ export class AmendmentFlow {
   /** Cancel the unanswered proposals an accepted generation supersedes and
    * return them as they were. A live commit calls it from commitAmendment,
    * before the run adopts the lock (T309). */
-  private cancelSuperseded(accepted: AmendmentRequest): AmendmentRequest[] {
-    const cancelled: AmendmentRequest[] = []
+  private cancelSuperseded(accepted: AmendmentRequest, cancelled: AmendmentRequest[] = []): AmendmentRequest[] {
     for (const other of this.host.amendmentReviews.all()) {
       if (other.id === accepted.id || other.slug !== accepted.slug || other.runId !== accepted.runId || other.lock !== accepted.lock
         || !["pending", "interrupted"].includes(other.status)) continue
-      cancelled.push(structuredClone(other))
-      this.host.amendmentReviews.update(other.id, { status: "cancelled", result: `Generation accepted by ${accepted.id}; this unanswered proposal was superseded, not replayed.` })
+      const done = this.host.amendmentReviews.supersede(other.id, accepted, `Generation accepted by ${accepted.id}; this unanswered proposal was superseded, not replayed.`)
+      if (!done) continue
+      // Recorded as it happens, so a throw from here on still restores it.
+      cancelled.push(done)
       this.host.store.ledger(accepted.slug, { type: "amendment-review-superseded", decisionId: other.id, acceptedDecisionId: accepted.id,
         lock: accepted.lock, nextLock: accepted.nextLock, actionExecuted: false })
     }
@@ -566,10 +566,36 @@ export class AmendmentFlow {
    * proposals cancelled for it get their previous status back (T309). */
   private restoreSuperseded(accepted: AmendmentRequest, cancelled: AmendmentRequest[], error: unknown) {
     for (const other of cancelled) {
-      if (this.host.amendmentReviews.get(other.id)?.status !== "cancelled") continue
-      this.host.amendmentReviews.update(other.id, { status: other.status, result: other.result })
-      this.host.store.ledger(accepted.slug, { type: "amendment-review-restored", decisionId: other.id, acceptedDecisionId: accepted.id,
-        status: other.status, reason: `the accepted generation was not adopted: ${String(error)}` })
+      try {
+        const back = this.host.amendmentReviews.unsupersede(other.id)
+        if (back) this.host.store.ledger(accepted.slug, { type: "amendment-review-restored", decisionId: other.id, acceptedDecisionId: accepted.id,
+          status: back.status, reason: `the accepted generation was not adopted: ${String(error)}` })
+      } catch { /* its cancelledFor stamp lets startup recovery restore it */ }
+    }
+  }
+
+  private supersedeHooks(accepted: AmendmentRequest, cancelled: AmendmentRequest[]) {
+    return {
+      beforeAdopt: () => { this.cancelSuperseded(accepted, cancelled) },
+      adoptFailed: (error: unknown) => this.restoreSuperseded(accepted, cancelled, error),
+    }
+  }
+
+  /** T309: a review cancelled for a generation that run.json does not hold and
+   * whose acceptance never succeeded (a crash between the cancel and the run
+   * write) gets its previous status back. A commit recovered after this
+   * cancels it again just before it writes. */
+  private restoreUnadopted() {
+    for (const other of this.host.amendmentReviews.all()) {
+      const mark = other.cancelledFor
+      if (other.status !== "cancelled" || !mark) continue
+      const by = this.host.amendmentReviews.get(mark.by)
+      if (by?.status === "succeeded" || by?.status === "executing" && by.issuerPID !== process.pid && processAlive(by.issuerPID)) continue
+      const run = this.host.store.readRun(other.slug)
+      if (run?.runId === other.runId && run.lock === mark.lock) continue
+      const back = this.host.amendmentReviews.unsupersede(other.id)
+      if (back) this.host.store.ledger(other.slug, { type: "amendment-review-restored", decisionId: other.id, acceptedDecisionId: mark.by,
+        status: back.status, reason: `run.json does not hold the generation ${mark.lock} it was cancelled for` })
     }
   }
 
