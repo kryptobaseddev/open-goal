@@ -468,3 +468,5 @@ Writing one takes a deliberate spelling, the adversarial class the guard's heade
 substitutions nested more than 16 deep are refused unread (fail closed), and each body is judged once per
 directory. Distinct directories (a relative `cd` at each level) can still double the (directory, body) pairs
 per level, so one call may make at most 256 such checks; past that it refuses (fail closed, T306).
+
+**Required check (T308)** any HostGuard change runs `bun scripts/guard-compare.ts` (1322 fixed and 4000 seeded random commands against `origin/main`; exits 1 on any lost refusal).
