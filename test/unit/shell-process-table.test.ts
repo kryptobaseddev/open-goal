@@ -291,7 +291,10 @@ describe("the process table: ps, then /proc, then an honest warning", () => {
     expect(failed[0]).toContain("ps: exit 3 (ps: bad option)")
     armNoTableWarning()
     const hung = saidDuring(() => expect(parents({ PATH: fakePs("exec /bin/sleep 5") }, NO_PROC, 300)).toBeUndefined())
-    expect(hung[0]).toContain("ps: timed out after 300 ms")
+    // ps gets what is left of the 300 ms after /proc, so the figure may be a millisecond or so under 300 (T323).
+    const ms = Number(/ps: timed out after (\d+) ms/.exec(hung[0] ?? "")?.[1])
+    expect(ms).toBeGreaterThanOrEqual(MIN_VERIFY_MS)
+    expect(ms).toBeLessThanOrEqual(300)
   })
 
   test("the warning is rate-limited, not once per process: said again after the interval, with the count it did not say", () => {
