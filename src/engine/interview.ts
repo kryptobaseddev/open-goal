@@ -1,17 +1,7 @@
-// T168 — one question/decision engine for the write-goal interview.
-//
-// The same interview serves three modes:
-//   new       nothing existing covers this work; draft a contract (today's flow)
-//   continue  an existing goal already covers this work; resume/repair it
-//   optimize  the owner wants to CHANGE an existing goal; stage an amendment
-//
-// The mode comes from the T167 kickoff triage and/or an explicit owner choice.
-// The questions never change: each topic is resolved against what the existing
-// contract already answers, so an existing goal is asked ONLY about the
-// decisions it does not answer (plus anything the owner's change reopens).
-// Pure and deterministic — no I/O and no model call, so the skip table can be
-// tested and replayed. `app.ts` supplies the goal/inventory facts and the host
-// tools enforce the outcomes; this module only decides.
+// One pure, deterministic question engine (no I/O, no model call) for the write-goal interview, in three modes from the
+// kickoff triage or the owner: new (draft a contract), continue (resume/repair an existing goal), optimize (stage an
+// amendment). The questions never change; an existing goal is asked only what its contract leaves open plus what the
+// owner's change reopens. app.ts supplies the facts and the host tools enforce outcomes; this module only decides.
 
 import { type DecisionClass, ROUTINE_DECISIONS } from "../contract/types"
 import { describeTriageTarget, type TriageAssessment, type TriageTarget } from "./kickoff-triage"
@@ -162,12 +152,7 @@ function targetOfGoal(goal?: GoalAnswers): TriageTarget | undefined {
 
 const describe = (target: TriageTarget) => describeTriageTarget(target)
 
-/**
- * Which mode the interview runs in. The owner's explicit choice wins when it is
- * possible; otherwise the T167 triage decides. `allowed: false` means the
- * requested mode cannot proceed (optimize/continue with no target, or a new
- * goal for work that is already covered) — never a silent fallback.
- */
+/** The interview mode: the owner's explicit choice when possible, else the kickoff triage; `allowed: false` refuses, never a silent fallback. */
 export function decideInterviewMode(input: InterviewRequest): ModeDecision {
   const triage = input.triage
   const named = targetOfGoal(input.goal)

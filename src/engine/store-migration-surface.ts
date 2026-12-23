@@ -1,9 +1,4 @@
-// The goal-side store-migration surface: which store is the migration source,
-// the dry-run plan or its refusal text, the human plan summary and the confirmed
-// move. Moved out of app.ts unchanged (T221, slice 5 of
-// docs/research/app-split-plan.md); `migrateStore`, which raises the owner
-// decision, stays in app.ts. `root` and `roots` replace `this.root` and
-// `this.store.roots`.
+// The goal-side store migration: source store, dry-run plan or refusal, plan summary and confirmed move; the owner decision is raised in app.ts.
 import { Store } from "./store"
 import { LEGACY_ARCHIVE_REL, LEGACY_GOALS_REL, resolveStoreRoots, type StoreRoots } from "./store-root"
 import { executeStoreMigration, migrationPlanDigest, planStoreMigration, StoreMigrationError, type StoreMigrationPlan } from "./store-migration"

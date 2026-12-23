@@ -15,21 +15,18 @@ export type DecisionRequest = ReviewRequest & {
 /** T316: where an owner-operation confirmation was raised, as its ledger `decision` line records it. */
 export type DecisionOrigin = "tool" | "tui" | "migrate"
 
-/** T316: whether the owner raised an owner-operation confirmation, so no session
- *  withdraws or supersedes it. raisedBy decides when the record has it. A record
- *  written before raisedBy existed is judged from its ledger origin: a goal_manage
- *  tool call is the session's own request; the TUI manager, migrate, or an
- *  unknown origin is the owner's (fail closed). */
+/**
+ * Whether the owner raised an owner-operation confirmation, so no session withdraws or supersedes it. raisedBy decides when
+ * present; otherwise the ledger origin: a goal_manage call is the session's, anything else is the owner's (fail closed).
+ */
 export function ownerRaised(request: Pick<DecisionRequest, "extra">, ledgerOrigin: unknown): boolean {
   if (request.extra.raisedBy !== undefined) return request.extra.raisedBy === "owner"
   return ledgerOrigin !== "tool"
 }
 
-/** T197: kinds the host presents as its own native form where the server has
- *  one (OpenCode 2.6 ctx.session.form), so no model turn has to ask. */
+/** Kinds the host presents as its own native form where the server has one, so no model turn has to ask. */
 export const NATIVE_DECISION_KINDS: ReadonlySet<DecisionKind> = new Set(["protected-change", "owner-acts"])
-/** T197: kinds whose choices stay valid while the run moves between running,
- *  waiting and stopped states; each act checks its own status (ownerCan). */
+/** Kinds whose choices stay valid while the run moves between running, waiting and stopped; each act checks its own status (ownerCan). */
 export const STATUS_FREE_KINDS: ReadonlySet<DecisionKind> = new Set(["protected-change", "owner-acts"])
 
 export function decisionChoices(request: DecisionRequest): ReviewChoice[] {
@@ -64,9 +61,7 @@ const DEFAULT_VIA: Record<string, string> = { withdrawn: "withdrawn", rejected: 
 
 export class DecisionStore extends OwnerReviewStore<DecisionRequest> {
   constructor(file: string, fallback: readonly string[] = []) { super(file, [], fallback) }
-  /** T317: told of every decision this process settles, whatever settled it (create's
-   *  supersede included), after the current synchronous step, so a decision published
-   *  in that step (decide) is announced before the ones it replaced are closed. */
+  /** Told of every decision this process settles, after the current synchronous step, so a new decision is announced before those it replaced close. */
   onSettled?: (request: DecisionRequest, close: DecisionClose) => void
   private readonly closing = new Map<string, DecisionClose>()
   /** T317: the one way to close a decision: settles it and announces it with `via`. */

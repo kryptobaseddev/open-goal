@@ -1,7 +1,4 @@
-// T266 — `ocg start --json`: the machine-readable answer CLEO's `cleo goal
-// start` reads. Exactly one JSON object on stdout; warnings and the started
-// line go to stderr. A refusal carries the stable code of its kind (from
-// admitStart/commitStart, never from its text) and the host's own reason.
+// `ocg start --json`: exactly one JSON object on stdout (warnings to stderr); a refusal carries its kind's stable code and the host's reason.
 import type { StartRefusalCode } from "../engine/start"
 import type { StartProvenance } from "../engine/state"
 
@@ -56,12 +53,9 @@ export const splitValueFlags = (args: readonly string[]): string[] =>
 export const PROVENANCE_MAX = 200
 
 /**
- * T277: read the provenance flags from the start's arguments (split by
- * splitValueFlags), in any order. Each value is kept verbatim; one that is
- * missing, repeated, blank, longer than PROVENANCE_MAX or not a single line
- * (any control character) is refused. T281: an empty value ("" from an unset
- * variable) is absent, and an absent actor or agent falls back to
- * CLEO_SESSION_ID or CLEO_AGENT_ID, when that is a valid value.
+ * Read the provenance flags (split by splitValueFlags) in any order, values verbatim; a missing, repeated, blank,
+ * over-PROVENANCE_MAX or multi-line value is refused. An empty value is absent, and an absent actor or agent falls
+ * back to CLEO_SESSION_ID or CLEO_AGENT_ID when that is valid.
  * @returns The provenance (absent when nothing was given), or why it is refused.
  */
 export function parseProvenance(args: readonly string[], env: Readonly<Record<string, string | undefined>> = {}): { ok: true; provenance?: StartProvenance } | { ok: false; reason: string } {

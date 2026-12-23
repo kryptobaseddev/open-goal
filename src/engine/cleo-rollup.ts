@@ -1,21 +1,10 @@
-// T171 — the read-only CLEO evidence rollup.
-//
-// The goal already turns its PROVEN criteria into per-gate CLEO evidence
-// (`cleo-bridge.ts`). This module answers the opposite question without writing
-// a byte: for the goal's saga, its epics and its tasks, what is PROVEN and what
-// is not — derived from CLEO's own `verification.evidence`, never from a status
-// we would have to invent and never from a hand-written note.
-//
-// Honesty rules:
-//  1. A task is "proven" only when every CLEO gate records evidence in the task's
-//     `verification.gates` map. A `done` status alone is reported verbatim and
-//     does not become proof.
-//  2. An acceptance criterion is "proven" only when an evidence atom of kind
-//     `satisfies` cites its alias. Nothing is inferred by position.
-//  3. Every failed read is listed verbatim in `unread`; a node we could not read
-//     is left absent rather than guessed.
-//  4. Nothing here writes. All reads are `cleo` CLI reads (`show`, `list`,
-//     `saga members`, `saga rollup`); the engine never opens `.cleo` or its DB.
+// The read-only CLEO evidence rollup: for the goal's saga, epics and tasks, what is proven, from CLEO's own
+// verification.evidence. Honesty rules:
+//  1. A task is proven only when every CLEO gate records evidence in verification.gates; a `done` status alone is
+//     reported verbatim and is not proof.
+//  2. An AC is proven only when a `satisfies` atom cites its alias; nothing is inferred by position.
+//  3. Every failed read is listed verbatim in `unread`; an unread node is left absent, never guessed.
+//  4. Nothing writes. All reads are cleo CLI reads (show, list, saga members, saga rollup); never .cleo or its DB.
 
 import { cleoRefusal, type CleoRun } from "./cleo-bridge"
 import type { CriterionStatus, RunState } from "./state"
@@ -204,11 +193,7 @@ export type CleoSagaCounts = { total: number; done?: number; active?: number; bl
 
 type Read<T> = T | null | undefined | Promise<T | null | undefined>
 
-/**
- * T292 — the typed reads the rollup needs, so a caller that holds CLEO's data
- * (CLEO itself, in-process) answers them without a CLI grammar. A method that
- * throws or returns undefined is listed in `unread` like a failed CLI read.
- */
+/** The typed reads the rollup needs, so an in-process holder of CLEO's data answers without a CLI; a throw or undefined is listed in `unread`. */
 export type CleoReader = {
   /**
    * One task's record. For a saga or an epic only `title` and `status` are read; for a

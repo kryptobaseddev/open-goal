@@ -1,14 +1,7 @@
-// T297 — the flag path's internal decision. Owner ruling 2026-12-22: a goal
-// brings something to the human only when it vastly changes the core
-// direction. A flag whose cause lies OUTSIDE the criterion's statement (a check
-// that compares against a version that moved on) is routine, and the engine
-// decides it inside the system instead of stopping for the owner.
-//
-// This module is the pure part: which flags are decidable, the three yes/no
-// questions and their order, the state text the decider judges (built from
-// what the HOST recorded, with the worker's word labelled as its claim), the
-// outcome mapping and the ledger events. src/server/app.ts wires it: it
-// supplies the decider (T298), applies an outcome to the run and owns every
+// Pure internal decision for a flag whose cause lies outside its criterion's statement (e.g. a check comparing against a
+// version that moved on): routine, no direction change. Here: which flags are decidable, the three ordered yes/no
+// questions, the state text the decider judges (from what the HOST recorded, the worker's word labelled as its claim),
+// the outcome mapping and ledger events. src/server/app.ts supplies the decider, applies the outcome and owns every
 // write. No Bun, no OpenCode; node:fs only reads the run's own host receipts.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
@@ -267,13 +260,8 @@ export async function decideFlag(decider: Decider, criterion: string, request: (
 }
 
 /**
- * T297 (AC2): what the engine may apply of the decider's outcome under this
- * contract. The engine decides at most what `autonomy.decide` lists
- * (src/contract/types.ts), so a retirement — the run ended — needs `retire`
- * there. Without it the moot finding goes to the owner exactly as any fallback
- * does, and the fallback line says why it was not applied. Every other outcome
- * passes through: a flag needs `flag`, which `decidableFlag` already asked.
- * Pure; applied by the caller before any outcome touches the run.
+ * Gates the decider's outcome by `autonomy.decide`: a retirement needs `retire`, else the moot finding goes to the owner like any
+ * fallback, with the reason. Other outcomes pass through (a flag needs `flag`, already asked by `decidableFlag`). Pure, applied first.
  */
 export function gateFlagDecision(decision: FlagDecision, autonomy: Pick<Autonomy, "decide">): FlagDecision {
   if (decision.kind !== "retired" || autonomy.decide?.includes("retire")) return decision

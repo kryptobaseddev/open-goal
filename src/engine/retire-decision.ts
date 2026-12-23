@@ -1,16 +1,7 @@
-// T297 — the retire path's internal decision (AC5). Owner ruling 2026-12-22: a
-// goal brings something to the human only when it vastly changes the core
-// direction. An abort or an archive of a run that is moot, superseded or
-// cannot meet its outcome changes no direction, so under `autonomy.decide:
-// [retire]` the engine asks its internal decider (T298) one yes/no question
-// before it would confirm with the owner, and a confident yes retires the run
-// with no owner form.
-//
-// This module is the pure part: which retires are decidable, the question, the
-// state text the decider judges (built from what the HOST recorded, with the
-// caller's word labelled as its claim), the outcome mapping, the ledger events
-// and what the caller is told. src/server/app.ts wires it: it supplies the
-// decider, runs the act on the owner-act path and owns every write. No Bun, no
+// Pure internal decision for retiring (abort/archive) a moot, superseded or unmeetable run, which changes no direction:
+// under `autonomy.decide: [retire]` the decider gets one yes/no question before the owner would confirm, and a confident
+// yes retires with no owner form. The state text is built from what the HOST recorded, the caller's word labelled as its
+// claim. src/server/app.ts supplies the decider, runs the act on the owner-act path and owns every write. No Bun, no
 // OpenCode, no file access.
 import type { Contract } from "../contract/types"
 import type { Standing } from "./authority"
@@ -28,13 +19,9 @@ export const isRetireAction = (action: string): action is RetireAction => (RETIR
 export const RETIRE_QUESTION = "Is this run moot, superseded or unable to meet its outcome, so that retiring it changes no core direction?"
 
 /**
- * Which abort or archive calls go to the decider. Everything else is today's
- * native confirmation: the contract does not list `retire` in `autonomy.decide`
- * (T299: absent means nothing is decided internally), or a `kind: human`
- * criterion still waits for the owner (CORE_DIRECTION's "human-criterion"): the
- * contract named the owner. A human criterion waits until the owner approves
- * it; the host records an unsigned one as `by: "human"` with another status
- * ("awaiting owner sign-off"). Pure.
+ * Which aborts/archives go to the decider: only when `autonomy.decide` lists `retire` and no `kind: human` criterion still waits
+ * for the owner (the contract named the owner). An unsigned human criterion is recorded as `by: "human"` with another status
+ * ("awaiting owner sign-off"), so it still waits. Everything else gets the native confirmation. Pure.
  */
 export function decidableRetire(contract: Contract | undefined, state: Pick<RunState, "criteria">): { ok: true } | { ok: false; why: string } {
   if (!contract?.autonomy.decide?.includes("retire")) return { ok: false, why: "the contract does not decide retires inside the system" }

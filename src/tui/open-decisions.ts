@@ -1,11 +1,8 @@
-/** T317: the open owner decisions of each session, as the TUI saw them raised
- *  and resolved. A session can hold more than one (a worker request beside an
- *  engine review); `close` says when the last one closed, so a summary queued
- *  behind them opens only then.
- *  T318: while a session's reconnect snapshot is in flight (`begin`), the session
- *  is held, and the raises and closes that arrive are kept and replayed, in order,
- *  over that snapshot's list (`reset` with the same token), so an event newer than
- *  the list is never overwritten by it, and an older reply never ends the resync. */
+/**
+ * The open owner decisions of each session as the TUI saw them raised and resolved; `close` says when the last one closed.
+ * While a reconnect snapshot is in flight (`begin`), events are kept and replayed over it (`reset`), so a newer event is never
+ * overwritten by the list and an older reply never ends the resync.
+ */
 export class OpenDecisions {
   private readonly open = new Map<string, Set<string>>()
   private readonly inFlight = new Map<string, { token: number; events: Array<[op: "add" | "close", decisionId: string]> }>()

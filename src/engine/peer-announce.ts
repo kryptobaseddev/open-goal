@@ -1,14 +1,7 @@
-// v0.8.0 — when the loop may tell peers it is available.
-//
-// Owner policy: announce on an idle transition, always, but never nag. The two
-// brakes are mechanical:
-//   1. one outstanding announcement at a time — while a peer has not answered,
-//      another announcement is spam, not availability;
-//   2. a cooldown floor after the last announcement — a rapid sequence of idle
-//      transitions (complete → resume → complete) is one idle period, not five.
-//
-// Pure. The transport (AgentMBX) lives in peer-transport.ts and is injected, so
-// the unit suite never touches the network.
+// When the loop may announce availability to peers: on every idle transition, but never nagging:
+//   1. one outstanding announcement at a time: while a peer has not answered, another is spam;
+//   2. a cooldown floor: rapid idle transitions (complete → resume → complete) are one idle period.
+// Pure; the transport (peer-transport.ts) is injected, so the unit suite never touches the network.
 
 export type AnnounceState = {
   /** When this run last announced. */
@@ -45,11 +38,7 @@ export type PeerReply = {
 export type PeerChannel = {
   announce(input: { text: string; sessionID?: string }): Promise<{ id: string } | undefined>
   replies(input: { since: number; sessionID?: string }): Promise<PeerReply[]>
-  /**
-   * T169: send one bounded brief to a specific address. The recipient is the
-   * worker named in the contract, never a wildcard, so an unaddressed goal can
-   * never broadcast.
-   */
+  /** Send one bounded brief to the worker named in the contract, never a wildcard, so an unaddressed goal can never broadcast. */
   send(input: { to: string; subject: string; text: string; sessionID?: string; kind?: "message" | "request" }): Promise<{ id: string } | undefined>
 }
 

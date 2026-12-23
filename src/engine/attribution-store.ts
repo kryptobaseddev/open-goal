@@ -1,12 +1,9 @@
-// T197: the host's record for a run lives OUTSIDE the worktree, in host-owned
-// storage under the OpenCode data directory, one file per project and run:
-// the run's start commit, the origin URL pinned at start (the only repository
-// the GitHub proof reads), and the commits the host saw each turn make. The
-// attribution is audit only (it never grants an act). The worker can read and
-// write the worktree (run.json included), so none of this lives there. A
-// missing or unreadable record reads as none, and refuses what needs it.
-// T264: both callers of commitStart (the in-process engine and the runtime's
-// bin) write it, through StartPorts.hostRecord, so it lives in the engine.
+// The host's per-run record lives OUTSIDE the worktree (which the worker can write,
+// run.json included), in host storage under the OpenCode data directory, one file per
+// project and run: the start commit, the origin URL pinned at start (the only repository
+// the GitHub proof reads), and the commits the host saw each turn make. The attribution is
+// audit only: it never grants an act. A missing or unreadable record reads as none, and
+// refuses what needs it. Both commitStart callers (engine and bin) write it via StartPorts.hostRecord.
 import { createHash } from "node:crypto"
 import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
@@ -44,8 +41,7 @@ export class AttributionStore {
     let real = home
     try { real = realpathSync.native(home) } catch {}
     this.home = real
-    // T264: keyed by the root's real path, so the bin (whose cwd is real) and the
-    // host (whose root is as OpenCode spells it) find one record.
+    // Keyed by the root's real path, so the bin (real cwd) and the host (OpenCode's spelling) find one record.
     const key = (root: string) => join(this.home, "delegation", createHash("sha256").update(root).digest("hex").slice(0, 16))
     let canonical = projectRoot
     try { canonical = realpathSync.native(projectRoot) } catch {}
@@ -87,9 +83,7 @@ export class AttributionStore {
 
 }
 
-/** T197/T264: the record a start writes (the start commit, the origin and the
- *  package prefix, pinned now), for both callers of commitStart. A run with no
- *  start commit writes none; false when nothing was written. */
+/** The record a start writes (start commit, origin, package prefix) for both commitStart callers; none without a start commit, false when nothing was written. */
 export function writeStartRecord(store: AttributionStore, state: RunState, exec: string): boolean {
   if (!state.base.commit) return false
   try {

@@ -1,12 +1,4 @@
-// T045 — the post-goal summary. One pure builder turning what the run
-// already has (contract, run state, ledger) into a summary the owner and the
-// agent both see on terminal transitions: per-criterion outcomes WITH
-// provenance — owner-approved and fallback-passed criteria carry explicit
-// caveats, never silently equal to host-proven — the scope audit flags
-// (T046), restated non-goals, mid-run findings from the ledger, and
-// follow-up prompts including the CLEO-install suggestion when the project
-// has no .cleo workspace. Rendered by the TUI dialog, a one-line
-// goal.summary notice and a persisted evidence file.
+// The post-goal summary: a pure builder from contract, run state and ledger; owner-approved and fallback passes carry caveats, never equal to host-proven.
 import type { Contract } from "../contract/types"
 import type { RunState } from "../engine/state"
 
@@ -251,9 +243,7 @@ export function buildPostGoalSummary(input: SummaryInput): PostGoalSummary {
   lines.push(`# Post-goal summary — ${contract.title}`)
   lines.push(`${headline} · ${state.turn} turn(s)`)
   lines.push("")
-  // T071: completion silence read as broken — the summary states plainly
-  // what stopped. v0.8.0 C4: when the loop took the next item, this goal is
-  // still finished but the loop is not.
+  // State plainly what stopped: when the loop took the next item, this goal is finished but the loop is not.
   lines.push(input.continued
     ? `This goal has stopped (${state.status}); the loop started the next ready item and kept going. This goal itself no longer runs, verifies, or spends.`
     : `The loop has stopped (${state.status}). Nothing further runs, verifies, or spends on its own.`)

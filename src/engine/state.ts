@@ -33,13 +33,7 @@ export function newestRun(runs: Iterable<RunState | undefined>, live = true): Ru
   return newest
 }
 
-/**
- * T178/T179: the criterion board is more than pass/fail. `stale` means a proof
- * that once stood no longer binds the bytes it cited; `disputed` means the host
- * passed the check while the verifier did not — a disagreement only the owner
- * can settle. Both are additive to the older four values, so a run.json written
- * before them still parses.
- */
+/** Criterion board: `stale` = a proof no longer binds the bytes it cited; `disputed` = host passed but verifier did not, for the owner to settle. */
 export type CriterionStatus = "unknown" | "pass" | "fail" | "claimed" | "stale" | "disputed"
 
 export type CriterionState = {
@@ -48,46 +42,26 @@ export type CriterionState = {
   by?: "host" | "verifier" | "verifier-fallback" | "human" | "disputed" | "decider"
   at?: number
   detail?: string
-  /**
-   * T178: sha256 of every file the verifier cited when this criterion was
-   * proven, keyed by the path it named. Optional and additive — a run written
-   * before this field existed simply has none.
-   */
+  /** sha256 of every file the verifier cited when this criterion was proven, keyed by path; optional so older runs still parse. */
   evidence?: { files: Record<string, string>; at?: number }
   rejections: number
 }
 
-/**
- * T297 (AC2, review round 2): how a pass the internal decider gave reads
- * wherever a criterion is listed — the status dialog, the dashboard's progress
- * tab, the /goal status text. It is the recorded detail (the decider, its
- * decision and its confidence), so nothing is lost when a toast is gone;
- * undefined for every other criterion. Pure.
- */
+/** How a decider-given pass reads wherever a criterion is listed: the recorded decider, decision and confidence; undefined otherwise. Pure. */
 export const decidedNote = (c: { status?: string; by?: string; detail?: string }): string | undefined =>
   c?.status === "pass" && c?.by === "decider" ? c.detail?.trim() || "decided internally" : undefined
 
 export type PendingKind = "kickoff" | "continue" | "verdict" | "recovery" | "wrapup" | "resume"
 
-/** T172: the exact process that produced a run.json generation. The start wall
- * clock makes a reused PID a different writer. */
+/** The exact process that produced a run.json generation; the start wall clock makes a reused PID a different writer. */
 export type RunWriter = { pid: number; startedAt: number; sessionID: string }
 
 export type Handoff = { fromSessionID: string; toSessionID: string; agent?: string; model?: { providerID: string; id: string; variant?: string }; fallback?: string; /** v0.8.0: the generated handoff document, relative to the goal folder. */ file?: string }
 
-/**
- * T270: how far a tick has parsed the run's transcript, and the totals up to
- * there. `anchor` is sha256 of the file's first 4 KB and the 4 KB before
- * `offset`; a cursor without one (an older run) gets one full read.
- */
+/** How far a tick has parsed the transcript, with totals; `anchor` is sha256 of the first 4 KB and the 4 KB before `offset` (none: one full read). */
 export type TranscriptCursor = { path: string; ino: number; offset: number; anchor?: string; toolCalls: number; ownerMessages: number; progressCall: boolean }
 
-/**
- * T277 (CLEO decision D001): who started the run, on whose behalf, under which
- * delegation, and from where, exactly as the starting surface gave them. A lead
- * or an orchestrator starts a goal with no human step, so the start says who
- * did it. Recorded, not enforced. Every key is optional.
- */
+/** Who started the run, for whom, under which delegation and from where, as the starting surface gave them; recorded, not enforced. */
 export type StartProvenance = { actor?: string; onBehalfOf?: string; delegation?: string; source?: string; agent?: string }
 
 export type RunState = {
@@ -96,22 +70,12 @@ export type RunState = {
   title: string
   /** T061: copied from the contract at start so the registry/rebuild keep it. */
   priority?: "low" | "medium" | "high"
-  /**
-   * v0.9.5: which harness produced this run and what it can deliver. Optional
-   * and additive — a run written before this field existed has none and still
-   * parses as `version: 1`.
-   */
+  /** Which harness produced this run and what it can deliver; optional so older runs still parse. */
   harness?: HarnessIdentity
   sessionID: string
   runId: string
   lock: string
-  /**
-   * T172: monotonic generation of this run row. Every accepted host write
-   * stamps the next value; a writer may only replace the row when the disk
-   * generation it just read is not ahead of the one its snapshot carries.
-   * Optional and additive — a run written before this field existed reads as
-   * generation 0 and still parses as `version: 1`.
-   */
+  /** Monotonic generation: every accepted host write stamps the next; a writer may replace the row only when disk is not ahead of its snapshot (absent: 0). */
   revision?: number
   /** T172: the process that wrote the bytes this snapshot carries. */
   writtenBy?: RunWriter
@@ -144,10 +108,7 @@ export type RunState = {
   wait?: { until: number; reason: string }
   pending?: { messageID: string; turn: number; at: number; kind: PendingKind }
   turnFacts: { tools: number; goalCalls: number; stepsChanged: boolean; progressRecorded: boolean }
-  /**
-   * T270: the tick's transcript cursor. Optional and additive: a run without
-   * one, or with one missing its totals or anchor, gets a full read that writes it.
-   */
+  /** The tick's transcript cursor; a run without one (or missing totals or anchor) gets a full read that writes it. */
   transcript?: TranscriptCursor
   steers: number
   compacted: boolean
@@ -156,19 +117,11 @@ export type RunState = {
   /** T053: what the engine is doing right now — feeds the live activity tracer. */
   activity?: { kind: "turn" | "verifying" | "verifier-child" | "cooldown" | "waiting"; since: number; until?: number; detail?: string }
   flags: Array<{ criterion?: string; kind: string; reason: string; at: number }>
-  /**
-   * T193: owner-blessed protected paths. Each entry exempts one protected path
-   * from the integrity check only while its working copy equals the blob the
-   * owner blessed; any later edit is caught again. Optional and additive.
-   */
+  /** Owner-blessed protected paths: each is exempt from the integrity check only while its working copy equals the blessed blob. */
   blessed?: Array<{ path: string; commit: string; blob: string; at: number }>
   amendments: Array<{ change: string; rationale: string; at: number; status: "proposed" | "accepted" | "rejected" }>
   handoff?: Handoff
-  /**
-   * T207: the session that launched this run, as the host observed it (the
-   * fresh start's invoking session). Never taken from a tool argument or the
-   * contract. Optional and additive.
-   */
+  /** The session that launched this run, as the host observed it; never taken from a tool argument or the contract. */
   parentSessionID?: string
   /** T207: sessions this run was attached away from; they stay its workers. */
   workers?: string[]
@@ -183,10 +136,7 @@ export type RunState = {
     polls?: number
     candidates?: Array<{ source: "peer"; project: string; taskId?: string; title: string; from?: string; messageId?: string; at?: number }>
   }
-  /**
-   * T169: what each declared workstream has returned. Optional and additive — a
-   * run written before this field existed has none and still parses.
-   */
+  /** What each declared workstream has returned; optional so older runs still parse. */
   workstreams?: Record<string, import("./workstreams").WorkstreamState>
   /** T276: the core provider whose lock skew this run has journalled (contract-lock-skew, once per run). */
   lockSkew?: string
@@ -261,21 +211,17 @@ export function ownerCan(state: RunState, action: OwnerAction): string | undefin
       return isTerminal(state.status) ? `goal is ${state.status}` : state.status === "verifying" ? "goal is verifying; wait for its verdict" : undefined
     case "bless":
     case "rebase":
-      // T183: the baseline is what verification measures from, so moving it
-      // while the host is mid-verification would change the answer underneath
-      // the running checks. Terminal history is not rewritten.
+      // The baseline is what verification measures from, so it never moves mid-verification; terminal history is not rewritten.
       return isTerminal(state.status)
         ? `goal is ${state.status}; a finished run has no baseline to move`
         : state.status === "verifying"
           ? "goal is verifying; wait for its verdict before rebasing the baseline"
           : undefined
     case "amend":
-      // T038: amendment re-locks a live contract; a terminal goal gets a new
-      // goal instead (supersession), never a rewrite of history.
+      // Amendment re-locks a live contract; a terminal goal is superseded, never rewritten.
       return isTerminal(state.status) ? `goal is ${state.status}; write a new goal or supersede it instead` : undefined
     case "archive":
-      // T032: demote-never-delete applies to finished work; a live goal is
-      // aborted first, never archived mid-flight.
+      // Demote-never-delete applies to finished work; a live goal is aborted first, never archived mid-flight.
       return isTerminal(state.status) ? undefined : `goal is ${state.status}; abort it before archiving`
     case "approve":
     case "reject":
@@ -290,9 +236,7 @@ export function modelCan(state: RunState | undefined, action: ModelAction): stri
   if (!state) return "no goal is running in this session"
   if (isTerminal(state.status)) return `the goal is ${state.status}`
   if (state.status === "verifying" && action !== "progress") return "the host is verifying your last claim; end your turn"
-  // T193: a goal stopped for the owner's review still records progress notes.
-  // A note changes no status, criterion or flag, and refusing it left the goal
-  // store stale for days while work went on under owner steering.
+  // A goal awaiting owner review still records progress notes: a note changes no status, criterion or flag.
   if (action === "progress" && state.status === "needs_review") return undefined
   if (!["running", "waiting", "verifying"].includes(state.status)) return `the goal is ${state.status}; the owner must resume it`
   return undefined

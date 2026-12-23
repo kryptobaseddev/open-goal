@@ -1,9 +1,4 @@
-// T026 — the cross-project goal registry. A machine-level DERIVED index
-// (council 20261003T162655Z-800c52ca): the per-project .opencode/goals/
-// folders stay the source of truth; this file is a rebuildable cache that
-// answers "which goals exist where, in what state" without scanning every
-// project. Atomic writes (tmp + rename); OCGOAL_REGISTRY overrides the
-// location so hosts and tests never pollute the real index.
+// The cross-project goal registry: a rebuildable derived cache (project goal folders stay the truth); atomic writes, OCGOAL_REGISTRY overrides the location.
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync, statSync } from "node:fs"
 import { randomUUID } from "node:crypto"
 import { homedir, tmpdir } from "node:os"
@@ -95,8 +90,7 @@ export class Registry {
   rebuild(roots: string[]): boolean {
     const data: RegistryData = { version: 1, projects: {} }
     for (const root of roots) {
-      // T150: scan the resolved store and the legacy one; the active store wins
-      // when both hold a slug, so a half-migrated project indexes the live copy.
+      // Scan the resolved and legacy stores; the active store wins on a shared slug, so a half-migrated project indexes the live copy.
       let stores: string[]
       try {
         const resolved = resolveStoreRoots(root)

@@ -1,10 +1,4 @@
-// T213 — a contract says what it needs from the harness that runs it, and a
-// start refuses, by name and with the way out, what that harness cannot provide
-// here. Until this the refusal came after the work: a goal that needed the
-// independent verifier ran on a harness without one and stopped at its first
-// claim. The rule is keyed on declared adapter capabilities and never on a
-// harness name, so a harness that gains a surface (T246: an owner's approval on
-// a tick harness) turns its refusal off without touching the start.
+// A start refuses, by name and with the way out, what the harness cannot provide; keyed on adapter capabilities, never a harness name.
 import { isHostCheck, type Contract } from "../contract/types"
 import type { HarnessAdapter, HarnessName } from "./harness"
 

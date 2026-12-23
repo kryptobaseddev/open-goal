@@ -1,6 +1,4 @@
-// T171 — the `cleo-goal` bin's CLEO runner. The bin must run on plain Node with
-// no Bun APIs, so this is `node:child_process`; the plugin keeps its own Bun
-// runner. Reads only: the rollup never passes a mutating verb through here.
+// The `cleo-goal` bin's CLEO runner: plain Node (`node:child_process`, no Bun APIs); reads only, the rollup never passes a mutating verb.
 import { spawn } from "node:child_process"
 import type { CleoRun } from "../engine/cleo-bridge"
 

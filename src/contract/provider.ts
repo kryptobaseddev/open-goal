@@ -1,11 +1,8 @@
-// T239 (ADR-097 A1 §1): parse, render and lock come from @cleocode/core/goal
-// when it is installed and speaks this API version; otherwise from the bundled
-// copy. Core is an optional peer, loaded by dynamic import only and never
-// bundled, so a process holds one core. Until the load settles (and for good
-// when core is absent or incompatible) the bundled copy serves; the parity test
-// (test/unit/contract-parity-core.test.ts) pins both to the same bytes. T242:
-// every runtime read of a contract value goes through this module, and the
-// reason the bundled copy serves is recorded (contractFallback).
+// The contract provider: parse, render and lock come from @cleocode/core/goal when installed and API-compatible,
+// else the bundled copy. Core is an optional peer loaded by dynamic import only, never bundled, so a process holds
+// one core; until the load settles (and for good when core is absent or incompatible) the bundled copy serves, and
+// test/unit/contract-parity-core.test.ts pins both to the same bytes. Every runtime read of a contract value goes
+// through this module, and why the bundled copy serves is recorded (contractFallback).
 import { readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -35,24 +32,14 @@ export const BUNDLED_PROVIDER: ContractProvider = {
 
 const REQUIRED = ["parseContract", "lockOf", "formatIssues", "renderSystemBlock"] as const
 
-/**
- * T242: contract reads @cleocode/core/goal does not export, so the bundled copy
- * always serves them (name → reason). Every other runtime read of a contract
- * value goes through this module; test/unit/contract-imports.test.ts fails on
- * a runtime import of contract/parse or contract/render outside src/contract
- * that is not named here.
- */
+/** Contract reads core/goal does not export, so the bundled copy always serves them (name → reason); contract-imports.test.ts enforces the list. */
 export const BUNDLED_ONLY: Readonly<Record<string, string>> = {
   renderTailNote: "the per-turn tail note is runtime prose, not part of the goal/v1 seam; core/goal exports no renderTailNote",
   triggerText: "the continuation trigger line is runtime prose; core/goal exports no triggerText",
 }
 export { renderTailNote, triggerText }
 
-/**
- * T242: why the bundled copy serves although core was tried. A missing peer
- * (not-installed) is the normal case; load-error and api-mismatch mean an
- * installed core is broken or incompatible, and goal_status shows them.
- */
+/** Why the bundled copy serves although core was tried: not-installed is normal; load-error and api-mismatch mean a broken core, shown by goal_status. */
 export type ContractFallback =
   | { reason: "not-installed" }
   | { reason: "load-error"; code: string; summary: string }
@@ -70,20 +57,12 @@ export function coreMismatch(mod: unknown): Extract<ContractFallback, { reason: 
 
 const NOT_FOUND = new Set(["ERR_MODULE_NOT_FOUND", "MODULE_NOT_FOUND"])
 const SUMMARY_MAX = 200
-// T245: a path starts at a known root (POSIX /, home ~/, X:\ or X:/, UNC \\server
-// or \\wsl.localhost, file://, file://host/share) and is redacted up to a terminator,
-// never split on a space or a parenthesis: a quoted path ends at the closing
-// quote of the same kind that no word character follows ("/Users/O'Brien/x.js",
-// 'C:\Program Files (x86)\a b.js'); an unquoted one at a :<digits> line suffix
-// or the end of the line. Both are linear: every attempt that matches a root
-// succeeds, so no start is rescanned.
+// A path starts at a known root and runs to a terminator (matching quote, :<digits>, end of line), never split on a space; linear, so no start is rescanned.
 const ROOT = String.raw`(?:file:\/\/|[A-Za-z]:[\\/]|\\\\|\/|~[\\/])(?=\S)`
 const QUOTED = new RegExp(String.raw`(['"\`])(${ROOT}[^\r\n]*?)(\1(?!\w)|(?=[\r\n]|$))`, "g")
 const PATH = new RegExp(String.raw`(?<![\w@.~-])${ROOT}[^\r\n]*?(?=:\d|[\r\n]|$)`, "g")
 const ENV_MIN = 6
-// T245: the package after the LAST /node_modules/, found by lastIndexOf and an
-// anchored pattern; an unanchored /.*\/node_modules\// backtracks quadratically
-// on a long line, and paths now run to the end of the line.
+// The package after the LAST /node_modules/, via lastIndexOf: an unanchored /.*\/node_modules\// backtracks quadratically on a long line.
 const PACKAGE = /^(?:@[^/\s]+\/)?[^/\s]+/
 const owner = (path: string) => {
   const slashed = path.replace(/\\/g, "/")
@@ -99,13 +78,10 @@ const forms = (value: string) => {
 }
 
 /**
- * T242: what a worker may see of a load failure. Every path is replaced by the
- * package that owns it (the segment after its last node_modules) or <path>,
- * so no host directory leaks; T245: then every environment value longer than
- * six characters that still appears, raw, URL-encoded or base64, is replaced
- * by a plain <env> (naming the variable would tell a worker which host
- * variables exist). The result is capped. The full message goes only to the
- * host log.
+ * What a worker may see of a load failure. Every path becomes the package that owns it (the segment after its last
+ * node_modules) or <path>, so no host directory leaks; then every environment value over six characters still present,
+ * raw, URL-encoded or base64, becomes a plain <env> (naming the variable would tell a worker which host variables exist).
+ * Capped; the full message goes only to the host log.
  */
 export function summarize(text: string, max = SUMMARY_MAX, env: Record<string, string | undefined> = process.env): string {
   let clean = text.replace(QUOTED, (_, quote: string, path: string, close: string) => `${quote}${owner(path)}${close}`).replace(PATH, owner)
@@ -125,9 +101,7 @@ export function loadError(error: unknown): Extract<ContractFallback, { reason: "
   return { reason: "load-error", code: typeof code === "string" ? summarize(code, 40) : summarize(name, 40), summary: summarize(why(error)) }
 }
 
-// T257: a goal/v1 core older than 2026.12.18 passes coreMismatch but drops
-// autonomy.delegate, so a probe contract that delegates bless must come back
-// with it parsed and with the delegate line rendered.
+// A core that passes coreMismatch but drops autonomy.delegate must fail this probe: the delegate must parse and its line render.
 const DELEGATE_PROBE = `schema: goal/v1
 id: delegate-probe
 title: Delegate probe
@@ -142,11 +116,7 @@ autonomy: {delegate: [bless]}
 verification: {mode: host, max_rejections: 1}
 `
 
-/**
- * T257: why a seam that passes coreMismatch still cannot serve: it does not
- * parse autonomy.delegate or render its line (core before 2026.12.18). The
- * bundled copy then serves, recorded as an api-mismatch; nothing throws.
- */
+/** Why a seam that passes coreMismatch still cannot serve (no autonomy.delegate parse or render); recorded as api-mismatch, nothing throws. */
 export function delegateMismatch(mod: unknown): Extract<ContractFallback, { reason: "api-mismatch" }> | undefined {
   try {
     const impl = (mod as { contract: ContractImpl }).contract
@@ -161,14 +131,7 @@ export function delegateMismatch(mod: unknown): Extract<ContractFallback, { reas
 /** T299/T297: the autonomy fields core/goal (2026.12.18) does not parse: `decide` and `decide_threshold`. */
 const DECIDE_PATHS = new Set(["autonomy.decide", "autonomy.decide_threshold"])
 
-/**
- * T299: `autonomy.decide` is an open-goal contract field that core/goal
- * (2026.12.18) does not parse yet, so a core-served contract would silently
- * lose it. Until core carries it, the field (and its validation errors) come
- * from the bundled parse of the same text; nothing else is taken from it (the
- * T197 withDelegate pattern, dropped by T257 once core caught up). T297: the
- * same for `decide_threshold`, which rides beside it.
- */
+/** Takes `autonomy.decide` and `decide_threshold` (and their errors) from the bundled parse, since core/goal does not parse them yet; nothing else. */
 export function withDecide(result: ParseResult, text: string, options: ParseOptions): ParseResult {
   const parsed = result.contract?.autonomy
   if (!parsed || (parsed.decide !== undefined && parsed.decide_threshold !== undefined)) return result
@@ -248,13 +211,8 @@ export const loadCore = async (specifier = CORE_GOAL): Promise<ContractProvider 
 }
 
 /**
- * T307: the provider a lock re-check (checkLock) needs, for the Stop tick. Only
- * lockOf is used there (core's is a sha256 of the text), so core is imported
- * and checked for the seam's shape but never asked to parse: no delegate probe,
- * and so no YAML parse inside core, whose own yaml package prints to stdout
- * under LOG_TOKENS or LOG_STREAM. It never becomes the serving provider either:
- * the tick keeps the bundled copy (T272). The bundled copy answers when core is
- * absent, the wrong shape, or fails to load (said to log).
+ * The lock-only provider for the Stop tick: core is shape-checked but never asked to parse (its yaml prints to stdout under LOG_TOKENS/LOG_STREAM);
+ * the bundled copy answers when core is absent, misshapen or fails to load.
  */
 export async function coreLockProvider(log: (line: string) => void = hostLog, specifier = CORE_GOAL): Promise<ContractProvider> {
   try {
@@ -325,12 +283,8 @@ export const renderSystemBlock = (contract: Contract, lock: string, goalsRel?: s
 export type LockSkew = { lock: string; bundled: string; core: string }
 
 /**
- * T276: does the contract text still hash to the run's lock? The serving
- * provider answers first (the hot path loads nothing). On a mismatch the other
- * provider re-checks: core, loaded lazily when the bundled copy serves (the
- * tick), or the bundled copy when core serves. A lock only the other provider
- * reproduces is skew between lock algorithms, not a changed contract; only a
- * text neither reproduces is a real mismatch.
+ * Does the contract text still hash to the run's lock? The serving provider answers first; on a mismatch the other provider re-checks, so lock-algorithm
+ * skew is not a changed contract and only a text neither reproduces is a mismatch.
  */
 export async function checkLock(text: string, lock: string, load: () => Promise<ContractProvider> = () => loadContractProvider()): Promise<LockCheck> {
   const served = current
@@ -348,12 +302,7 @@ function recheck(text: string, lock: string, served: ContractProvider, other: Co
   return { ok: true, skew: { lock, bundled: `bundled@${pkg.version}`, core: core.name } }
 }
 
-/**
- * T279: checkLock for a caller that has already awaited loadContractProvider
- * (the in-process engine at boot) and must stay synchronous. With the load
- * settled, a bundled copy that serves means core is unavailable, so the only
- * other provider there can be is the bundled copy behind a serving core.
- */
+/** checkLock for a caller that already awaited loadContractProvider and must stay synchronous. */
 export function checkLockSettled(text: string, lock: string): LockCheck {
   const served = current
   if (served.impl.lockOf(text) === lock) return { ok: true }

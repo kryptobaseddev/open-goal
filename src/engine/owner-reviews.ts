@@ -55,8 +55,7 @@ let ownStart: number | undefined
 /** This process's start time, as ps reports it (read once). */
 export const issuerStart = (): number => ownStart ??= processStart(process.pid) ?? Date.now()
 
-/** T309: another live process, still the one that wrote the record (not a reused pid), owns it.
- * A record with no issuerStartedAt is judged by its pid alone, never as reused. */
+/** Another live process that still is the record's writer (not a reused pid) owns it; a record without issuerStartedAt is judged by pid alone. */
 export function ownedElsewhere(p: Pick<ReviewRequest, "issuerPID" | "issuerStartedAt">): boolean {
   return p.issuerPID !== process.pid && processAlive(p.issuerPID) && !(p.issuerStartedAt !== undefined && startedAfter(p.issuerPID, p.issuerStartedAt))
 }
@@ -65,14 +64,9 @@ export function ownedElsewhere(p: Pick<ReviewRequest, "issuerPID" | "issuerStart
 const LOCK_WAIT_MS = 2000
 const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 
-/** The host-owned sidecar is outside individual runs, so authoring sessions
- * can recover approvals before any run exists. A short cross-process lock
- * makes reservation one-use even when two servers share a project folder.
- *
- * T185: `fallback` files are READ-ONLY sources for a record written before the
- * project's store moved (primary first, so the live file wins on conflicts).
- * Every mutation still writes exactly `file`; the fallback bytes are never
- * rewritten. */
+/** Host-owned review sidecar outside runs, so authoring sessions recover approvals before any run exists; a short cross-process lock keeps a
+ * reservation one-use even when two servers share a project folder. `fallback` files are read-only (primary first, so the live file wins);
+ * only `file` is ever written. */
 export class OwnerReviewStore<T extends ReviewRequest> {
   constructor(readonly file: string, readonly choices: readonly ReviewChoice[], readonly fallback: readonly string[] = []) {}
   protected reviewChoices(_request: T): readonly ReviewChoice[] { return this.choices }
@@ -91,11 +85,7 @@ export class OwnerReviewStore<T extends ReviewRequest> {
   protected mutate<R>(fn: (data: ReviewData<T>) => R): R {
     mkdirSync(dirname(this.file), { recursive: true })
     const lock = `${this.file}.lock`
-    // Do not steal an active lock. T311: the lock names its owner (pid, start
-    // time, token), as the lineage lock does (T263); it is broken only when that
-    // owner is gone or its pid was reused, by one breaker at a time (breakStale),
-    // and released only while it is still this writer's (removeIfSame).
-    // T309: a live holder is waited for, with backoff, for up to LOCK_WAIT_MS.
+    // Never steal a live lock: wait with backoff up to LOCK_WAIT_MS; break it only when its owner is gone or its pid reused, release it only while still ours.
     const token = randomUUID()
     const started = Date.now()
     let raw: string | undefined
@@ -113,8 +103,7 @@ export class OwnerReviewStore<T extends ReviewRequest> {
       const data = this.read()
       const open = new Set(Object.values(data.requests).filter((p) => OPEN.includes(p.status)).map((p) => p.id))
       const result = fn(data)
-      // T317: every record this write took from open to settled, whichever path settled it,
-      // announced only once the write is on disk (a failed write settled nothing).
+      // Announce the records this write settled only once it is on disk; a failed write settled nothing.
       const settling = Object.values(data.requests).filter((p) => open.has(p.id) && !OPEN.includes(p.status))
       this.commit(data)
       closed = settling
@@ -215,8 +204,7 @@ export class OwnerReviewStore<T extends ReviewRequest> {
       return p
     })
   }
-  /** T313: take back an unanswered review, one way and under the lock, so a
-   * reservation racing it either wins (and this returns undefined) or loses. */
+  /** Take back an unanswered review under the lock, so a racing reservation either wins (this returns undefined) or loses. */
   withdraw(id: string, by: string, result: string): T | undefined {
     return this.mutate((data) => {
       const p = data.requests[id]

@@ -1,17 +1,8 @@
-// Owner-act transitions (pause, resume, abort, amend, revert, rebase, bless,
-// archive, verify, approve and reject): the ownerCan guard and the two staged-
-// amendment guards that precede every act, and the switch that applies one
-// act to its run. Pattern B in function form: the host port carries the timer
-// map, the contract cache and the run map (the SAME objects GoalApp uses),
-// persist/notice/transcript, and narrow callbacks for the host effects
-// (admit, verify, amendGoal, revertPolicyChange, the amendment interview
-// prompt, reviewAmendment). Everything bound to the OpenCode host stays in
-// src/server/app.ts: ownerAct's decision reservation, the five host-bound acts
-// (start-next, decompose, migrate, start, attach), the T194 target
-// resolution, and the T207/T197 separation-of-duties and delegation guard with
-// its parent-act / authority-act receipts, which runs between the two
-// functions here. No Bun, no OpenCode. Moved out of app.ts unchanged (T226,
-// slice 10 of docs/research/app-split-plan.md).
+// Owner-act transitions: the ownerCan and staged-amendment guards and the switch that applies one act. The host port
+// carries the timer map, contract cache and run map (the SAME objects GoalApp uses) and narrow host-effect callbacks.
+// Stays in src/server/app.ts: ownerAct's decision reservation, the host-bound acts (start-next, decompose, migrate,
+// start, attach), target resolution, and the separation-of-duties and delegation guard, which runs BETWEEN the two
+// functions here. No Bun, no OpenCode.
 import type { Contract } from "../contract/types"
 import { M, type EngineMessage } from "../server/messages"
 import { blobAt, fingerprint, matchesAny, resolveCommit } from "../util/git"
@@ -75,37 +66,30 @@ export async function ownerActionGuard(host: OwnerActionHost, input: { sessionID
 /** T297: the internal decider's retire decision an abort runs on, with the run's reason text, so the owner-facing record names the decider and never the owner. */
 export type DeciderRetire = { decider: string; decisionId: string; confidence: number; reason: string }
 
-/** Applies one owner act to its run, once every guard has passed. `delegation`
- *  is the T197 delegation the act runs under, journaled with a rebase or bless. */
+/** Applies one owner act to its run once every guard has passed; `delegation` is journaled with a rebase or bless. */
 export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID: string; action: OwnerAction; arg?: string; state: RunState; contract: Contract | undefined; delegation?: Record<string, unknown>; decider?: DeciderRetire }): Promise<OwnerActionResult> {
   const { sessionID, action, arg, state, contract, delegation, decider } = input
   switch (action) {
     case "pause":
       clearTimeout(host.timers.get(state.sessionID))
       host.timers.delete(state.sessionID)
-      // T092: a paused run keeps no pending wake. Leaving state.wait set let
-      // a later resume's turn-end resurrect the stale wait and strand the run.
+      // A paused run keeps no pending wake: a stale wait would let a later resume's turn-end strand the run.
       state.wait = undefined
       setStatus(state, "paused", "paused by you")
       host.persist(state, { announce: [{ type: "paused", reason: "owner" }] })
       await host.transcript(state.sessionID, `◎ owner paused the goal (${state.title}). Stand by; the owner resumes it with /goal resume.`)
       return { ok: true, message: `Goal paused: ${state.title} — /goal resume · /goal abort` }
     case "resume": {
-      // T280: as start.ts does (T268), the fingerprint is awaited before any
-      // field changes, so no reader sees a running state that is not persisted.
+      // Await the fingerprint before changing any field, so no reader sees a running state that is not persisted.
       const resumeFingerprint = await fingerprint(host.executionRoot(contract))
       if (state.status === "budget_limited") return { ok: false, message: "The goal used its budget. Raise budget in goal.yaml and start a new run, or abort it." }
       if (state.status === "backstop_limited") return { ok: false, message: "The goal stopped at the turn backstop because no budget was set. Set budget.turns in goal.yaml and amend it, or abort it." }
-      // T091: a resume is idempotent — an already-running run journals no
-      // second receipt and is not admitted twice.
+      // Resume is idempotent: an already-running run journals no second receipt and is not admitted twice.
       if (state.status === "running" && !state.wait) return { ok: true, message: `Goal already running: ${state.title} — /goal status · /goal pause` }
-      // T287: the run may have moved while the fingerprint was awaited (an
-      // abort, say). The guard is asked again, so a resume never overwrites it.
+      // The run may have moved (an abort, say) during the await, so ask the guard again; a resume never overwrites it.
       const moved = ownerCan(state, "resume")
       if (moved) return { ok: false, message: moved }
-      // T091/T092: clear the obsolete wakeup and any leftover wait before
-      // resuming. Otherwise the busy turn's end resurrects the stale wait
-      // and the run never gets its exactly-one continuation.
+      // Clear the obsolete wakeup and leftover wait, or the busy turn's end resurrects it and the run loses its one continuation.
       clearTimeout(host.timers.get(state.sessionID))
       host.timers.delete(state.sessionID)
       state.wait = undefined
@@ -147,15 +131,9 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
     case "revert":
       return host.revertPolicyChange(state)
     case "rebase": {
-      // T183: the OWNER's mid-run baseline rebase. A merged oracle update
-      // (or any legitimate commit) moved the tree past the run's start
-      // commit, so `changedSince(base)` reported protected paths the worker
-      // never touched and the only workarounds were withdrawing the protect
-      // entry by amendment or restoring the old bytes. The rebase is
-      // additive: it moves ONLY state.base.commit. goal.yaml, its lock and
-      // the protect list are not read for writing or rewritten, and no
-      // evidence or criterion state is reset. The guard stays meaningful —
-      // anything changed after the new commit is still caught.
+      // Owner baseline rebase: a legitimate commit (a merged oracle update) past the run's start makes changedSince(base)
+      // report protected paths the worker never touched. Moves only state.base.commit (no contract, lock, protect list,
+      // evidence or criterion change); anything changed after the new commit is still caught.
       const root = host.executionRoot(contract)
       const requested = (arg ?? "").trim() || "HEAD"
       const commit = resolveCommit(root, requested)
@@ -186,11 +164,7 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
       return { ok: true, message: `Baseline rebased ${from ? `${from.slice(0, 12)} → ` : "to "}${commit.slice(0, 12)} for ${state.slug}. The contract, its lock and its protect list are unchanged; changes after this commit are still caught.` }
     }
     case "bless": {
-      // T193: the OWNER blesses one protected path at one commit (an
-      // owner-directed oracle or doctrine change). The blessing is bound to
-      // that commit's blob: verification exempts the path only while its
-      // working copy is byte-identical to it, so a later edit is caught
-      // again. goal.yaml, its lock and the protect list are not rewritten.
+      // Owner blesses one protected path at one commit: exempt only while its working copy is byte-identical to that blob.
       if (!contract) return { ok: false, message: "contract unavailable" }
       const [rawPath = "", requested = "HEAD"] = (arg ?? "").trim().split(/\s+/)
       if (!rawPath) return { ok: false, message: "Usage: /goal bless <protected path> [commit] — the commit defaults to HEAD." }
@@ -210,8 +184,7 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
       return { ok: true, message: `Blessed ${path} at ${commit.slice(0, 12)} for ${state.slug}. It is exempt while it matches that commit; any later edit is caught again. The contract and its protect list are unchanged.` }
     }
     case "archive": {
-      // T032: demote, never delete — the folder moves to goals-archive/
-      // with ledger and evidence intact; the registry keeps answering yes.
+      // Demote, never delete: the folder moves to goals-archive/ intact and the registry still answers yes.
       clearTimeout(host.timers.get(state.sessionID))
       const finalStatus = state.status
       host.store.ledger(state.slug, { type: "archived", from: finalStatus })

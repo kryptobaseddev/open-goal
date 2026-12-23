@@ -1,9 +1,4 @@
-// T053 — the live activity tracer. A pure formatter that renders what the
-// engine is doing RIGHT NOW with elapsed time and countdowns — verifying,
-// the verifier child running, goal_wait countdowns, turn cooldowns — for
-// the composer-top slot and the panel. Fed by the view's activity field
-// (updated on every persist); zero model cost. Snapshot-tested so the
-// wording cannot drift silently.
+// The live activity tracer: a pure formatter of what the engine is doing now, with elapsed time and countdowns; snapshot-tested so wording cannot drift.
 import type { GoalView } from "../rpc"
 import { fit, fmtDuration, type Line } from "./format"
 

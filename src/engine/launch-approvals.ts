@@ -1,9 +1,4 @@
-// The legacy launch-approval sidecar, `.launch-approvals.json`: where it lives,
-// how it is read, written and cleared, and whether a session's approval is
-// still inside its TTL. `OWNER_STATE_FILES` in owner-state.ts names the file;
-// this module is its format. Moved out of app.ts unchanged (T221, slice 5 of
-// docs/research/app-split-plan.md); `bindLegacyLaunchForm` stays in app.ts.
-// `root` and `roots` replace `this.root` and `this.store.roots`.
+// The legacy launch-approval sidecar `.launch-approvals.json`: its location, read/write/clear, and the per-session TTL check.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
 import { ownerStatePath, ownerStateReadPaths } from "./owner-state"
@@ -13,12 +8,7 @@ export type LegacyLaunchApproval = { at: number; label: string; slug?: string; l
 
 export type ApprovalStore = { root: string; roots: StoreRoots }
 
-// T068: launch approvals persist across plugin/server restarts inside the
-// TTL — in-memory state died with the process, so a legitimately approved
-// launch refused after a restart (live: two restarts voided one). The
-// sidecar lives beside the project's owner-state records (T185: resolved
-// through the store); a file there never matches a slug (directories with
-// goal.yaml only).
+// Approvals persist across restarts inside the TTL; the sidecar sits beside owner-state records and never matches a slug (slugs need goal.yaml).
 export function approvalsFile({ root, roots }: ApprovalStore) {
   return ownerStatePath(root, roots, ".launch-approvals.json")
 }

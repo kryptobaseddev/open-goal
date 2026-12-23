@@ -10,19 +10,13 @@ export function targetPaths(tool: string, input: any, goalsRel: readonly string[
   return []
 }
 
-/** T108/T185: a shell command or script is another reachable write path into a
- *  live goal folder. Reads must stay allowed, so only a write-shaped use of the
- *  path counts: redirection, tee, in-place edit, move/copy/remove, a truncating
- *  descriptor, or an inline interpreter that writes it. `goalsRel` names every
- *  store the guard covers — active and legacy — so one store is not writable
- *  just because the project moved. */
+/**
+ * A shell command is another write path into a live goal folder. Reads stay allowed: only a write-shaped use counts (redirect, tee,
+ * in-place edit, mv/cp/rm, truncating fd, inline interpreter). `goalsRel` names every store covered, active and legacy.
+ */
 export function shellWriteTargets(command: string, goalsRel: readonly string[] = [LEGACY_GOALS_REL], engineFiles: readonly string[] = []): string[] {
   const found = new Set<string>()
-  // T214: a file outside the project that only the engine writes (the lineage
-  // store, src/engine/lineage-store.ts). It is matched by name wherever the
-  // command puts it — absolute, through ~ or $HOME, or beside the command's
-  // own directory — and only in a write-shaped use, as for the goal folders.
-  // Returned as its real path, so the guard can say which file it is.
+  // Engine-only files outside the project (lineage store): matched by name wherever the command puts it, write-shaped uses only; returned as real path.
   for (const file of new Set(engineFiles)) {
     const name = basename(file).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
     // The name ends where the file does: a copy moved aside (goal-lineage.json.corrupt-<ts>)

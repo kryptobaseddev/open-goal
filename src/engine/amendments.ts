@@ -16,10 +16,7 @@ export type AmendmentRequest = ReviewRequest & {
   commit?: {
     state: RunState
     acceptedAt: number
-    /** T232: this commit resumes the run (an owner acceptance, which resumes in
-     * the same act). Restart recovery resumes a recovered commit's paused run
-     * only when this is true; an adopt, a policy edit, a revert or a receipt
-     * written before T232 leaves it as it was. */
+    /** This commit resumes the run (an owner acceptance); restart recovery resumes a recovered commit's paused run only when this is true. */
     resumes?: boolean
   }
   /** Who authorised application: the owner (default), the owner-set autonomy
@@ -29,9 +26,7 @@ export type AmendmentRequest = ReviewRequest & {
   /** Divergence recovery: the disk contract is ahead of the lock. lock is the
    * locked generation, nextLock/nextText the disk bytes under review. */
   recovery?: { provenance: string[]; diskMtime?: number }
-  /** T309: set when this review was cancelled for another accepted generation:
-   * the lock it was cancelled for, the accepting review and what it was before.
-   * Startup recovery restores it when that generation was never adopted. */
+  /** Set when cancelled for another accepted generation (its lock, the accepting review, prior status); startup restores it if that generation was never adopted. */
   cancelledFor?: { lock: string; by: string; status: "pending" | "interrupted"; result?: string }
 }
 
@@ -103,12 +98,9 @@ export class AmendmentStore extends OwnerReviewStore<AmendmentRequest> {
     })
   }
 
-  /** T309 startup recovery: in one locked update, restore every review
-   * cancelled for a generation whose acceptance never succeeded, has no live
-   * owner, and that run.json does not hold (`adopted`, re-read under the lock). */
+  /** Startup recovery: in one locked update, restore reviews cancelled for a generation never accepted, with no live owner, that run.json does not hold. */
   restoreUnadopted(adopted: (p: AmendmentRequest) => boolean): Array<{ request: AmendmentRequest; by: string; lock: string }> {
-    // Stamps stay after a normal adoption: read first, unlocked, and take the
-    // lock only when a stamp's acceptance has not succeeded (T309).
+    // Stamps stay after a normal adoption: read unlocked first, and lock only when a stamp's acceptance has not succeeded.
     const all = this.all()
     if (!all.some((p) => p.status === "cancelled" && p.cancelledFor && all.find((by) => by.id === p.cancelledFor!.by)?.status !== "succeeded")) return []
     return this.mutate((data) => {
@@ -125,8 +117,7 @@ export class AmendmentStore extends OwnerReviewStore<AmendmentRequest> {
     })
   }
 
-  /** T309: take over a dead issuer's accepted receipt before recovering it, so
-   * a peer's owner check sees a live owner. Undefined when another live process owns it. */
+  /** Take over a dead issuer's accepted receipt before recovering it, so a peer's owner check sees a live owner; undefined when another live process owns it. */
   claimRecovery(id: string): AmendmentRequest | undefined {
     return this.mutate((data) => {
       const p = data.requests[id]

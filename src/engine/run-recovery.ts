@@ -1,9 +1,4 @@
-// Restart recovery (T108, v0.8.0 C1, T072): at startup, before any surface is
-// registered, prove each goal's run.json, apply the pure `restartDecision`
-// and mirror every run into memory. Pattern B in function form: the host port
-// carries the store, the engine's shared run map, the owner amendment review
-// store and the notice effect. No Bun, no OpenCode. Moved out of app.ts
-// unchanged (T219, slice 3 of docs/research/app-split-plan.md).
+// Restart recovery: before any surface registers, prove each run.json, apply the pure restartDecision and mirror every run into memory; no Bun, no OpenCode.
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { checkLockSettled, parseContract } from "../contract/provider"
@@ -30,12 +25,7 @@ export type RecoveryHost = {
   notice(sessionID: string | undefined, message: EngineMessage): void
 }
 
-/**
- * Running goals from a previous process: v0.8.0 resumes a clean restart by
- * itself (unchanged lock, intact run) and still pauses on a changed contract,
- * a repaired/divergent run or an interrupted write. The decision is the pure
- * `restartDecision`; this function only gathers the facts and applies it.
- */
+/** Running goals from a previous process: gathers the facts and applies the pure `restartDecision` (resume a clean restart, pause on any change). */
 export function recoverRuns(host: RecoveryHost) {
   for (const slug of host.store.slugs()) {
     const recovered = recoverRunState(host, slug)
@@ -44,13 +34,7 @@ export function recoverRuns(host: RecoveryHost) {
     if (!state) continue
     // T214: who launched and worked it is the engine's own record, never this one's.
     if (host.lineageOf) applyLineage(state, host.lineageOf(state))
-    // T232: an owner-accepted amendment commits its run PAUSED (the live path
-    // resumes it in the same act). When the host died after the write-ahead,
-    // recoverAmendmentCommits redoes the commit at startup and names the run in
-    // recoveredAmendmentRuns only when that receipt itself resumes the run.
-    // Such a run is judged as the active run the acceptance paused: every
-    // restart guard applies (intact, no write in flight, disk lock = run lock).
-    // Every other paused run stays the owner's to resume.
+    // A paused run whose accepted amendment was recovered at startup is judged as active, under every restart guard; other paused runs stay the owner's.
     const acceptedBeforeRestart = state.status === "paused" && host.recoveredAmendmentRuns.has(state.runId)
     if (isActive(state.status) || acceptedBeforeRestart) {
       let disk: { lock: string; text: string } | undefined
@@ -68,8 +52,7 @@ export function recoverRuns(host: RecoveryHost) {
         // resumeRestarted admits only an active run: lift the amendment's pause.
         if (acceptedBeforeRestart) setStatus(state, "running", "owner accepted an amendment")
         const reason = acceptedBeforeRestart ? "an owner-accepted amendment was committed before the restart" : decision.reason
-        // T233: the row is written before the event that announces it; a
-        // refused write announces nothing, queues no resume and mirrors disk.
+        // The row is written before the event that announces it; a refused write announces nothing.
         const written = host.store.writeRun(state).written
         announceAfterWrite((event) => host.store.ledger(slug, event), written, [{ type: "recovered", status: "resumed", reason }])
         if (written) host.pendingResumes.push(state)
@@ -81,14 +64,8 @@ export function recoverRuns(host: RecoveryHost) {
         if (!written) state = host.store.readRun(slug) ?? state
       }
     }
-    // T072: EVERY goal on disk — terminal ones included — is mirrored in
-    // memory. A re-attaching TUI's snapshot then reads the disk truth
-    // (complete/N) instead of nothing, so a server reload can never strand
-    // the sidebar card at its last pre-restart view.
-    // One session can own several goals over time (finish one, start the
-    // next). `runs` is keyed by session, so the mirror must never let a
-    // terminal sibling shadow the live run — that made goal_status, the
-    // injected contract and provenance report a finished goal after reload.
+    // Mirror every goal, terminal included, so a re-attaching TUI reads disk truth after a reload. `runs` is keyed by session and one
+    // session can own several goals over time, so a terminal sibling must never shadow the live run (status, contract, provenance).
     const held = host.runs.get(state.sessionID)
     if (held && held.runId !== state.runId && !isTerminal(held.status) && isTerminal(state.status)) {
       host.store.ledger(state.slug, { type: "recovery-shadow-avoided", sessionID: state.sessionID, kept: held.slug, ignored: state.slug })
@@ -98,10 +75,7 @@ export function recoverRuns(host: RecoveryHost) {
   }
 }
 
-/** T108: a run.json that is malformed or carries duplicate keys is never
- * silently trusted (JSON would keep the last duplicate). Repair exactly what
- * the run's own ledger and evidence prove; otherwise refuse and leave it to
- * the owner. */
+/** Never silently trust a malformed or duplicate-key run.json: repair only what its ledger and evidence prove, else refuse and leave it to the owner. */
 export function recoverRunState(host: RecoveryHost, slug: string): { state?: RunState; intact: boolean } {
   const raw = host.store.readRunRaw(slug)
   if (!raw) return { intact: true }

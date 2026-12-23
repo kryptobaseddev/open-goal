@@ -1,19 +1,9 @@
-// T185 — where the plugin's own project-level sidecars live.
-//
-// `.owner-decisions.json`, `.owner-launches.json`, `.owner-amendments.json` and
-// `.launch-approvals.json` are not goal folders, but they ARE store state: a
-// pending form belongs to the run it authorizes. Until this module they were
-// pinned to `.opencode/goals`, so a canonical project lost every form.
-//
-// The rule is deliberately conservative during the transition:
-//   - an explicit `.cleo/goal-store.json` pin always wins (a project pinned to
-//     `.opencode/goals` keeps the exact location it has);
-//   - otherwise a project that still HAS the legacy store keeps its records
-//     beside it — never split from the runs a pending decision names;
-//   - a project with no legacy store gets the resolved canonical root.
-//
-// Reads additionally consult the other root, so a record written before a
-// store move is still honored. Only the resolved file is ever written.
+// Where project-level owner sidecars (.owner-decisions/-launches/-amendments.json, .launch-approvals.json) live. They are
+// store state: a pending form belongs to the run it authorizes. Deliberately conservative:
+//   - an explicit .cleo/goal-store.json pin always wins;
+//   - else a project that still HAS the legacy store keeps its records beside it, never split from the runs they name;
+//   - else the resolved canonical root.
+// Reads also consult the other root, so a record from before a store move is honored; only the resolved file is written.
 import { existsSync } from "node:fs"
 import { join } from "node:path"
 import type { StoreRoots } from "./store-root"

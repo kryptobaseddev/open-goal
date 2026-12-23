@@ -3,12 +3,11 @@
 // without a terminal.
 import type { GoalView, StorePaths } from "../rpc"
 import { decidedNote } from "../engine/state"
-import { fmtTokens } from "../contract/render"
+import { fmtTokens } from "../util/tokens"
 import { tracerLines } from "./tracer"
 
 export type Tone = "base" | "muted" | "success" | "warning" | "error" | "info"
-/** T073: a row the width truncates names the panel tab holding its full
- *  text — the compact card's expand affordance is click-through, not a hint. */
+/** A row the width truncates names the panel tab holding its full text (click-through, not a hint). */
 export type Line = { text: string; tone: Tone; bold?: boolean; tab?: "now" | "progress" | "decisions" | "goals" }
 
 export const STATUS: Record<string, { icon: string; label: string; tone: Tone }> = {
@@ -68,12 +67,7 @@ const usageLine = (view: GoalView, now: number) => {
 
 const clock = (t: number) => new Date(t).toTimeString().slice(0, 8)
 
-/**
- * T297: how a criterion's provenance reads in the TUI. The internal decider's
- * pass is labelled for what it is — the decider, its decision and its
- * confidence, as the host recorded them — never shown as a host pass and never
- * as a bare "decided internally" when the detail is there.
- */
+/** A criterion's provenance label: a decider pass names the decider, its decision and confidence, never shown as a host pass. */
 export const byLabel = (c: { status?: string; by?: string; detail?: string }) => decidedNote(c) ?? c?.by ?? ""
 
 export function pillText(view: GoalView, now: number): string {
@@ -85,19 +79,13 @@ export function pillText(view: GoalView, now: number): string {
 
 const RESUME = "/goal resume"
 
-/**
- * T187: the goal folder in the store the SERVER resolved — `<store>/<slug>/`.
- * Never re-derived from a layout guess; when the server has not told the TUI
- * yet (or an older server omits it), say so plainly instead of inventing a
- * path. `store` comes from the snapshot's `view.store`.
- */
+/** The goal folder `<store>/<slug>/` in the store the server resolved, never a layout guess; says so plainly when the server has not told the TUI. */
 export function goalFolder(store: StorePaths | undefined, slug?: string): string {
   if (!store?.goalsRel) return "the goal folder"
   return `${store.goalsRel}${slug ? `/${slug}/` : "/"}`
 }
 
-/** T071: completion silence read as broken. Every terminal surface states
- *  that the loop has stopped and where the follow-ups live. */
+/** Every terminal surface states that the loop stopped and where follow-ups live, since silence after complete reads as broken. */
 export function endStateCopy(status: string, slug: string, store?: StorePaths): { text: string; tone: Tone } | undefined {
   const folder = goalFolder(store, slug)
   switch (status) {
@@ -115,8 +103,7 @@ export function endStateCopy(status: string, slug: string, store?: StorePaths): 
 /** Shown above the composer only when the owner is needed. */
 export function bannerText(view: GoalView): { text: string; tone: Tone } | undefined {
   const st = statusOf(view.status)
-  // T071: terminal states say the loop stopped and where follow-ups live —
-  // silence after complete read as broken.
+  // Terminal states say the loop stopped and where follow-ups live; silence reads as broken.
   const terminal = endStateCopy(view.status, view.slug, view.store)
   if (terminal && view.status !== "running") return terminal
   if (view.awaitingUser && ["running", "waiting", "verifying"].includes(view.status)) return { text: "◎ The goal is waiting for your answer.", tone: "warning" }
