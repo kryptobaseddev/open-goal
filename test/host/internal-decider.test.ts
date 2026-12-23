@@ -57,7 +57,7 @@ function scriptedPanel(verdict: unknown): CouncilPanel & { briefs: CouncilBrief[
 }
 const vote = (voter: string, answer: boolean, confidence: number) => ({ voter, answer, confidence, rationale: `${voter} read the tag history`, evidence: ["git tag --list v0.13.*"] })
 
-const request: DeciderRequest = { question: "Is the failure caused by a superseded tag, outside the criterion statement?", state: "C3 cites v0.13.1; v0.13.2 is tagged", threshold: 0.6, author: "ses_worker", task: "T42" }
+const request: DeciderRequest = { question: "Is the failure caused by a superseded tag, outside the criterion statement?", state: "C3 cites v0.13.1; v0.13.2 is tagged", threshold: 0.6, author: "ses_worker", task: "T42", goal: { slug: "flagged", runId: "run-1" } }
 const REACHABLE = { state: "reachable", profile: "jev/default", spend: { month: "2026-12", spentMicros: 0, reservedMicros: 0, capMicros: 1_000_000, capReached: false } }
 
 test("System One unconfigured: the non-author council decides from its validated verdict, CLEO records it, the ledger names the id", async () => {
@@ -80,7 +80,7 @@ test("System One unconfigured: the non-author council decides from its validated
 })
 
 test("System One below the threshold: the council decides instead, and both attempts are journalled", async () => {
-  const cli = stubCleo({ status: REACHABLE, ask: { profile: "jev/default", answer: { type: "noul", value: true, probability: 0.68, confidence: 0.36 }, source: "provider", latencyMs: 263 } })
+  const cli = stubCleo({ status: REACHABLE, ask: { profile: "jev/default", answer: { type: "noul", value: true, probability: 0.68, confidence: 0.36 }, source: "provider", latencyMs: 263, costUsd: 0.0007 } })
   const panel = scriptedPanel({ votes: [vote("contrarian", false, 0.9), vote("outsider", false, 0.8), vote("executor", false, 0.7)] })
   const { store, ledger } = goalLedger()
   const outcome = await deciderChain([systemOneDecider({ runCleo: cli.runCleo }), councilDecider({ panel, runCleo: cli.runCleo })], ledger).decide(request)

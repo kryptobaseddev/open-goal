@@ -36,6 +36,8 @@ export type DeciderRequest = {
   author: string
   /** The CLEO task the decision is linked to, when the goal has one. */
   task?: string
+  /** The goal and run the question belongs to; named in the recorded decision so CLEO's text dedupe never merges two goals' decisions. */
+  goal: { slug: string; runId: string }
 }
 
 /** Why an adapter declined to decide; the caller moves on (or to the owner). */
@@ -76,6 +78,13 @@ const unit = (n: unknown): n is number => typeof n === "number" && Number.isFini
 const text = (s: unknown): s is string => typeof s === "string" && s.trim().length > 0
 const yesNo = (answer: boolean) => (answer ? "yes" : "no")
 
+/** Why a request cannot be decided at all (a threshold outside [0, 1], NaN included), else undefined. Pure. */
+export function invalidRequest(request: DeciderRequest): string | undefined {
+  if (!unit(request.threshold)) return `the threshold ${String(request.threshold)} is not a number in [0, 1]`
+  if (!text(request.goal?.slug) || !text(request.goal?.runId)) return "the request names no goal slug and run id"
+  return undefined
+}
+
 /**
  * Record a decision through `cleo memory decision-store` (accepted, linked to
  * the task when there is one). Returns CLEO's decision id, or why it refused.
@@ -83,6 +92,7 @@ const yesNo = (answer: boolean) => (answer ? "yes" : "no")
 export async function recordDecision(
   runCleo: CleoRun,
   input: { decision: string; rationale: string; alternatives: string; decidedBy: "agent" | "council"; task?: string },
+  timeoutMs: number,
 ): Promise<{ id: string } | { error: string }> {
   const argv = [
     "memory", "decision-store",
@@ -93,25 +103,26 @@ export async function recordDecision(
     "--decided-by", input.decidedBy,
     ...(input.task ? ["--linked-task", input.task] : []),
   ]
-  let out: { stdout: string; exit: number }
+  let out: { stdout: string; exit: number } | typeof TIMED_OUT
   try {
-    out = await runCleo(argv)
+    out = await within(runCleo(argv), timeoutMs)
   } catch (error) {
     return { error: `cleo memory decision-store failed: ${why(error)}` }
   }
+  if (out === TIMED_OUT) return { error: `cleo memory decision-store did not answer within ${timeoutMs} ms` }
   const id = out.exit === 0 ? envelope(out.stdout)?.data?.id : undefined
   return text(id) ? { id } : { error: `cleo memory decision-store → exit ${out.exit}: ${cleoRefusal(out.stdout)}` }
 }
 
-const decisionText = (request: DeciderRequest, answer: boolean) => `${request.question} → ${yesNo(answer)}`
+const decisionText = (request: DeciderRequest, answer: boolean) => `[goal ${request.goal.slug} run ${request.goal.runId}] ${request.question} → ${yesNo(answer)}`
 
 export type SystemOneOptions = {
   runCleo: CleoRun
-  /** Deadline for each CLI call (status, ask), ms; also passed as --timeout-ms. Default 10000. */
+  /** Deadline for each CLI call (status, ask, decision-store), ms; also passed to ask as --timeout-ms. Default 10000. */
   timeoutMs?: number
   /** The most one decision may cost, USD: needed free under the monthly cap, and the answer's cost must not exceed it. Default 0.01. */
   maxSpendUsd?: number
-  /** A System One profile (`<provider>/<name>`); default the active one. */
+  /** A System One profile (`<provider>/<name>`) for `decide ask`; default the active one. `decide status` has no --profile flag, so the cap and reachability read are the active profile's. */
   profile?: string
 }
 
@@ -125,7 +136,7 @@ export type SystemOneOptions = {
 export function systemOneDecider(options: SystemOneOptions): Decider {
   const timeoutMs = options.timeoutMs ?? 10_000
   const maxSpendUsd = options.maxSpendUsd ?? 0.01
-  const profile = options.profile ? ["--profile", options.profile] : []
+  const profile = options.profile ? ["--profile", options.profile] : [] // decide ask only: decide status rejects it (E_UNKNOWN_FLAG)
   const undecided = (reason: UndecidedReason, detail: string): DeciderOutcome => ({ decided: false, decider: "system-one", reason, detail })
   const call = async (argv: string[]) => {
     try {
@@ -136,17 +147,22 @@ export function systemOneDecider(options: SystemOneOptions): Decider {
   }
   return {
     async decide(request) {
+      const invalid = invalidRequest(request)
+      if (invalid) return undecided("malformed", invalid)
       // 1. Is System One configured, reachable and under its cap? (`decide status` exits 1 unless reachable.)
-      const status = await call(["decide", "status", ...profile])
+      const status = await call(["decide", "status"])
       if (status === TIMED_OUT) return undecided("timeout", `cleo decide status did not answer within ${timeoutMs} ms`)
       const probe = envelope(status.stdout)?.data
       if (!probe || !text(probe.state)) return undecided("unavailable", `cleo decide status → exit ${status.exit}: ${cleoRefusal(status.stdout)}`)
       if (probe.state === "unconfigured") return undecided("unconfigured", "no System One provider is configured (cleo decide config)")
       if (probe.state !== "reachable") return undecided("unavailable", `the System One provider is ${probe.state}`)
+      // CLEO omits spend when its spend ledger cannot be read, and then every site falls back: fail closed the same way.
       const spend = probe.spend
-      if (spend?.capReached) return undecided("over-budget", `the System One monthly cap is reached (${spend.spentMicros} of ${spend.capMicros} micro-dollars)`)
-      const free = typeof spend?.capMicros === "number" ? spend.capMicros - (spend.spentMicros ?? 0) - (spend.reservedMicros ?? 0) : undefined
-      if (free !== undefined && free < maxSpendUsd * 1e6) return undecided("over-budget", `${free} micro-dollars left under the monthly cap; one decision may cost up to ${maxSpendUsd * 1e6}`)
+      if (probe.spendLedger !== undefined && probe.spendLedger !== "ok") return undecided("over-budget", `the System One spend ledger is ${String(probe.spendLedger)}; spend cannot be bounded (cleo decide budget reset)`)
+      if (typeof spend?.capMicros !== "number" || typeof spend.spentMicros !== "number") return undecided("over-budget", "cleo decide status reported no spend against the cap; spend cannot be bounded")
+      if (spend.capReached) return undecided("over-budget", `the System One monthly cap is reached (${spend.spentMicros} of ${spend.capMicros} micro-dollars)`)
+      const free = spend.capMicros - spend.spentMicros - (spend.reservedMicros ?? 0)
+      if (free < maxSpendUsd * 1e6) return undecided("over-budget", `${free} micro-dollars left under the monthly cap; one decision may cost up to ${maxSpendUsd * 1e6}`)
 
       // 2. One typed question, under the same deadline.
       const asked = await call(["decide", "ask", "--state", request.state, "--question", request.question, "--timeout-ms", String(timeoutMs), ...profile])
@@ -158,16 +174,16 @@ export function systemOneDecider(options: SystemOneOptions): Decider {
       const answer = data.answer
       if (answer?.type !== "noul" || typeof answer.value !== "boolean" || !unit(answer.confidence))
         return undecided("malformed", `not a typed yes/no answer with a confidence in [0, 1]: ${JSON.stringify(answer)}`)
-      if (data.costUsd !== undefined && !(typeof data.costUsd === "number" && data.costUsd >= 0 && data.costUsd <= maxSpendUsd))
-        return undecided("over-budget", `the answer cost ${data.costUsd} USD; one decision may cost up to ${maxSpendUsd}`)
+      if (!(typeof data.costUsd === "number" && data.costUsd >= 0 && data.costUsd <= maxSpendUsd))
+        return undecided("over-budget", data.costUsd === undefined ? "the answer reported no cost, so its spend cannot be bounded" : `the answer cost ${data.costUsd} USD; one decision may cost up to ${maxSpendUsd}`)
       if (answer.confidence < request.threshold)
         return undecided("below-threshold", `System One answered ${yesNo(answer.value)} with confidence ${answer.confidence}, below the threshold ${request.threshold}`)
 
       // 3. Recorded, or not honoured.
       const rationale = `System One (${data.profile ?? "active profile"}${data.model ? `, ${data.model}` : ""}) answered ${yesNo(answer.value)} with confidence ${answer.confidence} (threshold ${request.threshold})${data.requestId ? `; provider request ${data.requestId}` : ""}. Raised by ${request.author}. State: ${request.state}`
-      const recorded = await recordDecision(options.runCleo, { decision: decisionText(request, answer.value), rationale, alternatives: yesNo(!answer.value), decidedBy: "agent", task: request.task })
+      const recorded = await recordDecision(options.runCleo, { decision: decisionText(request, answer.value), rationale, alternatives: yesNo(!answer.value), decidedBy: "agent", task: request.task }, timeoutMs)
       if ("error" in recorded) return undecided("unrecorded", recorded.error)
-      return { decided: true, decider: "system-one", answer: answer.value, confidence: answer.confidence, decisionId: recorded.id, rationale, ...(data.costUsd !== undefined ? { costUsd: data.costUsd } : {}) }
+      return { decided: true, decider: "system-one", answer: answer.value, confidence: answer.confidence, decisionId: recorded.id, rationale, costUsd: data.costUsd }
     },
   }
 }
@@ -195,9 +211,10 @@ export function validateVerdict(raw: unknown, author: string, minVoters: number)
   for (const [i, vote] of votes.entries()) {
     const v = vote as Partial<CouncilVote> | null
     if (!v || !text(v.voter)) return { ok: false, error: `vote ${i + 1} names no voter` }
-    if (v.voter === author) return { ok: false, error: `${v.voter} raised the question and cannot sit on its panel` }
-    if (seen.has(v.voter)) return { ok: false, error: `${v.voter} voted twice` }
-    seen.add(v.voter)
+    const voter = v.voter.trim()
+    if (voter === author.trim()) return { ok: false, error: `${v.voter} raised the question and cannot sit on its panel` }
+    if (seen.has(voter)) return { ok: false, error: `${voter} voted twice` }
+    seen.add(voter)
     if (typeof v.answer !== "boolean") return { ok: false, error: `${v.voter}'s answer is not yes/no` }
     if (!unit(v.confidence)) return { ok: false, error: `${v.voter}'s confidence is not in [0, 1]` }
     if (!text(v.rationale)) return { ok: false, error: `${v.voter} gave no rationale` }
@@ -222,15 +239,20 @@ export type CouncilOptions = {
   minVoters?: number
   /** Deadline for the panel, ms. Default 600000. */
   timeoutMs?: number
+  /** Deadline for recording the decision, ms. Default 10000. */
+  recordTimeoutMs?: number
 }
 
 /** Adapter 2: a non-author council panel whose validated verdict produces the decision. */
 export function councilDecider(options: CouncilOptions): Decider {
   const minVoters = options.minVoters ?? 3
   const timeoutMs = options.timeoutMs ?? 600_000
+  const recordTimeoutMs = options.recordTimeoutMs ?? 10_000
   const undecided = (reason: UndecidedReason, detail: string): DeciderOutcome => ({ decided: false, decider: "council", reason, detail })
   return {
     async decide(request) {
+      const invalid = invalidRequest(request)
+      if (invalid) return undecided("malformed", invalid)
       let raw: unknown
       try {
         raw = await within(options.panel.convene({ question: request.question, state: request.state, threshold: request.threshold, exclude: [request.author], ...(request.task ? { task: request.task } : {}) }), timeoutMs)
@@ -245,7 +267,7 @@ export function councilDecider(options: CouncilOptions): Decider {
       if (support < request.threshold) return undecided("below-threshold", `the council's ${yesNo(answer)} has support ${support.toFixed(2)}, below the threshold ${request.threshold}`)
       const votes = valid.verdict.votes.map((v) => `${v.voter}: ${yesNo(v.answer)} (${v.confidence}) ${v.rationale} [${v.evidence.join("; ")}]`).join(" | ")
       const rationale = `A ${valid.verdict.votes.length}-member council (not ${request.author}) answered ${yesNo(answer)} with support ${support.toFixed(2)} (threshold ${request.threshold}). Votes: ${votes}`
-      const recorded = await recordDecision(options.runCleo, { decision: decisionText(request, answer), rationale, alternatives: yesNo(!answer), decidedBy: "council", task: request.task })
+      const recorded = await recordDecision(options.runCleo, { decision: decisionText(request, answer), rationale, alternatives: yesNo(!answer), decidedBy: "council", task: request.task }, recordTimeoutMs)
       if ("error" in recorded) return undecided("unrecorded", recorded.error)
       return { decided: true, decider: "council", answer, confidence: support, decisionId: recorded.id, rationale }
     },

@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test"
 import type { CleoRun } from "../../src/engine/cleo-bridge"
-import { systemOneDecider, type DeciderRequest } from "../../src/engine/decider"
+import { councilDecider, systemOneDecider, type DeciderRequest } from "../../src/engine/decider"
 
 // T298 AC1 — System One through the cleo CLI (a stub CLI here): a bounded
 // deadline and spend, and only a well-formed typed provider answer at or above
 // the threshold is honoured; an honoured answer is recorded in CLEO (AC3).
 
-const request: DeciderRequest = { question: "Is the failure caused by a superseded tag?", state: "C3 cites v0.13.1; v0.13.2 is tagged", threshold: 0.6, author: "ses_worker", task: "T42" }
+const request: DeciderRequest = { question: "Is the failure caused by a superseded tag?", state: "C3 cites v0.13.1; v0.13.2 is tagged", threshold: 0.6, author: "ses_worker", task: "T42", goal: { slug: "release-proof", runId: "run-7" } }
 
 const lafs = (data: unknown) => JSON.stringify({ success: true, data })
 const REACHABLE = { state: "reachable", profile: "jev/default", spend: { month: "2026-12", spentMicros: 14_000, reservedMicros: 0, capMicros: 1_000_000, capReached: false } }
@@ -37,7 +37,7 @@ test("a provider answer at the threshold is honoured, asked with a bounded deadl
   const store = cli.calls[2]!
   const flag = (name: string) => store[store.indexOf(name) + 1]
   expect([flag("--decided-by"), flag("--confirmation-state"), flag("--linked-task"), flag("--alternatives")]).toEqual(["agent", "accepted", "T42", "no"])
-  expect(flag("--decision")).toBe(`${request.question} → yes`)
+  expect(flag("--decision")).toBe(`[goal release-proof run run-7] ${request.question} → yes`)
 })
 
 test("below the threshold the answer is not honoured and nothing is recorded", async () => {
@@ -101,4 +101,58 @@ test("the deadline is bounded: a CLI that never answers times out", async () => 
 test("an answer CLEO refuses to record is not honoured", async () => {
   const cli = stubCli({ status: ok(REACHABLE), ask: ok(ANSWER), store: { stdout: JSON.stringify({ success: false, error: { message: "E_DECISION_STORE: locked" } }), exit: 1 } })
   expect(await systemOneDecider({ runCleo: cli.run }).decide(request)).toMatchObject({ decided: false, reason: "unrecorded", detail: expect.stringContaining("E_DECISION_STORE") })
+})
+
+// Round 2 (review of #118).
+
+test("a reachable status without spend, or with an unreadable spend ledger, fails closed and never asks; an answer without a cost is refused", async () => {
+  const { spend: _spend, ...noSpend } = REACHABLE
+  for (const status of [noSpend, { ...noSpend, spendLedger: "corrupt" }, { ...REACHABLE, spendLedger: "unavailable" }]) {
+    const cli = stubCli({ status: ok(status), ask: ok(ANSWER) })
+    expect(await systemOneDecider({ runCleo: cli.run }).decide(request)).toMatchObject({ decided: false, reason: "over-budget" })
+    expect(cli.verbs()).toEqual(["decide status"])
+  }
+  const { costUsd: _cost, ...uncosted } = ANSWER
+  const cli = stubCli({ status: ok({ ...REACHABLE, spendLedger: "ok" }), ask: ok(uncosted) })
+  expect(await systemOneDecider({ runCleo: cli.run }).decide(request)).toMatchObject({ decided: false, reason: "over-budget", detail: expect.stringContaining("no cost") })
+  expect(cli.verbs()).not.toContain("memory decision-store")
+})
+
+test("a hung decision-store is bounded by the same deadline in both adapters", async () => {
+  const cli = stubCli({ status: ok(REACHABLE), ask: ok(ANSWER), store: "hang" })
+  const started = Date.now()
+  expect(await systemOneDecider({ runCleo: cli.run, timeoutMs: 50 }).decide(request)).toMatchObject({ decided: false, reason: "unrecorded", detail: expect.stringContaining("50 ms") })
+  const votes = ["contrarian", "outsider", "executor"].map((voter) => ({ voter, answer: true, confidence: 0.9, rationale: "r", evidence: ["e"] }))
+  const council = councilDecider({ panel: { convene: async () => ({ votes }) }, runCleo: stubCli({ store: "hang" }).run, recordTimeoutMs: 50 })
+  expect(await council.decide(request)).toMatchObject({ decided: false, reason: "unrecorded", detail: expect.stringContaining("50 ms") })
+  expect(Date.now() - started).toBeLessThan(2000)
+})
+
+test("a configured profile goes to decide ask only (decide status rejects --profile)", async () => {
+  const cli = stubCli({ status: ok(REACHABLE), ask: ok(ANSWER) })
+  expect(await systemOneDecider({ runCleo: cli.run, profile: "jev/work" }).decide(request)).toMatchObject({ decided: true })
+  expect(cli.calls[0]).toEqual(["decide", "status"])
+  const ask = cli.calls[1]!
+  expect(ask[ask.indexOf("--profile") + 1]).toBe("jev/work")
+})
+
+test("an invalid threshold (NaN, below 0, above 1) or a request with no goal decides nothing and never calls the CLI", async () => {
+  const votes = ["contrarian", "outsider", "executor"].map((voter) => ({ voter, answer: true, confidence: 1, rationale: "r", evidence: ["e"] }))
+  for (const bad of [{ threshold: Number.NaN }, { threshold: -0.1 }, { threshold: 1.5 }, { goal: { slug: "", runId: "run-7" } }]) {
+    const cli = stubCli({ status: ok(REACHABLE), ask: ok({ ...ANSWER, answer: { ...ANSWER.answer, confidence: 1 } }) })
+    expect(await systemOneDecider({ runCleo: cli.run }).decide({ ...request, ...bad })).toMatchObject({ decided: false, reason: "malformed" })
+    let convened = 0
+    const council = councilDecider({ panel: { convene: async () => { convened++; return { votes } } }, runCleo: cli.run })
+    expect(await council.decide({ ...request, ...bad })).toMatchObject({ decided: false, reason: "malformed" })
+    expect([cli.calls.length, convened]).toEqual([0, 0])
+  }
+})
+
+test("voter ids are trimmed: a padded author or a padded duplicate is still refused", async () => {
+  const v = (voter: string) => ({ voter, answer: true, confidence: 0.9, rationale: "r", evidence: ["e"] })
+  for (const votes of [[v(" ses_worker "), v("outsider"), v("executor")], [v("outsider"), v("outsider "), v("executor")]]) {
+    const cli = stubCli({})
+    expect(await councilDecider({ panel: { convene: async () => ({ votes }) }, runCleo: cli.run }).decide(request)).toMatchObject({ decided: false, reason: "invalid-verdict" })
+    expect(cli.calls).toEqual([])
+  }
 })
