@@ -67,11 +67,16 @@ test("axiom shape: disk == unaccepted nextLock, dead author, no journal — owne
     expect(question).toContain(proposal.id)
     expect(question).toMatch(/no commit|not accepted/i)
 
-    const adopted = await until(async () => { const r = await run(host); return r.lock === sha(DISK) ? r : undefined }, 15000)
-    expect(adopted.runId).toBe(initial.runId)
-    expect(adopted.status).toBe("paused")
+    // T334: wait on the adoption's own ledger line, not on run.json. The run
+    // is written first and the line is announced after that write, so a read
+    // that sees the new lock can still land before the line.
+    await until(async () => (await ledger(host)).some((e) => e.type === "divergence-adopted"), 15000)
     const events = await ledger(host)
     expect(events.some((e) => e.type === "divergence-adopted" && e.by === "owner" && e.newLock === sha(DISK) && e.oldLock === initial.lock)).toBe(true)
+    const adopted = await run(host)
+    expect(adopted.lock).toBe(sha(DISK))
+    expect(adopted.runId).toBe(initial.runId)
+    expect(adopted.status).toBe("paused")
     expect(events.filter((e) => e.type === "amended")).toHaveLength(1)
     expect(events.filter((e) => e.type === "resumed")).toHaveLength(0)
     // The old proposal was superseded, never replayed as acceptance.
@@ -96,7 +101,9 @@ test("restore locked version puts the locked bytes back and preserves the diverg
     await Bun.write(join(host.project, ".opencode/goals/demo/goal.yaml"), DISK)
     await host.client.session.prompt({ sessionID: rescuer, text: "RECOVER" } as never)
     await answer(host, rescuer, "Restore locked version")
-    await until(async () => sha(await host.readProject(".opencode/goals/demo/goal.yaml")) === initial.lock, 15000)
+    // T334: the restore writes goal.yaml before its ledger line; wait on the line.
+    await until(async () => (await ledger(host)).some((e) => e.type === "divergence-restored"), 15000)
+    expect(sha(await host.readProject(".opencode/goals/demo/goal.yaml"))).toBe(initial.lock)
     expect((await run(host)).lock).toBe(initial.lock)
     const events = await ledger(host)
     expect(events.some((e) => e.type === "divergence-restored" && e.by === "owner" && e.discardedLock === sha(DISK))).toBe(true)
