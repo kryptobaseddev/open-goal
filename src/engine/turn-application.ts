@@ -268,6 +268,8 @@ export async function onInterrupted(host: LoopHost, state: RunState, reason: str
         : reason === "inactivity"
           ? "interrupted: host evicted the idle project"
           : `interrupted: ${reason}`
+  // T313: the withdrawal is spent on the one interrupt it caused.
+  f.withdrawn = undefined
   clearTimeout(host.timers.get(state.sessionID))
   setStatus(state, "paused", why)
   host.notice(state.sessionID, M.pausedStalled(why))

@@ -1791,6 +1791,8 @@ export class GoalApp {
     if (type === "session.execution.started") {
       const facts = this.factsOf(sid)
       facts.busy = true
+      // T313: a withdrawal names only the interrupt of the turn it closed, never a later turn's.
+      facts.withdrawn = undefined
       // T198: a turn belongs to the run only if the run was active when the
       // turn started; an owner chat or read in a paused session is not the run's.
       const run = this.runs.get(sid)
@@ -3423,6 +3425,8 @@ export class GoalApp {
           && p.target.runId === state.runId && p.target.sessionID === state.sessionID && p.target.status === state.status
           && p.message.choices.some((c) => c.act === action))
         if (existing) {
+          // T313: the owner's click (the RPC) adopts a confirmation the session raised, so it is no longer the session's to withdraw.
+          if (!forceReview && existing.extra.raisedBy !== "owner") this.decisions.markOwnerRaised(existing.id)
           this.publishDecision(existing)
           if (existing.status === "pending") void this.askDecisionForm(sessionID, selected.slug, existing.kind, existing.id, existing.message)
           return { ok: true, pending: true, decisionId: existing.id, message: "The exact native decision is already pending in the Composer; no second review or operation was created." }

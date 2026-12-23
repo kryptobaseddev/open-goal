@@ -48,6 +48,7 @@ function withdrawWorker() {
       asked.add(presentation)
       return { toolCalls: [{ name: "question", args: JSON.parse(payload.slice("GOAL_DECISION_JSON:".length)) }] }
     }
+    if (turn.trigger.includes("resumed") && turn.results === 0) return { delayMs: 4000, text: "slow work after resume" }
     if (turn.trigger.startsWith("ABORT_NOW") && turn.results === 0) return { toolCalls: [{ name: "goal_manage", args: { action: "abort", target: io.target } }] }
     if (turn.trigger.startsWith("WITHDRAW_NOW") && turn.results === 0) return { toolCalls: [{ name: "goal_review", args: { decisionId: io.decision, withdraw: true } }] }
     if (turn.trigger.startsWith("STATUS_NOW") && turn.results === 0) return { toolCalls: [{ name: "goal_status", args: {} }] }
@@ -136,6 +137,16 @@ test("the raiser, or a lead above it, withdraws a pending confirmation: journale
     }, 20000)
     expect(rows).toContain(`Owner decision ${own}`)
     expect(rows).toContain(`withdrawn by session ${raiser} before it was answered`)
+
+    // (a) The withdrawal is spent on the interrupt it caused: after a resume, an owner Esc is the owner's.
+    const target = io.target as any
+    const live = await run(host, "child")
+    expect((await rpc.manage({ sessionID: lead, action: "resume", target: { ...target, lock: live.lock } })).ok).toBe(true)
+    await until(() => (host.fixture.requests as any[]).some((r) => JSON.stringify(r.messages ?? []).includes("slow work after resume") || r.tools?.length && JSON.stringify(r.messages ?? []).includes("resumed")), 20000)
+    await Bun.sleep(500)
+    await host.client.session.interrupt({ sessionID: raiser } as any)
+    const esc = await until(async () => { const r = await run(host, "child"); return r.status === "paused" && r.reason !== paused.reason ? r : undefined }, 20000)
+    expect(esc.reason).toMatch(/interrupted by you/)
   } finally { await host.stop() }
 }, 180000)
 
@@ -166,6 +177,19 @@ test("an engine-raised needs_review decision and a confirmation the owner starte
     io.decision = String(review.decisionId)
     await prompt(host, reviewer, "WITHDRAW_NOW")
     await until(() => toolResults(host).find((t) => t.includes(`${io.decision} is a needs_review decision the engine raised`)), 20000)
+    expect((await ledger(host, "human")).some((e) => e.type === "decision-withdrawn")).toBe(false)
+
+    // (b) The owner's click on an abort the worker already raised adopts that record: the worker can no longer withdraw it.
+    const human = await run(host, "human")
+    io.target = { key: `live:human:${human.runId}`, lock: human.lock, runId: human.runId, sessionID: reviewer }
+    io.ask = false
+    await prompt(host, reviewer, "ABORT_NOW")
+    const raised = await until(async () => (await ledger(host, "human")).find((e) => e.type === "decision" && e.kind === "owner-operation"), 20000)
+    const clicked = await rpc.manage({ sessionID: reviewer, action: "abort", target: io.target })
+    expect(clicked).toMatchObject({ ok: true, pending: true, decisionId: raised.decisionId })
+    io.decision = String(raised.decisionId)
+    await prompt(host, reviewer, "WITHDRAW_NOW")
+    await until(() => toolResults(host).find((t) => t.includes(`${io.decision} is a confirmation the owner started`)), 20000)
     expect((await ledger(host, "human")).some((e) => e.type === "decision-withdrawn")).toBe(false)
 
     // Owner-started: the TUI manager's abort is stored under the viewed (worker) session, but it is the owner's.
