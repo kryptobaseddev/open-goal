@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
@@ -8,6 +8,7 @@ import { amendmentDiff } from "../../src/engine/amendment"
 import { AmendmentFlow, type AmendmentHost } from "../../src/engine/amendment-flow"
 import { AmendmentStore, recoveryChoices, type AmendmentRequest } from "../../src/engine/amendments"
 import { DecisionStore } from "../../src/engine/decisions"
+import { ownedElsewhere } from "../../src/engine/owner-reviews"
 import { LaunchStore } from "../../src/engine/launches"
 import { divergenceRefusal, type ContractCache } from "../../src/engine/locked-contract"
 import { initialRun, type RunState } from "../../src/engine/state"
@@ -205,6 +206,310 @@ describe("resolveRecovery", () => {
     ])
     expect(f.notices).toEqual([{ sessionID: "ses_b", message: M.divergenceRestored("demo") }])
     expect(state.lock).toBe(f.parsed.lock)
+  })
+
+  test("T309: Adopt cancels a superseded proposal before run.json shows the adopted lock", async () => {
+    const f = fixture()
+    const state = f.goal()
+    const { request, next } = f.divergence(state)
+    const other = f.reviews.create({ ...request, sessionID: "ses_c", recovery: undefined, question: "Amend?" } as Omit<AmendmentRequest, "id" | "status">, { keepOthers: true })
+    const seen: string[] = []
+    const writeRun = f.store.writeRun.bind(f.store)
+    f.store.writeRun = ((run: RunState, options?: any) => {
+      // What a reader of .owner-amendments.json sees at the moment the new lock is written.
+      if (run.lock === next.lock) seen.push(new AmendmentStore(join(f.root, ".owner-amendments.json")).get(other.id)!.status)
+      return writeRun(run, options)
+    }) as typeof f.store.writeRun
+    await f.flow.resolveRecovery(request, { action: "Adopt disk version" })
+    expect(f.store.readRun("demo")?.lock).toBe(next.lock)
+    expect(seen.length).toBeGreaterThan(0)
+    expect(seen.every((status) => status === "cancelled")).toBe(true)
+    expect(f.reviews.get(other.id)).toMatchObject({ status: "cancelled", result: `Generation accepted by ${request.id}; this unanswered proposal was superseded, not replayed.` })
+  })
+
+  test("T309: an Adopt that fails before writing (locked snapshot missing) leaves the superseded proposal pending", async () => {
+    const f = fixture()
+    const state = f.goal()
+    const { request } = f.divergence(state)
+    const other = f.reviews.create({ ...request, sessionID: "ses_c", recovery: undefined, question: "Amend?" } as Omit<AmendmentRequest, "id" | "status">, { keepOthers: true })
+    // The live host holds the locked contract in its cache; only the snapshot file is gone.
+    f.loaded.set("demo", { contract: f.parsed.contract!, lock: f.parsed.lock, text: YAML })
+    rmSync(join(f.store.dir("demo"), "evidence", "run_1"), { recursive: true, force: true })
+    await f.flow.resolveRecovery(request, { action: "Adopt disk version" })
+    expect(f.store.readRun("demo")?.lock).toBe(f.parsed.lock)
+    expect(f.ledger().map((e) => e.type)).toEqual(["amendment-commit-interrupted"])
+    expect(f.reviews.get(other.id)?.status).toBe("pending")
+    expect(() => f.flow.recoverAmendmentCommits()).toThrow()
+    expect(f.reviews.get(other.id)?.status).toBe("pending")
+  })
+
+  test("T309: an Adopt whose run.json write is refused by a newer revision restores the superseded proposal", async () => {
+    const f = fixture()
+    const state = f.goal()
+    const { request, next } = f.divergence(state)
+    const other = f.reviews.create({ ...request, sessionID: "ses_c", recovery: undefined, question: "Amend?" } as Omit<AmendmentRequest, "id" | "status">, { keepOthers: true })
+    const writeRun = f.store.writeRun.bind(f.store)
+    f.store.writeRun = ((run: RunState, options?: any) => {
+      // A concurrent writer lands a newer generation of the old lock first.
+      if (run.lock === next.lock) { const disk = f.store.readRun("demo")!; writeRun({ ...disk, revision: (disk.revision ?? 0) + 5 }) }
+      return writeRun(run, options)
+    }) as typeof f.store.writeRun
+    await f.flow.resolveRecovery(request, { action: "Adopt disk version" })
+    expect(f.store.readRun("demo")?.lock).toBe(f.parsed.lock)
+    expect(f.reviews.get(other.id)).toMatchObject({ status: "pending" })
+    expect(f.reviews.get(other.id)?.result).toBeUndefined()
+    const restored = f.ledger().find((e) => e.type === "amendment-review-restored") as any
+    expect(restored).toMatchObject({ decisionId: other.id, acceptedDecisionId: request.id, status: "pending" })
+    expect(restored.reason).toContain("newer generation")
+    // goal.yaml is edited before reload: recovery cannot redo the generation.
+    writeFileSync(f.store.contractPath("demo"), YAML.replace("title: demo goal", "title: edited again"))
+    expect(() => f.flow.recoverAmendmentCommits()).toThrow()
+    expect(f.reviews.get(other.id)?.status).toBe("pending")
+  })
+
+  test("T309: a cancel hook that throws at the second proposal restores the first", async () => {
+    const f = fixture()
+    const state = f.goal()
+    const { request } = f.divergence(state)
+    const others = ["ses_c", "ses_d"].map((sessionID) => f.reviews.create({ ...request, sessionID, recovery: undefined, question: "Amend?" } as Omit<AmendmentRequest, "id" | "status">, { keepOthers: true }))
+    const ledger = f.store.ledger.bind(f.store)
+    let superseded = 0
+    f.store.ledger = ((slug: string, event: any, options?: any) => {
+      if (event.type === "amendment-review-superseded" && ++superseded === 2) throw new Error("simulated ledger append failure")
+      return ledger(slug, event, options)
+    }) as typeof f.store.ledger
+    await f.flow.resolveRecovery(request, { action: "Adopt disk version" })
+    expect(f.store.readRun("demo")?.lock).toBe(f.parsed.lock)
+    for (const other of others) {
+      expect(f.reviews.get(other.id)?.status).toBe("pending")
+      expect(f.reviews.get(other.id)?.cancelledFor).toBeUndefined()
+    }
+    expect(f.ledger().filter((e) => e.type === "amendment-review-restored").map((e: any) => e.decisionId).sort()).toEqual(others.map((o) => o.id).sort())
+  })
+
+  /** Adopt, then "crash" between the cancel and the run.json write: no in-process restore runs. */
+  async function crashBetweenCancelAndRunWrite(f: ReturnType<typeof fixture>) {
+    const state = f.goal()
+    const { request, next } = f.divergence(state)
+    const other = f.reviews.create({ ...request, sessionID: "ses_c", recovery: undefined, question: "Amend?" } as Omit<AmendmentRequest, "id" | "status">, { keepOthers: true })
+    const writeRun = f.store.writeRun
+    const flow = f.flow as any
+    f.store.writeRun = ((run: RunState, options?: any) => {
+      if (run.lock === next.lock) throw new Error("simulated crash before run.json")
+      return writeRun.call(f.store, run, options)
+    }) as typeof f.store.writeRun
+    flow.restoreSuperseded = () => {}
+    await f.flow.resolveRecovery(request, { action: "Adopt disk version" })
+    expect(f.reviews.get(other.id)).toMatchObject({ status: "cancelled", cancelledFor: { lock: next.lock, by: request.id, status: "pending" } })
+    expect(f.store.readRun("demo")?.lock).toBe(f.parsed.lock)
+    // Reload: the dead process's in-memory hooks are gone.
+    f.store.writeRun = writeRun
+    delete flow.restoreSuperseded
+    return { request, next, other }
+  }
+
+  test("T309: a crash between the cancel and run.json, then a goal.yaml edit, restores the proposal on reload", async () => {
+    const f = fixture()
+    const { request, other } = await crashBetweenCancelAndRunWrite(f)
+    writeFileSync(f.store.contractPath("demo"), YAML.replace("title: demo goal", "title: edited again"))
+    expect(() => f.flow.recoverAmendmentCommits()).toThrow()
+    expect(f.reviews.get(other.id)?.status).toBe("pending")
+    expect(f.reviews.get(other.id)?.result).toBeUndefined()
+    expect(f.reviews.get(other.id)?.cancelledFor).toBeUndefined()
+    expect(f.ledger().find((e) => e.type === "amendment-review-restored")).toMatchObject({ decisionId: other.id, acceptedDecisionId: request.id, status: "pending" })
+    expect(f.store.readRun("demo")?.lock).toBe(f.parsed.lock)
+  })
+
+  test("T309: a crash between the cancel and run.json, then a normal reload, adopts the lock and keeps the proposal cancelled", async () => {
+    const f = fixture()
+    const { request, next, other } = await crashBetweenCancelAndRunWrite(f)
+    f.flow.recoverAmendmentCommits()
+    expect(f.store.readRun("demo")?.lock).toBe(next.lock)
+    expect(f.reviews.get(request.id)?.status).toBe("succeeded")
+    expect(f.reviews.get(other.id)).toMatchObject({ status: "cancelled", result: `Generation accepted by ${request.id}; this unanswered proposal was superseded, not replayed.` })
+  })
+
+  /** A dead owner's crash receipt: the accepted review is executing under a pid that has exited. */
+  async function deadOwnerCrash(f: ReturnType<typeof fixture>) {
+    const crashed = await crashBetweenCancelAndRunWrite(f)
+    const dead = Bun.spawnSync(["true"]).pid
+    const file = join(f.root, ".owner-amendments.json")
+    const data = JSON.parse(readFileSync(file, "utf8"))
+    data.requests[crashed.request.id].issuerPID = dead
+    writeFileSync(file, JSON.stringify(data, null, 2))
+    return crashed
+  }
+  /** Run startup recovery in a real second process against the same root. */
+  const peer = (root: string) => {
+    const out = Bun.spawnSync(["bun", join(import.meta.dir, "../fixtures/amendment-recovery-peer/recover.ts"), root], { stdout: "pipe", stderr: "pipe" })
+    if (out.exitCode !== 0) throw new Error(out.stderr.toString())
+    return JSON.parse(out.stdout.toString().trim().split("\n").pop()!) as { pid: number; error?: string; reviews: Array<{ id: string; status: string; issuerPID: number }>; lock?: string }
+  }
+
+  test("T309: a peer that starts while this process recovers a dead owner's commit sees a live owner and restores nothing", async () => {
+    const f = fixture()
+    const { request, next, other } = await deadOwnerCrash(f)
+    const writeRun = f.store.writeRun
+    let seen: ReturnType<typeof peer> | undefined
+    f.store.writeRun = ((run: RunState, options?: any) => {
+      const outcome = writeRun.call(f.store, run, options)
+      // The new lock is on disk; this process has not marked the acceptance succeeded yet.
+      if (run.lock === next.lock && !seen) seen = peer(f.root)
+      return outcome
+    }) as typeof f.store.writeRun
+    f.flow.recoverAmendmentCommits()
+    expect(seen?.lock).toBe(next.lock)
+    expect(seen?.reviews.find((p) => p.id === request.id)).toMatchObject({ status: "executing", issuerPID: process.pid })
+    expect(seen?.reviews.find((p) => p.id === other.id)?.status).toBe("cancelled")
+    expect(f.store.readRun("demo")?.lock).toBe(next.lock)
+    expect(f.reviews.get(request.id)?.status).toBe("succeeded")
+    expect(f.reviews.get(other.id)?.status).toBe("cancelled")
+  })
+
+  test("T309: a peer that runs recovery just before this process writes run.json cannot make it restore an adopted generation", async () => {
+    const f = fixture()
+    const { request, next, other } = await deadOwnerCrash(f)
+    const writeRun = f.store.writeRun
+    let seen: ReturnType<typeof peer> | undefined
+    f.store.writeRun = ((run: RunState, options?: any) => {
+      if (run.lock === next.lock && !seen) seen = peer(f.root)
+      return writeRun.call(f.store, run, options)
+    }) as typeof f.store.writeRun
+    try { f.flow.recoverAmendmentCommits() } catch { /* judged by the stores below */ }
+    expect(seen?.error).toBeUndefined()
+    expect(f.store.readRun("demo")?.lock).toBe(next.lock)
+    expect(f.reviews.get(request.id)?.status).toBe("succeeded")
+    expect(f.reviews.get(other.id)?.status).toBe("cancelled")
+    expect(f.ledger().filter((e: any) => e.type === "amendment-review-restored" && e.reason.includes("not adopted"))).toEqual([])
+  })
+
+  test("T309: adoptFailed never restores once run.json already holds the accepted lock", async () => {
+    const f = fixture()
+    const state = f.goal()
+    const { request, next } = f.divergence(state)
+    const other = f.reviews.create({ ...request, sessionID: "ses_c", recovery: undefined, question: "Amend?" } as Omit<AmendmentRequest, "id" | "status">, { keepOthers: true })
+    const writeRun = f.store.writeRun.bind(f.store)
+    f.store.writeRun = ((run: RunState, options?: any) => {
+      // A peer adopted the same generation first, at a newer revision: this write is refused.
+      if (run.lock === next.lock) writeRun({ ...run, revision: (run.revision ?? 0) + 5 })
+      return writeRun(run, options)
+    }) as typeof f.store.writeRun
+    await f.flow.resolveRecovery(request, { action: "Adopt disk version" })
+    expect(f.store.readRun("demo")?.lock).toBe(next.lock)
+    expect(f.reviews.get(other.id)?.status).toBe("cancelled")
+    expect(f.ledger().filter((e) => e.type === "amendment-review-restored")).toEqual([])
+  })
+
+  /** A healthy project: a normal adoption left the superseded proposal cancelled, with its stamp. */
+  async function healthyAdoption(f: ReturnType<typeof fixture>) {
+    const state = f.goal()
+    const { request, next } = f.divergence(state)
+    const other = f.reviews.create({ ...request, sessionID: "ses_c", recovery: undefined, question: "Amend?" } as Omit<AmendmentRequest, "id" | "status">, { keepOthers: true })
+    await f.flow.resolveRecovery(request, { action: "Adopt disk version" })
+    expect(f.reviews.get(request.id)?.status).toBe("succeeded")
+    expect(f.reviews.get(other.id)).toMatchObject({ status: "cancelled", cancelledFor: { lock: next.lock, by: request.id } })
+    return { request, next, other }
+  }
+  /** Another live process holds the review store lock for `ms`. */
+  async function holdStoreLock(root: string, ms: number) {
+    const lock = join(root, ".owner-amendments.json.lock")
+    const holder = Bun.spawn(["bun", "-e", `require("node:fs").writeFileSync(${JSON.stringify(lock)}, String(process.pid)); setTimeout(() => { require("node:fs").unlinkSync(${JSON.stringify(lock)}); process.exit(0) }, ${ms})`])
+    for (let i = 0; i < 200 && !existsSync(lock); i++) await Bun.sleep(10)
+    expect(existsSync(lock)).toBe(true)
+    return holder
+  }
+
+  test("T309: a healthy project starts while another process holds the review store lock", async () => {
+    const f = fixture()
+    const { other } = await healthyAdoption(f)
+    const holder = await holdStoreLock(f.root, 5000)
+    try {
+      const before = readFileSync(join(f.root, ".owner-amendments.json"), "utf8")
+      expect(() => f.flow.recoverAmendmentCommits()).not.toThrow()
+      expect(readFileSync(join(f.root, ".owner-amendments.json"), "utf8")).toBe(before)
+      expect(f.reviews.get(other.id)?.status).toBe("cancelled")
+    } finally { holder.kill(); await holder.exited }
+  })
+
+  test("T309: a restore that needs the review store lock waits for a briefly held lock", async () => {
+    const f = fixture()
+    const { other } = await crashBetweenCancelAndRunWrite(f)
+    writeFileSync(f.store.contractPath("demo"), YAML.replace("title: demo goal", "title: edited again"))
+    const holder = await holdStoreLock(f.root, 400)
+    let error: unknown
+    try { f.flow.recoverAmendmentCommits() } catch (e) { error = e }
+    await holder.exited
+    // The recovered commit itself is refused (goal.yaml was edited), never the lock.
+    expect(String(error)).toContain("changed outside the reviewed generation")
+    expect(f.reviews.get(other.id)?.status).toBe("pending")
+  })
+
+  test("T309: 25 simultaneous two-process starts of a healthy project all recover", async () => {
+    const f = fixture()
+    await healthyAdoption(f)
+    const script = join(import.meta.dir, "../fixtures/amendment-recovery-peer/recover.ts")
+    const start = async () => {
+      const child = Bun.spawn(["bun", script, f.root], { stdout: "pipe", stderr: "pipe" })
+      const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+      if (code !== 0) return { error: err }
+      return JSON.parse(out.trim().split("\n").pop()!) as { error?: string }
+    }
+    const failures: string[] = []
+    for (let round = 0; round < 25; round++)
+      for (const r of await Promise.all([start(), start()])) if (r.error) failures.push(`round ${round}: ${r.error}`)
+    expect(failures).toEqual([])
+  }, 120000)
+
+  test("T309: a receipt whose pid was reused by a newer process is recovered, not taken as owned", async () => {
+    const f = fixture()
+    const { request, next } = await crashBetweenCancelAndRunWrite(f)
+    const reused = Bun.spawn(["sleep", "30"])
+    try {
+      const file = join(f.root, ".owner-amendments.json")
+      const data = JSON.parse(readFileSync(file, "utf8"))
+      // The issuer started ten minutes ago; the live process with that pid started just now.
+      Object.assign(data.requests[request.id], { issuerPID: reused.pid, issuerStartedAt: Date.now() - 600_000 })
+      writeFileSync(file, JSON.stringify(data, null, 2))
+      f.flow.recoverAmendmentCommits()
+      expect(f.store.readRun("demo")?.lock).toBe(next.lock)
+      expect(f.reviews.get(request.id)).toMatchObject({ status: "succeeded", issuerPID: process.pid })
+    } finally { reused.kill(); await reused.exited }
+  })
+
+  test("T309: a review issued before a restart and accepted by this process is not taken for a reused pid by a peer starting mid-commit", async () => {
+    const f = fixture()
+    const state = f.goal()
+    const { request, next } = f.divergence(state)
+    const other = f.reviews.create({ ...request, sessionID: "ses_c", recovery: undefined, question: "Amend?" } as Omit<AmendmentRequest, "id" | "status">, { keepOthers: true })
+    // Issued by the server that ran before the restart: a dead pid with its own, older start time.
+    const file = join(f.root, ".owner-amendments.json")
+    const data = JSON.parse(readFileSync(file, "utf8"))
+    Object.assign(data.requests[request.id], { issuerPID: Bun.spawnSync(["true"]).pid, issuerStartedAt: Date.now() - 600_000 })
+    writeFileSync(file, JSON.stringify(data, null, 2))
+    const writeRun = f.store.writeRun
+    let seen: ReturnType<typeof peer> | undefined
+    f.store.writeRun = ((run: RunState, options?: any) => {
+      // This process has reserved and cancelled; a peer starts before run.json is written.
+      if (run.lock === next.lock && !seen) seen = peer(f.root)
+      return writeRun.call(f.store, run, options)
+    }) as typeof f.store.writeRun
+    await f.flow.resolveRecovery(f.reviews.get(request.id)!, { action: "Adopt disk version" })
+    expect(seen?.error).toBeUndefined()
+    expect(seen?.reviews.find((p) => p.id === request.id)).toMatchObject({ status: "executing", issuerPID: process.pid })
+    expect(seen?.reviews.find((p) => p.id === other.id)?.status).toBe("cancelled")
+    expect(f.store.readRun("demo")?.lock).toBe(next.lock)
+    expect(f.reviews.get(request.id)).toMatchObject({ status: "succeeded", issuerPID: process.pid })
+    expect(f.reviews.get(other.id)?.status).toBe("cancelled")
+    expect(f.ledger().filter((e) => e.type === "amendment-review-restored")).toEqual([])
+  })
+
+  test("T309: a receipt with no issuerStartedAt is judged by its pid alone", () => {
+    const live = Bun.spawn(["sleep", "30"])
+    try {
+      expect(ownedElsewhere({ issuerPID: live.pid })).toBe(true)
+      expect(ownedElsewhere({ issuerPID: live.pid, issuerStartedAt: Date.now() - 600_000 })).toBe(false)
+      expect(ownedElsewhere({ issuerPID: Bun.spawnSync(["true"]).pid })).toBe(false)
+    } finally { live.kill() }
   })
 
   test("a changed binding fails the review and applies nothing", async () => {
