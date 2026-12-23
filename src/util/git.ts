@@ -208,8 +208,8 @@ export async function fingerprint(cwd: string): Promise<string | undefined> {
 // during or after them is never hidden. Any doubt runs git: a probe path it cannot read, an environment that moves the repository
 // (GIT_DIR and the like), a gitlink, a reftable or symbolic ref, a bare worktree, a listing it cannot read or more than
 // `PROBE_MAX_PATHS` paths. Limit: a probe is reused for at most `PROBE_MAX_AGE_MS` and `PROBE_MAX_HITS` calls, then git runs again;
-// inside that bound a change the probe does not stat is not seen: a system gitconfig, a core.excludesFile or include.path outside the
-// default paths, and a filesystem whose clock is not this machine's.
+// inside that bound a change the probe does not stat is not seen: a system gitconfig or /etc/gitattributes, a core.excludesFile,
+// core.attributesFile or include.path outside the default paths, and a filesystem whose clock is not this machine's.
 const PROBE_MAX_PATHS = 4000
 const PROBE_MAX_AGE_MS = 30_000
 const PROBE_MAX_HITS = 20

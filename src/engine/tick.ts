@@ -33,7 +33,7 @@ export type TickStore = {
   slugs: () => string[]
   readRun: (slug: string) => RunState | undefined
   /** T172: a refusal (newer on-disk generation) is reported, never swallowed. */
-  writeRun: (state: RunState) => RunWriteOutcome | void
+  writeRun: (state: RunState, options?: { skipUnchanged?: boolean }) => RunWriteOutcome | void
   readContract: (slug: string) => { contract?: Contract; text: string } | undefined
   ledger: (slug: string, event: Record<string, unknown> & { type: string }) => void
   evidence: (slug: string, runId: string, name: string, data: unknown) => string
@@ -214,7 +214,8 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   }
   // Never overwrite an unobserved run row; a refusal is a stated stop, logged here as well, and transition events are appended after the write.
   const write = (state: RunState, announce: LedgerInput[] = []): boolean => {
-    const outcome = deps.store.writeRun(state)
+    // T339: a run already on disk exactly as this tick last wrote it is not written again.
+    const outcome = deps.store.writeRun(state, { skipUnchanged: true })
     const written = !outcome || outcome.written
     announceAfterWrite((event) => deps.store.ledger(state.slug, event), written, announce)
     if (written) return true

@@ -11,6 +11,7 @@ import { type Lineage, withLineage } from "./lineage-store"
 import type { AmendmentRequest } from "./amendments"
 import { resolveStoreRoots, type StoreRoots } from "./store-root"
 import { writeAtomic } from "../util/atomic"
+import { ADR_DECISIONS_PATH } from "../contract/adr-guard"
 
 export type LedgerEvent = { t: number; type: string; [key: string]: unknown }
 
@@ -73,6 +74,22 @@ function parseRunText(text: string): RunState | undefined {
   }
 }
 
+/** T339: the last parse of each goal.yaml in this process, reused only for the very same text, ADR decisions file, provider and options;
+ *  a hit hands out a copy and replays the parse's YAML warnings, so a caller sees exactly what a fresh parse gives. */
+const contractParses = new Map<string, { text: string; adr: string | undefined; result: ParseResult; warnings: string[] }>()
+
+/** The duplicated keys last found in each run.json text in this process, reused only for the very same text. */
+const runScans = new Map<string, { text: string; duplicates: string[] }>()
+
+/** A file's text, or undefined when it cannot be read. */
+function readText(path: string): string | undefined {
+  try {
+    return readFileSync(path, "utf8")
+  } catch {
+    return undefined
+  }
+}
+
 export class Store {
   readonly goalsDir: string
   readonly archiveDir: string
@@ -81,6 +98,8 @@ export class Store {
   private readonly writerStartedAt = Date.now() - Math.round(process.uptime() * 1000)
   /** One durable receipt per (writer, disk) generation pair per process, so a refused burst cannot flood the ledger. */
   private readonly refused = new Set<string>()
+  /** T339: the bytes this Store last wrote to each run.json and the state they hold, for writeRun's skipUnchanged. */
+  private readonly lastRunWrite = new Map<string, { bytes: string; state: string }>()
   private readonly logLine: (line: string) => void
   /** T307: how readContract parses: the ADR projection root and where YAML warnings go; absent means the working directory and process.emitWarning, as always. */
   private readonly contractOptions: Pick<ParseOptions, "projectRoot" | "onWarning">
@@ -148,7 +167,18 @@ export class Store {
     const path = options.archived ? join(this.archivedPath(slug), "goal.yaml") : this.contractPath(slug)
     if (!existsSync(path)) return undefined
     const text = readFileSync(path, "utf8")
-    return { ...parseContract(text, { slug, ...this.contractOptions }), text }
+    const { onWarning, projectRoot } = this.contractOptions
+    const key = JSON.stringify([path, slug, projectRoot ?? null, Boolean(onWarning), contractProvider()])
+    const adr = readText(join(projectRoot ?? process.cwd(), ADR_DECISIONS_PATH))
+    const cached = contractParses.get(key)
+    if (cached && cached.text === text && cached.adr === adr) {
+      for (const warning of cached.warnings) onWarning?.(warning)
+      return { ...structuredClone(cached.result), text }
+    }
+    const warnings: string[] = []
+    const result = parseContract(text, { slug, ...this.contractOptions, ...(onWarning ? { onWarning: (message: string) => { warnings.push(message); onWarning(message) } } : {}) })
+    contractParses.set(key, { text, adr, result: structuredClone(result), warnings })
+    return { ...result, text }
   }
 
   /** The raw bytes plus any duplicated object keys, since JSON.parse silently keeps the last duplicate of a hand merge. */
@@ -156,7 +186,11 @@ export class Store {
     const path = join(options.archived ? this.archivedPath(slug) : this.locate(slug), "run.json")
     if (!existsSync(path)) return undefined
     const text = readFileSync(path, "utf8")
-    return { text, duplicates: duplicateJsonKeys(text) }
+    const scanned = runScans.get(path)
+    if (scanned?.text === text) return { text, duplicates: [...scanned.duplicates] }
+    const duplicates = duplicateJsonKeys(text)
+    runScans.set(path, { text, duplicates: [...duplicates] })
+    return { text, duplicates }
   }
 
   /** Lineage a disk record carries: what the engine witnessed for its run, never the record's own lines (an unguarded worker may write them); unset: as written. */
@@ -183,8 +217,15 @@ export class Store {
    * revision (a dying engine's late write once undid an owner's repair). A malformed disk file is not newer, so a repair still writes.
    * A refusal leaves disk untouched and journals one `stale-write` receipt. `replace` is the start path's explicit new-run takeover.
    */
-  writeRun(state: RunState, options: { replace?: boolean } = {}): RunWriteOutcome {
+  writeRun(state: RunState, options: { replace?: boolean; skipUnchanged?: boolean } = {}): RunWriteOutcome {
     const slug = state.slug
+    // T339: a write of the very state this Store last wrote, over its own bytes still on disk, would only bump the revision and
+    // writtenAt; it is skipped. The disk bytes are read and compared whole, so any other writer's change (newer or not) writes as before.
+    if (options.skipUnchanged && !options.replace) {
+      const path = join(this.locate(slug), "run.json")
+      const last = this.lastRunWrite.get(path)
+      if (last && last.state === JSON.stringify(state) && readText(path) === last.bytes) return { written: true, revision: state.revision ?? 0 }
+    }
     const raw = this.readRunRaw(slug)
     const disk = raw && !raw.duplicates.length ? parseRunText(raw.text) : undefined
     const mine = runGeneration(state)
@@ -203,9 +244,10 @@ export class Store {
     mkdirSync(dir, { recursive: true })
     const path = join(dir, "run.json")
     const tmp = `${path}.${process.pid}.${now}.tmp`
+    const bytes = `${JSON.stringify({ ...state, revision: next, writtenAt: now, writtenBy }, null, 2)}\n`
     const fd = openSync(tmp, "w", 0o600)
     try {
-      writeSync(fd, `${JSON.stringify({ ...state, revision: next, writtenAt: now, writtenBy }, null, 2)}\n`)
+      writeSync(fd, bytes)
       fsyncSync(fd)
     } finally {
       closeSync(fd)
@@ -222,6 +264,7 @@ export class Store {
     state.revision = next
     state.writtenAt = now
     state.writtenBy = writtenBy
+    this.lastRunWrite.set(path, { bytes, state: JSON.stringify(state) })
     return { written: true, revision: next }
   }
 
