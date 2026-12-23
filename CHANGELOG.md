@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **A release proof can name its release with `--ref` (T300).** `scripts/check-installed-goal.ts` took the version a package must report from the project's `package.json` even when `--ref` named a tag, so a proof of release N failed as soon as N+1 was tagged ("running package 0.13.2 differs from release 0.13.3"). With `--ref vN` the expected version is the named tag's; without `--ref` the project's version stays the release. The tag, the published-tag equality, the version floor and every artifact byte are unchanged.
+
+- **`ocg start` and `status --json <slug>` refuse a run.json that is not a run (T275).** A run.json missing a field `open-goal.status/v1` reports (`runId`, `lock`, `status`, `turn`, `updatedAt`), such as `{"version":1}`, is `E_STATE_CORRUPT` under `status --json <slug>`, and `cleo-goal start` (with or without `--json`) refuses any corrupt run.json with `E_STATE_CORRUPT` instead of starting over it. A ledger line that is JSON `null` (or any non-object) is skipped like a torn line.
+- **The transcript cursor's same-inode rewrite coverage is pinned (T274).** A truncate rewritten to exactly the old length, so the offset lands on the new end, fails the content anchor and is read from the start (test). The one limit stays as stated under T270: a rewrite that keeps both anchored 4 KB windows byte for byte.
+
 ## 0.14.0 — 2026-12-23
 
 CLEO can read goal status in-process through the new `@cleocode/goal/status` export, with a typed reader for its own task data, plus fixes to stop writes, resume, lock-skew recovery, the lineage store, the host guard and the `--json` bin paths.

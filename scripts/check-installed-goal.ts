@@ -9,6 +9,9 @@
 // may accept `packageVersion === <project version>` instead of the revision
 // label. The tag, the published-tag equality, the caller binding and all
 // artifact bytes are still required.
+// --ref <tag> (T300) names the release the proof is bound to: the package must
+// report that tag's version, not the project's, so proving release N stays
+// valid after N+1 is tagged. Without --ref the project's version is the release.
 import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
 import { artifactDiscrepancies, captureArtifactHashes, hashArtifact, isArtifactPath, type RuntimeProvenance } from "../src/verify/artifact"
@@ -63,9 +66,15 @@ try {
     }
   })()
   const minVersion = option("--min-version") ?? "0.3.3"
-  const version = JSON.parse(readFileSync(join(projectRoot, "package.json"), "utf8")).version
-  const ref = option("--ref") ?? `v${version}`
+  const projectVersion = JSON.parse(readFileSync(join(projectRoot, "package.json"), "utf8")).version
+  // T300: a tag named with --ref is the release this proof is bound to, so the
+  // package must report that tag's version. A proof of release N then stays
+  // valid after N+1 is tagged and package.json moves on. Without --ref the
+  // project's own version is the release, as before.
+  const named = option("--ref")
+  const ref = named ?? `v${projectVersion}`
   if (!/^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(ref)) throw new Error("Expected a release tag, not a mutable branch")
+  const version = named ? ref.slice(1) : projectVersion
   const revision = decode(git("rev-parse", "--verify", `${ref}^{commit}`))
   if (process.argv.includes("--assert-release")) {
     const remote = decode(git("ls-remote", "--tags", "origin", `refs/tags/${ref}`, `refs/tags/${ref}^{}`))
