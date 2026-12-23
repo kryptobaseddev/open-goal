@@ -32,7 +32,7 @@ import { INTERVIEW_MODES, INTERVIEW_TOPICS, decideInterviewMode } from "../engin
 import { interviewPlan, kickoffTriage, triageRefusal } from "../engine/kickoff-admission"
 import { goalHelp } from "./help"
 import { buildGoalView, listText, statusText, targetOf, timelineOf } from "./view"
-import { adopt, mirrorDisk, runOf, stateFor, type RunReads } from "../engine/run-reads"
+import { adopt, currentRunOf, mirrorDisk, runOf, stateFor, type RunReads } from "../engine/run-reads"
 import { divergenceOf, divergenceRefusal, loadContract, lockedContract, lockProviderOf, type ContractCache, type LoadedContract } from "../engine/locked-contract"
 import { recoverRuns } from "../engine/run-recovery"
 import { staleDecision } from "../engine/stale-decisions"
@@ -685,8 +685,9 @@ export class GoalApp {
    */
   /** T066: every decision emission leaves a ledger trace — the payload, and
    *  later its resolution (the next owner act on that session). */
-  private decisionTarget(slug: string): DecisionTarget {
-    const state = [...this.runs.values()].find((s) => s.slug === slug) ?? this.store.readRun(slug)
+  /** T325: the target is the given run, else the slug's current generation (the
+   *  live run first), never whichever run of the slug the session map holds first. */
+  private decisionTarget(slug: string, state: RunState | undefined = currentRunOf(this.reads, slug)): DecisionTarget {
     const draft = this.store.readContract(slug)
     return { slug, lock: state?.lock ?? draft?.lock ?? "", status: state?.status ?? "draft", ...(state ? { runId: state.runId, sessionID: state.sessionID } : {}) }
   }
@@ -1441,7 +1442,7 @@ export class GoalApp {
     // failed choice is not consent for a newly inferred argument: replace
     // only the exact stopped target with a fresh criterion-bound question.
     if (request.kind === "needs_review" && request.message.choices.some((c) => c.act === "approve" && !c.arg)) {
-      const state = [...this.runs.values()].find((s) => s.slug === request.slug)
+      const state = runOf(this.reads, request.slug, request.target.runId)
       const contract = state && this.contractOf(state)
       const ids = request.extra.criteria
       if (!state || state.status !== "needs_review" || !contract || !Array.isArray(ids) || !ids.length
@@ -3545,7 +3546,7 @@ export class GoalApp {
         if (consent && !this.decisions.all(sessionID).some((p) => p.ownerMessageID === consent.id)) {
           const message = M.managerOperation("resume", selected.title), now = Date.now()
           const request = this.decisions.create({ sessionID, slug: state.slug, kind: "owner-operation", lock: state.lock,
-            target: this.decisionTarget(state.slug), candidates: {}, title: message.id, message,
+            target: this.decisionTarget(state.slug, state), candidates: {}, title: message.id, message,
             extra: { targetKey: selected.key }, ownerMessageID: consent.id, question: consent.text,
             createdAt: now, expiresAt: 0, expiryPolicy: "target", issuerPID: process.pid })
           const reserved = this.decisions.reserve(request.id)

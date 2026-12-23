@@ -627,4 +627,42 @@ describe("a decided retire never goes around the owner (T297 AC5, round 2)", () 
       await host.stop()
     }
   }, 240000)
+
+  test("an owner card on a goal restarted from another session binds to the new run: the worker's abort is refused and the decider is not asked (T325)", async () => {
+    const io: Io = {}
+    const host = await retireHost(retireWorker(io, flagged), { CLEO_FIXTURE_RETIRE: YES })
+    try {
+      const rpc: any = (host.client as any).rpc(GoalRpc)
+      // the goal runs in one session and the owner ends it there
+      const { sessionID: first, stopped } = await flaggedRun(host)
+      const ended = await rpc.manage({ sessionID: first, action: "abort", target: { key: `live:demo:${stopped.runId}`, runId: stopped.runId, lock: stopped.lock, sessionID: stopped.sessionID } })
+      expect(ended).toMatchObject({ ok: true, pending: true })
+      expect((await rpc.act({ sessionID: first, action: "abort", decisionId: ended.decisionId })).ok).toBe(true)
+      await waitStatus(host, ["aborted"], 30000)
+      await quiescent(host)
+      // it is started again from another session: this process now holds both runs of the slug
+      const { sessionID: second, stopped: again } = await flaggedRun(host)
+      expect(again.runId).not.toBe(stopped.runId)
+      expect(again.sessionID).toBe(second)
+      // the owner clicks Abort on the new run from a third session's view
+      const viewer = await newSession(host)
+      const clicked = await rpc.manage({ sessionID: viewer, action: "abort", target: { key: `live:demo:${again.runId}`, runId: again.runId, lock: again.lock, sessionID: again.sessionID } })
+      expect(clicked).toMatchObject({ ok: true, pending: true })
+      const file = `${host.project}/.opencode/goals/.owner-decisions.json`
+      // the card is bound to the new run, not the ended one
+      expect(JSON.parse(await Bun.file(file).text()).requests[clicked.decisionId].target).toMatchObject({ runId: again.runId, lock: again.lock, sessionID: again.sessionID, status: "needs_review" })
+      // the new run's worker asks for the abort: the owner's card holds it
+      await act(host, second, io, "abort", again, CLAIM)
+      await quiescent(host)
+      await Bun.sleep(1500) // a decided retire would land here
+      expect((await run(host)).status).toBe("needs_review")
+      const events = (await ledger(host, "demo")).filter((e) => e.t >= again.createdAt)
+      expect(events.filter((e) => ["retire-decided", "retire-fallback", "aborted", "internal-decision"].includes(e.type))).toEqual([])
+      expect((await cleoCalls(host)).filter((c) => c.startsWith("decide ask"))).toEqual([])
+      expect(JSON.parse(await Bun.file(file).text()).requests[clicked.decisionId].status).toBe("pending")
+      expect(host.fixture.requests.flatMap((r) => history(r).results).some((t) => t.includes(`Decision ${clicked.decisionId}`) && t.includes("still pending in another session"))).toBe(true)
+    } finally {
+      await host.stop()
+    }
+  }, 240000)
 })
