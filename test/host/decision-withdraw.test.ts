@@ -32,10 +32,14 @@ const toolResults = (host: Host) => (host.fixture.requests as Array<{ messages?:
 const transcript = async (host: Host, sessionID: string) =>
   (((await (host.client as any).session.context({ sessionID }).catch(() => [])) ?? []) as any[]).map((m) => `${m.text ?? ""}`).join("\n")
 
-test("the raiser, or a lead above it, withdraws a pending confirmation: journaled, never re-presented, old nonce and form refused", async () => {
-  const io: { target?: Record<string, unknown>; decision?: string; ask?: boolean } = {}
+type IO = { target?: Record<string, unknown>; decision?: string; ask?: boolean }
+/** The fixture worker: idles on start (or claims the human goal), raises an abort, withdraws io.decision, reads its status. */
+function withdrawWorker() {
+  const io: IO = {}
   const asked = new Set<string>()
   const worker = script((req, turn) => {
+    if (turn.trigger.includes("goal started") && turn.results === 0 && /<goal_contract id=\\?"human/.test(JSON.stringify(req.messages)))
+      return { toolCalls: [{ name: "goal_claim", args: { summary: "asks for review", evidence: { C1: "owner reviews" } } }] }
     if (turn.trigger.includes("goal started") && turn.results === 0) return { toolCalls: [{ name: "goal_wait", args: { seconds: 900, reason: "idle" } }] }
     const lines = turn.trigger.split("\n")
     const payload = lines.find((s) => s.startsWith("GOAL_DECISION_JSON:"))
@@ -49,6 +53,11 @@ test("the raiser, or a lead above it, withdraws a pending confirmation: journale
     if (turn.trigger.startsWith("STATUS_NOW") && turn.results === 0) return { toolCalls: [{ name: "goal_status", args: {} }] }
     return { text: "Nothing else to do." }
   })
+  return { io, worker }
+}
+
+test("the raiser, or a lead above it, withdraws a pending confirmation: journaled, never re-presented, old nonce and form refused", async () => {
+  const { io, worker } = withdrawWorker()
   const host = await goalHost(worker, { ".opencode/goals/child/goal.yaml": CHILD })
   try {
     const rpc: any = (host.client as any).rpc(GoalRpc)
@@ -110,7 +119,9 @@ test("the raiser, or a lead above it, withdraws a pending confirmation: journale
     await Bun.sleep(800)
     // Closing the open question form ends the worker's blocked question turn,
     // which the host reports as an interruption (S8: the run pauses); the goal is never aborted.
-    expect(["waiting", "paused"]).toContain((await run(host, "child")).status)
+    const paused = await waitStatus(host, ["paused"], 15000, "child")
+    // (2) the pause names the withdrawal and the lead, never the owner's Esc.
+    expect(paused.reason).toBe(`interrupted: decision ${led} was withdrawn by session ${lead}`)
     expect((await events()).some((e) => e.type === "aborted" || e.type === "decision-resolved")).toBe(false)
 
     // AC3: goal_status and the transcript (as the raiser's next turn renders it) say who withdrew each decision.
@@ -125,5 +136,52 @@ test("the raiser, or a lead above it, withdraws a pending confirmation: journale
     }, 20000)
     expect(rows).toContain(`Owner decision ${own}`)
     expect(rows).toContain(`withdrawn by session ${raiser} before it was answered`)
+  } finally { await host.stop() }
+}, 180000)
+
+
+const HUMAN = `schema: goal/v1
+id: human
+title: Goal that stops for the owner's review
+intent: {verbatim: the engine raises a needs_review decision}
+outcome: the owner reviewed the plan
+non_goals: [production changes]
+criteria:
+  - id: C1
+    statement: the owner reviewed the plan
+    check: {kind: human, ask: "Did you review the plan?"}
+verification: {mode: host, max_rejections: 1}
+`
+
+test("an engine-raised needs_review decision and a confirmation the owner started in the TUI cannot be withdrawn by any session", async () => {
+  const { io, worker } = withdrawWorker()
+  const host = await goalHost(worker, { ".opencode/goals/child/goal.yaml": CHILD, ".opencode/goals/human/goal.yaml": HUMAN })
+  try {
+    const rpc: any = (host.client as any).rpc(GoalRpc)
+    // Engine-raised: the run's own session cannot withdraw its needs_review decision.
+    const reviewer = await newSession(host)
+    await host.client.session.command({ sessionID: reviewer, name: "goal", text: "start human" } as any)
+    await waitStatus(host, ["needs_review"], 60000, "human")
+    const review = await until(async () => (await ledger(host, "human")).find((e) => e.type === "decision" && e.kind === "needs_review"), 20000)
+    io.decision = String(review.decisionId)
+    await prompt(host, reviewer, "WITHDRAW_NOW")
+    await until(() => toolResults(host).find((t) => t.includes(`${io.decision} is a needs_review decision the engine raised`)), 20000)
+    expect((await ledger(host, "human")).some((e) => e.type === "decision-withdrawn")).toBe(false)
+
+    // Owner-started: the TUI manager's abort is stored under the viewed (worker) session, but it is the owner's.
+    const lead = await newSession(host)
+    await host.client.session.command({ sessionID: lead, name: "goal", text: "start child fresh" } as any)
+    const started = await waitStatus(host, ["waiting"], 60000, "child")
+    const workerSession = started.sessionID as string
+    const prepared = await rpc.manage({ sessionID: workerSession, action: "abort", target: { key: `live:child:${started.runId}`, lock: started.lock, runId: started.runId, sessionID: workerSession } })
+    expect(prepared).toMatchObject({ ok: true, pending: true })
+    io.decision = String(prepared.decisionId)
+    for (const actor of [workerSession, lead]) {
+      const before = toolResults(host).filter((t) => t.includes("a confirmation the owner started")).length
+      await prompt(host, actor, "WITHDRAW_NOW")
+      await until(() => toolResults(host).filter((t) => t.includes("a confirmation the owner started")).length > before, 20000)
+    }
+    expect((await ledger(host, "child")).some((e) => e.type === "decision-withdrawn")).toBe(false)
+    expect((await run(host, "child")).status).toBe("waiting")
   } finally { await host.stop() }
 }, 180000)

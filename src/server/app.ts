@@ -1235,7 +1235,7 @@ export class GoalApp {
 
   /**
    * T313: the session that raised a pending owner-operation decision (a
-   * goal_manage or migrate confirmation), or a lead above it, withdraws it
+   * confirmation its own goal_manage call asked for), or a lead above it, withdraws it
    * before the owner answers. Engine-raised decisions (a review, a protected
    * change, completion) are the owner's and are not withdrawn here. Withdrawn
    * is final: the form closes, the decision is never re-presented, and its old
@@ -1247,6 +1247,8 @@ export class GoalApp {
       if (!request) throw new Error(`Unknown decision ${decisionId}; nothing was withdrawn.`)
       if (request.kind !== "owner-operation")
         throw new Error(`Decision ${decisionId} is a ${request.kind} decision the engine raised; only the owner answers it. Nothing was withdrawn.`)
+      if (request.extra.raisedBy === "owner")
+        throw new Error(`Decision ${decisionId} is a confirmation the owner started (a /goal command or the TUI manager); only the owner answers it. Nothing was withdrawn.`)
       if (!["pending", "interrupted"].includes(request.status))
         throw new Error(`Decision ${decisionId} is already ${request.status}; nothing was withdrawn. ${request.result ?? ""}`.trim())
       const as = await this.withdrawerOf(request, sessionID)
@@ -1254,6 +1256,8 @@ export class GoalApp {
       const by = as === "raiser" ? `session ${sessionID}` : `session ${sessionID}, a lead above raising session ${request.sessionID}`
       const withdrawn = this.decisions.withdraw(decisionId, sessionID, `Withdrawn by ${by} before the owner answered; nothing executed.`)
       if (!withdrawn) throw new Error(`Decision ${decisionId} was answered or settled meanwhile; nothing was withdrawn.`)
+      // Closing an open form ends the question turn waiting on it; the pause it causes names this withdrawal (onInterrupted).
+      if (withdrawn.formID) this.factsOf(withdrawn.sessionID).withdrawn = { decision: withdrawn.id, by: sessionID, at: Date.now() }
       this.withdrawDecisionForm(withdrawn, { any: true })
       if (this.pendingDecisions.get(withdrawn.sessionID)?.id === withdrawn.id) this.pendingDecisions.delete(withdrawn.sessionID)
       if (this.pendingFormDecisions.get(withdrawn.sessionID)?.decisionId === withdrawn.id) this.pendingFormDecisions.delete(withdrawn.sessionID)
@@ -3290,7 +3294,7 @@ export class GoalApp {
         return { ok: true, pending: true, decisionId: existing.id, plan,
           message: "The exact migration review is already pending in the Composer; no second review or move was created." }
       }
-      this.decide(sessionID, state.slug, "owner-operation", M.storeMigration(plan, digest), { targetKey: targetOf(state).key, migrationDigest: digest })
+      this.decide(sessionID, state.slug, "owner-operation", M.storeMigration(plan, digest), { targetKey: targetOf(state).key, migrationDigest: digest, raisedBy: "owner" })
       const decisionId = this.pendingDecisions.get(sessionID)?.id
       return { ok: true, pending: true, decisionId, plan,
         message: `Native migration review offered: ${plan.totals.migratable} goal folder(s) from ${plan.source.goals}/ into ${plan.target.goals}/. Nothing moved until the owner answers.` }
@@ -3423,7 +3427,8 @@ export class GoalApp {
           if (existing.status === "pending") void this.askDecisionForm(sessionID, selected.slug, existing.kind, existing.id, existing.message)
           return { ok: true, pending: true, decisionId: existing.id, message: "The exact native decision is already pending in the Composer; no second review or operation was created." }
         }
-        this.decide(sessionID, selected.slug, "owner-operation", M.managerOperation(action, selected.title), { targetKey: selected.key })
+        // T313: the RPC (the TUI manager) is the owner's surface; only a tool call is the session's own request.
+        this.decide(sessionID, selected.slug, "owner-operation", M.managerOperation(action, selected.title), { targetKey: selected.key, ...(forceReview ? {} : { raisedBy: "owner" }) })
         const decisionId = this.pendingDecisions.get(sessionID)?.id
         return { ok: true, pending: true, decisionId, message: `Native ${action} confirmation offered for ${selected.slug}; no operation executed yet.` }
       }
@@ -3742,7 +3747,7 @@ export class GoalApp {
         }
         return inventoryDigest(await this.withSessionMetadata(this.list()), { includeTerminal: args.terminal === true, offset: typeof args.offset === "number" ? args.offset : 0 })
       }),
-      tool("review", "Re-present this session's pending engine decision in a native owner form after dismissal/commentary. Optional decisionId selects the exact review; this never approves, resumes or executes an operation. Expired reviews need a new review; changed target generations are refused. withdraw:true with a decisionId takes back a pending goal_manage or migrate confirmation before the owner answers, from the session that raised it or a lead above that session: it closes the form, is never asked again, and executes nothing.", { properties: { decisionId: { type: "string", minLength: 1, maxLength: 256 }, withdraw: { type: "boolean", description: "Withdraw the decision named by decisionId instead of re-presenting it." } } }, async (args, context) => {
+      tool("review", "Re-present this session's pending engine decision in a native owner form after dismissal/commentary. Optional decisionId selects the exact review; this never approves, resumes or executes an operation. Expired reviews need a new review; changed target generations are refused. withdraw:true with a decisionId takes back a pending confirmation this session's own goal_manage call raised, before the owner answers, from that session or a lead above it: it closes the form, is never asked again, and executes nothing. Engine-raised decisions and confirmations the owner started (a /goal command or the TUI manager) are refused. If the raising session's turn is waiting on the open question form, closing it ends that turn and the run pauses, its reason 'interrupted: decision <id> was withdrawn by session <id>'; a lead can resume it.", { properties: { decisionId: { type: "string", minLength: 1, maxLength: 256 }, withdraw: { type: "boolean", description: "Withdraw the decision named by decisionId instead of re-presenting it." } } }, async (args, context) => {
         if (args.withdraw === true) {
           if (!args.decisionId) throw new Error("withdraw needs the exact decisionId; nothing was withdrawn.")
           return this.withdrawDecision(context.sessionID, String(args.decisionId))

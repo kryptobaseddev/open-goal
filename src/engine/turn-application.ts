@@ -18,7 +18,7 @@ import { budgetUse, isActive, setStatus, type PendingKind, type RunState } from 
 import type { LedgerInput, RunWriteOutcome, Store } from "./store"
 
 /** Per-session host facts the event loop and the context hook keep. */
-export type SessionFacts = { busy: boolean; drives?: boolean; forms: Set<string>; cancelledAt?: number; lastFormAnswer?: { labels: string[]; at: number }; deferred: string[] }
+export type SessionFacts = { busy: boolean; drives?: boolean; forms: Set<string>; cancelledAt?: number; withdrawn?: { decision: string; by: string; at: number }; lastFormAnswer?: { labels: string[]; at: number }; deferred: string[] }
 
 export type LoopHost = {
   /** The engine's options object itself (read at call time). */
@@ -258,7 +258,10 @@ export async function onInterrupted(host: LoopHost, state: RunState, reason: str
   if (reason === "superseded") return
   const f = host.factsOf(state.sessionID)
   const why =
-    reason === "user"
+    // T313: closing a withdrawn decision's form ends the question turn waiting on it; name who withdrew it, not the owner.
+    f.withdrawn && Date.now() - f.withdrawn.at < 10_000
+      ? `interrupted: decision ${f.withdrawn.decision} was withdrawn by session ${f.withdrawn.by}`
+      : reason === "user"
       ? "interrupted by you (Esc)"
       : reason === "shutdown" && f.cancelledAt && Date.now() - f.cancelledAt < 10_000
         ? "interrupted: a question was dismissed"
