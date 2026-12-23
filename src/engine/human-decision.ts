@@ -35,12 +35,20 @@
 // re-verified by the engine under the engine's environment before it is
 // honoured. The owner's own answer (read 1) is never affected.
 //
-// The cleo CLI (2026.12.18) has neither `ask show` nor `memory decision-get`
-// yet: both are the agreed proposal being added on the CLEO side, so their
-// argv and the parsing of their answers live here and nowhere else, and the
-// real shape is a one-file change. No Bun, no OpenCode, no file access: the
-// caller supplies the cleo runner (src/cli/cleo-runner.ts for the bin,
-// src/server/cleo-host.ts for the engine). Nothing here writes.
+// Both reads parse CLEO's confirmed shapes (T15597), so their argv and the
+// parsing of their answers live here and nowhere else. The cleo CLI
+// (2026.12.18) has neither command yet; until it ships them, only test stubs
+// answer. `ask show <id> --json` returns {id, task, question, options, answer:
+// {option, note}, answeredBy, via, source, answeredAt, sessionId}.
+// `memory decision-get <id> --json` returns {id, decision, rationale,
+// decidedBy, confirmationState, linkedTask, scope, createdAt, recorder:
+// {sessionId, agentId}}, with `supersededBy` when a successor is named. The
+// recorder is the recording call itself: its bound CLEO session (null when
+// the call was unbound) and its CLEO_AGENT_ID (null when unset). A flat
+// top-level `sessionId` or `agent` is not CLEO's shape and is never read. No
+// Bun, no OpenCode, no file access: the caller supplies the cleo runner
+// (src/cli/cleo-runner.ts for the bin, src/server/cleo-host.ts for the
+// engine). Nothing here writes.
 
 import type { Contract, Criterion, HumanCheck } from "../contract/types"
 import { cleoRefusal, type CleoRun } from "./cleo-bridge"
@@ -247,20 +255,43 @@ function ownerAnswerWhy(data: Record<string, unknown>, id: string, question: str
   return undefined
 }
 
+/** T337: why an answer of `cleo memory decision-get` is refused as not in CLEO's shape (T15597): its recorder is not the nested `recorder: {sessionId, agentId}`. */
+const NOT_CLEO_SHAPE = "its recorder is not in CLEO's shape (recorder: {sessionId, agentId}); a flat sessionId or agent is not read"
+
+/**
+ * T337: the recorder of a stored-decision answer, read only where CLEO puts
+ * it (T15597): `recorder: {sessionId, agentId}`, each trimmed where it is a
+ * string; missing, null or anything else reads as "". A flat top-level
+ * `sessionId` or `agent` is never read.
+ */
+const recorderOf = (data: Record<string, unknown>) => {
+  const recorder = record(data.recorder)
+  return {
+    agent: typeof recorder?.agentId === "string" ? recorder.agentId.trim() : "",
+    session: typeof recorder?.sessionId === "string" ? recorder.sessionId.trim() : "",
+  }
+}
+
 /**
  * Why the record of `cleo memory decision-get` is not an accepted decider's
- * `act` on this criterion; undefined when it is. `decidedBy: "owner"` is
+ * `act` on this criterion; undefined when it is. The recorder is read only
+ * from CLEO's nested `recorder` (T337, T15597): an answer outside that shape
+ * is refused before anything else is read from it. `decidedBy: "owner"` is
  * refused like any other value: on a stored record that is only the caller's
  * word, and the owner's own answer is read by `ask show`. T278: the recorder
  * must be a named, accepted agent (`accepted`, from the owner's environment),
- * and outside the lineage. T335: a record under `own`, the CLEO identity of
- * the process verifying (the engine's or the tick's), is refused before the
- * accepted list is consulted: every shell that process spawned inherited its
- * environment, so the record may be a worker's. Its session is named first.
+ * and outside the lineage. T337: a record that names a successor is
+ * superseded, though its state still says accepted. T335: a record under
+ * `own`, the CLEO identity of the process verifying (the engine's or the
+ * tick's), is refused before the accepted list is consulted: every shell that
+ * process spawned inherited its environment, so the record may be a worker's.
+ * Its session is named first.
  */
 function storedDecisionWhy(data: Record<string, unknown>, id: string, question: string, act: HumanAct, barred: Set<string>, accepted: readonly string[], own: { agent?: string; session?: string }): string | undefined {
-  const agent = typeof data.agent === "string" ? data.agent.trim() : ""
-  const session = typeof data.sessionId === "string" ? data.sessionId.trim() : ""
+  // A recorder that is not a record, or none at all while a flat sessionId or agent is carried: not CLEO's shape.
+  if (data.recorder !== undefined && !record(data.recorder)) return NOT_CLEO_SHAPE
+  if (data.recorder === undefined && (data.agent !== undefined || data.sessionId !== undefined)) return NOT_CLEO_SHAPE
+  const { agent, session } = recorderOf(data)
   if (!accepted.length) return `no recorder agent is accepted, so a stored decision proves nothing (${ACCEPTED_DECISION_AGENTS_VAR} lists none; this one was recorded by ${agent ? `"${agent}"` : "no named agent"})`
   if (data.id !== id) return text(data.id) ? `the record names decision ${data.id}, not ${id}` : "the record names no decision id"
   if (!agent) return `it names no recorder agent, and only a decision recorded by an accepted agent (${accepted.join(", ")}) counts`
@@ -272,6 +303,9 @@ function storedDecisionWhy(data: Record<string, unknown>, id: string, question: 
   if (ownAgent && ownAgent === agent) return `its recorder agent "${agent}" is the CLEO_AGENT_ID of the process verifying it, which every shell it spawned inherited, so the record may be a worker's`
   if (!accepted.includes(agent)) return `its recorder agent "${agent}" is not an accepted decider agent (${ACCEPTED_DECISION_AGENTS_VAR} lists: ${accepted.join(", ")})`
   if (data.confirmationState !== "accepted") return `its confirmation state is ${shown(data.confirmationState)}, not accepted`
+  // T337: a successor named is a record superseded, whatever its state still says; absent, null or blank names none.
+  const successor = data.supersededBy
+  if (successor !== undefined && successor !== null && !(typeof successor === "string" && !successor.trim())) return `it names successor ${shown(successor)}, so it is superseded though its state says accepted`
   if (data.decidedBy === "owner") return 'it says the owner decided it, but on a stored record that is only the caller\'s word: the owner\'s own answer is the only proof of that'
   if (data.decidedBy !== "agent" && data.decidedBy !== "council") return `it was recorded as decided by ${shown(data.decidedBy)}; only an agent (System One) or a council is an accepted decider`
   const decision = typeof data.decision === "string" ? data.decision.trim() : ""
@@ -343,13 +377,18 @@ export async function verifyOwnerAnswer(runCleo: CleoRun, request: OwnerAnswerRe
  *      `ask-tool` or `mbx-owner` (with a source), choosing the act's option.
  *      It settles any criterion, an owner-named one included, whatever
  *      `ownIdentity` holds.
- *   2. `cleo memory decision-get <id> --json`: a stored decision (T298). It
- *      must be this decision, `accepted`, decided by an `agent` or a
- *      `council`, its text this question followed by `→ yes` / `→ no` for the
- *      act, recorded by an agent the owner's environment accepts
- *      (`acceptedAgents`) from a session outside `lineage`, for a criterion
- *      the contract did not name the owner for. With no accepted agent, or
- *      while `lineageIncomplete` is set, no stored decision is proven.
+ *   2. `cleo memory decision-get <id> --json`: a stored decision (T298), in
+ *      CLEO's shape (T15597). It must be this decision, `accepted` with no
+ *      successor named (`supersededBy` absent, null or blank), decided by an
+ *      `agent` or a `council`, its text this question followed by `→ yes` /
+ *      `→ no` for the act, recorded (T337: read only from the nested
+ *      `recorder: {sessionId, agentId}`; a flat `sessionId` or `agent` is not
+ *      read and an answer that carries one with no recorder is refused) by an
+ *      agent the owner's environment accepts (`acceptedAgents`) from a bound
+ *      session outside `lineage` (a null `sessionId` is an unbound call and
+ *      fails closed), for a criterion the contract did not name the owner
+ *      for. With no accepted agent, or while `lineageIncomplete` is set, no
+ *      stored decision is proven.
  *      T335: a record under the verifier's own CLEO identity (`ownIdentity`,
  *      the engine's or the tick's CLEO_AGENT_ID or CLEO_SESSION_ID) is refused
  *      before the accepted list is consulted, naming the variable: every
@@ -390,5 +429,6 @@ export async function verifyHumanDecision(runCleo: CleoRun, request: HumanDecisi
   if ("failed" in stored) return refuse(lead + stored.failed)
   const notDecider = storedDecisionWhy(stored.data, decisionId, question, request.act, barred, accepted, own)
   if (notDecider) return refuse(`${lead}cleo memory decision-get ${decisionId}: ${notDecider}`)
-  return { proven: true, decider: "decider", recorder: `${String(stored.data.decidedBy)} ${String(stored.data.sessionId).trim()} (${String(stored.data.agent).trim()})` }
+  const { agent, session } = recorderOf(stored.data)
+  return { proven: true, decider: "decider", recorder: `${String(stored.data.decidedBy)} ${session} (${agent})` }
 }
