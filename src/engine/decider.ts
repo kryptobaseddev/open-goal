@@ -158,7 +158,8 @@ export function systemOneDecider(options: SystemOneOptions): Decider {
       if (probe.state !== "reachable") return undecided("unavailable", `the System One provider is ${probe.state}`)
       // CLEO omits spend when its spend ledger cannot be read, and then every site falls back: fail closed the same way.
       const spend = probe.spend
-      if (probe.spendLedger !== undefined && probe.spendLedger !== "ok") return undecided("over-budget", `the System One spend ledger is ${String(probe.spendLedger)}; spend cannot be bounded (cleo decide budget reset)`)
+      // "absent" is a fresh machine before its first billed call (the figures are still complete); anything else is unreadable.
+      if (probe.spendLedger !== undefined && probe.spendLedger !== "ok" && probe.spendLedger !== "absent") return undecided("over-budget", `the System One spend ledger is ${String(probe.spendLedger)}; spend cannot be bounded (cleo decide budget reset)`)
       if (typeof spend?.capMicros !== "number" || typeof spend.spentMicros !== "number") return undecided("over-budget", "cleo decide status reported no spend against the cap; spend cannot be bounded")
       if (spend.capReached) return undecided("over-budget", `the System One monthly cap is reached (${spend.spentMicros} of ${spend.capMicros} micro-dollars)`)
       const free = spend.capMicros - spend.spentMicros - (spend.reservedMicros ?? 0)

@@ -156,3 +156,13 @@ test("voter ids are trimmed: a padded author or a padded duplicate is still refu
     expect(cli.calls).toEqual([])
   }
 })
+
+test("an absent spend ledger (a fresh machine before its first billed call) with complete figures still asks; without figures it fails closed", async () => {
+  const cli = stubCli({ status: ok({ ...REACHABLE, spendLedger: "absent", spend: { ...REACHABLE.spend, spentMicros: 0 } }), ask: ok(ANSWER) })
+  expect(await systemOneDecider({ runCleo: cli.run }).decide(request)).toMatchObject({ decided: true, decider: "system-one" })
+  expect(cli.verbs()).toEqual(["decide status", "decide ask", "memory decision-store"])
+  const { spend: _spend, ...noSpend } = REACHABLE
+  const bare = stubCli({ status: ok({ ...noSpend, spendLedger: "absent" }), ask: ok(ANSWER) })
+  expect(await systemOneDecider({ runCleo: bare.run }).decide(request)).toMatchObject({ decided: false, reason: "over-budget" })
+  expect(bare.verbs()).toEqual(["decide status"])
+})
