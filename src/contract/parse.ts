@@ -8,11 +8,14 @@ import {
   AMEND_CLASSES,
   AUTONOMY_LEVEL_POLICY,
   AUTONOMY_LEVELS,
+  CORE_DIRECTION_CLASSES,
   DELEGABLE_ACTS,
+  ROUTINE_DECISION_CLASSES,
   CHECK_KINDS,
   CLEO_GATES,
   type AmendClass,
   type AutonomyLevel,
+  type DecisionClass,
   type DelegableAct,
   type CleoGate,
   type CleoTaskLink,
@@ -381,6 +384,18 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
       else err("autonomy.delegate", `unknown owner act class "${String(value)}"; delegable: ${DELEGABLE_ACTS.join(", ")}`)
     }
   }
+  // T299: routine decision classes the run decides itself. The routine list is
+  // the ceiling; a core-direction class is refused with the reason, never dropped.
+  const decide: DecisionClass[] = []
+  if (autonomyRaw.decide !== undefined) {
+    if (!Array.isArray(autonomyRaw.decide)) err("autonomy.decide", `decide must be a list of ${ROUTINE_DECISION_CLASSES.join(", ")}`)
+    else for (const value of autonomyRaw.decide) {
+      const v = str(value)
+      if ((ROUTINE_DECISION_CLASSES as readonly string[]).includes(v)) { if (!decide.includes(v as DecisionClass)) decide.push(v as DecisionClass) }
+      else if (Object.hasOwn(CORE_DIRECTION_CLASSES, v)) err("autonomy.decide", `"${v}" is a core-direction class: a change to ${CORE_DIRECTION_CLASSES[v]} is the owner's to decide, never the run's; routine classes: ${ROUTINE_DECISION_CLASSES.join(", ")}`)
+      else err("autonomy.decide", `unknown decision class "${String(value)}"; routine classes: ${ROUTINE_DECISION_CLASSES.join(", ")}`)
+    }
+  }
   const ceiling = level ? AUTONOMY_LEVEL_POLICY[level] : undefined
   // Narrowing is allowed and named; widening is not possible through a level.
   for (const c of explicitAmend ?? []) if (ceiling && !ceiling.amend.includes(c)) warn("autonomy.amend", `"${c}" is outside autonomy.level ${level}; it is not granted`)
@@ -401,6 +416,7 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
     ...(autonomyRaw.visit_new_projects === true ? { visit_new_projects: true } : {}),
     ...(autonomyRaw.continue_past_budget === true ? { continue_past_budget: true } : {}),
     ...(delegate.length ? { delegate } : {}),
+    ...(decide.length ? { decide } : {}),
   }
   const verificationRaw = isRecord(raw.verification) ? raw.verification : {}
   const mode = pick<VerificationMode>("verification.mode", verificationRaw.mode, ["host", "host+verifier", "strict"] as const, "host+verifier")

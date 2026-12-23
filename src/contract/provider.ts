@@ -11,7 +11,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import pkg from "../../package.json"
 import { formatIssues as bundledFormat, lockOf as bundledLock, type ParseOptions, type ParseResult, parseContract as bundledParse } from "./parse"
-import { renderSystemBlock as bundledRender, renderTailNote, triggerText } from "./render"
+import { decideLine, renderSystemBlock as bundledRender, renderTailNote, triggerText } from "./render"
 import type { Contract, Issue } from "./types"
 import { why } from "../util/why"
 
@@ -158,6 +158,34 @@ export function delegateMismatch(mod: unknown): Extract<ContractFallback, { reas
   return { reason: "api-mismatch", foundVersion: CORE_GOAL_API_VERSION, missing: [], summary: "core lacks autonomy.delegate" }
 }
 
+/**
+ * T299: `autonomy.decide` is an open-goal contract field that core/goal
+ * (2026.12.18) does not parse yet, so a core-served contract would silently
+ * lose it. Until core carries it, the field (and its validation errors) come
+ * from the bundled parse of the same text; nothing else is taken from it (the
+ * T197 withDelegate pattern, dropped by T257 once core caught up).
+ */
+export function withDecide(result: ParseResult, text: string, options: ParseOptions): ParseResult {
+  if (!result.contract || result.contract.autonomy.decide !== undefined) return result
+  const bundled = bundledParse(text, options)
+  const errors = bundled.issues.filter((i) => i.path === "autonomy.decide" && i.level === "error")
+  if (errors.length) return { ...result, contract: undefined, issues: [...result.issues, ...errors] }
+  const decide = bundled.contract?.autonomy.decide
+  return decide === undefined ? result : { ...result, contract: { ...result.contract, autonomy: { ...result.contract.autonomy, decide } } }
+}
+
+/** T299: core renders no decide line either; the bundled line goes where the bundled renderer puts it (before the contract-file line). */
+export function withDecideLine(block: string, contract: Contract): string {
+  const line = decideLine(contract)
+  if (!line || block.includes("Decided inside the system (owner-set):")) return block
+  const lines = block.split("\n")
+  let at = lines.findIndex((l) => l.startsWith("Contract file: "))
+  if (at < 0) at = lines.indexOf("</goal_contract>")
+  if (at < 0) return `${block}\n${line}`
+  lines.splice(at, 0, line)
+  return lines.join("\n")
+}
+
 /** The core seam module as a provider, or undefined when it is not a compatible `@cleocode/core/goal`. */
 export function coreProvider(mod: unknown, version: string | undefined): ContractProvider | undefined {
   if (coreMismatch(mod)) return undefined
@@ -167,10 +195,10 @@ export function coreProvider(mod: unknown, version: string | undefined): Contrac
     impl: {
       // Core defaults the ADR projection root to CLEO's project root; the
       // runtime has always used the working directory. Keep that.
-      parseContract: (text, options = {}) => impl.parseContract(text, { ...options, projectRoot: options.projectRoot ?? process.cwd() }),
+      parseContract: (text, options = {}) => withDecide(impl.parseContract(text, { ...options, projectRoot: options.projectRoot ?? process.cwd() }), text, options),
       lockOf: (text) => impl.lockOf(text),
       formatIssues: (issues) => impl.formatIssues(issues),
-      renderSystemBlock: (contract, lock, goalsRel) => impl.renderSystemBlock(contract, lock, goalsRel),
+      renderSystemBlock: (contract, lock, goalsRel) => withDecideLine(impl.renderSystemBlock(contract, lock, goalsRel), contract),
     },
   }
 }

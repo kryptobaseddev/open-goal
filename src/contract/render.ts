@@ -30,6 +30,12 @@ export function delegateLine(contract: Contract): string | undefined {
   return `Delegated owner acts (owner-set): ${contract.autonomy.delegate.join(", ")}. A lead outside this run may run them through goal_manage, journaled, and over a protected path only when every protected-path commit in it merged on the default branch through a PR with a cleo review verdict from outside this goal's lineage. You are never a delegate: never edit protected paths to get them blessed.`
 }
 
+/** T299: the system block's decide line, or undefined when the run decides nothing itself. */
+export function decideLine(contract: Contract): string | undefined {
+  if (!contract.autonomy.decide?.length) return undefined
+  return `Decided inside the system (owner-set): ${contract.autonomy.decide.join(", ")}. These routine decisions go to the internal decider, not the owner. A change to the outcome, scope, non-goals, protected paths, invariants, the budget ceiling or the autonomy level still stops for the owner.`
+}
+
 export function renderSystemBlock(contract: Contract, lock: string, goalsRel = ".opencode/goals"): string {
   const out: string[] = []
   out.push(`<goal_contract id="${contract.id}" lock="${lock.slice(0, 12)}">`)
@@ -93,6 +99,8 @@ export function renderSystemBlock(contract: Contract, lock: string, goalsRel = "
     out.push(`Autonomy level (owner-set): ${contract.autonomy.level}. Routine stalls, clean restarts, accepted amendments and verifier retries need no second owner act. Human criteria, outward/destructive acts, real blockers and contract or oracle changes still stop and ask.`)
   const delegated = delegateLine(contract)
   if (delegated) out.push(delegated)
+  const decided = decideLine(contract)
+  if (decided) out.push(decided)
   out.push(`Contract file: ${goalsRel}/${contract.id}/goal.yaml`)
   out.push("</goal_contract>")
   out.push("")
