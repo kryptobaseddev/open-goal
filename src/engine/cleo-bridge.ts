@@ -118,7 +118,8 @@ export function readJunit(xml: string, startTime: number): JunitRead {
   // The open <testcase>, if any: its attributes and what its children said.
   let inCase = false, caseName: string | undefined, caseFile: string | undefined, caseBad = false, caseSkipped = false
   const fail = (what: string, at: number): never => {
-    throw new JunitError(`not valid XML: ${what} at offset ${at}`)
+    // A garbage name or value is quoted, so cap the fault at about 120 chars.
+    throw new JunitError(`not valid XML: ${what.length > 120 ? `${what.slice(0, 117)}...` : what} at offset ${at}`)
   }
   const closeCase = () => {
     total++

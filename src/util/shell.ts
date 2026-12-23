@@ -16,6 +16,8 @@ export type ShellResult = {
    * status or output say, so every reader checks this first.
    */
   stopped?: string
+  /** T329: the signal that ended the command itself, when one did (exit is then 128). */
+  signal?: string
 }
 
 const LIMIT = 64 * 1024
@@ -398,13 +400,17 @@ export async function runShell(command: string, cwd: string, timeoutSeconds = 30
     child.stderr.destroy()
   }, Math.max(1, timeoutSeconds) * 1000)
   running.add(child)
+  let signal: string | undefined
   const exit = await new Promise<number>((resolve) => {
     child.on("error", () => resolve(127))
-    child.on("close", (code, signal) => resolve(code ?? (signal ? 128 : 1)))
+    child.on("close", (code, sig) => {
+      if (code === null && sig) signal = sig
+      resolve(code ?? (sig ? 128 : 1))
+    })
   })
   running.delete(child)
   clearTimeout(timer)
-  return { exit: timedOut ? 124 : exit, stdout: clip(stdout), stderr: clip(stderr), timedOut, ms: Date.now() - started }
+  return { exit: timedOut ? 124 : exit, stdout: clip(stdout), stderr: clip(stderr), timedOut, ms: Date.now() - started, ...(signal && !timedOut ? { signal } : {}) }
 }
 
 /** Less time than this cannot run a check at all. */

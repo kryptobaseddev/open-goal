@@ -4,6 +4,7 @@
 // in src/server/, never src/engine/. `root` replaces `this.root`. Moved out of
 // app.ts unchanged (T220, slice 4 of docs/research/app-split-plan.md).
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { constants as osConstants } from "node:os"
 import { join, relative, resolve } from "node:path"
 import type { CleoTaskLink, Contract } from "../contract/types"
 import { CLEO_INSTALL_COMMAND, type Runner } from "../engine/cleo-link"
@@ -55,28 +56,45 @@ export const cleoRun: CleoRun = async (argv) => {
  * red only by its exit says so (bun exited N, or K files did not load: bun leaves
  * a file that fails to load out of the XML, T327). Pure.
  */
-export function judgeJunit(root: string, testFiles: string[], xml: string, run: { exit: number; timedOut?: boolean; stopped?: string }): { report: VitestReport; reason?: string } {
+export function judgeJunit(root: string, testFiles: string[], xml: string | undefined, run: { exit: number; timedOut?: boolean; stopped?: string; signal?: string }): { report: VitestReport; reason?: string } {
   const startTime = Date.now()
   let read: JunitRead = { report: { numTotalTests: 0, numPassedTests: 0, numFailedTests: 0, numPendingTests: 0, success: false, startTime, testResults: [] }, files: [] }
-  let reason: string | undefined
-  try {
-    read = readJunit(xml, startTime)
-  } catch (error) {
-    reason = `bun's JUnit report is ${why(error)}`
-  }
+  let fault: string | undefined
+  if (xml === undefined) fault = "bun wrote no JUnit report"
+  else
+    try {
+      read = readJunit(xml, startTime)
+    } catch (error) {
+      fault = `bun's JUnit report is ${why(error)}`
+    }
   const { report } = read
   const key = (f: string) => relative(root, resolve(root, f))
   const inReport = new Set(read.files.map(key))
   const unloaded = testFiles.filter((f) => !inReport.has(key(f)))
-  const exitText = run.stopped ? `bun test was stopped (${run.stopped})` : run.timedOut ? "bun test timed out" : `bun test exited ${run.exit}`
+  // bun killed by a signal: named by runShell, or by the shell as exit 128+N.
+  const signal = run.signal ?? (run.exit > 128 ? Object.entries(osConstants.signals).find(([, n]) => n === run.exit - 128)?.[0] : undefined)
+  const exitText = run.stopped
+    ? `bun test was stopped (${run.stopped})`
+    : run.timedOut
+      ? "bun test timed out"
+      : signal
+        ? `bun test was killed by ${signal}${run.signal ? "" : ` (exit ${run.exit})`}`
+        : `bun test exited ${run.exit}`
   const red = run.exit !== 0 || run.timedOut || run.stopped
-  reason ??= report.numFailedTests
-    ? `${report.numFailedTests}/${report.numTotalTests} failed`
-    : red
-      ? `${exitText}${unloaded.length ? `; ${unloaded.length} of ${testFiles.length} selected files did not load (${unloaded.join(", ")})` : " with no failing test in its report"}`
-      : report.numTotalTests
-        ? undefined
-        : `bun's JUnit report has no test cases for the ${testFiles.length} selected file(s)`
+  const list = unloaded.join(", ")
+  const notLoaded = unloaded.length ? `${unloaded.length} of ${testFiles.length} selected files did not load (${list.length > 120 ? `${list.slice(0, 117)}...` : list})` : ""
+  const killed = Boolean(run.stopped || run.timedOut || signal)
+  // With no XML bun names no file. A red exit that was no kill means none loaded.
+  const parts = fault
+    ? [fault, ...(red || xml === undefined ? [exitText] : []), ...(xml === undefined && red && !killed && notLoaded ? [notLoaded] : [])]
+    : report.numFailedTests
+      ? [`${report.numFailedTests}/${report.numTotalTests} failed`, ...(notLoaded ? [notLoaded] : [])]
+      : red
+        ? [notLoaded ? exitText : `${exitText} with no failing test in its report`, ...(notLoaded ? [notLoaded] : [])]
+        : report.numTotalTests
+          ? []
+          : [`bun's JUnit report has no test cases for the ${testFiles.length} selected file(s)`]
+  const reason = parts.join("; ") || undefined
   if (reason) report.success = false
   return { report, ...(reason ? { reason } : {}) }
 }
@@ -92,8 +110,10 @@ export async function scopedCleoReport(root: string, testFiles: string[]): Promi
   const quote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`
   const command = `bun test ${testFiles.map(quote).join(" ")} --reporter=junit --reporter-outfile=${quote(xml)}`
   const run = await runShell(command, root, 1800)
-  let text: string
-  try { text = readFileSync(xml, "utf8") } catch { return undefined }
+  // T329: bun writes no XML when no selected file loads or it is killed mid-run;
+  // that is a red report with a reason, not a missing one.
+  let text: string | undefined
+  try { text = readFileSync(xml, "utf8") } catch { text = undefined }
   const { report, reason } = judgeJunit(root, testFiles, text, run)
   const bytes = JSON.stringify(report, null, 2)
   try { writeFileSync(json, bytes) } catch { return undefined }

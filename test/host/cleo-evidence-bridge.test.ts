@@ -453,9 +453,46 @@ describe("an unreadable or empty JUnit report is red with a reason (T329)", () =
     expect(judgeJunit("/r", ["a.test.ts", "test/b.test.ts"], GREEN, { exit: 1 }).reason).toBe("bun test exited 1; 1 of 2 selected files did not load (test/b.test.ts)")
     expect(judgeJunit("/r", ["a.test.ts"], GREEN, { exit: 143, timedOut: true }).reason).toBe("bun test timed out with no failing test in its report")
     expect(judgeJunit("/r", ["a.test.ts"], GREEN, { exit: 1, stopped: "budget" }).reason).toBe("bun test was stopped (budget) with no failing test in its report")
+    expect(judgeJunit("/r", ["a.test.ts", "b.test.ts"], GREEN.replace("<testcase name=\"one\" file=\"a.test.ts\" />", '<testcase name="one" file="a.test.ts"><failure /></testcase>'), { exit: 1 }).reason).toBe("1/1 failed; 1 of 2 selected files did not load (b.test.ts)")
     const failing = GREEN.replace("<testcase name=\"one\" file=\"a.test.ts\" />", '<testcase name="one" file="a.test.ts"><failure message="x" /></testcase>')
     expect(judgeJunit("/r", ["a.test.ts"], failing, { exit: 1 }).reason).toBe("1/1 failed")
   })
+})
+
+// T329 AC2 (review of #150): bun writes no XML when no selected file loads or
+// it is killed mid-run. That is a red report whose reason names the exit, the
+// signal or timeout, and the files that did not load, never "no report".
+test("judgeJunit: a missing report is red with the exit, the signal and the unloaded files", () => {
+  expect(judgeJunit("/r", ["a.test.ts", "b.test.ts"], undefined, { exit: 1 }).reason).toBe("bun wrote no JUnit report; bun test exited 1; 2 of 2 selected files did not load (a.test.ts, b.test.ts)")
+  expect(judgeJunit("/r", ["a.test.ts"], undefined, { exit: 128, signal: "SIGKILL" }).reason).toBe("bun wrote no JUnit report; bun test was killed by SIGKILL")
+  expect(judgeJunit("/r", ["a.test.ts"], undefined, { exit: 137 }).reason).toBe("bun wrote no JUnit report; bun test was killed by SIGKILL (exit 137)")
+  expect(judgeJunit("/r", ["a.test.ts"], undefined, { exit: 124, timedOut: true }).reason).toBe("bun wrote no JUnit report; bun test timed out")
+  const missing = judgeJunit("/r", ["a.test.ts"], undefined, { exit: 0 })
+  expect([missing.report.success, missing.reason]).toEqual([false, "bun wrote no JUnit report; bun test exited 0"])
+})
+
+test("judgeJunit: quoted fault text is capped at about 120 characters", () => {
+  const { reason } = judgeJunit("/r", ["a.test.ts"], `<${"x".repeat(300_000)} />`, { exit: 0 })
+  expect(reason).toStartWith("bun's JUnit report is not valid XML: root element <xxx")
+  expect(reason!.length).toBeLessThan(220)
+  const many = Array.from({ length: 50 }, (_, i) => `test/a-long-directory-name/file-${i}.test.ts`)
+  expect(judgeJunit("/r", many, undefined, { exit: 1 }).reason!.length).toBeLessThan(220)
+})
+
+test("scopedCleoReport: a single file that throws on load, and a killed bun, are red with a reason", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ocgoal-scoped-noxml-"))
+  try {
+    writeFileSync(join(root, "boom.test.ts"), `throw new Error("load failure")\n`)
+    writeFileSync(join(root, "kill.test.ts"), `import { test } from "bun:test"\ntest("killed", () => { process.kill(process.pid, "SIGKILL") })\n`)
+    const boom = await scopedCleoReport(root, ["boom.test.ts"])
+    expect([boom?.passed, boom?.total, boom?.failed]).toEqual([false, 0, 0])
+    expect(boom?.reason).toMatch(/^bun wrote no JUnit report; bun test exited [1-9]\d*; 1 of 1 selected files did not load \(boom\.test\.ts\)$/)
+    const killed = await scopedCleoReport(root, ["kill.test.ts"])
+    expect([killed?.passed, killed?.total]).toEqual([false, 0])
+    expect(killed?.reason).toMatch(/^bun wrote no JUnit report; bun test was killed by SIGKILL/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 // T329 AC3: one linear scan. 10,000 cases in one file took about 2.6 s before
