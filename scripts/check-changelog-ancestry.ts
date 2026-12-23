@@ -30,11 +30,11 @@ export function changelogSection(changelog: string, version: string): string | u
   return lines.slice(start + 1, end < 0 ? undefined : end).join("\n")
 }
 
-/** Every PR number cited as #NNN inside parentheses, such as (#112) or (T284, #104; T286, #110), in order, once. */
+/** Every PR number the section cites as #NNN, in order, once: in parentheses such as (#112) or
+ *  (T284, #104; T286, #110), nested ones, and bare ones. A # inside a word (x#3) or an HTML entity is not. */
 export function citedPRs(section: string): number[] {
   const prs = new Set<number>()
-  for (const group of section.matchAll(/\(([^()]*)\)/g))
-    for (const m of group[1]!.matchAll(/(?<![\w&])#(\d+)\b/g)) prs.add(Number(m[1]))
+  for (const m of section.matchAll(/(?<![\w&#])#(\d+)\b/g)) prs.add(Number(m[1]))
   return [...prs]
 }
 
@@ -62,6 +62,9 @@ export function checkChangelogAncestry(options: {
   const section = changelogSection(changelog, version)
   if (section === undefined) return { version, ref, refCommit, prs: [], errors: [`CHANGELOG has no "## ${version}" section`] }
   const prs = citedPRs(section)
+  // A section that cites nothing would pass vacuously.
+  if (prs.length === 0)
+    return { version, ref, refCommit, prs, errors: ["section cites no PRs; cite each change's PR as (T###, #NNN)"] }
   if (!/^[a-f0-9]{40}$/.test(refCommit)) return { version, ref, refCommit, prs, errors: [`${ref} does not resolve to a commit`] }
   const errors: string[] = []
   for (const pr of prs) {

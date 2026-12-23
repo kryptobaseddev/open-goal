@@ -15,10 +15,15 @@ const CHANGELOG = `# Changelog
 
 - **A fix (T1, #1).** Text with an issue-like word#3 and a heading below.
 - **Two PRs (T2, #2; T3, #1).**
+- Bare #4 and nested (see (T5, #5)).
 
 ### Fixed
 
 - Nothing cited here.
+
+## 1.0.1 — 2026-12-10
+
+- Only task ids (T9).
 
 ## 1.0.0 — 2026-12-01
 
@@ -52,14 +57,18 @@ describe("changelog parsing", () => {
     expect(changelogSection(CHANGELOG, "1.1")).toBeUndefined()
   })
   test("finds each parenthesized #NNN once", () => {
-    expect(citedPRs(changelogSection(CHANGELOG, "1.1.0")!)).toEqual([1, 2])
+    expect(citedPRs("- A (T1, #1). B (T2, #2; T3, #1).")).toEqual([1, 2])
+  })
+  test("finds a bare #NNN and one in nested parentheses, not a # inside a word", () => {
+    expect(citedPRs("- Bare #4, nested (see (T5, #5)), word#3, entity &#38;.")).toEqual([4, 5])
+    expect(citedPRs(changelogSection(CHANGELOG, "1.1.0")!)).toEqual([1, 2, 4, 5])
   })
 })
 
 describe("checkChangelogAncestry against a fixture repo", () => {
   test("passes when every cited merge commit is an ancestor of the ref", () => {
     const r = checkChangelogAncestry({ version: "1.1.0", ref: "v1.1.0", changelog: CHANGELOG, git, mergeCommitOf: () => onMain })
-    expect(r).toMatchObject({ refCommit: tip, prs: [1, 2], errors: [] })
+    expect(r).toMatchObject({ refCommit: tip, prs: [1, 2, 4, 5], errors: [] })
   })
   test("names the PR and merge commit that is not an ancestor", () => {
     const r = checkChangelogAncestry({ version: "1.1.0", ref: "v1.1.0", changelog: CHANGELOG, git, mergeCommitOf: (pr) => (pr === 2 ? offMain : onMain) })
@@ -81,6 +90,11 @@ describe("checkChangelogAncestry against a fixture repo", () => {
     expect(run("1.1.0", "v1.1.0", (pr) => (pr === 1 ? undefined : onMain))).toEqual(["#1 has no merge commit (not merged)"])
     expect(run("2.0.0", "v1.1.0")[0]).toContain('no "## 2.0.0" section')
     expect(run("1.1.0", "v9")).toEqual(["v9 does not resolve to a commit"])
+  })
+  test("a section that cites no PRs is refused, not passed vacuously", () => {
+    const r = checkChangelogAncestry({ version: "1.0.1", ref: "v1.1.0", changelog: CHANGELOG, git, mergeCommitOf: () => onMain })
+    expect(r.prs).toEqual([])
+    expect(r.errors).toEqual(["section cites no PRs; cite each change's PR as (T###, #NNN)"])
   })
 })
 
