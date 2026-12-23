@@ -48,4 +48,12 @@ export function shouldReaskDecision(input: {
 export class DecisionStore extends OwnerReviewStore<DecisionRequest> {
   constructor(file: string, fallback: readonly string[] = []) { super(file, [], fallback) }
   protected reviewChoices(request: DecisionRequest) { return decisionChoices(request) }
+  /** T313: the owner asked for this confirmation too, so no session may withdraw it. */
+  markOwnerRaised(id: string): DecisionRequest | undefined {
+    return this.mutate((data) => {
+      const p = data.requests[id]
+      if (p) p.extra = { ...p.extra, raisedBy: "owner" }
+      return p
+    })
+  }
 }
