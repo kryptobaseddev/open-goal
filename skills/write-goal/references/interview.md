@@ -44,7 +44,7 @@ A **fully specified** goal therefore asks nothing in `continue`; a goal with onl
 
 **Done when** — "What proves it?" [existing commands from recon first: the failing test, the suite, the build, a bench; a new check only if none exists]
 
-**Evidence standard** — "How strict is completion?" [host checks + independent verifier (Recommended) · host checks only (cheapest; semantic criteria need owner sign-off) · strict (verifier re-confirms host checks)]
+**Evidence standard** — "How strict is completion?" [host checks + independent verifier (Recommended) · host checks only (cheapest; semantic criteria need a sign-off) · strict (verifier re-confirms host checks)]. A `human` check is routine unless it carries `owner: true`: the owner, a CLEO decider or a lead outside the goal's lineage may settle it; write `owner: true` only when the owner asks for a personal sign-off.
 
 **Oracles** — "Which files must the worker never change?" [the tests and benchmarks named in Done-when]
 

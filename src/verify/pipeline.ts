@@ -9,10 +9,12 @@ import type { RunState } from "../engine/state"
 import { changedSince, isRepo, matchesAny, storeExcludePaths, worktreeBlob, type GitEnv } from "../util/git"
 import { runShell, tail, type ShellResult } from "../util/shell"
 import { decidedPassRow } from "../engine/flag-decision"
+import type { HumanAct, HumanDecisionProof } from "../engine/human-decision"
+import { why } from "../util/why"
 import { bindingNote, captureFileDigests, demotionReason, inside, staleBindings, type StaleBinding } from "./evidence"
 
-/** T214: the rows of a run's ledger that can decide a recorded human pass. T297: `outcome` reads a `criterion-decided` line. */
-export type LedgerRow = { type: string; criterion?: string; runId?: string; outcome?: unknown }
+/** T214: the rows of a run's ledger that can decide a recorded human pass. T297: `outcome` reads a `criterion-decided` line. T278: `source` and `decision` name a word routed through CLEO (`ocg approve|reject`). */
+export type LedgerRow = { type: string; criterion?: string; runId?: string; outcome?: unknown; source?: unknown; decision?: unknown }
 
 /** Both sides of a host/verifier disagreement, kept verbatim so the verdict says what the host observed. */
 export type Dispute = { host: string; verifier: string; verdict: "not_proven" | "contradicted"; reason?: string }
@@ -31,6 +33,9 @@ export type CheckResult = {
 
 export type VerifierVerdict = { id: string; verdict: "proven" | "not_proven" | "contradicted"; reason?: string; evidence: Array<{ path: string; quote: string }> }
 export type VerifierRun = (input: { contract: Contract; state: RunState; criteria: Criterion[]; host: CheckResult[] }) => Promise<{ verdicts: VerifierVerdict[]; by?: "verifier" | "verifier-fallback"; error?: string }>
+
+/** T278: what verification re-verifies through the cleo CLI for a word routed through CLEO: the decision its ledger line names, the act, and the criterion as the contract states it. */
+export type HumanDecisionCheck = { decisionId: string; act: HumanAct; criterion: Criterion }
 
 export type VerifyOutcome = {
   passed: boolean
@@ -140,7 +145,7 @@ export function checkQuotes(root: string, verdict: VerifierVerdict): { ok: boole
   return { ok: true }
 }
 
-export async function verifyClaim(contract: Contract, state: RunState, deps: { root: string; contractText: string; verifier?: VerifierRun; shell?: typeof runShell; onProgress?: (activity: RunState["activity"]) => void; environment?: string[]; loadCore?: () => Promise<ContractProvider>; /** T214: whether the store is out of the worker's reach where this verification runs. The caller declares it from its own adapter, never from the run record: that is in the same file a worker on an unguarded harness can write. Absent means no guard. */ guarded?: boolean; /** T214: the run's ledger, oldest first. The last owner word on a criterion within THIS run decides whether its recorded human pass counts. */ ledger?: () => LedgerRow[]; /** T214: what THIS PROCESS saw the owner decide on a criterion of this run: the typed command, the form, the TUI or a parent's act, each journaled as it was given. The only approval verification honours. Absent means none can be shown. */ receipts?: (criterionId: string) => "approve" | "reject" | undefined ; /** T283: the contract provider that wrote the run's current lock (lockProviderOf). */ lockProvider?: () => string | undefined; /** T307: the environment git runs in for diff, absent and protect checks; absent means this process's. */ env?: GitEnv }): Promise<VerifyOutcome> {
+export async function verifyClaim(contract: Contract, state: RunState, deps: { root: string; contractText: string; verifier?: VerifierRun; shell?: typeof runShell; onProgress?: (activity: RunState["activity"]) => void; environment?: string[]; loadCore?: () => Promise<ContractProvider>; /** T214: whether the store is out of the worker's reach where this verification runs. The caller declares it from its own adapter, never from the run record: that is in the same file a worker on an unguarded harness can write. Absent means no guard. */ guarded?: boolean; /** T214: the run's ledger, oldest first. The last owner word on a criterion within THIS run decides whether its recorded human pass counts. */ ledger?: () => LedgerRow[]; /** T214: what THIS PROCESS saw the owner decide on a criterion of this run: the typed command, the form, the TUI or a parent's act, each journaled as it was given. The only approval verification honours. Absent means none can be shown. */ receipts?: (criterionId: string) => "approve" | "reject" | undefined ; /** T278: re-verifies through the cleo CLI the decision a word routed through CLEO names (a ledger approve or reject line with `source: "ocg"` and a `decision`), with a bounded timeout. Asked only for such a word on a recorded human pass or fail; absent means none can be proven here, so none is honoured. Verification never writes. */ decision?: (check: HumanDecisionCheck) => Promise<HumanDecisionProof>; /** T283: the contract provider that wrote the run's current lock (lockProviderOf). */ lockProvider?: () => string | undefined; /** T307: the environment git runs in for diff, absent and protect checks; absent means this process's. */ env?: GitEnv }): Promise<VerifyOutcome> {
   const { root } = deps
   const integrity: string[] = []
   const lock = await checkLock(deps.contractText, state.lock, deps.loadCore)
@@ -187,12 +192,62 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
   const lastWord = (id: string) => mine.findLast((e) => (e.type === "approve" || e.type === "reject") && e.criterion === id && (e.runId === undefined || e.runId === state.runId))
   // An approval counts only when THIS process saw it: both files are writable by an unguarded worker, so a restarted process asks the owner again.
   const seen = (id: string) => deps.receipts?.(id)
-  const ownerFinal = (id: string) => signedOff(id) && guarded && seen(id) === "approve" && lastWord(id)?.type === "approve"
+  // T278: a word may be routed through CLEO instead of given in this process:
+  // `ocg approve|reject` writes it with `source: "ocg"` and the decision it
+  // verified (src/engine/human-decision.ts). The files are still no proof on
+  // their own (a worker on an unguarded harness writes them), so the engine
+  // re-verifies the named decision through its own cleo runner. Proven, the
+  // word stands exactly like the owner's: with or without a write guard or a
+  // receipt this process saw, on a tick harness too, because the proof is
+  // CLEO's record. Not proven, it is not honoured, and the verdict names the
+  // decision. Verification reads only; it writes nothing.
+  const routed = (id: string): { decisionId: string; act: HumanAct } | undefined => {
+    const word = lastWord(id)
+    const decisionId = typeof word?.decision === "string" ? word.decision.trim() : ""
+    return word?.source === "ocg" && decisionId ? { decisionId, act: word.type as HumanAct } : undefined
+  }
+  const isRouted = (id: string) => lastWord(id)?.source === "ocg"
+  const humanFailed = (id: string) => state.criteria[id]?.status === "fail" && state.criteria[id]?.by === "human"
+  const unproven = (why: string): HumanDecisionProof => ({ proven: false, why })
+  const proofs = new Map<string, HumanDecisionProof>()
+  for (const c of [...contract.criteria, ...contract.invariants]) {
+    const route = routed(c.id)
+    if (!route || !(signedOff(c.id) || humanFailed(c.id))) continue
+    const check: HumanDecisionCheck = { ...route, criterion: c }
+    // Only a kind:human criterion can be settled by a decision; anything else is refused without a cleo call.
+    proofs.set(
+      c.id,
+      c.check.kind !== "human"
+        ? unproven(`${c.id} is a ${c.check.kind} check, which a CLEO decision cannot settle`)
+        : !deps.decision
+          ? unproven("the decision was not re-verified on this path")
+          : await Promise.resolve()
+              .then(() => deps.decision!(check))
+              .catch((error: unknown) => unproven(`the cleo CLI could not be asked (${why(error)})`)),
+    )
+  }
+  const routedFinal = (id: string) => proofs.get(id)?.proven === true && routed(id)?.act === "approve"
+  const ownerFinal = (id: string) => {
+    if (!signedOff(id) || lastWord(id)?.type !== "approve") return false
+    return isRouted(id) ? routedFinal(id) : guarded && seen(id) === "approve"
+  }
+  /** T278: the verdict text for a criterion whose last word is routed through CLEO and whose record is a human pass or fail. It names the decision, honoured or not. */
+  const routedDetail = (id: string): string => {
+    const route = routed(id)
+    const proof = proofs.get(id)
+    const approved = route?.act === "approve"
+    if (proof?.proven && approved && signedOff(id)) return `approved through CLEO decision ${route!.decisionId} by ${proof.decider} (${proof.recorder})`
+    if (proof?.proven && !approved && humanFailed(id)) return `rejected through CLEO decision ${route!.decisionId} by ${proof.decider} (${proof.recorder})`
+    if (!proof?.proven) return `${approved ? "A human pass" : "A rejection"} routed through CLEO decision ${route?.decisionId ?? "(none)"} is not honoured: ${proof ? proof.why : "the decision was not re-verified on this path"}`
+    return `CLEO decision ${route!.decisionId} is proven as ${approved ? "an approval" : "a rejection"} by ${proof.decider}, but ${id} is recorded as ${state.criteria[id]?.status}${signedOff(id) ? " by a human" : ""}: the record and the decision disagree, so the pass is not honoured`
+  }
   /** Why a recorded human pass is not honoured; undefined when it is honoured, or when none is recorded. */
   const notHonoured = (id: string): string | undefined => {
     if (!signedOff(id) || ownerFinal(id)) return undefined
-    if (!guarded) return "a human pass is not honoured on this path: it has no write guard, so the record could be the worker's own. Sign it off on OpenCode, or with a phase-C signature."
     const word = lastWord(id)
+    // T278: a routed word is judged by its decision alone, whatever the guard or the receipts say.
+    if (word?.source === "ocg") return routed(id) ? routedDetail(id) : "a human pass is not honoured: its last recorded word says it was routed through CLEO but names no decision"
+    if (!guarded) return "a human pass is not honoured on this path: it has no write guard, so the record could be the worker's own. Sign it off on OpenCode, or with a phase-C signature."
     if (seen(id) === "reject" || word?.type === "reject") return "a human pass is not honoured: the owner's last recorded decision on this criterion in this run is a rejection"
     if (!word) return "a human pass is not honoured without a journaled approval of this criterion in this run"
     if (seen(id) === undefined) return "a human pass is not honoured without an approval this engine process saw the owner give: it was recorded before a restart, or written by someone else. Approve it again."
@@ -280,7 +335,9 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
   const needsHuman = contract.criteria.filter((c) => c.check.kind === "human" && !ownerFinal(c.id)).map((c) => c.id)
   for (const c of contract.criteria.filter((c) => c.check.kind === "human")) {
     // T214: a recorded pass counts only when it is honoured; otherwise the line says why.
-    results.push({ id: c.id, pass: ownerFinal(c.id), by: "human", detail: ownerFinal(c.id) ? "approved by the owner" : (notHonoured(c.id) ?? "awaiting owner sign-off") })
+    // T278: a recorded pass or fail whose last word is routed through CLEO names that decision, honoured or not.
+    const throughCleo = routed(c.id) !== undefined && (signedOff(c.id) || humanFailed(c.id))
+    results.push({ id: c.id, pass: ownerFinal(c.id), by: "human", detail: throughCleo ? routedDetail(c.id) : ownerFinal(c.id) ? "approved by the owner" : (notHonoured(c.id) ?? "awaiting owner sign-off") })
   }
 
   const required = new Set([...contract.criteria.filter((c) => c.essential).map((c) => c.id), ...contract.invariants.map((c) => c.id)])

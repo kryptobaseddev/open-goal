@@ -13,7 +13,7 @@ Most goal loops let the model declare itself done. Research and user reports say
 | | |
 |---|---|
 | Structured contract | `goal.yaml`: outcome, binary criteria with real checks, invariants, protected test files, non-goals, plan, assumptions, optional budget |
-| Host-verified completion | command / file / contains / absent / diff checks run by the plugin; verifier with quote re-reading; owner sign-off criteria |
+| Host-verified completion | command / file / contains / absent / diff checks run by the plugin; verifier with quote re-reading; sign-off criteria (`human`: yours when the contract says `owner: true`, otherwise routine) |
 | Honest loop | progress measured by worktree change, stall and blocker detection, zero-token waits, budget wrap-up, Esc pauses |
 | Compaction-proof | the contract is rendered into every request, never kept only in history |
 | Live TUI | sidebar card, status pill, banner when you are needed, toasts and desktop notifications |
@@ -54,6 +54,10 @@ Pin a version. A git tag still works as a spec: `github:kryptobaseddev/open-goal
 | `cleo-goal claim --summary <text> [--evidence C1=<note> ...]` | records a claim from a harness with no OCG tools |
 | `cleo-goal start <slug> --session <id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--json]` | starts a validated goal through the runtime. The provenance flags (CLEO decision D001: who started it, for whom, under which delegation, from where; and which agent) are optional, any order, as `--flag value` or `--flag=value`, each a single line of at most 200 characters, else `E_USAGE`; an empty value is absent, and an absent `--actor` or `--agent` falls back to `CLEO_SESSION_ID` or `CLEO_AGENT_ID`. They are recorded verbatim as `provenance` on the run and its `start` ledger line. With `--json`, stdout is exactly one object: `{"ok":true,"runId","slug","harness","lock"}` (plus `"provenance"` when given), or `{"ok":false,"code","reason"}` with a non-zero exit (codes below); warnings go to stderr only |
 | `cleo-goal status --json <slug>` | one goal, read-only, in the stable `open-goal.status/v1` schema below; works for a live, finished (archived included) or missing goal |
+| `cleo-goal pending --json` | every `kind: human` criterion a live run still waits for, oldest run first, read-only: `{"ok":true,"pending":[{"slug","runId","lock","sessionID","status","criterion":{"id","statement","ask","essential","owner"},"question","request"}]}`; exit 1 `{"ok":false,"code","reason"}` (`E_STATE_CORRUPT`, `E_CONTRACT`, `E_INTERNAL`) |
+| `cleo-goal approve <slug> --criterion <C-id> --run <runId> --lock <lock> --decision <cleo decision id>` (`reject` takes the same flags) | settles one `kind: human` criterion through a CLEO decision. The decision is proven through the cleo CLI before anything is written: it names exactly this criterion of this run and is the owner's own answer, or — for a criterion the contract did not mark `owner: true` — a stored decision that an agent `OCGOAL_DECIDER_AGENTS` accepts recorded from outside the goal's lineage (the run's sessions, its handoff, and the CLEO session and agent its start recorded). Then run.json carries the criterion as passed or failed by a human and the ledger gets the line that names the decision and who decided. `{"ok":true,"criterion","act","decision","decider"}`; exit 1 `{"ok":false,"code","reason"}` (`E_DECISION_UNPROVEN`, `E_TARGET`, `E_CRITERION`, `E_CONTRACT`, `E_STATE_CORRUPT`, `E_STALE_WRITE`, `E_INTERNAL`), exit 2 usage; a refusal writes nothing |
+
+`OCGOAL_DECIDER_AGENTS` names the CLEO agent ids whose stored decisions may settle a routine human criterion: comma-separated, trimmed, blanks dropped, duplicates kept once. It is read from the environment of whichever process verifies (the engine's, the bin's, the tick's) and must never be set from a contract or a run record. The default is empty, so only the owner's own answer settles anything. List only agent ids that no worker in this project runs as, because any process can set `CLEO_AGENT_ID` for its own cleo call: an agent id is the caller's word, not proof. The engine's own decider records carry no identity, and are refused as stored decisions for a human criterion until CLEO can attest the recorder.
 
 The goal/v1 contract comes from the optional peer `@cleocode/core` when it is installed, else from the bundled copy, except on the hot paths: `tick` and `status` (with or without `--json` and a slug) always use the bundled copy and never import `@cleocode/core`, which keeps about 60 ms off each cold run (owner decision D002). `start`, `goal_status`, amendments and the in-process engine still prefer core.
 
@@ -184,7 +188,7 @@ plan:
   - {id: S2, title: Fix them, proves: [C1, C2], depends_on: [S1]}
 ```
 
-Check kinds: `command` (exit code / output expectations, timeout, repeated runs, `live` re-runs after file changes) · `file` · `contains` · `absent` (no match may remain) · `diff` (paths unchanged since start) · `verifier` (independent read-only judge that must quote files) · `human` (your sign-off). Optional: `scope`, `constraints`, `assumptions`, `budget {turns, wall, tokens, cost_usd}`, `stop`, `autonomy`, `verification {mode, max_rejections}`. Full reference: [skills/write-goal/references/goal-schema.md](skills/write-goal/references/goal-schema.md).
+Check kinds: `command` (exit code / output expectations, timeout, repeated runs, `live` re-runs after file changes) · `file` · `contains` · `absent` (no match may remain) · `diff` (paths unchanged since start) · `verifier` (independent read-only judge that must quote files) · `human` (a sign-off: routine, so the owner, a CLEO decider or a lead outside the goal's lineage may settle it; `owner: true` reserves it for the owner, and `goal_validate` warns when a human check leaves that out). Optional: `scope`, `constraints`, `assumptions`, `budget {turns, wall, tokens, cost_usd}`, `stop`, `autonomy`, `verification {mode, max_rejections}`. Full reference: [skills/write-goal/references/goal-schema.md](skills/write-goal/references/goal-schema.md).
 
 ## Commands
 
@@ -197,7 +201,7 @@ Check kinds: `command` (exit code / output expectations, timeout, repeated runs,
 | `/goal verify` | run the completion checks now |
 | `/goal amend` · `/goal amend confirm` | propose / re-lock an owner-edited contract (generation-bound audit trail) |
 | `/goal archive` | demote a finished goal to `.opencode/goals-archive/` (never deleted; the registry still answers "was this ever a goal?") |
-| `/goal approve C3` · `/goal reject C3 <why>` | sign off on a `human` criterion |
+| `/goal approve C3` · `/goal reject C3 <why>` | sign off on a `human` criterion (a routine one may also be settled through CLEO: `cleo-goal approve`) |
 | `/goal abort` | stop the run for good (ledger and evidence stay) |
 | `/goal validate <slug>` · `/goal list [all]` | check a contract · list live (+archived) goals; a machine-level registry also lists goals across projects |
 | `/goal cleo` · `/goal cleo install\|init\|sync` | probe the CLEO CLI and this project's `.cleo` workspace (initialized / uninitialized / CLI absent); `install`/`init` run the exact documented command **only on your explicit choice** (never silent, never sudo); `sync [<slug>] T123[@sha] …` records genuine per-gate CLEO evidence and completes the linked tasks through the CLI |

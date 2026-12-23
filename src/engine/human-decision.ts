@@ -1,0 +1,316 @@
+// T278 — a kind:human criterion decided through CLEO.
+//
+// Owner ruling 2026-12-22: a goal brings something to the human only when it
+// vastly changes the core direction, and a human path stays only where the
+// contract explicitly names the owner. A kind:human criterion is routine
+// unless it carries `owner: true`: the owner may still answer it, and so may
+// a decider CLEO accepted from outside the goal's lineage (System One or a
+// non-author council panel, T298, or a lead). This is the one module that
+// binds a CLEO decision to one criterion of one run and proves it:
+//
+//   humanQuestion / humanAskRequest   the exact question every path carries
+//   pendingHumanDecisions             what a live run still waits for
+//   verifyOwnerAnswer                 read 1 alone: the owner's own answer to
+//                                     one question (T297 AC6 reuses it)
+//   verifyHumanDecision               two read-only cleo CLI reads, in order,
+//                                     each bounded, each failing closed
+//
+// Who may settle a routine criterion is proved, not asserted: the owner's own
+// answer; or a stored decision recorded by an agent the owner's environment
+// accepts (acceptedDecisionAgents) from outside the lineage, and only where
+// the lineage is known to be whole. List only agent ids that no worker in
+// this project runs as, because any process can set CLEO_AGENT_ID for its own
+// cleo call. The engine's own decider records carry no identity and are
+// refused as stored decisions until CLEO can attest the recorder.
+//
+// The cleo CLI (2026.12.18) has neither `ask show` nor `memory decision-get`
+// yet: both are the agreed proposal being added on the CLEO side, so their
+// argv and the parsing of their answers live here and nowhere else, and the
+// real shape is a one-file change. No Bun, no OpenCode, no file access: the
+// caller supplies the cleo runner (src/cli/cleo-runner.ts for the bin,
+// src/server/cleo-host.ts for the engine). Nothing here writes.
+
+import type { Contract, Criterion, HumanCheck } from "../contract/types"
+import { cleoRefusal, type CleoRun } from "./cleo-bridge"
+import { envelope } from "./cleo-rollup"
+import { TIMED_OUT, within } from "./decider"
+import { isTerminal, type RunState } from "./state"
+import { why } from "../util/why"
+
+export type HumanAct = "approve" | "reject"
+
+/** A kind:human criterion of a contract. */
+export type HumanCriterion = Criterion & { check: HumanCheck }
+export const isHumanCriterion = (c: Criterion): c is HumanCriterion => c.check.kind === "human"
+
+type GoalRef = { slug: string; runId: string }
+type Asked = Pick<Criterion, "id"> & { check: Pick<HumanCheck, "ask"> }
+
+/** T278: the one question a decision for `criterion` of this run carries, exactly. A CLEO record must quote it, so a decision is bound to one criterion of one run. */
+export function humanQuestion(goal: GoalRef, criterion: Asked): string {
+  return `[goal ${goal.slug} run ${goal.runId}] ${criterion.id}: ${criterion.check.ask}`
+}
+
+/** The request `cleo ask <task> --request` parks: the question and its two answers. */
+export type HumanAskRequest = { question: string; options: Array<{ label: string; description: string }>; recommended: string }
+
+/** T278: the request an orchestrator parks so the owner can answer this criterion where CLEO asks. */
+export function humanAskRequest(goal: GoalRef, criterion: Asked): HumanAskRequest {
+  return {
+    question: humanQuestion(goal, criterion),
+    options: [
+      { label: "Approve", description: `Record ${criterion.id} as passed.` },
+      { label: "Reject", description: `Record ${criterion.id} as failed; put the reason in the note.` },
+    ],
+    recommended: "Approve",
+  }
+}
+
+/** T278: whether a criterion is recorded as decided by a human: a pass or a fail `by: "human"`. Anything else (unknown, stale, a host or verifier result) is unsettled. */
+export function humanSettled(state: Pick<RunState, "criteria">, id: string): boolean {
+  const recorded = state.criteria[id]
+  return recorded?.by === "human" && (recorded.status === "pass" || recorded.status === "fail")
+}
+
+/** One unsettled human criterion, with the question to route and the request that parks it. */
+export type PendingHumanDecision = { criterion: HumanCriterion; question: string; request: HumanAskRequest }
+
+/** T278: the human criteria of a live run that nobody has settled (humanSettled), in contract order. A finished run has none. */
+export function pendingHumanDecisions(contract: Contract, state: Pick<RunState, "slug" | "runId" | "status" | "criteria">): PendingHumanDecision[] {
+  if (isTerminal(state.status)) return []
+  return contract.criteria.filter(isHumanCriterion).filter((c) => !humanSettled(state, c.id)).map((c) => ({ criterion: c, question: humanQuestion(state, c), request: humanAskRequest(state, c) }))
+}
+
+/**
+ * T278: the goal's lineage as far as a run record states it: every identity
+ * the record carries about who ran, launched, wrote or started the run — the
+ * run's session, the session that wrote its row, the parent that launched it,
+ * every session it was attached away from or handed to, the agent its worker
+ * was handed to, and the CLEO identities its start recorded (who asked for
+ * the start, which agent asked, for whom). A CLEO record whose recorder
+ * session, or agent, is one of these was written from inside the lineage.
+ */
+export function humanLineage(run: Pick<RunState, "sessionID" | "writtenBy" | "parentSessionID" | "workers" | "handoff" | "provenance">): string[] {
+  const ids = [run.sessionID, run.writtenBy?.sessionID, run.parentSessionID, ...(run.workers ?? []), run.handoff?.fromSessionID, run.handoff?.toSessionID, run.handoff?.agent, run.provenance?.actor, run.provenance?.agent, run.provenance?.onBehalfOf]
+  return [...new Set(ids.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map((id) => id.trim()))]
+}
+
+export type HumanDecisionRequest = {
+  /** The CLEO decision id the receipt names. */
+  decisionId: string
+  act: HumanAct
+  goal: GoalRef
+  /** The criterion as the locked contract states it; `owner` is true only for an owner-named criterion. */
+  criterion: { id: string; statement: string; ask: string; owner: boolean }
+  /** T278: the goal's lineage (humanLineage, and what else the caller knows): the recorder session of a stored decision must not be among these, nor its agent. */
+  lineage: string[]
+  /**
+   * T278: why the lineage may be incomplete (the host's session list failed
+   * closed: engine/authority.ts listHostSessions). A plain subagent the worker
+   * spawned is in the lineage while no run record names it, so when this is
+   * set no stored decision is proven: a recorder cannot be shown to be outside
+   * the lineage. The owner's own answer is unaffected.
+   */
+  lineageIncomplete?: string
+  /**
+   * T278: the CLEO agent ids a stored decision may be recorded under
+   * (acceptedDecisionAgents: the owner's environment, never a contract or a
+   * run record). Empty means none is: no stored decision is proven. A
+   * missing value is read as empty.
+   */
+  acceptedAgents: string[]
+}
+
+/** The environment variable that names the accepted recorder agents: comma-separated CLEO agent ids. */
+export const ACCEPTED_DECISION_AGENTS_VAR = "OCGOAL_DECIDER_AGENTS"
+
+/**
+ * T278: the CLEO agent ids whose stored decisions may settle a routine human
+ * criterion, from the owner's environment (`OCGOAL_DECIDER_AGENTS`):
+ * comma-separated, trimmed, blank items dropped, de-duplicated, first order
+ * kept. Unset or empty gives `[]`, and an empty list proves no stored
+ * decision: only the owner's own answer settles anything until the owner
+ * names an agent. This is read from the environment of the process that
+ * verifies (the engine's, the bin's, the tick's) and never from a contract or
+ * a run record, which a worker could write. List only ids that no worker in
+ * this project runs as: any process can set CLEO_AGENT_ID for its own cleo
+ * call, so an agent id is the caller's word.
+ */
+export function acceptedDecisionAgents(env: Record<string, string | undefined>): string[] {
+  return [...new Set((env[ACCEPTED_DECISION_AGENTS_VAR] ?? "").split(",").map((id) => id.trim()).filter(Boolean))]
+}
+
+/** T278: a contract criterion as the decision request states it. A check that is not `kind: human` carries no question, and verifyHumanDecision refuses it. */
+export function humanDecisionCriterion(criterion: Criterion): HumanDecisionRequest["criterion"] {
+  const human = isHumanCriterion(criterion)
+  return { id: criterion.id, statement: criterion.statement, ask: human ? criterion.check.ask : "", owner: human && criterion.check.owner === true }
+}
+
+/** T278: `proven` names who decided and which record says so; otherwise `why`, for the refusal and the verdict line. */
+export type HumanDecisionProof = { proven: true; decider: "owner" | "decider"; recorder: string } | { proven: false; why: string }
+
+/** T278: how long each cleo read may take, ms (the decider's per-call deadline). */
+export const HUMAN_DECISION_TIMEOUT_MS = 10_000
+
+const OPTION: Record<HumanAct, string> = { approve: "Approve", reject: "Reject" }
+/** T298: how a recorded decision ends. */
+const ARROW: Record<HumanAct, string> = { approve: "→ yes", reject: "→ no" }
+
+const record = (value: unknown): Record<string, unknown> | undefined => (typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined)
+const text = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0
+const shown = (value: unknown) => (value === undefined ? "nothing" : value === null ? "null" : typeof value === "string" ? `"${value}"` : typeof value === "object" ? JSON.stringify(value) : String(value))
+const same = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase()
+
+/** The option label an answer record names: a string, or the `label` of an option record; undefined when it names none. */
+const optionOf = (answer: Record<string, unknown>): string | undefined => {
+  const option = typeof answer.option === "string" ? answer.option : record(answer.option)?.label
+  return text(option) ? option : undefined
+}
+
+/**
+ * Why the record of `cleo ask show` is not the owner's answer of exactly
+ * `option` to exactly `question`; undefined when it is. `questionWhy` is the
+ * reason given when the question differs: any question a caller needs the
+ * owner's answer to, or a criterion's.
+ */
+function ownerAnswerWhy(data: Record<string, unknown>, id: string, question: string, option: string, questionWhy = "its question is not the question asked"): string | undefined {
+  if (data.id !== id) return text(data.id) ? `the record names decision ${data.id}, not ${id}` : "the record names no decision id"
+  if (data.question !== question) return questionWhy
+  if (data.answer === undefined || data.answer === null) return "it is unanswered"
+  const answer = record(data.answer)
+  if (!answer) return "its answer is not a record"
+  const chosen = optionOf(answer)
+  if (!chosen) return "its answer names no option"
+  if (data.answeredBy !== "owner") return `it was answered by ${shown(data.answeredBy)}, not the owner`
+  if (data.via !== "ask-tool" && data.via !== "mbx-owner") return `it was answered through ${shown(data.via)}, which is not an owner channel (ask-tool, or mbx-owner with a source)`
+  if (data.via === "mbx-owner" && !text(data.source)) return "it was answered through mbx-owner with no source named"
+  if (!same(chosen, option)) return `the owner's answer is "${chosen.trim()}", not ${option.trim()}`
+  return undefined
+}
+
+/**
+ * Why the record of `cleo memory decision-get` is not an accepted decider's
+ * `act` on this criterion; undefined when it is. `decidedBy: "owner"` is
+ * refused like any other value: on a stored record that is only the caller's
+ * word, and the owner's own answer is read by `ask show`. T278: the recorder
+ * must be a named, accepted agent (`accepted`, from the owner's environment),
+ * and outside the lineage.
+ */
+function storedDecisionWhy(data: Record<string, unknown>, id: string, question: string, act: HumanAct, barred: Set<string>, accepted: readonly string[]): string | undefined {
+  const agent = typeof data.agent === "string" ? data.agent.trim() : ""
+  if (!accepted.length) return `no recorder agent is accepted, so a stored decision proves nothing (${ACCEPTED_DECISION_AGENTS_VAR} lists none; this one was recorded by ${agent ? `"${agent}"` : "no named agent"})`
+  if (data.id !== id) return text(data.id) ? `the record names decision ${data.id}, not ${id}` : "the record names no decision id"
+  if (!agent) return `it names no recorder agent, and only a decision recorded by an accepted agent (${accepted.join(", ")}) counts`
+  if (!accepted.includes(agent)) return `its recorder agent "${agent}" is not an accepted decider agent (${ACCEPTED_DECISION_AGENTS_VAR} lists: ${accepted.join(", ")})`
+  if (data.confirmationState !== "accepted") return `its confirmation state is ${shown(data.confirmationState)}, not accepted`
+  if (data.decidedBy === "owner") return 'it says the owner decided it, but on a stored record that is only the caller\'s word: the owner\'s own answer is the only proof of that'
+  if (data.decidedBy !== "agent" && data.decidedBy !== "council") return `it was recorded as decided by ${shown(data.decidedBy)}; only an agent (System One) or a council is an accepted decider`
+  const decision = typeof data.decision === "string" ? data.decision.trim() : ""
+  if (!decision.startsWith(question)) return "its decision text does not name this criterion of this run"
+  // The answer is what follows the question: it begins and ends with the arrow T298 writes, so "→ no; → yes" is no yes.
+  const tail = decision.slice(question.length).trim()
+  if (!tail.startsWith(ARROW[act]) || !tail.endsWith(ARROW[act])) return `its decision does not answer "${ARROW[act]}" (${act})`
+  const session = typeof data.sessionId === "string" ? data.sessionId.trim() : ""
+  if (!session) return "it names no recorder session"
+  if (barred.has(session)) return `its recorder session ${session} is in the goal's lineage`
+  if (barred.has(agent)) return `its recorder agent ${agent} is in the goal's lineage`
+  return undefined
+}
+
+const read = async (runCleo: CleoRun, argv: string[], timeoutMs: number): Promise<{ data: Record<string, unknown> } | { failed: string }> => {
+  const label = `cleo ${argv.slice(0, 2).join(" ")}`
+  let out: { stdout: string; exit: number } | typeof TIMED_OUT
+  try {
+    out = await within(runCleo(argv), timeoutMs)
+  } catch (error) {
+    return { failed: `${label} could not be run (${why(error)})` }
+  }
+  if (out === TIMED_OUT) return { failed: `${label} did not answer within ${timeoutMs} ms` }
+  if (out.exit !== 0) return { failed: `${label} → exit ${out.exit}: ${cleoRefusal(out.stdout)}` }
+  const data = record(envelope(out.stdout)?.data)
+  return data ? { data } : { failed: `${label} returned no usable envelope` }
+}
+
+/** T297 AC6: the owner's answer a caller needs proven: to one decision, one exact question, with one option. */
+export type OwnerAnswerRequest = {
+  decisionId: string
+  question: string
+  option: string
+  /** The reason given when the record's question is another; default "its question is not the question asked". verifyHumanDecision words it for a criterion. */
+  questionWhy?: string
+}
+
+/** T297 AC6: `proven` names the channel the owner answered through and the option they chose; otherwise `why`. */
+export type OwnerAnswerProof = { proven: true; via: string; option: string } | { proven: false; why: string }
+
+/**
+ * T297 AC6: read 1 on its own. Prove, through `cleo ask show <id> --json`,
+ * that the OWNER answered exactly `question` with exactly `option`: the
+ * record is this decision, its question is this question byte for byte,
+ * `answeredBy` is `owner`, `via` is `ask-tool` or `mbx-owner` (with a
+ * source), and the option chosen is `option` (trimmed, case-insensitive).
+ * Bounded by `timeoutMs`; anything else is "not proven" with the reason, and
+ * nothing is written. verifyHumanDecision uses it for its first read.
+ */
+export async function verifyOwnerAnswer(runCleo: CleoRun, request: OwnerAnswerRequest, timeoutMs = HUMAN_DECISION_TIMEOUT_MS): Promise<OwnerAnswerProof> {
+  const decisionId = typeof request.decisionId === "string" ? request.decisionId.trim() : ""
+  if (!decisionId) return { proven: false, why: "the receipt names no decision id" }
+  if (!text(request.question)) return { proven: false, why: "the request names no question" }
+  const option = typeof request.option === "string" ? request.option.trim() : ""
+  if (!option) return { proven: false, why: "the request names no option" }
+  const asked = await read(runCleo, ["ask", "show", decisionId, "--json"], timeoutMs)
+  if ("failed" in asked) return { proven: false, why: asked.failed }
+  const notOwner = ownerAnswerWhy(asked.data, decisionId, request.question, option, request.questionWhy)
+  if (notOwner) return { proven: false, why: `cleo ask show ${decisionId}: ${notOwner}` }
+  return { proven: true, via: String(asked.data.via), option: optionOf(record(asked.data.answer)!)!.trim() }
+}
+
+/**
+ * T278: prove, through the cleo CLI, that decision `decisionId` settled
+ * `criterion` of this run with `act`, and that an accepted decider gave it.
+ * Two reads, in this order, each bounded by `timeoutMs`, each failing closed:
+ *
+ *   1. `cleo ask show <id> --json`: the owner's own answer (verifyOwnerAnswer):
+ *      this decision, this exact question, answered by `owner` through
+ *      `ask-tool` or `mbx-owner` (with a source), choosing the act's option.
+ *      It settles any criterion, an owner-named one included.
+ *   2. `cleo memory decision-get <id> --json`: a stored decision (T298). It
+ *      must be this decision, `accepted`, decided by an `agent` or a
+ *      `council`, its text this question followed by `→ yes` / `→ no` for the
+ *      act, recorded by an agent the owner's environment accepts
+ *      (`acceptedAgents`) from a session outside `lineage`, for a criterion
+ *      the contract did not name the owner for. With no accepted agent, or
+ *      while `lineageIncomplete` is set, no stored decision is proven.
+ *
+ * Anything else, a missing field, a malformed envelope, a non-zero exit or a
+ * timeout is "not proven" with the reason. Nothing is accepted on partial
+ * evidence, and nothing is written.
+ */
+export async function verifyHumanDecision(runCleo: CleoRun, request: HumanDecisionRequest, timeoutMs = HUMAN_DECISION_TIMEOUT_MS): Promise<HumanDecisionProof> {
+  const decisionId = typeof request.decisionId === "string" ? request.decisionId.trim() : ""
+  const refuse = (why: string): HumanDecisionProof => ({ proven: false, why })
+  if (!decisionId) return refuse("the receipt names no decision id")
+  if (request.act !== "approve" && request.act !== "reject") return refuse(`${shown(request.act)} is not approve or reject`)
+  if (!text(request.goal?.slug) || !text(request.goal?.runId)) return refuse("the request names no goal slug and run id")
+  if (!text(request.criterion?.id) || !text(request.criterion?.ask)) return refuse(`${request.criterion?.id ?? "the criterion"} is not a kind:human check: a CLEO decision settles nothing else`)
+  if (!Array.isArray(request.lineage)) return refuse("the request carries no lineage, so nobody can be shown to be outside it")
+  const barred = new Set(request.lineage.filter((id) => typeof id === "string" && id.trim()).map((id) => id.trim()))
+  // A missing list of accepted agents is read as empty: nothing is accepted.
+  const accepted = Array.isArray(request.acceptedAgents) ? request.acceptedAgents.filter((id) => typeof id === "string" && id.trim()).map((id) => id.trim()) : []
+  const question = humanQuestion(request.goal, { id: request.criterion.id, check: { ask: request.criterion.ask } })
+
+  // 1. The owner's answer.
+  const owner = await verifyOwnerAnswer(runCleo, { decisionId, question, option: OPTION[request.act], questionWhy: "its question is not this criterion's question for this run" }, timeoutMs)
+  if (owner.proven) return { proven: true, decider: "owner", recorder: `owner via ${owner.via}` }
+  const lead = `${owner.why}; `
+
+  // 2. A stored decision. An owner-named criterion takes the owner's answer only, and an incomplete lineage
+  //    can show no recorder to be outside it, so in either case the read is not even made.
+  if (request.criterion.owner) return refuse(`${lead}an owner-named criterion is settled by the owner's own answer alone, never by a stored decision`)
+  if (request.lineageIncomplete) return refuse(`${lead}the host's session list is incomplete (${request.lineageIncomplete}), so a recorder cannot be shown to be outside the goal's lineage`)
+  const stored = await read(runCleo, ["memory", "decision-get", decisionId, "--json"], timeoutMs)
+  if ("failed" in stored) return refuse(lead + stored.failed)
+  const notDecider = storedDecisionWhy(stored.data, decisionId, question, request.act, barred, accepted)
+  if (notDecider) return refuse(`${lead}cleo memory decision-get ${decisionId}: ${notDecider}`)
+  return { proven: true, decider: "decider", recorder: `${String(stored.data.decidedBy)} ${String(stored.data.sessionId).trim()} (${String(stored.data.agent).trim()})` }
+}

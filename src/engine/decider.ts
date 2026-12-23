@@ -54,9 +54,9 @@ export interface Decider {
   decide(request: DeciderRequest): Promise<DeciderOutcome>
 }
 
-const TIMED_OUT = Symbol("timeout")
-/** The promise's value, or TIMED_OUT once ms pass (the work is abandoned, not awaited). */
-async function within<T>(work: Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {
+export const TIMED_OUT = Symbol("timeout")
+/** The promise's value, or TIMED_OUT once ms pass (the work is abandoned, not awaited). T278: the human-decision reads race the same way. */
+export async function within<T>(work: Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {
   let timer: ReturnType<typeof setTimeout> | undefined
   const deadline = new Promise<typeof TIMED_OUT>((resolve) => { timer = setTimeout(() => resolve(TIMED_OUT), ms) })
   try {

@@ -103,10 +103,13 @@ export const HOST_LIST_DEADLINE_MS = 2000
  * (the worker may sit under this directory while a subagent it spawned is filed under another).
  * Fails closed (`complete: false` with why): no `session.list` (the 2.0.22 typed API has none), a throw or rejection on any page,
  * a malformed page or entry, over 50 pages, past `deadlineMs`, or a merged list that does not name `mustInclude` (the worker's session).
+ * The deadline holds when the read settles as well as by the timer: a busy loop can hold the timer back while the read runs long, and
+ * the read's continuations then run before the due timer, so a read that settles only after `deadlineMs` is incomplete all the same.
  */
 export async function listHostSessions(session: unknown, directory: string, mustInclude: string, deadlineMs = HOST_LIST_DEADLINE_MS): Promise<HostSessionList> {
   const host = session as { list?: (query: Record<string, unknown>) => unknown } | null | undefined
   if (typeof host?.list !== "function") return { sessions: [], complete: false, why: "the host's session surface has no list" }
+  const startedAt = performance.now()
   const read = async (query: Record<string, unknown>, label: string) => {
     const out: SessionLink[] = []
     const seen = new Set<string>()
@@ -133,6 +136,8 @@ export async function listHostSessions(session: unknown, directory: string, must
   }
   const whole = (async (): Promise<HostSessionList> => {
     const [here, all] = await Promise.all([read({ directory }, "directory"), read({}, "unfiltered")])
+    // Late all the same: a busy loop can hold the deadline timer back past a read that ran long.
+    if (performance.now() - startedAt > deadlineMs) return { sessions: [], complete: false, why: `the host's session list did not settle within ${deadlineMs} ms` }
     const merged = new Map<string, SessionLink>()
     for (const s of [...here, ...all]) if (!merged.get(s.id)?.parentID) merged.set(s.id, s)
     const sessions = [...merged.values()]
