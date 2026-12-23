@@ -15,6 +15,7 @@ import {
   runBridge,
   sha256Hex,
   statusPaths,
+  namesTask,
   suggestLinkedTasks,
   taskCommits,
   type CleoRun,
@@ -819,6 +820,53 @@ describe("review of #154 (T333)", () => {
       writeFileSync(join(root, "sub", "x.test.ts"), PASSING)
       const report = await scopedCleoReport(root, ["sub/x.test.ts", "x.test.ts"], 1)
       expect([report?.passed, report?.total]).toEqual([true, 2])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+// Round 3 of #154: a missing report is red unless bun says it ran 0 tests, and
+// GitHub's squash bodies and colon-less trailers name the task.
+describe("review of #154, round 3 (T333)", () => {
+  test("scopedCleoReport: a batch with a failing test and a process.exit(0) test is red, not empty", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ocgoal-exit0-batch-"))
+    try {
+      writeFileSync(join(root, "fail.test.ts"), FAILING)
+      writeFileSync(join(root, "exit.test.ts"), `import { test } from "bun:test"\ntest("exits", () => { process.exit(0) })\n`)
+      writeFileSync(join(root, "ok.test.ts"), `import { test } from "bun:test"\ntest("ok", () => {})\n`)
+      // 40 characters: './fail.test.ts' and './exit.test.ts' share a batch, ok.test.ts gets its own.
+      const report = await scopedCleoReport(root, ["fail.test.ts", "exit.test.ts", "ok.test.ts"], 40)
+      expect(report?.passed).toBe(false)
+      expect(report?.reason).toStartWith("batch 1 of 2: bun wrote no JUnit report; bun test exited 0")
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test("namesTask: subject-shaped body lines and Closes/Refs/Fixes trailers, never prose", () => {
+    for (const line of ["* fix(T900): one", "- test(T900): two", "feat(T899,T900)!: both", "T900: fix it", "Closes T900", "Closes: T900 AC1,AC2", "Refs T900", "fixes: T899, T900"])
+      expect([line, namesTask(line, "T900")]).toEqual([line, true])
+    for (const line of ["Follows up the T900 review.", "* note that T900 was slow", "fix(T9000): no", "fix(T90): no", "Closes T9000"])
+      expect([line, namesTask(line, "T900")]).toEqual([line, false])
+  })
+
+  test("taskCommits: GitHub's squash bullets and colon-less trailers count; a prose mention does not", async () => {
+    const { root, sh, git } = renameRepo({ "keep.ts": "export {}\n" })
+    try {
+      const commit = (file: string, message: string) => {
+        writeFileSync(join(root, file), "export {}\n")
+        sh("add", "-A")
+        sh("commit", "-q", "-m", message)
+        return Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: root }).stdout.toString().trim()
+      }
+      const squash = commit("a.ts", "Read the task's own commits (#154)\n\n* fix(T214): the change\n\n* test(T214): the test")
+      const dash = commit("b.ts", "Tidy up\n\n- T214: the change")
+      const closes = commit("c.ts", "Tidy more\n\nCloses T214")
+      const fixes = commit("d.ts", "Tidy again\n\nFixes: T214 AC2")
+      commit("e.ts", "fix(T278): another task\n\nFollows up the T214 review.")
+      commit("f.ts", "chore: notes\n\n* note that T214 was slow")
+      expect(await taskCommits("T214", git)).toEqual([fixes, closes, dash, squash])
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

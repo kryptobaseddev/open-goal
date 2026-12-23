@@ -381,9 +381,11 @@ export async function deriveChangeSet(task: string, git: Git, explicitCommit?: s
 
 /**
  * A task's own commits, newest first, the way CLEO scopes a task's change set
- * (core tasks/change-set.ts): every non-merge commit whose subject, or a
- * `Closes:`/`Refs:` trailer, cites the id as a whole token (case-insensitive,
- * so T33 never matches T333; a body that only mentions it is another task's), plus the
+ * (core tasks/change-set.ts): every non-merge commit that names the id as a
+ * whole token (case-insensitive, so T33 never matches T333) in its subject, in
+ * a body line shaped like a commit subject (GitHub's squash bullets
+ * `* fix(T1): …`, `- T1: …`), or in a `Closes`/`Refs`/`Fixes` trailer with or
+ * without a colon. A body that only mentions the id in prose is another task's. Plus the
  * non-merge commits of a merged branch named for the task (GitHub's
  * `Merge pull request #N from owner/task/T###`). A merge commit is never the
  * task's own: after a PR lands, the newest commit naming the task is usually
@@ -392,9 +394,8 @@ export async function deriveChangeSet(task: string, git: Git, explicitCommit?: s
 export async function taskCommits(task: string, git: Git): Promise<string[]> {
   const cites = (text: string) => new RegExp(`(^|[^A-Za-z0-9])${task}([^A-Za-z0-9]|$)`, "i").test(text)
   const entries = (out: string) => out.split("\x01").map((e) => e.trim().split("\0")).filter(([sha, subject]) => sha && subject !== undefined)
-  const trailers = (body = "") => body.split("\n").filter((line) => /^\s*(closes|refs)\s*:/i.test(line)).join("\n")
   const own = entries(await git(["log", "--all", "--no-merges", "-i", "--grep", task, "--format=%H%x00%s%x00%b%x01"]))
-    .filter(([, subject, body]) => cites(subject!) || cites(trailers(body)))
+    .filter(([, subject, body]) => cites(subject!) || (body ?? "").split("\n").some((line) => namesTask(line, task)))
     .map(([sha]) => sha!)
   const merges = entries(await git(["log", "--all", "--merges", "--format=%H%x00%s%x01"])).flatMap(([sha, subject]) => {
     const branch = /^Merge pull request #\d+ from [^/\s]+\/(\S+)/.exec(subject!)?.[1]
@@ -402,6 +403,19 @@ export async function taskCommits(task: string, git: Git): Promise<string[]> {
   })
   const carried = await Promise.all(merges.map(async (m) => (await git(["rev-list", "--no-merges", `${m}^1..${m}^2`])).split("\n").filter(Boolean)))
   return [...new Set([...own, ...carried.flat()])]
+}
+
+/**
+ * Whether one commit-body line names `task` the way a commit does: shaped like a
+ * subject (an optional `* ` or `- ` bullet, then `type(T1): `, `type(T1,T2)!: `
+ * or `T1: `), or a `Closes`/`Refs`/`Fixes` trailer with or without a colon. A
+ * bare mention in prose (`Follows up the T1 review.`) does not. Pure.
+ */
+export function namesTask(line: string, task: string): boolean {
+  const id = `${task}(?![A-Za-z0-9])`
+  const subject = new RegExp(`^\\s*(?:[*-]\\s+)?(?:[a-z][\\w-]*\\((?:[^)]*[^A-Za-z0-9])?${id}[^)]*\\)!?|${id}):\\s`, "i")
+  const trailer = new RegExp(`^\\s*(?:closes|refs|fixes)\\b:?\\s+(?:.*[^A-Za-z0-9])?${id}`, "i")
+  return subject.test(line) || trailer.test(line)
 }
 
 /**

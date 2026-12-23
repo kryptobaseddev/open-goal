@@ -127,9 +127,11 @@ export async function scopedCleoReport(root: string, changedTestFiles: string[],
     let text: string | undefined
     try { text = readFileSync(xml, "utf8") } catch { text = undefined }
     const one = judgeJunit(root, files, text, run)
-    // A batch of files with no test cases: bun exits 0 and may write no XML. In
-    // one run beside other files it would just add nothing, so it is marked empty.
-    const empty = run.exit === 0 && !run.timedOut && one.report.numTotalTests === 0 && (text === undefined || /^bun's JUnit report has no test cases/.test(one.reason ?? ""))
+    // A batch of files with no test cases: bun exits 0, says "Ran 0 tests" and may
+    // write no XML. In one run beside other files it would add nothing, so it is
+    // marked empty. Any other missing XML (a test that calls process.exit(0)
+    // stops bun before it writes one) stays red, as in #150.
+    const empty = run.exit === 0 && !run.timedOut && one.report.numTotalTests === 0 && /(^|\n)\s*Ran 0 tests across \d+ files?\b/.test(`${run.stdout}\n${run.stderr}`)
     judged.push({ ...one, ...(empty ? { empty } : {}) })
   }
   const { report, reason } = mergeJudged(judged)
