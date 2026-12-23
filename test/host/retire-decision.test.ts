@@ -580,6 +580,49 @@ describe("a decided retire never goes around the owner (T297 AC5, round 2)", () 
       const card = JSON.parse(await host.readProject(".opencode/goals/.owner-decisions.json")).requests[clicked.decisionId]
       expect(card.status).toBe("pending")
       expect(host.fixture.requests.flatMap((r) => history(r).results).some((t) => t.includes("still pending in another session"))).toBe(true)
+      // T321 AC3: the owner's review of that card after the status move shows it again; it is not refused as a changed target
+      const review = await rpc.review({ sessionID, decisionId: clicked.decisionId })
+      expect(review.message).not.toContain("The reviewed target changed")
+      expect(review).toMatchObject({ ok: true })
+      expect(review.message).toMatch(/already present in the native composer|has been re-presented natively/)
+      expect(JSON.parse(await host.readProject(".opencode/goals/.owner-decisions.json")).requests[clicked.decisionId].status).toBe("pending")
+    } finally {
+      await host.stop()
+    }
+  }, 240000)
+
+  test("an owner card still pending on a run that has since ended holds nothing: it is closed as moot and the worker's decided archive goes ahead (T321)", async () => {
+    const io: Io = {}
+    const host = await retireHost(retireWorker(io, flagged), { CLEO_FIXTURE_RETIRE: YES })
+    try {
+      const { sessionID, stopped } = await flaggedRun(host)
+      const rpc: any = (host.client as any).rpc(GoalRpc)
+      // the owner clicks Abort from another session's view, so the worker's own session holds no card of its own
+      const viewer = await newSession(host)
+      const clicked = await rpc.manage({ sessionID: viewer, action: "abort", target: { key: `live:demo:${stopped.runId}`, runId: stopped.runId, lock: stopped.lock, sessionID: stopped.sessionID } })
+      expect(clicked).toMatchObject({ ok: true, pending: true })
+      const file = `${host.project}/.opencode/goals/.owner-decisions.json`
+      const raised = JSON.parse(await Bun.file(file).text()).requests[clicked.decisionId]
+      expect(raised).toMatchObject({ status: "pending", kind: "owner-operation" })
+      // the owner answers it: the run ends
+      expect((await rpc.act({ sessionID: viewer, action: "abort", decisionId: clicked.decisionId })).ok).toBe(true)
+      const ended = await waitStatus(host, ["aborted"], 30000)
+      await quiescent(host)
+      // the store still names that card pending on the ended run (as one this process never saw close would)
+      const data = JSON.parse(await Bun.file(file).text())
+      data.requests[clicked.decisionId] = raised
+      await Bun.write(file, JSON.stringify(data, null, 2))
+      // the worker archives the ended run: the stale card does not hold it, and the decider is asked
+      await act(host, sessionID, io, "archive", ended)
+      const archived = await until(async () => {
+        const all = (await host.readProject(".opencode/goals-archive/demo/ledger.jsonl").catch(() => "")).trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+        return all.some((e) => e.type === "manager-action" && e.action === "archive") ? all : undefined
+      }, 30000)
+      expect(archived.find((e) => e.type === "decision-silenced" && e.decision === clicked.decisionId)).toMatchObject({ code: "moot", actionExecuted: false })
+      expect(archived.find((e) => e.type === "retire-decided" && e.action === "archive")).toMatchObject({ actorSessionID: sessionID, decider: "system-one", standing: "worker" })
+      expect((await cleoCalls(host)).filter((c) => c.startsWith("decide ask"))).toHaveLength(1)
+      expect(JSON.parse(await Bun.file(file).text()).requests[clicked.decisionId].status).not.toBe("pending")
+      expect(host.fixture.requests.flatMap((r) => history(r).results).some((t) => t.includes("still pending in another session"))).toBe(false)
     } finally {
       await host.stop()
     }
