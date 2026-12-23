@@ -26,14 +26,18 @@ export function storeExcludePaths(cwd: string): string[] {
 /** The same set as git pathspec exclusions, for a `--` pathspec list. */
 const storePathspecs = (cwd: string) => storeExcludePaths(cwd).map((rel) => `:(exclude)${rel}`)
 
-function git(cwd: string, args: string[]): { ok: boolean; out: string; code: number | null } {
+/** T307: the environment git runs in; absent means this process's own (spawn's default). */
+export type GitEnv = Readonly<Record<string, string | undefined>>
+const envOption = (env: GitEnv | undefined) => (env ? { env: env as NodeJS.ProcessEnv } : {})
+
+function git(cwd: string, args: string[], env?: GitEnv): { ok: boolean; out: string; code: number | null } {
   // node:child_process so the bin also runs on plain Node (Bun implements it too).
   // core.quotePath=false: paths come back as written (UTF-8), never octal-quoted,
   // so a non-ASCII protected path still matches its glob.
   // --no-replace-objects (T197 round 6): every read is of the objects as they
   // are; a refs/replace entry in the worktree cannot stand in for a commit or
   // tree (it emptied filesBetween and rangeCommits).
-  const result = spawnSync("git", ["--no-replace-objects", "-c", "core.quotePath=false", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 })
+  const result = spawnSync("git", ["--no-replace-objects", "-c", "core.quotePath=false", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024, ...envOption(env) })
   return { ok: result.status === 0, out: result.stdout ?? "", code: result.status }
 }
 
@@ -51,12 +55,12 @@ export class GitOutputOverflow extends Error {
 /** T268: `git` without blocking the event loop — the same argv and encoding as
  *  the sync form, so a fingerprint built from it is byte-identical. T289: output
  *  over the cap rejects with GitOutputOverflow, never resolves truncated. */
-function gitAsync(cwd: string, args: string[]): Promise<{ ok: boolean; out: string; code: number | null }> {
+function gitAsync(cwd: string, args: string[], env?: GitEnv): Promise<{ ok: boolean; out: string; code: number | null }> {
   const max = 64 * 1024 * 1024
   return new Promise((resolve, reject) => {
     let child: ReturnType<typeof spawn>
     try {
-      child = spawn("git", ["--no-replace-objects", "-c", "core.quotePath=false", ...args], { cwd, stdio: ["ignore", "pipe", "pipe"] })
+      child = spawn("git", ["--no-replace-objects", "-c", "core.quotePath=false", ...args], { cwd, stdio: ["ignore", "pipe", "pipe"], ...envOption(env) })
     } catch {
       return resolve({ ok: false, out: "", code: null })
     }
@@ -89,7 +93,7 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
   return out
 }
 
-export const isRepo = (cwd: string) => git(cwd, ["rev-parse", "--is-inside-work-tree"]).out.trim() === "true"
+export const isRepo = (cwd: string, env?: GitEnv) => git(cwd, ["rev-parse", "--is-inside-work-tree"], env).out.trim() === "true"
 
 /** T100: the working-tree root for `cwd` (the linked worktree's own root when
  *  cwd is inside one). Used to require a bound workspace to BE a work-tree root
@@ -117,9 +121,9 @@ export const resolveCommit = (cwd: string, rev: string): string | undefined => {
 /** Hash of one worktree's staged/unstaged diff plus untracked file sizes and
  *  mtimes, excluding every goal store root (T182: goal-state writes are not
  *  progress, whichever layout the project resolved). */
-export async function treeState(cwd: string): Promise<string> {
+export async function treeState(cwd: string, env?: GitEnv): Promise<string> {
   const exclude = storePathspecs(cwd)
-  const [diff, untracked] = (await Promise.all([gitAsync(cwd, ["diff", "HEAD", "--no-color", "--", ".", ...exclude]), gitAsync(cwd, ["ls-files", "--others", "--exclude-standard", "--", ".", ...exclude])])).map((r) => r.out)
+  const [diff, untracked] = (await Promise.all([gitAsync(cwd, ["diff", "HEAD", "--no-color", "--", ".", ...exclude], env), gitAsync(cwd, ["ls-files", "--others", "--exclude-standard", "--", ".", ...exclude], env)])).map((r) => r.out)
   const contents = untracked
     .split("\n")
     .filter(Boolean)
@@ -144,8 +148,8 @@ export async function treeState(cwd: string): Promise<string> {
  *  T268: async, and the worktrees are read `concurrency` at a time (1 is the
  *  old sequential order); the joined text is identical either way.
  *  T267: `top` is the cwd's work-tree root when the caller already read it. */
-export async function worktreeSignature(cwd: string, concurrency = 8, top?: string): Promise<string> {
-  const [root, list] = await Promise.all([top === undefined ? gitAsync(cwd, ["rev-parse", "--show-toplevel"]) : undefined, gitAsync(cwd, ["worktree", "list", "--porcelain"])])
+export async function worktreeSignature(cwd: string, concurrency = 8, top?: string, env?: GitEnv): Promise<string> {
+  const [root, list] = await Promise.all([top === undefined ? gitAsync(cwd, ["rev-parse", "--show-toplevel"], env) : undefined, gitAsync(cwd, ["worktree", "list", "--porcelain"], env)])
   const self = top ?? (root!.ok ? root!.out.trim() : cwd)
   const blocks = list.out.split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean)
   const signed = await mapLimit(blocks, concurrency, async (block) => {
@@ -153,7 +157,7 @@ export async function worktreeSignature(cwd: string, concurrency = 8, top?: stri
     const path = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length)
     if (!path) return block
     if (path === self) return block
-    return `${block}\n${await treeState(path)}`
+    return `${block}\n${await treeState(path, env)}`
   })
   return signed.join("\n\n")
 }
@@ -171,17 +175,17 @@ export async function fingerprint(cwd: string): Promise<string | undefined> {
 }
 
 /** T289: `fingerprint` that rejects with GitOutputOverflow instead of answering undefined, for a turn that names why it could not see. */
-export async function measuredFingerprint(cwd: string): Promise<string | undefined> {
+export async function measuredFingerprint(cwd: string, env?: GitEnv): Promise<string | undefined> {
   // T267: one rev-parse prints all three facts, a line each: inside-work-tree,
   // the work-tree root, then HEAD (the sha, or "HEAD" verbatim when unborn, as
   // the separate call printed). It stops at the first failing option, so fewer
   // than three lines falls back to the separate calls.
-  const lines = (await gitAsync(cwd, ["rev-parse", "--is-inside-work-tree", "--show-toplevel", "HEAD"])).out.split("\n")
+  const lines = (await gitAsync(cwd, ["rev-parse", "--is-inside-work-tree", "--show-toplevel", "HEAD"], env)).out.split("\n")
   if (lines[0]?.trim() !== "true") return undefined
   lines.pop()
   const head = lines.length >= 3 ? `${lines.pop()}\n` : undefined
   const top = head === undefined ? undefined : lines.slice(1).join("\n").trim()
-  const [headOut, tree, worktrees] = await Promise.all([head ?? gitAsync(cwd, ["rev-parse", "HEAD"]).then((r) => r.out), treeState(cwd), worktreeSignature(cwd, 8, top)])
+  const [headOut, tree, worktrees] = await Promise.all([head ?? gitAsync(cwd, ["rev-parse", "HEAD"], env).then((r) => r.out), treeState(cwd, env), worktreeSignature(cwd, 8, top, env)])
   return createHash("sha256").update(headOut).update(tree).update(worktrees).digest("hex").slice(0, 20)
 }
 
@@ -211,9 +215,9 @@ export const blobAt = (cwd: string, commit: string, path: string): string | unde
 }
 
 /** T193: the blob id the working copy of `path` would have, or undefined when it is missing. */
-export const worktreeBlob = (cwd: string, path: string): string | undefined => {
+export const worktreeBlob = (cwd: string, path: string, env?: GitEnv): string | undefined => {
   if (path.startsWith("-") || !existsSync(join(cwd, path))) return undefined
-  const r = git(cwd, ["hash-object", "--", path])
+  const r = git(cwd, ["hash-object", "--", path], env)
   return r.ok ? r.out.trim() || undefined : undefined
 }
 
@@ -335,12 +339,12 @@ export function numstat(cwd: string, from: string, to: string, path: string): { 
  *  below the git root matches its globs and never sees files outside it.
  *  Only the legacy store is excluded here: `protect` and `diff` checks judge
  *  edits, not progress, so they keep seeing the resolved store. */
-export function changedSince(cwd: string, base: string | undefined): string[] {
-  if (!isRepo(cwd)) return []
+export function changedSince(cwd: string, base: string | undefined, env?: GitEnv): string[] {
+  if (!isRepo(cwd, env)) return []
   const files = new Set<string>()
-  if (base) for (const f of git(cwd, ["diff", "--name-only", "--relative", base, "--", ".", LEGACY_GOAL_STATE]).out.split("\n")) if (f) files.add(f)
-  for (const f of git(cwd, ["diff", "--name-only", "--relative", "HEAD", "--", ".", LEGACY_GOAL_STATE]).out.split("\n")) if (f) files.add(f)
-  for (const f of git(cwd, ["ls-files", "--others", "--exclude-standard", "--", ".", LEGACY_GOAL_STATE]).out.split("\n")) if (f) files.add(f)
+  if (base) for (const f of git(cwd, ["diff", "--name-only", "--relative", base, "--", ".", LEGACY_GOAL_STATE], env).out.split("\n")) if (f) files.add(f)
+  for (const f of git(cwd, ["diff", "--name-only", "--relative", "HEAD", "--", ".", LEGACY_GOAL_STATE], env).out.split("\n")) if (f) files.add(f)
+  for (const f of git(cwd, ["ls-files", "--others", "--exclude-standard", "--", ".", LEGACY_GOAL_STATE], env).out.split("\n")) if (f) files.add(f)
   return [...files].sort()
 }
 

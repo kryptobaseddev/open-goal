@@ -119,6 +119,8 @@ const store = (() => {
   } catch (error) {
     if (jsonOnce) answer(startRefusal("E_INTERNAL", why(error)).body, 1)
     if (liveStatus) answer({ schemaVersion: 1, error: why(error) }, 1)
+    // T307: the tick never reads this store; runTick holds the session and says why, as the export does.
+    if (sub === "tick") return undefined as never
     throw error
   }
 })()

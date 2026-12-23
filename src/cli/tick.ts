@@ -5,8 +5,8 @@
 // bin writes each at once, so a tick killed at its deadline has said what it
 // did). It never writes to a stream, never reads stdin, never exits, and takes
 // the project root and the environment as arguments, so nothing on this path
-// reads process.cwd() or process.env past the export's default (git, unlike
-// the checks, inherits the host's environment).
+// reads process.cwd() or process.env past the export's default: the checks
+// and git run in the passed environment.
 import type { CleoReader } from "../engine/cleo-rollup"
 import { resetContractProvider, loadContractProvider } from "../contract/provider"
 import { hasWriteGuard, tickAdapter } from "../engine/harness"
@@ -53,12 +53,12 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
   if (stdinJson.trim()) log(`ocg tick: received ${stdinJson.length} bytes of Stop payload`)
   const result = await (async () => {
     const root = projectRoot
-    const store = new Store(root, undefined, { log, adrRoot: root })
+    const store = new Store(root, undefined, { log, contract: { projectRoot: root, onWarning: (message) => log(`ocg tick: goal.yaml warning: ${message}`) } })
     return engineTick({
       root,
       store,
       env,
-      fingerprint: () => measuredFingerprint(root),
+      fingerprint: () => measuredFingerprint(root, env),
       payload: stdinJson,
       // T212: the dispatcher's deadline, counted from origin when it states none.
       deadlineAt: tickDeadlineAt(env, origin),
@@ -80,6 +80,7 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
           guarded: hasWriteGuard(tickAdapter(env).identity()),
           lockProvider: () => lockProviderOf(store, state),
           loadCore: () => loadContractProvider(undefined, log),
+          env,
         }),
     })
   })().catch((error: unknown) => {

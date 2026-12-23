@@ -4,7 +4,7 @@
 // configured, it is still `.opencode/goals`, so existing projects are untouched.
 import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { dirname, join } from "node:path"
-import type { ParseResult } from "../contract/parse"
+import type { ParseOptions, ParseResult } from "../contract/parse"
 import { checkLockSettled, contractProvider, parseContract } from "../contract/provider"
 import type { RunState, RunWriter } from "./state"
 import { type Lineage, withLineage } from "./lineage-store"
@@ -89,14 +89,14 @@ export class Store {
    * so a refused burst cannot fill the ledger with the same refusal. */
   private readonly refused = new Set<string>()
   private readonly logLine: (line: string) => void
-  /** T307: where contracts read their ADR projection; absent means the working directory, as it always has. */
-  private readonly adrRoot: string | undefined
-  constructor(readonly root: string, roots: StoreRoots = resolveStoreRoots(root), options: { log?: (line: string) => void; adrRoot?: string } = {}) {
+  /** T307: how readContract parses: the ADR projection root and where YAML warnings go; absent means the working directory and process.emitWarning, as always. */
+  private readonly contractOptions: Pick<ParseOptions, "projectRoot" | "onWarning">
+  constructor(readonly root: string, roots: StoreRoots = resolveStoreRoots(root), options: { log?: (line: string) => void; contract?: Pick<ParseOptions, "projectRoot" | "onWarning"> } = {}) {
     this.roots = roots
     this.goalsDir = roots.goals
     this.archiveDir = roots.archive
     this.logLine = options.log ?? ((line) => process.stderr.write(`${line}\n`))
-    this.adrRoot = options.adrRoot
+    this.contractOptions = options.contract ?? {}
   }
 
   dir(slug: string) {
@@ -160,7 +160,7 @@ export class Store {
     const path = options.archived ? join(this.archivedPath(slug), "goal.yaml") : this.contractPath(slug)
     if (!existsSync(path)) return undefined
     const text = readFileSync(path, "utf8")
-    return { ...parseContract(text, { slug, ...(this.adrRoot ? { projectRoot: this.adrRoot } : {}) }), text }
+    return { ...parseContract(text, { slug, ...this.contractOptions }), text }
   }
 
   /** T108: the raw bytes plus any duplicated object keys. JSON.parse silently
