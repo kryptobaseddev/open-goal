@@ -8,10 +8,11 @@ import { checkLock, type ContractProvider, type LockSkew } from "../contract/pro
 import type { RunState } from "../engine/state"
 import { changedSince, isRepo, matchesAny, storeExcludePaths, worktreeBlob } from "../util/git"
 import { runShell, tail, type ShellResult } from "../util/shell"
+import { decidedPassRow } from "../engine/flag-decision"
 import { bindingNote, captureFileDigests, demotionReason, inside, staleBindings, type StaleBinding } from "./evidence"
 
-/** T214: the rows of a run's ledger that can decide a recorded human pass. */
-export type LedgerRow = { type: string; criterion?: string; runId?: string }
+/** T214: the rows of a run's ledger that can decide a recorded human pass. T297: `outcome` reads a `criterion-decided` line. */
+export type LedgerRow = { type: string; criterion?: string; runId?: string; outcome?: unknown }
 
 /**
  * T179: both sides of a host/verifier disagreement, kept verbatim. The old
@@ -23,7 +24,7 @@ export type Dispute = { host: string; verifier: string; verdict: "not_proven" | 
 export type CheckResult = {
   id: string
   pass: boolean
-  by: "host" | "verifier" | "verifier-fallback" | "human" | "disputed"
+  by: "host" | "verifier" | "verifier-fallback" | "human" | "disputed" | "decider"
   detail: string
   raw?: unknown
   /** T178: sha256 of every file the verdict cited, captured when it was proven. */
@@ -228,10 +229,31 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
     if (seen(id) === undefined) return "a human pass is not honoured without an approval this engine process saw the owner give: it was recorded before a restart, or written by someone else. Approve it again."
     return undefined
   }
+  // T297: a pass the internal decider gave a routine flag is honoured only
+  // for a criterion the flag path may decide, only with the run's own
+  // `criterion-decided` line AND only where the worker cannot write the store
+  // (T214): on an unguarded harness both files are the worker's to write, so
+  // neither is proof there. Never for an invariant or a human criterion: the
+  // flag path decides neither, so such a record was written by hand.
+  const decidable = new Set(contract.criteria.filter((c) => c.check.kind !== "human").map((c) => c.id))
+  const recordedDecider = (id: string) => state.criteria[id]?.status === "pass" && state.criteria[id]?.by === "decider"
+  const deciderFinal = (id: string) => decidable.has(id) && recordedDecider(id) && guarded && decidedPassRow(mine, id, state.runId) !== undefined
+  /** Why a recorded decider pass is not honoured; undefined when it is honoured, or when none is recorded. */
+  const deciderNotHonoured = (id: string): string | undefined => {
+    if (!recordedDecider(id) || deciderFinal(id)) return undefined
+    if (!decidable.has(id)) return "a pass recorded as decided internally is not honoured: the flag path never decides this criterion (an invariant or a kind:human criterion), so the record was written by hand"
+    if (decidedPassRow(mine, id, state.runId) === undefined) return "a pass recorded as decided internally is not honoured: this run's ledger holds no criterion-decided line for it"
+    return "a pass recorded as decided internally is not honoured on this path: it has no write guard, so the record could be the worker's own"
+  }
+  const deciderPassed = (id: string): CheckResult => ({ id, pass: true, by: "decider", detail: state.criteria[id]?.detail || "decided internally" })
   const checkable = [...contract.criteria, ...contract.invariants].filter((c) => isHostCheck(c.check))
   for (const [index, c] of checkable.entries()) {
     if (ownerFinal(c.id)) {
       results.push({ id: c.id, pass: true, by: "human", detail: "approved by the owner (final)" })
+      continue
+    }
+    if (deciderFinal(c.id)) {
+      results.push(deciderPassed(c.id))
       continue
     }
     // T063: the tracer shows live per-criterion progress through the checks
@@ -246,10 +268,12 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
   // T051: an owner-approved criterion (pass by:human) is final — the owner
   // outranks the verifier, so re-verification must respect it permanently
   // instead of re-running a child that can stomp an explicit sign-off.
-  const toVerify = (contract.verification.mode === "host" ? [] : [...semantic, ...strictExtra]).filter((c) => !ownerFinal(c.id))
+  // T297: a criterion the internal decider passed (and verification honours) is not re-judged either.
+  const toVerify = (contract.verification.mode === "host" ? [] : [...semantic, ...strictExtra]).filter((c) => !ownerFinal(c.id) && !deciderFinal(c.id))
   for (const c of [...semantic, ...strictExtra]) {
-    if (ownerFinal(c.id) && !results.some((r) => r.id === c.id))
-      results.push({ id: c.id, pass: true, by: "human", detail: "approved by the owner (final)" })
+    if (results.some((r) => r.id === c.id)) continue
+    if (ownerFinal(c.id)) results.push({ id: c.id, pass: true, by: "human", detail: "approved by the owner (final)" })
+    else if (deciderFinal(c.id)) results.push(deciderPassed(c.id))
   }
   if (toVerify.length) {
     if (!deps.verifier) {
@@ -340,6 +364,18 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
     if (r.pass || r.by === "disputed") continue
     const c = [...contract.criteria, ...contract.invariants].find((x) => x.id === r.id)
     lines.push(`${r.id} ${required.has(r.id) ? "FAILED" : "not met (optional)"} [${r.by}] ${c?.statement ?? ""}\n    ${r.detail.replace(/\n/g, "\n    ")}`)
+  }
+  // T297: a recorded decider pass that was not honoured is named, never
+  // silently skipped: the criterion was checked again as if no pass existed.
+  for (const c of [...contract.criteria, ...contract.invariants]) {
+    const why = deciderNotHonoured(c.id)
+    if (!why) continue
+    const again = results.find((r) => r.id === c.id)
+    lines.push(
+      `${c.id} DECIDER PASS NOT HONOURED ${required.has(c.id) ? "" : "(optional) "}${c.statement}\n    ${why}. ${
+        again ? (again.pass ? `Checked again by the ${again.by}: passed.` : `Checked again by the ${again.by}: ${again.detail.split("\n")[0]}`) : "Not checked again this round."
+      }`,
+    )
   }
   if (!lines.length) lines.push("All required criteria passed.")
   return { passed, needsHuman, results, integrity, lines, demotions, disputed, ...(lock.skew ? { lockSkew: lock.skew } : {}) }

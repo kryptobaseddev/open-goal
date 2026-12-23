@@ -159,6 +159,7 @@ var usageLine = (view, now) => {
   const u = usageParts(view, now);
   return u.spend ? `${u.time} \xB7 ${u.spend}` : u.time;
 };
+var byLabel = (by) => by === "decider" ? "decided internally" : by ?? "";
 function pillText(view, now) {
   const st = statusOf(view.status);
   const steps = view.steps ?? [];
@@ -210,7 +211,7 @@ function statusText(view, now) {
   const st = statusOf(view.status);
   const lines = [`${view.title} \u2014 ${st.icon} ${st.label}${view.reason ? ` (${view.reason})` : ""}`, `Outcome: ${view.outcome}`, usageLine(view, now), ""];
   for (const c of view.criteria)
-    lines.push(`${c.status === "pass" ? "\u2713" : c.status === "fail" ? "\u2717" : c.status === "claimed" ? "\u25D0" : c.status === "stale" ? "\u26A0" : c.status === "disputed" ? "\u2696" : "\xB7"} ${c.id}${c.invariant ? " (invariant)" : ""} ${c.statement}${c.detail && c.status !== "pass" ? `
+    lines.push(`${c.status === "pass" ? "\u2713" : c.status === "fail" ? "\u2717" : c.status === "claimed" ? "\u25D0" : c.status === "stale" ? "\u26A0" : c.status === "disputed" ? "\u2696" : "\xB7"} ${c.id}${c.invariant ? " (invariant)" : ""} ${c.statement}${c.status === "pass" && c.by === "decider" ? " \u2014 decided internally" : ""}${c.detail && c.status !== "pass" ? `
     ${c.detail.split(`
 `)[0]}` : ""}`);
   if (view.steps.length) {
@@ -333,7 +334,7 @@ function cardAffordanceTab(view, now, width = 40) {
   const truncated = new Set(cardCompactLines(view, now, width).filter((l) => l.tab && l.text.includes("\u2026")).map((l) => l.tab));
   return order.find((t) => truncated.has(t));
 }
-var humanKinds = new Set(["verdict", "approve", "reject", "amend-proposed", "amended", "blocked", "complete", "summary", "flag", "attached", "paused", "resumed", "aborted", "budget_limited", "backstop_limited", "superseded-by", "approve ", "reject "]);
+var humanKinds = new Set(["verdict", "approve", "reject", "amend-proposed", "amended", "blocked", "complete", "summary", "flag", "attached", "paused", "resumed", "aborted", "budget_limited", "backstop_limited", "superseded-by", "approve ", "reject ", "criterion-decided", "retire-decided", "flag-fallback"]);
 function quickActRows(view) {
   const rows = [];
   if (["running", "waiting", "verifying"].includes(view.status)) {
@@ -446,7 +447,7 @@ function dashboardLines(view, tab, now, width = 46, goals = []) {
       lines.push({ text: label, tone, bold: true });
       rule();
       for (const c of items)
-        emit(`${c.invariant ? "I" : "C"} ${c.id} \u2014 ${c.statement}${c.by ? ` (${c.by})` : ""}`, tone);
+        emit(`${c.invariant ? "I" : "C"} ${c.id} \u2014 ${c.statement}${c.by ? ` (${byLabel(c.by)})` : ""}`, tone);
     }
     if (view.steps.length) {
       lines.push({ text: "plan", tone: "base", bold: true });
@@ -1514,7 +1515,7 @@ var tui_default = {
                     children: (criterion) => (() => {
                       var _el$48 = _$createElement("text");
                       _$setProp(_el$48, "wrapMode", "word");
-                      _$insert(_el$48, () => `${criterion.id} [${criterion.status}] ${criterion.statement}${criterion.by ? ` (${criterion.by})` : ""}`);
+                      _$insert(_el$48, () => `${criterion.id} [${criterion.status}] ${criterion.statement}${criterion.by ? ` (${byLabel(criterion.by)})` : ""}`);
                       _$effect((_$p) => _$setProp(_el$48, "fg", color(criterion.status === "fail" ? "error" : "muted"), _$p));
                       return _el$48;
                     })()

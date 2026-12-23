@@ -3,7 +3,7 @@ import { parseContract } from "../../src/contract/parse"
 import { initialRun, type RunState } from "../../src/engine/state"
 import type { Store } from "../../src/engine/store"
 import type { GoalSummary } from "../../src/rpc"
-import { buildGoalView, listText, statusText, timelineOf } from "../../src/server/view"
+import { buildGoalView, listText, statusText, timelineOf, timelineText } from "../../src/server/view"
 
 // T217 — slice 1 of docs/research/app-split-plan.md moved the GoalView builder
 // and the /goal status and /goal list text out of app.ts unchanged. These
@@ -115,5 +115,27 @@ describe("server view (T217)", () => {
     ] as unknown as GoalSummary[]
     expect(listText(goals)).toBe("a — running [high] (1/2)\nb — paused")
     expect(listText([])).toBe("")
+  })
+
+  // T297: a routine flag decided inside the system is seen without being asked.
+  test("goal_status reports a decided pass by the decider with its detail, and the three flag events read in the timeline", () => {
+    const decided: RunState = {
+      ...state,
+      status: "running",
+      reason: undefined,
+      criteria: { ...state.criteria, C2: { status: "pass", by: "decider", at: 1_600, detail: "decided internally by system-one, decision D1, confidence 0.9", rejections: 0 } },
+      flags: [{ criterion: "C2", kind: "contradictory", reason: "the pin moved on", at: 1_600 }],
+    }
+    const view = buildGoalView({ state: decided, contract, timeline: [], awaitingUser: false, store })
+    expect(view.criteria[1]).toEqual({ id: "C2", statement: "the suite SHALL pass", essential: true, invariant: false, kind: "command", status: "pass", by: "decider", detail: "decided internally by system-one, decision D1, confidence 0.9", at: 1_600 })
+    expect(view.status).toBe("running")
+    expect(view.actionRequired).toBeUndefined()
+    expect(view.flags).toBe(1)
+    const events = [
+      { type: "criterion-decided", criterion: "C2", decider: "system-one", decisionId: "D1", confidence: 0.9 },
+      { type: "retire-decided", criterion: "C2", reason: "retired by internal decision D2: the tag moved on" },
+      { type: "flag-fallback", criterion: "C2", reason: "below-threshold", stage: "routine" },
+    ]
+    expect(events.map((e) => timelineText(e))).toEqual(["C2 passed by internal decision (system-one, D1)", "retired by internal decision D2: the tag moved on", "flag on C2 goes to the owner: below-threshold at routine"])
   })
 })

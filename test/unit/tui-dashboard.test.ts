@@ -181,6 +181,27 @@ describe("the tabbed panel (T056 B/E)", () => {
     expect(humanizedEvents({ ...view, timeline: [{ t: at, kind: "admit", text: "turn 1 admitted" }] }, 5)).toEqual([])
   })
 
+  // T297: the internal decider's outcomes reach the owner without being asked.
+  test("the decider's three events are shown (its raw attempt lines are not), and a decided pass is labelled in the progress tab", () => {
+    const events = humanizedEvents(
+      {
+        ...view,
+        timeline: [
+          { t: at, kind: "internal-decision", text: "internal-decision: below-threshold" },
+          { t: at + 1, kind: "criterion-decided", text: "C2 passed by internal decision (system-one, D1)" },
+          { t: at + 2, kind: "retire-decided", text: "retired by internal decision D2: the outcome was superseded" },
+          { t: at + 3, kind: "flag-fallback", text: "flag on C2 goes to the owner: below-threshold at routine" },
+        ],
+      },
+      5,
+    )
+    expect(events.map((e) => e.kind)).toEqual(["flag-fallback", "retire-decided", "criterion-decided"])
+    const decided = { ...view, status: "running", reason: undefined, actionRequired: undefined, criteria: view.criteria.map((c) => (c.id === "C2" ? { ...c, status: "pass" as const, by: "decider" } : c)) }
+    const text = dashboardLines(decided, "progress", at, 200).map((l) => l.text).join("\n")
+    expect(text).toContain("C2 — p95 stays under 250ms across 3 runs (decided internally)")
+    expect(text).toContain("C1 — checkout tests green (host)")
+  })
+
   test("T065: dialogs carry a screen-fit digest, never the full text", () => {
     const full = Array.from({ length: 50 }, (_, i) => `line ${i + 1} of the summary with some length`).join("\n")
     const digest = dialogDigest("goal complete — 21/22", full)

@@ -10,7 +10,8 @@
 import type { Contract } from "../contract/types"
 import type { RunState } from "../engine/state"
 
-export type Provenance = "host" | "verifier" | "verifier-fallback" | "human"
+/** Who or what passed a criterion. T297: `decider` is the internal decider's pass on a routine flag. */
+export type Provenance = "host" | "verifier" | "verifier-fallback" | "human" | "decider"
 
 export type SummaryCriterion = {
   id: string
@@ -70,6 +71,7 @@ export function provenanceSplit(criteria: SummaryCriterion[]): string | undefine
     ["verifier", countBy(criteria, "verifier")],
     ["owner", countBy(criteria, "human")],
     ["fallback", countBy(criteria, "verifier-fallback")],
+    ["decided internally", countBy(criteria, "decider")],
   ].filter(([, n]) => Number(n) > 0) as Array<[string, number]>
   return parts.length ? parts.map(([k, n]) => `${k} ${n}`).join(" · ") : undefined
 }
@@ -107,6 +109,7 @@ export function buildDigest(s: Omit<PostGoalSummary, "digest" | "text">): string
 export function provenanceCaveat(by: Provenance | undefined): string | undefined {
   if (by === "human") return "approved by the owner — final; not independently re-checked"
   if (by === "verifier-fallback") return "parsed from the verifier's prose fallback (fenced json, not a tool call); quotes were re-read by the host"
+  if (by === "decider") return "decided internally on a routine flag: the check was wrong or moved; the statement was not independently re-checked"
   return undefined
 }
 
@@ -129,6 +132,9 @@ export function findingsFromLedger(events: Array<Record<string, unknown>>): Summ
     else if (e.type === "amend-proposed") out.push({ kind: "amend-proposed", text: `amendment proposed: ${e.summary ?? ""}`, at })
     else if (e.type === "budget_limited") out.push({ kind: "budget_limited", text: "the run hit its budget", at })
     else if (e.type === "backstop_limited") out.push({ kind: "backstop_limited", text: `the run hit the ${e.backstopTurns ?? "turn"} backstop because no budget was set`, at })
+    // T297: the internal decider's outcomes are findings the owner reads without being asked.
+    else if (e.type === "criterion-decided") out.push({ kind: "criterion-decided", text: `${e.criterion}: passed by ${e.decider} (decision ${e.decisionId}, confidence ${e.confidence}) on a routine flag`, at })
+    else if (e.type === "retire-decided") out.push({ kind: "retire-decided", text: `${e.criterion}: ${e.reason}`, at })
   }
   return out
 }

@@ -158,20 +158,28 @@ export function delegateMismatch(mod: unknown): Extract<ContractFallback, { reas
   return { reason: "api-mismatch", foundVersion: CORE_GOAL_API_VERSION, missing: [], summary: "core lacks autonomy.delegate" }
 }
 
+/** T299/T297: the autonomy fields core/goal (2026.12.18) does not parse: `decide` and `decide_threshold`. */
+const DECIDE_PATHS = new Set(["autonomy.decide", "autonomy.decide_threshold"])
+
 /**
  * T299: `autonomy.decide` is an open-goal contract field that core/goal
  * (2026.12.18) does not parse yet, so a core-served contract would silently
  * lose it. Until core carries it, the field (and its validation errors) come
  * from the bundled parse of the same text; nothing else is taken from it (the
- * T197 withDelegate pattern, dropped by T257 once core caught up).
+ * T197 withDelegate pattern, dropped by T257 once core caught up). T297: the
+ * same for `decide_threshold`, which rides beside it.
  */
 export function withDecide(result: ParseResult, text: string, options: ParseOptions): ParseResult {
-  if (!result.contract || result.contract.autonomy.decide !== undefined) return result
+  const parsed = result.contract?.autonomy
+  if (!parsed || (parsed.decide !== undefined && parsed.decide_threshold !== undefined)) return result
   const bundled = bundledParse(text, options)
-  const errors = bundled.issues.filter((i) => i.path === "autonomy.decide" && i.level === "error")
+  const errors = bundled.issues.filter((i) => DECIDE_PATHS.has(i.path) && i.level === "error")
   if (errors.length) return { ...result, contract: undefined, issues: [...result.issues, ...errors] }
-  const decide = bundled.contract?.autonomy.decide
-  return decide === undefined ? result : { ...result, contract: { ...result.contract, autonomy: { ...result.contract.autonomy, decide } } }
+  const decide = parsed.decide !== undefined ? undefined : bundled.contract?.autonomy.decide
+  const decideThreshold = parsed.decide_threshold !== undefined ? undefined : bundled.contract?.autonomy.decide_threshold
+  return decide === undefined && decideThreshold === undefined
+    ? result
+    : { ...result, contract: { ...result.contract!, autonomy: { ...parsed, ...(decide !== undefined ? { decide } : {}), ...(decideThreshold !== undefined ? { decide_threshold: decideThreshold } : {}) } } }
 }
 
 /** T299: core renders no decide line either; the bundled line goes where the bundled renderer puts it (before the contract-file line). */

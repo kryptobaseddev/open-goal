@@ -76,6 +76,40 @@ describe("provenance caveats", () => {
     expect(provenanceCaveat("verifier")).toBeUndefined()
     expect(provenanceCaveat(undefined)).toBeUndefined()
   })
+
+  // T297: the internal decider's pass is real but weaker than a host or verifier proof; the summary says so.
+  test("a criterion the internal decider passed carries its own caveat and is counted as decided internally, never as a host pass", () => {
+    expect(provenanceCaveat("decider")).toContain("decided internally")
+    const st = state("complete")
+    st.criteria.C3 = { status: "pass", by: "decider", at: 3, rejections: 0, detail: "decided internally by system-one, decision D1, confidence 0.9" }
+    const s = buildPostGoalSummary({
+      contract: contract(),
+      state: st,
+      ledgerEvents: [
+        { type: "flag", criterion: "C3", kind: "contradictory", reason: "the ask overlaps C1", turn: 6 },
+        { type: "criterion-decided", criterion: "C3", decider: "system-one", decisionId: "D1", confidence: 0.9, turn: 6 },
+      ],
+    })
+    expect(s.criteria.find((c) => c.id === "C3")).toMatchObject({ status: "pass", by: "decider", caveat: expect.stringContaining("decided internally") })
+    expect(s.caveats).toContain("C3 — decided internally on a routine flag: the check was wrong or moved; the statement was not independently re-checked")
+    expect(s.wentRight[0]).toBe("4/4 criteria proven (host 2 · owner 1 · decided internally 1)")
+    expect(s.headline).toContain("2 with provenance caveats") // the owner's C2 and the decider's C3
+    expect(s.findings.map((f) => [f.kind, f.text])).toContainEqual(["criterion-decided", "C3: passed by system-one (decision D1, confidence 0.9) on a routine flag"])
+    expect(s.text).toContain("caveat: decided internally on a routine flag")
+  })
+
+  test("a run the decider retired says why, in its findings and its digest", () => {
+    const s = buildPostGoalSummary({
+      contract: contract(),
+      state: state("aborted"),
+      ledgerEvents: [{ type: "retire-decided", criterion: "C3", reason: "retired by internal decision D2: the outcome was superseded", turn: 7 }],
+    })
+    expect(s.status).toBe("aborted")
+    expect(s.findings).toEqual([{ kind: "retire-decided", text: "C3: retired by internal decision D2: the outcome was superseded", at: 7 }])
+    expect(s.headline).toBe("goal aborted — 4/4 criteria proven, 0 not yet")
+    expect(s.digest).toContain("aborted · 4/4 proven · 7 turns · loop stopped")
+    expect(s.wentWrong.at(-1)).toBe("C3: retired by internal decision D2: the outcome was superseded")
+  })
 })
 
 describe("mid-run findings from the ledger", () => {

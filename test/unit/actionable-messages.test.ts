@@ -67,6 +67,8 @@ const samples: Record<string, () => EngineMessage> = {
   peerReplied: () => M.peerReplied("peer@host", "T777"),
   workstreamDispatched: () => M.workstreamDispatched("ws-1", "worker@host", "T900"),
   workstreamReturned: () => M.workstreamReturned("ws-1", "T900", "worker@host", false, "no evidence atoms"),
+  criterionDecided: () => M.criterionDecided("C2", "system-one", "D701", 0.9),
+  goalRetired: () => M.goalRetired("C2", "retired by internal decision D703: the tag moved on"),
 }
 
 /** A choice is concrete when it names a command, a worker tool, or an

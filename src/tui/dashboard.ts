@@ -7,7 +7,7 @@
 // native Select components. The raw ledger timeline is gone from the UI (it
 // stays in the file).
 import type { GoalSummary, GoalView, StorePaths, TimelineEntry } from "../rpc"
-import { bar, elapsed, endStateCopy, fit, fmtTokens, goalFolder, statusOf, type Line, type Tone } from "./format"
+import { bar, byLabel, elapsed, endStateCopy, fit, fmtTokens, goalFolder, statusOf, type Line, type Tone } from "./format"
 import { tracerLines } from "./tracer"
 import { isTerminal } from "../engine/state"
 
@@ -142,7 +142,7 @@ export function cardAffordanceTab(view: GoalView, now: number, width = 40): Dash
   return order.find((t) => truncated.has(t))
 }
 
-const humanKinds = new Set(["verdict", "approve", "reject", "amend-proposed", "amended", "blocked", "complete", "summary", "flag", "attached", "paused", "resumed", "aborted", "budget_limited", "backstop_limited", "superseded-by", "approve ", "reject "])
+const humanKinds = new Set(["verdict", "approve", "reject", "amend-proposed", "amended", "blocked", "complete", "summary", "flag", "attached", "paused", "resumed", "aborted", "budget_limited", "backstop_limited", "superseded-by", "approve ", "reject ", "criterion-decided", "retire-decided", "flag-fallback"])
 
 /** (T074 sign-off fix) Quick acts: owner actions that ALWAYS make sense for
  *  the goal's current state — the Decisions tab is interactive even when no
@@ -265,7 +265,7 @@ export function dashboardLines(view: GoalView, tab: DashboardTab, now: number, w
       if (!items.length) continue
       lines.push({ text: label, tone, bold: true })
       rule()
-      for (const c of items) emit(`${c.invariant ? "I" : "C"} ${c.id} — ${c.statement}${c.by ? ` (${c.by})` : ""}`, tone)
+      for (const c of items) emit(`${c.invariant ? "I" : "C"} ${c.id} — ${c.statement}${c.by ? ` (${byLabel(c.by)})` : ""}`, tone)
     }
     if (view.steps.length) {
       lines.push({ text: "plan", tone: "base", bold: true })

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { GoalView } from "../../src/rpc"
-import { bannerText, bar, fmtDuration, pillText, statusText } from "../../src/tui/format"
+import { bannerText, bar, byLabel, fmtDuration, pillText, statusText } from "../../src/tui/format"
 
 const view: GoalView = {
   slug: "checkout-latency",
@@ -58,5 +58,15 @@ describe("tui formatting", () => {
     expect(fmtDuration(65 * 60_000)).toBe("1h 05m")
     expect(fmtDuration(30_000)).toBe("30s")
     expect(statusText(view, 0)).toMatch(/✗ C2 p95 under 250ms/)
+  })
+
+  // T297: a criterion the internal decider passed is labelled for what it is, never shown as a host pass.
+  test("a decider pass reads as decided internally", () => {
+    const decided: GoalView = { ...view, criteria: view.criteria.map((c) => (c.id === "C1" ? { ...c, by: "decider", detail: "decided internally by system-one, decision D1, confidence 0.9" } : c)) }
+    expect(statusText(decided, 0)).toContain("✓ C1 checkout tests green — decided internally\n")
+    expect(statusText(view, 0)).toContain("✓ C1 checkout tests green\n")
+    expect(byLabel("decider")).toBe("decided internally")
+    expect(byLabel("host")).toBe("host")
+    expect(byLabel(undefined)).toBe("")
   })
 })

@@ -42,7 +42,8 @@ export type CriterionStatus = "unknown" | "pass" | "fail" | "claimed" | "stale" 
 
 export type CriterionState = {
   status: CriterionStatus
-  by?: "host" | "verifier" | "verifier-fallback" | "human" | "disputed"
+  /** T297: `decider` is a pass the internal decider gave a routine flag; verification honours it only with the run's `criterion-decided` ledger line. */
+  by?: "host" | "verifier" | "verifier-fallback" | "human" | "disputed" | "decider"
   at?: number
   detail?: string
   /**

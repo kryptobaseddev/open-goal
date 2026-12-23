@@ -203,6 +203,19 @@ export const M = {
       { label: "Amend the check", run: "start a Composer interview for the check change; no contract changes before reviewed acceptance", act: "amend", arg: "interview" },
       abort,
     ], "question"),
+  /** T297: a routine flag was decided inside the system. The owner is told, not asked: no form, no decision. */
+  criterionDecided: (criterion: string, decider: string, decisionId: string, confidence: number) =>
+    msg("goal.flag.decided", "info", `Flag on ${criterion} was decided inside the system: the statement still stands and only its check was wrong or moved, so the criterion is passed by ${decider} (decision ${decisionId}, confidence ${confidence}). The goal keeps running; nothing is needed from you.`, [
+      { label: "Show status", run: "/goal status" },
+      { label: "Pause the goal", run: "/goal pause", act: "pause" },
+    ]),
+  /** T297: the decider found the run moot for the flagged criterion and retired it. The owner is told, not asked. */
+  goalRetired: (criterion: string, reason: string) =>
+    msg("goal.retired", "warning", `Goal retired inside the system: the run is moot for ${criterion} (it cannot be met, and the outcome is superseded or no longer wanted) — ${reason} The loop has stopped; the ledger and evidence stay in the goal folder.`, [
+      { label: "Show status", run: "/goal status" },
+      { label: "Archive goal", run: "/goal archive", act: "archive" },
+      { label: "Start the next goal", run: "/goal new <what you want next>" },
+    ]),
   claimRejected: (firstLine: string) =>
     msg("goal.claim.rejected", "warning", `Claim rejected by the host — the verdict goes back to the agent: ${firstLine}`, [
       { label: "Agent: fix and re-claim", run: "read the HOST VERDICT lines, fix the work, then goal_claim again" },

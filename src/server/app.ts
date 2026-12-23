@@ -9,7 +9,7 @@ import type { Plugin } from "@opencode/plugin"
 import { contractProvider, contractProviderStatus, formatIssues, loadContractProvider, renderSystemBlock, renderTailNote, triggerText } from "../contract/provider"
 import type { TailKind } from "../contract/render"
 import type { Contract } from "../contract/types"
-import { isHostCheck } from "../contract/types"
+import { decideThreshold, isHostCheck } from "../contract/types"
 import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageAction } from "../rpc"
 import { account, isActive, isTerminal, modelCan, ownerCan, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
 import { Store, announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "../engine/store"
@@ -53,6 +53,8 @@ import { AmendmentFlow } from "../engine/amendment-flow"
 import { applyOwnerAction, ownerActionGuard, type OwnerActionHost } from "../engine/owner-actions"
 import { onEnqueued, onFailed, onInterrupted, onTurnEnd, type LoopHost, type SessionFacts } from "../engine/turn-application"
 import { flagCriterion, recordClaim, recordProgress, reportBlocker, scheduleWait, type WorkerToolHost } from "../engine/worker-tools"
+import { deciderChain, systemOneDecider, type Decider } from "../engine/decider"
+import { criterionDecidedEvent, decidableFlag, decidedDetail, deciderFinding, decideFlag, flagFallbackEvent, flagStateText, readHostReceipts, retireDecidedEvent, retireReason } from "../engine/flag-decision"
 
 /** Decisions whose native form has already been presented in THIS process.
  *  Kept at module scope so a re-run of `setup` (which creates a new GoalApp)
@@ -94,7 +96,7 @@ import { compactTranscript, contractVerifierModel, exchangeEmpty, parseFallbackV
 import { demotionReason } from "../verify/evidence"
 import { captureEnvironment, compareEnvironment, environmentLine } from "../verify/environment"
 import { runShell } from "../util/shell"
-import { cleoLinkFor, cleoRollupFor, defaultRunner, gitText, runCleoBridge } from "./cleo-host"
+import { cleoLinkFor, cleoRollupFor, cleoRun, defaultRunner, gitText, runCleoBridge } from "./cleo-host"
 import { captureArtifactHashes, type RuntimeProvenance } from "../verify/artifact"
 
 type Context = Plugin.Context
@@ -3473,6 +3475,83 @@ export class GoalApp {
     }
   }
 
+  // ───────────────────────────── T297: the flag path's internal decision
+
+  /**
+   * T297: the internal decider the flag path asks — System One through the
+   * cleo CLI (T298). No council panel runs in-process yet, so the chain holds
+   * that one adapter; every attempt is journalled on the goal as it is made.
+   */
+  private internalDecider(slug: string): Decider {
+    return deciderChain([systemOneDecider({ runCleo: cleoRun })], (event) => this.store.ledger(slug, event))
+  }
+
+  /**
+   * T297: goal_flag, on a run the guard let flag. A flag the contract lets the
+   * run decide goes to the internal decider first; src/engine/flag-decision.ts
+   * says which, asks and maps the outcome. A pass or a retirement is applied
+   * here and the owner is TOLD (a notice and a transcript line), never asked.
+   * Everything else is today's stop for the owner (flagCriterion), with the
+   * decider's reason journalled. Called inside `serial`.
+   */
+  private async flagGoal(host: WorkerToolHost, state: RunState, args: any): Promise<string> {
+    const contract = this.contractOf(state)
+    const flag = decidableFlag(contract, args)
+    if (!flag.ok || !contract) return flagCriterion(host, state, args)
+    const { criterion } = flag
+    const facts = { runId: state.runId, lock: state.lock, turn: state.turn, kind: flag.kind, reason: flag.reason }
+    const threshold = decideThreshold(contract.autonomy)
+    const text = flagStateText({
+      contract,
+      state,
+      criterion,
+      kind: flag.kind,
+      reason: flag.reason,
+      receipts: readHostReceipts(join(this.store.locate(state.slug), "evidence", state.runId), criterion.id),
+    })
+    // The CLEO task the criterion proves, when it names one: the recorded decision is linked to it.
+    const task = criterion.proves?.[0]?.split("#")[0]
+    // Nobody from the goal's lineage may decide its flag: not the worker, not what it spawned, not what is above it.
+    const lineage = goalLineage(state, this.knownRuns())
+    const exclude = [...new Set([state.sessionID, ...lineage.workers, ...lineage.descendants, ...lineage.ancestors])].filter(Boolean)
+    const decision = await decideFlag(this.internalDecider(state.slug), criterion.id, (question) => ({
+      question,
+      state: text,
+      threshold,
+      author: state.sessionID,
+      exclude,
+      ...(task ? { task } : {}),
+      goal: { slug: state.slug, runId: state.runId },
+    }))
+    // The engine was disposed under the decision (a reload): nothing it held is current any more.
+    if (this.disposed) throw new Error("The goal engine stopped while deciding this flag; nothing was recorded. Call goal_flag again.")
+    if (decision.kind === "fallback") {
+      const out = flagCriterion(host, state, args)
+      this.store.ledger(state.slug, flagFallbackEvent(decision, facts))
+      const why = decision.answer === "no" ? deciderFinding(decision.detail).replace(/[.\s]+$/, "") : decision.detail
+      await this.transcript(state.sessionID, `◎ ${criterion.id} flag not decided inside the system (${decision.reason}${decision.decisionId ? ` ${decision.decisionId}` : ""}: ${why}); the goal is stopped for the owner's review.`)
+      return out
+    }
+    state.flags.push({ criterion: criterion.id, kind: flag.kind, reason: flag.reason, at: Date.now() })
+    const recorded = { type: "flag", ...state.flags.at(-1)! }
+    if (decision.kind === "passed") {
+      state.criteria[criterion.id] = { status: "pass", by: "decider", at: Date.now(), detail: decidedDetail(decision), rejections: 0 }
+      host.persist(state, { announce: [recorded, criterionDecidedEvent(decision, facts, threshold)] })
+      this.noticeM(state.sessionID, M.criterionDecided(criterion.id, decision.decider, decision.decisionId, decision.confidence))
+      await this.transcript(state.sessionID, `◎ ${criterion.id} decided internally: passed by ${decision.decider} (decision ${decision.decisionId}, confidence ${decision.confidence}). The flag was routine: the check, not the statement, was wrong or moved, and verification will not re-check it. The goal continues; the owner was not asked.`)
+      return `Flag decided internally: ${criterion.id} is passed (${decidedDetail(decision)}). The goal is still ${state.status}; continue with the remaining work and claim when it is all done.`
+    }
+    clearTimeout(this.timers.get(state.sessionID))
+    this.timers.delete(state.sessionID)
+    state.wait = undefined
+    setStatus(state, "aborted", retireReason(decision))
+    host.persist(state, { announce: [recorded, retireDecidedEvent(decision, facts, threshold), { type: "aborted", reason: "retired by internal decision", decisionId: decision.decisionId }] })
+    this.noticeM(state.sessionID, M.goalRetired(criterion.id, state.reason ?? ""))
+    await this.transcript(state.sessionID, `◎ goal ${state.reason} The run is moot for ${criterion.id}: it cannot be met, and the outcome is superseded or no longer wanted. Stop working on this goal; the ledger and evidence stay on disk.`)
+    await this.summarize(state, contract)
+    return `Flag decided internally: the run is moot for ${criterion.id}. The goal is retired (aborted): ${state.reason} Stop working on it and end your turn.`
+  }
+
   // ───────────────────────────── worker tools (S7: native names, codemode off)
 
   private async registerTools() {
@@ -3634,7 +3713,7 @@ export class GoalApp {
       ),
       tool(
         "flag",
-        "Flag a criterion that is contradictory, impossible or unsafe as written. The goal stops for the owner to review. Use this instead of gaming a check.",
+        "Flag a criterion that is contradictory, impossible or unsafe as written. Use this instead of gaming a check. The goal stops for the owner to review, UNLESS the contract's autonomy.decide names flag and the kind is contradictory or impossible and a criterion is named: then the engine first asks its internal decider yes/no (is the flag routine, meaning only its check or something the check depends on is wrong or has moved; does the statement hold going only by the host's recorded evidence; is the run moot). A confident answer passes the criterion or retires the run without asking the owner; anything less, and every unsafe flag, still stops for the owner. The decider judges the host's own record, with your reason as your unverified claim: nothing you write decides it.",
         {
           properties: {
             criterion: { type: "string" },
@@ -3644,9 +3723,9 @@ export class GoalApp {
           required: ["kind", "reason"],
         },
         async (args, context) =>
-          this.serial(() => {
+          this.serial(async () => {
             const state = guard(context, "flag")
-            return flagCriterion(workerHost, state, args)
+            return this.flagGoal(workerHost, state, args)
           }),
       ),
       tool(
