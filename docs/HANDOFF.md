@@ -14,7 +14,21 @@ publish unless both release guards pass against the tag:
 - `bun scripts/check-release-ancestry.ts --tag vX.Y.Z --main origin/main`: the tag is on main and contains it, so
   it is main's tip; otherwise it names the newest main commit the tag lacks (T303).
 - `bun scripts/check-changelog-ancestry.ts X.Y.Z --ref vX.Y.Z`: every PR the `## X.Y.Z` CHANGELOG section
-  cites as `(#NNN)` has a merge commit that is an ancestor of the tag (T312). Run both before tagging.
+  cites as `(#NNN)` has a merge commit that is an ancestor of the tag (T312), and the section cites at least one.
+
+Both need the tag to exist: create it locally from `origin/main`, fetch `origin main` again, run both, and only then push
+the tag (AGENTS.md lists the loop).
+
+**Recovery when the release job refuses because main moved** (a PR merged between tagging and the job):
+
+1. Confirm the version is not on npm: `npm view @cleocode/goal@X.Y.Z version` prints nothing. If it is published, do
+   not re-tag; cut the next patch version instead.
+2. Delete the tag locally and on origin: `git tag -d vX.Y.Z && git push origin :refs/tags/vX.Y.Z`.
+3. Check that the `## X.Y.Z` CHANGELOG section covers what main gained; if not, land a CHANGELOG PR first.
+4. `git fetch origin main`, `git tag -a vX.Y.Z origin/main`, run both checks again, then `git push origin vX.Y.Z`.
+
+Re-running the failed release job is refused too once main has moved, because the job checks the tag against the
+current main; re-tag instead.
 
 # Clean-session handoff — next mission T103 lab lifecycle repros
 
