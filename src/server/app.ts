@@ -293,6 +293,7 @@ export class GoalApp {
       pendingFormDecisions: this.pendingFormDecisions,
       recoveredAmendmentRuns: this.recoveredAmendmentRuns,
       rpc: () => this.rpc,
+      heldDecision: (state) => this.heldDecisionForRun(targetOf(state), state),
       factsOf: (sessionID) => this.factsOf(sessionID),
       persist: (state, options) => this.persist(state, options),
       journal: (slug, outcome, events) => this.journal(slug, outcome, events),
@@ -1382,7 +1383,7 @@ export class GoalApp {
    *  session. The internal decider never retires past it: a decided abort would
    *  end the run under a card the owner still holds. T320: one the owner started
    *  holds across status moves (T317); an engine-raised one stays bound to its status. */
-  private heldDecisionForRun(selected: GoalSummary, state: RunState): DecisionRequest | undefined {
+  private heldDecisionForRun(selected: Pick<GoalSummary, "key">, state: RunState): DecisionRequest | undefined {
     return this.decisions.all().find((p) => ["pending", "interrupted"].includes(p.status) && !reviewExpired(p)
       && p.kind === "owner-operation" && this.isOwnerRaised(p)
       && p.extra.targetKey === selected.key && p.target.lock === state.lock && p.target.runId === state.runId
@@ -3791,6 +3792,9 @@ export class GoalApp {
     const flag = decidableFlag(contract, args)
     if (!flag.ok || !contract) return flagCriterion(host, state, args)
     const { criterion } = flag
+    // T322: a confirmation the owner started on this run, still pending in any session, stands: the decider is not asked.
+    const held = this.heldDecisionForRun(targetOf(state), state)
+    if (held) return `Decision ${held.id} is a confirmation on this run that the owner started and that is still pending. The internal decider never decides past it, so this goal_flag on ${criterion.id} was refused: nothing was recorded or decided. It stands until the owner answers it.`
     const threshold = decideThreshold(contract.autonomy)
     // Nobody from the goal's lineage may decide its flag: not the worker, not what it spawned, not what is above it.
     // The lineage is read from run records; what the worker spawned without ever running a goal only the host's session list names.

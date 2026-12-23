@@ -30,6 +30,7 @@ const host: AmendmentHost = {
   emitUpdate: () => {}, notice: () => {}, transcript: async () => {}, resumeAccepted: async () => undefined,
   presentAmendment: async () => {}, actorIsLive: async () => false, ownerMessages: async () => [],
   sendRevisionPrompt: async () => {}, cancelForm: async () => {}, interruptSession: async () => undefined, formState: async () => undefined,
+  heldDecision: () => undefined,
 }
 let error: string | undefined
 try { new AmendmentFlow(host).recoverAmendmentCommits() } catch (e) { error = String(e) }

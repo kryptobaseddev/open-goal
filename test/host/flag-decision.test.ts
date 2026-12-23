@@ -8,7 +8,7 @@ import type { CleoRun } from "../../src/engine/cleo-bridge"
 import { FLAG_QUESTIONS } from "../../src/engine/flag-decision"
 import { initialRun } from "../../src/engine/state"
 import { GoalRpc } from "../../src/rpc"
-import { goalHost, ledger, newSession, script, text, waitLedger, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, run, script, text, waitLedger, waitStatus } from "./goal.helpers"
 import { toolNames, until } from "./harness"
 
 // T297 AC1-AC5, AC7, AC8 — the flag path's internal decision at the process
@@ -183,6 +183,25 @@ const flagWorker = (kind = "contradictory") =>
     if (!made.includes("goal_flag")) return { toolCalls: [call("goal_flag", { criterion: "C2", kind, reason: REASON })] }
     return { text: "Nothing else to do." }
   })
+
+/** A worker that writes the files and waits; on a FLAG_NOW prompt it flags C2. */
+const heldWorker = () =>
+  script((req: any, turn) => {
+    if (turn.trigger.includes("FLAG_NOW") && turn.results === 0) return { toolCalls: [FLAG] }
+    const { made } = history(req)
+    if (!made.includes("write")) return { toolCalls: WRITES }
+    if (!made.includes("goal_wait")) return { toolCalls: [call("goal_wait", { seconds: 300, reason: "idle while the owner decides" })] }
+    return { text: "Nothing else to do." }
+  })
+
+/** Waits until the model has been asked nothing new for a while: the worker's turn is over. */
+async function quiescent(host: Host, quiet = 1500, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs
+  for (let seen = host.fixture.requests.length; ; seen = host.fixture.requests.length) {
+    await Bun.sleep(quiet)
+    if (host.fixture.requests.length === seen || Date.now() > deadline) return
+  }
+}
 
 const internal = (events: any[]) => events.filter((e) => e.type === "internal-decision")
 const fallback = (events: any[]) => events.filter((e) => e.type === "flag-fallback")
@@ -433,6 +452,37 @@ describe("the flag path's internal decision (T297)", () => {
   }, 150000)
 
   // Review round 2 on AC2: a plain subagent the worker spawned never ran a goal, so no run record names it.
+  test("T322: an abort card the owner started stands: the worker's goal_flag is refused naming it, the decider is never asked, and the card stays pending", async () => {
+    // Unguarded, these answers would retire the run as moot (routine yes, holds no, moot yes).
+    const host = await flagHost(heldWorker(), { CLEO_FIXTURE_Q2: "no 0.9", CLEO_FIXTURE_Q3: "yes 0.85" })
+    try {
+      const sessionID = await newSession(host)
+      await host.client.session.command({ sessionID, name: "goal", text: "start demo" } as any)
+      const waiting = await waitStatus(host, ["waiting"], 60000)
+      await quiescent(host)
+      // the owner clicks Abort in the TUI manager
+      const rpc: any = (host.client as any).rpc(GoalRpc)
+      const clicked = await rpc.manage({ sessionID, action: "abort", target: { key: `live:demo:${waiting.runId}`, runId: waiting.runId, lock: waiting.lock, sessionID: waiting.sessionID } })
+      expect(clicked).toMatchObject({ ok: true, pending: true })
+      await quiescent(host)
+      // then the worker flags C2
+      await host.client.session.prompt({ sessionID, text: "FLAG_NOW" } as any)
+      const refused = await until(() => toolTexts(host).find((t) => t.includes(`Decision ${clicked.decisionId}`) && t.includes("still pending")), 30000)
+      expect(refused).toContain("goal_flag on C2 was refused")
+      expect(refused).toContain("It stands until the owner answers it.")
+      await quiescent(host)
+      await Bun.sleep(1500) // a decided retire would land here
+      const events = await ledger(host, "demo")
+      expect((await run(host)).status).toBe("waiting")
+      expect(events.filter((e) => ["flag", "flag-fallback", "criterion-decided", "retire-decided", "aborted", "internal-decision"].includes(e.type))).toEqual([])
+      expect((await cleoCalls(host)).filter((c) => c.startsWith("decide ask"))).toEqual([])
+      const card = JSON.parse(await host.readProject(".opencode/goals/.owner-decisions.json")).requests[clicked.decisionId]
+      expect(card.status).toBe("pending")
+    } finally {
+      await host.stop()
+    }
+  }, 240000)
+
   test("AC2: the request's exclude holds every session the worker spawned, and a council vote from one of them is refused", async () => {
     const host = await flagHost(flagWorker(), { CLEO_FIXTURE_Q1: "no 0.95" })
     try {
@@ -466,6 +516,114 @@ describe("the flag path's internal decision (T297)", () => {
     }
   }, 150000)
 })
+
+/** T322 AC2: a contract that decides flags and retires and lets the agent amend timeouts and recover; C2's check carries a timeout. */
+const AMEND_GOAL = FLAG_GOAL("autonomy: {decide: [flag, retire], amend: [timeout, recover]}").replace(`run: "grep -q '0.13.1' version.txt"}`, `run: "grep -q '0.13.1' version.txt", timeout: 30}`)
+/** In policy: only C2's timeout moves. */
+const TIMEOUT_GOAL = AMEND_GOAL.replace("timeout: 30}", "timeout: 90}")
+/** Outside policy: C2's statement changes, so the amendment is staged for the owner. */
+const STATEMENT_GOAL = AMEND_GOAL.replace("version.txt SHALL cite the release 0.13.1", "version.txt SHALL cite the release 0.13.2")
+
+type AmendIo = { lock?: string; yaml?: string }
+/** Writes the files and waits; on FLAG_NOW it flags C2, on PROPOSE it proposes io.yaml, on RECOVER it asks for divergence recovery. */
+const amendWorker = (io: AmendIo) =>
+  script((req: any, turn) => {
+    if (turn.results === 0) {
+      if (turn.trigger.includes("FLAG_NOW")) return { toolCalls: [FLAG] }
+      if (turn.trigger.includes("PROPOSE")) return { toolCalls: [call("goal_propose_amendment", { slug: "demo", expectedLock: io.lock, yaml: io.yaml, rationale: "the check moved" })] }
+      if (turn.trigger.includes("RECOVER")) return { toolCalls: [call("goal_recover_divergence", { slug: "demo", expectedLock: io.lock })] }
+    }
+    if (/FLAG_NOW|PROPOSE|RECOVER/.test(turn.trigger)) return { text: "Recorded." }
+    const { made } = history(req)
+    if (!made.includes("write")) return { toolCalls: WRITES }
+    if (!made.includes("goal_wait")) return { toolCalls: [call("goal_wait", { seconds: 300, reason: "idle while the owner decides" })] }
+    return { text: "Nothing else to do." }
+  })
+
+/** Every tool answer the worker has seen, across all requests. */
+const allToolTexts = (host: Host) => host.fixture.requests.flatMap((r: any) => (r.messages ?? []).filter((m: any) => m.role === "tool").map((m: any) => text(m)))
+
+describe("T322 AC2: an amendment or a divergence recovery never closes or outlives the owner's open card", () => {
+  /** A waiting run, the owner's Abort card on it (raised in `cardSession`, or the run's own session), and the io the worker reads. */
+  async function heldRun(host: Host, io: AmendIo, inOtherSession = false) {
+    const sessionID = await newSession(host)
+    await host.client.session.command({ sessionID, name: "goal", text: "start demo" } as any)
+    const waiting = await waitStatus(host, ["waiting"], 60000)
+    await quiescent(host)
+    io.lock = waiting.lock
+    const rpc: any = (host.client as any).rpc(GoalRpc)
+    const cardSession = inOtherSession ? await newSession(host) : sessionID
+    const clicked = await rpc.manage({ sessionID: cardSession, action: "abort", target: { key: `live:demo:${waiting.runId}`, runId: waiting.runId, lock: waiting.lock, sessionID: waiting.sessionID } })
+    expect(clicked).toMatchObject({ ok: true, pending: true })
+    await quiescent(host)
+    return { sessionID, waiting, decisionId: String(clicked.decisionId) }
+  }
+  const refusedFor = (host: Host, decisionId: string, tool: string) =>
+    until(() => allToolTexts(host).find((t) => t.includes(`Decision ${decisionId}`) && t.includes(`this ${tool}`) && t.includes("still pending")), 30000)
+  const cardStatus = async (host: Host, id: string) => JSON.parse(await host.readProject(".opencode/goals/.owner-decisions.json")).requests[id].status
+  const AMEND_EVENTS = ["amendment-staged", "amended", "divergence-staged", "divergence-adopted", "decision-invalidated", "flag", "retire-decided", "aborted", "internal-decision"]
+
+  test("a staged amendment from the run's session is refused: the run is not paused and the owner's card in that session stays pending", async () => {
+    const io: AmendIo = { yaml: STATEMENT_GOAL }
+    const host = await flagHost(amendWorker(io), {}, AMEND_GOAL)
+    try {
+      const { sessionID, waiting, decisionId } = await heldRun(host, io)
+      await host.client.session.prompt({ sessionID, text: "PROPOSE" } as any)
+      const refused = await refusedFor(host, decisionId, "goal_propose_amendment")
+      expect(refused).toContain("It stands until the owner answers it.")
+      await quiescent(host)
+      const now = await run(host)
+      expect(now).toMatchObject({ status: "waiting", lock: waiting.lock })
+      expect((await ledger(host, "demo")).filter((e) => AMEND_EVENTS.includes(e.type))).toEqual([])
+      expect(await cardStatus(host, decisionId)).toBe("pending")
+    } finally {
+      await host.stop()
+    }
+  }, 240000)
+
+  test("an in-policy amendment (autonomy.amend) is refused while the owner's card in another session is pending, so the lock holds and goal_flag is still refused with no decide ask", async () => {
+    // Unguarded, these answers would retire the run as moot once the lock moved past the card.
+    const io: AmendIo = { yaml: TIMEOUT_GOAL }
+    const host = await flagHost(amendWorker(io), { CLEO_FIXTURE_Q2: "no 0.9", CLEO_FIXTURE_Q3: "yes 0.85" }, AMEND_GOAL)
+    try {
+      const { sessionID, waiting, decisionId } = await heldRun(host, io, true)
+      await host.client.session.prompt({ sessionID, text: "PROPOSE" } as any)
+      await refusedFor(host, decisionId, "goal_propose_amendment")
+      await quiescent(host)
+      expect((await run(host)).lock).toBe(waiting.lock)
+      await host.client.session.prompt({ sessionID, text: "FLAG_NOW" } as any)
+      await refusedFor(host, decisionId, "goal_flag")
+      await quiescent(host)
+      await Bun.sleep(1500) // a decided retire would land here
+      expect(await run(host)).toMatchObject({ status: "waiting", lock: waiting.lock })
+      expect((await ledger(host, "demo")).filter((e) => AMEND_EVENTS.includes(e.type))).toEqual([])
+      expect((await cleoCalls(host)).filter((c) => c.startsWith("decide ask"))).toEqual([])
+      expect(await host.readProject(`${STORE}/goal.yaml`)).toBe(AMEND_GOAL)
+      expect(await cardStatus(host, decisionId)).toBe("pending")
+    } finally {
+      await host.stop()
+    }
+  }, 240000)
+
+  test("divergence recovery is refused while the owner's card is pending: nothing is adopted or staged and the card stays pending", async () => {
+    const io: AmendIo = {}
+    const host = await flagHost(amendWorker(io), {}, AMEND_GOAL)
+    try {
+      const { sessionID, waiting, decisionId } = await heldRun(host, io)
+      // an edit made outside the engine, inside the recover policy
+      writeFileSync(join(host.project, STORE, "goal.yaml"), TIMEOUT_GOAL)
+      await host.client.session.prompt({ sessionID, text: "RECOVER" } as any)
+      await refusedFor(host, decisionId, "goal_recover_divergence")
+      await quiescent(host)
+      expect((await run(host)).lock).toBe(waiting.lock)
+      expect((await ledger(host, "demo")).filter((e) => AMEND_EVENTS.includes(e.type))).toEqual([])
+      expect(await cardStatus(host, decisionId)).toBe("pending")
+    } finally {
+      await host.stop()
+    }
+  }, 240000)
+})
+
 
 // ── AC7 through the shipped bin: a hand-written pass, with no ledger line, is refused at verification
 

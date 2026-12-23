@@ -89,6 +89,7 @@ function fixture() {
     cancelForm: async () => {},
     interruptSession: async () => undefined,
     formState: async () => undefined,
+    heldDecision: () => undefined,
   }
   const flow = new AmendmentFlow(host)
   const parsed = parseContract(YAML, { slug: "demo" })
