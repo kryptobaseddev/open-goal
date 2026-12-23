@@ -307,7 +307,7 @@ export class Store {
     // Carry that just-read generation so a legitimate amendment commit is
     // forward progress even when its write-ahead snapshot predates it.
     result.revision = Math.max(result.revision ?? 0, state.revision ?? 0)
-    this.writeContractSnapshot(request.slug, request.runId, request.lock, holds(read.text, request.lock) ? read.text : this.lockedSnapshot(request.slug, request.runId, request.lock))
+    this.writeContractSnapshot(request.slug, request.runId, request.lock, holds(read.text, request.lock) ? read.text : this.lockedText(request.slug, request.runId, request.lock))
     this.writeContractSnapshot(request.slug, request.runId, request.nextLock, request.nextText)
     if (!holds(read.text, request.nextLock)) this.writeAtomic(this.contractPath(request.slug), request.nextText)
     if (state.lock !== request.nextLock) {
@@ -328,7 +328,7 @@ export class Store {
   /** Owner-chosen divergence restore: keep the divergent disk bytes as
    * evidence, then write the locked generation's exact bytes back. */
   restoreLocked(slug: string, runId: string, lock: string, discarded: { text: string; lock: string }): string {
-    const locked = this.lockedSnapshot(slug, runId, lock)
+    const locked = this.lockedText(slug, runId, lock)
     const dir = join(this.locate(slug), "evidence", runId)
     mkdirSync(dir, { recursive: true })
     const kept = join(dir, `divergent-${discarded.lock}-${Date.now()}.yaml`)
@@ -339,9 +339,8 @@ export class Store {
     return kept
   }
 
-  lockedText(slug: string, runId: string, lock: string): string { return this.lockedSnapshot(slug, runId, lock) }
-
-  private lockedSnapshot(slug: string, runId: string, lock: string): string {
+  /** The exact bytes of a run's locked contract generation; throws when its snapshot is missing or does not hash to `lock`. */
+  lockedText(slug: string, runId: string, lock: string): string {
     const keyed = join(this.locate(slug), "evidence", runId, `contract-${lock}.yaml`)
     const first = join(this.locate(slug), "evidence", runId, "contract.yaml")
     const text = readFileSync(existsSync(keyed) ? keyed : first, "utf8")

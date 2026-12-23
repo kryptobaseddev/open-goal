@@ -7,29 +7,13 @@
 // native Select components. The raw ledger timeline is gone from the UI (it
 // stays in the file).
 import type { GoalSummary, GoalView, StorePaths, TimelineEntry } from "../rpc"
-import { bar, elapsed, endStateCopy, fit, fmtTokens, goalFolder, type Line, type Tone } from "./format"
+import { bar, elapsed, endStateCopy, fit, fmtTokens, goalFolder, statusOf, type Line, type Tone } from "./format"
 import { tracerLines } from "./tracer"
 import { isTerminal } from "../engine/state"
 
 
 export type DashboardTab = "now" | "progress" | "decisions" | "goals"
 export const DASHBOARD_TABS: DashboardTab[] = ["now", "progress", "decisions", "goals"]
-
-const STATUS: Record<string, { icon: string; label: string; tone: Tone }> = {
-  running: { icon: "▶", label: "running", tone: "success" },
-  waiting: { icon: "◷", label: "waiting", tone: "info" },
-  verifying: { icon: "◐", label: "verifying", tone: "info" },
-  paused: { icon: "⏸", label: "paused", tone: "warning" },
-  blocked: { icon: "⛔", label: "blocked", tone: "error" },
-  needs_review: { icon: "⚑", label: "needs review", tone: "warning" },
-  budget_limited: { icon: "⊘", label: "budget used", tone: "warning" },
-  backstop_limited: { icon: "⏱", label: "turn backstop", tone: "warning" },
-  complete: { icon: "✓", label: "complete", tone: "success" },
-  failed: { icon: "✗", label: "failed", tone: "error" },
-  aborted: { icon: "■", label: "aborted", tone: "muted" },
-  superseded: { icon: "⇢", label: "superseded", tone: "muted" },
-}
-const statusOf = (s: string) => STATUS[s] ?? { icon: "·", label: s, tone: "muted" as Tone }
 
 const provenCount = (view: GoalView) => view.criteria.filter((c) => c.status === "pass").length
 
