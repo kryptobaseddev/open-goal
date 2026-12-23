@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- **A failing bun run is no longer reported as passing, git runs in the project, and the registry temp file sits beside the registry (T327, #148).** The CLEO evidence bridge now counts bun's JUnit `<testcase>` elements themselves, so a report without a `<testsuite>` wrapper keeps its failures, bun's nested per-`describe` suites are counted once, and skipped tests count as pending, not passed. A scoped report is also red when `bun test` exits non-zero, because bun leaves a file that fails to load out of its XML. The verify environment snapshot reads HEAD and the release tag from the execution root instead of the process's working directory. The goal registry writes its temporary file beside the registry file, so the rename never crosses a filesystem (EXDEV).
 - **A stale owner card no longer holds a decided retire, and the owner can review a card after a status move (T321, #144).** The check that keeps the internal decider from retiring a run past a pending confirmation the owner started now applies the same staleness test as the worker-request guard: a card still pending on a run that has since ended is closed as moot and no longer blocks a decided archive until a reload. Engine-raised decisions are not considered by that check. `rpc.review` shows a confirmation the owner started again after the run's status moves (it survives status moves since #138), instead of refusing it with "The reviewed target changed".
 
 ### Changed
