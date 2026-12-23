@@ -1379,15 +1379,20 @@ export class GoalApp {
     this.republishOpenDecision(sessionID)
   }
 
-  /** T297: a pending confirmation the owner or the engine started on this run, in any
-   *  session. The internal decider never retires past it: a decided abort would
-   *  end the run under a card the owner still holds. T320: one the owner started
-   *  holds across status moves (T317); an engine-raised one stays bound to its status. */
+  /** T297: a pending confirmation the owner started on this run, in any session.
+   *  The internal decider never retires past it: a decided abort would end the run
+   *  under a card the owner still holds. It holds across status moves (T320, T317).
+   *  Engine-raised decisions are not considered by this check. T321: one made stale
+   *  meanwhile (the run ended under it) is closed as moot and holds nothing, as in
+   *  ownerHeldDecision. */
   private heldDecisionForRun(selected: Pick<GoalSummary, "key">, state: RunState): DecisionRequest | undefined {
-    return this.decisions.all().find((p) => ["pending", "interrupted"].includes(p.status) && !reviewExpired(p)
-      && p.kind === "owner-operation" && this.isOwnerRaised(p)
-      && p.extra.targetKey === selected.key && p.target.lock === state.lock && p.target.runId === state.runId
-      && p.target.sessionID === state.sessionID && (this.survivesStatusMove(p) || p.target.status === state.status))
+    return this.decisions.all().find((p) => {
+      if (!["pending", "interrupted"].includes(p.status) || reviewExpired(p) || p.kind !== "owner-operation" || !this.isOwnerRaised(p)
+        || p.extra.targetKey !== selected.key || p.target.lock !== state.lock || p.target.runId !== state.runId || p.target.sessionID !== state.sessionID) return false
+      const stale = staleDecision(p, p.target, this.decisionTarget(p.slug))
+      if (stale.stale) this.closeStale(p, stale)
+      return !stale.stale
+    })
   }
 
   /** T313: "raiser" for the session that raised it; "lead" for a session above
@@ -1431,7 +1436,7 @@ export class GoalApp {
       this.silenceDecision(request, stale)
       throw new Error(`${stale.reason}. No decision was re-presented; inspect the current goal status or request a fresh review.`)
     }
-    if (current.lock !== request.target.lock || current.runId !== request.target.runId || current.sessionID !== request.target.sessionID || (!STATUS_FREE_KINDS.has(request.kind) && current.status !== request.target.status)) throw new Error("The reviewed target changed; old choices cannot be reused. Inspect current goal status.")
+    if (current.lock !== request.target.lock || current.runId !== request.target.runId || current.sessionID !== request.target.sessionID || (!this.survivesStatusMove(request) && current.status !== request.target.status)) throw new Error("The reviewed target changed; old choices cannot be reused. Inspect current goal status.")
     // Legacy rejected-criterion forms offered approval without its ID. A
     // failed choice is not consent for a newly inferred argument: replace
     // only the exact stopped target with a fresh criterion-bound question.
