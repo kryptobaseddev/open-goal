@@ -19,7 +19,7 @@ import { ownerStatePath, ownerStateReadPaths } from "../engine/owner-state"
 import { clearLaunchApproval, launchApproval, readLaunchApprovals, writeLaunchApproval } from "../engine/launch-approvals"
 import { resolveOwnerTarget } from "../engine/owner-target"
 import { Registry, byPriorityThenRecency } from "../engine/registry"
-import { LaunchStore, launchChoices, launchView, processAlive, type LaunchActivity, type LaunchRequest } from "../engine/launches"
+import { LaunchStore, launchChoices, launchQuestion, launchView, processAlive, type LaunchActivity, type LaunchRequest } from "../engine/launches"
 import { amendmentDiff, amendedState } from "../engine/amendment"
 import { AmendmentStore, type AmendmentRequest } from "../engine/amendments"
 import { selectedReviewChoice, reviewExpired } from "../engine/owner-reviews"
@@ -55,6 +55,7 @@ import { flagCriterion, recordClaim, recordProgress, reportBlocker, scheduleWait
 import { deciderChain, systemOneDecider, type Decider } from "../engine/decider"
 import { criterionDecidedEvent, decidableFlag, decidedDetail, deciderFinding, decideFlag, flagFallbackEvent, flagStateText, gateFlagDecision, readHostReceipts, retireDecidedEvent, retireReason } from "../engine/flag-decision"
 import { RETIRE_QUESTION, decidableRetire, decideRetire, isRetireAction, retireDecidedEvent as retireActDecidedEvent, retireDecidedMessage, retireFallbackEvent, retireFallbackWhy, retireNotice, retireStateText, type DeciderAct, type RetireAction, type RetireEventFacts, type RetireFallback } from "../engine/retire-decision"
+import { authorizeLaunch, directiveUnprovenEvent, launchDirective, launchDirectiveMessage, launchDirectiveNotice, launchExclude, standingDirectiveEvent, type LaunchDirectiveFacts } from "../engine/launch-directive"
 
 /** Decisions whose native form has already been presented in THIS process.
  *  Kept at module scope so a re-run of `setup` (which creates a new GoalApp)
@@ -122,6 +123,8 @@ export type Options = {
   launchApprovalMs: number
   /** Create owner review forms through the host's native ctx.session.form when it has one; false pins the question-tool path for host tests. */
   nativeForms: boolean
+  /** T297 AC6: how long the launch gate waits for the host's session list before reading it as incomplete (the flag, retire and human-decision paths read the same list under the same bound). A host test sets 0 to hold an incomplete list. */
+  hostListDeadlineMs: number
 }
 
 export const DEFAULTS: Options = {
@@ -138,6 +141,7 @@ export const DEFAULTS: Options = {
   liveChecks: true,
   launchApprovalMs: 10 * 60_000,
   nativeForms: true,
+  hostListDeadlineMs: HOST_LIST_DEADLINE_MS,
 }
 
 type StartOptions = { acknowledgeSupersede?: boolean; expectedLock?: string; decisionId?: string; handoff?: Handoff }
@@ -788,6 +792,67 @@ export class GoalApp {
     this.noticeM(request.sessionID, M.launchActivity(request.slug, activity.detail))
   }
 
+  // ───────────────────────────── T297 AC6: a launch on the owner's standing directive
+
+  /**
+   * T297 AC6: the fourth launch authorization, and the only way a run starts
+   * with no card. The contract cites, under `autonomy.launch`, an answer the
+   * owner already gave CLEO. Nothing is taken from the citation:
+   * src/engine/launch-directive.ts decides, in this order, that the asking
+   * session's lineage is read whole, that the engine's own cleo runner
+   * re-proves the owner's answer (`cleo ask show`: this decision, this exact
+   * question, answered by the owner with this option), and that the internal
+   * decider (T298) answers yes, at or above the threshold, that this contract
+   * continues the directive. All hold: a review is created that carries the
+   * directive's binding, the ledger and the transcript say what authorized
+   * the launch, and resolveLaunch starts the recommended option on the one
+   * launch path, exactly as a consumed owner message does — no card and no
+   * form. Anything else authorizes nothing: the ledger gets
+   * `launch-directive-unproven` with why, and undefined comes back, so the
+   * caller does exactly what it does today. A contract that cites no
+   * directive reads nothing and journals nothing.
+   *
+   * `loaded` is what the caller will otherwise show (prepareLaunch): the
+   * directive is proved for exactly those bytes. A draft that moved while it
+   * was being read is refused, never shown stale.
+   */
+  private async launchByDirective(sessionID: string, slug: string, fresh: boolean, loaded?: Pick<LoadedContract, "contract" | "lock">): Promise<string | undefined> {
+    const current = loaded ?? this.load(slug)
+    if (!("contract" in current)) return undefined
+    const { contract, lock } = current
+    if (!launchDirective(contract.autonomy)) return undefined
+    // Nobody from the asking session's lineage may decide its launch: not what it spawned, not what is above it, nor any goal they ran.
+    // The lineage is read from run records; a plain subagent that never ran a goal only the host's session list names.
+    const listed = await this.hostSessions(sessionID)
+    const exclude = launchExclude(sessionID, listed.sessions, this.knownRuns())
+    // A list the host could not read whole fails closed: the directive then authorizes nothing and the decider is not asked.
+    const incomplete = listed.complete ? undefined : listed.why
+    const authorization = await authorizeLaunch(
+      { contract, lock, author: sessionID, exclude, ...(incomplete ? { excludeIncomplete: incomplete } : {}), ...(contract.cleo?.tasks[0] ? { task: contract.cleo.tasks[0].id } : {}) },
+      { runCleo: cleoRun, decide: this.internalDecider(slug) },
+    )
+    // The engine was disposed under the decision (a reload): nothing it held is current any more.
+    if (this.disposed) throw new Error("The goal engine stopped while deciding this launch; nothing was shown and nothing started. Call goal_prepare_launch again.")
+    const facts: LaunchDirectiveFacts = { sessionID, lock, fresh, exclude, ...(incomplete ? { excludeIncomplete: incomplete } : {}) }
+    if (authorization.kind === "unproven") this.store.ledger(slug, directiveUnprovenEvent(authorization, facts))
+    // The directive was read for these bytes: a draft that moved meanwhile gets no card and no launch.
+    const after = this.load(slug)
+    if ("error" in after || after.lock !== lock) {
+      if (authorization.kind === "authorized")
+        this.store.ledger(slug, directiveUnprovenEvent({ kind: "unproven", directive: authorization.directive, stage: "changed", why: "the draft changed while its launch directive was being proved, so the decision was about other bytes; neither was used" }, facts))
+      throw new Error("The draft changed while its launch directive was being read; nothing was shown and nothing started. Prepare a new review of the current contract.")
+    }
+    if (authorization.kind !== "authorized") return undefined
+    // All four hold. The review carries the directive's binding (resolveLaunch takes the recommended option only on a binding), and the ledger and the transcript say what authorized the launch, before anything starts.
+    const now = Date.now()
+    const request = this.launches.create({ sessionID, slug, lock, fresh, title: contract.title, question: launchQuestion(contract, slug, lock, fresh), createdAt: now, expiresAt: now + this.options.launchApprovalMs, issuerPID: process.pid,
+      standingDirective: { decision: authorization.directive.decision, decider: authorization.decider, decisionId: authorization.decisionId, confidence: authorization.confidence } })
+    this.store.ledger(slug, standingDirectiveEvent(authorization, { ...facts, reviewId: request.id }, decideThreshold(contract.autonomy)))
+    await this.transcript(sessionID, launchDirectiveNotice(slug, authorization))
+    await this.resolveLaunch(request, {}, "directive")
+    return launchDirectiveMessage(authorization, this.launches.get(request.id)?.result ?? "Inspect the launch receipt; no success was inferred.")
+  }
+
   /** Preparation is not execution or consent. The complete target/hash/mode
    * is persisted before asking so a lost model/tool result cannot lose the
    * owner's choice, and the model never needs to call start afterwards. */
@@ -803,17 +868,13 @@ export class GoalApp {
     const assessment = kickoffTriage(this.list(), slug, contract)
     this.store.ledger(slug, { type: "kickoff-triage", surface: "prepare_launch", decision: assessment.decision, mode: decideInterviewMode({ triage: assessment }).mode, sessionID, ...(assessment.targets.length ? { targets: assessment.targets } : {}) })
     if (assessment.decision !== "new") throw new Error(triageRefusal(assessment))
-    const question = [
-      `Review and launch: ${contract.title}`,
-      `Goal: ${slug}. Contract SHA256: ${lock}.`,
-      `Outcome: ${contract.outcome}`,
-      `Mode: ${fresh ? "new root session; the original session and history are NOT cleared" : "this session"}.`,
-      "Criteria:", ...contract.criteria.map((c) => `- ${c.id}: ${c.statement}`),
-      `Non-goals: ${contract.non_goals.join("; ")}`,
-      "Revise or save instead if anything should change. Only choosing the offered launch option starts this exact contract.",
-    ].join("\n")
+    // T297 AC6: the fourth launch authorization, asked before any card exists. A contract that cites the
+    // owner's standing directive starts here, on the recommended option, when the directive is proven and
+    // decided for exactly these bytes; nothing is shown. Anything else is today's card below.
+    const directive = await this.launchByDirective(sessionID, slug, fresh, { contract, lock })
+    if (directive !== undefined) return directive
     const now = Date.now()
-    const request = this.launches.create({ sessionID, slug, lock, fresh, title: contract.title, question, createdAt: now, expiresAt: now + this.options.launchApprovalMs, issuerPID: process.pid })
+    const request = this.launches.create({ sessionID, slug, lock, fresh, title: contract.title, question: launchQuestion(contract, slug, lock, fresh), createdAt: now, expiresAt: now + this.options.launchApprovalMs, issuerPID: process.pid })
     this.store.ledger(slug, { type: "launch-proposed", decisionId: request.id, sessionID, lock, fresh, expiresAt: request.expiresAt })
     this.publishLaunch(request)
     let transport: "native-form" | "question-tool"
@@ -913,6 +974,8 @@ export class GoalApp {
     if (request.status === "expired" || request.expiresAt < Date.now()) {
       if (request.status !== "expired") await this.launchDisposition(request, "expired", "Launch review expired. Prepare a fresh review; nothing started.", "launch-expired")
       const next = await this.prepareLaunch(sessionID, request.slug, request.fresh)
+      // T297 AC6: the owner's standing directive may have launched in place of the replaced review; then there is no new review to name.
+      if (typeof next === "string") return `Expired launch review replaced by the owner's standing directive. ${next}`
       this.store.ledger(request.slug, { type: "launch-review-replaced", decisionId: request.id, replacementDecisionId: next.decisionId, sessionID, lock: request.lock, fresh: request.fresh })
       return `Expired launch review replaced by new native review ${next.decisionId}. A NEW real owner selection is required; the old approval was not replayed and nothing started.`
     }
@@ -986,16 +1049,28 @@ export class GoalApp {
       return bound
     })
     if (!admission) return undefined
-    await this.resolveLaunch(admission, {}, true)
+    await this.resolveLaunch(admission, {}, "chat")
     return this.launches.get(admission.id)?.result ?? "Inspect the launch receipt; no success was inferred."
   }
 
-  private async resolveLaunch(request: LaunchRequest, answer: Record<string, unknown>, ownerChat = false) {
+  /**
+   * The one gate every launch authorization passes: a pending review is
+   * reserved (one use) and started. `authority` names what selected the
+   * option: `form`, the owner's answer to the bound review (the default);
+   * `chat`, an actual owner message the review consumed; `directive` (T297
+   * AC6), the owner's standing directive, proved and decided for this launch
+   * (launchByDirective). The last two take the recommended option, and only
+   * while the review carries their binding: a caller's word selects nothing.
+   */
+  private async resolveLaunch(request: LaunchRequest, answer: Record<string, unknown>, authority: "form" | "chat" | "directive" = "form") {
     request = this.launches.get(request.id) ?? request
     if (request.status !== "pending") return // replay, including during execution
     if (request.issuerPID !== process.pid && processAlive(request.issuerPID)) return // another live session server owns it
     const value = request.fieldKey ? answer[request.fieldKey] : undefined
-    const selected = ownerChat && request.ownerMessageID ? launchChoices[0] : selectedReviewChoice(request, launchChoices, answer)
+    // T297 AC6: the fourth authorization rides the same gate. Each of the two beyond the form takes the recommended option only on the binding the review itself carries.
+    const selected = authority === "chat" && request.ownerMessageID ? launchChoices[0]
+      : authority === "directive" && request.standingDirective ? launchChoices[0]
+      : selectedReviewChoice(request, launchChoices, answer)
     if (request.expiresAt < Date.now()) {
       await this.launchDisposition(request, "expired", "Launch review expired. Prepare a fresh review; nothing started.", "launch-expired")
       return
@@ -3360,7 +3435,7 @@ export class GoalApp {
    *  unsettled (2 s) list is incomplete, so a panel declines rather than trust it. The deadline is the one constant, passed by name; a list that
    *  settles only after it reads as incomplete all the same (authority.ts). */
   private hostSessions(mustInclude: string): Promise<HostSessionList> {
-    return listHostSessions(this.ctx.session, this.root, mustInclude, HOST_LIST_DEADLINE_MS)
+    return listHostSessions(this.ctx.session, this.root, mustInclude, this.options.hostListDeadlineMs)
   }
 
   /**
@@ -3723,11 +3798,12 @@ export class GoalApp {
       ),
       tool(
         "start",
-        `Start a validated goal only after genuine owner approval: a bound native choice, an explicit actual owner chat instruction for the exact previously displayed contract/session/mode, or the owner's /goal start. The host fetches and consumes chat itself once; expired form answers, worker text and changed targets cannot authorize it. With fresh: true the reviewed mode must create a NEW goal session, preserving this one.`,
+        `Start a validated goal only after genuine owner approval: a bound native choice, an explicit actual owner chat instruction for the exact previously displayed contract/session/mode, the owner's /goal start, or the owner's standing directive the contract cites (autonomy.launch), once the host re-proves that cited owner answer through CLEO and the internal decider finds this exact contract continues it. The host fetches and consumes chat itself once; expired form answers, worker text and changed targets cannot authorize it. With fresh: true the reviewed mode must create a NEW goal session, preserving this one.`,
         { properties: { slug: { type: "string", maxLength: 64 }, fresh: { type: "boolean", description: "Start clean: open a new session owned by the goal, prompt the kickoff there, leave this session untouched" } }, required: ["slug"] },
         async (args, context) => {
           this.factsOf(context.sessionID).busy = true
-          const chat = await this.launchFromOwnerChat(context.sessionID, String(args.slug), args.fresh === true)
+          const slug = String(args.slug), fresh = args.fresh === true
+          const chat = await this.launchFromOwnerChat(context.sessionID, slug, fresh)
           if (chat !== undefined) return chat
           const approval = launchApproval(this.approvalStore, context.sessionID, this.options.launchApprovalMs)
           if (!approval) {
@@ -3740,6 +3816,9 @@ export class GoalApp {
               : !seen || seen.labels.some(matched)
                 ? "no launch approval was seen in this session"
                 : `the owner's last answer was ${JSON.stringify(seen.labels[0] ?? "")}, which does not start with "${LAUNCH_LABEL}"`
+            // T297 AC6: the fourth authorization, last: only where nothing else approved this start does the owner's standing directive decide it, and only when it is proven (launchByDirective).
+            const directive = await this.launchByDirective(context.sessionID, slug, fresh)
+            if (directive !== undefined) return directive
             throw new Error(
               `Launching a goal needs the owner's approval: ${detail}. Use a fresh exact native review, or an explicit actual owner start instruction for the already displayed unchanged draft. No expired choice was replayed; restarting does not authorize it.`,
             )

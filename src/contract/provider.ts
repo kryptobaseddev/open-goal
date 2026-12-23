@@ -132,6 +132,8 @@ export function delegateMismatch(mod: unknown): Extract<ContractFallback, { reas
 const DECIDE_PATHS = new Set(["autonomy.decide", "autonomy.decide_threshold"])
 /** T278: a human check's `owner` error path, by criterion index (`criteria[3].check.owner`). */
 const OWNER_PATH = /^criteria\[\d+\]\.check\.owner$/
+/** T297 AC6: the launch directive's error paths: the block and each of its keys (`autonomy.launch`, `autonomy.launch.decision`, …). */
+const LAUNCH_PATH = /^autonomy\.launch(?:\.[^.]+)?$/
 
 /**
  * T278: `issues`, with the ones this result cannot hold because core drops
@@ -157,26 +159,28 @@ function carriedIssues(issues: Issue[], bundled: Issue[], carried: (issue: Issue
 
 /** Takes `autonomy.decide` and `decide_threshold` (and their errors) from the bundled parse, since core/goal does not parse them yet; nothing else.
  *  T278: the same for a human check's `owner: true`, which core drops too (an owner-named criterion would read as routine wherever core serves), and for the
- *  owner warning (`criteria[N].check.owner`), so both providers report the same issues. */
+ *  owner warning (`criteria[N].check.owner`), so both providers report the same issues. T297 AC6: the same for `autonomy.launch`, the owner's standing launch directive, which core does not parse either. */
 export function withDecide(result: ParseResult, text: string, options: ParseOptions): ParseResult {
   const parsed = result.contract?.autonomy
   const missingDecide = !!parsed && (parsed.decide === undefined || parsed.decide_threshold === undefined)
+  const missingLaunch = !!parsed && parsed.launch === undefined
   // T278: the human checks core left without `owner`; the bundled parse may carry one as `owner: true`.
   const unnamed = result.contract?.criteria.filter((c) => c.check.kind === "human" && c.check.owner === undefined) ?? []
-  if (!missingDecide && !unnamed.length) return result
+  if (!missingDecide && !missingLaunch && !unnamed.length) return result
   const bundled = bundledParse(text, options)
   // Each overlay brings its own issues only: a result that already carries the decide fields is not refused for them (T297).
-  const carried = (issue: Issue) => (missingDecide && DECIDE_PATHS.has(issue.path)) || (unnamed.length > 0 && OWNER_PATH.test(issue.path))
+  const carried = (issue: Issue) => (missingDecide && DECIDE_PATHS.has(issue.path)) || (unnamed.length > 0 && OWNER_PATH.test(issue.path)) || (missingLaunch && LAUNCH_PATH.test(issue.path))
   const issues = carriedIssues(result.issues, bundled.issues, carried)
   if (bundled.issues.some((issue) => issue.level === "error" && carried(issue))) return { ...result, contract: undefined, issues }
   const decide = !missingDecide || parsed!.decide !== undefined ? undefined : bundled.contract?.autonomy.decide
   const decideThreshold = !missingDecide || parsed!.decide_threshold !== undefined ? undefined : bundled.contract?.autonomy.decide_threshold
+  const launch = missingLaunch ? bundled.contract?.autonomy.launch : undefined
   // Both parses keep the same criteria, so a criterion is matched by id, never by position.
   const named = new Set(bundled.contract?.criteria.filter((c) => c.check.kind === "human" && c.check.owner === true).map((c) => c.id))
   const owners = unnamed.filter((c) => named.has(c.id))
-  if (decide === undefined && decideThreshold === undefined && !owners.length) return issues === result.issues ? result : { ...result, issues }
+  if (decide === undefined && decideThreshold === undefined && launch === undefined && !owners.length) return issues === result.issues ? result : { ...result, issues }
   const criteria = owners.length ? result.contract!.criteria.map((c) => (owners.includes(c) && c.check.kind === "human" ? { ...c, check: { ...c.check, owner: true as const } } : c)) : result.contract!.criteria
-  return { ...result, issues, contract: { ...result.contract!, criteria, autonomy: { ...parsed!, ...(decide !== undefined ? { decide } : {}), ...(decideThreshold !== undefined ? { decide_threshold: decideThreshold } : {}) } } }
+  return { ...result, issues, contract: { ...result.contract!, criteria, autonomy: { ...parsed!, ...(decide !== undefined ? { decide } : {}), ...(decideThreshold !== undefined ? { decide_threshold: decideThreshold } : {}), ...(launch !== undefined ? { launch } : {}) } } }
 }
 
 /** T299: core renders no decide line either; the bundled line goes where the bundled renderer puts it (before the contract-file line). */
