@@ -4,10 +4,10 @@
 // in src/server/, never src/engine/. `root` replaces `this.root`. Moved out of
 // app.ts unchanged (T220, slice 4 of docs/research/app-split-plan.md).
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { join, relative } from "node:path"
+import { join, relative, resolve } from "node:path"
 import type { CleoTaskLink, Contract } from "../contract/types"
 import { CLEO_INSTALL_COMMAND, type Runner } from "../engine/cleo-link"
-import { acsByGateFromProves, junitToVitestJson, runBridge, sha256Hex, type BridgeReport, type CleoRun, type TaskOutcome } from "../engine/cleo-bridge"
+import { acsByGateFromProves, readJunit, runBridge, sha256Hex, type BridgeReport, type CleoRun, type JunitRead, type TaskOutcome, type VitestReport } from "../engine/cleo-bridge"
 import { cleoReader, readRollup, type CleoRollup } from "../engine/cleo-rollup"
 import type { RunState } from "../engine/state"
 import { runShell } from "../util/shell"
@@ -48,6 +48,39 @@ export const cleoRun: CleoRun = async (argv) => {
   }
 }
 
+/**
+ * T329 — the verdict of a scoped run from its JUnit text and bun's exit: the
+ * vitest-shaped report, and why it is red in words when it is. A report that is
+ * not well-formed XML, or has no test case for the files selected, is red; a run
+ * red only by its exit says so (bun exited N, or K files did not load: bun leaves
+ * a file that fails to load out of the XML, T327). Pure.
+ */
+export function judgeJunit(root: string, testFiles: string[], xml: string, run: { exit: number; timedOut?: boolean; stopped?: string }): { report: VitestReport; reason?: string } {
+  const startTime = Date.now()
+  let read: JunitRead = { report: { numTotalTests: 0, numPassedTests: 0, numFailedTests: 0, numPendingTests: 0, success: false, startTime, testResults: [] }, files: [] }
+  let reason: string | undefined
+  try {
+    read = readJunit(xml, startTime)
+  } catch (error) {
+    reason = `bun's JUnit report is ${why(error)}`
+  }
+  const { report } = read
+  const key = (f: string) => relative(root, resolve(root, f))
+  const inReport = new Set(read.files.map(key))
+  const unloaded = testFiles.filter((f) => !inReport.has(key(f)))
+  const exitText = run.stopped ? `bun test was stopped (${run.stopped})` : run.timedOut ? "bun test timed out" : `bun test exited ${run.exit}`
+  const red = run.exit !== 0 || run.timedOut || run.stopped
+  reason ??= report.numFailedTests
+    ? `${report.numFailedTests}/${report.numTotalTests} failed`
+    : red
+      ? `${exitText}${unloaded.length ? `; ${unloaded.length} of ${testFiles.length} selected files did not load (${unloaded.join(", ")})` : " with no failing test in its report"}`
+      : report.numTotalTests
+        ? undefined
+        : `bun's JUnit report has no test cases for the ${testFiles.length} selected file(s)`
+  if (reason) report.success = false
+  return { report, ...(reason ? { reason } : {}) }
+}
+
 /** Run a task's changed test files and emit the vitest-shaped JSON `test-run:` parses. */
 export async function scopedCleoReport(root: string, testFiles: string[]): Promise<BridgeReport | undefined> {
   if (!testFiles.length) return undefined
@@ -59,13 +92,12 @@ export async function scopedCleoReport(root: string, testFiles: string[]): Promi
   const quote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`
   const command = `bun test ${testFiles.map(quote).join(" ")} --reporter=junit --reporter-outfile=${quote(xml)}`
   const run = await runShell(command, root, 1800)
-  let report
-  try { report = junitToVitestJson(readFileSync(xml, "utf8"), Date.now()) } catch { return undefined }
-  // T327: bun leaves a file that fails to load out of the XML, so a red exit stays red.
-  if (run.exit !== 0 || run.timedOut || run.stopped) report.success = false
+  let text: string
+  try { text = readFileSync(xml, "utf8") } catch { return undefined }
+  const { report, reason } = judgeJunit(root, testFiles, text, run)
   const bytes = JSON.stringify(report, null, 2)
   try { writeFileSync(json, bytes) } catch { return undefined }
-  return { reportPath: relative(root, json), reportSha256: sha256Hex(bytes), passed: report.success, total: report.numTotalTests, failed: report.numFailedTests }
+  return { reportPath: relative(root, json), reportSha256: sha256Hex(bytes), passed: report.success, total: report.numTotalTests, failed: report.numFailedTests, ...(reason ? { reason } : {}) }
 }
 
 /**

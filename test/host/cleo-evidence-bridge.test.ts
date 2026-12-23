@@ -2,14 +2,16 @@ import { describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { scopedCleoReport } from "../../src/server/cleo-host"
+import { judgeJunit, scopedCleoReport } from "../../src/server/cleo-host"
 import {
   acsByGateFromProves,
   cleoRefusal,
   deriveChangeSet,
   executePlan,
+  JunitError,
   junitToVitestJson,
   planEvidence,
+  readJunit,
   runBridge,
   sha256Hex,
   suggestLinkedTasks,
@@ -220,6 +222,10 @@ describe("the goal→CLEO evidence bridge (v0.5.0)", () => {
     const red = await runBridge({ tasks: ["T500"], links, runCleo: run, git, report: async () => ({ ...report, passed: false, failed: 1 }) })
     expect(red[0]!.completed).toBe(false)
     expect(red[0]!.blocker).toContain("refusing to record testsPassed evidence on a red run")
+    // T329 AC2: a report that names why it is red is quoted, never "0/N failed".
+    const exitOnly = await runBridge({ tasks: ["T500"], links, runCleo: run, git, report: async () => ({ ...report, passed: false, reason: "bun test exited 1; 1 of 2 selected files did not load (boom.test.ts)" }) })
+    expect(exitOnly[0]!.blocker).toContain("did not pass (bun test exited 1; 1 of 2 selected files did not load (boom.test.ts))")
+    expect(exitOnly[0]!.blocker).not.toContain("0/1 failed")
     expect(sha256Hex("{}")).toHaveLength(64)
   })
 
@@ -395,7 +401,78 @@ test("scopedCleoReport: a run whose exit is red is never passed, even when its X
     expect([green?.passed, green?.total, green?.failed]).toEqual([true, 1, 0])
     const red = await scopedCleoReport(root, ["ok.test.ts", "boom.test.ts"])
     expect(red?.passed).toBe(false)
+    // T329 AC2: red only by its exit, and it says so.
+    expect(red?.failed).toBe(0)
+    expect(red?.reason).toMatch(/^bun test exited [1-9]\d*; 1 of 2 selected files did not load \(boom\.test\.ts\)$/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+// T329 AC1: a report that is not well-formed JUnit XML, or names no test case
+// for the files selected, is red with its reason, never passed with 0 tests.
+describe("an unreadable or empty JUnit report is red with a reason (T329)", () => {
+  const GREEN = `<?xml version="1.0"?><testsuites><testsuite name="a.test.ts"><testcase name="one" file="a.test.ts" /></testsuite></testsuites>`
+  test.each([
+    ["", "no root element"],
+    ["not xml at all", "text outside the root element"],
+    ["<testsuites><testcase name=\"a\" file=\"a.test.ts\">", "<testcase> is never closed"],
+    ["<testsuites><testsuite name=\"x\"></testsuites>", "</testsuites> closes <testsuite>"],
+    ["<testsuites></testsuites><testsuites></testsuites>", "a second root element <testsuites>"],
+    ["<html><body /></html>", "root element <html> is not <testsuites> or <testsuite>"],
+    ["<testsuites><testcase name=a /></testsuites>", "attribute name in <testcase> is not quoted"],
+    ["<testsuites><testcase name=\"a /></testsuites>", "unterminated value of name in <testcase>"],
+    ["<testsuites><testcase name=\"a&b;\" /></testsuites>", "bad entity reference"],
+    ["<testsuites><!-- cut", "unterminated comment"],
+    ["<testsuites>1 < 2</testsuites>", "a '<' that starts no tag"],
+  ])("%p is rejected: %s", (xml, what) => {
+    expect(() => readJunit(xml, 1)).toThrow(JunitError)
+    expect(() => junitToVitestJson(xml, 1)).toThrow(what)
+    const { report, reason } = judgeJunit("/r", ["a.test.ts"], xml, { exit: 0 })
+    expect([report.success, report.numTotalTests]).toEqual([false, 0])
+    expect(reason).toStartWith("bun's JUnit report is not valid XML: ")
+    expect(reason).toContain(what)
+  })
+
+  test("well-formed XML with no test case, while files were selected, is red", () => {
+    const { report, reason } = judgeJunit("/r", ["a.test.ts", "b.test.ts"], '<?xml version="1.0"?>\n<testsuites name="bun test" tests="0" />\n', { exit: 0 })
+    expect(report.success).toBe(false)
+    expect(reason).toBe("bun's JUnit report has no test cases for the 2 selected file(s)")
+  })
+
+  test("a green report with exit 0 stays green with no reason; entities, CDATA and comments are read", () => {
+    expect(judgeJunit("/r", ["./a.test.ts"], GREEN, { exit: 0 })).toEqual({ report: expect.objectContaining({ success: true, numTotalTests: 1 }) })
+    const r = readJunit(`<!-- x --><testsuites><testcase name="a &amp; &quot;b&quot; &#x3c;c&#62;" file='f.test.ts'><system-out><![CDATA[<not a tag>]]></system-out></testcase><testcase name="s" file="g.test.ts"><skipped/></testcase></testsuites>`, 1)
+    expect(r.report.testResults).toEqual([{ name: "f.test.ts", status: "passed", assertionResults: [{ status: "passed", fullName: 'a & "b" <c>' }] }])
+    expect(r.files).toEqual(["f.test.ts", "g.test.ts"])
+  })
+
+  // T329 AC2: red only by its exit, the reason says so rather than "0/N failed".
+  test("a run red only by its exit names the exit, the files that did not load, or the timeout", () => {
+    expect(judgeJunit("/r", ["a.test.ts"], GREEN, { exit: 3 }).reason).toBe("bun test exited 3 with no failing test in its report")
+    expect(judgeJunit("/r", ["a.test.ts", "test/b.test.ts"], GREEN, { exit: 1 }).reason).toBe("bun test exited 1; 1 of 2 selected files did not load (test/b.test.ts)")
+    expect(judgeJunit("/r", ["a.test.ts"], GREEN, { exit: 143, timedOut: true }).reason).toBe("bun test timed out with no failing test in its report")
+    expect(judgeJunit("/r", ["a.test.ts"], GREEN, { exit: 1, stopped: "budget" }).reason).toBe("bun test was stopped (budget) with no failing test in its report")
+    const failing = GREEN.replace("<testcase name=\"one\" file=\"a.test.ts\" />", '<testcase name="one" file="a.test.ts"><failure message="x" /></testcase>')
+    expect(judgeJunit("/r", ["a.test.ts"], failing, { exit: 1 }).reason).toBe("1/1 failed")
+  })
+})
+
+// T329 AC3: one linear scan. 10,000 cases in one file took about 2.6 s before
+// (a copied array per case and a backwards search per case); the bound is 200 ms.
+test("readJunit parses a 10,000-case report in under 200 ms", () => {
+  const cases: string[] = []
+  for (let c = 0; c < 10_000; c++)
+    cases.push(c % 50 === 7 ? `<testcase name="case ${c} &amp; more" file="test/big.test.ts" time="0.001"><failure type="AssertionError" message="boom">expected 1 &lt; 2</failure></testcase>` : c % 33 === 0 ? `<testcase name="case ${c}" file="test/big.test.ts"><skipped /></testcase>` : `<testcase name="case ${c}" file="test/big.test.ts" time="0.001" />`)
+  const xml = `<?xml version="1.0"?>\n<testsuites name="bun test">\n<testsuite name="test/big.test.ts" file="test/big.test.ts">\n${cases.join("\n")}\n</testsuite>\n</testsuites>\n`
+  readJunit(xml, 1) // warm up
+  const times: number[] = []
+  let report = readJunit(xml, 1).report
+  for (let i = 0; i < 5; i++) {
+    const t0 = performance.now()
+    report = readJunit(xml, 1).report
+    times.push(performance.now() - t0)
+  }
+  expect([report.numTotalTests, report.numFailedTests, report.numPendingTests]).toEqual([10_000, 200, 298])
+  expect(Math.min(...times)).toBeLessThan(200)
 })
