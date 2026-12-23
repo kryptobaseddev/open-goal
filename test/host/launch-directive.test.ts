@@ -69,10 +69,11 @@ const SUBJECTS: Record<string, { intent: string; outcome: string }> = {
   kilo: { intent: "sketch the onboarding flow", outcome: "onboarding.txt exists" },
   lima: { intent: "collect the error codes", outcome: "errors.txt exists" },
   india: { intent: "index the meeting notes", outcome: "meetings.txt exists" },
+  november: { intent: "tally the release downloads", outcome: "downloads.txt exists" },
 }
 
-/** One goal; with `decision`, it cites that CLEO decision as the owner's standing launch directive. */
-const goal = (slug: string, decision?: string) => `schema: goal/v1
+/** One goal; with `decision`, it cites that CLEO decision as the owner's standing launch directive (and sets `threshold` as its decide_threshold, when given). */
+const goal = (slug: string, decision?: string, threshold?: number) => `schema: goal/v1
 id: ${slug}
 title: ${slug}
 intent:
@@ -83,7 +84,7 @@ criteria:
   - id: C1
     statement: ${slug}.txt SHALL exist
     check: {kind: file, path: ${slug}.txt}
-${decision ? `autonomy: {launch: {decision: "${decision}", question: "${DIRECTIVE}"}}\n` : ""}verification: {mode: host}
+${decision ? `autonomy: {${threshold !== undefined ? `decide_threshold: ${threshold}, ` : ""}launch: {decision: "${decision}", question: "${DIRECTIVE}"}}\n` : ""}verification: {mode: host}
 `
 
 const REPLY = (data: unknown) => `${JSON.stringify({ success: true, data })}\n`
@@ -110,8 +111,8 @@ type Host = Awaited<ReturnType<typeof goalHost>>
 const plugin = (options: Record<string, unknown>) => ({ package: PLUGIN, options }) as unknown as string
 
 /** A host with the fixture cleo first on PATH and the goals of `slugs` on disk, each citing `decisions[slug]` (default: the proven `D-owner`; undefined: no directive). */
-function directiveHost(slugs: string[], options: { plugin?: string; decisions?: Record<string, string | undefined> } = {}) {
-  const files = Object.fromEntries(slugs.map((slug) => [`.opencode/goals/${slug}/goal.yaml`, goal(slug, options.decisions && slug in options.decisions ? options.decisions[slug] : "D-owner")]))
+function directiveHost(slugs: string[], options: { plugin?: string; decisions?: Record<string, string | undefined>; thresholds?: Record<string, number> } = {}) {
+  const files = Object.fromEntries(slugs.map((slug) => [`.opencode/goals/${slug}/goal.yaml`, goal(slug, options.decisions && slug in options.decisions ? options.decisions[slug] : "D-owner", options.thresholds?.[slug])]))
   return goalHost(worker(), { ".bin/cleo": CLEO, ...ANSWERS, ...files }, { plugin: options.plugin ?? PLUGIN, env: { PATH: `.bin:${process.env.PATH}` }, executable: [".bin/cleo"] })
 }
 
@@ -306,6 +307,22 @@ describe("a launch on the owner's standing directive (T297 AC6)", () => {
       await host.stop()
     }
   }, 240000)
+
+  test("T336 AC1: a contract that cites a directive and lowers decide_threshold to 0.5 is decided at the default 0.75: a yes at 0.6 gets the owner card, not a launch, and the clamp is on record once", async () => {
+    const host = await directiveHost(["november"], { thresholds: { november: 0.5 } })
+    try {
+      writeFileSync(join(host.project, ".bin", "launch-answer"), "yes 0.6")
+      const { sessionID, before, result } = await prepare(host, "november")
+      expect(result).toContain('"status": "pending"')
+      const { events, unproven } = await expectWaitedForOwner(host, "november", sessionID, { directive: "D-owner", stage: "decider", decider: "system-one", answer: "undecided", reason: "below-threshold", why: "the internal decider was undecided (below-threshold: System One answered yes with confidence 0.6, below the threshold 0.75)" }, before, ASKED)
+      const clamped = events.filter((e) => e.type === "launch-threshold-clamped")
+      expect(clamped).toHaveLength(1)
+      expect(clamped[0]).toMatchObject({ directive: "D-owner", set: 0.5, threshold: 0.75, sessionID, fresh: false })
+      expect(events.indexOf(clamped[0]!)).toBeLessThan(events.indexOf(unproven))
+    } finally {
+      await host.stop()
+    }
+  }, 120000)
 
   test("AC6: a contract without autonomy.launch is unchanged: the card, and cleo is not asked anything", async () => {
     const host = await directiveHost(["juliet"], { decisions: { juliet: undefined } })

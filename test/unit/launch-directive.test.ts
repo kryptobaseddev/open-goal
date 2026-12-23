@@ -14,6 +14,8 @@ import {
   launchDirectiveNotice,
   launchExclude,
   launchStateText,
+  launchThreshold,
+  launchThresholdClampedEvent,
   standingDirectiveEvent,
   type AuthorizedLaunch,
   type LaunchDirectiveRequest,
@@ -358,6 +360,31 @@ describe("AC6: the decision procedure, in order, failing closed", () => {
     expect(decider.requests).toEqual([{ question: LAUNCH_DIRECTIVE_QUESTION, state: state(plain), threshold: 0.75, author: "ses_author", exclude: ["ses_author"], goal: { slug: SLUG, runId: `launch@${LOCK.slice(0, 12)}` } }])
     expect(decider.requests[0]).not.toHaveProperty("task")
     expect(decider.requests[0]).not.toHaveProperty("excludeIncomplete")
+  })
+
+  test("T336 AC1: a contract that cites a directive cannot lower the launch threshold below the engine default: 0.5 is clamped to 0.75 and named; 0.8 is kept", async () => {
+    expect(launchThreshold({ decide_threshold: 0.5 })).toEqual({ threshold: 0.75, clampedFrom: 0.5 })
+    expect(launchThreshold({ decide_threshold: 0.74 })).toEqual({ threshold: 0.75, clampedFrom: 0.74 })
+    expect(launchThreshold({ decide_threshold: 0.75 })).toEqual({ threshold: 0.75 })
+    expect(launchThreshold({ decide_threshold: 0.8 })).toEqual({ threshold: 0.8 })
+    expect(launchThreshold({})).toEqual({ threshold: 0.75 })
+    const log: string[] = []
+    const cli = cleo(log, () => ok(ownerRecord()))
+    const lowered = contractOf(withAutonomy(`{decide_threshold: 0.5, launch: {decision: "D0123", ${citedQuestion()}}}`))
+    expect(lowered.autonomy.decide_threshold).toBe(0.5) // the contract keeps what it set; only the launch check reads it clamped
+    const decider = scripted(log, yes())
+    await authorizeLaunch({ contract: lowered, lock: LOCK, author: "ses_author", exclude: ["ses_author"] }, { runCleo: cli.runCleo, decide: decider })
+    expect(decider.requests.map((r) => r.threshold)).toEqual([0.75])
+    expect(launchThresholdClampedEvent(directive, { threshold: 0.75, clampedFrom: 0.5 }, { sessionID: "ses_author", lock: LOCK, fresh: false })).toEqual({
+      type: "launch-threshold-clamped",
+      directive: "D0123",
+      set: 0.5,
+      threshold: 0.75,
+      why: "the contract's decide_threshold 0.5 is below the engine default 0.75; a launch on the owner's standing directive is decided at 0.75",
+      sessionID: "ses_author",
+      lock: LOCK,
+      fresh: false,
+    })
   })
 
   test("an answer that is not proven never reaches the decider: unanswered, another question, another option, a non-owner answerer, a forged id", async () => {
