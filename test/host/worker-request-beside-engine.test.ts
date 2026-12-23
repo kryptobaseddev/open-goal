@@ -51,8 +51,12 @@ const targetOf = (r: any) => ({ key: `live:${r.slug}:${r.runId}`, lock: r.lock, 
 
 /** The fixture worker idles on start, then acts on a trigger: CLAIM, ABORT <slug>, WITHDRAW. */
 function worker(claimOnStart: boolean) {
-  const io: { targets: Record<string, unknown>; decision?: string } = { targets: {} }
+  const io: { targets: Record<string, unknown>; decision?: string; askFor?: string } = { targets: {} }
   const fixture = script((req, turn) => {
+    // Opens the question form of the decision named by io.askFor, and no other.
+    const payload = turn.trigger.split("\n").find((l) => l.startsWith("GOAL_DECISION_JSON:"))
+    if (payload && turn.results === 0)
+      return io.askFor && payload.includes(io.askFor) ? { toolCalls: [{ name: "question", args: JSON.parse(payload.slice("GOAL_DECISION_JSON:".length)) }] } : { text: "Not asking." }
     if (turn.trigger.includes("goal started") && turn.results === 0)
       return claimOnStart && /<goal_contract id=\\?"human/.test(JSON.stringify(req.messages))
         ? { toolCalls: [{ name: "goal_claim", args: { summary: "asks for review", evidence: { C1: "owner reviews" } } }] }
@@ -61,6 +65,8 @@ function worker(claimOnStart: boolean) {
     if (turn.trigger.startsWith("CLAIM_NOW")) return { toolCalls: [{ name: "goal_claim", args: { summary: "asks for review", evidence: { C1: "owner reviews" } } }] }
     const abort = turn.trigger.match(/^ABORT_NOW (\S+)/)
     if (abort) return { toolCalls: [{ name: "goal_manage", args: { action: "abort", target: io.targets[abort[1]!] } }] }
+    const resume = turn.trigger.match(/^RQ_RES (\S+)/)
+    if (resume) return { toolCalls: [{ name: "goal_manage", args: { action: "resume", target: io.targets[resume[1]!] } }] }
     if (turn.trigger.startsWith("WITHDRAW_NOW")) return { toolCalls: [{ name: "goal_review", args: { decisionId: io.decision, withdraw: true } }] }
     return { text: "Nothing else to do." }
   })
@@ -86,6 +92,9 @@ test("AC1: a worker's abort stands beside the needs_review card; withdrawing it 
     expect(await until(() => toolResults(host).find((t) => t.includes("Native abort confirmation offered")), 20000)).toBeTruthy()
     expect(decisionsFile(host)[abort]!.status).toBe("pending")
     expect(decisionsFile(host)[review]!.status).toBe("pending")
+    // Round 2 (1): the review's ask never opened a form, so it does not hold the worker request's form.
+    expect((await events()).some((e) => e.type === "decision-form-asked" && e.decision === review)).toBe(true)
+    await until(async () => (await events()).find((e) => e.type === "decision-form-asked" && e.decision === abort), 20000)
 
     // The worker withdraws its own request: the needs_review card is published again, still open.
     const published: string[] = []
@@ -167,5 +176,83 @@ test("AC3: a worker goal_claim that leads to needs_review does not cancel a pend
     const act = await rpc.act({ sessionID: raiser, action: "abort", decisionId: owner })
     expect(act.ok).toBe(true)
     await waitStatus(host, ["aborted"], 20000, "human")
+  } finally { await host.stop() }
+}, 180000)
+
+const published = (rpc: any, name: string) => {
+  const seen: any[] = []
+  const off = rpc.events.on(name, (event: any) => { if (event.data?.decisionId) seen.push(event.data) })
+  return { seen, off: () => off() }
+}
+
+test("round 2 (0): the owner grants a worker's resume in needs_review; the review card it stood beside closes as superseded and is not asked again after a reload", async () => {
+  const { io, fixture } = worker(true)
+  const host = await goalHost(fixture, { ".opencode/goals/human/goal.yaml": HUMAN })
+  try {
+    const rpc: any = (host.client as any).rpc(GoalRpc)
+    const lead = await newSession(host)
+    await host.client.session.command({ sessionID: lead, name: "goal", text: "start human" } as any)
+    const reviewing = await waitStatus(host, ["needs_review"], 60000, "human")
+    const raiser = reviewing.sessionID as string
+    const events = () => ledger(host, "human")
+    const review = String((await until(async () => (await events()).find((e) => e.type === "decision" && e.kind === "needs_review"), 20000)).decisionId)
+    io.targets.human = targetOf(reviewing)
+    await prompt(host, raiser, "RQ_RES human")
+    const request = String((await until(async () => (await events()).find((e) => e.type === "decision" && e.kind === "owner-operation"), 20000)).decisionId)
+    expect(decisionsFile(host)[review]!.status).toBe("pending")
+
+    const resolved = published(rpc, "decision.resolved")
+    try {
+      await Bun.sleep(300)
+      const act = await rpc.act({ sessionID: raiser, action: "resume", decisionId: request })
+      expect(act.ok).toBe(true)
+      expect(await until(() => resolved.seen.find((d) => d.decisionId === review), 20000)).toMatchObject({ via: "superseded" })
+    } finally { resolved.off() }
+    expect(decisionsFile(host)[review]!.status).toBe("cancelled")
+    expect((await events()).find((e) => e.type === "decision-silenced" && e.decision === review)).toMatchObject({ code: "superseded", actionExecuted: false })
+
+    const asked = async () => (await events()).filter((e) => e.type === "decision-form-asked" && e.decision === review).length
+    const before = await asked()
+    await reloadRecovered(host)
+    await Bun.sleep(1000)
+    expect(await asked()).toBe(before)
+    expect(decisionsFile(host)[review]!.status).toBe("cancelled")
+  } finally { await host.stop() }
+}, 180000)
+
+test("round 2 (2): a review the owner dismissed is published again when the owner declines the worker's abort", async () => {
+  const { io, fixture } = worker(true)
+  const host = await goalHost(fixture, { ".opencode/goals/human/goal.yaml": HUMAN })
+  try {
+    const rpc: any = (host.client as any).rpc(GoalRpc)
+    const lead = await newSession(host)
+    await host.client.session.command({ sessionID: lead, name: "goal", text: "start human" } as any)
+    const reviewing = await waitStatus(host, ["needs_review"], 60000, "human")
+    const raiser = reviewing.sessionID as string
+    const events = () => ledger(host, "human")
+    const review = String((await until(async () => (await events()).find((e) => e.type === "decision" && e.kind === "needs_review"), 20000)).decisionId)
+    // The owner opens the review's form and dismisses it (Esc): the review is interrupted, still open.
+    io.askFor = review
+    await rpc.review({ sessionID: raiser, decisionId: review })
+    const formOf = (id: string) => async () => ((await (host.client.session.form as any).list({ sessionID: raiser })) as any[]).find((f) => JSON.stringify(f).includes(id))
+    const reviewForm = await until(formOf(review), 20000)
+    await (host.client.session.form as any).cancel({ sessionID: raiser, formID: reviewForm.id })
+    await until(() => decisionsFile(host)[review]!.status === "interrupted", 20000)
+
+    io.targets.human = targetOf(reviewing)
+    await prompt(host, raiser, "ABORT_NOW human")
+    const abort = String((await until(async () => (await events()).find((e) => e.type === "decision" && e.kind === "owner-operation"), 20000)).decisionId)
+    io.askFor = abort
+    const form = await until(formOf(abort), 30000)
+    const decisions = published(rpc, "decision")
+    try {
+      await Bun.sleep(300)
+      const field = form.fields[0]
+      await (host.client.session.form as any).reply({ sessionID: raiser, formID: form.id, answer: { [field.key]: field.options.find((o: any) => o.label === "Cancel operation").value } })
+      await until(() => decisionsFile(host)[abort]!.status === "rejected", 20000)
+      await until(() => decisions.seen.find((d) => d.decisionId === review), 20000)
+    } finally { decisions.off() }
+    expect(decisionsFile(host)[review]!.status).toBe("interrupted")
+    expect((await run(host, "human")).status).toBe("needs_review")
   } finally { await host.stop() }
 }, 180000)

@@ -92,7 +92,7 @@ export const GoalRpc = {
           sessionID: { type: "string" },
           kind: { type: "string" },
           decisionId: { type: "string" },
-          via: { type: "string", enum: ["form", "dialog", "form-guidance", "amendment-invalidated", "withdrawn", "moot"] },
+          via: { type: "string", enum: ["form", "dialog", "form-guidance", "amendment-invalidated", "withdrawn", "moot", "superseded"] },
         },
         required: ["sessionID", "kind", "via"],
         additionalProperties: true,

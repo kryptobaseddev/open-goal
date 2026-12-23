@@ -697,8 +697,15 @@ export class GoalApp {
       : kind !== "owner-operation" && open.kind === "owner-operation" && this.isOwnerRaised(open)
     // T197: a new decision supersedes the session's other open ones (create cancels
     // them); a native form this host created for one is withdrawn with it.
+    const superseded: DecisionRequest[] = []
     for (const open of this.decisions.all(sessionID)) {
-      if (!["pending", "interrupted"].includes(open.status) || keep(open)) continue
+      if (!["pending", "interrupted"].includes(open.status)) continue
+      if (keep(open)) {
+        // T317: an ask of a kept decision whose question form never opened does not hold the new one's form.
+        if (!open.formID && this.pendingFormDecisions.get(sessionID)?.decisionId === open.id) this.pendingFormDecisions.delete(sessionID)
+        continue
+      }
+      superseded.push(open)
       // Any form bound to it closes too (a question-tool form included), or it
       // would hold the session and the new decision would never be asked.
       this.withdrawDecisionForm(open, { any: true })
@@ -712,6 +719,9 @@ export class GoalApp {
       title: message.id, message, extra, createdAt: now, expiresAt: 0, expiryPolicy: "target", issuerPID: process.pid,
       question: `${message.id}\n${renderMessage(message)}\nGoal: ${slug}; run: ${target.runId ?? "draft"}; lock: ${target.lock || "picker"}.\nOnly an offered option executes its described operation; commentary is not consent.`,
     }, { keep })
+    // T317: every closed decision is announced, so a surface tracking it (the TUI) lets it go.
+    for (const open of superseded)
+      void this.rpc?.events.emit("decision.resolved", { sessionID, kind: open.kind, decisionId: open.id, via: "superseded" }).catch(() => {})
     const decisionId = request.id
     this.publishDecision(request)
     // T070: guidance-only rows (no act) are MARKED as guidance in the payload
@@ -1216,6 +1226,9 @@ export class GoalApp {
     const status = stale.code === "expired" ? "expired" : stale.code === "superseded" || stale.code === "moot" ? "cancelled" : "failed"
     this.decisions.update(request.id, { status: status as any, result: stale.reason })
     this.store.ledger(request.slug, { type: "decision-silenced", decision: request.id, kind: request.kind, code: stale.code, reason: stale.reason, actionExecuted: false })
+    // T317: announced like any closed decision.
+    void this.rpc?.events.emit("decision.resolved", { sessionID: request.sessionID, kind: request.kind, decisionId: request.id, via: stale.code === "moot" ? "moot" : "superseded",
+      message: `Owner decision ${request.id} (${request.title}, goal ${request.slug}) was closed: ${stale.reason}. Nothing executed.` }).catch(() => {})
   }
 
   private async recoverDecisions() {
@@ -1306,19 +1319,34 @@ export class GoalApp {
     this.withdrawDecisionForm(request, { any: true })
     if (this.pendingDecisions.get(request.sessionID)?.id === request.id) this.pendingDecisions.delete(request.sessionID)
     if (this.pendingFormDecisions.get(request.sessionID)?.decisionId === request.id) this.pendingFormDecisions.delete(request.sessionID)
-    const message = `Owner decision ${request.id} (${request.title}, goal ${request.slug}) was closed: ${stale.reason}. Nothing executed.`
-    void this.rpc?.events.emit("decision.resolved", { sessionID: request.sessionID, kind: request.kind, decisionId: request.id, via: "moot", message }).catch(() => {})
   }
 
-  /** T317: once a session's request closes, the decision it stood beside is the session's open card again. */
+  /** T317: once a session's request closes, the decision it stood beside (pending, or
+   *  dismissed) is the session's open card again; a question that never opened is asked. */
   private republishOpenDecision(sessionID: string) {
-    this.restorePendingDecision(sessionID)
-    const pending = this.pendingDecisions.get(sessionID)
-    const request = pending ? this.decisions.get(pending.id) : undefined
+    const request = this.decisions.all(sessionID).filter((p) => ["pending", "interrupted"].includes(p.status) && !reviewExpired(p))
+      .sort((a, b) => b.createdAt - a.createdAt)[0]
     if (!request) return
     const stale = staleDecision(request, request.target, this.decisionTarget(request.slug))
     if (stale.stale) return this.closeStale(request, stale)
     this.publishDecision(request)
+    if (request.status === "pending" && !request.formID) void this.askDecisionForm(sessionID, request.slug, request.kind, request.id, request.message)
+  }
+
+  /** T317: a granted decision that moved the run on closes the decisions it stood
+   *  beside that it left unanswerable (their run status moved; status-free kinds and
+   *  owner-started confirmations stay), as superseded; the rest is published again. */
+  private settleBeside(sessionID: string, granted: string) {
+    for (const p of this.decisions.all(sessionID)) {
+      if (p.id === granted || !["pending", "interrupted"].includes(p.status) || STATUS_FREE_KINDS.has(p.kind)
+        || p.kind === "owner-operation" && this.isOwnerRaised(p)) continue
+      const current = this.decisionTarget(p.slug)
+      const stale = staleDecision(p, p.target, current)
+      if (stale.stale) this.closeStale(p, stale)
+      else if (current.status !== p.target.status)
+        this.closeStale(p, { code: "superseded", reason: `decision ${granted} moved the run from ${p.target.status} to ${current.status}` })
+    }
+    this.republishOpenDecision(sessionID)
   }
 
   /** T297: a pending confirmation the owner or the engine started on this run, in any
@@ -2376,6 +2404,7 @@ export class GoalApp {
           if (this.pendingDecisions.get(sessionID)?.id === reserved.id) this.pendingDecisions.delete(sessionID)
           if (this.pendingFormDecisions.get(sessionID)?.decisionId === reserved.id) this.pendingFormDecisions.delete(sessionID)
           void this.rpc?.events.emit("decision.resolved", { sessionID, kind: reserved.kind, decisionId: reserved.id, via, message: result.message }).catch(() => {})
+          this.settleBeside(sessionID, reserved.id)
         } else {
           this.decisions.reopenForm(reserved.id)
           if (this.pendingFormDecisions.get(sessionID)?.decisionId === reserved.id) this.pendingFormDecisions.delete(sessionID)
@@ -2622,6 +2651,7 @@ export class GoalApp {
       this.decisions.update(p.id, { status: "cancelled", result: "Settled by a bless or rebase of this run; a fresh review covers any path still changed." })
       this.withdrawDecisionForm(p, { any: true })
       if (this.pendingDecisions.get(p.sessionID)?.id === p.id) this.pendingDecisions.delete(p.sessionID)
+      void this.rpc?.events.emit("decision.resolved", { sessionID: p.sessionID, kind: p.kind, decisionId: p.id, via: "superseded" }).catch(() => {})
       this.store.ledger(state.slug, { type: "decision-silenced", decision: p.id, kind: p.kind, code: "settled", reason: "a bless or rebase settled it", actionExecuted: false })
     }
     const left = this.committedProtectedChange(state, contract)
@@ -2678,6 +2708,7 @@ export class GoalApp {
       if (decisionId) {
         this.decisions.update(decisionId, { status: "cancelled", result: "No form could open in this session (another form holds it)." })
         this.pendingDecisions.delete(sessionID)
+        void this.rpc?.events.emit("decision.resolved", { sessionID, kind: "owner-acts", decisionId, via: "superseded" }).catch(() => {})
       }
       return { ok: false, message: `No form opened for ${state.slug}: another form holds this session. Answer or dismiss it, then open the owner acts again; nothing executed.` }
     }
