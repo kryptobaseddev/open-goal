@@ -348,10 +348,9 @@ export async function executePlan(plan: EvidencePlan, runCleo: CleoRun): Promise
 }
 
 /**
- * Derive a task's change-set from the commits whose message references the task
- * id (the `type(T###): …` convention), or from an explicit commit for a legacy
- * task no commit names. The file list comes from `git show`, exactly like the
- * manual pass that defeated human hands.
+ * Derive a task's change-set from all of the task's own commits ({@link taskCommits}),
+ * or from an explicit commit for a legacy task no commit names. The file list is
+ * the union of `git show` over those commits; `commit` is the newest of them.
  *
  * git reports both lists relative to the git root; every path returned here is
  * relative to the cwd git runs in (the package dir, which may sit below the git
@@ -359,23 +358,66 @@ export async function executePlan(plan: EvidencePlan, runCleo: CleoRun): Promise
  * outside that dir are not this package's change and are left out.
  */
 export async function deriveChangeSet(task: string, git: Git, explicitCommit?: string): Promise<ChangeSet> {
-  let commit = explicitCommit?.trim()
-  if (!commit) {
-    const found = (await git(["log", "--all", "--format=%H", "--grep", task])).trim().split("\n").filter(Boolean)
-    commit = found[0]
-  }
+  const explicit = explicitCommit?.trim()
+  const commits = explicit ? [explicit] : await taskCommits(task, git)
+  const commit = commits[0]
   if (!commit) return { files: [], testFiles: [] }
   const isTest = (f: string) => /\.test\.[cm]?tsx?$/.test(f)
   const prefix = (await git(["rev-parse", "--show-prefix"])).trim()
   const local = (paths: string[]) => paths.flatMap((f) => (f.startsWith(prefix) ? [f.slice(prefix.length)] : []))
   // -z: a name git would quote (a tab, a quote, a backslash) comes back as it is.
-  const files = local((await git(["show", "--name-only", "-z", "--format=", commit])).split("\0").filter(Boolean))
+  const shown = await Promise.all(commits.map((c) => git(["show", "--name-only", "-z", "--format=", c])))
+  // A path a later commit renamed or deleted has no bytes for CLEO's files: atom
+  // to hash ("File does not exist"), so only paths git still tracks are kept.
+  const tracked = new Set((await git(["ls-files", "-z", "--full-name"])).split("\0"))
+  const files = [...new Set(local(shown.flatMap((out) => out.split("\0").filter((f) => f && tracked.has(f)))))]
   // CLEO binds a report to the TREE it ran on, so the change it judges is the
   // commit PLUS whatever the working tree changed. The report must therefore
   // also run the test files the working tree adds or edits, or CLEO refuses it.
   // --untracked-files=all: a wholly new directory is listed file by file, not as "?? dir/".
   const working = local(statusPaths(await git(["status", "--porcelain=v1", "-z", "--untracked-files=all"])).filter(isTest))
   return { commit, files, testFiles: [...new Set([...files.filter(isTest), ...working])] }
+}
+
+/**
+ * A task's own commits, newest first, the way CLEO scopes a task's change set
+ * (core tasks/change-set.ts): every non-merge commit that names the id as a
+ * whole token (case-insensitive, so T33 never matches T333) in its subject, in
+ * a body line shaped like a commit subject (GitHub's squash bullets
+ * `* fix(T1): …`, `- T1: …`), or in a `Closes`/`Refs`/`Fixes` trailer with or
+ * without a colon. A body that only mentions the id in prose is another task's. Plus the
+ * non-merge commits of a merged branch named for the task (GitHub's
+ * `Merge pull request #N from owner/task/T###`). A merge commit is never the
+ * task's own: after a PR lands, the newest commit naming the task is usually
+ * its merge, which changed no file of its own, or a merge made for another task.
+ */
+export async function taskCommits(task: string, git: Git): Promise<string[]> {
+  const cites = (text: string) => new RegExp(`(^|[^A-Za-z0-9])${task}([^A-Za-z0-9]|$)`, "i").test(text)
+  const entries = (out: string) => out.split("\x01").map((e) => e.trim().split("\0")).filter(([sha, subject]) => sha && subject !== undefined)
+  const own = entries(await git(["log", "--all", "--no-merges", "-i", "--grep", task, "--format=%H%x00%s%x00%b%x01"]))
+    .filter(([, subject, body]) => cites(subject!) || (body ?? "").split("\n").some((line) => namesTask(line, task)))
+    .map(([sha]) => sha!)
+  const merges = entries(await git(["log", "--all", "--merges", "--format=%H%x00%s%x01"])).flatMap(([sha, subject]) => {
+    const branch = /^Merge pull request #\d+ from [^/\s]+\/(\S+)/.exec(subject!)?.[1]
+    return branch && cites(branch) ? [sha!] : []
+  })
+  const carried = await Promise.all(merges.map(async (m) => (await git(["rev-list", "--no-merges", `${m}^1..${m}^2`])).split("\n").filter(Boolean)))
+  return [...new Set([...own, ...carried.flat()])]
+}
+
+/**
+ * Whether one commit-body line names `task` the way a commit does: shaped like a
+ * subject (an optional `* ` or `- ` bullet, then `type(T1): `, `type(T1,T2)!: `
+ * or `T1: `), or a `Closes`/`Refs`/`Fixes` trailer with or without a colon whose
+ * words up to the id are only ids, AC labels and separators. A bare mention in prose (`Follows up the T1 review.`) does not. Pure.
+ */
+export function namesTask(line: string, task: string): boolean {
+  const id = `${task}(?![A-Za-z0-9])`
+  const subject = new RegExp(`^\\s*(?:[*-]\\s+)?(?:[a-z][\\w-]*\\((?:[^)]*[^A-Za-z0-9])?${id}[^)]*\\)!?|${id}):\\s`, "i")
+  // Only ids, AC labels, #refs and separators may stand between the word and the id, so
+  // "Fixes a bug found while reviewing T1." is prose, not a trailer.
+  const trailer = new RegExp(`^\\s*(?:closes|refs|fixes)\\b:?\\s+(?:(?:[A-Za-z]{1,4}\\d+(?:#AC\\d+)?|#\\d+)[,;\\s]+)*${id}`, "i")
+  return subject.test(line) || trailer.test(line)
 }
 
 /**

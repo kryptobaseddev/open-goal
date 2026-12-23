@@ -1,7 +1,7 @@
 // Every CLEO process spawn the server makes (cleo, git, scoped bun test, evidence bridge, task link, rollup); Bun-only, so it lives in src/server/.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { constants as osConstants } from "node:os"
-import { join, relative, resolve } from "node:path"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { constants as osConstants, tmpdir } from "node:os"
+import { basename, isAbsolute, join, relative, resolve } from "node:path"
 import type { CleoTaskLink, Contract } from "../contract/types"
 import { CLEO_INSTALL_COMMAND, type Runner } from "../engine/cleo-link"
 import { acsByGateFromProves, readJunit, runBridge, sha256Hex, type BridgeReport, type CleoRun, type JunitRead, type TaskOutcome, type VitestReport } from "../engine/cleo-bridge"
@@ -50,7 +50,7 @@ export const cleoRun: CleoRun = async (argv) => {
  * red only by its exit says so (bun exited N, or K files did not report: bun leaves
  * a file that fails to load out of the XML, T327). Pure.
  */
-export function judgeJunit(root: string, testFiles: string[], xml: string | undefined, run: { exit: number; timedOut?: boolean; stopped?: string; signal?: string }): { report: VitestReport; reason?: string } {
+export function judgeJunit(root: string, testFiles: string[], xml: string | undefined, run: { exit: number; timedOut?: boolean; stopped?: string; signal?: string }, sentinel?: string): { report: VitestReport; reason?: string } {
   const startTime = Date.now()
   let read: JunitRead = { report: { numTotalTests: 0, numPassedTests: 0, numFailedTests: 0, numPendingTests: 0, success: false, startTime, testResults: [] }, files: [] }
   let fault: string | undefined
@@ -61,6 +61,7 @@ export function judgeJunit(root: string, testFiles: string[], xml: string | unde
     } catch (error) {
       fault = `bun's JUnit report is ${why(error)}`
     }
+  if (sentinel) read = withoutSentinel(read, basename(sentinel))
   const { report } = read
   const key = (f: string) => relative(root, resolve(root, f))
   const inReport = new Set(read.files.map(key))
@@ -94,7 +95,7 @@ export function judgeJunit(root: string, testFiles: string[], xml: string | unde
 }
 
 /** Run a task's changed test files and emit the vitest-shaped JSON `test-run:` parses. */
-export async function scopedCleoReport(root: string, changedTestFiles: string[]): Promise<BridgeReport | undefined> {
+export async function scopedCleoReport(root: string, changedTestFiles: string[], batchChars = 64 * 1024): Promise<BridgeReport | undefined> {
   // T329: a test file the change deleted has nothing to run. With none left there
   // is no report, so CLEO's own testsPassed proof can still be reused.
   const testFiles = changedTestFiles.filter((f) => existsSync(resolve(root, f)))
@@ -102,19 +103,109 @@ export async function scopedCleoReport(root: string, changedTestFiles: string[])
   const dir = join(root, ".opencode", "cleo-reports")
   try { mkdirSync(dir, { recursive: true }) } catch { return undefined }
   const stamp = String(Date.now())
-  const xml = join(dir, `bun-${stamp}.xml`)
   const json = join(dir, `report-${stamp}.json`)
   const quote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`
-  const command = `bun test ${testFiles.map(quote).join(" ")} --reporter=junit --reporter-outfile=${quote(xml)}`
-  const run = await runShell(command, root, 1800)
-  // T329: bun writes no XML when no selected file loads or it is killed mid-run;
-  // that is a red report with a reason, not a missing one.
-  let text: string | undefined
-  try { text = readFileSync(xml, "utf8") } catch { text = undefined }
-  const { report, reason } = judgeJunit(root, testFiles, text, run)
+  // T333: one bun command line holding every file throws E2BIG past the OS
+  // argument limit (Linux caps one argument at 128 KiB), so run in batches.
+  // T333: an explicit ./ path, so bun's suffix matching cannot pick up a file in
+  // another batch whose path ends with this one's name (x.test.ts, sub/x.test.ts).
+  const quoted = testFiles.map((f) => quote(isAbsolute(f) ? f : `./${f}`))
+  const batches = testBatches(quoted, batchChars)
+  const judged: Judged[] = []
+  // The sentinel lives outside the repo and is removed afterwards.
+  let sentinelDir: string
+  try { sentinelDir = mkdtempSync(join(tmpdir(), "ocgoal-sentinel-")) } catch { return undefined }
+  const sentinel = join(sentinelDir, `ocgoal-sentinel-${stamp}.test.ts`)
+  try {
+    writeFileSync(sentinel, `import { test } from "bun:test"\ntest("ocgoal sentinel", () => {})\n`)
+    for (const [n, batch] of batches.entries()) {
+      const xml = join(dir, `bun-${stamp}-${n}.xml`)
+      const files = batch.map((i) => testFiles[i]!)
+      const command = `bun test ${batch.map((i) => quoted[i]!).join(" ")} ${quote(sentinel)} --reporter=junit --reporter-outfile=${quote(xml)}`
+      let run: Awaited<ReturnType<typeof runShell>>
+      try {
+        run = await runShell(command, root, 1800)
+      } catch (error) {
+        judged.push({ report: judgeJunit(root, files, undefined, { exit: 127 }).report, reason: `bun test could not start: ${why(error)}` })
+        continue
+      }
+      // T329: bun writes no XML when no selected file loads or it is killed mid-run;
+      // that is a red report with a reason, not a missing one.
+      let text: string | undefined
+      try { text = readFileSync(xml, "utf8") } catch { text = undefined }
+      const one = judgeJunit(root, files, text, run, sentinel)
+      // T333: every batch also runs a generated sentinel test that always passes, so
+      // bun writes XML for a batch whose files hold no test (its case is subtracted
+      // in judgeJunit), and a batch with no XML is red whatever bun printed: a test
+      // can print anything, and process.exit(0) stops bun before it writes one.
+      const empty = text !== undefined && run.exit === 0 && !run.timedOut && one.report.numTotalTests === 0 && /^bun's JUnit report has no test cases/.test(one.reason ?? "")
+      judged.push({ ...one, ...(empty ? { empty } : {}) })
+    }
+  } finally {
+    rmSync(sentinelDir, { recursive: true, force: true })
+  }
+  const { report, reason } = mergeJudged(judged)
   const bytes = JSON.stringify(report, null, 2)
   try { writeFileSync(json, bytes) } catch { return undefined }
   return { reportPath: relative(root, json), reportSha256: sha256Hex(bytes), passed: report.success, total: report.numTotalTests, failed: report.numFailedTests, ...(reason ? { reason } : {}) }
+}
+
+/** Indexes of `args` in order, cut into runs whose joined length stays within `maxChars` (one arg longer than that runs alone). Pure. */
+export function testBatches(args: string[], maxChars: number): number[][] {
+  const batches: number[][] = []
+  let size = Infinity
+  for (const [i, arg] of args.entries()) {
+    if (size + arg.length + 1 > maxChars) {
+      batches.push([])
+      size = 0
+    }
+    batches.at(-1)!.push(i)
+    size += arg.length + 1
+  }
+  return batches
+}
+
+/** The read with the sentinel test file's cases taken out of its counts and files (matched by its unique file name, as bun may print its real path). Pure. */
+function withoutSentinel(read: JunitRead, name: string): JunitRead {
+  const mine = (f: string) => basename(f) === name
+  const { report } = read
+  const gone = report.testResults.filter((r) => mine(r.name)).flatMap((r) => r.assertionResults)
+  const passed = gone.filter((a) => a.status === "passed").length
+  const failed = gone.length - passed
+  return {
+    files: read.files.filter((f) => !mine(f)),
+    report: { ...report, numTotalTests: report.numTotalTests - gone.length, numPassedTests: report.numPassedTests - passed, numFailedTests: report.numFailedTests - failed, testResults: report.testResults.filter((r) => !mine(r.name)) },
+  }
+}
+
+type Judged = { report: VitestReport; reason?: string; empty?: boolean }
+
+/**
+ * One report from per-batch judgements: counts summed, red when any batch is,
+ * each red batch's reason named. A batch with no test cases (`empty`) adds
+ * nothing, as it would in one run; when every batch is empty the report is red
+ * the way one run with no test cases is. Pure.
+ */
+export function mergeJudged(all: Judged[]): { report: VitestReport; reason?: string } {
+  if (all.length === 1) return { report: all[0]!.report, ...(all[0]!.reason ? { reason: all[0]!.reason } : {}) }
+  const judged = all.filter((j) => !j.empty)
+  if (!judged.length) {
+    const report = { ...all[0]!.report, success: false, testResults: [] }
+    return { report, reason: `bun's JUnit report has no test cases for the selected file(s) in any of ${all.length} batches` }
+  }
+  const sum = (k: "numTotalTests" | "numPassedTests" | "numFailedTests" | "numPendingTests") => judged.reduce((n, j) => n + j.report[k], 0)
+  const report: VitestReport = {
+    numTotalTests: sum("numTotalTests"),
+    numPassedTests: sum("numPassedTests"),
+    numFailedTests: sum("numFailedTests"),
+    numPendingTests: sum("numPendingTests"),
+    success: judged.every((j) => j.report.success),
+    startTime: judged[0]?.report.startTime ?? Date.now(),
+    testResults: judged.flatMap((j) => j.report.testResults),
+  }
+  const red = all.flatMap((j, i) => (j.reason && !j.empty ? [`batch ${i + 1} of ${all.length}: ${j.reason}`] : []))
+  const reason = red.length > 3 ? [...red.slice(0, 3), `${red.length - 3} more red batches`].join("; ") : red.join("; ")
+  return { report, ...(reason ? { reason } : {}) }
 }
 
 /**
