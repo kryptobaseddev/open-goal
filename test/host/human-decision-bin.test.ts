@@ -147,6 +147,14 @@ function snapshot(store: Store): Record<string, string> {
 const ACCEPT_LEAD = { OCGOAL_DECIDER_AGENTS: "open-goal-lead" }
 
 /**
+ * A stored decision as `cleo memory decision-get --json` returns it (T337, CLEO T15597): the recorder is nested,
+ * `recorder: {sessionId, agentId}`, by default the lead's own call (CLEO returns sessionId null when the call was unbound,
+ * and agentId null when it set no CLEO_AGENT_ID). A flat top-level `sessionId` or `agent` is a shape CLEO never returned;
+ * only its refusal is stubbed.
+ */
+const storedDecision = (id: string, decision: string, extra: Record<string, unknown> = {}) => ({ id, confirmationState: "accepted", decidedBy: "agent", decision, recorder: { sessionId: "ses_lead", agentId: "open-goal-lead" }, ...extra })
+
+/**
  * The stub cleo is the whole PATH (cleoDir), and OCGOAL_CLEO_BIN and the harness are unset: the bin finds `cleo` as a shell would.
  * `env` is laid over an environment that accepts the lead's agent (the tests that need a stored decision proven all use it);
  * a variable set to undefined there is removed, which is how a test leaves OCGOAL_DECIDER_AGENTS unset.
@@ -264,7 +272,7 @@ describe.skipIf(!NODE)("ocg pending --json (T278 AC1)", () => {
 })
 
 describe.skipIf(!NODE)("ocg approve and ocg reject through a proven CLEO decision (T278 AC2)", () => {
-  const stored = (decision: string, extra: Record<string, unknown> = {}) => ({ id: "D-x", confirmationState: "accepted", decidedBy: "agent", decision, sessionId: "ses_lead", agent: "open-goal-lead", ...extra })
+  const stored = (decision: string, extra: Record<string, unknown> = {}) => storedDecision("D-x", decision, extra)
 
   test("approve: the decision is proven through cleo, then the receipt and the ledger entry are written; pending drops the criterion", async () => {
     const f = fixture()
@@ -355,12 +363,12 @@ describe.skipIf(!NODE)("a worker in the goal's lineage cannot approve its own go
   test("a stored decision recorded by the run's session, by a session that ran it, or by its parent is refused, and nothing is written", async () => {
     const f = fixture()
     const before = snapshot(f.store)
-    for (const [id, extra, reason] of [
-      ["D-self", { sessionId: "ses_worker" }, "its recorder session ses_worker is in the goal's lineage"],
-      ["D-old", { sessionId: "ses_old" }, "its recorder session ses_old is in the goal's lineage"],
-      ["D-parent", { sessionId: "ses_parent" }, "its recorder session ses_parent is in the goal's lineage"],
+    for (const [id, session, reason] of [
+      ["D-self", "ses_worker", "its recorder session ses_worker is in the goal's lineage"],
+      ["D-old", "ses_old", "its recorder session ses_old is in the goal's lineage"],
+      ["D-parent", "ses_parent", "its recorder session ses_parent is in the goal's lineage"],
     ] as const) {
-      f.cleo.answer("memory decision-get", id, { id, confirmationState: "accepted", decidedBy: "agent", decision: `${question(f.waiter)} → yes`, agent: "open-goal-lead", ...extra })
+      f.cleo.answer("memory decision-get", id, storedDecision(id, `${question(f.waiter)} → yes`, { recorder: { sessionId: session, agentId: "open-goal-lead" } }))
       const out = await bin(f.root, f.cleo.dir, ["approve", "waiter", ...flags(f, "C2", id)])
       expect(out.code, id).toBe(1)
       const body = one(out.stdout)
@@ -370,8 +378,8 @@ describe.skipIf(!NODE)("a worker in the goal's lineage cannot approve its own go
     expect(snapshot(f.store)).toEqual(before)
     expect(f.run().criteria.C2.status).toBe("unknown")
     expect(f.ledger().filter((e) => e.type === "approve")).toEqual([])
-    // the same question decided from outside the lineage, by the lead's agent, is accepted
-    f.cleo.answer("memory decision-get", "D-lead", { id: "D-lead", confirmationState: "accepted", decidedBy: "council", decision: `${question(f.waiter)} → yes`, sessionId: "ses_lead", agent: "open-goal-lead" })
+    // the same question decided from outside the lineage, by a council the lead's call recorded, is accepted
+    f.cleo.answer("memory decision-get", "D-lead", storedDecision("D-lead", `${question(f.waiter)} → yes`, { decidedBy: "council" }))
     const ok = await bin(f.root, f.cleo.dir, ["approve", "waiter", ...flags(f, "C2", "D-lead")])
     expect(one(ok.stdout)).toEqual({ ok: true, criterion: "C2", act: "approve", decision: "D-lead", decider: "decider" })
     expect(f.ledger().at(-1)).toMatchObject({ type: "approve", criterion: "C2", decision: "D-lead", recorder: "council ses_lead (open-goal-lead)" })
@@ -381,19 +389,19 @@ describe.skipIf(!NODE)("a worker in the goal's lineage cannot approve its own go
     const f = fixture()
     const before = snapshot(f.store)
     // a subagent the worker spawned: its session is nowhere in the run record, which the bin cannot see past
-    f.cleo.answer("memory decision-get", "D-subagent", { id: "D-subagent", confirmationState: "accepted", decidedBy: "agent", decision: `${question(f.waiter)} → yes`, sessionId: "ses_subagent_7", agent: "worker-subagent" })
+    f.cleo.answer("memory decision-get", "D-subagent", storedDecision("D-subagent", `${question(f.waiter)} → yes`, { recorder: { sessionId: "ses_subagent_7", agentId: "worker-subagent" } }))
     const subagent = await bin(f.root, f.cleo.dir, ["approve", "waiter", ...flags(f, "C2", "D-subagent")])
     expect(subagent.code).toBe(1)
     expect(one(subagent.stdout)).toMatchObject({ ok: false, code: "E_DECISION_UNPROVEN" })
     expect(one(subagent.stdout).reason).toContain('its recorder agent "worker-subagent" is not an accepted decider agent (OCGOAL_DECIDER_AGENTS lists: open-goal-lead)')
     expect(f.run().workers).not.toContain("ses_subagent_7") // the record really does not name it
-    // a record that names no agent at all
-    f.cleo.answer("memory decision-get", "D-anon", { id: "D-anon", confirmationState: "accepted", decidedBy: "agent", decision: `${question(f.waiter)} → yes`, sessionId: "ses_subagent_7" })
+    // a record that names no agent at all: the call set no CLEO_AGENT_ID, so CLEO returns agentId null
+    f.cleo.answer("memory decision-get", "D-anon", storedDecision("D-anon", `${question(f.waiter)} → yes`, { recorder: { sessionId: "ses_subagent_7", agentId: null } }))
     const anonymous = await bin(f.root, f.cleo.dir, ["approve", "waiter", ...flags(f, "C2", "D-anon")])
     expect(anonymous.code).toBe(1)
     expect(one(anonymous.stdout).reason).toContain("it names no recorder agent, and only a decision recorded by an accepted agent (open-goal-lead) counts")
     // a near-miss on the accepted name is another name
-    f.cleo.answer("memory decision-get", "D-near", { id: "D-near", confirmationState: "accepted", decidedBy: "agent", decision: `${question(f.waiter)} → yes`, sessionId: "ses_lead", agent: "open-goal-lead-2" })
+    f.cleo.answer("memory decision-get", "D-near", storedDecision("D-near", `${question(f.waiter)} → yes`, { recorder: { sessionId: "ses_lead", agentId: "open-goal-lead-2" } }))
     const near = await bin(f.root, f.cleo.dir, ["approve", "waiter", ...flags(f, "C2", "D-near")])
     expect(one(near.stdout).reason).toContain('its recorder agent "open-goal-lead-2" is not an accepted decider agent')
     expect(snapshot(f.store)).toEqual(before)
@@ -469,7 +477,7 @@ describe.skipIf(!NODE)("refused by code before CLEO is asked anything (T278: fai
 })
 
 describe.skipIf(!NODE)("which recorder agents are accepted is owner configuration: OCGOAL_DECIDER_AGENTS (T278 review round 2)", () => {
-  const LEAD_RECORD = (question: string) => ({ id: "D-lead", confirmationState: "accepted", decidedBy: "agent", decision: `${question} → yes`, sessionId: "ses_lead", agent: "open-goal-lead" })
+  const LEAD_RECORD = (question: string) => storedDecision("D-lead", `${question} → yes`)
 
   test("with the variable unset the same stored decision is refused by name and nothing is written; with the agent listed it is accepted", async () => {
     const f = fixture()
@@ -507,7 +515,7 @@ describe.skipIf(!NODE)("which recorder agents are accepted is owner configuratio
   test("a record whose agent is on the list is accepted; the same record is refused when the list does not name it", async () => {
     const f = fixture()
     // a release lead's record, from a session the run record does not name
-    f.cleo.answer("memory decision-get", "D-release", { id: "D-release", confirmationState: "accepted", decidedBy: "agent", decision: `${question(f.waiter)} → yes`, sessionId: "ses_release", agent: "release-lead" })
+    f.cleo.answer("memory decision-get", "D-release", storedDecision("D-release", `${question(f.waiter)} → yes`, { recorder: { sessionId: "ses_release", agentId: "release-lead" } }))
     const before = snapshot(f.store)
     // the list names another agent: refused by this record's agent, and nothing is written
     const refused = await bin(f.root, f.cleo.dir, ["approve", "waiter", ...flags(f, "C2", "D-release")], { OCGOAL_DECIDER_AGENTS: "open-goal-lead" })
@@ -530,13 +538,36 @@ describe.skipIf(!NODE)("T335 AC2: the rule is the engine's and the tick's", () =
   test("the bin accepts a record under its caller's own CLEO identity", async () => {
     const f = fixture()
     // the lead's record: by the listed agent, from a session the run record does not name
-    f.cleo.answer("memory decision-get", "D-lead", { id: "D-lead", confirmationState: "accepted", decidedBy: "agent", decision: `${question(f.waiter)} → yes`, sessionId: "ses_lead", agent: "open-goal-lead" })
+    f.cleo.answer("memory decision-get", "D-lead", storedDecision("D-lead", `${question(f.waiter)} → yes`))
     // the bin's environment carries exactly that CLEO_AGENT_ID and CLEO_SESSION_ID, as the lead's own shell does
     const accepted = await bin(f.root, f.cleo.dir, ["approve", "waiter", ...flags(f, "C2", "D-lead")], { CLEO_AGENT_ID: "open-goal-lead", CLEO_SESSION_ID: "ses_lead" })
     expect(accepted.code).toBe(0)
     expect(one(accepted.stdout)).toEqual({ ok: true, criterion: "C2", act: "approve", decision: "D-lead", decider: "decider" })
     expect(f.run().criteria.C2).toMatchObject({ status: "pass", by: "human", detail: "approved through CLEO decision D-lead by decider" })
     expect(f.ledger().at(-1)).toMatchObject({ type: "approve", criterion: "C2", decision: "D-lead", recorder: "agent ses_lead (open-goal-lead)" })
+  }, 60000)
+})
+
+// T337: the reader takes the recorder as CLEO returns it (T15597), `recorder: {sessionId, agentId}`. The flat shape the
+// stubs used before is a shape CLEO never returned: it is refused, and nothing is written.
+describe.skipIf(!NODE)("the recorder is read in CLEO's shape (T337)", () => {
+  test("a flat answer (a top-level sessionId and agent, no recorder) is refused with the shape sentence, and nothing is written", async () => {
+    const f = fixture()
+    // the shape the stubs used before T337, which CLEO never returned
+    f.cleo.answer("memory decision-get", "D-flat", { id: "D-flat", confirmationState: "accepted", decidedBy: "agent", decision: `${question(f.waiter)} → yes`, sessionId: "ses_lead", agent: "open-goal-lead" })
+    const before = snapshot(f.store)
+    const out = await bin(f.root, f.cleo.dir, ["approve", "waiter", ...flags(f, "C2", "D-flat")])
+    expect(out.code).toBe(1)
+    const body = one(out.stdout)
+    expect(body).toMatchObject({ ok: false, code: "E_DECISION_UNPROVEN" })
+    expect(body.reason).toContain("its recorder is not in CLEO's shape (recorder: {sessionId, agentId}); a flat sessionId or agent is not read")
+    expect(snapshot(f.store)).toEqual(before)
+    expect(f.ledger().filter((e) => e.type === "approve")).toEqual([])
+    // both reads were made, as for any stored decision
+    expect(f.cleo.calls()).toEqual([
+      ["ask", "show", "D-flat", "--json"],
+      ["memory", "decision-get", "D-flat", "--json"],
+    ])
   }, 60000)
 })
 
@@ -549,9 +580,9 @@ describe.skipIf(!NODE)("AC3 with CLEO ids: the run's own CLEO identity is inside
     const q = `[goal started run ${started.state.runId}] C2: Was the marker approved?`
     const accepted = { OCGOAL_DECIDER_AGENTS: "open-goal-lead,other-agent" }
     const startedFlags = (decision: string) => ["--run", started.state.runId, "--lock", started.lock, "--criterion", "C2", "--decision", decision]
-    f.cleo.answer("memory decision-get", "D-starter", { id: "D-starter", confirmationState: "accepted", decidedBy: "agent", decision: `${q} → yes`, sessionId: "ses_cleo_starter", agent: "open-goal-lead" })
-    f.cleo.answer("memory decision-get", "D-starter-agent", { id: "D-starter-agent", confirmationState: "accepted", decidedBy: "agent", decision: `${q} → yes`, sessionId: "ses_session_nowhere", agent: "open-goal-lead" })
-    f.cleo.answer("memory decision-get", "D-beneficiary", { id: "D-beneficiary", confirmationState: "accepted", decidedBy: "council", decision: `${q} → yes`, sessionId: "ses_cleo_beneficiary", agent: "other-agent" })
+    f.cleo.answer("memory decision-get", "D-starter", storedDecision("D-starter", `${q} → yes`, { recorder: { sessionId: "ses_cleo_starter", agentId: "open-goal-lead" } }))
+    f.cleo.answer("memory decision-get", "D-starter-agent", storedDecision("D-starter-agent", `${q} → yes`, { recorder: { sessionId: "ses_session_nowhere", agentId: "open-goal-lead" } }))
+    f.cleo.answer("memory decision-get", "D-beneficiary", storedDecision("D-beneficiary", `${q} → yes`, { decidedBy: "council", recorder: { sessionId: "ses_cleo_beneficiary", agentId: "other-agent" } }))
     const before = snapshot(f.store)
     for (const [decision, reason] of [
       ["D-starter", "its recorder session ses_cleo_starter is in the goal's lineage"],
@@ -568,7 +599,7 @@ describe.skipIf(!NODE)("AC3 with CLEO ids: the run's own CLEO identity is inside
     expect(f.store.readRun("started")!.criteria.C2.status).toBe("unknown")
     expect(f.store.all("started").filter((e) => e.type === "approve")).toEqual([])
     // a session and an agent that are none of the run's identities, with the agent accepted, still settle it
-    f.cleo.answer("memory decision-get", "D-outsider", { id: "D-outsider", confirmationState: "accepted", decidedBy: "agent", decision: `${q} → yes`, sessionId: "ses_session_nowhere", agent: "other-agent" })
+    f.cleo.answer("memory decision-get", "D-outsider", storedDecision("D-outsider", `${q} → yes`, { recorder: { sessionId: "ses_session_nowhere", agentId: "other-agent" } }))
     const outsider = await bin(f.root, f.cleo.dir, ["approve", "started", ...startedFlags("D-outsider")], accepted)
     expect(outsider.code).toBe(0)
     expect(f.store.all("started").at(-1)).toMatchObject({ type: "approve", criterion: "C2", decision: "D-outsider", recorder: "agent ses_session_nowhere (other-agent)" })

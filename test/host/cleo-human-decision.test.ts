@@ -69,6 +69,11 @@ const STORE = ".opencode/goals/demo"
 const LEAD_AGENT = "open-goal-lead"
 /** The refusal that names the record's agent when the owner has listed none (human-decision.ts). */
 const NONE_ACCEPTED = `no recorder agent is accepted, so a stored decision proves nothing (OCGOAL_DECIDER_AGENTS lists none; this one was recorded by "${LEAD_AGENT}")`
+/**
+ * A stored decision as `cleo memory decision-get --json` returns it (T337, CLEO T15597): the recorder is nested,
+ * `recorder: {sessionId, agentId}`, the recording call's bound CLEO session (null when unbound) and its CLEO_AGENT_ID.
+ */
+const storedDecision = (id: string, decision: string, recorder: { sessionId: string | null; agentId: string | null }) => ({ id, confirmationState: "accepted", decidedBy: "agent", decision, recorder })
 
 /**
  * A host whose goal has stopped for a human sign-off (C2), with the handles its steps need. `env` is the
@@ -154,7 +159,7 @@ test.skipIf(!NODE)("T278: a CLEO-routed receipt is honoured at verification only
     expect((await cleoCalls()).filter((c) => c.startsWith("ask show D-made-up") || c.startsWith("memory decision-get D-made-up"))).toEqual(["ask show D-made-up --json", "memory decision-get D-made-up --json"])
 
     // 3. AC3: a real-looking decision, recorded by the lead's agent from the goal's own worker session. The engine refuses it by name.
-    answer("decision-get", "D-in-lineage", { id: "D-in-lineage", confirmationState: "accepted", decidedBy: "agent", decision: `${question} → yes`, sessionId: review.sessionID, agent: LEAD_AGENT })
+    answer("decision-get", "D-in-lineage", storedDecision("D-in-lineage", `${question} → yes`, { sessionId: review.sessionID, agentId: LEAD_AGENT }))
     forge("D-in-lineage", target)
     await verifyAgain(2)
     const afterLineage = await run(host)
@@ -175,7 +180,7 @@ test.skipIf(!NODE)("T278: a CLEO-routed receipt is honoured at verification only
     // 5. The same question recorded from outside the lineage, by the lead's agent. The bin accepts it only when the
     //    owner's configuration (OCGOAL_DECIDER_AGENTS, the bin's own environment) lists that agent: unset, or listing
     //    another agent, the same decision is refused by name and nothing is written.
-    answer("decision-get", "D-lead", { id: "D-lead", confirmationState: "accepted", decidedBy: "agent", decision: `${question} → yes`, sessionId: "ses_lead_outside", agent: LEAD_AGENT })
+    answer("decision-get", "D-lead", storedDecision("D-lead", `${question} → yes`, { sessionId: "ses_lead_outside", agentId: LEAD_AGENT }))
     const approve = ["approve", "demo", ...flags, "--decision", "D-lead"]
     const unset = await ocg(approve, { OCGOAL_DECIDER_AGENTS: undefined })
     expect(unset.code).toBe(1)
@@ -214,7 +219,7 @@ test.skipIf(!NODE)("T278: with OCGOAL_DECIDER_AGENTS unset the engine refuses a 
   const s = await stoppedForSignOff({})
   const { host, sid, target, question, flags, verdicts, answer, forge, ocg, verifyAgain } = s
   try {
-    answer("decision-get", "D-lead", { id: "D-lead", confirmationState: "accepted", decidedBy: "agent", decision: `${question} → yes`, sessionId: "ses_lead_outside", agent: LEAD_AGENT })
+    answer("decision-get", "D-lead", storedDecision("D-lead", `${question} → yes`, { sessionId: "ses_lead_outside", agentId: LEAD_AGENT }))
     // the bin too, run as this server's environment has it
     const refused = await ocg(["approve", "demo", ...flags, "--decision", "D-lead"], { OCGOAL_DECIDER_AGENTS: undefined })
     expect(refused.code).toBe(1)
@@ -259,7 +264,7 @@ test.skipIf(!NODE)("T335: the engine refuses a stored decision recorded under it
   type SignOff = Awaited<ReturnType<typeof stoppedForSignOff>>
   /** The lead's steps: the record, `ocg approve` from a process that carries neither variable (the two removed by name), and the receipt it writes. */
   const approve = async (s: SignOff) => {
-    s.answer("decision-get", "D-own", { id: "D-own", confirmationState: "accepted", decidedBy: "agent", decision: `${s.question} → yes`, sessionId: SESSION, agent: LEAD_AGENT })
+    s.answer("decision-get", "D-own", storedDecision("D-own", `${s.question} → yes`, { sessionId: SESSION, agentId: LEAD_AGENT }))
     const approved = await s.ocg(["approve", "demo", ...s.flags, "--decision", "D-own"], { CLEO_AGENT_ID: undefined, CLEO_SESSION_ID: undefined })
     expect(approved.code).toBe(0)
     expect(JSON.parse(readFileSync(s.runFile, "utf8")).criteria.C2).toMatchObject({ status: "pass", by: "human", detail: RECEIPT })
@@ -352,7 +357,7 @@ test.skipIf(!NODE)("T278: while the host's session list is incomplete the engine
     const command = (text: string) => host.client.session.command({ sessionID: sid, name: "goal", text } as any)
 
     // 1. A stored decision that is valid in every other way: accepted, by the lead's agent, from a session the record does not name.
-    answer("decision-get", "D-arrived-stored", { id: "D-arrived-stored", confirmationState: "accepted", decidedBy: "agent", decision: `${question} → yes`, sessionId: "ses_lead_outside", agent: LEAD_AGENT })
+    answer("decision-get", "D-arrived-stored", storedDecision("D-arrived-stored", `${question} → yes`, { sessionId: "ses_lead_outside", agentId: LEAD_AGENT }))
     forge("D-arrived-stored")
     await command("reload") // the engine takes the newer disk row
     await command("verify arrived")

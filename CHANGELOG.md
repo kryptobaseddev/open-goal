@@ -5,6 +5,7 @@
 ### Fixed
 
 - **A stored decision recorded under the engine's or the tick's own CLEO identity is refused (T335, #159).** The engine and the tick now refuse a stored decision whose recorder agent or session is the `CLEO_AGENT_ID` or `CLEO_SESSION_ID` of their own environment, naming the variable; the owner's own answer is never affected, and `ocg approve|reject` is not subject to the rule, since it runs in the caller's shell. Every shell a process spawned inherited its environment, so a cleo call from a worker's shell recorded under the server's or the tick's identity and passed every other check. An OpenCode server or a tick started from a shell that carries a listed `CLEO_AGENT_ID` therefore refuses every record under it: start them without one.
+- **A stored decision's recorder is read as CLEO returns it (T337, #161).** `cleo memory decision-get` returns the recorder nested, `recorder: {sessionId, agentId}`: the bound CLEO session of the recording call and its `CLEO_AGENT_ID`. `ocg approve|reject`, the engine and the tick now read it only there and refuse a flat `sessionId` or `agent` answer, which CLEO never returns; a null session (an unbound recording call) or a null agent still fails closed, and a record that names a successor (`supersededBy`) is refused as superseded even while its state still says accepted.
 
 ## 0.14.3 — 2026-12-23
 
