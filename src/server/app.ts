@@ -2381,11 +2381,14 @@ export class GoalApp {
       const kept = state.base.commit ? notAncestors(root, Object.keys(record.attribution), state.base.commit) : undefined
       const attribution = Object.fromEntries(Object.entries(record.attribution).filter(([sha]) => !kept || kept.has(sha)))
       for (const sha of credited) if (attribution[sha]?.as !== "worker") attribution[sha] = { by: sid, as }
-      this.attr.write(state.runId, { ...record, attribution })
       const left = created.filter((sha) => !credited.includes(sha))
+      // T310: journaled before the record closes the turn, so a reader that
+      // sees the turn closed (another process) also sees its journal entry.
+      // A stop in between leaves the turn open: the next engine taints.
       this.store.ledger(state.slug, { type: "commits-attributed", runId: state.runId, sessionID: sid, as: credited.length ? as : "none",
         ...(left.length ? { unattributed: left.slice(0, 50), why: standing === "unknown" ? "standing unknown" : "another turn overlapped" } : {}),
         commits: credited.slice(0, 50), count: credited.length })
+      this.attr.write(state.runId, { ...record, attribution })
     }
   }
 
