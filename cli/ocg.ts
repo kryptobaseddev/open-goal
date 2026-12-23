@@ -157,6 +157,8 @@ const USAGE = [
   "                The engine and the tick refuse a record under their own CLEO_AGENT_ID or CLEO_SESSION_ID (every shell they",
   "                spawned inherited it); this bin is not subject to that rule, since it runs in the caller's shell. Start the",
   "                OpenCode server and the tick without a listed CLEO_AGENT_ID: under one they refuse every record it names.",
+  "                A stored decision's recorder is read as CLEO returns it (recorder: {sessionId, agentId}; an unbound recording call, with a",
+  "                null session, is refused), and a record that names a successor is refused.",
   "       cleo-goal start <slug> --session <harness session id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--json]   (start a validated goal on this harness)",
 ]
 const usage = (): never => {

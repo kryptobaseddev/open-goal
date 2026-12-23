@@ -41,8 +41,15 @@ const OWNER_QUESTION = "[goal demo run run-1] C3: Do you, the owner, accept the 
 const DECISION = "D9"
 
 const ownerAnswer = (extra: Record<string, unknown> = {}) => ({ id: DECISION, question: QUESTION, answer: { option: "Approve" }, answeredBy: "owner", via: "ask-tool", ...extra })
-/** A stored decision as the lead's agent records it: the one agent whose records are accepted. */
-const stored = (extra: Record<string, unknown> = {}) => ({ id: DECISION, confirmationState: "accepted", decidedBy: "agent", decision: `${QUESTION} → yes`, sessionId: "ses_lead", agent: "open-goal-lead", ...extra })
+/** The recording call behind the default stored record: the lead's agent, from the lead's session. CLEO returns the recorder nested (T15597). */
+const LEAD_CALL = { sessionId: "ses_lead", agentId: "open-goal-lead" }
+/**
+ * A stored decision as `cleo memory decision-get --json` returns it (T337, CLEO T15597): the recorder is nested,
+ * `recorder: {sessionId, agentId}`, by default the lead's own call: the one agent whose records are accepted.
+ */
+const stored = (extra: Record<string, unknown> = {}) => ({ id: DECISION, confirmationState: "accepted", decidedBy: "agent", decision: `${QUESTION} → yes`, recorder: { ...LEAD_CALL }, ...extra })
+/** The same decision, recorded by another call: `recorder` is what CLEO returns for it. */
+const by = (recorder: Record<string, unknown>) => stored({ recorder })
 
 const ok = (data: unknown) => ({ stdout: `${JSON.stringify({ success: true, data })}\n`, exit: 0 })
 const missing = (id: string) => ({ stdout: `${JSON.stringify({ success: false, error: { code: "E_NOT_FOUND", message: `decision ${id} not found` } })}\n`, exit: 4 })
@@ -193,7 +200,7 @@ describe("a stored decision needs a named, accepted recorder (T278: fail closed)
   test("an agent that is accepted is named in the recorder; the list comes from what the request names, nowhere else", async () => {
     expect(await verifyHumanDecision(memoryOnly(stored()).runCleo, request())).toMatchObject({ proven: true, recorder: "agent ses_lead (open-goal-lead)" })
     // a listed agent's record is accepted because the list names it, and the same record is refused when the list does not
-    const chair = memoryOnly(stored({ sessionId: "ses_council", agent: "council-chair" }))
+    const chair = memoryOnly(by({ sessionId: "ses_council", agentId: "council-chair" }))
     expect(await verifyHumanDecision(chair.runCleo, request({ acceptedAgents: acceptedDecisionAgents({ OCGOAL_DECIDER_AGENTS: "release-lead, council-chair" }) }))).toMatchObject({ proven: true, recorder: "agent ses_council (council-chair)" })
     expect(await verifyHumanDecision(chair.runCleo, request({ acceptedAgents: acceptedDecisionAgents({ OCGOAL_DECIDER_AGENTS: "release-lead" }) }))).toMatchObject({
       proven: false,
@@ -202,18 +209,19 @@ describe("a stored decision needs a named, accepted recorder (T278: fail closed)
   })
 
   test("a record with no agent is refused, however valid the rest is", async () => {
-    const { agent: _agent, ...anonymous } = stored()
-    await refused(memoryOnly(anonymous), "it names no recorder agent, and only a decision recorded by an accepted agent (open-goal-lead) counts")
-    await refused(memoryOnly(stored({ agent: "  " })), "it names no recorder agent")
-    await refused(memoryOnly(stored({ agent: 7 })), "it names no recorder agent")
+    // recorder.agentId absent, blank or not a string (null is refused the same way: the T337 cases below)
+    const { agentId: _agentId, ...noAgent } = LEAD_CALL
+    await refused(memoryOnly(by(noAgent)), "it names no recorder agent, and only a decision recorded by an accepted agent (open-goal-lead) counts")
+    await refused(memoryOnly(by({ sessionId: "ses_lead", agentId: "  " })), "it names no recorder agent")
+    await refused(memoryOnly(by({ sessionId: "ses_lead", agentId: 7 })), "it names no recorder agent")
   })
 
   test("an agent that is not accepted is refused by name, a worker's own included", async () => {
-    await refused(memoryOnly(stored({ agent: "worker-subagent" })), 'its recorder agent "worker-subagent" is not an accepted decider agent (OCGOAL_DECIDER_AGENTS lists: open-goal-lead)')
-    await refused(memoryOnly(stored({ agent: "open-goal-lead-2" })), 'its recorder agent "open-goal-lead-2" is not an accepted decider agent')
-    await refused(memoryOnly(stored({ agent: "builder" })), 'its recorder agent "builder" is not an accepted decider agent')
+    await refused(memoryOnly(by({ sessionId: "ses_lead", agentId: "worker-subagent" })), 'its recorder agent "worker-subagent" is not an accepted decider agent (OCGOAL_DECIDER_AGENTS lists: open-goal-lead)')
+    await refused(memoryOnly(by({ sessionId: "ses_lead", agentId: "open-goal-lead-2" })), 'its recorder agent "open-goal-lead-2" is not an accepted decider agent')
+    await refused(memoryOnly(by({ sessionId: "ses_lead", agentId: "builder" })), 'its recorder agent "builder" is not an accepted decider agent')
     // accepted, and in the lineage all the same: what the worker was handed to is part of the lineage
-    await refused(memoryOnly(stored({ agent: "builder" })), "its recorder agent builder is in the goal's lineage", request({ lineage: ["ses_worker", "builder"], acceptedAgents: ["builder"] }))
+    await refused(memoryOnly(by({ sessionId: "ses_lead", agentId: "builder" })), "its recorder agent builder is in the goal's lineage", request({ lineage: ["ses_worker", "builder"], acceptedAgents: ["builder"] }))
   })
 
   test("AC3, review round 2: a record by the CLEO session or agent the run's own start named is inside the lineage", async () => {
@@ -222,13 +230,13 @@ describe("a stored decision needs a named, accepted recorder (T278: fail closed)
     expect(lineage).toEqual(["ses_worker", "ses_cleo_lead", "lead-agent", "ses_cleo_owner"])
     const lead = { acceptedAgents: acceptedDecisionAgents({ OCGOAL_DECIDER_AGENTS: "lead-agent,other-agent" }) }
     // the starter's session, with its agent accepted
-    await refused(memoryOnly(stored({ sessionId: "ses_cleo_lead", agent: "lead-agent" })), "its recorder session ses_cleo_lead is in the goal's lineage", request({ ...lead, lineage }))
+    await refused(memoryOnly(by({ sessionId: "ses_cleo_lead", agentId: "lead-agent" })), "its recorder session ses_cleo_lead is in the goal's lineage", request({ ...lead, lineage }))
     // the starter's agent, from a session the record does not name
-    await refused(memoryOnly(stored({ sessionId: "ses_nowhere", agent: "lead-agent" })), "its recorder agent lead-agent is in the goal's lineage", request({ ...lead, lineage }))
+    await refused(memoryOnly(by({ sessionId: "ses_nowhere", agentId: "lead-agent" })), "its recorder agent lead-agent is in the goal's lineage", request({ ...lead, lineage }))
     // the one it was started for
-    await refused(memoryOnly(stored({ sessionId: "ses_cleo_owner", agent: "other-agent" })), "its recorder session ses_cleo_owner is in the goal's lineage", request({ ...lead, lineage }))
+    await refused(memoryOnly(by({ sessionId: "ses_cleo_owner", agentId: "other-agent" })), "its recorder session ses_cleo_owner is in the goal's lineage", request({ ...lead, lineage }))
     // a session and an agent that are none of those, with the agent accepted, still settle it
-    expect(await verifyHumanDecision(memoryOnly(stored({ sessionId: "ses_nowhere", agent: "other-agent" })).runCleo, request({ ...lead, lineage }))).toMatchObject({ proven: true, recorder: "agent ses_nowhere (other-agent)" })
+    expect(await verifyHumanDecision(memoryOnly(by({ sessionId: "ses_nowhere", agentId: "other-agent" })).runCleo, request({ ...lead, lineage }))).toMatchObject({ proven: true, recorder: "agent ses_nowhere (other-agent)" })
   })
 
   test("with no accepted agent, or none named, every stored decision proves nothing", async () => {
@@ -300,6 +308,67 @@ describe("a stored decision recorded under the verifier's own CLEO identity is r
       ["ask", "show", DECISION, "--json"],
       ["ask", "show", DECISION, "--json"],
     ]) // the stored read is never made
+  })
+
+  test("T337: the comparison reads recorder.agentId and recorder.sessionId, never a flat field", async () => {
+    // a release lead's nested recorder, beside flat fields naming the verifier's own identity (the shape the stubs used before T337)
+    const release = stored({ recorder: { sessionId: "ses_release", agentId: "release-lead" }, sessionId: "ses_lead", agent: "open-goal-lead" })
+    const verify = (ownIdentity: { agent?: string; session?: string }) => verifyHumanDecision(memoryOnly(release).runCleo, request({ acceptedAgents: ["open-goal-lead", "release-lead"], ownIdentity }))
+    expect(await verify({ agent: "release-lead" })).toMatchObject({ proven: false, why: expect.stringContaining('its recorder agent "release-lead" is the CLEO_AGENT_ID of the process verifying it, which every shell it spawned inherited, so the record may be a worker\'s') })
+    expect(await verify({ session: "ses_release" })).toMatchObject({ proven: false, why: expect.stringContaining('its recorder session "ses_release" is the CLEO_SESSION_ID of the process verifying it, which every shell it spawned inherited, so the record may be a worker\'s') })
+    // the flat fields are not read: an own identity that matches only them refuses nothing
+    expect(await verify({ agent: "open-goal-lead", session: "ses_lead" })).toEqual({ proven: true, decider: "decider", recorder: "agent ses_release (release-lead)" })
+  })
+})
+
+// T337 — the recorder is read as CLEO returns it (T15597): nested, `recorder: {sessionId, agentId}`. recorder.sessionId is
+// the bound CLEO session of the recording call, or null when that call was unbound (never derived); recorder.agentId is the
+// call's CLEO_AGENT_ID, or null when unset. The flat `sessionId`/`agent` the stubs used before T337 is a shape CLEO never
+// returned: it is refused, and nothing reads it.
+describe("the recorder is read in CLEO's shape (T337: recorder: {sessionId, agentId})", () => {
+  const lead = `cleo ask show → exit 4: decision ${DECISION} not found; cleo memory decision-get ${DECISION}: `
+  const NOT_CLEO_SHAPE = "its recorder is not in CLEO's shape (recorder: {sessionId, agentId}); a flat sessionId or agent is not read"
+  const NO_AGENT = "it names no recorder agent, and only a decision recorded by an accepted agent (open-goal-lead) counts"
+  /** The shape the stubs used before T337, which CLEO never returned: the recorder flat at the top level. Only its refusal is tested. */
+  const flat = (extra: Record<string, unknown> = {}) => ({ id: DECISION, confirmationState: "accepted", decidedBy: "agent", decision: `${QUESTION} → yes`, sessionId: "ses_lead", agent: "open-goal-lead", ...extra })
+  const refused = async (record: unknown, sentence: string) => {
+    const expected: HumanDecisionProof = { proven: false, why: lead + sentence }
+    expect(await verifyHumanDecision(memoryOnly(record).runCleo, request())).toEqual(expected)
+  }
+  const proven: HumanDecisionProof = { proven: true, decider: "decider", recorder: "agent ses_lead (open-goal-lead)" }
+
+  test("the nested shape is proven, its recorder named from the nested fields; a null or blank agent, and a null session (an unbound call), are refused", async () => {
+    expect(await verifyHumanDecision(memoryOnly(stored()).runCleo, request())).toEqual(proven)
+    // each field is trimmed where CLEO puts it, and a council's record names the council
+    expect(await verifyHumanDecision(memoryOnly(by({ sessionId: " ses_lead ", agentId: " open-goal-lead " })).runCleo, request())).toEqual(proven)
+    expect(await verifyHumanDecision(memoryOnly(stored({ decidedBy: "council" })).runCleo, request())).toMatchObject({ proven: true, recorder: "council ses_lead (open-goal-lead)" })
+    // recorder.agentId null (the call set no CLEO_AGENT_ID) or blank
+    await refused(by({ sessionId: "ses_lead", agentId: null }), NO_AGENT)
+    await refused(by({ sessionId: "ses_lead", agentId: "  " }), NO_AGENT)
+    // recorder.sessionId null: an unbound recording call fails closed, though its agent is accepted
+    await refused(by({ sessionId: null, agentId: "open-goal-lead" }), "it names no recorder session")
+    // an older row returns null for both
+    await refused(by({ sessionId: null, agentId: null }), NO_AGENT)
+  })
+
+  test("a flat answer is refused with the shape sentence, as is a recorder that is not a record; no recorder and nothing flat names no agent", async () => {
+    await refused(flat(), NOT_CLEO_SHAPE)
+    await refused(flat({ sessionId: "ses_lead_outside" }), NOT_CLEO_SHAPE)
+    // a recorder that is not a record
+    await refused(stored({ recorder: "ses_lead / open-goal-lead" }), NOT_CLEO_SHAPE)
+    await refused(stored({ recorder: ["ses_lead", "open-goal-lead"] }), NOT_CLEO_SHAPE)
+    await refused(stored({ recorder: null }), NOT_CLEO_SHAPE)
+    // no recorder at all and nothing flat: nothing says who recorded it
+    const { recorder: _recorder, ...noRecorder } = stored()
+    await refused(noRecorder, NO_AGENT)
+    // a recorder record with no field in it
+    await refused(stored({ recorder: {} }), NO_AGENT)
+  })
+
+  test("a record that names a successor is refused though its state says accepted; no successor, a null or an empty one is proven", async () => {
+    await refused(stored({ supersededBy: "D-next" }), 'it names successor "D-next", so it is superseded though its state says accepted')
+    await refused(stored({ supersededBy: { id: "D-next" } }), 'it names successor {"id":"D-next"}, so it is superseded though its state says accepted')
+    for (const supersededBy of [undefined, null, "", "   "]) expect(await verifyHumanDecision(memoryOnly(stored({ supersededBy })).runCleo, request())).toEqual(proven)
   })
 })
 
@@ -437,10 +506,10 @@ describe("everything else is not proven, with the reason (T278: fail closed)", (
   }
 
   test("AC3: a record whose recorder session is in the goal's lineage", async () => {
-    await refused(memoryOnly(stored({ sessionId: "ses_worker" })), "its recorder session ses_worker is in the goal's lineage")
-    await refused(memoryOnly(stored({ sessionId: " ses_worker " })), "is in the goal's lineage")
+    await refused(memoryOnly(by({ sessionId: "ses_worker", agentId: "open-goal-lead" })), "its recorder session ses_worker is in the goal's lineage")
+    await refused(memoryOnly(by({ sessionId: " ses_worker ", agentId: "open-goal-lead" })), "is in the goal's lineage")
     // what the worker was handed to is the worker's own agent too, when that agent is an accepted one
-    await refused(memoryOnly(stored({ agent: "builder" })), "its recorder agent builder is in the goal's lineage", request({ lineage: ["ses_worker", "builder"], acceptedAgents: ["builder"] }))
+    await refused(memoryOnly(by({ sessionId: "ses_lead", agentId: "builder" })), "its recorder agent builder is in the goal's lineage", request({ lineage: ["ses_worker", "builder"], acceptedAgents: ["builder"] }))
   })
 
   test("an owner-named criterion with only a stored decision", async () => {
@@ -495,8 +564,8 @@ describe("everything else is not proven, with the reason (T278: fail closed)", (
   })
 
   test("a missing recorder", async () => {
-    await refused(memoryOnly(stored({ sessionId: undefined })), "it names no recorder session")
-    await refused(memoryOnly(stored({ sessionId: "  " })), "it names no recorder session")
+    await refused(memoryOnly(by({ agentId: "open-goal-lead" })), "it names no recorder session")
+    await refused(memoryOnly(by({ sessionId: "  ", agentId: "open-goal-lead" })), "it names no recorder session")
   })
 
   test("a malformed envelope", async () => {
