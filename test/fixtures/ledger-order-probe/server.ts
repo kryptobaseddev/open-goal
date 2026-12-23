@@ -2,6 +2,8 @@ import type { Plugin } from "@opencode/plugin"
 import { appendFileSync, existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { GoalApp } from "../../../src/server/app"
+import { opencodeHost } from "../../../src/server/host"
+import { OPENCODE_ADAPTER } from "../../../src/engine/harness"
 import { Store } from "../../../src/engine/store"
 
 // TEST ONLY (T233): read run.json synchronously at the instant a ledger event
@@ -21,7 +23,7 @@ Store.prototype.ledger = function (this: Store, slug, event, options) {
 export default {
   id: "opencode-goal-ledger-order-probe",
   async setup(ctx: Plugin.Context) {
-    const app = new GoalApp(ctx)
+    const app = new GoalApp(OPENCODE_ADAPTER, opencodeHost(ctx))
     await app.start()
     return () => app.stop()
   },

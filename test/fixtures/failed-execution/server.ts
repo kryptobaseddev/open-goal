@@ -2,6 +2,8 @@
 // sequences. No production bypass, owner choice or guard/oracle edit.
 import type { Plugin } from "@opencode/plugin"
 import { GoalApp } from "../../../src/server/app"
+import { opencodeHost } from "../../../src/server/host"
+import { OPENCODE_ADAPTER } from "../../../src/engine/harness"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 
@@ -10,7 +12,7 @@ export default {
   async setup(ctx: Plugin.Context) {
     let ends = 0
     const mode = readFileSync(join(ctx.location.directory, "failure-mode.txt"), "utf8").trim()
-    const app = new GoalApp({ ...ctx, options: { ...ctx.options, maxPromptFailures: 2, cooldownMs: 10 }, event: {
+    const app = new GoalApp(OPENCODE_ADAPTER, opencodeHost({ ...ctx, options: { ...ctx.options, maxPromptFailures: 2, cooldownMs: 10 }, event: {
       async *subscribe(options: any) {
         for await (const event of ctx.event.subscribe(options)) {
           if (event.type === "session.execution.succeeded") {
@@ -26,7 +28,7 @@ export default {
           yield event
         }
       },
-    } } as Plugin.Context)
+    } } as Plugin.Context))
     await app.start()
     return () => app.stop()
   },

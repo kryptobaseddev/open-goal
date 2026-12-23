@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { GoalApp } from "../../src/server/app"
+import { OPENCODE_ADAPTER } from "../../src/engine/harness"
+import { fakeHost } from "./fake-host"
 
 // T236: the snapshot's engine.recovered is what reload waiters (reloadRecovered
 // in test/host/goal.helpers.ts) treat as "the new engine finished its startup
@@ -13,7 +15,7 @@ import { GoalApp } from "../../src/server/app"
 test("engine.recovered flips only after the clean-restart resumes settle, not on the owner reviews alone", async () => {
   const root = mkdtempSync(join(tmpdir(), "ocg-startup-recovered-"))
   try {
-    const app = new GoalApp({ location: { directory: root }, options: {} } as any) as any
+    const app = new GoalApp(OPENCODE_ADAPTER, fakeHost({ location: { directory: root }, options: {} })) as any
     const state = { sessionID: "ses_a", runId: "run_a", slug: "demo", status: "running", lock: "lock_a", turn: 3 }
     app.runs.set(state.sessionID, state)
     app.pendingResumes.push(state)
@@ -41,7 +43,7 @@ test("engine.recovered flips only after the clean-restart resumes settle, not on
 test("a resume whose verify() throws is ledgered as resume-recovery-error with its goal and a sanitized reason", async () => {
   const root = mkdtempSync(join(tmpdir(), "ocg-startup-recovered-"))
   try {
-    const app = new GoalApp({ location: { directory: root }, options: {} } as any) as any
+    const app = new GoalApp(OPENCODE_ADAPTER, fakeHost({ location: { directory: root }, options: {} })) as any
     const state = { sessionID: "ses_v", runId: "run_v", slug: "verify-demo", status: "running", lock: "lock_v", turn: 2, claim: { summary: "done" } }
     app.runs.set(state.sessionID, state)
     app.pendingResumes.push(state)
@@ -69,7 +71,7 @@ test("a resume whose verify() throws is ledgered as resume-recovery-error with i
 test("a stop() during recovery leaves startupRecovered false", async () => {
   const root = mkdtempSync(join(tmpdir(), "ocg-startup-recovered-"))
   try {
-    const app = new GoalApp({ location: { directory: root }, options: {} } as any) as any
+    const app = new GoalApp(OPENCODE_ADAPTER, fakeHost({ location: { directory: root }, options: {} })) as any
     const state = { sessionID: "ses_s", runId: "run_s", slug: "demo", status: "running", lock: "lock_s", turn: 1 }
     app.runs.set(state.sessionID, state)
     app.pendingResumes.push(state)
@@ -94,7 +96,7 @@ test("a stop() during recovery leaves startupRecovered false", async () => {
 test("a disposed engine never reports a recovery it did not run", async () => {
   const root = mkdtempSync(join(tmpdir(), "ocg-startup-recovered-"))
   try {
-    const app = new GoalApp({ location: { directory: root }, options: {} } as any) as any
+    const app = new GoalApp(OPENCODE_ADAPTER, fakeHost({ location: { directory: root }, options: {} })) as any
     app.disposed = true
     await app.deferredRecovery()
     expect(app.startupRecovered).toBe(false)

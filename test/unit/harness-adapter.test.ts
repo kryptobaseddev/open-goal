@@ -14,6 +14,7 @@ import {
   type HarnessAdapter,
 } from "../../src/engine/harness"
 import { GoalApp } from "../../src/server/app"
+import { fakeHost } from "./fake-host"
 
 // T214: an engine in this process witnesses lineage to a file under the real HOME. Never the real one from a test.
 process.env.OCGOAL_LINEAGE ??= join(mkdtempSync(join(tmpdir(), "ocgoal-lineage-")), "lineage.json")
@@ -129,10 +130,10 @@ describe("the HarnessAdapter seam (C1)", () => {
     // and that a tick adapter cannot be smuggled into the in-process engine.
     const root = mkdtempSync(join(tmpdir(), "ocg-adapter-seam-"))
     try {
-      const ctx = { location: { directory: root }, options: {} } as any
-      const app = new GoalApp(ctx)
+      const host = fakeHost({ location: { directory: root }, options: {} })
+      const app = new GoalApp(OPENCODE_ADAPTER, host)
       expect(app.adapter).toBe(OPENCODE_ADAPTER)
-      const tickApp = new GoalApp(ctx, tickAdapter({ CLEO_HOOK_PROVIDER: "claude-code" }))
+      const tickApp = new GoalApp(tickAdapter({ CLEO_HOOK_PROVIDER: "claude-code" }), host)
       await expect(tickApp.start()).rejects.toThrow("cannot admit a goal into the in-process engine")
     } finally {
       rmSync(root, { recursive: true, force: true })
@@ -148,8 +149,7 @@ describe("the HarnessAdapter seam (C1)", () => {
     const WAY_OUT = "Run the goal on OpenCode, where the agent calls the goal tools by name; on every other harness, tool registration stays OpenCode-only until the tool catalogue ships over cleo-goal mcp."
     const root = mkdtempSync(join(tmpdir(), "ocg-adapter-seam-"))
     try {
-      const ctx = { location: { directory: root }, options: {} } as any
-      const app = new GoalApp(ctx, tickAdapter({ CLEO_HOOK_PROVIDER: "claude-code" }))
+      const app = new GoalApp(tickAdapter({ CLEO_HOOK_PROVIDER: "claude-code" }), fakeHost({ location: { directory: root }, options: {} }))
       expect(app.adapter.capabilities.tools).toBe(false)
       await (app as any).registerTools()
       const said = app.store.all("_errors")

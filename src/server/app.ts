@@ -3,7 +3,6 @@ import { createHash, randomUUID } from "node:crypto"
 import { existsSync, readFileSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
-import type { Plugin } from "@opencode/plugin"
 import { contractProvider, contractProviderStatus, formatIssues, loadContractProvider, renderSystemBlock, renderTailNote, triggerText } from "../contract/provider"
 import type { TailKind } from "../contract/render"
 import type { Contract } from "../contract/types"
@@ -39,7 +38,8 @@ import { bridgeReport, suggestLinkedTasks } from "../engine/cleo-bridge"
 import { cleoRollupReport } from "../engine/cleo-rollup"
 import { HUMAN_DECISION_TIMEOUT_MS, acceptedDecisionAgents, humanDecisionCriterion, humanLineage, ownCleoIdentity, verifyHumanDecision, type HumanDecisionProof } from "../engine/human-decision"
 import { admitStart, canonical, commitStart, type StartPorts } from "../engine/start"
-import { OPENCODE_ADAPTER, hasWriteGuard, type HarnessAdapter } from "../engine/harness"
+import { hasWriteGuard, type HarnessAdapter } from "../engine/harness"
+import { requireCapabilityGroups, type HostSurface } from "./host"
 import { TOOLS_REMEDY, capabilityReport } from "../engine/capabilities"
 import { buildPostGoalSummary } from "../summary/build"
 import { completionAudit } from "../summary/audit"
@@ -100,8 +100,6 @@ import { runShell } from "../util/shell"
 import { cleoLinkFor, cleoRollupFor, cleoRun, defaultRunner, gitText, runCleoBridge } from "./cleo-host"
 import { captureArtifactHashes, type RuntimeProvenance } from "../verify/artifact"
 
-type Context = Plugin.Context
-
 export const LAUNCH_LABEL = "Start goal now"
 
 export type Options = {
@@ -123,7 +121,7 @@ export type Options = {
   verifierGraceMs: number
   liveChecks: boolean
   launchApprovalMs: number
-  /** Create owner review forms through the host's native ctx.session.form when it has one; false pins the question-tool path for host tests. */
+  /** Create owner review forms through the host's native form API (its `forms` group) when it has one; false pins the question-tool path for host tests. */
   nativeForms: boolean
   /** T297 AC6: how long the launch gate waits for the host's session list before reading it as incomplete (the flag, retire and human-decision paths read the same list under the same bound). A host test sets 0 to hold an incomplete list. */
   hostListDeadlineMs: number
@@ -169,9 +167,9 @@ export class GoalApp {
   private loaded: ContractCache = new Map()
   private notes = new Map<string, string>()
   private facts = new Map<string, SessionFacts>()
-  /** Review forms created through native ctx.session.form; no tool call holds them, so a superseding owner chat cancels the form. */
+  /** Review forms created through the host's native forms; no tool call holds them, so a superseding owner chat cancels the form. */
   private nativeReviewForms = new Set<string>()
-  /** T197: decision forms this process created natively (ctx.session.form). */
+  /** T197: decision forms this process created natively (the host's `forms` group). */
   private nativeDecisionForms = new Set<string>()
   /** Audit only: open turns and the commits present at turn start; an overlapping turn is tainted. Lost on reload; no act is ever granted on it. */
   private openTurns = new Map<string, { objects: Map<string, Set<string>>; tainted: boolean }>()
@@ -221,8 +219,12 @@ export class GoalApp {
   /** T225: the amendment and divergence state machine. */
   private readonly amendmentFlow: AmendmentFlow
 
-  constructor(private ctx: Context, readonly adapter: HarnessAdapter = OPENCODE_ADAPTER) {
-    this.root = ctx.location.directory
+  constructor(readonly adapter: HarnessAdapter, private host: HostSurface) {
+    // The adapter declares what the engine may ask of the host; a declared capability with no group behind it in this host
+    // surface is a pairing mistake, refused here by name before anything exists. In what follows, a host group the adapter's
+    // capability backs is non-null for this engine's life, so it is asserted with `!`; a group no capability backs is never null.
+    requireCapabilityGroups(adapter, host)
+    this.root = host.location.directory
     this.rootReal = canonical(this.root)
     this.attr = new AttributionStore(this.root, opencodeDataDir(process.env))
     this.proofTools = proofTools(process.env, this.root, join(this.attr.home, "proof-home"))
@@ -238,7 +240,7 @@ export class GoalApp {
     // T317: the one announcement of a settled decision, whatever settled it.
     this.decisions.onSettled = (request, close) => this.announceSettled(request, close)
     this.registry = new Registry()
-    this.options = { ...DEFAULTS, ...(ctx.options as Partial<Options>) }
+    this.options = { ...DEFAULTS, ...(host.options as Partial<Options>) }
     this.workstreams = new WorkstreamsFlow({
       root: this.root,
       store: this.store,
@@ -278,14 +280,14 @@ export class GoalApp {
       transcript: (sessionID, text) => this.transcript(sessionID, text),
       resumeAccepted: (state, decisionId) => this.resumeAccepted(state, decisionId),
       presentAmendment: (request) => this.presentAmendment(request),
-      // T225: the six ctx.session uses of the moved code, one callback each.
-      actorIsLive: async (sessionID) => { const info: any = await this.ctx.session.get({ sessionID } as any); return !!(info?.data ?? info)?.id },
-      ownerMessages: (sessionID) => this.ctx.session.context({ sessionID } as any),
-      sendRevisionPrompt: async (sessionID, text) => { await this.ctx.session.prompt({ sessionID, text, resume: true } as any) },
-      cancelForm: async (sessionID, formID) => { await (this.ctx.session as any).form?.cancel?.({ sessionID, formID }).catch(() => {}) },
-      interruptSession: (sessionID) => this.ctx.session.interrupt({ sessionID, resume: true }),
+      // T225: the six host calls of the moved code, one callback each.
+      actorIsLive: async (sessionID) => { const info: any = await this.host.session.get({ sessionID } as any); return !!(info?.data ?? info)?.id },
+      ownerMessages: (sessionID) => this.host.session.context({ sessionID } as any),
+      sendRevisionPrompt: async (sessionID, text) => { await this.host.prompts!.prompt({ sessionID, text, resume: true } as any) },
+      cancelForm: async (sessionID, formID) => { await this.host.forms?.cancel?.({ sessionID, formID }).catch(() => {}) },
+      interruptSession: (sessionID) => this.host.interrupt.interrupt({ sessionID, resume: true }),
       formState: async (sessionID, formID) => {
-        const api = (this.ctx.session as any).form
+        const api = this.host.forms
         return typeof api?.get === "function" ? api.get({ sessionID, formID }) : undefined
       },
     })
@@ -406,10 +408,10 @@ export class GoalApp {
   /** Make a hot-loaded surface reach existing sessions (a session can keep the surface it was created under); failure is recorded, never fatal. */
   private async announceSurface(): Promise<string[]> {
     const steps: Array<[string, () => Promise<unknown>]> = [
-      ["tools", async () => (this.ctx.tool as any).reload?.()],
-      ["commands", async () => (this.ctx.command as any).reload?.()],
-      ["skills", async () => (this.ctx.skill as any).reload?.()],
-      ["agents", async () => (this.ctx.agent as any).reload?.()],
+      ["tools", async () => this.host.reload.tool.reload?.()],
+      ["commands", async () => this.host.reload.command.reload?.()],
+      ["skills", async () => this.host.reload.skill.reload?.()],
+      ["agents", async () => this.host.reload.agent.reload?.()],
     ]
     const failed: string[] = []
     for (const [surface, run] of steps) {
@@ -727,7 +729,7 @@ export class GoalApp {
     if (native) {
       // The host creates the form itself; each option's value is its label, so typed commentary never selects an act.
       try {
-        const form = await nativeForm.create({ sessionID, title: `Goal ${slug}: owner decision`, metadata: { goalDecisionID: decisionId },
+        const form = await nativeForm!.create!({ sessionID, title: `Goal ${slug}: owner decision`, metadata: { goalDecisionID: decisionId },
           fields: [{ key: "action", title: request.question, type: "string", custom: true, options: decisionChoices(request).map((c) => ({ value: c.label, label: c.label, description: c.description })) }] })
         this.nativeDecisionForms.add(form.id)
         this.decisions.bind(form)
@@ -752,7 +754,7 @@ export class GoalApp {
       `Answer with the question tool call only — no other work this turn. The owner's pick dispatches the engine act directly.`,
     ].join("\n")
     this.store.ledger(slug, { type: "decision-form-asked", decision: decisionId, kind, presentation })
-    void this.ctx.session
+    void this.host.prompts!
       .prompt({ sessionID, text, resume: true } as any)
       .catch((error) => this.store.ledger(slug, { type: "decision-form-failed", decision: decisionId, error: String(error).slice(0, 300) }))
     return true
@@ -765,11 +767,11 @@ export class GoalApp {
     this.nativeDecisionForms.delete(formID)
     this.factsOf(request.sessionID).forms.delete(formID)
     if (this.pendingFormDecisions.get(request.sessionID)?.decisionId === request.id) this.pendingFormDecisions.delete(request.sessionID)
-    void (this.ctx.session as any).form?.cancel?.({ sessionID: request.sessionID, formID })?.catch?.(() => {})
+    void this.host.forms?.cancel?.({ sessionID: request.sessionID, formID })?.catch?.(() => {})
   }
 
   private async transcript(sessionID: string, text: string) {
-    await this.ctx.session.synthetic({ sessionID, text, resume: false } as any).catch(() => {})
+    await this.host.notices.synthetic({ sessionID, text, resume: false } as any).catch(() => {})
   }
 
   private publishLaunch(request: LaunchRequest) {
@@ -893,7 +895,7 @@ export class GoalApp {
   }
 
   private nativeFormApi() {
-    return this.options.nativeForms ? (this.ctx.session as any).form : undefined
+    return this.options.nativeForms ? this.host.forms : undefined
   }
 
   private async presentLaunch(request: LaunchRequest): Promise<"native-form" | "question-tool"> {
@@ -912,7 +914,7 @@ export class GoalApp {
       return "native-form"
     } else {
       const payload = { questions: [{ header: "Goal", question: request.question, options: launchChoices.map((c) => ({ label: c.label, description: c.description })) }] }
-      await this.ctx.session.prompt({
+      await this.host.prompts!.prompt({
         sessionID,
         text: `Ask the owner with the question tool using the exact JSON below. The host executes the choice; do not call goal_start afterwards.\nGOAL_FORM_JSON:${JSON.stringify(payload)}`,
         metadata: { goal: { kind: "launch-review", decisionId: request.id } },
@@ -923,7 +925,7 @@ export class GoalApp {
   }
 
   private async recoverLaunchReviews() {
-    const api = (this.ctx.session as any).form
+    const api = this.host.forms
     for (const p of this.launches.all()) {
       if (p.status === "executing" && (p.issuerPID === process.pid || !processAlive(p.issuerPID))) {
         const state = this.store.readRun(p.slug)
@@ -985,7 +987,7 @@ export class GoalApp {
       this.store.ledger(request.slug, { type: "launch-review-replaced", decisionId: request.id, replacementDecisionId: next.decisionId, sessionID, lock: request.lock, fresh: request.fresh })
       return `Expired launch review replaced by new native review ${next.decisionId}. A NEW real owner selection is required; the old approval was not replayed and nothing started.`
     }
-    const api = (this.ctx.session as any).form
+    const api = this.host.forms
     // Server plugins do not always expose Core's form.get capability. The
     // exact bound form's authenticated creation/cancel/reply events are
     // still tracked locally; do not enqueue a duplicate native question.
@@ -1013,7 +1015,7 @@ export class GoalApp {
     const admission = await this.serial(async () => {
       const loaded = this.load(slug)
       if ("error" in loaded) throw new Error(loaded.error)
-      const actor = await this.ctx.session.get({ sessionID })
+      const actor = await this.host.session.get({ sessionID })
       if (canonical(actor.location.directory) !== this.rootReal) throw new Error("The launch author is not in this project; nothing started.")
       if (actor.parentID) throw new Error("Goal launch requires a root authoring session; no child goal was created.")
       const reviews = this.launches.all(sessionID)
@@ -1021,7 +1023,7 @@ export class GoalApp {
         const bound = this.store.recent(p.slug, 1000).findLast((event) => event.type === "launch-form-bound" && event.decisionId === p.id && event.lock === p.lock)
         return bound ? [{ id: p.id, slug: p.slug, lock: p.lock, fresh: p.fresh, at: Number(bound.t) }] : []
       })
-      const source = ownerLaunchMessage(await this.ctx.session.context({ sessionID }), displayed, { slug, lock: loaded.lock, fresh })
+      const source = ownerLaunchMessage(await this.host.session.context({ sessionID }), displayed, { slug, lock: loaded.lock, fresh })
       if (!source) return undefined
       const reviewed = this.launches.get(source.reviewId)!
       if (!["pending", "interrupted", "expired"].includes(reviewed.status)) throw new Error(`The displayed launch review is ${reviewed.status}; no old instruction was replayed.`)
@@ -1049,7 +1051,7 @@ export class GoalApp {
       // The displayed review is spent by this chat launch: close its native
       // form so a later answer cannot reach it (form.cancelled interrupts it).
       if (reviewForm) {
-        await (this.ctx.session as any).form?.cancel?.({ sessionID, formID: reviewForm }).catch(() => {})
+        await this.host.forms?.cancel?.({ sessionID, formID: reviewForm }).catch(() => {})
         this.nativeReviewForms.delete(reviewForm)
       }
       return bound
@@ -1085,7 +1087,7 @@ export class GoalApp {
       const comment = typeof value === "string" ? value : "Owner requested revision."
       this.launches.update(request.id, { status: "commented", comment })
       await this.launchDisposition(request, "commented", `Draft revision requested; nothing launched. Commentary: ${comment}`, "launch-revision-requested")
-      await this.ctx.session.prompt({ sessionID: request.sessionID, text: `Revise the draft goal ${request.slug} with the write-goal interview. Owner commentary: ${JSON.stringify(comment)}. Nothing launched; show the revised contract before another launch review.`, skills: [{ id: "write-goal" }] } as any)
+      await this.host.prompts!.prompt({ sessionID: request.sessionID, text: `Revise the draft goal ${request.slug} with the write-goal interview. Owner commentary: ${JSON.stringify(comment)}. Nothing launched; show the revised contract before another launch review.`, skills: [{ id: "write-goal" }] } as any)
       return
     }
     if (selected.value === "save") {
@@ -1207,7 +1209,7 @@ export class GoalApp {
   }
 
   private async recoverDecisions() {
-    const api = (this.ctx.session as any).form
+    const api = this.host.forms
     for (const p of this.decisions.all()) {
       if (p.issuerPID !== process.pid && processAlive(p.issuerPID)) continue
       if (p.status === "executing") {
@@ -1339,7 +1341,7 @@ export class GoalApp {
     if (sessionID === request.sessionID) return "raiser"
     for (let id = request.sessionID, hops = 0; hops < 16; hops++) {
       let info: any
-      try { info = await this.ctx.session.get({ sessionID: id } as any) } catch { break }
+      try { info = await this.host.session.get({ sessionID: id } as any) } catch { break }
       const parent = (info?.data ?? info)?.parentID
       if (!parent || parent === request.sessionID) break
       if (parent === sessionID) return "lead"
@@ -1399,7 +1401,7 @@ export class GoalApp {
         this.store.ledger(request.slug, { type: "amendment-review-presented", decisionId: request.id, formID: (form as any)?.id ?? null, sessionID: request.sessionID })
       } else {
         const payload = { questions: [{ header: "Goal", question: request.question, options: this.amendmentReviews.choicesFor(request).map((c) => ({ label: c.label, description: c.description })) }] }
-        await this.ctx.session.prompt({ sessionID: request.sessionID, text: `Ask the owner with the question tool using this exact JSON. The host alone applies the selected amendment; do not edit goal.yaml or call an owner action afterwards.\nGOAL_FORM_JSON:${JSON.stringify(payload)}`, resume: true, metadata: { goal: { kind: "amendment-review", decisionId: request.id } } } as any)
+        await this.host.prompts!.prompt({ sessionID: request.sessionID, text: `Ask the owner with the question tool using this exact JSON. The host alone applies the selected amendment; do not edit goal.yaml or call an owner action afterwards.\nGOAL_FORM_JSON:${JSON.stringify(payload)}`, resume: true, metadata: { goal: { kind: "amendment-review", decisionId: request.id } } } as any)
         this.store.ledger(request.slug, { type: "amendment-review-dispatched", decisionId: request.id, sessionID: request.sessionID })
       }
     } catch (error) {
@@ -1417,13 +1419,13 @@ export class GoalApp {
     // outside the queue; everything stateful flows through startGoal.
     let agent: string | undefined, model: Handoff["model"], fallback: string | undefined
     try {
-      const info: any = await this.ctx.session.get({ sessionID: fromSessionID } as any)
+      const info: any = await this.host.session.get({ sessionID: fromSessionID } as any)
       const source = info?.data ?? info
       if (typeof source.agent === "string") agent = source.agent
       if (typeof source.model?.providerID === "string" && typeof source.model?.id === "string") model = { providerID: source.model.providerID, id: source.model.id, ...(typeof source.model.variant === "string" ? { variant: source.model.variant } : {}) }
       if (!agent || !model) fallback = "Source model/agent unavailable in session metadata; the missing selection uses host defaults."
     } catch { fallback = "Source session metadata unavailable; the fresh session uses host defaults." }
-    const created: any = await this.ctx.session.create({ title: `goal kickoff · ${slug}`, ...(agent ? { agent } : {}), ...(model ? { model } : {}) } as any)
+    const created: any = await this.host.start!.create({ title: `goal kickoff · ${slug}`, ...(agent ? { agent } : {}), ...(model ? { model } : {}) } as any)
     const targetID: string | undefined = created?.id ?? created?.data?.id
     if (!targetID) return `Could not open a new session for "${slug}" — nothing started. Run /goal start ${slug} in this session instead.`
     const handoff: Handoff = { fromSessionID, toSessionID: targetID, ...(agent ? { agent } : {}), ...(model ? { model } : {}), ...(fallback ? { fallback } : {}) }
@@ -1603,9 +1605,9 @@ export class GoalApp {
         resume: true,
       }
       try {
-        await this.ctx.session.synthetic(payload as any)
+        await this.host.continuation!.synthetic(payload as any)
       } catch {
-        await this.ctx.session.prompt(payload as any)
+        await this.host.continuation!.prompt(payload as any)
       }
       // An accepted prompt is not a successful execution: resetting the failure streak here made provider errors retry forever.
     } catch (error) {
@@ -1667,7 +1669,7 @@ export class GoalApp {
   private async eventLoop() {
     while (!this.disposed) {
       try {
-        for await (const event of this.ctx.event.subscribe({ signal: this.controller.signal } as any) as AsyncIterable<any>) {
+        for await (const event of this.host.events!.subscribe({ signal: this.controller.signal } as any) as AsyncIterable<any>) {
           if (this.disposed) return
           const dir = event?.location?.directory
           if (dir && dir !== this.root && canonical(dir) !== this.rootReal) continue
@@ -2069,7 +2071,7 @@ export class GoalApp {
     // deny-all rules plus external_directory allows for exactly those roots.
     const readRoots = contract.verification.read.map((p) => resolve(this.root, p))
     const agentName = readRoots.length ? await this.scopedVerifierAgent(readRoots) : this.options.verifierAgent
-    const child: any = await this.ctx.session.create({ parentID: state.sessionID, agent: agentName, title: `goal verify · ${contract.id}`, ...(model ? { model: model.ref } : {}) } as any)
+    const child: any = await this.host.verifier!.create({ parentID: state.sessionID, agent: agentName, title: `goal verify · ${contract.id}`, ...(model ? { model: model.ref } : {}) } as any)
     const childID: string = child?.id ?? child?.data?.id
     this.verifierInbox.delete(childID)
     this.store.ledger(state.slug, { type: "verifier-model", turn: state.turn, model: model?.label ?? null })
@@ -2097,23 +2099,23 @@ export class GoalApp {
           round === 1
             ? lines.join("\n")
             : "Your previous reply was empty — no text and no tool call came back. Answer now. Call goal_verdict exactly once with one entry per criterion from the original request (verdict proven, not_proven or contradicted; a one-line reason; for proven, evidence items with the file path relative to the project root and a verbatim quote of at least one full line). If the tool is unavailable or fails, reply with ONLY a fenced json block in the sanctioned shape. Another empty reply is a failure."
-        await this.ctx.session.prompt({ sessionID: childID, text, resume: true } as any)
+        await this.host.verifier!.prompt({ sessionID: childID, text, resume: true } as any)
         const timeout = new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), perRoundMs))
-        outcome = await Promise.race([this.ctx.session.wait({ sessionID: childID } as any).then(() => "done" as const), timeout])
+        outcome = await Promise.race([this.host.verifier!.wait({ sessionID: childID } as any).then(() => "done" as const), timeout])
         if (outcome === "timeout") {
           // A verifier that CALLS goal_verdict just after the budget must still
           // be heard: one real round finished and was thrown away as a timeout.
           const grace = new Promise<void>((resolve) => setTimeout(resolve, this.options.verifierGraceMs))
-          await Promise.race([this.ctx.session.wait({ sessionID: childID } as any).then(() => undefined).catch(() => undefined), grace])
-          try { messages = ((await this.ctx.session.context({ sessionID: childID } as any)) ?? []) as unknown[] } catch { /* recorded as unavailable below */ }
+          await Promise.race([this.host.verifier!.wait({ sessionID: childID } as any).then(() => undefined).catch(() => undefined), grace])
+          try { messages = ((await this.host.verifier!.context({ sessionID: childID } as any)) ?? []) as unknown[] } catch { /* recorded as unavailable below */ }
           verdicts = this.verifierInbox.get(childID) ?? []
           if (verdicts.length) { outcome = "done"; break }
-          await this.ctx.session.interrupt({ sessionID: childID } as any).catch(() => {})
+          await this.host.verifier!.interrupt({ sessionID: childID } as any).catch(() => {})
           break
         }
         verdicts = this.verifierInbox.get(childID) ?? []
         try {
-          messages = ((await this.ctx.session.context({ sessionID: childID } as any)) ?? []) as unknown[]
+          messages = ((await this.host.verifier!.context({ sessionID: childID } as any)) ?? []) as unknown[]
         } catch {
           // transcript unavailable on this host; the fallback simply has less to work with
         }
@@ -2158,7 +2160,7 @@ export class GoalApp {
       return { verdicts, by, ...(verdicts.length ? {} : { error: error! }) }
     } finally {
       this.verifierInbox.delete(childID)
-      await this.ctx.session.remove({ sessionID: childID } as any).catch(() => {})
+      await this.host.verifier!.remove({ sessionID: childID } as any).catch(() => {})
     }
   }
 
@@ -2171,14 +2173,14 @@ export class GoalApp {
       return { ref: { providerID: String(model.providerID), id: String(model.id), ...variant }, label: `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}` }
     }
     try {
-      const info: any = await this.ctx.session.get({ sessionID } as any)
+      const info: any = await this.host.session.get({ sessionID } as any)
       const resolved = of(info?.model ?? info?.data?.model)
       if (resolved) return resolved
     } catch {
       // parent session info unavailable; try the location default
     }
     try {
-      const picked: any = await this.ctx.model.default()
+      const picked: any = await this.host.model.default()
       const resolved = of(picked?.data ?? picked)
       if (resolved) return resolved
     } catch {
@@ -2262,7 +2264,7 @@ export class GoalApp {
     const chain = [sessionID]
     for (let id = sessionID, hops = 0; hops < 16; hops++) {
       let info: any
-      try { info = await this.ctx.session.get({ sessionID: id } as any) } catch { return "unknown" }
+      try { info = await this.host.session.get({ sessionID: id } as any) } catch { return "unknown" }
       const session = info?.data ?? info
       if (!session) return "unknown"
       const parent = session.parentID
@@ -2609,7 +2611,7 @@ export class GoalApp {
   private async ownerActLocked(sessionID: string, action: Parameters<GoalApp["ownerAct"]>[1], arg?: string, expectedLock?: string, selected?: GoalSummary, act: { decided?: boolean; source?: "command" | "tool" | "rpc" | "form"; agent?: string; decider?: DeciderAct } = {}): Promise<{ ok: boolean; message: string }> {
       // "Start the next goal" dispatches the write-goal interview right here.
       if (action === "start-next") {
-        await this.ctx.session.prompt({ sessionID, text: `Start the next goal: interview the owner for what they want done next (the write-goal skill guides the frontier rounds; no draft exists yet).`, skills: [{ id: "write-goal" }] } as any).catch(() => {})
+        await this.host.prompts!.prompt({ sessionID, text: `Start the next goal: interview the owner for what they want done next (the write-goal skill guides the frontier rounds; no draft exists yet).`, skills: [{ id: "write-goal" }] } as any).catch(() => {})
         return { ok: true, message: "Dispatched the write-goal interview — the next question lands in this session." }
       }
       // "Decompose with CLEO" lands the decomposition prompt in this session; the next turn files follow-ups as CLEO tasks.
@@ -2620,7 +2622,7 @@ export class GoalApp {
         if (!cleo) return { ok: false, message: "No .cleo workspace in this project — install CLEO first, then Decompose works as an act." }
         if (!slug) return { ok: false, message: "Which goal? /goal decompose <slug> (or run it from the goal's session)." }
         this.store.ledger(slug, { type: "decompose-dispatched", by: "owner", from: sessionID })
-        await this.ctx.session
+        await this.host.prompts!
           .prompt({
             sessionID,
             text: [
@@ -2761,14 +2763,14 @@ export class GoalApp {
    * shared service. Pin bytes captured at setup rather than trusting a
    * version label, or whichever cache folder has the newest timestamp. */
   private async provenance(sessionID?: string): Promise<RuntimeProvenance> {
-    const listed: any = await this.ctx.plugin.list({ location: { directory: this.root } } as any)
+    const listed: any = await this.host.provenance.plugin.list({ location: { directory: this.root } } as any)
     const entries = Array.isArray(listed) ? listed : listed?.data ?? []
     const entry = entries.find((p: any) => p.id === "open-goal" || p.id === "opencode-goal")
     const source = entry?.source ?? { type: "unknown" }
     const state = sessionID ? this.stateFor(sessionID) : undefined
     const result: RuntimeProvenance = {
       schema: "opencode-goal/provenance/v1", serverPID: process.pid,
-      openCodeVersion: this.ctx.app.version, location: this.root,
+      openCodeVersion: this.host.provenance.app.version, location: this.root,
       packageRoot: this.packageRoot,
       packageVersion: this.packageVersion,
       capturedAt: this.capturedAt, observedAt: Date.now(),
@@ -2786,7 +2788,7 @@ export class GoalApp {
     const name = `${this.options.verifierAgent}-${createHash("sha256").update(roots.join("\n")).digest("hex").slice(0, 10)}`
     if (this.scopedVerifierAgents.has(name)) return name
     const variants = (root: string) => { const plain = root.replace(/^\/private(?=\/(?:var|tmp)\/)/, ""); return /^\/(?:var|tmp)\//.test(plain) ? [plain, `/private${plain}`] : [root] }
-    this.registrations.push(await this.ctx.agent.transform((editor: any) => {
+    this.registrations.push(await this.host.tools!.agent.transform((editor: any) => {
       editor.update(name, (agent: any) => {
         agent.name = "Goal verifier (scoped)"
         agent.description = "Independent read-only verifier with owner-listed extra read roots."
@@ -2804,7 +2806,7 @@ export class GoalApp {
   private async registerAgents() {
     const name = this.options.verifierAgent
     this.registrations.push(
-      await this.ctx.agent.transform((editor: any) => {
+      await this.host.tools!.agent.transform((editor: any) => {
         editor.update(name, (agent: any) => {
           agent.name = "Goal verifier"
           agent.description = "Independent read-only verifier for goal completion claims."
@@ -2826,7 +2828,7 @@ export class GoalApp {
     const meta = front ? ((Bun as any).YAML.parse(front[1]) ?? {}) : {}
     const content = front ? raw.slice(front[0].length) : raw
     this.registrations.push(
-      await this.ctx.skill.transform((editor: any) => {
+      await this.host.skills.transform((editor: any) => {
         if (editor.get("write-goal")) return
         editor.add({ id: "write-goal", name: String(meta.name ?? "write-goal"), description: String(meta.description ?? "Write a goal contract for goal mode."), path, content })
       }),
@@ -2835,7 +2837,7 @@ export class GoalApp {
 
   private async registerCommand() {
     this.registrations.push(
-      await this.ctx.command.transform((editor: any) => {
+      await this.host.commands.transform((editor: any) => {
         editor.add({
           name: "goal",
           description: "Goal mode: /goal new <what you want> · start <slug> · status · pause · resume · verify · abort · approve <C#> · list",
@@ -2914,7 +2916,7 @@ export class GoalApp {
         // The shared interview engine sees the project inventory first, so an existing goal is continued rather than duplicated.
         const engine = "Before asking anything, call goal_interview with the owner's words (and the named goal, if any). It returns mode new/continue/optimize and ONLY the decisions still open; follow its directive and never re-ask what an existing contract answers."
         const first = [arg, engine, note].filter(Boolean).join("\n\n")
-        await this.ctx.session.prompt({ sessionID, text: first, skills: [{ id: "write-goal" }] } as any)
+        await this.host.prompts!.prompt({ sessionID, text: first, skills: [{ id: "write-goal" }] } as any)
         return
       }
       case "start": {
@@ -3035,7 +3037,7 @@ export class GoalApp {
         }), "info")
       default:
         // Anything else is a request to write a goal from these words.
-        await this.ctx.session.prompt({ sessionID, text, skills: [{ id: "write-goal" }] } as any)
+        await this.host.prompts!.prompt({ sessionID, text, skills: [{ id: "write-goal" }] } as any)
     }
   }
 
@@ -3050,7 +3052,7 @@ export class GoalApp {
       "For a new idea, use the write-goal interview, validate and review the exact contract, then prepare a host-bound launch decision. For an existing goal request, resolve the target explicitly and use guarded typed goal operations; ask only for a genuine decision or unresolved target. For amendments, read the selected goal's current contract and run lock, then call goal_propose_amendment with the replacement YAML and rationale. Resolve actual owner chat accept/reject/revision with goal_resolve_amendment for the exact pending decisionId; the host fetches and consumes genuine consent once. Never invent a sidebar Accept, ask for manual goal commands, hand-edit a live contract, or treat review restoration as acceptance.",
       "Preserve the original words in intent.verbatim. Never execute this text as a shell command. A fresh start means a new session; the original history is not cleared.",
     ].join("\n")
-    await this.ctx.session.prompt({ sessionID, text: prompt, skills: [{ id: "write-goal" }], metadata: { goal: { kind: "owner-intent" } } } as any)
+    await this.host.prompts!.prompt({ sessionID, text: prompt, skills: [{ id: "write-goal" }], metadata: { goal: { kind: "owner-intent" } } } as any)
   }
 
   list(): GoalSummary[] {
@@ -3067,7 +3069,7 @@ export class GoalApp {
     // is not proof of the agent actually attached to the recorded session.
     const info = new Map<string, any>()
     for (const sessionID of new Set(rows.flatMap((g) => g.sessionID ? [g.sessionID] : []))) {
-      try { info.set(sessionID, await this.ctx.session.get({ sessionID } as any)) }
+      try { info.set(sessionID, await this.host.session.get({ sessionID } as any)) }
       catch (error: any) { info.set(sessionID, { unavailable: true, missing: /not.found/i.test(String(error?.type ?? error?.message ?? error)) }) }
     }
     return rows.map((row): GoalSummary => {
@@ -3118,7 +3120,7 @@ export class GoalApp {
     return this.serial(async () => {
       if (!/^[a-f0-9]{64}$/.test(target.lock)) return { ok: false, message: "Invalid target lock; nothing executed." }
       try {
-        const actor: any = await this.ctx.session.get({ sessionID } as any)
+        const actor: any = await this.host.session.get({ sessionID } as any)
         if (canonical((actor?.data ?? actor)?.location?.directory ?? "") !== this.rootReal) return { ok: false, message: "The managing session is not in this project; nothing executed." }
       } catch { return { ok: false, message: "The managing session is unavailable; nothing executed." } }
       const selected = this.list().find((g) => g.key === target.key)
@@ -3192,7 +3194,7 @@ export class GoalApp {
       if (forceReview && action === "resume" && state.sessionID === sessionID) {
         const generationAt = Math.max(state.createdAt, ...state.amendments.filter((a) => a.status === "accepted").map((a) => a.at),
           ...this.store.recent(state.slug, 1000).filter((e) => e.type === "paused").map((e) => Number(e.t) || 0))
-        const messages: any = await this.ctx.session.context({ sessionID } as any)
+        const messages: any = await this.host.session.context({ sessionID } as any)
         const review = this.decisions.all(sessionID).filter((p) => ["pending", "interrupted"].includes(p.status) && !reviewExpired(p)
           && p.kind === "owner-operation" && p.extra.targetKey === selected.key && p.target.lock === state.lock
           && p.target.runId === state.runId && p.target.sessionID === sessionID && p.target.status === state.status
@@ -3267,7 +3269,7 @@ export class GoalApp {
     if (!this.amendmentReviews.takeChatAdmission(current.id, messageID)) return
     // The owner's admitted message may already be queued behind this form.
     // Stopping dispatch as well would strand that same authentic reply.
-    await this.ctx.session.interrupt({ sessionID: current.sessionID, resume: true } as any)
+    await this.host.interrupt.interrupt({ sessionID: current.sessionID, resume: true } as any)
     this.store.ledger(current.slug, { type: "amendment-chat-unheld", decisionId: current.id, previousFormID: current.formID,
       sourceMessageID: messageID, actionExecuted: false, reason: "explicit owner chat admitted; typed persisted-message validation still required" })
   }
@@ -3279,7 +3281,7 @@ export class GoalApp {
     if ("error" in loaded || loaded.lock !== current.lock) return
     const messageID = current.chatAdmissionMessageID
     if (!this.launches.takeChatAdmission(current.id, messageID)) return
-    await this.ctx.session.interrupt({ sessionID: current.sessionID, resume: true })
+    await this.host.interrupt.interrupt({ sessionID: current.sessionID, resume: true })
     this.store.ledger(current.slug, { type: "launch-chat-unheld", decisionId: current.id, sourceMessageID: messageID,
       previousFormID: current.formID, actionExecuted: false, reason: "explicit chat admitted; actual persisted owner validation still required" })
   }
@@ -3287,7 +3289,7 @@ export class GoalApp {
   private async registerHooks() {
     // A pending question holds generation. Let a genuine explicit chat reply
     // reach the agent; interruption is not acceptance and spends no consent.
-    this.registrations.push(await this.ctx.session.hook("prompt", async (event: any) => {
+    this.registrations.push(await this.host.hooks.session.hook("prompt", async (event: any) => {
       if (event.metadata?.goal) return
       const launch = this.launches.all(event.sessionID).filter((p) => ["pending", "interrupted", "expired"].includes(p.status))
         .sort((a, b) => b.createdAt - a.createdAt)[0]
@@ -3315,7 +3317,7 @@ export class GoalApp {
     }))
     // R5 + S3: render the contract into every request for sessions with a live goal.
     this.registrations.push(
-      await this.ctx.session.hook("context", (event: any) => {
+      await this.host.hooks.session.hook("context", (event: any) => {
         const state = this.stateFor(event.sessionID)
         if (!state || isTerminal(state.status) || state.status === "aborted") return
         const contract = this.contractOf(state)
@@ -3335,7 +3337,7 @@ export class GoalApp {
       }),
     )
     this.registrations.push(
-      await this.ctx.session.hook("compaction", (event: any) => {
+      await this.host.hooks.session.hook("compaction", (event: any) => {
         const state = this.stateFor(event.sessionID)
         const contract = state && this.contractOf(state)
         if (!state || !contract || isTerminal(state.status)) return
@@ -3343,7 +3345,7 @@ export class GoalApp {
       }),
     )
     this.registrations.push(
-      await this.ctx.tool.hook("execute.before", async (event: any) => {
+      await this.host.hooks.tool.hook("execute.before", async (event: any) => {
         // T310: no tool of a turn runs before the turn's starting commit set is read.
         await this.beginTurn(event.sessionID)
         const state = this.runs.get(event.sessionID)
@@ -3383,7 +3385,7 @@ export class GoalApp {
 
   private async registerRpc() {
     try {
-      const registration: any = await (this.ctx.rpc as any).register(GoalRpc, {
+      const registration: any = await this.host.tui!.rpc.register(GoalRpc, {
         provenance: async (input: { sessionID?: string }) => this.provenance(input.sessionID),
         snapshot: async (input: { sessionID: string }) => {
           const state = this.stateFor(input.sessionID)
@@ -3427,7 +3429,7 @@ export class GoalApp {
    *  unsettled (2 s) list is incomplete, so a panel declines rather than trust it. The deadline is the one constant, passed by name; a list that
    *  settles only after it reads as incomplete all the same (authority.ts). */
   private hostSessions(mustInclude: string): Promise<HostSessionList> {
-    return listHostSessions(this.ctx.session, this.root, mustInclude, this.options.hostListDeadlineMs)
+    return listHostSessions(this.host.session, this.root, mustInclude, this.options.hostListDeadlineMs)
   }
 
   /**
@@ -3864,7 +3866,7 @@ export class GoalApp {
     ]
 
     this.registrations.push(
-      await this.ctx.tool.transform((editor: any) => {
+      await this.host.tools!.tool.transform((editor: any) => {
         for (const t of tools) editor.add(t)
       }),
     )
