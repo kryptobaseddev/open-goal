@@ -346,7 +346,10 @@ export class AmendmentFlow {
     this.host.amendmentReviews.reserve(p.id)
     const result = amendedState(state, current, prior.contract, prior.lock, `owner reverted agent-policy change ${last.id}`, now)
     const approved = this.host.amendmentReviews.writeAhead(p.id, { state: result, acceptedAt: now })
-    const applied = this.host.store.commitAmendment(approved)
+    // T311: the same supersede hooks as commitGeneration.
+    const cancelled: AmendmentRequest[] = []
+    const applied = this.host.store.commitAmendment(approved, this.supersedeHooks(approved, cancelled))
+    this.releaseSuperseded(approved, cancelled)
     const from = state.lock
     Object.assign(state, applied)
     this.host.loaded.set(state.slug, { contract: prior.contract, lock: prior.lock, text: priorText })

@@ -560,6 +560,54 @@ describe("revertPolicyChange", () => {
     const diskLock = f.store.readContract("demo")!.lock
     expect(f.flow.revertPolicyChange(state)).toEqual({ ok: false, message: divergenceRefusal(state, { diskLock }) })
   })
+
+  /** An agent-policy generation, then an unanswered proposal against it (the lock the revert replaces). */
+  const appliedWithProposal = (f: ReturnType<typeof fixture>) => {
+    const state = f.goal()
+    const next = parseContract(TIMEOUT, { slug: "demo" })
+    f.flow.applyByPolicy("ses_a", state, f.parsed.contract!, next.contract!, next.lock, TIMEOUT, "longer timeout", ["timeout"], false)
+    const retitled = TIMEOUT.replace("title: demo goal", "title: renamed goal"), renamed = parseContract(retitled, { slug: "demo" })
+    const other = f.reviews.create({
+      sessionID: "ses_c", targetSessionID: state.sessionID, slug: "demo", runId: state.runId, lock: next.lock, nextLock: renamed.lock, nextText: retitled,
+      rationale: "rename", diff: amendmentDiff(next.contract!, renamed.contract!), title: renamed.contract!.title,
+      createdAt: 3000, expiresAt: 0, expiryPolicy: "target", issuerPID: process.pid, question: "Amend?",
+    }, { keepOthers: true })
+    return { state, next, other }
+  }
+
+  test("T311: a revert cancels an unanswered proposal on the reverted lock before run.json shows the prior lock", () => {
+    const f = fixture()
+    const { state, next, other } = appliedWithProposal(f)
+    const seen: string[] = []
+    const writeRun = f.store.writeRun.bind(f.store)
+    f.store.writeRun = ((run: RunState, options?: any) => {
+      if (run.lock === f.parsed.lock) seen.push(new AmendmentStore(join(f.root, ".owner-amendments.json")).get(other.id)!.status)
+      return writeRun(run, options)
+    }) as typeof f.store.writeRun
+    expect(f.flow.revertPolicyChange(state).ok).toBe(true)
+    const revert = f.reviews.all().find((p) => p.appliedBy === "owner-revert")!
+    expect(seen.length).toBeGreaterThan(0)
+    expect(seen.every((status) => status === "cancelled")).toBe(true)
+    expect(f.reviews.get(other.id)).toMatchObject({ status: "cancelled", cancelledFor: { lock: f.parsed.lock, by: revert.id, status: "pending" },
+      result: `Generation accepted by ${revert.id}; this unanswered proposal was superseded, not replayed.` })
+    expect(f.ledger().find((e) => e.type === "amendment-review-superseded")).toMatchObject({ decisionId: other.id, acceptedDecisionId: revert.id, lock: next.lock, nextLock: f.parsed.lock })
+  })
+
+  test("T311: a revert whose run.json write is refused by a newer revision restores the proposal", () => {
+    const f = fixture()
+    const { state, next, other } = appliedWithProposal(f)
+    const writeRun = f.store.writeRun.bind(f.store)
+    f.store.writeRun = ((run: RunState, options?: any) => {
+      if (run.lock === f.parsed.lock) { const disk = f.store.readRun("demo")!; writeRun({ ...disk, revision: (disk.revision ?? 0) + 5 }) }
+      return writeRun(run, options)
+    }) as typeof f.store.writeRun
+    expect(() => f.flow.revertPolicyChange(state)).toThrow(/newer generation/)
+    const revert = f.reviews.all().find((p) => p.appliedBy === "owner-revert")!
+    expect(f.store.readRun("demo")?.lock).toBe(next.lock)
+    expect(f.reviews.get(other.id)).toMatchObject({ status: "pending" })
+    expect(f.reviews.get(other.id)?.cancelledFor).toBeUndefined()
+    expect(f.ledger().find((e) => e.type === "amendment-review-restored")).toMatchObject({ decisionId: other.id, acceptedDecisionId: revert.id, status: "pending" })
+  })
 })
 
 // T279: a run locked by the bundled copy while a core whose lockOf differs

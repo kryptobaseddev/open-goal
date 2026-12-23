@@ -84,7 +84,7 @@ function alive(pid: number): boolean {
 
 /** Create `path` exclusively (O_EXCL), naming this process as its owner with `token`. Resolves what
  *  was written; throws EEXIST when it exists. */
-function claim(path: string, token: string): string {
+export function claim(path: string, token: string): string {
   const raw = JSON.stringify({ pid: process.pid, startedAt: Date.now(), token })
   const fd = openSync(path, "wx", 0o600)
   try {
@@ -99,7 +99,7 @@ function claim(path: string, token: string): string {
  *  moved to a name of this caller's own (one rename, so one caller wins), read there, and put back
  *  with link() when it is not that lock (EEXIST: another holds the name now, and the lock moved is
  *  lost to its owner, which sees so by its own token). True when it removed that lock. */
-function removeIfSame(path: string, raw: string, mine: string): boolean {
+export function removeIfSame(path: string, raw: string, mine: string): boolean {
   const aside = `${path}.stale-${mine}`
   try {
     renameSync(path, aside)
@@ -150,11 +150,13 @@ export function processStart(pid: number): number | undefined {
  *  reused), or it names none and is older than LINEAGE_LOCK_STALE_MS. A live owner's never is. When
  *  a start time cannot be read, liveness alone decides. */
 function left(raw: string, path: string): boolean {
-  const owner = ownerOf(raw)
+  // T311: a lock written before owners were named holds a bare pid: liveness alone decides.
+  const legacy = /^\d+$/.test(raw) ? { pid: Number(raw) } : undefined
+  const owner = ownerOf(raw) ?? legacy
   // This process never holds a lock between calls, so its own pid names one left behind.
   if (owner) {
     if (owner.pid === process.pid || !alive(owner.pid)) return true
-    return typeof owner.startedAt === "number" && startedAfter(owner.pid, owner.startedAt)
+    return "startedAt" in owner && typeof owner.startedAt === "number" && startedAfter(owner.pid, owner.startedAt)
   }
   try {
     return Date.now() - statSync(path).mtimeMs > LINEAGE_LOCK_STALE_MS

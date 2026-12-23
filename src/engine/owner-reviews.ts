@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
-import { processStart, startedAfter } from "./lineage-store"
+import { breakStale, claim, processStart, removeIfSame, startedAfter } from "./lineage-store"
 
 export type ReviewRequest = {
   id: string
@@ -86,25 +86,24 @@ export class OwnerReviewStore<T extends ReviewRequest> {
   protected mutate<R>(fn: (data: ReviewData<T>) => R): R {
     mkdirSync(dirname(this.file), { recursive: true })
     const lock = `${this.file}.lock`
-    // Do not steal an active lock. An abandoned lock can be recovered only
-    // after its recorded process has exited, never merely because it is old.
+    // Do not steal an active lock. T311: the lock names its owner (pid, start
+    // time, token), as the lineage lock does (T263); it is broken only when that
+    // owner is gone or its pid was reused, by one breaker at a time (breakStale),
+    // and released only while it is still this writer's (removeIfSame).
     // T309: a live holder is waited for, with backoff, for up to LOCK_WAIT_MS.
+    const token = randomUUID()
     const started = Date.now()
-    let fd: number | undefined
-    for (let delay = 5; fd === undefined; delay = Math.min(delay * 2, 200)) {
+    let raw: string | undefined
+    for (let delay = 5; raw === undefined; delay = Math.min(delay * 2, 200)) {
       try {
-        if (existsSync(lock)) {
-          const pid = Number(readFileSync(lock, "utf8"))
-          if (Number.isInteger(pid) && pid > 0 && !processAlive(pid)) unlinkSync(lock)
-        }
-        fd = openSync(lock, "wx", 0o600)
+        raw = claim(lock, token)
       } catch (error: any) {
-        if (!["EEXIST", "ENOENT"].includes(error?.code) || Date.now() - started >= LOCK_WAIT_MS) throw error
-        pause(delay)
+        if (error?.code !== "EEXIST" || Date.now() - started >= LOCK_WAIT_MS) throw error
+        breakStale(lock)
+        if (existsSync(lock)) pause(delay)
       }
     }
     try {
-      writeFileSync(fd, String(process.pid))
       const data = this.read()
       const result = fn(data)
       const tmp = `${this.file}.${randomUUID()}.tmp`
@@ -112,7 +111,7 @@ export class OwnerReviewStore<T extends ReviewRequest> {
       try { writeFileSync(output, `${JSON.stringify(data, null, 2)}\n`); fsyncSync(output) } finally { closeSync(output) }
       renameSync(tmp, this.file)
       return result
-    } finally { closeSync(fd); unlinkSync(lock) }
+    } finally { removeIfSame(lock, raw, token) }
   }
   all(sessionID?: string): T[] {
     return Object.values(this.read().requests).filter((p) => !sessionID || p.sessionID === sessionID)
