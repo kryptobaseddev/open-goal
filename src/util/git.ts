@@ -124,6 +124,8 @@ export async function treeState(cwd: string, env?: GitEnv): Promise<string> {
  *  promise of it (T330: the listing starts before the caller's probe ends; undefined then asks git as if no top was passed). */
 export async function worktreeSignature(cwd: string, concurrency = 8, top?: string | Promise<string | undefined>, env?: GitEnv): Promise<string> {
   const listing = gitAsync(cwd, ["worktree", "list", "--porcelain"], env)
+  // A listing that overflows while `top` is awaited is still raised below, by the await of `listing`, never as an unhandled rejection.
+  listing.catch(() => {})
   const known = await top
   const [root, list] = await Promise.all([known === undefined ? gitAsync(cwd, ["rev-parse", "--show-toplevel"], env) : undefined, listing])
   const self = known ?? (root!.ok ? root!.out.trim() : cwd)
@@ -160,9 +162,14 @@ export async function measuredFingerprint(cwd: string, env?: GitEnv): Promise<st
     const head = lines.length >= 3 ? `${lines.pop()}\n` : undefined
     return { head, top: head === undefined ? undefined : lines.slice(1).join("\n").trim() }
   })
+  // Handlers are attached at creation, so an overflow that lands before the probe answers is raised by the await below (or dropped
+  // outside a work tree, as before), never as an unhandled rejection. Outside a work tree or in a bare repository this spawns four
+  // git processes where it spawned one; they run together, so the call takes no longer.
   const tree = treeState(cwd, env)
+  tree.catch(() => {})
   // Outside a work tree the listing is given cwd as its root, so it asks git nothing more; both are settled before the call returns.
   const worktrees = worktreeSignature(cwd, 8, probe.then((p) => (p ? p.top : cwd)), env)
+  worktrees.catch(() => {})
   const repo = await probe
   if (!repo) {
     await Promise.allSettled([tree, worktrees])
