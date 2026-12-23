@@ -150,8 +150,8 @@ export function shellWords(command: string): string[] | undefined {
     }
     if (c === "\\") { cur += command[i + 1] ?? ""; i += 2; continue }
     if (/\s/.test(c)) { if (c === "\n") { push(); out.push(";") } else push(); i++; continue }
-    // Every redirection form (round 8): &>>, &>, N>>, N>|, N<>, N>&, N<&, N>, <<<, <<, <.
-    const op = /^(?:&&|\|\||;;|&>>|&>|[0-9]*>>|[0-9]*>\||[0-9]*<>|[0-9]*>&|[0-9]*<&|[0-9]*>|<<<|<<|<|\||;|&|\(|\))/.exec(command.slice(i))
+    // A process substitution, <( or >(, is one token (T294). Every redirection form (round 8): &>>, &>, N>>, N>|, N<>, N>&, N<&, N>, <<<, <<, <.
+    const op = /^(?:[<>]\(|&&|\|\||;;|&>>|&>|[0-9]*>>|[0-9]*>\||[0-9]*<>|[0-9]*>&|[0-9]*<&|[0-9]*>|<<<|<<|<|\||;|&|\(|\))/.exec(command.slice(i))
     if (op && (op[0].length > 1 || !/[0-9]/.test(c) || !cur)) {
       if (/^[0-9]+$/.test(cur) && /^[<>]/.test(op[0])) cur = ""
       push(); out.push(op[0].replace(/^[0-9]+/, "")); i += op[0].length; continue
@@ -287,7 +287,7 @@ export function globGroups(command: string): string[] {
   return out
 }
 
-const SEPARATORS = new Set([";", "&&", "||", "|", "&", "(", ")", ";;"])
+const SEPARATORS = new Set([";", "&&", "||", "|", "&", "(", ")", ";;", "<(", ">("])
 /** Commands that never write: their path arguments may name the host store (to read it). Everything else is deny by default. */
 const READ_ONLY = new Set(["ls", "cat", "head", "tail", "less", "more", "stat", "wc", "file", "grep", "egrep", "fgrep", "rg", "du", "df", "realpath", "readlink", "basename", "dirname", "test", "[", "echo", "printf", "diff", "cmp", "shasum", "sha256sum", "md5", "md5sum", "jq", "true", "false", "pwd", "which", "type"])
 const INTERPRETERS = /^(?:python3?|node|bun|deno|ruby|perl|php|osascript|awk|gawk)$/
@@ -428,12 +428,18 @@ export function shellTargets(command: string, cwd: string, env: GuardEnv, depth 
     if (!dir) try { dir = statSync(at).isDirectory() } catch {}
     for (const s of sources) push(dir ? `${dest!.replace(/\/+$/, "")}/${s.split("/").pop()}` : dest!)
   }
+  // T294: open groups, innermost last. A process substitution's body is read as a subshell, and the
+  // command around it resumes after it with the /dev/fd path the shell passes in its place.
+  const groups: (string[] | null)[] = []
   for (let i = 0; i < words.length; i++) {
     const w = words[i]!
+    if (w === "<(" || w === ">(") { groups.push(cmd); cmd = []; continue }
+    if (w === "(") groups.push(null)
+    if (w === ")" && groups.length) { flush(); const outer = groups.pop(); if (outer) cmd = [...outer, "/dev/fd/63"]; continue }
     if (SEPARATORS.has(w)) { flush(); continue }
     // A writing redirection's target (a duplicated fd number or "-" is not a path).
     if (/^(?:>>|>\||>|&>|&>>|<>|>&|<&)$/.test(w)) { const t = words[i + 1]; if (t !== undefined && !SEPARATORS.has(t)) { add(t, true); i++ }; continue }
-    if (w === "<" || w === "<<" || w === "<<<") { i++; continue }
+    if (w === "<" || w === "<<" || w === "<<<") { if (words[i + 1] !== "<(") i++; continue }
     if (w.includes("$(") || w.includes("`")) {
       // A substitution can run anything; recurse on what can be read of it.
       const inner = /\$\((.*)\)/.exec(w)?.[1] ?? w.replace(/`/g, "")

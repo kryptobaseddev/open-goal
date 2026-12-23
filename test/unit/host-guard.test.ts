@@ -429,6 +429,23 @@ describe("HostGuard with one file guarded (T214)", () => {
     ]) expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
   })
 
+  test("T294: a process substitution's command is read as a subshell; harmless ones stay allowed", () => {
+    const { data, project, file, guard } = withLineage()
+    const STORE = join(data, "opencode", "open-goal")
+    for (const command of [
+      `cat <(rm -rf ${STORE})`,
+      `cat >(rm -rf ${STORE})`,
+      `cat < <(rm -rf ${STORE})`,
+      `echo x > >(rm -rf ${STORE})`,
+      `diff <(ls) <(printf x > ${STORE}/runs/r.json)`,
+      `cat <(cat <(rm -f ${file}))`,
+      `tee >(gzip > ${STORE}/o.gz) < notes.txt`,
+      `cp <(echo x) ${file}`,
+    ]) expect({ command, refused: !!guard.check("shell", sh(command), project) }).toEqual({ command, refused: true })
+    for (const command of ["diff <(ls a) <(ls b)", "cat <(sort f)", `diff <(ls ${STORE}) <(cat ${file})`, "tee >(wc -l) < notes.txt", "sort <(ls) > out.txt"])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+  })
+
   test("the store keeps its rule, the file keeps its own, and neither borrows the other's", () => {
     const { data, project, file, guard } = withLineage()
     const store = join(data, "opencode", "open-goal")
