@@ -25,7 +25,7 @@ import { LaunchStore, launchChoices, launchView, processAlive, type LaunchActivi
 import { amendmentDiff, amendedState } from "../engine/amendment"
 import { AmendmentStore, type AmendmentRequest } from "../engine/amendments"
 import { selectedReviewChoice, reviewExpired } from "../engine/owner-reviews"
-import { DecisionStore, NATIVE_DECISION_KINDS, STATUS_FREE_KINDS, decisionChoices, shouldReaskDecision, type DecisionKind, type DecisionRequest, type DecisionTarget } from "../engine/decisions"
+import { DecisionStore, NATIVE_DECISION_KINDS, STATUS_FREE_KINDS, decisionChoices, ownerRaised, shouldReaskDecision, type DecisionKind, type DecisionOrigin, type DecisionRequest, type DecisionTarget } from "../engine/decisions"
 import { inventoryDigest, projectInventory } from "../engine/inventory"
 import { admissionNote } from "../engine/similarity"
 import { INTERVIEW_MODES, INTERVIEW_TOPICS, decideInterviewMode } from "../engine/interview"
@@ -684,7 +684,7 @@ export class GoalApp {
   }
 
   /** Resolves whether a form was asked (the TUI dialog is offered either way). */
-  private decide(sessionID: string | undefined, slug: string, kind: DecisionKind, message: EngineMessage, extra: Record<string, unknown> = {}): Promise<boolean> {
+  private decide(sessionID: string | undefined, slug: string, kind: DecisionKind, message: EngineMessage, extra: Record<string, unknown> = {}, origin?: DecisionOrigin): Promise<boolean> {
     if (!sessionID) { this.noticeM(sessionID, message); return Promise.resolve(false) }
     // T197: a new decision supersedes the session's open ones (create cancels
     // them); a native form this host created for one is withdrawn with it.
@@ -714,6 +714,8 @@ export class GoalApp {
       decisionId,
       turn: this.runs.get(sessionID ?? "")?.turn ?? 0,
       kind,
+      // T316: where a confirmation came from, so a record without raisedBy is still judged (ownerRaised).
+      ...(origin ? { origin } : {}),
       message: renderMessage(message),
       choices: message.choices.map((c) => (c.act ? { label: c.label, act: c.act, ...(c.arg ? { arg: c.arg } : {}) } : { label: c.label, guidance: true })),
     })
@@ -1247,7 +1249,7 @@ export class GoalApp {
       if (!request) throw new Error(`Unknown decision ${decisionId}; nothing was withdrawn.`)
       if (request.kind !== "owner-operation")
         throw new Error(`Decision ${decisionId} is a ${request.kind} decision the engine raised; only the owner answers it. Nothing was withdrawn.`)
-      if (request.extra.raisedBy === "owner")
+      if (this.isOwnerRaised(request))
         throw new Error(`Decision ${decisionId} is a confirmation the owner started (a /goal command or the TUI manager); only the owner answers it. Nothing was withdrawn.`)
       if (!["pending", "interrupted"].includes(request.status))
         throw new Error(`Decision ${decisionId} is already ${request.status}; nothing was withdrawn. ${request.result ?? ""}`.trim())
@@ -1267,6 +1269,19 @@ export class GoalApp {
       await this.transcript(withdrawn.sessionID, `◎ ${message}`)
       return message
     })
+  }
+
+  /** T316: ownerRaised, with the origin read from the decision's ledger line. */
+  private isOwnerRaised(request: DecisionRequest): boolean {
+    return ownerRaised(request, this.store.all(request.slug).find((e) => e.type === "decision" && e.decisionId === request.id)?.origin)
+  }
+
+  /** T316: a pending confirmation the owner raised in this session. A new
+   *  decision would cancel it (T197 supersede), so a session's own request is
+   *  refused while it stands. */
+  private ownerHeldDecision(sessionID: string): DecisionRequest | undefined {
+    return this.decisions.all(sessionID).find((p) => ["pending", "interrupted"].includes(p.status) && !reviewExpired(p)
+      && p.kind === "owner-operation" && this.isOwnerRaised(p))
   }
 
   /** T313: "raiser" for the session that raised it; "lead" for a session above
@@ -3296,7 +3311,7 @@ export class GoalApp {
         return { ok: true, pending: true, decisionId: existing.id, plan,
           message: "The exact migration review is already pending in the Composer; no second review or move was created." }
       }
-      this.decide(sessionID, state.slug, "owner-operation", M.storeMigration(plan, digest), { targetKey: targetOf(state).key, migrationDigest: digest, raisedBy: "owner" })
+      this.decide(sessionID, state.slug, "owner-operation", M.storeMigration(plan, digest), { targetKey: targetOf(state).key, migrationDigest: digest, raisedBy: "owner" }, "migrate")
       const decisionId = this.pendingDecisions.get(sessionID)?.id
       return { ok: true, pending: true, decisionId, plan,
         message: `Native migration review offered: ${plan.totals.migratable} goal folder(s) from ${plan.source.goals}/ into ${plan.target.goals}/. Nothing moved until the owner answers.` }
@@ -3370,11 +3385,12 @@ export class GoalApp {
           // An owned review never actually presented can offer restoration,
           // not the impossible resume. Foreign/held reviews get no question.
           if (forceReview && amendment.sessionID === sessionID && !amendment.formID && ["pending", "interrupted"].includes(amendment.status)
+            && !this.ownerHeldDecision(sessionID)
             && !this.decisions.all(sessionID).some((p) => ["pending", "interrupted"].includes(p.status) && p.extra.amendmentId === amendment.id))
             this.decide(sessionID, state.slug, "owner-operation", { id: "goal.amendment.prerequisite", level: "warning",
               text: "An amendment is awaiting review; resume is not available until its disposition. Restore the exact review without accepting or resuming it.",
               choices: [{ label: "Review pending amendment", act: "amend", arg: `review:${amendment.id}`, run: "show the exact staged diff; no approval or resume" },
-                { label: "Keep stopped", run: "leave the run and staged contract unchanged" }] }, { targetKey: selected.key, amendmentId: amendment.id })
+                { label: "Keep stopped", run: "leave the run and staged contract unchanged" }] }, { targetKey: selected.key, amendmentId: amendment.id, raisedBy: "session" }, "tool")
           return { ok: false, actionExecuted: false, requiredReview: { id: amendment.id, sessionID: amendment.sessionID, kind: "amendment" },
             message: amendment.status === "executing"
             ? "An accepted amendment is committing; inspect its recovery receipt. No impossible resume review was offered."
@@ -3431,8 +3447,12 @@ export class GoalApp {
           if (existing.status === "pending") void this.askDecisionForm(sessionID, selected.slug, existing.kind, existing.id, existing.message)
           return { ok: true, pending: true, decisionId: existing.id, message: "The exact native decision is already pending in the Composer; no second review or operation was created." }
         }
+        // T316: a session's own request never supersedes a confirmation the owner started; that one stands.
+        const held = forceReview ? this.ownerHeldDecision(sessionID) : undefined
+        if (held) return { ok: false, actionExecuted: false, pendingDecisionId: held.id,
+          message: `Decision ${held.id} (${held.title}) is a confirmation the owner started and is still pending; a new request from this session would cancel it, so this ${action} request was refused and nothing was raised. It stands until the owner answers it.` }
         // T313: the RPC (the TUI manager) is the owner's surface; only a tool call is the session's own request.
-        this.decide(sessionID, selected.slug, "owner-operation", M.managerOperation(action, selected.title), { targetKey: selected.key, ...(forceReview ? {} : { raisedBy: "owner" }) })
+        this.decide(sessionID, selected.slug, "owner-operation", M.managerOperation(action, selected.title), { targetKey: selected.key, raisedBy: forceReview ? "session" : "owner" }, forceReview ? "tool" : "tui")
         const decisionId = this.pendingDecisions.get(sessionID)?.id
         return { ok: true, pending: true, decisionId, message: `Native ${action} confirmation offered for ${selected.slug}; no operation executed yet.` }
       }

@@ -12,6 +12,19 @@ export type DecisionRequest = ReviewRequest & {
   extra: Record<string, unknown>
 }
 
+/** T316: where an owner-operation confirmation was raised, as its ledger `decision` line records it. */
+export type DecisionOrigin = "tool" | "tui" | "migrate"
+
+/** T316: whether the owner raised an owner-operation confirmation, so no session
+ *  withdraws or supersedes it. raisedBy decides when the record has it. A record
+ *  written before raisedBy existed is judged from its ledger origin: a goal_manage
+ *  tool call is the session's own request; the TUI manager, migrate, or an
+ *  unknown origin is the owner's (fail closed). */
+export function ownerRaised(request: Pick<DecisionRequest, "extra">, ledgerOrigin: unknown): boolean {
+  if (request.extra.raisedBy !== undefined) return request.extra.raisedBy === "owner"
+  return ledgerOrigin !== "tool"
+}
+
 /** T197: kinds the host presents as its own native form where the server has
  *  one (OpenCode 2.6 ctx.session.form), so no model turn has to ask. */
 export const NATIVE_DECISION_KINDS: ReadonlySet<DecisionKind> = new Set(["protected-change", "owner-acts"])

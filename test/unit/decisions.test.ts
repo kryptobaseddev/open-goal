@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { DecisionStore, decisionChoices, shouldReaskDecision } from "../../src/engine/decisions"
+import { DecisionStore, decisionChoices, ownerRaised, shouldReaskDecision } from "../../src/engine/decisions"
 import { selectedReviewChoice } from "../../src/engine/owner-reviews"
 import { M } from "../../src/server/messages"
 
@@ -59,4 +59,14 @@ test("re-ask policy: one ask per process, then silence until review or reload", 
   expect(shouldReaskDecision({ alreadyAsked: false, status: "pending", stale: false, formOpen: true })).toEqual({ ask: false, reason: "form-open" })
   // stale wins even over a never-asked decision
   expect(shouldReaskDecision({ alreadyAsked: false, status: "pending", stale: true, formOpen: false })).toEqual({ ask: false, reason: "stale" })
+})
+
+test("T316: ownerRaised trusts raisedBy, else the ledger origin; an unknown origin is the owner's", () => {
+  expect(ownerRaised({ extra: { raisedBy: "owner" } }, "tool")).toBe(true)
+  expect(ownerRaised({ extra: { raisedBy: "session" } }, "tui")).toBe(false)
+  expect(ownerRaised({ extra: {} }, "tool")).toBe(false)
+  expect(ownerRaised({ extra: {} }, "tui")).toBe(true)
+  expect(ownerRaised({ extra: {} }, "migrate")).toBe(true)
+  expect(ownerRaised({ extra: {} }, undefined)).toBe(true)
+  expect(ownerRaised({ extra: {} }, "something-else")).toBe(true)
 })
