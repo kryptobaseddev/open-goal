@@ -1,11 +1,32 @@
 # Changelog
 
-## Unreleased
+## 0.14.0 — 2026-12-23
 
-### Fixes
+CLEO can read goal status in-process through the new `@cleocode/goal/status` export, with a typed reader for its own task data, plus fixes to stop writes, resume, lock-skew recovery, the lineage store, the host guard and the `--json` bin paths.
 
-- **`ocg start` and `status --json <slug>` refuse a run.json that is not a run (T275).** A run.json missing a field `open-goal.status/v1` reports (`runId`, `lock`, `status`, `turn`, `updatedAt`), such as `{"version":1}`, is `E_STATE_CORRUPT` under `status --json <slug>`, and `cleo-goal start` (with or without `--json`) refuses any corrupt run.json with `E_STATE_CORRUPT` instead of starting over it. A ledger line that is JSON `null` (or any non-object) is skipped like a torn line.
-- **The transcript cursor's same-inode rewrite coverage is pinned (T274).** A truncate rewritten to exactly the old length, so the offset lands on the new end, fails the content anchor and is read from the start (test). The one limit stays as stated under T270: a rewrite that keeps both anchored 4 KB windows byte for byte.
+### Added
+
+- **`@cleocode/goal/status`: read goal status without spawning the CLI (T290, #112).** `readStatus(projectRoot, {slug?, env?})` returns exactly what `ocg status --json` prints (the `open-goal.status/v1` shape, or one goal's state for a slug), and the bin now calls the same function. It is plain Node ESM in `dist/status.js` with self-contained types in `dist/status.d.ts`, loads neither Bun nor `@cleocode/core`, and runs the CLEO rollup's `cleo` in the project root, not the caller's directory. On this repo it answers in about 4 ms against about 135 ms for the spawned CLI. `package.json` `exports` gains `./status` and `./package.json`; every existing entry is unchanged.
+- **`readStatus` takes a typed `CleoReader` (T292, #113).** Pass `{cleo}` with `task`, `tasks?`, `children`, `sagaMembers` and `rollup` methods and the rollup reads CLEO's task data through them, with no `cleo` process spawned. Without it, the default reader spawns the same `cleo` commands as before. A reader method that throws or returns nothing is listed in `unread`, as is any id `tasks()` gave no record for. The README documents the methods and their shapes.
+
+### Fixed
+
+- **A stop writes nothing after its summary line (T284, #104; T286, #110).** The owner sign-off, repeated-rejection and disputed stops in verification, and the wrapup, budget and backstop stops in a turn, used to write `run.json` once more after journalling their summary, which could overwrite a change made in between. The summary's own write is now the last one; the stop writes again only if the summary failed.
+- **Resume waits for the repository fingerprint before setting the run running, and checks again after it (T280, #108; T287, #110).** An abort that lands while the fingerprint is being taken now stands, and the resume changes nothing.
+- **Lock-skew recovery and its message (T283, #108; T287, #110).** Restart recovery accepts a corrupt run's lock when the other contract provider reproduces it, so the run is repaired instead of left unprovable. When `@cleocode/core` is missing, the refusal names the provider that wrote the run's current lock (an amendment's, if one rewrote it, else the start's) and never one from another run. Amendment commits now record their `contractProvider`.
+- **Delegation works on runs started with `ocg start` (T264, #105).** The bin now writes the same delegation host record (start commit, remote, package prefix) as an in-process start, so a delegated rebase or bless on such a run is judged by its GitHub proof instead of being refused for "recorded no remote". Records are keyed by the project's real path; a record under the old spelling still reads.
+- **The lineage store is safe under concurrent writers (T263, #106).** Writes take an owner-named lock file; a lock is broken only when its owner is gone (pid reuse included), and a file with an unknown `version` is logged and left alone, never moved aside or overwritten. `lineage-adoption-refused` events now say what was dropped. The lineage path follows `XDG_DATA_HOME`.
+- **The host guard matches globs by name (T273, #106).** A command that names a parent directory of a guarded path is refused only when its glob could actually reach the guarded file (case folding included), and globs too complex to judge are refused. Cleaning up `goal-lineage.json.corrupt-*` stays allowed.
+- **`ocg start` and `status --json <slug>` refuse a run.json that is not a run (T275, #109).** A run.json missing a field `open-goal.status/v1` reports (`runId`, `lock`, `status`, `turn`, `updatedAt`), such as `{"version":1}`, is `E_STATE_CORRUPT` under `status --json <slug>`, and `cleo-goal start` (with or without `--json`) refuses any corrupt run.json with `E_STATE_CORRUPT` instead of starting over it. A ledger line that is JSON `null` (or any non-object) is skipped like a torn line.
+- **The transcript cursor's same-inode rewrite coverage is pinned (T274, #109).** A truncate rewritten to exactly the old length, so the offset lands on the new end, fails the content anchor and is read from the start (test). The one limit stays as stated under T270: a rewrite that keeps both anchored 4 KB windows byte for byte.
+- **A repository fingerprint over 64 MiB is unknown, not a false change (T289, #111).** When `git diff` prints more than 64 MiB the fingerprint is not taken, the turn records no progress, and the stall reason says why.
+- **The `--json` bin paths answer in JSON in more cases (T289, #111).** A removed working directory gives one `E_WORKSPACE` line from `start --json` and `status --json <slug>`, and live `status --json` reports it, or a bad `.cleo/goal-store.json`, in its own `{schemaVersion: 1, error}` shape. A signal during the start rehearsal kills the rehearsal's commands before `E_INTERRUPTED` is printed. `status` takes only `--json` and one slug; any other argument is `E_STATUS`.
+- **The default `CleoReader` reads a single loose task (T292, #113).** `cleo show <id> --full` answers one id in `data.task`, not `data.tasks`, so a lone declared task outside the epics used to be dropped from the rollup; it is now listed.
+
+### Changed
+
+- **Smaller runtime, nothing dead shipped (T269, #107).** Unused exports are removed, the terminal-status list and newest-live-run choice each live in one place, and `src/engine/dogfood-record.ts` moved to `scripts/`, so the package no longer ships it. Behaviour is unchanged.
+- **Tests never write the real goal registry (T265, #103).** The test preload points `OCGOAL_REGISTRY` at a temp file for every test process. `scripts/clean-test-registry-keys.ts` lists the `real-model-*` keys that the real-model dogfood scripts leave in the owner's registry, and removes them only with `--apply`.
 
 ## 0.13.3 — 2026-12-22
 
