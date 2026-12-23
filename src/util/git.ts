@@ -120,10 +120,13 @@ export async function treeState(cwd: string, env?: GitEnv): Promise<string> {
 
 /** HEAD/branch and dirty state of every linked worktree except cwd's (hashed by `fingerprint`): their work is invisible to the root diff,
  *  and without this uncommitted work there would not count as progress and would trip the stall auto-pause.
- *  Read `concurrency` at a time with identical output; `top` is cwd's work-tree root when the caller already has it. */
-export async function worktreeSignature(cwd: string, concurrency = 8, top?: string, env?: GitEnv): Promise<string> {
-  const [root, list] = await Promise.all([top === undefined ? gitAsync(cwd, ["rev-parse", "--show-toplevel"], env) : undefined, gitAsync(cwd, ["worktree", "list", "--porcelain"], env)])
-  const self = top ?? (root!.ok ? root!.out.trim() : cwd)
+ *  Read `concurrency` at a time with identical output; `top` is cwd's work-tree root when the caller already has it, or a
+ *  promise of it (T330: the listing starts before the caller's probe ends; undefined then asks git as if no top was passed). */
+export async function worktreeSignature(cwd: string, concurrency = 8, top?: string | Promise<string | undefined>, env?: GitEnv): Promise<string> {
+  const listing = gitAsync(cwd, ["worktree", "list", "--porcelain"], env)
+  const known = await top
+  const [root, list] = await Promise.all([known === undefined ? gitAsync(cwd, ["rev-parse", "--show-toplevel"], env) : undefined, listing])
+  const self = known ?? (root!.ok ? root!.out.trim() : cwd)
   const blocks = list.out.split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean)
   const signed = await mapLimit(blocks, concurrency, async (block) => {
     const lines = block.split("\n").map((line) => line.trim()).filter(Boolean)
@@ -148,13 +151,25 @@ export async function fingerprint(cwd: string): Promise<string | undefined> {
 /** T289: `fingerprint` that rejects with GitOutputOverflow instead of answering undefined, for a turn that names why it could not see. */
 export async function measuredFingerprint(cwd: string, env?: GitEnv): Promise<string | undefined> {
   // One rev-parse prints inside-work-tree, root and HEAD a line each; it stops at the first failing option, so fewer than three lines falls back.
-  const lines = (await gitAsync(cwd, ["rev-parse", "--is-inside-work-tree", "--show-toplevel", "HEAD"], env)).out.split("\n")
-  if (lines[0]?.trim() !== "true") return undefined
-  lines.pop()
-  const head = lines.length >= 3 ? `${lines.pop()}\n` : undefined
-  const top = head === undefined ? undefined : lines.slice(1).join("\n").trim()
-  const [headOut, tree, worktrees] = await Promise.all([head ?? gitAsync(cwd, ["rev-parse", "HEAD"], env).then((r) => r.out), treeState(cwd, env), worktreeSignature(cwd, 8, top, env)])
-  return createHash("sha256").update(headOut).update(tree).update(worktrees).digest("hex").slice(0, 20)
+  // T330: the diff, the untracked listing and the worktree listing start with it, not after it (they read nothing it prints but the
+  // root, which the worktree signature awaits); outside a work tree their answers are dropped, as before, and a rejection is never raised.
+  const probe = gitAsync(cwd, ["rev-parse", "--is-inside-work-tree", "--show-toplevel", "HEAD"], env).then(({ out }) => {
+    const lines = out.split("\n")
+    if (lines[0]?.trim() !== "true") return undefined
+    lines.pop()
+    const head = lines.length >= 3 ? `${lines.pop()}\n` : undefined
+    return { head, top: head === undefined ? undefined : lines.slice(1).join("\n").trim() }
+  })
+  const tree = treeState(cwd, env)
+  // Outside a work tree the listing is given cwd as its root, so it asks git nothing more; both are settled before the call returns.
+  const worktrees = worktreeSignature(cwd, 8, probe.then((p) => (p ? p.top : cwd)), env)
+  const repo = await probe
+  if (!repo) {
+    await Promise.allSettled([tree, worktrees])
+    return undefined
+  }
+  const [headOut, treeOut, worktreesOut] = await Promise.all([repo.head ?? gitAsync(cwd, ["rev-parse", "HEAD"], env).then((r) => r.out), tree, worktrees])
+  return createHash("sha256").update(headOut).update(treeOut).update(worktreesOut).digest("hex").slice(0, 20)
 }
 
 /** A bounded, host-computed git history digest: the verifier has no shell, so the host supplies commit history for it to judge. */
