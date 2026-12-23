@@ -499,28 +499,30 @@ function dashboardLines(view, tab, now, width = 46, goals = []) {
 class OpenDecisions {
   open = new Map;
   inFlight = new Map;
+  tokens = 0;
   add(sessionID, decisionId) {
-    this.inFlight.get(sessionID)?.push(["add", decisionId]);
+    this.inFlight.get(sessionID)?.events.push(["add", decisionId]);
     this.open.set(sessionID, (this.open.get(sessionID) ?? new Set).add(decisionId));
   }
   has(sessionID) {
-    return this.open.has(sessionID);
+    return this.open.has(sessionID) || this.inFlight.has(sessionID);
   }
   clear() {
     this.open.clear();
     this.inFlight.clear();
   }
   begin(sessionID) {
-    this.inFlight.set(sessionID, []);
+    const token = ++this.tokens;
+    this.inFlight.set(sessionID, { token, events: [] });
+    return token;
   }
-  resyncing(sessionID) {
-    return this.inFlight.has(sessionID);
-  }
-  reset(sessionID, decisionIds) {
-    const events = this.inFlight.get(sessionID) ?? [];
+  reset(sessionID, decisionIds, token) {
+    const pending = this.inFlight.get(sessionID);
+    if (pending?.token !== token)
+      return false;
     this.inFlight.delete(sessionID);
     const ids = new Set(decisionIds);
-    for (const [op, id] of events)
+    for (const [op, id] of pending.events)
       op === "add" ? ids.add(id) : ids.delete(id);
     if (ids.size)
       this.open.set(sessionID, ids);
@@ -530,7 +532,7 @@ class OpenDecisions {
   }
   close(sessionID, decisionId) {
     const pending = this.inFlight.get(sessionID);
-    pending?.push(["close", decisionId]);
+    pending?.events.push(["close", decisionId]);
     const ids = this.open.get(sessionID);
     if (!ids?.delete(decisionId) || ids.size)
       return false;
@@ -727,7 +729,7 @@ var tui_default = {
     const fetchedAt = new Map;
     const openDecisions = new OpenDecisions;
     let resyncDecisions = () => {};
-    const fetchView = async (sessionID) => {
+    const fetchView = async (sessionID, resync) => {
       fetchedAt.set(sessionID, Date.now());
       try {
         const location = locationOf(sessionID);
@@ -739,9 +741,12 @@ var tui_default = {
         setViews(sessionID, reconcile(result?.view ?? null));
         if (Array.isArray(result?.launches))
           setLaunches(sessionID, reconcile(result.launches));
-        if (openDecisions.resyncing(sessionID) && Array.isArray(result?.decisions))
-          resyncDecisions(sessionID, result.decisions.filter((id) => typeof id === "string"));
-      } catch {}
+        if (resync !== undefined)
+          resyncDecisions(sessionID, Array.isArray(result?.decisions) ? result.decisions.filter((id) => typeof id === "string") : [], resync);
+      } catch {
+        if (resync !== undefined)
+          resyncDecisions(sessionID, [], resync);
+      }
     };
     const ensure = (sessionID) => {
       if (requested.has(sessionID))
@@ -859,10 +864,8 @@ var tui_default = {
         for (const id of [...pendingSummaries.keys()])
           if (!requested.has(id))
             flushSummary(id);
-        for (const id of requested) {
-          openDecisions.begin(id);
-          fetchView(id);
-        }
+        for (const id of requested)
+          fetchView(id, openDecisions.begin(id));
         if (goalsRequested)
           ensureGoals(true);
       }
@@ -1785,8 +1788,8 @@ var tui_default = {
       if (openDecisions.close(sessionID, decisionId))
         flushSummary(sessionID);
     };
-    resyncDecisions = (sessionID, decisionIds) => {
-      if (openDecisions.reset(sessionID, decisionIds))
+    resyncDecisions = (sessionID, decisionIds, token) => {
+      if (openDecisions.reset(sessionID, decisionIds, token))
         flushSummary(sessionID);
     };
     const offResolved = rpc.events.on("decision.resolved", (event) => {

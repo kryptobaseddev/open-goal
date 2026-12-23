@@ -92,19 +92,22 @@ export default {
     const STALE_MS = 4000
     const fetchedAt = new Map<string, number>()
     // T317: after a reconnect the open decisions are taken from the server's snapshot (set below).
-    // T318: openDecisions replays the events that arrived while that snapshot was in flight.
+    // T318: openDecisions replays the events that arrived while that snapshot was in flight; only the
+    // reply to the reconnect's own request (its token) ends the resync, and every reply to it does.
     const openDecisions = new OpenDecisions()
-    let resyncDecisions: (sessionID: string, decisionIds: string[]) => void = () => {}
-    const fetchView = async (sessionID: string) => {
+    let resyncDecisions: (sessionID: string, decisionIds: string[], token: number) => void = () => {}
+    const fetchView = async (sessionID: string, resync?: number) => {
       fetchedAt.set(sessionID, Date.now())
       try {
         const location = locationOf(sessionID)
         const result = await rpc.snapshot({ sessionID }, location ? { location } : undefined)
         setViews(sessionID, reconcile((result?.view ?? null) as GoalView | null))
         if (Array.isArray(result?.launches)) setLaunches(sessionID, reconcile(result.launches as LaunchView[]))
-        if (openDecisions.resyncing(sessionID) && Array.isArray(result?.decisions)) resyncDecisions(sessionID, result.decisions.filter((id: unknown) => typeof id === "string"))
+        // A server without the decisions field: hold only what arrived since the reconnect.
+        if (resync !== undefined) resyncDecisions(sessionID, Array.isArray(result?.decisions) ? result.decisions.filter((id: unknown) => typeof id === "string") : [], resync)
       } catch {
         // the server plugin may not be loaded for this location; show nothing
+        if (resync !== undefined) resyncDecisions(sessionID, [], resync)
       }
     }
     const ensure = (sessionID: string) => {
@@ -183,7 +186,7 @@ export default {
         // hold nothing seen before it, and take the open decisions from the snapshot.
         openDecisions.clear()
         for (const id of [...pendingSummaries.keys()]) if (!requested.has(id)) flushSummary(id)
-        for (const id of requested) { openDecisions.begin(id); void fetchView(id) }
+        for (const id of requested) void fetchView(id, openDecisions.begin(id))
         if (goalsRequested) void ensureGoals(true)
       }
     })
@@ -588,7 +591,7 @@ export default {
 
     /** The summary queued behind a session's decisions opens once the last of them closes. */
     const closeDecision = (sessionID: string, decisionId: string) => { if (openDecisions.close(sessionID, decisionId)) flushSummary(sessionID) }
-    resyncDecisions = (sessionID, decisionIds) => { if (openDecisions.reset(sessionID, decisionIds)) flushSummary(sessionID) }
+    resyncDecisions = (sessionID, decisionIds, token) => { if (openDecisions.reset(sessionID, decisionIds, token)) flushSummary(sessionID) }
     // Only engine resolution closes pending review state. Never dismiss an
     // unrelated host dialog or synthesize native answers from notifications.
     const offResolved = rpc.events.on("decision.resolved", (event: any) => {
