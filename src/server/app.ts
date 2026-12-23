@@ -2,7 +2,7 @@
 // session.execution.* events, injects the contract into every request, and runs
 // verification. Spike findings referenced as S1-S9 live in docs/spikes.md.
 import { createHash, randomUUID } from "node:crypto"
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
+import { existsSync, readFileSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { Plugin } from "@opencode/plugin"
@@ -28,19 +28,18 @@ import { selectedReviewChoice, reviewExpired } from "../engine/owner-reviews"
 import { DecisionStore, NATIVE_DECISION_KINDS, STATUS_FREE_KINDS, decisionChoices, shouldReaskDecision, type DecisionKind, type DecisionRequest, type DecisionTarget } from "../engine/decisions"
 import { inventoryDigest, projectInventory } from "../engine/inventory"
 import { admissionNote } from "../engine/similarity"
-import type { TriageAssessment } from "../engine/kickoff-triage"
 import { INTERVIEW_MODES, INTERVIEW_TOPICS, decideInterviewMode } from "../engine/interview"
-import { interviewPlan, kickoffTriage, triageRefusal, type InterviewDeps } from "../engine/kickoff-admission"
+import { interviewPlan, kickoffTriage, triageRefusal } from "../engine/kickoff-admission"
 import { goalHelp } from "./help"
 import { buildGoalView, listText, statusText, targetOf, timelineOf } from "./view"
 import { adopt, mirrorDisk, runOf, stateFor, type RunReads } from "../engine/run-reads"
 import { divergenceOf, divergenceRefusal, loadContract, lockedContract, lockProviderOf, type ContractCache, type LoadedContract } from "../engine/locked-contract"
-import { recoverRuns, type RecoveryHost } from "../engine/run-recovery"
+import { recoverRuns } from "../engine/run-recovery"
 import { staleDecision } from "../engine/stale-decisions"
 import { cleoFacts, cleoHealth, cleoHealthReport, cleoLinkEvent, CLEO_INIT_COMMAND, CLEO_INSTALL_COMMAND } from "../engine/cleo-link"
 import { bridgeReport, suggestLinkedTasks } from "../engine/cleo-bridge"
-import { cleoRollupReport, type CleoRollup } from "../engine/cleo-rollup"
-import { admitStart, commitStart, type StartPorts } from "../engine/start"
+import { cleoRollupReport } from "../engine/cleo-rollup"
+import { admitStart, canonical, commitStart, type StartPorts } from "../engine/start"
 import { OPENCODE_ADAPTER, hasWriteGuard, type HarnessAdapter } from "../engine/harness"
 import { buildPostGoalSummary } from "../summary/build"
 import { completionAudit } from "../summary/audit"
@@ -60,6 +59,27 @@ import { flagCriterion, recordClaim, recordProgress, reportBlocker, scheduleWait
  *  cannot silently ask again; a real process reload clears it, which is the
  *  documented "reload restores it once" path. */
 const askedDecisionIds = new Set<string>()
+
+// T173: setup can run more than once and announceSurface() reloads agents,
+// which re-runs their transform. Granting the same permission twice would
+// grow the list without changing the effective policy.
+const grant = (list: any[], entry: any) => {
+  if (!list.some((p) => p?.action === entry.action && p?.resource === entry.resource && p?.effect === entry.effect)) list.push(entry)
+}
+
+/** The lineage lines a ledger event names: parent, workers and the handoff's two sessions, each only when present. */
+const lineageFields = ({ parentSessionID, workers, handoff }: Partial<Lineage> = {}) => ({
+  ...(parentSessionID ? { parentSessionID } : {}),
+  ...(workers?.length ? { workers: [...workers] } : {}),
+  ...(handoff ? { handoff: { fromSessionID: handoff.fromSessionID, toSessionID: handoff.toSessionID } } : {}),
+})
+
+/** A hidden subagent that may only read, glob, grep and return goal_verdict. */
+const readOnlyVerifier = (agent: any) => {
+  agent.mode = "subagent"
+  agent.hidden = true
+  for (const action of ["*", "read", "glob", "grep", "goal_verdict"]) grant(agent.permissions, { action, resource: "*", effect: action === "*" ? "deny" : "allow" })
+}
 
 import { ascendingId, runId as newRunId } from "../util/ids"
 import { blobAt, changedSince, commitObjects, filesBetween, gitDigest, headCommit, matchesAny, isAncestor, notAncestors, numstat, rangeCommits, resolveCommit, showPrefix, worktreeBlob } from "../util/git"
@@ -124,14 +144,6 @@ export const DEFAULTS: Options = {
 }
 
 type StartOptions = { acknowledgeSupersede?: boolean; expectedLock?: string; decisionId?: string; handoff?: Handoff }
-
-const canonical = (p: string) => {
-  try {
-    return realpathSync(p)
-  } catch {
-    return p
-  }
-}
 
 const json = (value: unknown) => JSON.stringify(value, null, 2)
 
@@ -304,7 +316,7 @@ export class GoalApp {
     // T239: pick the contract runtime (core peer or bundled) before any read.
     await loadContractProvider()
     this.amendmentFlow.recoverAmendmentCommits()
-    this.recover()
+    recoverRuns({ store: this.store, runs: this.runs, amendmentReviews: this.amendmentReviews, recoveredAmendmentRuns: this.recoveredAmendmentRuns, pendingResumes: this.pendingResumes, lineageOf: (state) => this.lineageAtSight(state), notice: (sessionID, message) => this.noticeM(sessionID, message) })
     const mark = this.registrations.length
     try {
       await this.registerAgents()
@@ -449,15 +461,6 @@ export class GoalApp {
     return failed
   }
 
-  /** Running goals from a previous process (src/engine/run-recovery.ts). */
-  private recover() { recoverRuns(this.recoveryHost()) }
-
-  /** The startup recovery port: the shared run map, resume queue and review
-   *  store are passed by reference, never copied. */
-  private recoveryHost(): RecoveryHost {
-    return { store: this.store, runs: this.runs, amendmentReviews: this.amendmentReviews, recoveredAmendmentRuns: this.recoveredAmendmentRuns, pendingResumes: this.pendingResumes, lineageOf: (state) => this.lineageAtSight(state), notice: (sessionID, message) => this.noticeM(sessionID, message) }
-  }
-
   // ───────────────────────────── T173: disk-backed reads
 
   /** The run map and the store the run reads in src/engine/run-reads.ts take. */
@@ -499,9 +502,6 @@ export class GoalApp {
 
   /** The contract this run is locked to (src/engine/locked-contract.ts). */
   private contractOf(state: RunState): Contract | undefined { return lockedContract(this.store, this.loaded, state) }
-
-  /** T106: the disk contract differing from its locked generation (src/engine/locked-contract.ts). */
-  private divergenceOf(state: RunState): { diskLock: string; diskText: string } | undefined { return divergenceOf(this.store, state) }
 
   /** T233: `announce` names the ledger events of this transition; they are
    * appended only after run.json holds it, never after a refused write
@@ -583,9 +583,6 @@ export class GoalApp {
   private get approvalStore() {
     return { root: this.root, roots: this.store.roots }
   }
-  private readLaunchApprovals() { return readLaunchApprovals(this.approvalStore) }
-  private clearLaunchApproval(sessionID: string) { clearLaunchApproval(this.approvalStore, sessionID) }
-  private launchApproval(sessionID: string) { return launchApproval(this.approvalStore, sessionID, this.options.launchApprovalMs) }
 
   private bindLegacyLaunchForm(form: any) {
     // Compatibility with the shipped skill's old launch question: only an
@@ -871,20 +868,6 @@ export class GoalApp {
     this.noticeM(request.sessionID, M.launchActivity(request.slug, activity.detail))
   }
 
-  private kickoffTriage(slug: string, contract: Contract, options: { includeDrafts?: boolean } = {}): TriageAssessment { return kickoffTriage(this.list(), slug, contract, options) }
-
-  private get interviewDeps(): InterviewDeps {
-    return {
-      list: () => this.list(),
-      readContract: (slug) => this.store.readContract(slug),
-      runOf: (slug, runId) => runOf(this.reads, slug, runId),
-      contractOf: (state) => this.contractOf(state),
-      ledger: (slug, event) => { this.store.ledger(slug, event) },
-    }
-  }
-
-  private interview(args: Parameters<typeof interviewPlan>[1]) { return interviewPlan(this.interviewDeps, args) }
-
   /** Preparation is not execution or consent. The complete target/hash/mode
    * is persisted before asking so a lost model/tool result cannot lose the
    * owner's choice, and the model never needs to call start afterwards. */
@@ -898,7 +881,7 @@ export class GoalApp {
     const { contract, lock } = loaded
     // T167: goal_inventory + intent/outcome comparison runs BEFORE a new goal
     // is staged. A duplicate is refused here, naming the existing target.
-    const assessment = this.kickoffTriage(slug, contract)
+    const assessment = kickoffTriage(this.list(), slug, contract)
     this.store.ledger(slug, { type: "kickoff-triage", surface: "prepare_launch", decision: assessment.decision, mode: decideInterviewMode({ triage: assessment }).mode, sessionID, ...(assessment.targets.length ? { targets: assessment.targets } : {}) })
     if (assessment.decision !== "new") throw new Error(triageRefusal(assessment))
     const question = [
@@ -1147,22 +1130,14 @@ export class GoalApp {
     }
   }
 
-  private ownedLaunchQuestion(sessionID: string, input: any): boolean {
+  /** The question tool call re-asks an engine review this session holds (decision, launch or amendment): one question, its exact choices. */
+  private ownsQuestion(sessionID: string, input: any): boolean {
     const q = input?.questions
     if (!Array.isArray(q) || q.length !== 1 || !Array.isArray(q[0]?.options)) return false
-    return this.launches.all(sessionID).some((p) => p.status === "pending" && p.expiresAt >= Date.now() && p.question === q[0].question && q[0].options.length === launchChoices.length && launchChoices.every((c) => q[0].options.some((o: any) => o.label === c.label)))
-  }
-
-  private ownedAmendmentQuestion(sessionID: string, input: any): boolean {
-    const q = input?.questions
-    if (!Array.isArray(q) || q.length !== 1 || !Array.isArray(q[0]?.options)) return false
-    return this.amendmentReviews.all(sessionID).some((p) => { const choices = this.amendmentReviews.choicesFor(p); return p.status === "pending" && !reviewExpired(p) && p.question === q[0].question && q[0].options.length === choices.length && choices.every((c) => q[0].options.some((o: any) => o.label === c.label)) })
-  }
-
-  private ownedDecisionQuestion(sessionID: string, input: any): boolean {
-    const q = input?.questions
-    if (!Array.isArray(q) || q.length !== 1 || !Array.isArray(q[0]?.options)) return false
-    return this.decisions.all(sessionID).some((p) => p.status === "pending" && !reviewExpired(p) && p.question === q[0].question && q[0].options.length === p.message.choices.length && p.message.choices.every((c) => q[0].options.some((o: any) => o.label === c.label)))
+    const asks = (question: string, choices: ReadonlyArray<{ label: string }>) => question === q[0].question && q[0].options.length === choices.length && choices.every((c) => q[0].options.some((o: any) => o.label === c.label))
+    return this.decisions.all(sessionID).some((p) => p.status === "pending" && !reviewExpired(p) && asks(p.question, p.message.choices))
+      || this.launches.all(sessionID).some((p) => p.status === "pending" && p.expiresAt >= Date.now() && asks(p.question, launchChoices))
+      || this.amendmentReviews.all(sessionID).some((p) => p.status === "pending" && !reviewExpired(p) && asks(p.question, this.amendmentReviews.choicesFor(p)))
   }
 
   private async resolveDecisionForm(request: DecisionRequest, answer: Record<string, unknown>) {
@@ -1772,7 +1747,7 @@ export class GoalApp {
     const drives = this.factsOf(sid).drives ?? isActive(state.status)
     switch (type) {
       case "session.inbox.enqueued":
-        return this.serial(() => this.onEnqueued(state, data))
+        return this.serial(() => onEnqueued(this.loopHost(), state, data))
       case "session.tool.called":
         if (drives) state.turnFacts.tools += 1
         return
@@ -1805,11 +1780,11 @@ export class GoalApp {
         this.store.ledger(state.slug, { type: "compacted", turn: state.turn })
         return
       case "session.execution.succeeded":
-        return this.serial(() => this.onTurnEnd(state))
+        return this.serial(() => onTurnEnd(this.loopHost(), state))
       case "session.execution.failed":
-        return this.serial(() => this.onFailed(state, data.error))
+        return this.serial(() => onFailed(this.loopHost(), state, data.error))
       case "session.execution.interrupted":
-        return this.serial(() => this.onInterrupted(state, data.reason))
+        return this.serial(() => onInterrupted(this.loopHost(), state, data.reason))
       case "session.deleted":
         return this.serial(() => {
           if (isTerminal(state.status)) return
@@ -1818,17 +1793,6 @@ export class GoalApp {
         })
     }
   }
-
-  /** A prompt entered the session: ours (tagged) or the owner's (a steer). */
-  private onEnqueued(state: RunState, data: any) { return onEnqueued(this.loopHost(), state, data) }
-
-  /** Apply the pure loop decision to a succeeded turn (src/engine/turn-application.ts). */
-  private onTurnEnd(state: RunState) { return onTurnEnd(this.loopHost(), state) }
-
-  private onFailed(state: RunState, error: any) { return onFailed(this.loopHost(), state, error) }
-
-  /** S8: Esc → reason "user"; a dismissed question → form.cancelled then "shutdown". */
-  private onInterrupted(state: RunState, reason: string) { return onInterrupted(this.loopHost(), state, reason) }
 
   /** The turn-application port: the options object and the notes, timer and
    *  session-facts maps are passed by reference, never copied. */
@@ -2570,24 +2534,16 @@ export class GoalApp {
     if (sight.refused) {
       // another run of this goal is already witnessed: this record is not adopted, and that entry stays.
       // T263: what the record claimed, and was dropped, is journaled so the owner can see what was lost.
-      const { parentSessionID, workers, handoff } = lineageOf(state)
       this.store.ledger(state.slug, {
         type: "lineage-adoption-refused", source: "record", sight: "first", runId: state.runId, lock: state.lock, heldRuns: sight.refused, reason: "the store already holds another run of this goal",
-        dropped: {
-          ...(parentSessionID ? { parentSessionID } : {}),
-          ...(workers?.length ? { workers: [...workers] } : {}),
-          ...(handoff ? { handoff: { fromSessionID: handoff.fromSessionID, toSessionID: handoff.toSessionID } } : {}),
-        },
+        dropped: lineageFields(lineageOf(state)),
       })
       return undefined
     }
     if (sight.adopted) {
-      const { parentSessionID, workers, handoff } = sight.lineage ?? {}
       this.store.ledger(state.slug, {
         type: "lineage-adopted", source: "record", sight: "first", kept: sight.kept, runId: state.runId, lock: state.lock,
-        ...(parentSessionID ? { parentSessionID } : {}),
-        ...(workers?.length ? { workers: [...workers] } : {}),
-        ...(handoff ? { handoff: { fromSessionID: handoff.fromSessionID, toSessionID: handoff.toSessionID } } : {}),
+        ...lineageFields(sight.lineage),
       })
     }
     this.witnessed.add(this.witnessKey(state))
@@ -2880,20 +2836,11 @@ export class GoalApp {
     const name = `${this.options.verifierAgent}-${createHash("sha256").update(roots.join("\n")).digest("hex").slice(0, 10)}`
     if (this.scopedVerifierAgents.has(name)) return name
     const variants = (root: string) => { const plain = root.replace(/^\/private(?=\/(?:var|tmp)\/)/, ""); return /^\/(?:var|tmp)\//.test(plain) ? [plain, `/private${plain}`] : [root] }
-    const grant = (list: any[], entry: any) => {
-      if (!list.some((p) => p?.action === entry.action && p?.resource === entry.resource && p?.effect === entry.effect)) list.push(entry)
-    }
     this.registrations.push(await this.ctx.agent.transform((editor: any) => {
       editor.update(name, (agent: any) => {
         agent.name = "Goal verifier (scoped)"
         agent.description = "Independent read-only verifier with owner-listed extra read roots."
-        agent.mode = "subagent"
-        agent.hidden = true
-        grant(agent.permissions, { action: "*", resource: "*", effect: "deny" })
-        grant(agent.permissions, { action: "read", resource: "*", effect: "allow" })
-        grant(agent.permissions, { action: "glob", resource: "*", effect: "allow" })
-        grant(agent.permissions, { action: "grep", resource: "*", effect: "allow" })
-        grant(agent.permissions, { action: "goal_verdict", resource: "*", effect: "allow" })
+        readOnlyVerifier(agent)
         for (const entry of roots.flatMap((root) => variants(root).flatMap((path) => [
           { action: "external_directory", resource: path, effect: "allow" },
           { action: "external_directory", resource: `${path}/*`, effect: "allow" },
@@ -2906,24 +2853,12 @@ export class GoalApp {
 
   private async registerAgents() {
     const name = this.options.verifierAgent
-    // T173: setup can run more than once and announceSurface() reloads agents,
-    // which re-runs this transform. Granting the same permission twice would
-    // grow the list without changing the effective policy.
-    const grant = (list: any[], entry: any) => {
-      if (!list.some((p) => p?.action === entry.action && p?.resource === entry.resource && p?.effect === entry.effect)) list.push(entry)
-    }
     this.registrations.push(
       await this.ctx.agent.transform((editor: any) => {
         editor.update(name, (agent: any) => {
           agent.name = "Goal verifier"
           agent.description = "Independent read-only verifier for goal completion claims."
-          agent.mode = "subagent"
-          agent.hidden = true
-          grant(agent.permissions, { action: "*", resource: "*", effect: "deny" })
-          grant(agent.permissions, { action: "read", resource: "*", effect: "allow" })
-          grant(agent.permissions, { action: "glob", resource: "*", effect: "allow" })
-          grant(agent.permissions, { action: "grep", resource: "*", effect: "allow" })
-          grant(agent.permissions, { action: "goal_verdict", resource: "*", effect: "allow" })
+          readOnlyVerifier(agent)
         })
         for (const agent of editor.list()) {
           if (String(agent.id) === name || String(agent.id).startsWith(`${name}-`)) continue
@@ -2977,15 +2912,16 @@ export class GoalApp {
     switch (sub) {
       case "status": {
         const state = this.stateFor(sessionID)
-        if (!state) return say(this.listText() || "No goal in this session. /goal new <what you want> writes one; /goal start <slug> runs an existing one.")
+        if (!state) return say(listText(this.list()) || "No goal in this session. /goal new <what you want> writes one; /goal start <slug> runs an existing one.")
         // T171 — a contract with a cleo block also shows the read-only rollup.
-        const rollup = await this.cleoRollupFor(state)
-        void this.rpc?.events.emit("notice", { sessionID, level: "info", text: this.statusText(state, rollup), panel: true }).catch(() => {})
+        const rollup = await cleoRollupFor(this.contractOf(state), state)
+        const view = this.view(state)
+        void this.rpc?.events.emit("notice", { sessionID, level: "info", text: view ? statusText(view, rollup) : `${state.slug}: ${state.status}`, panel: true }).catch(() => {})
         return
       }
       case "list": {
         const archived = this.registry.list().filter((g) => g.project === this.rootReal && g.archived)
-        const live = this.listText() || `No live goals in ${this.store.roots.goalsRel}/.`
+        const live = listText(this.list()) || `No live goals in ${this.store.roots.goalsRel}/.`
         const all = arg.toLowerCase() === "all"
         const archivedText = all
           ? archived.map((g) => `${g.slug} — archived (${g.status})`).join("\n")
@@ -3125,7 +3061,7 @@ export class GoalApp {
           const slug = parts[1]
           const state = slug ? ([...this.runs.values()].find((r) => r.slug === slug) ?? this.store.readRun(slug)) : this.stateFor(sessionID)
           if (!state) return say(slug ? `No goal "${slug}" here.` : "No goal in this session. /goal start <slug> runs one.", "warning")
-          const rollup = await this.cleoRollupFor(state)
+          const rollup = await cleoRollupFor(this.contractOf(state), state)
           return say(rollup ? cleoRollupReport(rollup) : `${state.slug} has no cleo saga/epics/tasks in its contract, so there is nothing to roll up.`, rollup ? "info" : "warning")
         }
         if (what === "sync") {
@@ -3180,25 +3116,8 @@ export class GoalApp {
     await this.ctx.session.prompt({ sessionID, text: prompt, skills: [{ id: "write-goal" }], metadata: { goal: { kind: "owner-intent" } } } as any)
   }
 
-  /** T171 — the read-only rollup for a live goal; see `cleoRollupFor` in ./cleo-host. */
-  private async cleoRollupFor(state: RunState): Promise<CleoRollup | undefined> {
-    return cleoRollupFor(this.contractOf(state), state)
-  }
-
-  private statusText(state: RunState, rollup?: CleoRollup): string {
-    const v = this.view(state)
-    if (!v) return `${state.slug}: ${state.status}`
-    return statusText(v, rollup)
-  }
-
-  private listText(): string { return listText(this.list()) }
-
   list(): GoalSummary[] {
     return projectInventory(this.store, this.runs.values(), { launches: this.launches.all() })
-  }
-
-  private async inventory(): Promise<GoalSummary[]> {
-    return this.withSessionMetadata(this.list())
   }
 
   /** One goal's full inventory record, with its criteria/constraints details. */
@@ -3226,8 +3145,6 @@ export class GoalApp {
 
   // ───────────────────────────── store migration (T188)
 
-  private storeMigrationPlan() { return storeMigrationPlan({ root: this.root, roots: this.store.roots }) }
-
   /**
    * T188: the goal-side migration surface.
    *
@@ -3239,7 +3156,7 @@ export class GoalApp {
    */
   private async migrateStore(sessionID: string, confirm: boolean) {
     return this.serial(async () => {
-      const planned = this.storeMigrationPlan()
+      const planned = storeMigrationPlan(this.approvalStore)
       if ("refusal" in planned) return { ok: false, actionExecuted: false, message: planned.refusal }
       const { plan } = planned
       if (!confirm) return plan
@@ -3286,7 +3203,7 @@ export class GoalApp {
         // is not "read-only"; the divergence has exactly one supported fix and
         // it must be named here instead of a generic refusal.
         const liveGoal = [...this.runs.values()].find((s) => s.slug === selected.slug && !isTerminal(s.status))
-        const divergent = liveGoal && this.divergenceOf(liveGoal)
+        const divergent = liveGoal && divergenceOf(this.store, liveGoal)
         if (liveGoal && divergent)
           return { ok: false, actionExecuted: false, target: targetOf(liveGoal), message: `${divergenceRefusal(liveGoal, divergent)} No ${action} was executed.` }
         // T163/D9 repair: the locked bytes themselves may fail the CURRENT
@@ -3326,7 +3243,7 @@ export class GoalApp {
         // T106/C2: a divergence is its own cause with its own fix; offering
         // the impossible amendment review (or a resume choice) first wastes
         // the round. The staged review stays pending and revives after recovery.
-        const divergent = this.divergenceOf(state)
+        const divergent = divergenceOf(this.store, state)
         if (divergent) return { ok: false, actionExecuted: false, target: targetOf(state),
           message: `${divergenceRefusal(state, divergent)} No ${action} question or amendment review was offered.` }
         const amendment = this.amendmentReviews.all().find((p) => p.slug === state.slug && ["pending", "interrupted", "executing"].includes(p.status))
@@ -3492,7 +3409,7 @@ export class GoalApp {
         const state = this.runs.get(event.sessionID)
         const live = [...this.runs.values()].filter((s) => !isTerminal(s.status))
         const contract = state && this.contractOf(state)
-        if (event.tool === "question" && state && contract && isActive(state.status) && contract.autonomy.questions === "defer" && !this.ownedDecisionQuestion(event.sessionID, event.input) && !this.ownedLaunchQuestion(event.sessionID, event.input) && !this.ownedAmendmentQuestion(event.sessionID, event.input))
+        if (event.tool === "question" && state && contract && isActive(state.status) && contract.autonomy.questions === "defer" && !this.ownsQuestion(event.sessionID, event.input))
           // T075 exception: the ENGINE-initiated decision form (askDecisionForm's
           // prompt) is the owner's ask — the worker's own questions stay deferred.
           throw new Error("Goal mode defers questions to the owner during a run. Make the most reasonable reversible choice and note it as an assumption in goal_progress, or call goal_block if this truly needs the owner.")
@@ -3538,7 +3455,7 @@ export class GoalApp {
           const launches = this.launches.all(input.sessionID).map(launchView)
           return { view: state ? (this.view(state) ?? null) : null, launches, engine: { id: this.instanceId, startedAt: this.capturedAt, recovered: this.startupRecovered, ...contractProviderStatus() } }
         },
-        list: async () => ({ goals: await this.inventory(), directory: this.root }),
+        list: async () => ({ goals: await this.withSessionMetadata(this.list()), directory: this.root }),
         details: async (input: { key: string }) => ({ goal: await this.goalDetails(input.key) }),
         review: async (input: { sessionID: string; decisionId?: string }) => {
           try { return { ok: true, message: await this.reviewDecision(input.sessionID, input.decisionId) } }
@@ -3610,7 +3527,7 @@ export class GoalApp {
           const goal = await this.goalDetails(args.key)
           return goal ? { goal } : { goal: null, message: `No goal has key ${args.key}. Call goal_inventory for current keys (terminal:true for terminal or archived goals); a key changes when a run restarts or is archived.` }
         }
-        return inventoryDigest(await this.inventory(), { includeTerminal: args.terminal === true, offset: typeof args.offset === "number" ? args.offset : 0 })
+        return inventoryDigest(await this.withSessionMetadata(this.list()), { includeTerminal: args.terminal === true, offset: typeof args.offset === "number" ? args.offset : 0 })
       }),
       tool("review", "Re-present this session's pending engine decision in a native owner form after dismissal/commentary. Optional decisionId selects the exact review; this never approves, resumes or executes an operation. Expired reviews need a new review; changed target generations are refused.", { properties: { decisionId: { type: "string", minLength: 1, maxLength: 256 } } }, async (args, context) => this.reviewDecision(context.sessionID, args.decisionId ? String(args.decisionId) : undefined)),
       tool("resolve_amendment", "Resolve an exact staged amendment from the actual owner's latest Composer chat. The host fetches that user message and binds it once; tool-supplied text, quoted/conditional/stale/replayed consent cannot authorize anything. No sidebar/manual command or fabricated form reply. The host honors explicit owner continuation (resume/continue/get it done) after accepting this reviewed next lock even if the optional hint is omitted or false. A true continueGoal hint still requires that same actual owner directive; it never approves criteria.", {
@@ -3628,7 +3545,13 @@ export class GoalApp {
           change: { type: "object", additionalProperties: false, properties: { text: { type: "string", maxLength: 4000 }, topics: { type: "array", items: { type: "string", enum: [...INTERVIEW_TOPICS] } } }, description: "Optimize only: the requested change and the decisions it touches; only those reopen." },
           contradicts: { type: "array", items: { type: "string", enum: [...INTERVIEW_TOPICS] }, description: "Answers the owner's words now contradict; reopen exactly these." },
         },
-      }, async (args) => this.interview(args)),
+      }, async (args) => interviewPlan({
+        list: () => this.list(),
+        readContract: (slug) => this.store.readContract(slug),
+        runOf: (slug, runId) => runOf(this.reads, slug, runId),
+        contractOf: (state) => this.contractOf(state),
+        ledger: (slug, event) => { this.store.ledger(slug, event) },
+      }, args)),
       tool("prepare_launch", "Validate and stage an exact goal contract for native owner review and same/fresh-session launch. Runs the project goal inventory + intent/outcome triage first and refuses a duplicate as continue/repair/consolidate with the existing goal/run/lock named; only genuinely new work reaches owner review. The host executes the owner's choice directly, including after reload or an interrupted question result. Preparation is not permission to start or approve yourself.", { properties: { slug: { type: "string", pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$", maxLength: 64 }, fresh: { type: "boolean" } }, required: ["slug"] }, async (args, context) => this.prepareLaunch(context.sessionID, String(args.slug), args.fresh === true)),
       tool("provenance", "Report the actual server PID, location, installed Git revision and loaded server/UI/skill artifact hashes for this goal session. Never substitute an unscoped shared-service or newest-cache lookup for this evidence.", { properties: {} }, async (_args, context) => ({ ...await this.provenance(context.sessionID) })),
       // T188: read-only on purpose. A migration relocates owner-owned history;
@@ -3638,7 +3561,7 @@ export class GoalApp {
         if (args.confirm === true)
           return { ok: false, refused: true, actionExecuted: false,
             message: "A store migration moves owner-owned goal history; only the owner's native confirmation can authorize it. Nothing was moved. Ask the owner to run /goal migrate confirm and answer the review." }
-        const planned = this.storeMigrationPlan()
+        const planned = storeMigrationPlan(this.approvalStore)
         return "refusal" in planned ? { ok: false, actionExecuted: false, message: planned.refusal } : planned.plan
       }),
       tool("status", "Show the active goal: status, criteria board, plan, budget, last verdict. Cheap; use it after a compaction or when unsure what remains.", { properties: {} }, async (_args, context) => {
@@ -3760,7 +3683,7 @@ export class GoalApp {
           this.factsOf(context.sessionID).busy = true
           const chat = await this.launchFromOwnerChat(context.sessionID, String(args.slug), args.fresh === true)
           if (chat !== undefined) return chat
-          const approval = this.launchApproval(context.sessionID)
+          const approval = launchApproval(this.approvalStore, context.sessionID, this.options.launchApprovalMs)
           if (!approval) {
             // T068: a refusal names what was observed so the agent can
             // self-correct instead of guessing between never-asked, wrong
@@ -3768,7 +3691,7 @@ export class GoalApp {
             // disk (any age); a wrong label is known from the last form
             // answer in memory.
             const seen = this.factsOf(context.sessionID).lastFormAnswer
-            const diskRecord = this.readLaunchApprovals()[context.sessionID]
+            const diskRecord = readLaunchApprovals(this.approvalStore)[context.sessionID]
             const matched = (label?: string) => !!label && (label === LAUNCH_LABEL || label.startsWith(LAUNCH_LABEL))
             const detail = diskRecord && matched(diskRecord.label) && Date.now() - diskRecord.at > this.options.launchApprovalMs
               ? `the approval expired (a ${Math.round(this.options.launchApprovalMs / 60_000)}-minute window; restarts keep it until then)`
@@ -3781,7 +3704,7 @@ export class GoalApp {
           }
           if (!approval.slug || !approval.lock || approval.fresh !== false || approval.slug !== String(args.slug) || args.fresh === true)
             throw new Error("Legacy launch approval does not bind this goal/contract/mode. Use goal_prepare_launch for an exact native review; nothing started.")
-          this.clearLaunchApproval(context.sessionID)
+          clearLaunchApproval(this.approvalStore, context.sessionID)
           return this.startGoal(context.sessionID, String(args.slug), "tool", { expectedLock: approval.lock, decisionId: `legacy:${approval.formID}` })
         },
       ),

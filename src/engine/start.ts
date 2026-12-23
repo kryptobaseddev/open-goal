@@ -139,7 +139,8 @@ export type StartRefused = {
 /** The shape of a goal's id: a path can never be one. */
 export const SLUG_SHAPE = /^[a-z0-9][a-z0-9-]*$/
 
-const canonical = (p: string) => {
+/** The real path, or the path itself when it does not resolve. */
+export const canonical = (p: string) => {
   try {
     return realpathSync(p)
   } catch {

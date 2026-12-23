@@ -269,24 +269,9 @@ var isTerminal = (s) => TERMINAL.includes(s);
 
 // src/tui/dashboard.ts
 var DASHBOARD_TABS = ["now", "progress", "decisions", "goals"];
-var STATUS2 = {
-  running: { icon: "\u25B6", label: "running", tone: "success" },
-  waiting: { icon: "\u25F7", label: "waiting", tone: "info" },
-  verifying: { icon: "\u25D0", label: "verifying", tone: "info" },
-  paused: { icon: "\u23F8", label: "paused", tone: "warning" },
-  blocked: { icon: "\u26D4", label: "blocked", tone: "error" },
-  needs_review: { icon: "\u2691", label: "needs review", tone: "warning" },
-  budget_limited: { icon: "\u2298", label: "budget used", tone: "warning" },
-  backstop_limited: { icon: "\u23F1", label: "turn backstop", tone: "warning" },
-  complete: { icon: "\u2713", label: "complete", tone: "success" },
-  failed: { icon: "\u2717", label: "failed", tone: "error" },
-  aborted: { icon: "\u25A0", label: "aborted", tone: "muted" },
-  superseded: { icon: "\u21E2", label: "superseded", tone: "muted" }
-};
-var statusOf2 = (s) => STATUS2[s] ?? { icon: "\xB7", label: s, tone: "muted" };
 var provenCount = (view) => view.criteria.filter((c) => c.status === "pass").length;
 function cardCompactLines(view, now, width = 40) {
-  const st = statusOf2(view.status);
+  const st = statusOf(view.status);
   const lines = [];
   const head = "\u25CE Goal";
   const right = `${st.icon} ${st.label}`;
@@ -416,7 +401,7 @@ function dialogDigest(title, text, maxLines = 14, maxCols = 100, store) {
 `);
 }
 function dashboardLines(view, tab, now, width = 46, goals = []) {
-  const st = statusOf2(view.status);
+  const st = statusOf(view.status);
   const lines = [];
   const emit = (text, tone, bold = false) => {
     for (const part of wrap(text, width))
