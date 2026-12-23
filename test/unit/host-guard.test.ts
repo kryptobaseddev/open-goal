@@ -401,6 +401,14 @@ describe("HostGuard with one file guarded (T214)", () => {
     // round 3: no false refusal of a heredoc body or a read-only command that main allows
     for (const command of ["cd ~ && python3 - <<'EOF'\nprint(1)\nEOF", "cd ~ && cat <<-EOF\n\tsee open-(goal|x) and f(1)\n\tEOF", "ls ~/*(/)", "cat ~/.local/share/opencode/@(goal-lineage.json|x)"])
       expect({ command, refused: homeGuard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+    // round 4: an input redirection reads its target; sudo and env options are skipped; a quoted
+    // heredoc delimiter with a space is read whole
+    for (const command of [`cat < ${dir}/@(goal-lineage.json|x)`, `wc -l < ${dir}/open-(goal|x)`, `head -1 < ${dir}/@(open-goal|x)`, `sudo -n cat ${dir}/@(goal-lineage.json|x)`, `env -i cat ${dir}/@(goal-lineage.json|x)`, `sudo -u root head ${dir}/@(goal-lineage.json|x)`])
+      expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+    for (const command of ["cat < ~/@(a|b)", 'cd ~ && cat <<"END X"\nprint(1) open-(goal|x)\nEND X'])
+      expect({ command, refused: homeGuard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
+    for (const command of [`cat <> ${dir}/@(goal-lineage.json|x)`, `sudo -n rm -f ${dir}/@(goal-lineage.json|x)`, `env -i rm -rf ${dir}/@(open-goal|x)`, `for f in ${dir}/@(open-goal|x); do rm -rf "$f"; done`, `cat <<"END X"\nbody\nEND X\nrm -rf ${dir}/@(open-goal|x)`])
+      expect(refused(guard, command)).toEqual({ command, refused: true })
     for (const command of [`cat ${dir}/open-(goal|x)/f`, `ls ${dir}/@(open-goal|x)`, `head -n 3 ${dir}/@(goal-lineage.json|x)`, `grep -r x ${dir}/open-(goal|x) 2>&1 | wc -l`])
       expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
     // harmless: a copy moved aside, project-local globs and groups, functions, subshells, prose

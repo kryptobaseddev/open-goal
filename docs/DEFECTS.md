@@ -455,7 +455,7 @@ accidents, not adversaries".
 
 **What is refused** `HostGuard` (`src/server/host-guard.ts`) refuses a zsh or extglob alternation glob
 (`open-(goal|x)`, `@(a|b)`, `+(…)`, `!(…)`, `*(…)`, `?(…)`, zsh's `(a|b)` as an argument) in a
-word a command may write (a redirection's target, or an argument of a command that is not read-only)
+word a command may write (an output redirection's target, or an argument of a command that is not read-only)
 when its static directory is in or above a guarded path. Read-only commands (`cat`, `ls`, `head` and
 the like) and heredoc bodies are not judged by this pass, as main never judged them.
 

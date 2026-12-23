@@ -179,13 +179,20 @@ function groupEnd(command: string, open: number): number | undefined {
 const hasBar = (text: string) => /\|/.test(text.replace(/\\.|'[^']*'|"(?:\\.|[^"\\])*"/g, ""))
 const GROUP_KEYWORDS = /^(?:if|then|else|elif|fi|do|done|while|until|for|in|case|esac|function|time|coproc|repeat|select|exec|nohup|command|builtin|sudo|env|-p|[0-9]+|!|\{|\})$/
 
-/** The name of the command a simple command's words run (keywords, assignments and prefixes such as sudo or env skipped), or "" when none is left. */
+/** Keywords before a command's name. "for" and "select" are not among them: their word list is judged as a write (round 4). */
+const NAME_KEYWORDS = /^(?:if|then|else|elif|fi|do|done|while|until|case|esac|function|coproc|repeat|[0-9]+|!|\{|\})$/
+/** The options of a prefix command that take the next word as their value. */
+const PREFIX_VALUES: Record<string, RegExp> = { sudo: /^-[ugCDhprTU]$/, env: /^-[uCS]$/, nice: /^-n$/, timeout: /^-[sk]$/, stdbuf: /^-[ioe]$/ }
+
+/** The name of the command a simple command's words run (keywords, assignments and prefixes such as
+ *  sudo or env skipped with their options), or "" when none is left; "for" or "select" for a loop's word list. */
 function commandName(words: string[]): string {
   let w = words.map((x) => (shellWords(x) ?? [x]).join(""))
-  while (w.length && (KEYWORDS.has(w[0]!) || GROUP_KEYWORDS.test(w[0]!) || ASSIGNMENT.test(w[0]!))) w = w.slice(1)
+  while (w.length && (NAME_KEYWORDS.test(w[0]!) || ASSIGNMENT.test(w[0]!))) w = w.slice(1)
   while (w.length && PREFIXES.has(w[0]!)) {
+    const values = PREFIX_VALUES[w[0]!]
     w = w.slice(1)
-    while (w.length && (w[0]!.startsWith("-") || ASSIGNMENT.test(w[0]!) || /^[0-9]+[smhd]?$/.test(w[0]!))) w = w.slice(1)
+    while (w.length && (w[0]!.startsWith("-") || ASSIGNMENT.test(w[0]!) || /^[0-9]+[smhd]?$/.test(w[0]!))) w = w.slice(values?.test(w[0]!) ? 2 : 1)
   }
   return (w[0] ?? "").split("/").pop() ?? ""
 }
@@ -194,15 +201,15 @@ function commandName(words: string[]): string {
  *  +(…), !(…), *(…), ?(…), zsh's (a|b) as an argument), read from the raw command with quotes and
  *  escapes skipped when matching its parentheses. A group glued to a word counts; one standing
  *  alone counts when it holds a "|" and follows an argument, never a keyword. $( and =( are not
- *  groups, nor is an empty (). Only a word that may be written counts (round 3): a redirection's
- *  target, or a word of a command that is not read-only (cat, ls, head and the like may read the
+ *  groups, nor is an empty (). Only a word that may be written counts (round 3): an output
+ *  redirection's target (round 4: an input one is read), or a word of a command that is not read-only (cat, ls, head and the like may read the
  *  store); a heredoc's body is text, never read. This only feeds a refusal: the command is still
  *  parsed as before. */
 export function globGroups(command: string): string[] {
   const out: string[] = []
   let start = 0
   let words: string[] = [] // the words read so far of the current simple command
-  let redirected = false // the word being read is a redirection's target
+  let redirected: "in" | "out" | false = false // the word being read is a redirection's target: read (<) or written (>, >>, >|, &>, <>)
   const heredocs: string[] = []
   const word = (i: number) => {
     const w = command.slice(start, i)
@@ -225,7 +232,7 @@ export function globGroups(command: string): string[] {
         const last = before.split(/\s+/).pop() ?? ""
         const glued = prefix !== "" && !GROUP_KEYWORDS.test(prefix)
         const alone = prefix === "" && before !== "" && !/[;&|(){}<>]$/.test(before) && !GROUP_KEYWORDS.test(last) && hasBar(command.slice(i + 1, end))
-        const written = redirected || !READ_ONLY.has(commandName(words))
+        const written = redirected === "out" || (!redirected && !READ_ONLY.has(commandName(words)))
         if ((glued || alone || (at < i && hasBar(command.slice(i + 1, end)))) && written) out.push(prefix)
         i = end
         continue
@@ -240,7 +247,11 @@ export function globGroups(command: string): string[] {
       if (command[j] === "-") j++
       while (command[j] === " " || command[j] === "\t") j++
       let k = j
-      while (k < command.length && !/[\s;&|<>()]/.test(command[k]!)) k++
+      // a quoted delimiter is read whole, spaces and all ("END X")
+      while (k < command.length && !/[\s;&|<>()]/.test(command[k]!)) {
+        const q = command[k]
+        if (q === "'" || q === '"') { const end = command.indexOf(q, k + 1); k = end < 0 ? command.length : end + 1 } else k++
+      }
       heredocs.push(command.slice(j, k).replace(/['"\\]/g, ""))
       i = k - 1
       start = k
@@ -263,8 +274,10 @@ export function globGroups(command: string): string[] {
     }
     if (c === ">" || c === "<") {
       word(i)
+      // an input redirection (<, <&) reads its target; <> opens it for writing too
+      const out = c === ">" || command[i + 1] === ">"
       if (command[i + 1] === "&" || command[i + 1] === ">" || command[i + 1] === "|") { i++; start = i + 1 }
-      redirected = true
+      redirected = out ? "out" : "in"
       continue
     }
     if (c === "&" && command[i + 1] === ">") { word(i); continue }
