@@ -28,6 +28,7 @@ open.
 | D14 | The continue-work oracle races the automatic start | low | **fixed in 0.13.0 (T177)** |
 | D15 | The lineage lock's residual race: a witnessed entry can be lost, and a restored lock can block writers | low | **by design** (T291) |
 | D16 | The host guard reads a zsh or extglob alternation glob only at the top level of a command | low | **by design** (T291) |
+| D17 | Mixed versions sharing a project: a 0.14.0 server can lose an owner-review record after a crash, and cannot break a dead lock this version left | low | **by design** (T312): upgrade all servers |
 
 ---
 
@@ -470,3 +471,22 @@ directory. Distinct directories (a relative `cd` at each level) can still double
 per level, so one call may make at most 256 such checks; past that it refuses (fail closed, T306).
 
 **Required check (T308)** any HostGuard change runs `bun scripts/guard-compare.ts` (1322 fixed and 4000 seeded random commands against `origin/main`; exits 1 on any lost refusal).
+
+---
+
+## D17 — the owner-review lock across versions *(by design, T312)*
+
+**Severity** low. **Status** **by design**: a limit of running mixed versions, found in the #131 review.
+
+**What can happen** the owner-review store (`src/engine/owner-reviews.ts`) writes under `<store>.lock`. Since
+T311 the lock names its owner (pid, start time, token) and is broken only by `breakStale`, one breaker at a
+time. A 0.14.0 server writes a bare pid and, finding that pid dead, reads and then unlinks the lock in two
+steps. When servers of both versions share one project:
+
+- after a crash leaves a dead lock, a 0.14.0 server can unlink a lock another writer has just claimed in
+  its place, so two writers update the store at once and one record is lost. It is rare (a crash, then an
+  exact interleaving), and every version before T311, main included, has the same race on its own;
+- a 0.14.0 server cannot break a dead lock this version left: it reads the JSON owner as a pid, gets no
+  number, and waits until its lock wait runs out. This version breaks a 0.14.0 bare-pid lock by liveness.
+
+**What to do** upgrade every server that shares a project; do not run 0.14.0 beside this version.
