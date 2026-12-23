@@ -84,10 +84,12 @@ const EPSILON = 1e-9
 /** The author and its lineage, trimmed: nobody here may sit on the panel. */
 const excluded = (request: Pick<DeciderRequest, "author" | "exclude">) => [...new Set([request.author, ...(request.exclude ?? [])].map((id) => id.trim()).filter(Boolean))]
 
-/** Why a request cannot be decided at all (a threshold outside [0, 1], NaN included), else undefined. Pure. */
+/** Why a request cannot be decided at all (a threshold outside [0, 1], NaN included, or a blank author), else undefined. Pure. */
 export function invalidRequest(request: DeciderRequest): string | undefined {
   if (!unit(request.threshold)) return `the threshold ${String(request.threshold)} is not a number in [0, 1]`
   if (!text(request.goal?.slug) || !text(request.goal?.runId)) return "the request names no goal slug and run id"
+  // A blank author with an empty exclude leaves nobody excluded, so the author's lineage could vote.
+  if (!text(request.author)) return "the request names no author"
   if (!Array.isArray(request.exclude) || !request.exclude.every((id) => typeof id === "string")) return "the request carries no author lineage (exclude)"
   return undefined
 }
