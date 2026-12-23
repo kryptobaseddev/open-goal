@@ -3,9 +3,12 @@
 //   opencode       the in-process engine knows its harness, package version and drivable surfaces (OPENCODE_ADAPTER)
 //   claude/codex   named by CLEO's Stop dispatcher in CLEO_HOOK_PROVIDER; version and capabilities stay null
 //                  ("not known on this path"), never an empty array pretending to be a set
-//   kimi           CLEO_HOOK_PROVIDER=kimi; the one profile that withholds a capability (`continuation`, Stop re-trigger limit)
+//   kimi           CLEO_HOOK_PROVIDER=kimi; withholds `continuation` (Stop re-trigger limit)
+//   hermes         no dispatcher value names it: reached only by name (adapterFor)
+//   antigravity    no dispatcher value names it either (review of #164): reached only by name, and it declares nothing
 // Anything else is `unknown`. A transcript never renames the harness, and there is deliberately no second convention
-// (no OCGOAL_HARNESS variable, no --harness flag). Matrix: docs/research/harness-adapter.md, test/unit/harness-matrix.test.ts.
+// (no OCGOAL_HARNESS variable, no --harness flag). A run recorded for a harness no dispatcher value names is reported under
+// that recorded name (capabilities.ts reportingAdapter). Matrix: docs/research/harness-adapter.md, test/unit/harness-matrix.test.ts.
 
 import { HARNESS_NAMES, OPENCODE_ADAPTER, type HarnessIdentity, type HarnessName } from "./harness"
 

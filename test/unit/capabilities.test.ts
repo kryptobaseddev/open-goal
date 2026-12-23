@@ -48,15 +48,20 @@ describe("what a contract needs from its harness (T213)", () => {
 })
 
 describe("the refusal is keyed on a declared capability, never on a harness name (T213)", () => {
-  test("OpenCode meets every need; a tick harness meets none of the three for a goal that asks for all", () => {
+  test("OpenCode meets every need; a tick harness without a runner meets none of the three for a goal that asks for all, and Claude Code and Codex miss only the owner's approval", () => {
     const asking = contract(COMMAND + HUMAN + VERIFIER, "strict")
     expect(missingCapabilities(adapterFor("opencode"), asking)).toEqual([])
-    expect(missingCapabilities(adapterFor("claude"), asking).map((need) => need.capability)).toEqual(["verifier", "humanApproval"])
-    expect(missingCapabilities(adapterFor("codex"), asking).map((need) => need.capability)).toEqual(["verifier", "humanApproval"])
+    // T210: the verifier runs on Claude Code and Codex as a detached read-only round, so the two miss only the approval
+    for (const name of ["claude", "codex"] as const) expect(missingCapabilities(adapterFor(name), asking).map((need) => need.capability), name).toEqual(["humanApproval"])
+    // Hermes, and a harness the dispatcher did not name, have no runner: all three
+    for (const name of ["hermes", "unknown"] as const) expect(missingCapabilities(adapterFor(name), asking).map((need) => need.capability), name).toEqual(["verifier", "humanApproval"])
     // Kimi cannot keep working either (T211)
     expect(missingCapabilities(adapterFor("kimi"), asking).map((need) => need.capability)).toEqual(["verifier", "humanApproval", "continuation"])
     // and a host-only goal is runnable where there is a loop
     expect(missingCapabilities(adapterFor("claude"), contract(COMMAND))).toEqual([])
+    // a verifier criterion alone is runnable on Claude Code and Codex now, and still refused by name where there is no runner
+    for (const name of ["claude", "codex"] as const) expect(missingCapabilities(adapterFor(name), contract(COMMAND + VERIFIER)), name).toEqual([])
+    for (const name of ["hermes", "unknown"] as const) expect(missingCapabilities(adapterFor(name), contract(COMMAND + VERIFIER)).map((need) => need.capability), name).toEqual(["verifier"])
   })
 
   test("a harness named like a tick harness but declaring the surface is not refused", () => {
@@ -70,18 +75,25 @@ describe("the refusal is keyed on a declared capability, never on a harness name
 
 describe("the refusal names the harness, what asks for it, and the way out (T213)", () => {
   test("one criterion", () => {
-    const need = missingCapabilities(adapterFor("claude"), contract(COMMAND + VERIFIER))[0]
-    expect(unsupportedCapability(adapterFor("claude"), need)).toBe(
+    // T210: Claude Code runs the verifier now, so the refusal is shown for a harness whose declaration withdraws it. The
+    // text keys on the capability, never on the name.
+    const withdrawn: HarnessAdapter = { ...adapterFor("claude"), capabilities: { ...adapterFor("claude").capabilities, verifier: false } }
+    const need = missingCapabilities(withdrawn, contract(COMMAND + VERIFIER))[0]
+    expect(unsupportedCapability(withdrawn, need)).toBe(
       "Claude Code cannot run this goal: criterion C3 needs the independent verifier, which this harness does not provide here. Run it on a harness that provides the independent verifier, or make C3 a host check with verification mode host.",
     )
   })
 
   test("several criteria, and the mode", () => {
-    const [verifier, human] = missingCapabilities(adapterFor("codex"), contract(COMMAND + HUMAN + VERIFIER, "strict"))
-    expect(unsupportedCapability(adapterFor("codex"), verifier)).toContain("criterion C3; verification mode strict need the independent verifier, which this harness does not provide here.")
-    expect(unsupportedCapability(adapterFor("codex"), human)).toBe(
+    const asking = contract(COMMAND + HUMAN + VERIFIER, "strict")
+    // Codex runs the verifier (T210), so for this goal it misses only the approval
+    const [human] = missingCapabilities(adapterFor("codex"), asking)
+    expect(unsupportedCapability(adapterFor("codex"), human!)).toBe(
       "Codex cannot run this goal: criterion C2 needs an approval from the owner that the worker cannot forge, which this harness does not provide here. Run it where the owner's approval cannot be forged, or make C2 a host check.",
     )
+    // Hermes has no runner: the verifier criterion and the strict mode ask for it together
+    const [verifier] = missingCapabilities(adapterFor("hermes"), asking)
+    expect(unsupportedCapability(adapterFor("hermes"), verifier!)).toContain("Hermes cannot run this goal: criterion C3; verification mode strict need the independent verifier, which this harness does not provide here.")
   })
 
   test("two human criteria, named together", () => {
@@ -98,8 +110,15 @@ describe("the refusal names the harness, what asks for it, and the way out (T213
     expect(unsupportedCapability(adapterFor("kimi"), need)).toBe(
       "Kimi Code cannot run this goal: every goal needs a way to keep the agent working after a turn ends, which this harness does not provide here. Run it on a harness that keeps an agent working turn after turn.",
     )
+    // Review of #164: Antigravity, by name, has no loop either
+    expect(unsupportedCapability(adapterFor("antigravity"), missingCapabilities(adapterFor("antigravity"), contract(COMMAND))[0]!)).toBe(
+      "Antigravity cannot run this goal: every goal needs a way to keep the agent working after a turn ends, which this harness does not provide here. Run it on a harness that keeps an agent working turn after turn.",
+    )
+    // and when nothing at all names the harness, the label says so rather than "this harness"
     const unknown = missingCapabilities(adapterFor("unknown"), contract(COMMAND + HUMAN)).find((n) => n.capability === "humanApproval")
-    expect(unsupportedCapability(adapterFor("unknown"), unknown!)).toContain("This harness cannot run this goal: criterion C2 needs")
-    expect(Object.keys(HARNESS_LABEL).sort()).toEqual(["claude", "codex", "hermes", "kimi", "opencode", "unknown"])
+    expect(unsupportedCapability(adapterFor("unknown"), unknown!)).toContain("An unnamed harness (CLEO's Stop dispatcher declared none) cannot run this goal: criterion C2 needs")
+    expect(HARNESS_LABEL.unknown).not.toMatch(/\b[Tt]his harness\b/)
+    expect(Object.keys(HARNESS_LABEL).sort()).toEqual(["antigravity", "claude", "codex", "hermes", "kimi", "opencode", "unknown"])
+    expect(Object.keys(HARNESS_LABEL).every((name) => HARNESS_LABEL[name as keyof typeof HARNESS_LABEL].length > 0)).toBe(true)
   })
 })

@@ -40,6 +40,7 @@ import { cleoRollupReport } from "../engine/cleo-rollup"
 import { HUMAN_DECISION_TIMEOUT_MS, acceptedDecisionAgents, humanDecisionCriterion, humanLineage, ownCleoIdentity, verifyHumanDecision, type HumanDecisionProof } from "../engine/human-decision"
 import { admitStart, canonical, commitStart, type StartPorts } from "../engine/start"
 import { OPENCODE_ADAPTER, hasWriteGuard, type HarnessAdapter } from "../engine/harness"
+import { TOOLS_REMEDY, capabilityReport } from "../engine/capabilities"
 import { buildPostGoalSummary } from "../summary/build"
 import { completionAudit } from "../summary/audit"
 import { M, ownerTargetRefusal, renderMessage, type EngineMessage } from "./messages"
@@ -92,6 +93,7 @@ import { delegationDecision, isDelegable, repoPath, reviewedDecision, type Commi
 import { LineageStore, lineageAtSight as sightOf, lineageKey, lineageOf, type Lineage } from "../engine/lineage-store"
 import { verifyClaim, type HumanDecisionCheck, type VerifierVerdict } from "../verify/pipeline"
 import { compactTranscript, contractVerifierModel, exchangeEmpty, parseFallbackVerdicts, verdictsFromTranscript, verifierCause } from "../verify/verifier-transcript"
+import { verifierPrompt } from "../verify/verifier-prompt"
 import { demotionReason } from "../verify/evidence"
 import { captureEnvironment, compareEnvironment, environmentLine } from "../verify/environment"
 import { runShell } from "../util/shell"
@@ -2077,22 +2079,8 @@ export class GoalApp {
     try {
       digestRel = relative(this.root, this.store.evidence(state.slug, state.runId, `git-history-turn-${state.turn}-${Date.now()}`, { schema: "opencode-goal/git-history/v1", digest }))
     } catch { digestRel = undefined }
-    const lines: string[] = []
-    lines.push("You are an independent completion verifier. You did not do this work and you gain nothing if it passes. Fail closed: a criterion is proven only if you can quote file text that proves it.")
-    lines.push(`Goal outcome: ${contract.outcome}`)
-    lines.push("Criteria to judge:")
-    for (const c of criteria) lines.push(`- ${c.id}: ${c.statement}${c.check.kind === "verifier" ? `\n    question: ${c.check.ask}` : "\n    (the host check passed; confirm the work genuinely satisfies the statement, not just the check)"}`)
-    lines.push("Host check results (trusted):")
-    for (const r of host) lines.push(`- ${r.id} ${r.pass ? "PASS" : "FAIL"}: ${r.detail.split("\n")[0]}`)
-    if (state.claim) {
-      lines.push("The worker's claim (untrusted; check it, do not believe it):")
-      lines.push(`  ${state.claim.summary}`)
-      for (const [id, note] of Object.entries(state.claim.evidence)) lines.push(`  ${id}: ${note}`)
-    }
-    lines.push(`Repository history digest (host-provided and authoritative; you have no shell):\n${digest}`)
-    if (digestRel) lines.push(`A quotable copy is saved inside the project at ${digestRel}; read it and quote a line from it when a criterion is about commit history.`)
-    if (readRoots.length) lines.push(`Besides the project, the owner lets you READ (never write) these paths: ${readRoots.join(", ")}. Every other path outside the project is denied.`)
-    lines.push("Use read, glob and grep to inspect the repository. Then call goal_verdict exactly once with one entry per criterion above: verdict proven, not_proven or contradicted; a one-line reason; and for proven, evidence items with the file path (relative to the project root) and a verbatim quote of at least one full line. Do not answer in prose instead of calling the tool. If the tool is unavailable or fails, reply with ONLY a fenced json block as your final message: ```json {\"verdicts\":[{\"id\":\"C1\",\"verdict\":\"proven\",\"reason\":\"...\",\"evidence\":[{\"path\":\"relative/path\",\"quote\":\"verbatim line\"}]}]} ```")
+    // T210: the lines are built in one place for both paths; with the goal_verdict tool offered, they are what was built here before.
+    const lines = verifierPrompt({ contract, criteria, host, claim: state.claim, digest, digestRel, readRoots })
     try {
       // Empty exchanges are retried once and always recorded; verifierTimeoutMs is the per-round budget, each round gets it in full.
       const perRoundMs = Math.max(Math.max(1, this.options.verifierMinRoundMs), this.options.verifierTimeoutMs)
@@ -3615,7 +3603,8 @@ export class GoalApp {
     // A path without tools (the CLEO tick) is not this engine at all, so this is
     // the honest guard rather than registering tools nothing could call.
     if (!this.adapter.capabilities.tools) {
-      this.store.ledger("_errors", { type: "tools-unsupported", harness: this.adapter.name })
+      // T210: said in the ledger with the harness's name, what needs the tools and the way out, no longer a bare line under _errors.
+      this.store.ledger("_errors", { ...capabilityReport(this.adapter, { capability: "tools", neededBy: ["every goal tool"], remedy: TOOLS_REMEDY }), type: "capability-unsupported", source: "engine" })
       return
     }
     // Goal tools are registered codemode:false (never in Code Mode's catalog), so every description says to call them by name.

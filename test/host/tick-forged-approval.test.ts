@@ -131,6 +131,8 @@ describe.each(RUNNERS)("a forged sign-off is refused by the tick (T214, %s)", (_
     expect(readFileSync(p.runFile, "utf8")).toBe(before)
     const said = readFileSync(p.ledgerFile, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((event) => event.type === "capability-unsupported")
     expect(said).toHaveLength(1)
-    expect(said[0]).toMatchObject({ runId: "run1", harness: "claude", needs: [{ capability: "humanApproval", neededBy: ["C2"] }], source: "tick" })
+    // T210: one event per capability, carrying the report, where the tick used to write a list of needs
+    expect(said[0]).toMatchObject({ runId: "run1", harness: "claude", harnessVersion: null, capability: "humanApproval", neededBy: ["C2"], source: "tick" })
+    expect(said[0]).not.toHaveProperty("needs")
   }, 30000)
 })

@@ -152,7 +152,10 @@ describe("a Stop on a harness that cannot run the goal never drives it (T213)", 
     const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "claude-code" }, payload: stop })
     expect(JSON.parse(result.stdout)).toEqual({ final: false }) // held, not driven
     expect(result.log.join(" ")).toContain("not driven from claude - Claude Code cannot run this goal: criterion C1 needs an approval from the owner that the worker cannot forge, which this harness does not provide here.")
-    expect(h.events).toMatchObject([{ type: "capability-unsupported", runId: "r1", harness: "claude", needs: [{ capability: "humanApproval", neededBy: ["C1"] }], source: "tick" }])
+    // T210: one event per capability, carrying the report, where the tick used to write a list of needs
+    expect(h.events).toMatchObject([{ type: "capability-unsupported", runId: "r1", harness: "claude", harnessVersion: null, capability: "humanApproval", neededBy: ["C1"], source: "tick" }])
+    expect(h.events[0]).not.toHaveProperty("needs")
+    expect(h.events[0]!.text).toBe("Claude Code cannot run this goal: criterion C1 needs an approval from the owner that the worker cannot forge, which this harness does not provide here. Run it where the owner's approval cannot be forged, or make C1 a host check.")
     expect(h.events).toHaveLength(1) // the turn was not recorded
     expect(JSON.stringify(h.runs.get(SLUG))).toBe(before)
   })
@@ -204,13 +207,29 @@ describe("a Stop on a harness that cannot run the goal never drives it (T213)", 
     expect(result.log.join(" ")).toContain("did not pass verification")
   })
 
-  test("the other needs are left to the refusals that already handle them: a verifier criterion is not held here", async () => {
-    // T147 fails such a criterion closed at verification, with a reason the agent sees; holding it here would replace that with an unexplained hold. test/unit/harness-matrix.test.ts holds that behaviour.
+  test("a verifier criterion is not held here: on a harness with no verifier it is reported, by name, and left to verification (T210)", async () => {
+    // Unlike an approval the worker cannot forge, this need does not hold the session: the goal goes on, and at verification
+    // the criterion's detail is the same report (test/unit/tick-capability-report.test.ts drives that through the real wiring).
+    // The old tick reported this need to nobody: no event, and a bare "verifier unavailable" at verification.
+    const withVerifier = parseContract(GOAL.replace("check: {kind: file, path: proof.txt}", 'check: {kind: verifier, ask: "is it so?"}'), { slug: SLUG }).contract!
+    const h = storeWith(withVerifier, unrecorded())
+    // "hermes" is no dispatcher value, so this is the unnamed harness, which has no runner at all
+    const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "hermes" }, payload: stop })
+    expect(h.events.filter((e) => e.type === "capability-unsupported")).toMatchObject([
+      { type: "capability-unsupported", runId: "r1", harness: "unknown", harnessVersion: null, capability: "verifier", neededBy: ["C1"], source: "tick" },
+    ])
+    expect(result.log.join(" ")).toContain("goal demo: An unnamed harness (CLEO's Stop dispatcher declared none) cannot run this goal: criterion C1 needs the independent verifier, which this harness does not provide here.")
+    expect(result.log.join(" ")).not.toContain("not driven")
+    expect(JSON.parse(result.stdout).decision).toBe("block") // continued, not held
+  })
+
+  test("and under Claude Code, which runs the verifier (T210), the same verifier criterion is unsupported by nobody: no event", async () => {
     const withVerifier = parseContract(GOAL.replace("check: {kind: file, path: proof.txt}", 'check: {kind: verifier, ask: "is it so?"}'), { slug: SLUG }).contract!
     const h = storeWith(withVerifier, unrecorded())
     const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "claude-code" }, payload: stop })
     expect(h.events.some((e) => e.type === "capability-unsupported")).toBe(false)
     expect(result.log.join(" ")).not.toContain("not driven")
+    expect(result.log.join(" ")).not.toContain("cannot run this goal")
   })
 
   test("a goal this harness can run is driven as before", async () => {
