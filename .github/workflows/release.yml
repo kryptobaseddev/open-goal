@@ -45,8 +45,10 @@ jobs:
       # fail the release run.
       # A release must come from main. v0.12.0 was tagged and published from a
       # branch commit while main carried the previous version; every goal check
-      # passed because the goal engine cannot see the release pipeline.
-      - name: Tag must be on main
+      # passed because the goal engine cannot see the release pipeline. The tag
+      # must also contain main: v0.14.0 was tagged from a main older than #114
+      # and shipped without that fix (T303).
+      - name: Tag must be main's tip
         run: |
           git fetch --no-tags origin main
           bun scripts/check-release-ancestry.ts --tag "$GITHUB_REF_NAME" --main origin/main

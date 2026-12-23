@@ -11,7 +11,8 @@
 The steps are in AGENTS.md under "Releasing". A `v*` tag runs `.github/workflows/release.yml`, which refuses to
 publish unless both release guards pass against the tag:
 
-- `bun scripts/check-release-ancestry.ts --tag vX.Y.Z --main origin/main`: the tag is on main.
+- `bun scripts/check-release-ancestry.ts --tag vX.Y.Z --main origin/main`: the tag is on main and contains it, so
+  it is main's tip; otherwise it names the newest main commit the tag lacks (T303).
 - `bun scripts/check-changelog-ancestry.ts X.Y.Z --ref vX.Y.Z`: every PR the `## X.Y.Z` CHANGELOG section
   cites as `(#NNN)` has a merge commit that is an ancestor of the tag (T312). Run both before tagging.
 
