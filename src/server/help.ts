@@ -27,7 +27,7 @@ export function goalHelp({ version, goalsRel, archiveRel, legacyGoalsRel, legacy
     "- `/goal rebase [<commit>]` — owner-only: move the run's baseline to a commit (default HEAD) so a merged oracle update no longer trips INTEGRITY; the contract, its lock and its protect list stay unchanged, and changes after the new commit are still caught",
     `- \`/goal archive\` — demote a finished goal to ${archiveRel}/ (never deleted)`,
     `- \`/goal migrate [confirm]\` — plan (dry run) or, after the native owner confirmation, copy finished goals from the legacy ${legacyGoalsRel ?? goalsRel}/ into ${goalsRel}/; the legacy copy is kept and live runs are skipped`,
-    "- `/goal approve <C#>` · `/goal reject <C#> <why>` — owner sign-off for human criteria",
+    "- `/goal approve <C#>` · `/goal reject <C#> <why>` — your sign-off on a `human` criterion (one without `owner: true` is routine: a CLEO decider or a lead outside the goal's lineage may also settle it, through `ocg approve`)",
     "- `/goal validate <slug>` · `/goal list [all]` — validate a contract; list live (or +archived) goals",
     "- `/goal reload` — after a plugin hot-load: re-announce the tool/command surface and mirror disk runs into this server; writes nothing and resumes nothing",
     "- `/goal cleo [install|init|sync|rollup]` — probe the CLEO CLI and this project's .cleo workspace (initialized / uninitialized / CLI absent); `install` and `init` run the exact documented command only on your explicit choice, never silently and never with sudo; `sync` writes per-gate evidence through the CLI; `rollup` shows proven vs unproven saga/epic work read-only",
@@ -64,5 +64,6 @@ export function goalHelp({ version, goalsRel, archiveRel, legacyGoalsRel, legacy
     "- Supersession replaces a goal: `supersedes: <slug>@<lock>` in the new contract; live predecessors need your explicit acknowledgment.",
     "- Describe changes in the Composer; goal_propose_amendment stages an exact diff, then goal_resolve_amendment binds genuine owner chat once. No sidebar Accept or manual command is required.",
     "- Every accepted amendment is a generation-bound, audit-trailed re-lock: the prior generation is retained, changed criteria reset and re-verify, and acceptance resumes the run in the same act.",
+    "- A `human` criterion without `owner: true` may also be settled through CLEO (`ocg approve <slug> --criterion <C#> --run <runId> --lock <lock> --decision <id>`). Only the owner's own answer settles anything unless `OCGOAL_DECIDER_AGENTS` names the CLEO agent ids whose stored decisions may settle it: owner configuration in the verifying process's environment, never a contract or a run record, and empty by default. List only agent ids that no worker in this project runs as, because any process can set `CLEO_AGENT_ID` for its own cleo call. The engine's own decider records carry no identity, and are refused as stored decisions until CLEO can attest the recorder.",
   ].join("\n")
 }

@@ -12,7 +12,7 @@ export type TickOptions = {
   projectRoot: string
   /** The dispatcher's environment (CLEO_HOOK_PROVIDER, CLEO_GOAL_TICK_DEADLINE_MS, ...); default process.env. Read, never changed. */
   env?: Readonly<Record<string, string | undefined>>
-  /** CLEO's typed reads; the tick reads nothing from CLEO today. */
+  /** CLEO's typed reads. Accepted for one call shape and unused today: the tick reads nothing else from CLEO. A CLEO-routed sign-off (T278) is re-verified through the cleo CLI (`OCGOAL_CLEO_BIN`), not through this reader, because its two reads are argv-bound until the CLI lands them (src/engine/human-decision.ts). */
   cleo?: CleoReader
   /** Each line `ocg tick` writes to stderr, as it happens; default dropped. */
   log?: (line: string) => void

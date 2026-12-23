@@ -16,7 +16,14 @@ export type ContainsCheck = { kind: "contains"; path: string; text?: string; reg
 export type AbsentCheck = { kind: "absent"; pattern: string; paths?: string[] }
 export type DiffCheck = { kind: "diff"; paths: string[] }
 export type VerifierCheck = { kind: "verifier"; ask: string }
-export type HumanCheck = { kind: "human"; ask: string }
+/**
+ * T278 — a criterion only a person can judge. `owner: true` names the owner
+ * alone (a personal sign-off the owner asked for). Absent, the criterion is
+ * routine: the owner may still answer it, and so may a decider CLEO accepted
+ * from outside the goal's lineage (`ocg approve`, src/engine/human-decision.ts).
+ * The parser takes only the literal `true`.
+ */
+export type HumanCheck = { kind: "human"; ask: string; owner?: true }
 
 export type Check = CommandCheck | FileCheck | ContainsCheck | AbsentCheck | DiffCheck | VerifierCheck | HumanCheck
 

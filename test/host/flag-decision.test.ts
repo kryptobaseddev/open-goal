@@ -26,10 +26,12 @@ const DIST = join(import.meta.dir, "..", "..", "dist", "cli.js")
 // T198/T297: a fixture `cleo` on PATH. `decide status` answers from CLEO_FIXTURE_STATE; `decide ask` answers
 // each of the three flag questions from CLEO_FIXTURE_Q1..Q3 ("yes 0.9"); `memory decision-store` gives D-ids in
 // order. Every call is logged as one line beside this file (a multi-line --state is flattened), so a test can
-// prove what was and was not asked.
+// prove what was and was not asked. T278: each call also logs the CLEO_AGENT_ID it was spawned with, as
+// "<argv> agent=<id>" in cleo-agents.jsonl, so a test can prove the engine stamped no identity of its own.
 const CLEO = `#!/bin/sh
 dir="$(dirname "$0")"
 printf '%s\\n' "$(printf '%s' "$*" | tr '\\n' ' ')" >> "$dir/cleo-calls.jsonl"
+printf '%s\\n' "$(printf '%s' "$*" | tr '\\n' ' ') agent=\${CLEO_AGENT_ID:-<unset>}" >> "$dir/cleo-agents.jsonl"
 case "$1" in
   --version) echo '{"success":true,"data":{"version":"0.0.0-fixture"}}' ;;
   doctor) echo '{"success":true,"data":{"projectId":"fixture"}}' ;;
@@ -94,6 +96,14 @@ function toolTexts(host: Host): string[] {
 async function cleoCalls(host: Host): Promise<string[]> {
   return (await host.readProject(".bin/cleo-calls.jsonl").catch(() => "")).trim().split("\n").filter(Boolean)
 }
+
+/** T278: every cleo call with the CLEO_AGENT_ID it was spawned with, as "<argv> agent=<id>" (the fixture's own second log). */
+async function cleoAgentCalls(host: Host): Promise<string[]> {
+  return (await host.readProject(".bin/cleo-agents.jsonl").catch(() => "")).trim().split("\n").filter(Boolean)
+}
+
+/** The calls the engine's internal decider makes: decide status, decide ask, memory decision-store. */
+const isDeciderCall = (call: string) => call.startsWith("decide ") || call.includes("memory decision-store")
 
 /** A session the harness parents to `parentID`: what a subagent the worker spawned looks like to the host. */
 async function childSession(host: Host, parentID: string): Promise<string> {
@@ -261,6 +271,13 @@ describe("the flag path's internal decision (T297)", () => {
       expect(asks[0]).toContain(`Worker's claim (NOT verified; the worker raised this flag): C2 is contradictory. Reason: ${REASON}`)
       expect(asks[0].indexOf("Worker's claim")).toBeGreaterThan(asks[0].indexOf("Host receipts"))
       expect(calls.filter((c) => c.includes("memory decision-store"))).toHaveLength(2)
+      // T278 (round 3): the engine sets no CLEO_AGENT_ID of its own on the decider's calls; whatever agent id they carry is the
+      // server's environment, inherited. An agent id a caller sets for itself is no proof (a worker shell can run
+      // `CLEO_AGENT_ID=… cleo memory decision-store`), so the records the engine's decider stores are refused as stored
+      // decisions for a human criterion until CLEO can attest the recorder. The id the engine once stamped itself must not return.
+      const stamped = (await cleoAgentCalls(host)).filter(isDeciderCall)
+      expect(stamped).toHaveLength(6) // decide status, decide ask and decision-store, for each of the two decisions
+      expect(stamped.some((call) => call.endsWith("agent=open-goal-decider"))).toBe(false)
 
       // AC7: the worker can write neither run.json nor the ledger, so it cannot forge a second decided pass
       const refused = toolTexts(host).filter((t) => /owned by the owner and the host/.test(t))
@@ -296,7 +313,8 @@ describe("the flag path's internal decision (T297)", () => {
       expect(fallback(events)[0].decisionId).toMatch(/^D\d+$/)
       expect(fallback(events)[0].detail).toContain("answered no with confidence 0.95 (threshold 0.75)")
       expect(events.some((e) => e.type === "decision" && e.kind === "needs_review")).toBe(false) // today's flag stop is a notice, not a form
-      expect(w.notices.map((n) => String(n.text)).some((t) => t.startsWith(`Goal needs review: ${stopped.reason}.`))).toBe(true)
+      // The review notice follows the ledger line; on a slow host it can land a moment later (one CI run in twenty), so it is waited for, not assumed.
+      expect(await until(() => (w.notices.map((n) => String(n.text)).some((t) => t.startsWith(`Goal needs review: ${stopped.reason}.`)) ? true : undefined), 15000)).toBe(true)
       expect(await transcriptHas(host, sessionID, "◎ C2 flag not decided inside the system (answered-no")).toBe(true)
       expect((await cleoCalls(host)).filter((c) => c.startsWith("decide ask"))).toHaveLength(1)
       w.off()

@@ -125,7 +125,7 @@ execution:
 meta: {created: "2026-10-02T23:20:00Z", author: owner, source: write-goal@1.0.0, lock: null}
 ```
 
-**Check kinds:** `command` (`run`, `expect: {exit | stdout_contains | stdout_regex | json}`, `timeout`, `runs`, `live`), `file` (exists / not exists), `contains` (path + text|regex), `absent` (pattern must match nothing — negative space such as "no `TODO(checkout)` remains"), `diff` (paths unchanged since start), `verifier` (semantic; judged by the read-only verifier with quotes), `human` (owner sign-off at the end, e.g. visual review).
+**Check kinds:** `command` (`run`, `expect: {exit | stdout_contains | stdout_regex | json}`, `timeout`, `runs`, `live`), `file` (exists / not exists), `contains` (path + text|regex), `absent` (pattern must match nothing — negative space such as "no `TODO(checkout)` remains"), `diff` (paths unchanged since start), `verifier` (semantic; judged by the read-only verifier with quotes), `human` (a sign-off, e.g. visual review). T278: a `human` criterion is routine unless it carries `owner: true` — the owner, a CLEO decider or a lead outside the goal's lineage may settle it, through a decision recorded for that criterion; `owner: true` reserves it for the owner, and the validator warns (never errors) when a human check leaves it out.
 
 **Validator** (`write-goal/scripts/validate_goal.py`, python + pyyaml — the repo's only dependency) rejects: no essential criterion; a criterion with no failable check; zero non-goals; vague adjectives without a metric ("fast", "robust", "clean", "properly"); unknown check kinds; `protect` globs matching nothing; missing budget; duplicate IDs. With `--probe` it dry-runs each command once and records the **baseline** (a bug-fix goal *should* start red).
 
@@ -316,7 +316,7 @@ Where the code differs from the proposal above:
 | `/goal` output | Notices over RPC (toast / alert dialog in the TUI); **no transcript messages**, except one synthetic "Goal complete" message | A synthetic message landed inside the turn a command started |
 | Session panel dashboard | **Not built yet**; `/goal status` and the palette open an alert dialog with the full status | Scope for v0.1 |
 | Local plugin directory entry | Root files `server.ts`, `tui.tsx`, `rpc.ts` re-export `src/`; package `exports` point at the same files | OpenCode resolves `<dir>/server` for local directories and package exports only for installed packages |
-| Verification of `human` criteria | `/goal approve C3` or the palette's "Goal: approve a criterion"; approving while `needs_review` re-runs verification | |
+| Verification of `human` criteria | `/goal approve C3` or the palette's "Goal: approve a criterion"; approving while `needs_review` re-runs verification. T278: a routine criterion (no `owner: true`) may also be settled through CLEO (`ocg approve <slug> --criterion … --decision <id>`), and verification honours that word only after the engine re-verifies the decision through the cleo CLI: the owner's own answer, or a stored decision the lead's agent recorded from outside the lineage while the host's session list is complete | |
 
 ## As built — v0.2.0 (2026-10-03)
 

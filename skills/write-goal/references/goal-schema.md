@@ -36,7 +36,13 @@ The plugin's parser (`src/contract/parse.ts` in opencode-goal) is the source of 
   statement: WHEN … THE … SHALL …        # binary, specific
   essential: true                         # default true; optional criteria never block completion
   check: { kind: …, … }
+- id: C3
+  statement: the owner personally accepted the release
+  essential: true
+  check: { kind: human, ask: "Do you, the owner, accept the release?", owner: true }   # owner-named: only when the owner asks for a personal sign-off
 ```
+
+A `kind: human` criterion is routine unless it carries `owner: true`: the owner may still answer it, and so may a decider CLEO accepted from outside the goal's lineage (a lead, System One or a non-author council panel), through a decision recorded for exactly that criterion of that run (`ocg pending --json` lists the question; `ocg approve|reject` settles it). `owner: true` makes the criterion the owner's alone: only the owner's own answer counts. Write it only when the owner asks for a personal sign-off. A human check without the field draws a warning from `goal_validate` (never an error), so the choice is seen at review.
 
 | `check.kind` | Fields | Passes when |
 |---|---|---|
@@ -46,7 +52,7 @@ The plugin's parser (`src/contract/parse.ts` in opencode-goal) is the source of 
 | `absent` | `pattern` (extended regex), `paths` | `git grep` finds no match (goal state excluded) |
 | `diff` | `paths` (globs) | none changed since the run started |
 | `verifier` | `ask` | the read-only verifier answers proven with quotes the host finds verbatim in the files |
-| `human` | `ask` | the owner approves it (`/goal approve C3`) |
+| `human` | `ask`, `owner` (optional) | the owner approves it (`/goal approve C3`), or — unless `owner: true` — a decider CLEO accepted from outside the goal's lineage settles it through a recorded decision (`ocg approve`) |
 
 ## Workstreams (T169)
 
@@ -79,6 +85,6 @@ workstream and the aggregate, and a workstream never creates a second goal.
 
 ## Validator messages
 
-Errors: wrong schema · bad or mismatched id · missing title / intent.verbatim / outcome · no non-goals · no criteria · no essential criterion · criterion id not `C<n>` · missing statement · missing or unknown check kind · missing kind fields (run, path, pattern, paths, ask, text|regex) · invalid regex · non-positive timeout · invariant with a non-host kind · duplicate ids · plan id not `S<n>` · unknown `proves`/`depends_on` · dependency cycle · bad budget values or unknown budget keys · bad autonomy / verification values · `decide_threshold` outside 0.5 (inclusive) to below 1 · invalid YAML (with a hint for unquoted `: `).
+Errors: wrong schema · bad or mismatched id · missing title / intent.verbatim / outcome · no non-goals · no criteria · no essential criterion · criterion id not `C<n>` · missing statement · missing or unknown check kind · missing kind fields (run, path, pattern, paths, ask, text|regex) · `owner` on a check that is not `kind: human`, or with a value other than the literal `true` · invalid regex · non-positive timeout · invariant with a non-host kind · duplicate ids · plan id not `S<n>` · unknown `proves`/`depends_on` · dependency cycle · bad budget values or unknown budget keys · bad autonomy / verification values · `decide_threshold` outside 0.5 (inclusive) to below 1 · invalid YAML (with a hint for unquoted `: `).
 
-Warnings: title over 80 chars · outcome reads as an activity · vague words without a number (outcome and statements) · no host-checkable essential criterion.
+Warnings: title over 80 chars · outcome reads as an activity · vague words without a number (outcome and statements) · no host-checkable essential criterion · a `kind: human` check without `owner` (`criteria[N].check.owner`: the criterion is routine; `goal_validate` shows it, the contract still parses and its lock is unchanged).

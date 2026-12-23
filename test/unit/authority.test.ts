@@ -241,6 +241,18 @@ describe("T297: listHostSessions says whether the host's list is whole", () => {
     expect(await listHostSessions(hangsLater, ROOT, WORKER, 50)).toMatchObject({ complete: false, why: expect.stringContaining("did not settle") })
   })
 
+  test("T297 AC6: a list that settles only after its deadline is incomplete, even when a busy loop held the timer back", async () => {
+    // Each page answers at once, but the loop is then blocked synchronously past the deadline: the timer cannot fire,
+    // and the read's continuations run before the due timer does.
+    const pages = pagedHost({ [ROOT]: TREE, "": TREE })
+    const busy = { list: async (query: Record<string, unknown>) => { const page = await pages.list(query); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); return page } }
+    expect(await listHostSessions(busy, ROOT, WORKER, 10)).toEqual({ sessions: [], complete: false, why: "the host's session list did not settle within 10 ms" })
+    // So no deadline is too small to hold: 0 keeps the list incomplete on a host whose list always answers.
+    expect(await listHostSessions(pages, ROOT, WORKER, 0)).toEqual({ sessions: [], complete: false, why: "the host's session list did not settle within 0 ms" })
+    // The same pages under the deadline are whole.
+    expect(await listHostSessions(pages, ROOT, WORKER, 5000)).toMatchObject({ complete: true })
+  })
+
   test("cross-directory: the worker is in this directory's list, its subagent is filed under another; the unfiltered list finds it", async () => {
     const here: SessionLink[] = [{ id: WORKER }, { id: "other" }]
     const everywhere: SessionLink[] = [...here, { id: "sub", parentID: WORKER }, { id: "deep", parentID: "sub" }]

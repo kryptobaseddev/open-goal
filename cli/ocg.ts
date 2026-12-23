@@ -21,6 +21,17 @@
 //   ocg claim   The agent-side claim surface for a harness that has no OCG tools:
 //               it records a claim on the live run through OCG's own store, so the
 //               next tick can verify it. (OpenCode agents use the goal_claim tool.)
+//   ocg pending --json
+//               every kind:human criterion a live run still waits for, with the
+//               exact question to route: one JSON line, read-only.
+//   ocg approve <slug> --criterion <C-id> --run <runId> --lock <lock> --decision <id>
+//   ocg reject  (the same flags)
+//               settle one kind:human criterion through a CLEO decision: the
+//               decision is proven through the cleo CLI (it names this criterion
+//               of this run and was decided by the owner, or by a decider
+//               outside the goal's lineage whose agent OCGOAL_DECIDER_AGENTS
+//               accepts) before the receipt is written. With that variable
+//               unset only the owner's own answer settles anything.
 //
 // We deliberately do NOT install our own Stop hook in any harness: CLEO's
 // dispatcher owns Stop, and a second entry would tick twice.
@@ -45,6 +56,7 @@ import { AttributionStore, opencodeDataDir, writeStartRecord } from "../src/engi
 import { admitStart, commitStart, SLUG_SHAPE, type StartPorts } from "../src/engine/start"
 import { parseProvenance, splitValueFlags, START_VALUE_FLAGS, startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
 import { GoalStateError, readTier } from "../src/cli/goal-state"
+import { DECISION_USAGE, decisionRefusal, decideThroughCleo, parseDecisionArgs, pendingDecisions } from "../src/cli/human-decisions"
 
 // T281: `--session=id` and the like are the same flags as `--session id`.
 const argv = splitValueFlags(process.argv.slice(2))
@@ -135,6 +147,13 @@ const USAGE = [
   "       cleo-goal tick   (reads the harness Stop JSON on stdin; writes JSON on stdout)",
   "usage: ocg tick   (alias; same contract)",
   "       cleo-goal claim --summary <text> [--evidence C1=<note> ...]",
+  "       cleo-goal pending --json   (every kind:human criterion a live run still waits for, with the question to route; read-only)",
+  "       cleo-goal approve <slug> --criterion <C-id> --run <runId> --lock <lock> --decision <cleo decision id>   (settle a kind:human criterion through a proven CLEO decision; reject takes the same flags)",
+  "                env OCGOAL_DECIDER_AGENTS=<id,id,…> — the CLEO agent ids whose stored decisions may settle a routine human",
+  "                criterion (owner configuration in this process's environment, never a contract; empty by default, so",
+  "                only the owner's own answer settles anything). List only agent ids that no worker in this project runs",
+  "                as: any process can set CLEO_AGENT_ID for its own cleo call. The engine's own decider records carry no",
+  "                identity, and are refused as stored decisions until CLEO can attest the recorder.",
   "       cleo-goal start <slug> --session <harness session id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--json]   (start a validated goal on this harness)",
 ]
 const usage = (): never => {
@@ -346,6 +365,38 @@ if (sub === "claim") {
   console.error(`ocg claim: recorded on ${live.slug} (turn ${live.turn})`)
   process.stdout.write(`${JSON.stringify({ ok: true, slug: live.slug, turn: live.turn, criteria: Object.keys(evidence) })}\n`)
   process.exit(0)
+}
+
+// T278: a kind:human criterion decided through CLEO (src/cli/human-decisions.ts).
+// `pending` reads; `approve|reject` prove the decision through the cleo CLI
+// and write the receipt only when it is proven. One JSON line on stdout for
+// every answer: `{ok:true, …}`, or `{ok:false, code, reason}` with exit 1.
+if (sub === "pending") {
+  if (!argv.includes("--json")) usage()
+  try {
+    answer({ ok: true, pending: pendingDecisions(store) }, 0)
+  } catch (error) {
+    const refusal = decisionRefusal(error)
+    console.error(`ocg pending: ${refusal.reason}`)
+    answer(refusal, 1)
+  }
+}
+
+if (sub === "approve" || sub === "reject") {
+  const parsed = parseDecisionArgs(argv.slice(1))
+  if (!parsed.ok) {
+    console.error(`ocg ${sub}: ${parsed.reason}\n${DECISION_USAGE}`)
+    process.exit(2)
+  }
+  try {
+    const receipt = await decideThroughCleo({ root, slug: parsed.slug, act: sub, flags: parsed.flags, store, env: process.env })
+    console.error(`ocg ${sub}: ${receipt.criterion} ${receipt.act === "approve" ? "approved" : "rejected"} on ${parsed.slug} (run ${parsed.flags.run.trim()}) through CLEO decision ${receipt.decision} by ${receipt.decider}. A running engine takes the receipt at the goal's next verify or resume (/goal reload mirrors it first).`)
+    answer(receipt, 0)
+  } catch (error) {
+    const refusal = decisionRefusal(error)
+    console.error(`ocg ${sub}: ${refusal.reason}`)
+    answer(refusal, 1)
+  }
 }
 
 if (sub !== "tick") usage()
