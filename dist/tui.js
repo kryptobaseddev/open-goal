@@ -94,7 +94,7 @@ var GoalRpc = {
           sessionID: { type: "string" },
           kind: { type: "string" },
           decisionId: { type: "string" },
-          via: { type: "string", enum: ["form", "dialog", "form-guidance", "amendment-invalidated"] }
+          via: { type: "string", enum: ["form", "dialog", "form-guidance", "amendment-invalidated", "withdrawn"] }
         },
         required: ["sessionID", "kind", "via"],
         additionalProperties: true

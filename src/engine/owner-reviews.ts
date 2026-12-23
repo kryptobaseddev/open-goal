@@ -18,12 +18,14 @@ export type ReviewRequest = {
   issuerPID: number
   /** T309: when the issuing process started (epoch ms), so a reused pid is not taken for it. */
   issuerStartedAt?: number
-  status: "pending" | "interrupted" | "executing" | "succeeded" | "rejected" | "commented" | "cancelled" | "expired" | "failed"
+  status: "pending" | "interrupted" | "executing" | "succeeded" | "rejected" | "commented" | "cancelled" | "expired" | "failed" | "withdrawn"
   formID?: string
   fieldKey?: string
   choiceValues?: Record<string, string>
   result?: string
   comment?: string
+  /** T313: the session that withdrew this review before the owner answered. */
+  withdrawnBy?: string
   /** Authenticated owner-message identity, when this is a direct owner command. */
   ownerMessageID?: string
 }
@@ -193,6 +195,16 @@ export class OwnerReviewStore<T extends ReviewRequest> {
       delete p.formID
       delete p.fieldKey
       delete p.choiceValues
+      return p
+    })
+  }
+  /** T313: take back an unanswered review, one way and under the lock, so a
+   * reservation racing it either wins (and this returns undefined) or loses. */
+  withdraw(id: string, by: string, result: string): T | undefined {
+    return this.mutate((data) => {
+      const p = data.requests[id]
+      if (!p || !["pending", "interrupted"].includes(p.status)) return undefined
+      Object.assign(p, { status: "withdrawn", withdrawnBy: by, result })
       return p
     })
   }

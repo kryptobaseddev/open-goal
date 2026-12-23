@@ -1148,6 +1148,14 @@ export class GoalApp {
   }
 
   private async resolveDecisionForm(request: DecisionRequest, answer: Record<string, unknown>) {
+    if (request.status === "withdrawn") {
+      // T313: an answer to a withdrawn decision's old form is refused, never executed.
+      const message = `Decision ${request.id} was withdrawn by session ${request.withdrawnBy} before it was answered; nothing executed.`
+      this.store.ledger(request.slug, { type: "decision-form-operation-failed", decision: request.id, ok: false, message })
+      this.noticeM(request.sessionID, M.ownerOperationFailed(message))
+      void this.rpc?.events.emit("decision.failed", { sessionID: request.sessionID, decisionId: request.id, message }).catch(() => {})
+      return
+    }
     if (!["pending", "expired"].includes(request.status) || request.issuerPID !== process.pid && processAlive(request.issuerPID)) return
     if (request.status === "expired" || reviewExpired(request)) {
       const message = "Decision review expired; nothing executed. Request the exact review again."
@@ -1223,6 +1231,58 @@ export class GoalApp {
       const next = this.decisions.reopenForm(p.id)
       if (next) await this.askDecisionForm(next.sessionID, next.slug, next.kind, next.id, next.message)
     }
+  }
+
+  /**
+   * T313: the session that raised a pending owner-operation decision (a
+   * goal_manage or migrate confirmation), or a lead above it, withdraws it
+   * before the owner answers. Engine-raised decisions (a review, a protected
+   * change, completion) are the owner's and are not withdrawn here. Withdrawn
+   * is final: the form closes, the decision is never re-presented, and its old
+   * form, nonce or dialog is refused as withdrawn. Nothing executes.
+   */
+  private async withdrawDecision(sessionID: string, decisionId: string): Promise<string> {
+    return this.serial(async () => {
+      const request = this.decisions.get(decisionId)
+      if (!request) throw new Error(`Unknown decision ${decisionId}; nothing was withdrawn.`)
+      if (request.kind !== "owner-operation")
+        throw new Error(`Decision ${decisionId} is a ${request.kind} decision the engine raised; only the owner answers it. Nothing was withdrawn.`)
+      if (!["pending", "interrupted"].includes(request.status))
+        throw new Error(`Decision ${decisionId} is already ${request.status}; nothing was withdrawn. ${request.result ?? ""}`.trim())
+      const as = await this.withdrawerOf(request, sessionID)
+      if (!as) throw new Error(`Only the session that raised decision ${decisionId} (${request.sessionID}), or a lead above it, can withdraw it; this session is neither. Nothing was withdrawn.`)
+      const by = as === "raiser" ? `session ${sessionID}` : `session ${sessionID}, a lead above raising session ${request.sessionID}`
+      const withdrawn = this.decisions.withdraw(decisionId, sessionID, `Withdrawn by ${by} before the owner answered; nothing executed.`)
+      if (!withdrawn) throw new Error(`Decision ${decisionId} was answered or settled meanwhile; nothing was withdrawn.`)
+      this.withdrawDecisionForm(withdrawn, { any: true })
+      if (this.pendingDecisions.get(withdrawn.sessionID)?.id === withdrawn.id) this.pendingDecisions.delete(withdrawn.sessionID)
+      if (this.pendingFormDecisions.get(withdrawn.sessionID)?.decisionId === withdrawn.id) this.pendingFormDecisions.delete(withdrawn.sessionID)
+      this.store.ledger(withdrawn.slug, { type: "decision-withdrawn", decision: withdrawn.id, kind: withdrawn.kind, raisedBy: withdrawn.sessionID, withdrawnBy: sessionID, as, actionExecuted: false })
+      const message = `Owner decision ${withdrawn.id} (${withdrawn.title}, goal ${withdrawn.slug}) was withdrawn by ${by} before it was answered; nothing executed and it will not be asked again.`
+      void this.rpc?.events.emit("decision.resolved", { sessionID: withdrawn.sessionID, kind: withdrawn.kind, decisionId: withdrawn.id, via: "withdrawn", message }).catch(() => {})
+      await this.transcript(withdrawn.sessionID, `◎ ${message}`)
+      return message
+    })
+  }
+
+  /** T313: "raiser" for the session that raised it; "lead" for a session above
+   *  the raiser: its host parent chain, or the parent or a lead above the goal
+   *  the raiser works. Undefined for anyone else. */
+  private async withdrawerOf(request: DecisionRequest, sessionID: string): Promise<"raiser" | "lead" | undefined> {
+    if (sessionID === request.sessionID) return "raiser"
+    for (let id = request.sessionID, hops = 0; hops < 16; hops++) {
+      let info: any
+      try { info = await this.ctx.session.get({ sessionID: id } as any) } catch { break }
+      const parent = (info?.data ?? info)?.parentID
+      if (!parent || parent === request.sessionID) break
+      if (parent === sessionID) return "lead"
+      id = parent
+    }
+    const run = this.knownRuns().find((r) => r.slug === request.target.slug && r.runId === request.target.runId)
+    if (!run) return undefined
+    const raiser = await this.standingIn(run, request.sessionID)
+    const actor = await this.standingIn(run, sessionID)
+    return (raiser === "worker" || raiser === "descendant") && (actor === "parent" || actor === "ancestor") ? "lead" : undefined
   }
 
   private async reviewDecision(sessionID: string, decisionId?: string) {
@@ -2212,6 +2272,7 @@ export class GoalApp {
       if (decisionId && !offered) return { ok: false, message: "That operation was not offered by this decision; nothing executed." }
       let reserved: DecisionRequest | undefined
       if (request && offered) {
+        if (request.status === "withdrawn") return { ok: false, message: `Decision ${request.id} was withdrawn by session ${request.withdrawnBy}; nothing executed.` }
         if (!["pending", "interrupted"].includes(request.status)) return { ok: false, message: "Decision already resolved, expired or executing; nothing executed." }
         const target = action === "start" && arg ? request.candidates[arg] ?? request.target : request.target
         const current = this.decisionTarget(target.slug)
@@ -3681,7 +3742,13 @@ export class GoalApp {
         }
         return inventoryDigest(await this.withSessionMetadata(this.list()), { includeTerminal: args.terminal === true, offset: typeof args.offset === "number" ? args.offset : 0 })
       }),
-      tool("review", "Re-present this session's pending engine decision in a native owner form after dismissal/commentary. Optional decisionId selects the exact review; this never approves, resumes or executes an operation. Expired reviews need a new review; changed target generations are refused.", { properties: { decisionId: { type: "string", minLength: 1, maxLength: 256 } } }, async (args, context) => this.reviewDecision(context.sessionID, args.decisionId ? String(args.decisionId) : undefined)),
+      tool("review", "Re-present this session's pending engine decision in a native owner form after dismissal/commentary. Optional decisionId selects the exact review; this never approves, resumes or executes an operation. Expired reviews need a new review; changed target generations are refused. withdraw:true with a decisionId takes back a pending goal_manage or migrate confirmation before the owner answers, from the session that raised it or a lead above that session: it closes the form, is never asked again, and executes nothing.", { properties: { decisionId: { type: "string", minLength: 1, maxLength: 256 }, withdraw: { type: "boolean", description: "Withdraw the decision named by decisionId instead of re-presenting it." } } }, async (args, context) => {
+        if (args.withdraw === true) {
+          if (!args.decisionId) throw new Error("withdraw needs the exact decisionId; nothing was withdrawn.")
+          return this.withdrawDecision(context.sessionID, String(args.decisionId))
+        }
+        return this.reviewDecision(context.sessionID, args.decisionId ? String(args.decisionId) : undefined)
+      }),
       tool("resolve_amendment", "Resolve an exact staged amendment from the actual owner's latest Composer chat. The host fetches that user message and binds it once; tool-supplied text, quoted/conditional/stale/replayed consent cannot authorize anything. No sidebar/manual command or fabricated form reply. The host honors explicit owner continuation (resume/continue/get it done) after accepting this reviewed next lock even if the optional hint is omitted or false. A true continueGoal hint still requires that same actual owner directive; it never approves criteria.", {
         properties: { decisionId: { type: "string", minLength: 1, maxLength: 256 }, action: { type: "string", enum: ["accept", "reject", "comment"] }, continueGoal: { type: "boolean" } }, required: ["decisionId", "action"],
       }, async (args, context) => this.amendmentFlow.resolveAmendmentChat(context.sessionID, { decisionId: String(args.decisionId), action: args.action, continueGoal: args.continueGoal === true })),
@@ -3725,7 +3792,7 @@ export class GoalApp {
         if (!state) return { status: "none", message: "No goal is running in this session.", ...contractProviderStatus() }
         const view = this.view(state) ?? { status: state.status }
         // T207: the most recent authority acts (parent acts and guardrail refusals).
-        const authorityActs = this.store.recent(state.slug, 1000).filter((e) => e.type === "parent-act" || e.type === "lineage-refused" || e.type === "authority-act").slice(-5)
+        const authorityActs = this.store.recent(state.slug, 1000).filter((e) => e.type === "parent-act" || e.type === "lineage-refused" || e.type === "authority-act" || e.type === "decision-withdrawn").slice(-5)
         // T239: which goal/v1 contract runtime serves this process.
         return { ...view, ...(authorityActs.length ? { authorityActs } : {}), ...contractProviderStatus() }
       }),
