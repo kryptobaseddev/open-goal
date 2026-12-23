@@ -24,7 +24,7 @@ export const STATUS: Record<string, { icon: string; label: string; tone: Tone }>
   superseded: { icon: "⇢", label: "superseded", tone: "muted" },
 }
 
-const statusOf = (s: string) => STATUS[s] ?? { icon: "·", label: s, tone: "muted" as Tone }
+export const statusOf = (s: string) => STATUS[s] ?? { icon: "·", label: s, tone: "muted" as Tone }
 
 export const fit = (text: string, width: number) => {
   const flat = text.replace(/\s+/g, " ").trim()

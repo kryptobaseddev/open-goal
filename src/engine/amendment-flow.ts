@@ -13,7 +13,6 @@
 import { statSync } from "node:fs"
 import { checkLockSettled, formatIssues, parseContract } from "../contract/provider"
 import type { Contract } from "../contract/types"
-import type { GoalTarget } from "../rpc"
 import { M, type EngineMessage } from "../server/messages"
 import { targetOf } from "../server/view"
 import { amendmentDiff, amendedState } from "./amendment"
@@ -77,11 +76,15 @@ export class AmendmentFlow {
 
   private contractOf(state: RunState): Contract | undefined { return lockedContract(this.host.store, this.host.loaded, state) }
 
-  private targetOf(state: RunState): GoalTarget { return targetOf(state) }
-
-  private divergenceOf(state: RunState): { diskLock: string; diskText: string } | undefined { return divergenceOf(this.host.store, state) }
-
-  private divergenceRefusal(state: RunState, disk: { diskLock: string }): string { return divergenceRefusal(state, disk) }
+  /** Commit an approved generation into the live run and the contract cache, then persist the run. */
+  private commitGeneration(state: RunState, approved: AmendmentRequest, contract: Contract, lock: string, text: string): RunWriteOutcome {
+    Object.assign(state, this.host.store.commitAmendment(approved))
+    delete state.claim
+    delete state.verdict
+    if (!contract.priority) delete state.priority
+    this.host.loaded.set(state.slug, { contract, lock, text })
+    return this.host.persist(state)
+  }
 
   async proposeAmendment(sessionID: string, input: { slug: string; expectedLock: string; yaml: string; rationale: string }) {
     const outcome = await this.host.serial(() => {
@@ -179,13 +182,7 @@ export class AmendmentFlow {
     const approved = this.host.amendmentReviews.writeAhead(p.id, { state: result, acceptedAt: now })
     let adopted: RunWriteOutcome
     try {
-      const applied = this.host.store.commitAmendment(approved)
-      Object.assign(state, applied)
-      delete state.claim
-      delete state.verdict
-      if (!next.priority) delete state.priority
-      this.host.loaded.set(state.slug, { contract: next, lock: nextLock, text: nextText })
-      adopted = this.host.persist(state)
+      adopted = this.commitGeneration(state, approved, next, nextLock, nextText)
     } catch (error) {
       this.host.store.ledger(state.slug, { type: "amendment-commit-interrupted", decisionId: p.id, error: String(error) })
       throw new Error(`Policy amendment commit interrupted; its journal is kept for recovery on reload: ${String(error)}`)
@@ -266,7 +263,7 @@ export class AmendmentFlow {
     const p = outcome.staged!
     await this.host.presentAmendment(p)
     const live = [...this.host.runs.values()].find((s) => s.slug === p.slug && s.runId === p.runId)
-    return { decisionId: p.id, slug: p.slug, runId: p.runId, lock: p.lock, diskLock: p.nextLock, ...(live ? { target: this.targetOf(live) } : {}), diff: p.diff, provenance: p.recovery!.provenance, status: "pending",
+    return { decisionId: p.id, slug: p.slug, runId: p.runId, lock: p.lock, diskLock: p.nextLock, ...(live ? { target: targetOf(live) } : {}), diff: p.diff, provenance: p.recovery!.provenance, status: "pending",
       ...(outcome.outsidePolicy?.length ? { outsidePolicy: outcome.outsidePolicy } : {}),
       message: "Divergence recovery review offered natively (Adopt disk version / Restore locked version / Leave unchanged). Show it to the owner; no earlier proposal or approval is counted, and the goal stays stopped." }
   }
@@ -296,13 +293,7 @@ export class AmendmentFlow {
         const result = amendedState(stopped, locked, next.contract!, request.nextLock, `owner adopted out-of-band disk contract (recovery ${request.id})`, acceptedAt)
         const approved = this.host.amendmentReviews.writeAhead(request.id, { state: result, acceptedAt })
         try {
-          const applied = this.host.store.commitAmendment(approved)
-          Object.assign(state, applied)
-          delete state.claim
-          delete state.verdict
-          if (!next.contract!.priority) delete state.priority
-          this.host.loaded.set(state.slug, { contract: next.contract!, lock: next.lock, text: request.nextText })
-          const adopted = this.host.persist(state)
+          const adopted = this.commitGeneration(state, approved, next.contract!, next.lock, request.nextText)
           this.host.amendmentReviews.update(request.id, { status: "succeeded", result: `Adopted the disk contract as ${state.lock}; the goal stays paused.` })
           this.retireAmendmentReviews(approved)
           this.invalidateOldDecision(state)
@@ -342,7 +333,7 @@ export class AmendmentFlow {
     if (!last) return { ok: false, message: "No agent-applied change is the current generation of this goal; nothing to revert." }
     const disk = this.host.store.readContract(state.slug), current = this.contractOf(state)
     const diverged = !!disk && !checkLockSettled(disk.text, state.lock).ok
-    if (!disk || diverged || !current) return { ok: false, message: disk && diverged ? this.divergenceRefusal(state, { diskLock: disk.lock }) : "The disk contract is unavailable; nothing reverted." }
+    if (!disk || diverged || !current) return { ok: false, message: disk && diverged ? divergenceRefusal(state, { diskLock: disk.lock }) : "The disk contract is unavailable; nothing reverted." }
     const priorText = this.host.store.lockedText(state.slug, state.runId, last.lock)
     const prior = parseContract(priorText, { slug: state.slug })
     if (!prior.contract || !checkLockSettled(priorText, last.lock).ok) return { ok: false, message: "The prior generation snapshot is unavailable; nothing reverted." }
@@ -374,10 +365,10 @@ export class AmendmentFlow {
     // cannot apply, so re-presenting it only burns rounds. This cause is named
     // BEFORE the generic target-changed refusal, and only for this exact
     // run/lock generation.
-    const divergent = state && state.runId === request.runId && state.lock === request.lock ? this.divergenceOf(state) : undefined
+    const divergent = state && state.runId === request.runId && state.lock === request.lock ? divergenceOf(this.host.store, state) : undefined
     if (state && divergent) {
       this.host.store.ledger(request.slug, { type: "amendment-review-divergent", decisionId: request.id, lock: request.lock, diskLock: divergent.diskLock, actionExecuted: false })
-      throw new Error(this.divergenceRefusal(state, divergent))
+      throw new Error(divergenceRefusal(state, divergent))
     }
     if (!state || isTerminal(state.status) || state.runId !== request.runId || state.lock !== request.lock || !disk?.contract || !checkLockSettled(disk.text, request.recovery ? request.nextLock : request.lock).ok)
       throw new Error("The reviewed amendment target changed; old choices cannot be reused.")
@@ -414,8 +405,8 @@ export class AmendmentFlow {
         throw new Error("Reviewed target changed; no old owner reply can approve it.")
       const alternatives = [...this.host.amendmentReviews.all(sessionID), ...this.host.launches.all(sessionID), ...this.host.decisions.all(sessionID)]
         .filter((p) => p.id !== request.id && ["pending", "interrupted"].includes(p.status) && !reviewExpired(p))
-      const divergent = this.divergenceOf(state)
-      if (divergent) throw new Error(this.divergenceRefusal(state, divergent))
+      const divergent = divergenceOf(this.host.store, state)
+      if (divergent) throw new Error(divergenceRefusal(state, divergent))
       const messages: any = await this.host.ownerMessages(sessionID)
       const source = ownerAmendmentMessage(messages?.data ?? messages, request, input.action)
       if (!source || input.continueGoal && (input.action !== "accept" || !source.continueGoal))
@@ -509,13 +500,7 @@ export class AmendmentFlow {
       const result = amendedState(stopped, prior, next.contract, request.nextLock, `owner accepted decision ${request.id}`, acceptedAt)
       const approved = this.host.amendmentReviews.writeAhead(request.id, { state: result, acceptedAt, resumes: true })
       try {
-        const applied = this.host.store.commitAmendment(approved)
-        Object.assign(state, applied)
-        delete state.claim
-        delete state.verdict
-        if (!next.contract.priority) delete state.priority
-        this.host.loaded.set(state.slug, { contract: next.contract, lock: next.lock, text: request.nextText })
-        const amended = this.host.persist(state)
+        const amended = this.commitGeneration(state, approved, next.contract, next.lock, request.nextText)
         this.host.amendmentReviews.update(request.id, { status: "succeeded", result: `Amended ${state.slug} to ${state.lock}; the goal resumes.` })
         this.retireAmendmentReviews(approved)
         if (ownerChat) this.host.journal(request.slug, amended, [{ type: "amendment-chat-resolved", decisionId: request.id, ownerMessageID: ownerChat.messageID, lock: state.lock, ok: true }])

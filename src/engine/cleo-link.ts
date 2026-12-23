@@ -10,6 +10,18 @@ export type CleoFacts = { source: "cli" | "config"; projectId?: string; projectT
 
 export type Runner = (command: string, args: string[], timeoutMs?: number) => Promise<{ stdout: string; exit: number }>
 
+/** `cleo doctor project-identity`, parsed; undefined when the CLI fails, times out, prints nothing or prints no JSON. */
+async function projectIdentity(run: Runner, timeoutMs: number): Promise<{ parsed: any; data: any } | undefined> {
+  try {
+    const { stdout, exit } = await run("cleo", ["doctor", "project-identity"], timeoutMs)
+    if (exit !== 0 || !stdout.trim()) return undefined
+    const parsed = JSON.parse(stdout)
+    return { parsed, data: parsed?.data ?? parsed }
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Detect CLEO linkage for a project root. Order: the `cleo` CLI (authoritative,
  * spawn with a hard timeout), then .cleo/project-context.json (presence +
@@ -19,16 +31,12 @@ export async function cleoFacts(projectRoot: string, run: Runner, timeoutMs = 25
   const config = join(projectRoot, ".cleo", "project-context.json")
   const hasConfig = existsSync(config)
   if (!hasConfig && !existsSync(join(projectRoot, ".cleo"))) return undefined
-  try {
-    const { stdout, exit } = await run("cleo", ["doctor", "project-identity"], timeoutMs)
-    if (exit === 0 && stdout.trim()) {
-      const parsed = JSON.parse(stdout)
-      const data = parsed?.data ?? parsed
-      const projectId = typeof data?.projectId === "string" ? data.projectId : typeof parsed?.projectId === "string" ? parsed.projectId : undefined
-      return { source: "cli", projectId, projectTypes: [] }
-    }
-  } catch {
-    // CLI missing, too slow, or errored — degrade to the config signal
+  // CLI missing, too slow, or errored — degrade to the config signal
+  const identity = await projectIdentity(run, timeoutMs)
+  if (identity) {
+    const { parsed, data } = identity
+    const projectId = typeof data?.projectId === "string" ? data.projectId : typeof parsed?.projectId === "string" ? parsed.projectId : undefined
+    return { source: "cli", projectId, projectTypes: [] }
   }
   if (!hasConfig) return undefined
   try {
@@ -120,18 +128,10 @@ export async function cleoHealth(projectRoot: string, run: Runner, timeoutMs = 2
       detail: "CLEO CLI present, but this project has no .cleo workspace — a goal runs normally and records no task linkage",
     }
 
-  let projectId: string | undefined
-  try {
-    const { stdout, exit } = await run("cleo", ["doctor", "project-identity"], timeoutMs)
-    if (exit === 0 && stdout.trim()) {
-      const parsed = JSON.parse(stdout)
-      const data = parsed?.data ?? parsed
-      projectId = asText(data?.trackedId ?? data?.projectId ?? parsed?.projectId) || undefined
-    }
-  } catch {
-    // CLI answered --version but not this probe: still initialized (the
-    // workspace exists); the id is simply unknown.
-  }
+  // CLI answered --version but not this probe: still initialized (the
+  // workspace exists); the id is simply unknown.
+  const identity = await projectIdentity(run, timeoutMs)
+  const projectId = identity ? asText(identity.data?.trackedId ?? identity.data?.projectId ?? identity.parsed?.projectId) || undefined : undefined
   return {
     state: "initialized",
     cli: { present: true, ...(version ? { version } : {}) },
