@@ -1,7 +1,7 @@
 // Every CLEO process spawn the server makes (cleo, git, scoped bun test, evidence bridge, task link, rollup); Bun-only, so it lives in src/server/.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { constants as osConstants } from "node:os"
-import { join, relative, resolve } from "node:path"
+import { isAbsolute, join, relative, resolve } from "node:path"
 import type { CleoTaskLink, Contract } from "../contract/types"
 import { CLEO_INSTALL_COMMAND, type Runner } from "../engine/cleo-link"
 import { acsByGateFromProves, readJunit, runBridge, sha256Hex, type BridgeReport, type CleoRun, type JunitRead, type TaskOutcome, type VitestReport } from "../engine/cleo-bridge"
@@ -106,9 +106,11 @@ export async function scopedCleoReport(root: string, changedTestFiles: string[],
   const quote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`
   // T333: one bun command line holding every file throws E2BIG past the OS
   // argument limit (Linux caps one argument at 128 KiB), so run in batches.
-  const quoted = testFiles.map(quote)
+  // T333: an explicit ./ path, so bun's suffix matching cannot pick up a file in
+  // another batch whose path ends with this one's name (x.test.ts, sub/x.test.ts).
+  const quoted = testFiles.map((f) => quote(isAbsolute(f) ? f : `./${f}`))
   const batches = testBatches(quoted, batchChars)
-  const judged: Array<{ report: VitestReport; reason?: string }> = []
+  const judged: Judged[] = []
   for (const [n, batch] of batches.entries()) {
     const xml = join(dir, `bun-${stamp}-${n}.xml`)
     const files = batch.map((i) => testFiles[i]!)
@@ -124,7 +126,11 @@ export async function scopedCleoReport(root: string, changedTestFiles: string[],
     // that is a red report with a reason, not a missing one.
     let text: string | undefined
     try { text = readFileSync(xml, "utf8") } catch { text = undefined }
-    judged.push(judgeJunit(root, files, text, run))
+    const one = judgeJunit(root, files, text, run)
+    // A batch of files with no test cases: bun exits 0 and may write no XML. In
+    // one run beside other files it would just add nothing, so it is marked empty.
+    const empty = run.exit === 0 && !run.timedOut && one.report.numTotalTests === 0 && (text === undefined || /^bun's JUnit report has no test cases/.test(one.reason ?? ""))
+    judged.push({ ...one, ...(empty ? { empty } : {}) })
   }
   const { report, reason } = mergeJudged(judged)
   const bytes = JSON.stringify(report, null, 2)
@@ -147,9 +153,21 @@ export function testBatches(args: string[], maxChars: number): number[][] {
   return batches
 }
 
-/** One report from per-batch judgements: counts summed, red when any batch is, each red batch's reason named. Pure. */
-export function mergeJudged(judged: Array<{ report: VitestReport; reason?: string }>): { report: VitestReport; reason?: string } {
-  if (judged.length === 1) return judged[0]!
+type Judged = { report: VitestReport; reason?: string; empty?: boolean }
+
+/**
+ * One report from per-batch judgements: counts summed, red when any batch is,
+ * each red batch's reason named. A batch with no test cases (`empty`) adds
+ * nothing, as it would in one run; when every batch is empty the report is red
+ * the way one run with no test cases is. Pure.
+ */
+export function mergeJudged(all: Judged[]): { report: VitestReport; reason?: string } {
+  if (all.length === 1) return { report: all[0]!.report, ...(all[0]!.reason ? { reason: all[0]!.reason } : {}) }
+  const judged = all.filter((j) => !j.empty)
+  if (!judged.length) {
+    const report = { ...all[0]!.report, success: false, testResults: [] }
+    return { report, reason: `bun's JUnit report has no test cases for the selected file(s) in any of ${all.length} batches` }
+  }
   const sum = (k: "numTotalTests" | "numPassedTests" | "numFailedTests" | "numPendingTests") => judged.reduce((n, j) => n + j.report[k], 0)
   const report: VitestReport = {
     numTotalTests: sum("numTotalTests"),
@@ -160,7 +178,7 @@ export function mergeJudged(judged: Array<{ report: VitestReport; reason?: strin
     startTime: judged[0]?.report.startTime ?? Date.now(),
     testResults: judged.flatMap((j) => j.report.testResults),
   }
-  const red = judged.flatMap((j, i) => (j.reason ? [`batch ${i + 1} of ${judged.length}: ${j.reason}`] : []))
+  const red = all.flatMap((j, i) => (j.reason && !j.empty ? [`batch ${i + 1} of ${all.length}: ${j.reason}`] : []))
   const reason = red.length > 3 ? [...red.slice(0, 3), `${red.length - 3} more red batches`].join("; ") : red.join("; ")
   return { report, ...(reason ? { reason } : {}) }
 }

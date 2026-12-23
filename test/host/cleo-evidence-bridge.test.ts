@@ -168,7 +168,8 @@ describe("the goal→CLEO evidence bridge (v0.5.0)", () => {
 
   test("deriveChangeSet uses the referencing commit and git show; an explicit commit wins", async () => {
     const git = gitOf({
-      "log --all --no-merges -i --grep T081 --format=%H%x00%B%x01": "deadbeef\0feat(T081): a\x01\ncafef00d\0fix(T081): b\x01\n",
+      "log --all --no-merges -i --grep T081 --format=%H%x00%s%x00%b%x01": "deadbeef\0feat(T081): a\x01\ncafef00d\0fix(T081): b\x01\n",
+      "ls-files -z --full-name": "src/engine/a.ts\0test/host/a.test.ts\0README.md\0test/unit/only.test.ts\0",
       "show --name-only -z --format= deadbeef": "src/engine/a.ts\0test/host/a.test.ts\0README.md\0",
       "show --name-only -z --format= facefeed": "test/unit/only.test.ts\0",
     })
@@ -214,7 +215,7 @@ describe("the goal→CLEO evidence bridge (v0.5.0)", () => {
       if (argv[0] === "done") return { stdout: JSON.stringify({ data: { acMapping: [{ alias: "AC1", mapped: false }], typedGates: [] } }), exit: 0 }
       return { stdout: '{"success":true}', exit: 0 }
     }
-    const git = gitOf({ "log --all --no-merges -i --grep T500 --format=%H%x00%B%x01": "abc\0fix(T500): x\x01", "show --name-only -z --format= abc": "src/a.ts\0test/a.test.ts\0", "status --porcelain=v1 -z --untracked-files=all": "" })
+    const git = gitOf({ "log --all --no-merges -i --grep T500 --format=%H%x00%s%x00%b%x01": "abc\0fix(T500): x\x01", "ls-files -z --full-name": "src/a.ts\0test/a.test.ts\0", "show --name-only -z --format= abc": "src/a.ts\0test/a.test.ts\0", "status --porcelain=v1 -z --untracked-files=all": "" })
     const links = new Map([["T500", { id: "T500", acs: { testsPassed: ["AC1"] } }]])
     const report = { reportPath: ".opencode/cleo-reports/r.json", reportSha256: sha256Hex("{}"), passed: true, total: 1, failed: 0 }
     const ok = await runBridge({ tasks: ["T500"], links, runCleo: run, git, report: async () => report })
@@ -341,7 +342,7 @@ describe("the goal→CLEO evidence bridge (v0.5.0)", () => {
         }
       return { stdout: '{"success":true}', exit: 0 }
     }
-    const git = gitOf({ "log --all --no-merges -i --grep T171 --format=%H%x00%B%x01": "abc\0fix(T171): x\x01", "show --name-only -z --format= abc": "src/a.ts\0test/a.test.ts\0", "status --porcelain=v1 -z --untracked-files=all": "" })
+    const git = gitOf({ "log --all --no-merges -i --grep T171 --format=%H%x00%s%x00%b%x01": "abc\0fix(T171): x\x01", "ls-files -z --full-name": "src/a.ts\0test/a.test.ts\0", "show --name-only -z --format= abc": "src/a.ts\0test/a.test.ts\0", "status --porcelain=v1 -z --untracked-files=all": "" })
     const links = new Map([["T171", { id: "T171", acs: { implemented: ["AC1"], testsPassed: ["AC2"], qaPassed: ["AC3"] } }]])
     const report = { reportPath: "r.json", reportSha256: sha256Hex("{}"), passed: true, total: 1, failed: 0 }
     const outcomes = await runBridge({ tasks: ["T171"], links, runCleo: run, git, report: async () => report })
@@ -500,7 +501,7 @@ test("runBridge: with no scoped report, CLEO's held testsPassed proof is reused"
     if (argv[0] === "done") return { stdout: JSON.stringify({ data: { acMapping: [{ alias: "AC1", mapped: true }], gates: [{ gate: "testsPassed", passed: true }], typedGates: [] } }), exit: 0 }
     return { stdout: '{"success":true}', exit: 0 }
   }
-  const git = gitOf({ "log --all --no-merges -i --grep T501 --format=%H%x00%B%x01": "abc\0fix(T501): x\x01", "show --name-only -z --format= abc": "test/gone.test.ts\0", "status --porcelain=v1 -z --untracked-files=all": "" })
+  const git = gitOf({ "log --all --no-merges -i --grep T501 --format=%H%x00%s%x00%b%x01": "abc\0fix(T501): x\x01", "show --name-only -z --format= abc": "test/gone.test.ts\0", "status --porcelain=v1 -z --untracked-files=all": "" })
   const links = new Map([["T501", { id: "T501", acs: { testsPassed: ["AC1"] } }]])
   const [outcome] = await runBridge({ tasks: ["T501"], links, runCleo: run, git, report: (files) => scopedCleoReport(mkdtempSync(join(tmpdir(), "ocgoal-gone-")), files) })
   expect(outcome!.blocker).toBeUndefined()
@@ -574,7 +575,7 @@ describe("deriveChangeSet reads staged renames by their new name (T331)", () => 
     const { root, sh, git } = renameRepo({ "a.test.ts": FAILING })
     try {
       sh("mv", "a.test.ts", "b.test.ts")
-      expect((await deriveChangeSet("T502", git)).testFiles).toEqual(["a.test.ts", "b.test.ts"])
+      expect((await deriveChangeSet("T502", git)).testFiles).toEqual(["b.test.ts"])
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -584,7 +585,7 @@ describe("deriveChangeSet reads staged renames by their new name (T331)", () => 
     const { root, sh, git } = renameRepo({ "old name.test.ts": FAILING })
     try {
       sh("mv", "old name.test.ts", "new -> name.test.ts")
-      expect((await deriveChangeSet("T502", git)).testFiles).toEqual(["old name.test.ts", "new -> name.test.ts"])
+      expect((await deriveChangeSet("T502", git)).testFiles).toEqual(["new -> name.test.ts"])
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -749,6 +750,75 @@ describe("a huge test selection is batched (T333)", () => {
       const report = await scopedCleoReport(root, files)
       expect([report?.passed, report?.total, report?.failed]).toEqual([false, 1000, 1])
       expect(report?.reason).toMatch(/^batch \d+ of \d+: 1\/\d+ failed$/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+// Review of #154: gone paths stay out of files:, a body mention is not the task's,
+// an empty batch is not red, and a name in one batch never matches another's path.
+describe("review of #154 (T333)", () => {
+  const PASSING = `import { test } from "bun:test"\ntest("ok", () => {})\n`
+
+  test("a path a later commit renamed or deleted is left out of files: and the selection", async () => {
+    const { root, sh, git } = renameRepo({ "keep.ts": "export {}\n" })
+    try {
+      writeFileSync(join(root, "old.ts"), "export const a = 1\n")
+      writeFileSync(join(root, "gone.test.ts"), PASSING)
+      sh("add", "-A")
+      sh("commit", "-q", "-m", "feat(T700): add")
+      sh("mv", "old.ts", "new.ts")
+      sh("rm", "-q", "gone.test.ts")
+      sh("commit", "-q", "-m", "refactor(T700): rename and drop")
+      expect(await deriveChangeSet("T700", git)).toMatchObject({ files: ["new.ts"], testFiles: [] })
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test("a commit for another task that only mentions the id in its body is not the task's; a Closes: trailer is", async () => {
+    const { root, sh, git } = renameRepo({ "keep.ts": "export {}\n" })
+    try {
+      const commit = (file: string, message: string) => {
+        writeFileSync(join(root, file), "export {}\n")
+        sh("add", "-A")
+        sh("commit", "-q", "-m", message)
+        return Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: root }).stdout.toString().trim()
+      }
+      const own = commit("own.ts", "fix(T214): the task's own")
+      commit("other.ts", "fix(T278): another task\n\nFollows up the T214 review.")
+      const closes = commit("closes.ts", "chore: tidy\n\nCloses: T214 AC1")
+      expect(await taskCommits("T214", git)).toEqual([closes, own])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test("scopedCleoReport: a batch of files with no test cases is green beside a passing batch, red when all are", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ocgoal-empty-batch-"))
+    try {
+      writeFileSync(join(root, "ok.test.ts"), PASSING)
+      writeFileSync(join(root, "none.test.ts"), "export const x = 1\n")
+      writeFileSync(join(root, "none2.test.ts"), "export const y = 1\n")
+      const mixed = await scopedCleoReport(root, ["ok.test.ts", "none.test.ts"], 1)
+      expect([mixed?.passed, mixed?.total, mixed?.reason]).toEqual([true, 1, undefined])
+      const empty = await scopedCleoReport(root, ["none.test.ts", "none2.test.ts"], 1)
+      expect(empty?.passed).toBe(false)
+      expect(empty?.reason).toBe("bun's JUnit report has no test cases for the selected file(s) in any of 2 batches")
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test("scopedCleoReport: a file name that ends another batch's path is run once", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ocgoal-suffix-batch-"))
+    try {
+      mkdirSync(join(root, "sub"))
+      writeFileSync(join(root, "x.test.ts"), PASSING)
+      writeFileSync(join(root, "sub", "x.test.ts"), PASSING)
+      const report = await scopedCleoReport(root, ["sub/x.test.ts", "x.test.ts"], 1)
+      expect([report?.passed, report?.total]).toEqual([true, 2])
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

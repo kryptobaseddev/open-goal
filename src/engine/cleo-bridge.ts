@@ -367,7 +367,10 @@ export async function deriveChangeSet(task: string, git: Git, explicitCommit?: s
   const local = (paths: string[]) => paths.flatMap((f) => (f.startsWith(prefix) ? [f.slice(prefix.length)] : []))
   // -z: a name git would quote (a tab, a quote, a backslash) comes back as it is.
   const shown = await Promise.all(commits.map((c) => git(["show", "--name-only", "-z", "--format=", c])))
-  const files = [...new Set(local(shown.flatMap((out) => out.split("\0").filter(Boolean))))]
+  // A path a later commit renamed or deleted has no bytes for CLEO's files: atom
+  // to hash ("File does not exist"), so only paths git still tracks are kept.
+  const tracked = new Set((await git(["ls-files", "-z", "--full-name"])).split("\0"))
+  const files = [...new Set(local(shown.flatMap((out) => out.split("\0").filter((f) => f && tracked.has(f)))))]
   // CLEO binds a report to the TREE it ran on, so the change it judges is the
   // commit PLUS whatever the working tree changed. The report must therefore
   // also run the test files the working tree adds or edits, or CLEO refuses it.
@@ -378,8 +381,9 @@ export async function deriveChangeSet(task: string, git: Git, explicitCommit?: s
 
 /**
  * A task's own commits, newest first, the way CLEO scopes a task's change set
- * (core tasks/change-set.ts): every non-merge commit whose message cites the
- * id as a whole token (case-insensitive, so T33 never matches T333), plus the
+ * (core tasks/change-set.ts): every non-merge commit whose subject, or a
+ * `Closes:`/`Refs:` trailer, cites the id as a whole token (case-insensitive,
+ * so T33 never matches T333; a body that only mentions it is another task's), plus the
  * non-merge commits of a merged branch named for the task (GitHub's
  * `Merge pull request #N from owner/task/T###`). A merge commit is never the
  * task's own: after a PR lands, the newest commit naming the task is usually
@@ -387,8 +391,11 @@ export async function deriveChangeSet(task: string, git: Git, explicitCommit?: s
  */
 export async function taskCommits(task: string, git: Git): Promise<string[]> {
   const cites = (text: string) => new RegExp(`(^|[^A-Za-z0-9])${task}([^A-Za-z0-9]|$)`, "i").test(text)
-  const entries = (out: string) => out.split("\x01").map((e) => e.trim().split("\0")).filter(([sha, text]) => sha && text !== undefined && cites(text))
-  const own = entries(await git(["log", "--all", "--no-merges", "-i", "--grep", task, "--format=%H%x00%B%x01"])).map(([sha]) => sha!)
+  const entries = (out: string) => out.split("\x01").map((e) => e.trim().split("\0")).filter(([sha, subject]) => sha && subject !== undefined)
+  const trailers = (body = "") => body.split("\n").filter((line) => /^\s*(closes|refs)\s*:/i.test(line)).join("\n")
+  const own = entries(await git(["log", "--all", "--no-merges", "-i", "--grep", task, "--format=%H%x00%s%x00%b%x01"]))
+    .filter(([, subject, body]) => cites(subject!) || cites(trailers(body)))
+    .map(([sha]) => sha!)
   const merges = entries(await git(["log", "--all", "--merges", "--format=%H%x00%s%x01"])).flatMap(([sha, subject]) => {
     const branch = /^Merge pull request #\d+ from [^/\s]+\/(\S+)/.exec(subject!)?.[1]
     return branch && cites(branch) ? [sha!] : []
