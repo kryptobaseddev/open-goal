@@ -239,6 +239,31 @@ export const loadCore = async (specifier = CORE_GOAL): Promise<ContractProvider 
   return coreMismatch(mod) ?? delegateMismatch(mod) ?? (coreProvider(mod, packageVersion(entry)) as ContractProvider)
 }
 
+/**
+ * T307: the provider a lock re-check (checkLock) needs, for the Stop tick. Only
+ * lockOf is used there (core's is a sha256 of the text), so core is imported
+ * and checked for the seam's shape but never asked to parse: no delegate probe,
+ * and so no YAML parse inside core, whose own yaml package prints to stdout
+ * under LOG_TOKENS or LOG_STREAM. It never becomes the serving provider either:
+ * the tick keeps the bundled copy (T272). The bundled copy answers when core is
+ * absent, the wrong shape, or fails to load (said to log).
+ */
+export async function coreLockProvider(log: (line: string) => void = hostLog, specifier = CORE_GOAL): Promise<ContractProvider> {
+  try {
+    let entry: string
+    try {
+      entry = import.meta.resolve(specifier)
+    } catch {
+      return BUNDLED_PROVIDER
+    }
+    const mod: unknown = await import(specifier)
+    return coreMismatch(mod) ? BUNDLED_PROVIDER : (coreProvider(mod, packageVersion(entry)) as ContractProvider)
+  } catch (error) {
+    log(`[cleo-goal] @cleocode/core/goal failed to load; the bundled contract copy serves: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`)
+    return BUNDLED_PROVIDER
+  }
+}
+
 const hostLog = (line: string) => {
   process.stderr.write(`${line}\n`)
 }

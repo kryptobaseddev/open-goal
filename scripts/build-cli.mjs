@@ -7,6 +7,22 @@ import { fileURLToPath } from "node:url"
 const root = fileURLToPath(new URL("../", import.meta.url))
 // Bun's source labels follow cwd, even with root set; keep the bytes path-independent.
 process.chdir(root)
+// T307: the yaml package prints its lexer tokens and parse stream to stdout when
+// LOG_TOKENS or LOG_STREAM is set in the environment; stdout here is JSON only
+// (the bin) or the host's own (the in-process exports). Each debug read is cut
+// at build time, exactly once per file, or the build fails.
+const YAML_DEBUG = /node_modules[\\/]yaml[\\/]dist[\\/](parse[\\/]parser|compose[\\/]composer)\.js$/
+const yamlQuiet = {
+  name: "yaml-no-debug-env",
+  setup(build) {
+    build.onLoad({ filter: YAML_DEBUG }, async (args) => {
+      const source = await readFile(args.path, "utf8")
+      const reads = source.match(/node_process\.env\.LOG_(TOKENS|STREAM)/g) ?? []
+      if (reads.length !== 1) throw new Error(`${args.path}: expected one LOG_TOKENS/LOG_STREAM read, found ${reads.length}; review the yaml upgrade`)
+      return { contents: source.replace(reads[0], "false"), loader: "js" }
+    })
+  },
+}
 const result = await Bun.build({
   entrypoints: [join(root, "cli/ocg.ts")],
   root,
@@ -18,6 +34,7 @@ const result = await Bun.build({
   minify: { whitespace: true, syntax: true, identifiers: false },
   // T239: the optional @cleocode/core peer is loaded at runtime, never inlined.
   external: ["@cleocode/core", "@cleocode/core/*"],
+  plugins: [yamlQuiet],
 })
 if (!result.success) throw new AggregateError(result.logs, "CLI build failed")
 if (result.outputs.length !== 1) throw new Error("Expected one self-contained CLI module")
@@ -33,15 +50,36 @@ const reader = await Bun.build({
   format: "esm",
   minify: { whitespace: true, syntax: true, identifiers: false },
   external: ["@cleocode/core", "@cleocode/core/*"],
+  plugins: [yamlQuiet],
 })
 if (!reader.success) throw new AggregateError(reader.logs, "status reader build failed")
 if (reader.outputs.length !== 1) throw new Error("Expected one self-contained status module")
 const status = await reader.outputs[0].text()
 if (/\bfrom\s*["']@cleocode\/core|\brequire\(["']@cleocode\/core/.test(status)) throw new Error("dist/status.js imports @cleocode/core statically")
 if (/\bBun\.|\b(from\s*|import\(\s*)["'](bun:|bun["']|@opencode\/|@opentui\/)/.test(status)) throw new Error("dist/status.js references Bun or OpenCode; it must run on plain Node")
+// T307: the Stop tick CLEO's dispatcher calls in-process (@cleocode/goal/tick), built the same way.
+const ticker = await Bun.build({
+  entrypoints: [join(root, "src/cli/tick.ts")],
+  root,
+  target: "node",
+  format: "esm",
+  minify: { whitespace: true, syntax: true, identifiers: false },
+  external: ["@cleocode/core", "@cleocode/core/*"],
+  plugins: [yamlQuiet],
+})
+if (!ticker.success) throw new AggregateError(ticker.logs, "tick export build failed")
+if (ticker.outputs.length !== 1) throw new Error("Expected one self-contained tick module")
+const tick = await ticker.outputs[0].text()
+if (/\bfrom\s*["']@cleocode\/core|\brequire\(["']@cleocode\/core/.test(tick)) throw new Error("dist/tick.js imports @cleocode/core statically")
+if (/\bBun\.|\b(from\s*|import\(\s*)["'](bun:|bun["']|@opencode\/|@opentui\/)/.test(tick)) throw new Error("dist/tick.js references Bun or OpenCode; it must run on plain Node")
+for (const [name, text] of [["cli.js", contents], ["status.js", status], ["tick.js", tick]])
+  if (/LOG_TOKENS|LOG_STREAM/.test(text)) throw new Error(`dist/${name} still reads the yaml debug variables`)
 const outputs = {
   "cli.js": contents,
   "status.js": status,
+  "tick.js": tick,
+  // Hand-kept; its one import is ./status.js (dist/status.d.ts). test/unit/tick-export.test.ts pins it to the source.
+  "tick.d.ts": await readFile(join(root, "src/cli/tick-api.d.ts"), "utf8"),
   // Hand-kept and self-contained (no imports), so NodeNext consumers resolve it: test/unit/status-api-types.test.ts pins it to the source.
   "status.d.ts": await readFile(join(root, "src/cli/status-api.d.ts"), "utf8"),
 }

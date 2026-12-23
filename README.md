@@ -130,6 +130,19 @@ await readStatus(projectRoot, {
 
 Timing on this repository's own store (Node 26.12.1, Apple silicon, median of 10, no `cleo:` rollup): in-process `readStatus(projectRoot)` 3.9 ms against 135 ms for a spawned `node dist/cli.js status --json`; with a slug 0.2 ms against 114 ms. Importing the module once costs about 7 ms.
 
+#### In-process: `@cleocode/goal/tick` (for CLEO's Stop dispatcher)
+
+CLEO's Stop dispatcher can run the tick without spawning `ocg tick`. `@cleocode/goal/tick` is `dist/tick.js`, plain-Node ESM like the status reader, with types in `dist/tick.d.ts` (its one import is the sibling `./status.js` declaration, for `CleoReader`). `ocg tick` runs the same function and prints what it returns, so the two cannot drift (T307):
+
+```js
+import { tick } from "@cleocode/goal/tick"
+
+const stdout = await tick(stopHookJson, { projectRoot, env, log: (line) => process.stderr.write(`${line}\n`) })
+// exactly what `ocg tick` would print: one JSON line with its newline, or "" when no goal is live
+```
+
+`env` (default `process.env`, read and never changed) is the dispatcher's environment: `CLEO_HOOK_PROVIDER`, `CLEO_GOAL_TICK_DEADLINE_MS` / `CLEO_GOAL_TICK_TIMEOUT_MS`, and the environment the goal's command checks run in. `log` gets each line the bin writes to stderr, as it happens. `cleo` takes the same `CleoReader` as `readStatus`; the tick reads nothing from CLEO today. The function never exits, never writes to stdout or stderr, never reads stdin and never changes the working directory; a tick that fails (an invalid `.cleo/goal-store.json` included) resolves `{"final":false}` and logs `ocg tick: failed (…); holding the session`, as the bin does. Git and the goal's checks run in `env`; goal.yaml warnings are log lines. With no `CLEO_GOAL_TICK_DEADLINE_MS`, the deadline counts from the call (the bin counts from its process start). Timing (Node 26.12.1, Apple M5 Pro, median of 20, a live goal that continues): in-process 14.4 ms against 120.1 ms for a spawned `node dist/cli.js tick`.
+
 ## Quick start
 
 ```
