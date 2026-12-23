@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { GoalRpc } from "../../src/rpc"
+import { OpenDecisions } from "../../src/tui/open-decisions"
 import { goalHost, ledger, newSession, reloadRecovered, run, script, text, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
 
@@ -65,6 +66,9 @@ function worker(claimOnStart: boolean) {
     if (turn.trigger.startsWith("CLAIM_NOW")) return { toolCalls: [{ name: "goal_claim", args: { summary: "asks for review", evidence: { C1: "owner reviews" } } }] }
     const abort = turn.trigger.match(/^ABORT_NOW (\S+)/)
     if (abort) return { toolCalls: [{ name: "goal_manage", args: { action: "abort", target: io.targets[abort[1]!] } }] }
+    if (/^resume\b/.test(turn.trigger)) return { toolCalls: [{ name: "goal_manage", args: { action: "resume", target: io.targets.human } }] }
+    const pause = turn.trigger.match(/^PAUSE_NOW (\S+)/)
+    if (pause) return { toolCalls: [{ name: "goal_manage", args: { action: "pause", target: io.targets[pause[1]!] } }] }
     const resume = turn.trigger.match(/^RQ_RES (\S+)/)
     if (resume) return { toolCalls: [{ name: "goal_manage", args: { action: "resume", target: io.targets[resume[1]!] } }] }
     if (turn.trigger.startsWith("WITHDRAW_NOW")) return { toolCalls: [{ name: "goal_review", args: { decisionId: io.decision, withdraw: true } }] }
@@ -109,8 +113,11 @@ test("AC1: a worker's abort stands beside the needs_review card; withdrawing it 
     expect(decisionsFile(host)[abort]!.status).toBe("withdrawn")
     expect(decisionsFile(host)[review]!.status).toBe("pending")
 
-    // After a reload the card is still open: it is re-presented, and the owner's answer executes it.
+    // Round 3 (c): its question never opened, so it is asked again once the session is idle, without a reload.
     const asked = async () => (await events()).filter((e) => e.type === "decision-form-asked" && e.decision === review).length
+    const askedAfterWithdraw = await until(async () => { const n = await asked(); return n >= 2 ? n : undefined }, 20000)
+    expect(askedAfterWithdraw).toBeGreaterThanOrEqual(2)
+    // After a reload the card is still open: it is re-presented, and the owner's answer executes it.
     const before = await asked()
     await reloadRecovered(host, async () => (await asked()) > before)
     expect(decisionsFile(host)[review]!.status).toBe("pending")
@@ -240,9 +247,10 @@ test("round 2 (2): a review the owner dismissed is published again when the owne
     await until(() => decisionsFile(host)[review]!.status === "interrupted", 20000)
 
     io.targets.human = targetOf(reviewing)
+    // The worker opens the abort's question form (whatever its id), never the review's again.
+    io.askFor = "goal.manager.operation"
     await prompt(host, raiser, "ABORT_NOW human")
     const abort = String((await until(async () => (await events()).find((e) => e.type === "decision" && e.kind === "owner-operation"), 20000)).decisionId)
-    io.askFor = abort
     const form = await until(formOf(abort), 30000)
     const decisions = published(rpc, "decision")
     try {
@@ -254,5 +262,122 @@ test("round 2 (2): a review the owner dismissed is published again when the owne
     } finally { decisions.off() }
     expect(decisionsFile(host)[review]!.status).toBe("interrupted")
     expect((await run(host, "human")).status).toBe("needs_review")
+  } finally { await host.stop() }
+}, 180000)
+
+/** Replays the TUI's view of decisions: every `decision` with an act opens, every `decision.resolved`/`decision.failed` closes. */
+const replay = (rpc: any) => {
+  const open = new OpenDecisions()
+  const log: string[] = []
+  let flushes = 0
+  const offs = [
+    rpc.events.on("decision", (e: any) => { const d = e.data ?? {}; if (d.decisionId && (d.choices ?? []).some((c: any) => c.act)) { open.add(d.sessionID, d.decisionId); log.push(`open ${d.decisionId}`) } }),
+    rpc.events.on("decision.resolved", (e: any) => { const d = e.data ?? {}; log.push(`close ${d.decisionId} ${d.via}`); if (open.close(d.sessionID, d.decisionId)) flushes++ }),
+    rpc.events.on("decision.failed", (e: any) => { const d = e.data ?? {}; if (open.close(d.sessionID, d.decisionId)) flushes++ }),
+  ]
+  return { open, log, flushes: () => flushes, off: () => offs.forEach((off) => off()) }
+}
+
+test("round 3 (a): the owner types resume and the worker resumes; create's cancel of the review is announced, so the TUI no longer holds the session", async () => {
+  const { io, fixture } = worker(true)
+  const host = await goalHost(fixture, { ".opencode/goals/human/goal.yaml": HUMAN })
+  try {
+    const rpc: any = (host.client as any).rpc(GoalRpc)
+    const tui = replay(rpc)
+    try {
+      await Bun.sleep(300)
+      const lead = await newSession(host)
+      await host.client.session.command({ sessionID: lead, name: "goal", text: "start human" } as any)
+      const reviewing = await waitStatus(host, ["needs_review"], 60000, "human")
+      const raiser = reviewing.sessionID as string
+      const review = String((await until(async () => (await ledger(host, "human")).find((e) => e.type === "decision" && e.kind === "needs_review"), 20000)).decisionId)
+      await until(() => tui.open.has(raiser), 20000)
+      io.targets.human = targetOf(reviewing)
+      await prompt(host, raiser, "resume")
+      await until(async () => (await ledger(host, "human")).find((e) => e.type === "owner-message-consumed"), 20000)
+      await until(() => tui.log.some((l) => l.startsWith(`close ${review}`)), 20000)
+      expect(decisionsFile(host)[review]!.status).toBe("cancelled")
+      expect(tui.open.has(raiser)).toBe(false)
+    } finally { tui.off() }
+  } finally { await host.stop() }
+}, 180000)
+
+test("round 3 (b): a decision that supersedes another is published before the superseded one is announced closed", async () => {
+  const { io, fixture } = worker(false)
+  const host = await goalHost(fixture, { ".opencode/goals/child/goal.yaml": CHILD })
+  try {
+    const rpc: any = (host.client as any).rpc(GoalRpc)
+    const lead = await newSession(host)
+    await host.client.session.command({ sessionID: lead, name: "goal", text: "start child fresh" } as any)
+    const child = await waitStatus(host, ["waiting"], 60000, "child")
+    const raiser = child.sessionID as string
+    io.targets.child = targetOf(child)
+    await prompt(host, raiser, "ABORT_NOW child")
+    const abort = String((await until(async () => (await ledger(host, "child")).find((e) => e.type === "decision" && e.kind === "owner-operation"), 20000)).decisionId)
+    const tui = replay(rpc)
+    try {
+      await Bun.sleep(300)
+      tui.open.add(raiser, abort)
+      await prompt(host, raiser, "PAUSE_NOW child")
+      await until(() => tui.log.some((l) => l.startsWith(`close ${abort}`)), 20000)
+      const opened = tui.log.findIndex((l) => l.startsWith("open "))
+      expect(opened).toBeGreaterThanOrEqual(0)
+      expect(opened).toBeLessThan(tui.log.findIndex((l) => l.startsWith(`close ${abort}`)))
+      // The session was never empty in between: a queued summary never opened before the new card.
+      expect(tui.flushes()).toBe(0)
+      expect(tui.open.has(raiser)).toBe(true)
+    } finally { tui.off() }
+  } finally { await host.stop() }
+}, 180000)
+
+test("round 3 (d): an owner abort left open when the run completes is closed as moot, with the event", async () => {
+  const { io, fixture } = worker(false)
+  const host = await goalHost(fixture, { ".opencode/goals/child/goal.yaml": CHILD })
+  try {
+    const rpc: any = (host.client as any).rpc(GoalRpc)
+    const lead = await newSession(host)
+    await host.client.session.command({ sessionID: lead, name: "goal", text: "start child fresh" } as any)
+    const child = await waitStatus(host, ["waiting"], 60000, "child")
+    const raiser = child.sessionID as string
+    io.targets.child = targetOf(child)
+    const prepared = await rpc.manage({ sessionID: raiser, action: "abort", target: io.targets.child })
+    expect(prepared).toMatchObject({ ok: true, pending: true })
+    const owner = String(prepared.decisionId)
+    const tui = replay(rpc)
+    try {
+      await Bun.sleep(300)
+      writeFileSync(join(host.project, "one.txt"), "done\n")
+      await prompt(host, raiser, "CLAIM_NOW")
+      await waitStatus(host, ["complete"], 30000, "child")
+      await until(() => tui.log.find((l) => l === `close ${owner} moot`), 20000)
+    } finally { tui.off() }
+    expect(decisionsFile(host)[owner]!.status).toBe("cancelled")
+    expect((await ledger(host, "child")).find((e) => e.type === "decision-silenced" && e.decision === owner)).toMatchObject({ code: "moot", actionExecuted: false })
+  } finally { await host.stop() }
+}, 180000)
+
+test("round 3 (e): the direct RPC refusal for a changed target closes the decision with its event", async () => {
+  const { io, fixture } = worker(true)
+  const host = await goalHost(fixture, { ".opencode/goals/human/goal.yaml": HUMAN })
+  try {
+    const rpc: any = (host.client as any).rpc(GoalRpc)
+    const lead = await newSession(host)
+    await host.client.session.command({ sessionID: lead, name: "goal", text: "start human fresh" } as any)
+    const reviewing = await waitStatus(host, ["needs_review"], 60000, "human")
+    const raiser = reviewing.sessionID as string
+    const review = String((await until(async () => (await ledger(host, "human")).find((e) => e.type === "decision" && e.kind === "needs_review"), 20000)).decisionId)
+    io.targets.human = targetOf(reviewing)
+    // The lead resumes the run directly: the review's target status moved.
+    await prompt(host, lead, "RQ_RES human")
+    await until(async () => (await run(host, "human")).status !== "needs_review", 20000)
+    const tui = replay(rpc)
+    try {
+      await Bun.sleep(300)
+      const act = await rpc.act({ sessionID: raiser, action: "approve", arg: "C1", decisionId: review })
+      expect(act).toMatchObject({ ok: false })
+      expect(act.message).toContain("Decision target changed")
+      await until(() => tui.log.find((l) => l === `close ${review} failed`), 20000)
+    } finally { tui.off() }
+    expect(decisionsFile(host)[review]!.status).toBe("failed")
   } finally { await host.stop() }
 }, 180000)

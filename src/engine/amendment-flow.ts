@@ -622,9 +622,9 @@ export class AmendmentFlow {
     this.host.pendingFormDecisions.delete(state.sessionID)
     if (pending) {
       const request = this.host.decisions.get(pending.id)
-      if (request && ["pending", "interrupted"].includes(request.status)) this.host.decisions.update(request.id, { status: "cancelled", result: `Review invalidated: ${reason}.` })
+      // T317: DecisionStore.close announces it (decision.resolved, via amendment-invalidated).
+      if (request && ["pending", "interrupted"].includes(request.status)) this.host.decisions.close(request.id, { status: "cancelled", result: `Review invalidated: ${reason}.` }, "amendment-invalidated")
       this.host.store.ledger(state.slug, { type: "decision-invalidated", decision: pending.id, reason })
-      void this.host.rpc()?.events.emit("decision.resolved", { sessionID: state.sessionID, kind: pending.kind, decisionId: pending.id, via: "amendment-invalidated" }).catch(() => {})
     }
   }
 
