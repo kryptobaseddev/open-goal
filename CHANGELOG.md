@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- **`@cleocode/goal/tick`: run the Stop tick without spawning the bin (T307).** `tick(stdinJson, {projectRoot, env?, cleo?, log?})` resolves exactly the stdout `ocg tick` prints for the same Stop JSON, environment and repository (one JSON line, or `""` when no goal is live), and hands each stderr line to `log`. The bin now runs the same function and prints what it returns, so its stdout, stderr and exit code are unchanged, the `ocg tick: failed (…); holding the session` hold included. The export never exits, writes to no stream, reads no stdin and leaves `process.cwd()` and `process.env` as they were: the project root and environment are arguments, the command checks and git run in the passed environment, contracts read ADRs from the project root, and a YAML warning in goal.yaml (an unresolved tag) is a `ocg tick: goal.yaml warning: …` log line instead of a Node warning on the host's stderr. Plain Node ESM in `dist/tick.js` with types in `dist/tick.d.ts`; `package.json` `exports` gains `./tick`. In-process 14.4 ms against 120.1 ms for the spawned bin (median of 20).
+
+### Changed
+
+- **`ocg tick` holds the session on an invalid `.cleo/goal-store.json` (T307).** It used to exit 1 with empty stdout, which the dispatcher reads as "no live goal". It now prints `{"final":false}`, exits 0 and says `ocg tick: failed (…); holding the session` on stderr, like any other tick that fails; the export answers the same. Its YAML warnings are now `ocg tick: goal.yaml warning: …` stderr lines rather than Node `(node:PID) Warning` lines.
+- **A tick's lock re-check uses only core's `lockOf` (T307).** When a run's lock does not match goal.yaml, the tick imports `@cleocode/core/goal` to re-check the lock (T276). It no longer runs core's delegate probe, a YAML parse inside core whose own `yaml` package printed to stdout under `LOG_TOKENS` or `LOG_STREAM`, and core no longer becomes the serving contract provider for the rest of that tick: the tick keeps the bundled copy (T272).
+- **The Node bundles never print the `yaml` package's debug output (T307).** `LOG_TOKENS` or `LOG_STREAM` in the environment made `dist/cli.js`, `dist/status.js` and `dist/tick.js` print parser tokens to stdout, breaking the bin's JSON-only stdout; the build now cuts those reads and fails if a `yaml` upgrade moves them.
+
 ### Fixes
 
 - **A release proof can name its release with `--ref` (T300).** `scripts/check-installed-goal.ts` took the version a package must report from the project's `package.json` even when `--ref` named a tag, so a proof of release N failed as soon as N+1 was tagged ("running package 0.13.2 differs from release 0.13.3"). With `--ref vN` the expected version is the named tag's; without `--ref` the project's version stays the release. The tag, the published-tag equality, the version floor and every artifact byte are unchanged.

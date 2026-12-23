@@ -31,16 +31,12 @@ import { cleoRunner } from "../src/cli/cleo-runner"
 import { assertOutsideStores, canonicalJson, exportGoals, verifyBundle } from "../src/cli/export"
 import { readStatus, statusRollupInput } from "../src/cli/status"
 import { cleoReader, cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
-import { measuredFingerprint } from "../src/util/git"
-import { hasWriteGuard, tickAdapter } from "../src/engine/harness"
-import { lockProviderOf } from "../src/engine/locked-contract"
+import { tickAdapter } from "../src/engine/harness"
 import { Store } from "../src/engine/store"
 import { newestRun } from "../src/engine/state"
 import { why } from "../src/util/why"
-import { tick, tickDeadlineAt } from "../src/engine/tick"
-import { readTranscriptFrom } from "../src/engine/tick-record"
-import { verifyClaim } from "../src/verify/pipeline"
-import { boundedShell, killRunningShells, runShell } from "../src/util/shell"
+import { runTick } from "../src/cli/tick"
+import { killRunningShells } from "../src/util/shell"
 import { executeStoreMigration, planStoreMigration } from "../src/engine/store-migration"
 import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
 import { loadContractProvider } from "../src/contract/provider"
@@ -123,6 +119,8 @@ const store = (() => {
   } catch (error) {
     if (jsonOnce) answer(startRefusal("E_INTERNAL", why(error)).body, 1)
     if (liveStatus) answer({ schemaVersion: 1, error: why(error) }, 1)
+    // T307: the tick never reads this store; runTick holds the session and says why, as the export does.
+    if (sub === "tick") return undefined as never
     throw error
   }
 })()
@@ -361,41 +359,7 @@ const readStdin = async (): Promise<string> => {
   return text
 }
 const payload = await readStdin().catch(() => "")
-if (payload.trim()) console.error(`ocg tick: received ${payload.length} bytes of Stop payload`)
-
-const result = await tick({
-  root,
-  store,
-  fingerprint: () => measuredFingerprint(root),
-  payload,
-  // T212: the dispatcher's deadline, counted from this process's start, since
-  // loading this module and reading stdin ran on the dispatcher's clock too.
-  deadlineAt: tickDeadlineAt(process.env),
-  // T212: lets the tick tell a verification an earlier tick left dead from one still running elsewhere.
-  recentEvents: (slug, n) => store.recent(slug, n),
-  // T270: only the bytes appended since the run's stored cursor are parsed.
-  readTranscriptFrom,
-  // Host checks only: a contract that asks for the independent verifier child is
-  // the adapter's mechanism, and the tick does not claim to run one.
-  // T212: each check gets only the time this tick has left before the dispatcher kills it.
-  // T214: a recorded human pass counts only with the approval the engine journaled for it, and only behind a write guard.
-  // The tick has none, whatever a run's record says about its producer.
-  verify: (state, contract, contractText, budget) =>
-    verifyClaim(contract, state, {
-      root,
-      contractText,
-      shell: boundedShell(runShell, budget.remainingMs),
-      ledger: () => store.all(state.slug),
-      guarded: hasWriteGuard(tickAdapter(process.env).identity()),
-      lockProvider: () => lockProviderOf(store, state),
-    }),
-}).catch((error: unknown) => {
-  // A crash is never the answer. Empty stdout means "no live goal" to the
-  // dispatcher, which would silently drop the run; holding keeps the session
-  // alive and the reason goes to stderr where it belongs.
-  console.error(`ocg tick: failed (${why(error)}); holding the session`)
-  return { stdout: JSON.stringify({ final: false }), log: [] }
-})
-for (const line of result.log) console.error(line) // logs ONLY on stderr
-if (result.stdout) process.stdout.write(`${result.stdout}\n`) // JSON ONLY on stdout
-process.exit(0)
+// T307: the same function the in-process export runs (src/cli/tick.ts); the deadline counts from this process's start.
+const out = await runTick(payload, { projectRoot: root, env: process.env, log: (line) => console.error(line) }, performance.timeOrigin) // logs ONLY on stderr
+if (out.stdout) process.stdout.write(out.stdout) // JSON ONLY on stdout
+process.exit(out.exit)
