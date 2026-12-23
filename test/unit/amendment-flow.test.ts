@@ -328,6 +328,77 @@ describe("resolveRecovery", () => {
     expect(f.reviews.get(other.id)).toMatchObject({ status: "cancelled", result: `Generation accepted by ${request.id}; this unanswered proposal was superseded, not replayed.` })
   })
 
+  /** A dead owner's crash receipt: the accepted review is executing under a pid that has exited. */
+  async function deadOwnerCrash(f: ReturnType<typeof fixture>) {
+    const crashed = await crashBetweenCancelAndRunWrite(f)
+    const dead = Bun.spawnSync(["true"]).pid
+    const file = join(f.root, ".owner-amendments.json")
+    const data = JSON.parse(readFileSync(file, "utf8"))
+    data.requests[crashed.request.id].issuerPID = dead
+    writeFileSync(file, JSON.stringify(data, null, 2))
+    return crashed
+  }
+  /** Run startup recovery in a real second process against the same root. */
+  const peer = (root: string) => {
+    const out = Bun.spawnSync(["bun", join(import.meta.dir, "../fixtures/amendment-recovery-peer/recover.ts"), root], { stdout: "pipe", stderr: "pipe" })
+    if (out.exitCode !== 0) throw new Error(out.stderr.toString())
+    return JSON.parse(out.stdout.toString().trim().split("\n").pop()!) as { pid: number; error?: string; reviews: Array<{ id: string; status: string; issuerPID: number }>; lock?: string }
+  }
+
+  test("T309: a peer that starts while this process recovers a dead owner's commit sees a live owner and restores nothing", async () => {
+    const f = fixture()
+    const { request, next, other } = await deadOwnerCrash(f)
+    const writeRun = f.store.writeRun
+    let seen: ReturnType<typeof peer> | undefined
+    f.store.writeRun = ((run: RunState, options?: any) => {
+      const outcome = writeRun.call(f.store, run, options)
+      // The new lock is on disk; this process has not marked the acceptance succeeded yet.
+      if (run.lock === next.lock && !seen) seen = peer(f.root)
+      return outcome
+    }) as typeof f.store.writeRun
+    f.flow.recoverAmendmentCommits()
+    expect(seen?.lock).toBe(next.lock)
+    expect(seen?.reviews.find((p) => p.id === request.id)).toMatchObject({ status: "executing", issuerPID: process.pid })
+    expect(seen?.reviews.find((p) => p.id === other.id)?.status).toBe("cancelled")
+    expect(f.store.readRun("demo")?.lock).toBe(next.lock)
+    expect(f.reviews.get(request.id)?.status).toBe("succeeded")
+    expect(f.reviews.get(other.id)?.status).toBe("cancelled")
+  })
+
+  test("T309: a peer that runs recovery just before this process writes run.json cannot make it restore an adopted generation", async () => {
+    const f = fixture()
+    const { request, next, other } = await deadOwnerCrash(f)
+    const writeRun = f.store.writeRun
+    let seen: ReturnType<typeof peer> | undefined
+    f.store.writeRun = ((run: RunState, options?: any) => {
+      if (run.lock === next.lock && !seen) seen = peer(f.root)
+      return writeRun.call(f.store, run, options)
+    }) as typeof f.store.writeRun
+    try { f.flow.recoverAmendmentCommits() } catch { /* judged by the stores below */ }
+    expect(seen?.error).toBeUndefined()
+    expect(f.store.readRun("demo")?.lock).toBe(next.lock)
+    expect(f.reviews.get(request.id)?.status).toBe("succeeded")
+    expect(f.reviews.get(other.id)?.status).toBe("cancelled")
+    expect(f.ledger().filter((e: any) => e.type === "amendment-review-restored" && e.reason.includes("not adopted"))).toEqual([])
+  })
+
+  test("T309: adoptFailed never restores once run.json already holds the accepted lock", async () => {
+    const f = fixture()
+    const state = f.goal()
+    const { request, next } = f.divergence(state)
+    const other = f.reviews.create({ ...request, sessionID: "ses_c", recovery: undefined, question: "Amend?" } as Omit<AmendmentRequest, "id" | "status">, { keepOthers: true })
+    const writeRun = f.store.writeRun.bind(f.store)
+    f.store.writeRun = ((run: RunState, options?: any) => {
+      // A peer adopted the same generation first, at a newer revision: this write is refused.
+      if (run.lock === next.lock) writeRun({ ...run, revision: (run.revision ?? 0) + 5 })
+      return writeRun(run, options)
+    }) as typeof f.store.writeRun
+    await f.flow.resolveRecovery(request, { action: "Adopt disk version" })
+    expect(f.store.readRun("demo")?.lock).toBe(next.lock)
+    expect(f.reviews.get(other.id)?.status).toBe("cancelled")
+    expect(f.ledger().filter((e) => e.type === "amendment-review-restored")).toEqual([])
+  })
+
   test("a changed binding fails the review and applies nothing", async () => {
     const f = fixture()
     const state = f.goal()

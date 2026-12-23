@@ -47,6 +47,16 @@ export const recoveryChoices = [
   { value: "leave", label: "Leave unchanged", description: "Change nothing. The goal stays stopped until the divergence is resolved." },
 ] as const
 
+function restoreCancelled(p: AmendmentRequest): AmendmentRequest | undefined {
+  const mark = p.cancelledFor
+  if (!mark || p.status !== "cancelled") return undefined
+  p.status = mark.status
+  if (mark.result === undefined) delete p.result
+  else p.result = mark.result
+  delete p.cancelledFor
+  return structuredClone(p)
+}
+
 export class AmendmentStore extends OwnerReviewStore<AmendmentRequest> {
   constructor(file: string, fallback: readonly string[] = []) { super(file, amendmentChoices, fallback) }
   protected override reviewChoices(request: AmendmentRequest) { return request.recovery ? recoveryChoices : amendmentChoices }
@@ -84,15 +94,40 @@ export class AmendmentStore extends OwnerReviewStore<AmendmentRequest> {
     })
   }
 
-  /** Undo supersede: the review gets its previous status and result back. */
-  unsupersede(id: string): AmendmentRequest | undefined {
+  /** Undo supersede: the review gets its previous status and result back,
+   * unless `adopted` (re-read under the store lock) says its generation holds. */
+  unsupersede(id: string, adopted: (p: AmendmentRequest) => boolean): AmendmentRequest | undefined {
     return this.mutate((data) => {
-      const p = data.requests[id], mark = p?.cancelledFor
-      if (!p || !mark || p.status !== "cancelled") return undefined
-      p.status = mark.status
-      if (mark.result === undefined) delete p.result
-      else p.result = mark.result
-      delete p.cancelledFor
+      const p = data.requests[id]
+      return p && !adopted(p) ? restoreCancelled(p) : undefined
+    })
+  }
+
+  /** T309 startup recovery: in one locked update, restore every review
+   * cancelled for a generation whose acceptance never succeeded, has no live
+   * owner, and that run.json does not hold (`adopted`, re-read under the lock). */
+  restoreUnadopted(adopted: (p: AmendmentRequest) => boolean): Array<{ request: AmendmentRequest; by: string; lock: string }> {
+    return this.mutate((data) => {
+      const restored: Array<{ request: AmendmentRequest; by: string; lock: string }> = []
+      for (const p of Object.values(data.requests)) {
+        if (p.status !== "cancelled" || !p.cancelledFor) continue
+        const by = data.requests[p.cancelledFor.by]
+        if (by?.status === "succeeded" || by?.status === "executing" && by.issuerPID !== process.pid && processAlive(by.issuerPID) || adopted(p)) continue
+        const { by: id, lock } = p.cancelledFor
+        const back = restoreCancelled(p)
+        if (back) restored.push({ request: back, by: id, lock })
+      }
+      return restored
+    })
+  }
+
+  /** T309: take over a dead issuer's accepted receipt before recovering it, so
+   * a peer's owner check sees a live owner. Undefined when another live process owns it. */
+  claimRecovery(id: string): AmendmentRequest | undefined {
+    return this.mutate((data) => {
+      const p = data.requests[id]
+      if (!p || p.status !== "executing" || p.issuerPID !== process.pid && processAlive(p.issuerPID)) return undefined
+      p.issuerPID = process.pid
       return structuredClone(p)
     })
   }

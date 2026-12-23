@@ -523,13 +523,16 @@ export class AmendmentFlow {
     for (const p of this.host.amendmentReviews.all()) {
       if (p.status === "succeeded" && p.commit) { this.retireAmendmentReviews(p); continue }
       if (p.status !== "executing" || p.issuerPID !== process.pid && processAlive(p.issuerPID)) continue
-      if (!p.commit) { this.host.amendmentReviews.update(p.id, { status: "failed", result: "Host interrupted before acceptance was journalled; review again." }); continue }
+      // T309: claim the receipt first, so a peer starting now sees a live owner.
+      const claimed = this.host.amendmentReviews.claimRecovery(p.id)
+      if (!claimed) continue
+      if (!claimed.commit) { this.host.amendmentReviews.update(p.id, { status: "failed", result: "Host interrupted before acceptance was journalled; review again." }); continue }
       // Conflicting third-generation bytes fail setup rather than admitting
       // a worker with an inconsistent approved contract/state pair.
-      this.host.store.commitAmendment(p, this.supersedeHooks(p, []))
+      this.host.store.commitAmendment(claimed, this.supersedeHooks(claimed, []))
       // T232: only a commit that itself resumes the run (an owner acceptance)
       // resumes it after the restart; any other receipt keeps the run as is.
-      const resumes = p.commit.resumes === true
+      const resumes = claimed.commit.resumes === true
       this.host.amendmentReviews.update(p.id, { status: "succeeded", result: resumes ? "Recovered owner-accepted amendment; the goal resumes." : "Recovered the accepted amendment; the goal keeps its recorded status." })
       if (resumes) this.host.recoveredAmendmentRuns.add(p.runId)
       this.retireAmendmentReviews(p)
@@ -567,7 +570,7 @@ export class AmendmentFlow {
   private restoreSuperseded(accepted: AmendmentRequest, cancelled: AmendmentRequest[], error: unknown) {
     for (const other of cancelled) {
       try {
-        const back = this.host.amendmentReviews.unsupersede(other.id)
+        const back = this.host.amendmentReviews.unsupersede(other.id, this.adopted)
         if (back) this.host.store.ledger(accepted.slug, { type: "amendment-review-restored", decisionId: other.id, acceptedDecisionId: accepted.id,
           status: back.status, reason: `the accepted generation was not adopted: ${String(error)}` })
       } catch { /* its cancelledFor stamp lets startup recovery restore it */ }
@@ -586,17 +589,15 @@ export class AmendmentFlow {
    * write) gets its previous status back. A commit recovered after this
    * cancels it again just before it writes. */
   private restoreUnadopted() {
-    for (const other of this.host.amendmentReviews.all()) {
-      const mark = other.cancelledFor
-      if (other.status !== "cancelled" || !mark) continue
-      const by = this.host.amendmentReviews.get(mark.by)
-      if (by?.status === "succeeded" || by?.status === "executing" && by.issuerPID !== process.pid && processAlive(by.issuerPID)) continue
-      const run = this.host.store.readRun(other.slug)
-      if (run?.runId === other.runId && run.lock === mark.lock) continue
-      const back = this.host.amendmentReviews.unsupersede(other.id)
-      if (back) this.host.store.ledger(other.slug, { type: "amendment-review-restored", decisionId: other.id, acceptedDecisionId: mark.by,
-        status: back.status, reason: `run.json does not hold the generation ${mark.lock} it was cancelled for` })
-    }
+    for (const { request, by, lock } of this.host.amendmentReviews.restoreUnadopted(this.adopted))
+      this.host.store.ledger(request.slug, { type: "amendment-review-restored", decisionId: request.id, acceptedDecisionId: by,
+        status: request.status, reason: `run.json does not hold the generation ${lock} it was cancelled for, and its acceptance never succeeded` })
+  }
+
+  /** run.json (re-read now) holds the generation this review was cancelled for: never restore it. */
+  private readonly adopted = (p: AmendmentRequest) => {
+    const run = this.host.store.readRun(p.slug)
+    return !!p.cancelledFor && run?.runId === p.runId && run.lock === p.cancelledFor.lock
   }
 
   /** Once the lock is adopted, release the native forms of cancelled proposals. */
