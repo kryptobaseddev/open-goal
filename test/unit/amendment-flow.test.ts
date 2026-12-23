@@ -207,6 +207,25 @@ describe("resolveRecovery", () => {
     expect(state.lock).toBe(f.parsed.lock)
   })
 
+  test("T309: Adopt cancels a superseded proposal before run.json shows the adopted lock", async () => {
+    const f = fixture()
+    const state = f.goal()
+    const { request, next } = f.divergence(state)
+    const other = f.reviews.create({ ...request, sessionID: "ses_c", recovery: undefined, question: "Amend?" } as Omit<AmendmentRequest, "id" | "status">, { keepOthers: true })
+    const seen: string[] = []
+    const writeRun = f.store.writeRun.bind(f.store)
+    f.store.writeRun = ((run: RunState, options?: any) => {
+      // What a reader of .owner-amendments.json sees at the moment the new lock is written.
+      if (run.lock === next.lock) seen.push(new AmendmentStore(join(f.root, ".owner-amendments.json")).get(other.id)!.status)
+      return writeRun(run, options)
+    }) as typeof f.store.writeRun
+    await f.flow.resolveRecovery(request, { action: "Adopt disk version" })
+    expect(f.store.readRun("demo")?.lock).toBe(next.lock)
+    expect(seen.length).toBeGreaterThan(0)
+    expect(seen.every((status) => status === "cancelled")).toBe(true)
+    expect(f.reviews.get(other.id)).toMatchObject({ status: "cancelled", result: `Generation accepted by ${request.id}; this unanswered proposal was superseded, not replayed.` })
+  })
+
   test("a changed binding fails the review and applies nothing", async () => {
     const f = fixture()
     const state = f.goal()

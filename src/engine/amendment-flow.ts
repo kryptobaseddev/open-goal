@@ -1,7 +1,7 @@
 // The amendment and divergence state machine (v0.7/v0.8, T106, T124, T232):
 // propose, apply by policy, recover, resolve, revert and retire contract
 // generations. Pattern B: one class, because the members call each other
-// (proposeAmendment → applyByPolicy → retireAmendmentReviews →
+// (proposeAmendment → applyByPolicy → supersedeReviews →
 // invalidateOldDecision; resolveAmendment → resolveRecovery). The host port
 // carries the serial queue, the shared maps (runs, the contract cache, the
 // timers, the pending-decision maps — the SAME objects GoalApp uses), the three
@@ -78,7 +78,7 @@ export class AmendmentFlow {
 
   /** Commit an approved generation into the live run and the contract cache, then persist the run. */
   private commitGeneration(state: RunState, approved: AmendmentRequest, contract: Contract, lock: string, text: string): RunWriteOutcome {
-    Object.assign(state, this.host.store.commitAmendment(approved))
+    Object.assign(state, this.host.store.commitAmendment(approved, () => this.supersedeReviews(approved)))
     delete state.claim
     delete state.verdict
     if (!contract.priority) delete state.priority
@@ -188,7 +188,6 @@ export class AmendmentFlow {
       throw new Error(`Policy amendment commit interrupted; its journal is kept for recovery on reload: ${String(error)}`)
     }
     this.host.amendmentReviews.update(p.id, { status: "succeeded", result: `Applied by the agent under the owner-set policy (${classes.join(", ")}); the owner may undo it with /goal revert ${state.slug}.` })
-    this.retireAmendmentReviews(approved)
     this.invalidateOldDecision(state)
     if (recovery) this.host.journal(state.slug, adopted, [{ type: "divergence-adopted", by: "agent-policy", decisionId: p.id, oldLock, newLock: nextLock, policyClasses: classes }])
     this.host.notice(state.sessionID, M.policyApplied(kind, classes.join(", "), diff.summary, state.slug))
@@ -295,7 +294,6 @@ export class AmendmentFlow {
         try {
           const adopted = this.commitGeneration(state, approved, next.contract!, next.lock, request.nextText)
           this.host.amendmentReviews.update(request.id, { status: "succeeded", result: `Adopted the disk contract as ${state.lock}; the goal stays paused.` })
-          this.retireAmendmentReviews(approved)
           this.invalidateOldDecision(state)
           this.host.journal(request.slug, adopted, [{ type: "divergence-adopted", by: "owner", decisionId: request.id, oldLock: request.lock, newLock: request.nextLock }])
           this.host.notice(request.sessionID, M.divergenceAdopted(request.slug))
@@ -502,7 +500,6 @@ export class AmendmentFlow {
       try {
         const amended = this.commitGeneration(state, approved, next.contract, next.lock, request.nextText)
         this.host.amendmentReviews.update(request.id, { status: "succeeded", result: `Amended ${state.slug} to ${state.lock}; the goal resumes.` })
-        this.retireAmendmentReviews(approved)
         if (ownerChat) this.host.journal(request.slug, amended, [{ type: "amendment-chat-resolved", decisionId: request.id, ownerMessageID: ownerChat.messageID, lock: state.lock, ok: true }])
         this.invalidateOldDecision(state)
         // v0.8.0 C2: an accepted amendment resumes in the same act. No second
@@ -541,6 +538,12 @@ export class AmendmentFlow {
     const state = this.host.store.readRun(accepted.slug)
     if (!accepted.commit || this.host.amendmentReviews.get(accepted.id)?.status !== "succeeded"
       || state?.runId !== accepted.runId || state.lock !== accepted.nextLock) return
+    this.supersedeReviews(accepted)
+  }
+
+  /** Cancel the unanswered proposals an accepted generation supersedes. A
+   * live commit calls it from commitAmendment, before the run adopts the lock. */
+  private supersedeReviews(accepted: AmendmentRequest) {
     for (const other of this.host.amendmentReviews.all()) {
       if (other.id === accepted.id || other.slug !== accepted.slug || other.runId !== accepted.runId || other.lock !== accepted.lock
         || !["pending", "interrupted"].includes(other.status)) continue

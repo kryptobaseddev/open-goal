@@ -288,7 +288,7 @@ export class Store {
   /** Redo an accepted generation from a durable host write-ahead receipt.
    * Recovery runs before hooks admit work: consumers cannot see half of a
    * generation. Neither a new run nor an unexpected third lock is overwritten. */
-  commitAmendment(request: AmendmentRequest): RunState {
+  commitAmendment(request: AmendmentRequest, beforeAdopt?: () => void): RunState {
     if (!request.commit || request.status !== "executing") throw new Error("Amendment has no host-recorded acceptance")
     const read = this.readContract(request.slug), state = this.readRun(request.slug)
     const next = parseContract(request.nextText, { slug: request.slug })
@@ -299,6 +299,9 @@ export class Store {
     if (state.lock !== request.lock && state.lock !== request.nextLock) throw new Error("Amendment run lock conflicts with a different generation")
     if (!read || !holds(read.text, request.lock) && !holds(read.text, request.nextLock)) throw new Error("Amendment disk contract changed outside the reviewed generation")
     if (request.commit.state.lock !== request.nextLock || request.commit.state.runId !== state.runId) throw new Error("Invalid host write-ahead state")
+    // T309: what the new generation supersedes is persisted before any reader
+    // can see it adopted (goal.yaml, run.json), never after.
+    beforeAdopt?.()
     const result = state.lock === request.nextLock ? state : request.commit.state
     // T172: the commit re-read the run above and bound this exact runId/lock.
     // Carry that just-read generation so a legitimate amendment commit is
