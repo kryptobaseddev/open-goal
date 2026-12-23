@@ -299,7 +299,7 @@ if (sub === "start") {
     try {
       readTier(store, slug, false)
     } catch (error) {
-      if (error instanceof GoalStateError) refuse("E_STATE_CORRUPT", `${error.message}; nothing was started. Inspect or move it, then start again.`)
+      if (error instanceof GoalStateError) refuse("E_STATE_CORRUPT", `${error.message}; nothing was started. Inspect or move it, then start again. The engine may repair run.json on its next load; moving the file aside prevents that.`)
       throw error
     }
   }

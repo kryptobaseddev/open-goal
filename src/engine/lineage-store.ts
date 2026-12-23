@@ -27,6 +27,17 @@
 // and whose record is believed at a restart: that is the accepted limit
 // (ADR-097 O1). The tool write guard denies OpenCode's tools this path
 // (src/engine/write-guard.ts).
+//
+// The lock's residual race, accepted (T291; owner rule: guard against
+// accidents, not adversaries; docs/DEFECTS.md D15). With crash leftovers (a
+// dead lock and a dead `.break` beside it) plus several writers pausing at
+// exact points between a judgement and the rename that acts on it, a writer
+// whose witness() already returned true can still lose its entry to a merge
+// that never saw it; it is remembered for this engine's life and written
+// again at the next witness. And a lock moved aside and put back by
+// removeIfSame can name an owner that has finished but whose process still
+// lives: it is never judged stale, so it blocks other writers (witness()
+// returns false after the wait) until that process exits.
 import { basename, dirname, join, resolve } from "node:path"
 import { closeSync, linkSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { execFileSync } from "node:child_process"

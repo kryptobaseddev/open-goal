@@ -248,6 +248,7 @@ describe.skipIf(!Bun.which("node"))("node dist/cli.js start --json (T266)", () =
       const r = await bin(p.root, ["start", "rotten", "--session", "ses_worker", "--json"], { CLEO_HOOK_PROVIDER: "claude-code" })
       expect(r.code).toBe(1)
       expect(one(r.stdout)).toMatchObject({ ok: false, code: "E_STATE_CORRUPT", reason: expect.stringContaining("nothing was started") })
+      expect(one(r.stdout).reason).toContain("The engine may repair run.json on its next load; moving the file aside prevents that.")
       expect(readFileSync(p.runFile, "utf8")).toBe(bytes)
     }
   }, 30000)

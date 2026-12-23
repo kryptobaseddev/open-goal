@@ -29,6 +29,10 @@
 // earlier in the same command and then written through (the guard resolves
 // paths before the command runs), and cd -P .. out of a symlinked sibling
 // directory. A dangling symlink is followed (round 12), so it is not.
+// Also in that class (T291): a zsh or extglob alternation glob (open-(goal|x),
+// @(a|b)) is refused only at the top level of a command; one nested inside a
+// subshell, a quoted $( ) or a zsh -c string is not read, and main never read
+// any of them. Owner rule: guard against accidents, not adversaries.
 import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { targetPaths } from "../engine/write-guard"
@@ -155,6 +159,131 @@ export function shellWords(command: string): string[] | undefined {
     cur += c; i++
   }
   push()
+  return out
+}
+
+/** The end of a parenthesised group opened at `open` (an index of "("), quotes and escapes skipped, or undefined. */
+function groupEnd(command: string, open: number): number | undefined {
+  let depth = 0
+  for (let i = open; i < command.length; i++) {
+    const c = command[i]!
+    if (c === "\\") { i++; continue }
+    if (c === "'") { const end = command.indexOf("'", i + 1); if (end < 0) return undefined; i = end; continue }
+    if (c === '"') { let j = i + 1; for (; j < command.length && command[j] !== '"'; j++) if (command[j] === "\\") j++; if (j >= command.length) return undefined; i = j; continue }
+    if (c === "(") depth++
+    else if (c === ")" && --depth === 0) return i
+  }
+  return undefined
+}
+/** Whether text holds a "|" outside quotes and escapes. */
+const hasBar = (text: string) => /\|/.test(text.replace(/\\.|'[^']*'|"(?:\\.|[^"\\])*"/g, ""))
+const GROUP_KEYWORDS = /^(?:if|then|else|elif|fi|do|done|while|until|for|in|case|esac|function|time|coproc|repeat|select|exec|nohup|command|builtin|sudo|env|-p|[0-9]+|!|\{|\})$/
+
+/** Keywords before a command's name. "for" and "select" are not among them: their word list is judged as a write (round 4). */
+const NAME_KEYWORDS = /^(?:if|then|else|elif|fi|do|done|while|until|case|esac|function|coproc|repeat|[0-9]+|!|\{|\})$/
+/** The options of a prefix command that take the next word as their value. */
+const PREFIX_VALUES: Record<string, RegExp> = { sudo: /^-[ugCDhprTU]$/, env: /^-[uCS]$/, nice: /^-n$/, timeout: /^-[sk]$/, stdbuf: /^-[ioe]$/ }
+
+/** The name of the command a simple command's words run (keywords, assignments and prefixes such as
+ *  sudo or env skipped with their options), or "" when none is left; "for" or "select" for a loop's word list. */
+function commandName(words: string[]): string {
+  let w = words.map((x) => (shellWords(x) ?? [x]).join(""))
+  while (w.length && (NAME_KEYWORDS.test(w[0]!) || ASSIGNMENT.test(w[0]!))) w = w.slice(1)
+  while (w.length && PREFIXES.has(w[0]!)) {
+    const values = PREFIX_VALUES[w[0]!]
+    w = w.slice(1)
+    while (w.length && (w[0]!.startsWith("-") || ASSIGNMENT.test(w[0]!) || /^[0-9]+[smhd]?$/.test(w[0]!))) w = w.slice(values?.test(w[0]!) ? 2 : 1)
+  }
+  return (w[0] ?? "").split("/").pop() ?? ""
+}
+
+/** T291: the static text before each zsh or extglob glob group in a command (open-(goal|x), @(a|b),
+ *  +(…), !(…), *(…), ?(…), zsh's (a|b) as an argument), read from the raw command with quotes and
+ *  escapes skipped when matching its parentheses. A group glued to a word counts; one standing
+ *  alone counts when it holds a "|" and follows an argument, never a keyword. $( and =( are not
+ *  groups, nor is an empty (). Only a word that may be written counts (round 3): an output
+ *  redirection's target (round 4: an input one is read), or a word of a command that is not read-only (cat, ls, head and the like may read the
+ *  store); a heredoc's body is text, never read. This only feeds a refusal: the command is still
+ *  parsed as before. */
+export function globGroups(command: string): string[] {
+  const out: string[] = []
+  let start = 0
+  let words: string[] = [] // the words read so far of the current simple command
+  let redirected: "in" | "out" | false = false // the word being read is a redirection's target: read (<) or written (>, >>, >|, &>, <>)
+  const heredocs: string[] = []
+  const word = (i: number) => {
+    const w = command.slice(start, i)
+    if (w) { if (redirected) redirected = false; else words.push(w) }
+    start = i + 1
+  }
+  const separate = (i: number) => { word(i); words = []; redirected = false }
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!
+    if (c === "\\") { i++; continue }
+    if (c === "'") { const end = command.indexOf("'", i + 1); if (end < 0) break; i = end; continue }
+    if (c === '"') { let j = i + 1; for (; j < command.length && command[j] !== '"'; j++) if (command[j] === "\\") j++; i = j; continue }
+    if (c === "(") {
+      const end = groupEnd(command, i)
+      const prev = command[i - 1]
+      if (end !== undefined && end > i + 1 && prev !== "$" && prev !== "=") {
+        const at = i > start && /[@+!*?]/.test(prev ?? "") ? i - 1 : i
+        const prefix = command.slice(start, at)
+        const before = command.slice(0, start).trimEnd()
+        const last = before.split(/\s+/).pop() ?? ""
+        const glued = prefix !== "" && !GROUP_KEYWORDS.test(prefix)
+        const alone = prefix === "" && before !== "" && !/[;&|(){}<>]$/.test(before) && !GROUP_KEYWORDS.test(last) && hasBar(command.slice(i + 1, end))
+        const written = redirected === "out" || (!redirected && !READ_ONLY.has(commandName(words)))
+        if ((glued || alone || (at < i && hasBar(command.slice(i + 1, end)))) && written) out.push(prefix)
+        i = end
+        continue
+      }
+      separate(i)
+      continue
+    }
+    if (c === "<" && command.startsWith("<<", i) && command[i + 2] !== "<") {
+      // A heredoc: its body, from the next line to the delimiter, is skipped there.
+      word(i)
+      let j = i + 2
+      if (command[j] === "-") j++
+      while (command[j] === " " || command[j] === "\t") j++
+      let k = j
+      // a quoted delimiter is read whole, spaces and all ("END X")
+      while (k < command.length && !/[\s;&|<>()]/.test(command[k]!)) {
+        const q = command[k]
+        if (q === "'" || q === '"') { const end = command.indexOf(q, k + 1); k = end < 0 ? command.length : end + 1 } else k++
+      }
+      heredocs.push(command.slice(j, k).replace(/['"\\]/g, ""))
+      i = k - 1
+      start = k
+      continue
+    }
+    if (c === "\n" && heredocs.length) {
+      separate(i)
+      let at = i + 1
+      for (const delimiter of heredocs.splice(0)) {
+        for (;;) {
+          const nl = command.indexOf("\n", at)
+          const line = command.slice(at, nl < 0 ? command.length : nl)
+          at = nl < 0 ? command.length : nl + 1
+          if (line.replace(/^\t+/, "") === delimiter || nl < 0) break
+        }
+      }
+      i = at - 1
+      start = at
+      continue
+    }
+    if (c === ">" || c === "<") {
+      word(i)
+      // an input redirection (<, <&) reads its target; <> opens it for writing too
+      const out = c === ">" || command[i + 1] === ">"
+      if (command[i + 1] === "&" || command[i + 1] === ">" || command[i + 1] === "|") { i++; start = i + 1 }
+      redirected = out ? "out" : "in"
+      continue
+    }
+    if (c === "&" && command[i + 1] === ">") { word(i); continue }
+    if (/[;&|\n)]/.test(c)) { separate(i); continue }
+    if (/\s/.test(c)) word(i)
+  }
   return out
 }
 
@@ -432,6 +561,22 @@ export class HostGuard {
       // spelling like open''-goal still counts.
       if (found.unresolved.length && this.sensitive.test((shellWords(command) ?? [command]).join(" ")))
         return `${refuse(this.roots[0]!)} This command writes a target the host cannot resolve before it runs (${found.unresolved.slice(0, 2).join(", ").slice(0, 120)}); write it with a plain path.`
+      // T291: a separate pass that only refuses. A zsh or extglob group (open-(goal|x), @(a|b))
+      // is read above as a subshell, so its word is judged here: its static directory, resolved
+      // against the workdir and every directory the command points at, may not be in or above a
+      // guarded path. A directory that cannot be read statically fails closed on a guarded spelling.
+      const trustEnv = !/(?:^|[\s;&|(])(?:export\s+)?(?:HOME|XDG_DATA_HOME)=/.test(command)
+      for (const prefix of globGroups(command)) {
+        const words = shellWords(prefix)
+        const lit = words?.join("")
+        const dir = lit === undefined ? undefined : lit.includes("/") ? lit.slice(0, lit.lastIndexOf("/") + 1) : "."
+        const expanded = dir === undefined || /[()]/.test(dir) ? undefined : expandStatic(dir, this.env, trustEnv)
+        const bases = expanded === undefined ? [] : isAbsolute(expanded) ? [expanded] : [workdir, ...found.points!].map((b) => resolve(b, expanded))
+        const root = bases.map((b) => { const real = realOrParent(b); return this.roots.find((r) => { const at = this.relation(real, r); return at === "above" || (at === "in" && !r.file) }) }).find(Boolean)
+        const glob = "a zsh or extglob alternation glob near it; name the path plainly"
+        if (root) return `${refuse(root)} (${glob})`
+        if (expanded === undefined && this.sensitive.test((shellWords(command) ?? [command]).join(" "))) return `${refuse(this.roots[0]!)} (${glob})`
+      }
       return undefined
     }
     // A tool path is literal (no shell expansion); a leading ~ is read as home too.

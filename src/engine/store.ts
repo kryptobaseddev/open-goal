@@ -353,7 +353,9 @@ export class Store {
     renameSync(tmp, path)
   }
 
-  /** The last n ledger events, oldest first; tolerant of a torn final line. */
+  /** The last n ledger events, oldest first; tolerant of a torn final line. T288: a line that is
+   *  JSON but not an object (null, a number, a string, an array) is skipped like a torn one, so a
+   *  reader such as ocg tick never reads a field of it. */
   recent(slug: string, n: number): LedgerEvent[] {
     const path = join(this.locate(slug), "ledger.jsonl")
     if (!existsSync(path)) return []
@@ -361,7 +363,8 @@ export class Store {
     const out: LedgerEvent[] = []
     for (const line of lines.slice(-n)) {
       try {
-        out.push(JSON.parse(line) as LedgerEvent)
+        const event: unknown = JSON.parse(line)
+        if (event && typeof event === "object" && !Array.isArray(event)) out.push(event as LedgerEvent)
       } catch {
         // a half-written trailing line is skipped, never fatal
       }

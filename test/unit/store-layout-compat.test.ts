@@ -104,6 +104,17 @@ describe("an existing .opencode/goals project", () => {
     expect(store.recent("demo", 5).map((e) => e.type)).toEqual(["note"])
   })
 
+  test("T288: a ledger line that is JSON but not an object is skipped like a torn one", () => {
+    const { root, store } = legacyProject("non-object")
+    store.ledger("demo", { type: "note" })
+    const ledger = join(root, ".opencode", "goals", "demo", "ledger.jsonl")
+    writeFileSync(ledger, `${readFileSync(ledger, "utf8")}null\n7\n"text"\n[1]\n`)
+    store.ledger("demo", { type: "after" })
+    writeFileSync(ledger, `${readFileSync(ledger, "utf8")}{"t":1,"ty`)
+    expect(store.recent("demo", 10).map((e) => e.type)).toEqual(["note", "after"])
+    expect(store.all("demo").map((e) => e.type)).toEqual(["note", "after"])
+  })
+
   test("archive still moves a finished goal into .opencode/goals-archive", () => {
     const { root, store } = legacyProject("archive")
     writeFileSync(join(root, "done.txt"), "x")
