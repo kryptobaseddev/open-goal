@@ -1,4 +1,8 @@
 import { describe, expect, test } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { scopedCleoReport } from "../../src/server/cleo-host"
 import {
   acsByGateFromProves,
   cleoRefusal,
@@ -338,4 +342,60 @@ describe("the goal→CLEO evidence bridge (v0.5.0)", () => {
     const writes = calls.filter((c) => c[0] === "verify")
     expect(writes.map((c) => c[3])).toEqual(["testsPassed"])
   })
+})
+
+// T327 AC1: bun nests a <testsuite> per describe and may write no <testsuite>
+// at all. Either shape of a red run must stay red, with every case counted once.
+describe("junitToVitestJson reads bun's real shapes (T327)", () => {
+  const NESTED = `<testsuites name="bun test" tests="4" failures="1" skipped="2">
+  <testsuite name="d.test.ts" file="d.test.ts" tests="4" failures="1" skipped="2">
+    <testsuite name="A" file="d.test.ts" tests="1" failures="0" skipped="0">
+      <testcase name="a1" classname="A" file="d.test.ts" />
+    </testsuite>
+    <testsuite name="B" file="d.test.ts" tests="1" failures="1" skipped="0">
+      <testcase name="b1" classname="B" file="d.test.ts">
+        <failure type="AssertionError" message="boom">boom</failure>
+      </testcase>
+    </testsuite>
+    <testcase name="sk" classname="" file="d.test.ts">
+      <skipped />
+    </testcase>
+    <testcase name="td" classname="" file="d.test.ts">
+      <skipped message="TODO" />
+    </testcase>
+  </testsuite>
+</testsuites>`
+  const BARE = `<testsuites>
+  <testcase name="one" />
+  <testcase name="two"><failure message="boom">x</failure></testcase>
+  <testcase name="three"><error message="crash">x</error></testcase>
+</testsuites>`
+
+  test("nested describe suites: each case counted once, skipped cases pending", () => {
+    const r = junitToVitestJson(NESTED, 1)
+    expect([r.numTotalTests, r.numPassedTests, r.numFailedTests, r.numPendingTests, r.success]).toEqual([4, 1, 1, 2, false])
+    expect(r.testResults).toEqual([{ name: "d.test.ts", status: "failed", assertionResults: [{ status: "passed", fullName: "a1" }, { status: "failed", fullName: "b1" }] }])
+  })
+
+  test("no <testsuite> wrapper: a red run is never reported as passing", () => {
+    const r = junitToVitestJson(BARE, 1)
+    expect([r.numTotalTests, r.numPassedTests, r.numFailedTests, r.numPendingTests, r.success]).toEqual([3, 1, 2, 0, false])
+    expect(junitToVitestJson(BARE.replace(/<failure[\s\S]*?<\/failure>|<error[\s\S]*?<\/error>/g, ""), 1).success).toBe(true)
+  })
+})
+
+// T327 AC1: bun leaves a file that fails to load out of its JUnit report, so the
+// XML of a red run can read green. The run's exit status decides as well.
+test("scopedCleoReport: a run whose exit is red is never passed, even when its XML reads green", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ocgoal-scoped-report-"))
+  try {
+    writeFileSync(join(root, "ok.test.ts"), `import { test } from "bun:test"\ntest("ok", () => {})\n`)
+    writeFileSync(join(root, "boom.test.ts"), `throw new Error("load failure")\n`)
+    const green = await scopedCleoReport(root, ["ok.test.ts"])
+    expect([green?.passed, green?.total, green?.failed]).toEqual([true, 1, 0])
+    const red = await scopedCleoReport(root, ["ok.test.ts", "boom.test.ts"])
+    expect(red?.passed).toBe(false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
