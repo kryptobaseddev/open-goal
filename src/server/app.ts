@@ -178,8 +178,9 @@ export class GoalApp {
    *  overlapped another is tainted: its commits stay unattributed. Lost on
    *  reload. No act is ever granted on this record. */
   private openTurns = new Map<string, { objects: Map<string, Set<string>>; tainted: boolean }>()
-  /** T310: each open turn's starting commit set, read when its start event arrived (beginTurn). */
-  private turnBegins = new Map<string, Promise<Map<string, Set<string> | undefined>>>()
+  /** T310: each open turn's starting commit set, read when its start event
+   *  arrived (start) or, before one did, at its first tool (beginTurn). */
+  private turnBegins = new Map<string, { begun: Promise<Map<string, Set<string> | undefined>>; start: boolean }>()
   /** T310: sessions whose turn this engine marked open in the record ahead of turnStarted. */
   private begunHere = new Set<string>()
   /** T197: the host-owned record store (start commit, pinned remote, audit
@@ -1730,7 +1731,7 @@ export class GoalApp {
       facts.drives = run ? isActive(run.status) : undefined
       // T197: serialized like turnEnded, so a start never interleaves an end.
       // T310: its starting commit set is read now (beginTurn), not then.
-      const begun = this.beginTurn(sid)
+      const begun = this.beginTurn(sid, true)
       void this.serial(() => this.turnStarted(sid, begun))
     }
     if (type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted") {
@@ -2327,12 +2328,16 @@ export class GoalApp {
    *  have committed, and its commit would count as already there. The turn is
    *  also marked open in the record now, so the record never shows it closed
    *  before turnEnded journals it. */
-  private beginTurn(sid: string): Promise<Map<string, Set<string> | undefined>> | undefined {
+  private beginTurn(sid: string, start = false): Promise<Map<string, Set<string> | undefined>> | undefined {
     const known = this.turnBegins.get(sid)
-    if (known) return known
+    // A set begun by an earlier start event whose end never arrived is stale:
+    // a new start reads afresh. One begun by this turn's first tool is kept.
+    if (known && !(start && known.start)) return known.begun
     const runs = this.delegatingRuns()
     if (!runs.length) return undefined
-    this.begunHere.add(sid)
+    // A turn the record already lists as open was opened by an earlier engine
+    // (a reload mid-turn): it keeps tainting the turns that overlap it.
+    if (!runs.some(({ state }) => this.attr.read(state.runId)?.openTurns.includes(sid))) this.begunHere.add(sid)
     for (const { state } of runs) {
       const record = this.attr.read(state.runId)
       if (record && !record.openTurns.includes(sid)) this.attr.write(state.runId, { ...record, openTurns: [...record.openTurns, sid] })
@@ -2342,7 +2347,7 @@ export class GoalApp {
       for (const { root } of runs) if (!objects.has(root)) objects.set(root, await commitObjects(root))
       return objects
     })()
-    this.turnBegins.set(sid, begun)
+    this.turnBegins.set(sid, { begun, start })
     return begun
   }
 
