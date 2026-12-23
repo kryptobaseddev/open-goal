@@ -1320,6 +1320,12 @@ export class GoalApp {
     return ownerRaised(request, this.store.all(request.slug).find((e) => e.type === "decision" && e.decisionId === request.id)?.origin)
   }
 
+  /** T317: a decision whose choices stay valid while the run's status moves: a
+   *  status-free kind, or a confirmation the owner started. */
+  private survivesStatusMove(request: DecisionRequest): boolean {
+    return STATUS_FREE_KINDS.has(request.kind) || request.kind === "owner-operation" && this.isOwnerRaised(request)
+  }
+
   /** T316: a pending confirmation the owner raised in this session. A new
    *  decision would cancel it (T197 supersede), so a session's own request is
    *  refused while it stands. */
@@ -1362,8 +1368,7 @@ export class GoalApp {
    *  owner-started confirmations stay), as superseded; the rest is published again. */
   private settleBeside(sessionID: string, granted: string) {
     for (const p of this.decisions.all(sessionID)) {
-      if (p.id === granted || !["pending", "interrupted"].includes(p.status) || STATUS_FREE_KINDS.has(p.kind)
-        || p.kind === "owner-operation" && this.isOwnerRaised(p)) continue
+      if (p.id === granted || !["pending", "interrupted"].includes(p.status) || this.survivesStatusMove(p)) continue
       const current = this.decisionTarget(p.slug)
       const stale = staleDecision(p, p.target, current)
       if (stale.stale) this.closeStale(p, stale)
@@ -1375,12 +1380,13 @@ export class GoalApp {
 
   /** T297: a pending confirmation the owner or the engine started on this run, in any
    *  session. The internal decider never retires past it: a decided abort would
-   *  end the run under a card the owner still holds. */
+   *  end the run under a card the owner still holds. T320: one the owner started
+   *  holds across status moves (T317); an engine-raised one stays bound to its status. */
   private heldDecisionForRun(selected: GoalSummary, state: RunState): DecisionRequest | undefined {
     return this.decisions.all().find((p) => ["pending", "interrupted"].includes(p.status) && !reviewExpired(p)
       && p.kind === "owner-operation" && this.isOwnerRaised(p)
       && p.extra.targetKey === selected.key && p.target.lock === state.lock && p.target.runId === state.runId
-      && p.target.sessionID === state.sessionID && p.target.status === state.status)
+      && p.target.sessionID === state.sessionID && (this.survivesStatusMove(p) || p.target.status === state.status))
   }
 
   /** T313: "raiser" for the session that raised it; "lead" for a session above
@@ -2411,7 +2417,7 @@ export class GoalApp {
         const current = this.decisionTarget(target.slug)
         // T197: status-free kinds stay bound to the exact run and lock; each act checks its own status.
         // T317: so do confirmations the owner started; an engine decision raised beside one (needs_review) does not void it.
-        const statusMoved = !STATUS_FREE_KINDS.has(request.kind) && !(request.kind === "owner-operation" && this.isOwnerRaised(request)) && current.status !== target.status
+        const statusMoved = !this.survivesStatusMove(request) && current.status !== target.status
         // ...and to the baseline they were offered on: a bless or rebase offered
         // before the baseline moved must not move it again (or back).
         const baseMoved = STATUS_FREE_KINDS.has(request.kind) && typeof request.extra.base === "string"
