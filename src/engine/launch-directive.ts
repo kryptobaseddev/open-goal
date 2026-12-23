@@ -10,8 +10,8 @@
 //   3. the engine itself re-proves the cited answer: `cleo ask show` says the
 //      owner answered exactly that question with exactly that option
 //      (human-decision.ts verifyOwnerAnswer);
-//   4. the internal decider (T298) answers yes, at or above the threshold, to
-//      one question: does this contract continue the directive without adding
+//   4. the internal decider (T298) answers yes, at or above the threshold (never
+//      below the engine default: launchThreshold, T336), to one question: does this contract continue the directive without adding
 //      scope the owner did not ask for.
 //
 // Anything else authorizes nothing: the launch waits for the owner exactly as
@@ -23,7 +23,7 @@
 // lineage, the outcome mapping, the ledger events and what the owner and the
 // caller are told. src/server/app.ts wires it: it supplies the cleo runner and
 // the decider and owns every write. No Bun, no OpenCode, no file access.
-import { LAUNCH_DIRECTIVE_OPTION, decideThreshold } from "../contract/types"
+import { DECIDE_THRESHOLD_DEFAULT, LAUNCH_DIRECTIVE_OPTION, decideThreshold } from "../contract/types"
 import type { Autonomy, Contract, Criterion } from "../contract/types"
 import { goalLineage, parentOf, spawnedSessions, workerSessions, type SessionLink } from "./authority"
 import type { CleoRun } from "./cleo-bridge"
@@ -96,6 +96,31 @@ export function launchExclude(sessionID: string, listed: readonly SessionLink[],
   return spawnedSessions(roots, listed)
 }
 
+/**
+ * T336: the threshold the launch-directive decider is held to. A launch on a
+ * directive skips the owner's card, so the contract it gates may not lower its
+ * own bar: a `decide_threshold` below DECIDE_THRESHOLD_DEFAULT is clamped up to
+ * it, and `clampedFrom` names the value the contract set (the caller ledgers
+ * it once). A higher value is kept. The flag and retire paths read the
+ * contract's threshold unchanged (decideThreshold). Pure.
+ */
+export function launchThreshold(autonomy: Pick<Autonomy, "decide_threshold">): { threshold: number; clampedFrom?: number } {
+  const set = decideThreshold(autonomy)
+  return set < DECIDE_THRESHOLD_DEFAULT ? { threshold: DECIDE_THRESHOLD_DEFAULT, clampedFrom: set } : { threshold: set }
+}
+
+/** T336: the one line that says a contract's lower decide_threshold was raised to the default for its launch directive. */
+export const launchThresholdClampedEvent = (directive: StandingDirective, clamp: { threshold: number; clampedFrom: number }, facts: Pick<LaunchDirectiveFacts, "sessionID" | "lock" | "fresh">): LedgerInput => ({
+  type: "launch-threshold-clamped",
+  directive: directive.decision,
+  set: clamp.clampedFrom,
+  threshold: clamp.threshold,
+  why: `the contract's decide_threshold ${clamp.clampedFrom} is below the engine default ${clamp.threshold}; a launch on the owner's standing directive is decided at ${clamp.threshold}`,
+  sessionID: facts.sessionID,
+  lock: facts.lock,
+  fresh: facts.fresh,
+})
+
 export type LaunchStateInput = { contract: Contract; lock: string; directive: StandingDirective }
 
 const oneLine = (text: string) => text.replace(/\s+/g, " ").trim()
@@ -150,7 +175,7 @@ function launchDeciderRequest(request: LaunchDirectiveRequest): DeciderRequest {
   return {
     question: LAUNCH_DIRECTIVE_QUESTION,
     state: launchStateText({ contract: request.contract, lock: request.lock, directive: launchDirective(request.contract.autonomy)! }),
-    threshold: decideThreshold(request.contract.autonomy),
+    threshold: launchThreshold(request.contract.autonomy).threshold,
     author: request.author,
     exclude: request.exclude,
     ...(request.excludeIncomplete ? { excludeIncomplete: request.excludeIncomplete } : {}),

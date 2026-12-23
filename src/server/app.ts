@@ -55,7 +55,7 @@ import { flagCriterion, recordClaim, recordProgress, reportBlocker, scheduleWait
 import { deciderChain, systemOneDecider, type Decider } from "../engine/decider"
 import { criterionDecidedEvent, decidableFlag, decidedDetail, deciderFinding, decideFlag, flagFallbackEvent, flagStateText, gateFlagDecision, readHostReceipts, retireDecidedEvent, retireReason } from "../engine/flag-decision"
 import { RETIRE_QUESTION, decidableRetire, decideRetire, isRetireAction, retireDecidedEvent as retireActDecidedEvent, retireDecidedMessage, retireFallbackEvent, retireFallbackWhy, retireNotice, retireStateText, type DeciderAct, type RetireAction, type RetireEventFacts, type RetireFallback } from "../engine/retire-decision"
-import { authorizeLaunch, directiveUnprovenEvent, launchDirective, launchDirectiveMessage, launchDirectiveNotice, launchExclude, standingDirectiveEvent, type LaunchDirectiveFacts } from "../engine/launch-directive"
+import { authorizeLaunch, directiveUnprovenEvent, launchDirective, launchDirectiveMessage, launchDirectiveNotice, launchExclude, launchThreshold, launchThresholdClampedEvent, standingDirectiveEvent, type LaunchDirectiveFacts } from "../engine/launch-directive"
 
 /** Decisions whose native form has already been presented in THIS process.
  *  Kept at module scope so a re-run of `setup` (which creates a new GoalApp)
@@ -820,7 +820,11 @@ export class GoalApp {
     const current = loaded ?? this.load(slug)
     if (!("contract" in current)) return undefined
     const { contract, lock } = current
-    if (!launchDirective(contract.autonomy)) return undefined
+    const cited = launchDirective(contract.autonomy)
+    if (!cited) return undefined
+    // T336: the decider is held to at least the engine default here; a contract that set a lower decide_threshold gets one ledger line saying so.
+    const threshold = launchThreshold(contract.autonomy)
+    if (threshold.clampedFrom !== undefined) this.store.ledger(slug, launchThresholdClampedEvent(cited, { threshold: threshold.threshold, clampedFrom: threshold.clampedFrom }, { sessionID, lock, fresh }))
     // Nobody from the asking session's lineage may decide its launch: not what it spawned, not what is above it, nor any goal they ran.
     // The lineage is read from run records; a plain subagent that never ran a goal only the host's session list names.
     const listed = await this.hostSessions(sessionID)
@@ -847,7 +851,7 @@ export class GoalApp {
     const now = Date.now()
     const request = this.launches.create({ sessionID, slug, lock, fresh, title: contract.title, question: launchQuestion(contract, slug, lock, fresh), createdAt: now, expiresAt: now + this.options.launchApprovalMs, issuerPID: process.pid,
       standingDirective: { decision: authorization.directive.decision, decider: authorization.decider, decisionId: authorization.decisionId, confidence: authorization.confidence } })
-    this.store.ledger(slug, standingDirectiveEvent(authorization, { ...facts, reviewId: request.id }, decideThreshold(contract.autonomy)))
+    this.store.ledger(slug, standingDirectiveEvent(authorization, { ...facts, reviewId: request.id }, threshold.threshold))
     await this.transcript(sessionID, launchDirectiveNotice(slug, authorization))
     await this.resolveLaunch(request, {}, "directive")
     return launchDirectiveMessage(authorization, this.launches.get(request.id)?.result ?? "Inspect the launch receipt; no success was inferred.")
