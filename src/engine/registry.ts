@@ -1,7 +1,7 @@
 // The cross-project goal registry: a rebuildable derived cache (project goal folders stay the truth); atomic writes, OCGOAL_REGISTRY overrides the location.
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync, statSync } from "node:fs"
 import { randomUUID } from "node:crypto"
-import { homedir, tmpdir } from "node:os"
+import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { resolveStoreRoots } from "./store-root"
 
@@ -36,7 +36,8 @@ export class Registry {
     // millisecond. Bun's test workers share a pid, so `pid-Date.now()` let two
     // concurrent writes clobber one temp file and one registry file could
     // receive the other's bytes. Random suffix; the rename stays atomic.
-    const tmp = join(tmpdir(), `goal-registry-${process.pid}-${Date.now()}-${randomUUID()}.json`)
+    // T327: beside the target, so the rename never crosses a filesystem (EXDEV).
+    const tmp = `${this.path}.${process.pid}-${randomUUID()}.tmp`
     writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`)
     renameSync(tmp, this.path)
   }

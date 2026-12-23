@@ -60,44 +60,30 @@ export type VitestReport = {
  * comes from the actual run; nothing is invented. Pure.
  */
 export function junitToVitestJson(xml: string, startTime: number): VitestReport {
-  const num = (attrs: string, name: string) => {
-    const m = new RegExp(`${name}="(\\d+)"`).exec(attrs)
-    return m ? Number(m[1]) : 0
-  }
-  const testResults: VitestReport["testResults"] = []
-  let total = 0, passed = 0, failed = 0, skipped = 0
-  for (const suite of xml.matchAll(/<testsuite\b([^>]*)>([\s\S]*?)<\/testsuite>/g)) {
-    const attrs = suite[1] ?? ""
-    const body = suite[2] ?? ""
-    const name = (/name="([^"]*)"/.exec(attrs) ?? [, "suite"])[1] as string
-    const tests = num(attrs, "tests"), failures = num(attrs, "failures"), errors = num(attrs, "errors"), skips = num(attrs, "skipped")
-    total += tests
-    failed += failures + errors
-    skipped += skips
-    passed += Math.max(0, tests - failures - errors - skips)
-    const assertionResults: VitestReport["testResults"][number]["assertionResults"] = []
-    const caseRe = /<testcase\b([^>]*?)(\/?)>/g
-    for (let c = caseRe.exec(body); c; c = caseRe.exec(body)) {
-      const caseAttrs = c[1] ?? ""
-      const fullName = (/name="([^"]*)"/.exec(caseAttrs) ?? [, name])[1] as string
-      // A self-closing <testcase/> passes; otherwise look inside its body for a failure child.
-      let bad = false
-      if (c[2] !== "/") {
-        const end = body.indexOf("</testcase>", caseRe.lastIndex)
-        const inner = body.slice(c.index, end === -1 ? body.length : end)
-        bad = /<failure\b|<error\b/.test(inner)
-      }
-      assertionResults.push({ status: bad ? "failed" : "passed", fullName })
+  // Count the <testcase> elements themselves: bun nests a <testsuite> per describe
+  // and may write none at all, so suite attributes double-count or miss cases.
+  const files = new Map<string, VitestReport["testResults"][number]["assertionResults"]>()
+  let total = 0, failed = 0, skipped = 0
+  const caseRe = /<testcase\b([^>]*?)(\/?)>/g
+  for (let c = caseRe.exec(xml); c; c = caseRe.exec(xml)) {
+    const attrs = c[1] ?? ""
+    const end = c[2] === "/" ? caseRe.lastIndex : xml.indexOf("</testcase>", caseRe.lastIndex)
+    const inner = xml.slice(caseRe.lastIndex, end === -1 ? xml.length : end)
+    total++
+    if (/<skipped\b/.test(inner)) {
+      skipped++
+      continue
     }
-    testResults.push({ name, status: failures + errors ? "failed" : "passed", assertionResults })
+    const bad = /<failure\b|<error\b/.test(inner)
+    if (bad) failed++
+    // bun names the file on each case; other writers name it on the enclosing suite.
+    const suite = /<testsuite\b[^>]*?\bname="([^"]*)"/.exec(xml.slice(xml.lastIndexOf("<testsuite ", c.index)))
+    const file = (/\bfile="([^"]*)"/.exec(attrs) ?? suite ?? [, "suite"])[1] as string
+    const fullName = (/\bname="([^"]*)"/.exec(attrs) ?? [, file])[1] as string
+    files.set(file, [...(files.get(file) ?? []), { status: bad ? "failed" : "passed", fullName }])
   }
-  // bun's junit may omit <testsuite> wrappers for some reporters; fall back to counting testcases.
-  if (!testResults.length) {
-    const cases = [...xml.matchAll(/<testcase\b[^>]*>/g)].length
-    total = cases
-    passed = cases
-  }
-  return { numTotalTests: total, numPassedTests: passed, numFailedTests: failed, numPendingTests: skipped, success: failed === 0, startTime, testResults }
+  const testResults = [...files].map(([name, assertionResults]) => ({ name, status: assertionResults.some((a) => a.status === "failed") ? ("failed" as const) : ("passed" as const), assertionResults }))
+  return { numTotalTests: total, numPassedTests: total - failed - skipped, numFailedTests: failed, numPendingTests: skipped, success: failed === 0, startTime, testResults }
 }
 
 /** The LAFS error message from a `cleo` refusal, else the raw tail. Pure. */

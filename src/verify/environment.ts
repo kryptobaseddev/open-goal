@@ -24,12 +24,13 @@ export type EnvironmentDiff = { changed: boolean; lines: string[] }
 
 type Git = (args: string[]) => { status: number | null; stdout: string }
 
-const defaultGit: Git = (args) => {
-  const r = spawnSync("git", args, { encoding: "utf8" })
+/** git in `root`, never the process's working directory. */
+const gitIn = (root: string): Git => (args) => {
+  const r = spawnSync("git", args, { cwd: root, encoding: "utf8" })
   return { status: r.status, stdout: r.stdout ?? "" }
 }
 
-export function captureEnvironment(root: string, now: number, git: Git = defaultGit): EnvironmentSnapshot {
+export function captureEnvironment(root: string, now: number, git: Git = gitIn(root)): EnvironmentSnapshot {
   const snapshot: EnvironmentSnapshot = { at: now }
   try {
     const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version?: string }
