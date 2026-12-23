@@ -196,6 +196,8 @@ export class GoalApp {
   private legacyLaunchForms = new Map<string, { sessionID: string; slug: string; lock: string; fieldKey: string; value: string; label: string }>()
   /** T066: the session's offered-but-unanswered decision, for resolution pairing. */
   private pendingDecisions = new Map<string, { id: string; kind: string; slug: string; at: number; message: EngineMessage }>()
+  /** T317: runs whose verified completion is in progress (moot decisions close at its end). */
+  private readonly completing = new Set<string>()
   /** T075: the decision whose native form is (being) asked in the composer —
    *  a reply dispatches the same act the TUI dialog would. */
   private pendingFormDecisions = new Map<string, { decisionId: string; kind: string; slug: string; choices: Array<{ label: string; act?: string; arg?: string }>; formID?: string; askedAt: number }>()
@@ -534,7 +536,8 @@ export class GoalApp {
     // T061: priority rides the registry entry (absent stays absent).
     this.registry.update(this.rootReal, state.slug, { title: state.title, status: state.status, ...(state.runId ? { runId: state.runId } : {}), ...(state.lock ? { lock: state.lock } : {}), ...(state.priority ? { priority: state.priority } : {}), updatedAt: Date.now() })
     this.emitUpdate(state)
-    if (isTerminal(state.status)) this.closeMootDecisions(state)
+    // T317: a completion closes them itself, after its complete card is published.
+    if (isTerminal(state.status) && !this.completing.has(state.runId)) this.closeMootDecisions(state)
     return outcome
   }
 
@@ -2007,6 +2010,53 @@ export class GoalApp {
 
   // ───────────────────────────── verification
 
+
+  /** The verified completion: the terminal write, the CLEO bridge, continuation,
+   *  the summary and, when nothing continued, the complete card (T317: split out of
+   *  verify so the decisions it leaves moot close after the card is published). */
+  private async completeVerified(state: RunState, contract: Contract) {
+    setStatus(state, "complete", "all required criteria verified")
+    // T072: the terminal write happens BEFORE the reporting layer. The
+    // complete state used to reach disk only inside summarize()'s try —
+    // a reporting failure stranded the run as a zombie "running" on disk,
+    // and the next server reload recovered it into "paused" while the run
+    // had actually finished: the stale paused/20-of-22 card. persist() also
+    // pushes the final `updated` event, so a live TUI converges even if it
+    // never sees another transition.
+    this.persist(state, { announce: [{ type: "complete", turn: state.turn }] })
+    // v0.5.0: automatic at goal completion — a contract that names CLEO tasks
+    // records genuine per-gate evidence and completes them through the cleo CLI
+    // only. A refusal is journalled and shown verbatim; a closure is never faked.
+    const linkedCleo = contract.cleo?.tasks ?? []
+    if (linkedCleo.length) {
+      const outcomes = await runCleoBridge({ root: this.root, tasks: linkedCleo.map((t) => t.id), links: new Map(linkedCleo.map((t) => [t.id, cleoLinkFor(contract, t)] as const)) })
+      this.store.ledger(state.slug, { type: "cleo-bridge", results: outcomes.map((o) => ({ task: o.task, completed: o.completed, blocker: o.blocker ?? null, openAcs: o.openAcs })) })
+      await this.transcript(state.sessionID, `◎ CLEO bridge — ${bridgeReport(outcomes)}`)
+    }
+    // v0.8.0 C4/C5: look for the next work BEFORE the completion is reported.
+    // A started CLEO item means no owner question; otherwise the announcement
+    // policy runs and the existing completion decision stands.
+    const continued = await this.workstreams.continueWork(state, contract)
+    const summary = await this.summarize(state, contract, continued)
+    // D5: a completion must never offer a stale "Start the next goal". When
+    // auto-continuation started a successor, continueWork already reported it;
+    // otherwise this is a notification that names a successor already live or
+    // says honestly that nothing was started. No completion decision is made.
+    if (!continued) {
+      const successor = this.workstreams.liveSuccessor(state)
+      const caveats = summary ? summary.caveats.length + summary.scopeAudit.length : 0
+      this.noticeM(state.sessionID, M.completeFallback(contract.title, caveats, successor?.slug))
+      if (successor) {
+        this.store.ledger(state.slug, { type: "complete-decision-suppressed", successor: successor.slug, runId: successor.runId ?? null })
+      } else {
+        this.store.ledger(state.slug, { type: "complete-notification", reason: "no ready item and no live successor" })
+        // The fallback keeps Archive/Decompose as real acts, but never offers
+        // "Start the next goal": that offer is the stale one D5 removed.
+        this.decide(state.sessionID, state.slug, "complete", M.completeDecision(contract.title, Boolean(await cleoFacts(this.root, defaultRunner)), caveats))
+      }
+    }
+    await this.transcript(state.sessionID, `◎ Goal complete — "${contract.title}". Every required criterion was verified by the host${contract.verification.mode !== "host" ? " and the independent verifier" : ""}. The loop has stopped; follow-ups live in the summary dialog and ${relative(this.root, this.store.locate(state.slug)).split(sep).join("/")}/.`)
+  }
   private async verify(state: RunState, contract: Contract, source: "claim" | "owner") {
     clearTimeout(this.timers.get(state.sessionID))
     this.timers.delete(state.sessionID)
@@ -2112,47 +2162,13 @@ export class GoalApp {
     }
 
     if (outcome.passed) {
-      setStatus(state, "complete", "all required criteria verified")
-      // T072: the terminal write happens BEFORE the reporting layer. The
-      // complete state used to reach disk only inside summarize()'s try —
-      // a reporting failure stranded the run as a zombie "running" on disk,
-      // and the next server reload recovered it into "paused" while the run
-      // had actually finished: the stale paused/20-of-22 card. persist() also
-      // pushes the final `updated` event, so a live TUI converges even if it
-      // never sees another transition.
-      this.persist(state, { announce: [{ type: "complete", turn: state.turn }] })
-      // v0.5.0: automatic at goal completion — a contract that names CLEO tasks
-      // records genuine per-gate evidence and completes them through the cleo CLI
-      // only. A refusal is journalled and shown verbatim; a closure is never faked.
-      const linkedCleo = contract.cleo?.tasks ?? []
-      if (linkedCleo.length) {
-        const outcomes = await runCleoBridge({ root: this.root, tasks: linkedCleo.map((t) => t.id), links: new Map(linkedCleo.map((t) => [t.id, cleoLinkFor(contract, t)] as const)) })
-        this.store.ledger(state.slug, { type: "cleo-bridge", results: outcomes.map((o) => ({ task: o.task, completed: o.completed, blocker: o.blocker ?? null, openAcs: o.openAcs })) })
-        await this.transcript(state.sessionID, `◎ CLEO bridge — ${bridgeReport(outcomes)}`)
+      // T317: the decisions this completion leaves moot close after the complete card
+      // is published (the ordering rule of decide), so a queued summary never opens before it.
+      this.completing.add(state.runId)
+      try { await this.completeVerified(state, contract) } finally {
+        this.completing.delete(state.runId)
+        this.closeMootDecisions(state)
       }
-      // v0.8.0 C4/C5: look for the next work BEFORE the completion is reported.
-      // A started CLEO item means no owner question; otherwise the announcement
-      // policy runs and the existing completion decision stands.
-      const continued = await this.workstreams.continueWork(state, contract)
-      const summary = await this.summarize(state, contract, continued)
-      // D5: a completion must never offer a stale "Start the next goal". When
-      // auto-continuation started a successor, continueWork already reported it;
-      // otherwise this is a notification that names a successor already live or
-      // says honestly that nothing was started. No completion decision is made.
-      if (!continued) {
-        const successor = this.workstreams.liveSuccessor(state)
-        const caveats = summary ? summary.caveats.length + summary.scopeAudit.length : 0
-        this.noticeM(state.sessionID, M.completeFallback(contract.title, caveats, successor?.slug))
-        if (successor) {
-          this.store.ledger(state.slug, { type: "complete-decision-suppressed", successor: successor.slug, runId: successor.runId ?? null })
-        } else {
-          this.store.ledger(state.slug, { type: "complete-notification", reason: "no ready item and no live successor" })
-          // The fallback keeps Archive/Decompose as real acts, but never offers
-          // "Start the next goal": that offer is the stale one D5 removed.
-          this.decide(state.sessionID, state.slug, "complete", M.completeDecision(contract.title, Boolean(await cleoFacts(this.root, defaultRunner)), caveats))
-        }
-      }
-      await this.transcript(state.sessionID, `◎ Goal complete — "${contract.title}". Every required criterion was verified by the host${contract.verification.mode !== "host" ? " and the independent verifier" : ""}. The loop has stopped; follow-ups live in the summary dialog and ${relative(this.root, this.store.locate(state.slug)).split(sep).join("/")}/.`)
       return
     }
     const onlyHuman = outcome.integrity.length === 0 && outcome.results.every((r) => r.pass || r.by === "human" || !this.required(contract).has(r.id))
@@ -3710,7 +3726,9 @@ export class GoalApp {
         snapshot: async (input: { sessionID: string }) => {
           const state = this.stateFor(input.sessionID)
           const launches = this.launches.all(input.sessionID).map(launchView)
-          return { view: state ? (this.view(state) ?? null) : null, launches, engine: { id: this.instanceId, startedAt: this.capturedAt, recovered: this.startupRecovered, ...contractProviderStatus() } }
+          // T317: the session's open decisions with an act, so a TUI that reconnected holds exactly these.
+          const decisions = this.decisions.all(input.sessionID).filter((p) => ["pending", "interrupted"].includes(p.status) && !reviewExpired(p) && p.message.choices.some((c) => c.act)).map((p) => p.id)
+          return { view: state ? (this.view(state) ?? null) : null, launches, decisions, engine: { id: this.instanceId, startedAt: this.capturedAt, recovered: this.startupRecovered, ...contractProviderStatus() } }
         },
         list: async () => ({ goals: await this.withSessionMetadata(this.list()), directory: this.root }),
         details: async (input: { key: string }) => ({ goal: await this.goalDetails(input.key) }),

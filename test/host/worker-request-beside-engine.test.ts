@@ -121,6 +121,10 @@ test("AC1: a worker's abort stands beside the needs_review card; withdrawing it 
     const before = await asked()
     await reloadRecovered(host, async () => (await asked()) > before)
     expect(decisionsFile(host)[review]!.status).toBe("pending")
+    // Round 4 (3): a reconnecting TUI takes the open decisions from the snapshot: the review is listed, the withdrawn abort is not.
+    const snap = await (host.client as any).rpc(GoalRpc).snapshot({ sessionID: raiser })
+    expect(snap.decisions).toContain(review)
+    expect(snap.decisions).not.toContain(abort)
     const act = await (host.client as any).rpc(GoalRpc).act({ sessionID: raiser, action: "approve", arg: "C1", decisionId: review })
     expect(act.ok).toBe(true)
   } finally { await host.stop() }
@@ -346,10 +350,18 @@ test("round 3 (d): an owner abort left open when the run completes is closed as 
     const tui = replay(rpc)
     try {
       await Bun.sleep(300)
+      tui.open.add(raiser, owner)
       writeFileSync(join(host.project, "one.txt"), "done\n")
       await prompt(host, raiser, "CLAIM_NOW")
       await waitStatus(host, ["complete"], 30000, "child")
       await until(() => tui.log.find((l) => l === `close ${owner} moot`), 20000)
+      // Round 4 (2): the complete card is published before the abort it left moot is closed,
+      // so the session is never empty in between and a queued summary waits behind the card.
+      const card = String((await until(async () => (await ledger(host, "child")).find((e) => e.type === "decision" && e.kind === "complete"), 20000)).decisionId)
+      expect(tui.log.indexOf(`open ${card}`)).toBeGreaterThanOrEqual(0)
+      expect(tui.log.indexOf(`open ${card}`)).toBeLessThan(tui.log.indexOf(`close ${owner} moot`))
+      expect(tui.flushes()).toBe(0)
+      expect(tui.open.has(raiser)).toBe(true)
     } finally { tui.off() }
     expect(decisionsFile(host)[owner]!.status).toBe("cancelled")
     expect((await ledger(host, "child")).find((e) => e.type === "decision-silenced" && e.decision === owner)).toMatchObject({ code: "moot", actionExecuted: false })

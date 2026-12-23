@@ -504,6 +504,16 @@ class OpenDecisions {
   has(sessionID) {
     return this.open.has(sessionID);
   }
+  clear() {
+    this.open.clear();
+  }
+  reset(sessionID, decisionIds) {
+    if (decisionIds.length)
+      this.open.set(sessionID, new Set(decisionIds));
+    else
+      this.open.delete(sessionID);
+    return !decisionIds.length;
+  }
   close(sessionID, decisionId) {
     const ids = this.open.get(sessionID);
     if (!ids?.delete(decisionId) || ids.size)
@@ -699,6 +709,8 @@ var tui_default = {
     };
     const STALE_MS = 4000;
     const fetchedAt = new Map;
+    const resyncing = new Set;
+    let resyncDecisions = () => {};
     const fetchView = async (sessionID) => {
       fetchedAt.set(sessionID, Date.now());
       try {
@@ -711,6 +723,8 @@ var tui_default = {
         setViews(sessionID, reconcile(result?.view ?? null));
         if (Array.isArray(result?.launches))
           setLaunches(sessionID, reconcile(result.launches));
+        if (resyncing.delete(sessionID) && Array.isArray(result?.decisions))
+          resyncDecisions(sessionID, result.decisions.filter((id) => typeof id === "string"));
       } catch {}
     };
     const ensure = (sessionID) => {
@@ -826,8 +840,14 @@ var tui_default = {
       details
     }) => {
       if (details?.type === "server.connected") {
-        for (const id of requested)
+        openDecisions.clear();
+        for (const id of [...pendingSummaries.keys()])
+          if (!requested.has(id))
+            flushSummary(id);
+        for (const id of requested) {
+          resyncing.add(id);
           fetchView(id);
+        }
         if (goalsRequested)
           ensureGoals(true);
       }
@@ -1748,6 +1768,10 @@ var tui_default = {
     });
     const closeDecision = (sessionID, decisionId) => {
       if (openDecisions.close(sessionID, decisionId))
+        flushSummary(sessionID);
+    };
+    resyncDecisions = (sessionID, decisionIds) => {
+      if (openDecisions.reset(sessionID, decisionIds))
         flushSummary(sessionID);
     };
     const offResolved = rpc.events.on("decision.resolved", (event) => {

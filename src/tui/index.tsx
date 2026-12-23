@@ -91,6 +91,9 @@ export default {
     // ticker re-fetch snapshots that went stale, so the view converges.
     const STALE_MS = 4000
     const fetchedAt = new Map<string, number>()
+    // T317: after a reconnect the open decisions are taken from the server's snapshot (set below).
+    const resyncing = new Set<string>()
+    let resyncDecisions: (sessionID: string, decisionIds: string[]) => void = () => {}
     const fetchView = async (sessionID: string) => {
       fetchedAt.set(sessionID, Date.now())
       try {
@@ -98,6 +101,7 @@ export default {
         const result = await rpc.snapshot({ sessionID }, location ? { location } : undefined)
         setViews(sessionID, reconcile((result?.view ?? null) as GoalView | null))
         if (Array.isArray(result?.launches)) setLaunches(sessionID, reconcile(result.launches as LaunchView[]))
+        if (resyncing.delete(sessionID) && Array.isArray(result?.decisions)) resyncDecisions(sessionID, result.decisions.filter((id: unknown) => typeof id === "string"))
       } catch {
         // the server plugin may not be loaded for this location; show nothing
       }
@@ -175,7 +179,11 @@ export default {
     // never synthesizes an answer or remembers a second popup choice.
     const offData = context.data.listen(({ details }: any) => {
       if (details?.type === "server.connected") {
-        for (const id of requested) void fetchView(id)
+        // T317: a reconnect (a server crash, say) may have missed every decision.resolved;
+        // hold nothing seen before it, and take the open decisions from the snapshot.
+        openDecisions.clear()
+        for (const id of [...pendingSummaries.keys()]) if (!requested.has(id)) flushSummary(id)
+        for (const id of requested) { resyncing.add(id); void fetchView(id) }
         if (goalsRequested) void ensureGoals(true)
       }
     })
@@ -580,6 +588,7 @@ export default {
 
     /** The summary queued behind a session's decisions opens once the last of them closes. */
     const closeDecision = (sessionID: string, decisionId: string) => { if (openDecisions.close(sessionID, decisionId)) flushSummary(sessionID) }
+    resyncDecisions = (sessionID, decisionIds) => { if (openDecisions.reset(sessionID, decisionIds)) flushSummary(sessionID) }
     // Only engine resolution closes pending review state. Never dismiss an
     // unrelated host dialog or synthesize native answers from notifications.
     const offResolved = rpc.events.on("decision.resolved", (event: any) => {

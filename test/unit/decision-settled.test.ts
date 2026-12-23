@@ -4,6 +4,15 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DecisionStore, type DecisionRequest } from "../../src/engine/decisions"
 
+/** A store whose next write fails after its change was made in memory (a full disk, say). */
+class FailingStore extends DecisionStore {
+  failNext = false
+  protected commit(data: any) {
+    if (this.failNext) { this.failNext = false; throw new Error("ENOSPC: no space left on device") }
+    super.commit(data)
+  }
+}
+
 // T317: every decision this process settles is announced once, whatever settled
 // it (close, create's supersede, withdraw), after the current synchronous step.
 
@@ -32,6 +41,26 @@ test("create's supersede, close and withdraw each announce the settled decision 
     { id: b.id, status: "rejected", via: "form-guidance", message: "declined" },
     { id: c.id, status: "withdrawn", via: "withdrawn", message: "taken back" },
   ])
+})
+
+test("a write that fails announces nothing: the record is still pending on disk", async () => {
+  const decisions = new FailingStore(join(mkdtempSync(join(tmpdir(), "settled-")), "decisions.json"))
+  const seen: string[] = []
+  decisions.onSettled = (p) => seen.push(p.id)
+  const a = decisions.create(input("s1"))
+  decisions.failNext = true
+  expect(() => decisions.close(a.id, { status: "rejected" }, "form-guidance")).toThrow("ENOSPC")
+  decisions.failNext = true
+  expect(() => decisions.create(input("s1"))).toThrow("ENOSPC")
+  await Promise.resolve()
+  expect(seen).toEqual([])
+  expect(decisions.get(a.id)?.status).toBe("pending")
+  // The same close, written, is announced once with its own via.
+  const via: string[] = []
+  decisions.onSettled = (p, close) => via.push(`${p.id} ${close.via}`)
+  decisions.close(a.id, { status: "rejected" }, "form-guidance")
+  await Promise.resolve()
+  expect(via).toEqual([`${a.id} form-guidance`])
 })
 
 test("a decision kept beside a new one is not announced; reserve and its failure back to interrupted are not settlements", async () => {

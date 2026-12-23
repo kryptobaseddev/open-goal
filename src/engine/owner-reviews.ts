@@ -112,17 +112,23 @@ export class OwnerReviewStore<T extends ReviewRequest> {
       const data = this.read()
       const open = new Set(Object.values(data.requests).filter((p) => OPEN.includes(p.status)).map((p) => p.id))
       const result = fn(data)
-      // T317: every record this write took from open to settled, whichever path settled it.
-      closed = Object.values(data.requests).filter((p) => open.has(p.id) && !OPEN.includes(p.status))
-      const tmp = `${this.file}.${randomUUID()}.tmp`
-      const output = openSync(tmp, "wx", 0o600)
-      try { writeFileSync(output, `${JSON.stringify(data, null, 2)}\n`); fsyncSync(output) } finally { closeSync(output) }
-      renameSync(tmp, this.file)
+      // T317: every record this write took from open to settled, whichever path settled it,
+      // announced only once the write is on disk (a failed write settled nothing).
+      const settling = Object.values(data.requests).filter((p) => open.has(p.id) && !OPEN.includes(p.status))
+      this.commit(data)
+      closed = settling
       return result
     } finally {
       removeIfSame(lock, raw, token)
       for (const p of closed) this.settled(p)
     }
+  }
+  /** Write the whole store atomically (a temporary file renamed over it). */
+  protected commit(data: ReviewData<T>): void {
+    const tmp = `${this.file}.${randomUUID()}.tmp`
+    const output = openSync(tmp, "wx", 0o600)
+    try { writeFileSync(output, `${JSON.stringify(data, null, 2)}\n`); fsyncSync(output) } finally { closeSync(output) }
+    renameSync(tmp, this.file)
   }
   /** T317: called once for each record a write of this store settled (it left pending, interrupted or executing). */
   protected settled(_request: T): void {}
