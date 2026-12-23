@@ -12,6 +12,9 @@ test("npm pack ships the runtime, not scripts/ or the dogfood record", () => {
   // T290: the in-process status reader CLEO imports as @cleocode/goal/status.
   expect(paths).toContain("dist/status.js")
   expect(paths).toContain("dist/status.d.ts")
+  // T307: the in-process Stop tick CLEO's dispatcher imports as @cleocode/goal/tick.
+  expect(paths).toContain("dist/tick.js")
+  expect(paths).toContain("dist/tick.d.ts")
   expect(paths).toContain("src/engine/tick.ts")
   expect(paths.filter((p) => p.includes("dogfood-record") || p.startsWith("scripts/"))).toEqual([])
 })

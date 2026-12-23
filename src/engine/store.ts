@@ -89,11 +89,14 @@ export class Store {
    * so a refused burst cannot fill the ledger with the same refusal. */
   private readonly refused = new Set<string>()
   private readonly logLine: (line: string) => void
-  constructor(readonly root: string, roots: StoreRoots = resolveStoreRoots(root), options: { log?: (line: string) => void } = {}) {
+  /** T307: where contracts read their ADR projection; absent means the working directory, as it always has. */
+  private readonly adrRoot: string | undefined
+  constructor(readonly root: string, roots: StoreRoots = resolveStoreRoots(root), options: { log?: (line: string) => void; adrRoot?: string } = {}) {
     this.roots = roots
     this.goalsDir = roots.goals
     this.archiveDir = roots.archive
     this.logLine = options.log ?? ((line) => process.stderr.write(`${line}\n`))
+    this.adrRoot = options.adrRoot
   }
 
   dir(slug: string) {
@@ -157,7 +160,7 @@ export class Store {
     const path = options.archived ? join(this.archivedPath(slug), "goal.yaml") : this.contractPath(slug)
     if (!existsSync(path)) return undefined
     const text = readFileSync(path, "utf8")
-    return { ...parseContract(text, { slug }), text }
+    return { ...parseContract(text, { slug, ...(this.adrRoot ? { projectRoot: this.adrRoot } : {}) }), text }
   }
 
   /** T108: the raw bytes plus any duplicated object keys. JSON.parse silently

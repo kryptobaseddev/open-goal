@@ -68,7 +68,7 @@ const spawnFailure = (error: Error) => ((error as NodeJS.ErrnoException).code ==
  * @param procRoot - The proc filesystem; a parameter so a test can supply one.
  * @param timeoutMs - How long the read may take, ps and /proc together.
  */
-export function processTable(env: NodeJS.ProcessEnv = process.env, procRoot = "/proc", timeoutMs = 1000): Map<number, ProcessRow> | undefined {
+export function processTable(env: NodeJS.ProcessEnv = process.env, procRoot = "/proc", timeoutMs = 1000, log: (line: string) => void = (line) => console.error(line)): Map<number, ProcessRow> | undefined {
   const why: string[] = []
   // Short: this runs inside a check's time budget.
   const started = Date.now()
@@ -80,7 +80,7 @@ export function processTable(env: NodeJS.ProcessEnv = process.env, procRoot = "/
     const unsaid = noTableUnsaid ? ` [${noTableUnsaid} more failed read(s) since the last warning]` : ""
     noTableSaidAt = now
     noTableUnsaid = 0
-    console.error(`runShell: no process table could be read (${why.join("; ")}); a timed-out command's children are not ended, only the command itself${unsaid}`)
+    log(`runShell: no process table could be read (${why.join("; ")}); a timed-out command's children are not ended, only the command itself${unsaid}`)
   } else {
     noTableUnsaid++
   }
@@ -232,6 +232,8 @@ export type KillTreePorts = {
   read?: (timeoutMs: number) => Map<number, ProcessRow> | undefined
   send?: (pid: number, how: NodeJS.Signals) => void
   self?: number
+  /** T307: where the resumed-processes line goes; default stderr. */
+  log?: (line: string) => void
 }
 
 /**
@@ -288,7 +290,8 @@ export type KillTreePorts = {
 export function killTree(child: Pick<ChildProcess, "pid" | "exitCode" | "signalCode">, ports: KillTreePorts = {}): void {
   const shell = child.pid
   if (shell === undefined) return
-  const read = ports.read ?? ((ms: number) => processTable(undefined, undefined, ms))
+  const log = ports.log ?? ((line: string) => console.error(line))
+  const read = ports.read ?? ((ms: number) => processTable(undefined, undefined, ms, log))
   const send = ports.send ?? ((pid: number, how: NodeJS.Signals) => void process.kill(pid, how))
   const reaped = () => child.exitCode !== null || child.signalCode !== null
   const signal = (pid: number, how: NodeJS.Signals): boolean => {
@@ -352,7 +355,7 @@ export function killTree(child: Pick<ChildProcess, "pid" | "exitCode" | "signalC
     for (const pid of resumed) signal(pid, "SIGCONT")
     if (resumed.length) {
       const reason = !now ? (left < MIN_VERIFY_MS ? "no time was left to read the process table again before the kill" : "the process table could not be read again before the kill") : "they could not be proven the same processes just before the kill"
-      console.error(`runShell: ${reason}; ${resumed.length} process(es) the command started were resumed (SIGCONT), not killed, rather than risk killing a reused pid`)
+      log(`runShell: ${reason}; ${resumed.length} process(es) the command started were resumed (SIGCONT), not killed, rather than risk killing a reused pid`)
     }
     if (!reaped()) signal(shell, "SIGKILL")
   }
@@ -366,13 +369,17 @@ export function killRunningShells(): void {
   for (const child of running) killTree(child)
 }
 
-export async function runShell(command: string, cwd: string, timeoutSeconds = 300, extraEnv: Record<string, string> = {}): Promise<ShellResult> {
-  const shell = process.env.SHELL && process.env.SHELL.startsWith("/") ? process.env.SHELL : "/bin/sh"
+/** T307: the environment a check runs in and where its kill lines go; default this process's env and stderr. */
+export type ShellHost = { env?: Readonly<Record<string, string | undefined>>; log?: (line: string) => void }
+
+export async function runShell(command: string, cwd: string, timeoutSeconds = 300, extraEnv: Record<string, string> = {}, host: ShellHost = {}): Promise<ShellResult> {
+  const env = host.env ?? process.env
+  const shell = env.SHELL?.startsWith("/") ? env.SHELL : "/bin/sh"
   const started = Date.now()
   // node:child_process so the bin also runs on plain Node (Bun implements it too).
   // Not detached: the command shares this process's group, so a group kill that
   // ends this process ends the command too (killTree ends it on a timeout).
-  const child = spawn(shell, ["-lc", command], { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...extraEnv, CI: process.env.CI ?? "1" } })
+  const child = spawn(shell, ["-lc", command], { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...env, ...extraEnv, CI: env.CI ?? "1" } })
   let stdout = ""
   let stderr = ""
   child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
@@ -384,7 +391,7 @@ export async function runShell(command: string, cwd: string, timeoutSeconds = 30
   let timedOut = false
   const timer = setTimeout(() => {
     timedOut = true
-    killTree(child)
+    killTree(child, host.env || host.log ? { read: (ms) => processTable(env as NodeJS.ProcessEnv, undefined, ms, host.log), ...(host.log ? { log: host.log } : {}) } : {})
     // Anything that escaped the table (it was reparented before the kill) may
     // still hold the pipes. Stop waiting on it: the tick must return.
     child.stdout.destroy()

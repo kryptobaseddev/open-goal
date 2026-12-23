@@ -39,9 +39,26 @@ if (reader.outputs.length !== 1) throw new Error("Expected one self-contained st
 const status = await reader.outputs[0].text()
 if (/\bfrom\s*["']@cleocode\/core|\brequire\(["']@cleocode\/core/.test(status)) throw new Error("dist/status.js imports @cleocode/core statically")
 if (/\bBun\.|\b(from\s*|import\(\s*)["'](bun:|bun["']|@opencode\/|@opentui\/)/.test(status)) throw new Error("dist/status.js references Bun or OpenCode; it must run on plain Node")
+// T307: the Stop tick CLEO's dispatcher calls in-process (@cleocode/goal/tick), built the same way.
+const ticker = await Bun.build({
+  entrypoints: [join(root, "src/cli/tick.ts")],
+  root,
+  target: "node",
+  format: "esm",
+  minify: { whitespace: true, syntax: true, identifiers: false },
+  external: ["@cleocode/core", "@cleocode/core/*"],
+})
+if (!ticker.success) throw new AggregateError(ticker.logs, "tick export build failed")
+if (ticker.outputs.length !== 1) throw new Error("Expected one self-contained tick module")
+const tick = await ticker.outputs[0].text()
+if (/\bfrom\s*["']@cleocode\/core|\brequire\(["']@cleocode\/core/.test(tick)) throw new Error("dist/tick.js imports @cleocode/core statically")
+if (/\bBun\.|\b(from\s*|import\(\s*)["'](bun:|bun["']|@opencode\/|@opentui\/)/.test(tick)) throw new Error("dist/tick.js references Bun or OpenCode; it must run on plain Node")
 const outputs = {
   "cli.js": contents,
   "status.js": status,
+  "tick.js": tick,
+  // Hand-kept; its one import is ./status.js (dist/status.d.ts). test/unit/tick-export.test.ts pins it to the source.
+  "tick.d.ts": await readFile(join(root, "src/cli/tick-api.d.ts"), "utf8"),
   // Hand-kept and self-contained (no imports), so NodeNext consumers resolve it: test/unit/status-api-types.test.ts pins it to the source.
   "status.d.ts": await readFile(join(root, "src/cli/status-api.d.ts"), "utf8"),
 }

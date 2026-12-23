@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **`@cleocode/goal/tick`: run the Stop tick without spawning the bin (T307).** `tick(stdinJson, {projectRoot, env?, cleo?, log?})` resolves exactly the stdout `ocg tick` prints for the same Stop JSON, environment and repository (one JSON line, or `""` when no goal is live), and hands each stderr line to `log`. The bin now runs the same function and prints what it returns, so its stdout, stderr and exit code are unchanged, the `ocg tick: failed (…); holding the session` hold included. The export never exits, writes to no stream, reads no stdin and leaves `process.cwd()` and `process.env` as they were: the project root and environment are arguments, the command checks run in the passed environment, and contracts read ADRs from the project root. Plain Node ESM in `dist/tick.js` with types in `dist/tick.d.ts`; `package.json` `exports` gains `./tick`. In-process 14.4 ms against 120.1 ms for the spawned bin (median of 20).
+
 ### Fixes
 
 - **A release proof can name its release with `--ref` (T300).** `scripts/check-installed-goal.ts` took the version a package must report from the project's `package.json` even when `--ref` named a tag, so a proof of release N failed as soon as N+1 was tagged ("running package 0.13.2 differs from release 0.13.3"). With `--ref vN` the expected version is the named tag's; without `--ref` the project's version stays the release. The tag, the published-tag equality, the version floor and every artifact byte are unchanged.

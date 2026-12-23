@@ -47,6 +47,10 @@
       "types": "./dist/status.d.ts",
       "default": "./dist/status.js"
     },
+    "./tick": {
+      "types": "./dist/tick.d.ts",
+      "default": "./dist/tick.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
