@@ -148,6 +148,20 @@ test("an invalid threshold (NaN, below 0, above 1) or a request with no goal dec
   }
 })
 
+test("a blank author with an empty exclude decides nothing and never calls the CLI or convenes the panel", async () => {
+  // Otherwise the excluded set is empty, and the author's lineage could vote on its own work.
+  const votes = ["ses_worker", "outsider", "executor"].map((voter) => ({ voter, answer: true, confidence: 1, rationale: "r", evidence: ["e"] }))
+  for (const author of ["", "   ", undefined as unknown as string]) {
+    const blank = { ...request, author, exclude: [] }
+    const cli = stubCli({ status: ok(REACHABLE), ask: ok({ ...ANSWER, answer: { ...ANSWER.answer, confidence: 1 } }) })
+    expect(await systemOneDecider({ runCleo: cli.run }).decide(blank)).toMatchObject({ decided: false, reason: "malformed", detail: expect.stringContaining("author") })
+    let convened = 0
+    const council = councilDecider({ panel: { convene: async () => { convened++; return { votes } } }, runCleo: cli.run })
+    expect(await council.decide(blank)).toMatchObject({ decided: false, reason: "malformed", detail: expect.stringContaining("author") })
+    expect([cli.calls.length, convened]).toEqual([0, 0])
+  }
+})
+
 test("voter ids are trimmed: a padded author or a padded duplicate is still refused", async () => {
   const v = (voter: string) => ({ voter, answer: true, confidence: 0.9, rationale: "r", evidence: ["e"] })
   for (const votes of [[v(" ses_worker "), v("outsider"), v("executor")], [v("outsider"), v("outsider "), v("executor")]]) {

@@ -462,3 +462,8 @@ the like) and heredoc bodies are not judged by this pass, as main never judged t
 **What is not** alternation nested inside a subshell, a quoted `$( )` or a `zsh -c` string is not read.
 Writing one takes a deliberate spelling, the adversarial class the guard's header already accepts
 (`echo … | sh`, `eval`, an inline interpreter), and main allowed every such form too.
+
+**Also not read (T294 follow-up)** a process substitution (`<( )`, `>( )`) inside a double-quoted `$( )` or a
+`bash -c` string is not read either; main allows these too, and they sit in the same accepted class. Process
+substitutions nested more than 16 deep are refused unread (fail closed), and each body is judged once per
+directory, so nesting cannot multiply the guard's work.

@@ -454,6 +454,22 @@ describe("HostGuard with one file guarded (T214)", () => {
       expect({ command, refused: guard.check("shell", sh(command), project) }).toEqual({ command, refused: undefined })
   })
 
+  test("T294 follow-up: 12 nested process substitutions, each with a cd, are judged fast and the same; past the cap the guard refuses", () => {
+    const { data, project, guard } = withLineage()
+    const STORE = join(data, "opencode", "open-goal")
+    const nest = (levels: number, body: string) => {
+      let command = body
+      for (let i = levels; i >= 1; i--) command = `cd ${project}/d${i} && cat <(${command})`
+      return command
+    }
+    const started = performance.now()
+    expect(guard.check("shell", sh(nest(12, "ls")), project)).toBeUndefined()
+    expect(guard.check("shell", sh(nest(12, `rm -rf ${STORE}`)), project)).toBeString()
+    expect(performance.now() - started).toBeLessThan(500)
+    // Deeper than the cap is not read: it fails closed, harmless or not.
+    expect(guard.check("shell", sh(nest(40, "ls")), project)).toContain("nested too deeply")
+  })
+
   test("the store keeps its rule, the file keeps its own, and neither borrows the other's", () => {
     const { data, project, file, guard } = withLineage()
     const store = join(data, "opencode", "open-goal")
