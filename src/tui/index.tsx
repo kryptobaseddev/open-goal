@@ -9,6 +9,7 @@ import { GoalRpc, type GoalSummary, type GoalView, type LaunchView } from "../rp
 import { bannerText, byLabel, pillText, statusText, type Tone } from "./format"
 import { tracerLines } from "./tracer"
 import { cardAffordanceTab, dashboardLines, decisionRows, dialogDigest, DASHBOARD_TABS, quickActRows, type DashboardTab } from "./dashboard"
+import { OpenDecisions } from "./open-decisions"
 import { fitColumns, goalKey, launchStatusText, managerActions, orderedGoals, sidebarCards, targetOf, wrapColumns, type ManagerAction } from "./manager"
 import { openGoalSession } from "./navigation"
 import { pointerSelect } from "./pointer-select"
@@ -90,6 +91,9 @@ export default {
     // ticker re-fetch snapshots that went stale, so the view converges.
     const STALE_MS = 4000
     const fetchedAt = new Map<string, number>()
+    // T317: after a reconnect the open decisions are taken from the server's snapshot (set below).
+    const resyncing = new Set<string>()
+    let resyncDecisions: (sessionID: string, decisionIds: string[]) => void = () => {}
     const fetchView = async (sessionID: string) => {
       fetchedAt.set(sessionID, Date.now())
       try {
@@ -97,6 +101,7 @@ export default {
         const result = await rpc.snapshot({ sessionID }, location ? { location } : undefined)
         setViews(sessionID, reconcile((result?.view ?? null) as GoalView | null))
         if (Array.isArray(result?.launches)) setLaunches(sessionID, reconcile(result.launches as LaunchView[]))
+        if (resyncing.delete(sessionID) && Array.isArray(result?.decisions)) resyncDecisions(sessionID, result.decisions.filter((id: unknown) => typeof id === "string"))
       } catch {
         // the server plugin may not be loaded for this location; show nothing
       }
@@ -135,7 +140,8 @@ export default {
     // T065: dialogs are not scrollable — the full text once overflowed off
     // the screen; dialogs carry a screen-fit digest, the panel keeps the rest.
     // A summary must not displace an unanswered native Composer decision.
-    const openDecisions = new Map<string, number>()
+    // T317: a session can hold more than one open decision (a worker request beside an engine review).
+    const openDecisions = new OpenDecisions()
     const pendingSummaries = new Map<string, { headline: string; text: string; status: string; title?: string; digest?: string }>()
     const summaryTitle = (data: any) => {
       const label = String(data.status ?? "summary").replace(/_/g, " ")
@@ -173,7 +179,11 @@ export default {
     // never synthesizes an answer or remembers a second popup choice.
     const offData = context.data.listen(({ details }: any) => {
       if (details?.type === "server.connected") {
-        for (const id of requested) void fetchView(id)
+        // T317: a reconnect (a server crash, say) may have missed every decision.resolved;
+        // hold nothing seen before it, and take the open decisions from the snapshot.
+        openDecisions.clear()
+        for (const id of [...pendingSummaries.keys()]) if (!requested.has(id)) flushSummary(id)
+        for (const id of requested) { resyncing.add(id); void fetchView(id) }
         if (goalsRequested) void ensureGoals(true)
       }
     })
@@ -556,7 +566,6 @@ export default {
     }
     // Owner-approved T086: lifecycle choices belong only in native Composer ask forms.
     // Preserve attention/result notifications, never open a duplicate dialog.
-    const openDecisionIdentity = new Map<string, string>()
     const offDecision = rpc.events.on("decision", (event: any) => {
       const data = event.data ?? {}
       const choices = (data.choices ?? []) as Array<{ label: string; act?: string; arg?: string; run?: string }>
@@ -570,32 +579,27 @@ export default {
         else if (context.ui.panel?.current?.()?.name === PANEL_NAME) context.ui.panel.close()
       }
       if (typeof data.sessionID === "string" && typeof data.decisionId === "string" && choices.some((c) => c.act)) {
-        openDecisions.set(data.sessionID, 1)
-        openDecisionIdentity.set(data.sessionID, data.decisionId)
+        openDecisions.add(data.sessionID, data.decisionId)
       }
       context.ui.toast.show({ title: "Goal decision", message: choices.some((c) => c.act)
         ? "Owner decision pending in this session's Composer. No operation executed."
         : String(data.message ?? "Goal guidance is available in the manager."), variant: "info", ...(data.sessionID ? { sessionID: data.sessionID } : {}) })
     })
 
+    /** The summary queued behind a session's decisions opens once the last of them closes. */
+    const closeDecision = (sessionID: string, decisionId: string) => { if (openDecisions.close(sessionID, decisionId)) flushSummary(sessionID) }
+    resyncDecisions = (sessionID, decisionIds) => { if (openDecisions.reset(sessionID, decisionIds)) flushSummary(sessionID) }
     // Only engine resolution closes pending review state. Never dismiss an
     // unrelated host dialog or synthesize native answers from notifications.
     const offResolved = rpc.events.on("decision.resolved", (event: any) => {
       const data = event.data ?? {}
       if (data.message) context.ui.toast.show({ title: "Goal decision", message: data.message, variant: "success" })
-      if (openDecisionIdentity.get(data.sessionID) !== data.decisionId) return
-      openDecisions.delete(data.sessionID)
-      openDecisionIdentity.delete(data.sessionID)
-      flushSummary(data.sessionID)
+      closeDecision(data.sessionID, data.decisionId)
     })
     const offFailed = rpc.events.on("decision.failed", (event: any) => {
       const data = event.data ?? {}
       context.ui.toast.show({ title: "Goal decision", message: String(data.message ?? "Owner operation did not execute; inspect the goal and request a new review."), variant: "warning", duration: 8000 })
-      if (openDecisionIdentity.get(data.sessionID) === data.decisionId) {
-        openDecisions.delete(data.sessionID)
-        openDecisionIdentity.delete(data.sessionID)
-        flushSummary(data.sessionID)
-      }
+      closeDecision(data.sessionID, data.decisionId)
     })
 
     // Navigation lives in the existing Goals manager: expand a row before

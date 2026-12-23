@@ -56,6 +56,14 @@ test("a status change on the same generation does not silence an unanswered revi
   expect(staleDecision(request, bound, { ...target, status: "running" })).toEqual({ stale: false })
 })
 
+test("T317: a decision raised about a live run is moot once the run is aborted; one raised about the aborted run is not", () => {
+  const moot = staleDecision(request, { ...bound, status: "waiting" }, { ...target, status: "aborted" })
+  if (!moot.stale) throw new Error("expected stale")
+  expect(moot.code).toBe("moot")
+  expect(staleDecision(request, { ...bound, status: "aborted" }, { ...target, status: "aborted" })).toEqual({ stale: false })
+  expect(staleDecision(request, bound, { ...target, status: "aborted" })).toEqual({ stale: false })
+})
+
 test("a dismissed (interrupted) review is unanswered, not stale", () => {
   expect(decisionStaleness({ ...request, status: "interrupted" }, target)).toEqual({ stale: false })
 })

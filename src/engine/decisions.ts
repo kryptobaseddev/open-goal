@@ -58,8 +58,30 @@ export function shouldReaskDecision(input: {
   return { ask: true }
 }
 
+/** T317: how a settled decision is announced (`decision.resolved`). */
+export type DecisionClose = { via: string; message?: string }
+const DEFAULT_VIA: Record<string, string> = { withdrawn: "withdrawn", rejected: "form-guidance", commented: "form-guidance", succeeded: "dialog", cancelled: "superseded", expired: "expired", failed: "failed" }
+
 export class DecisionStore extends OwnerReviewStore<DecisionRequest> {
   constructor(file: string, fallback: readonly string[] = []) { super(file, [], fallback) }
+  /** T317: told of every decision this process settles, whatever settled it (create's
+   *  supersede included), after the current synchronous step, so a decision published
+   *  in that step (decide) is announced before the ones it replaced are closed. */
+  onSettled?: (request: DecisionRequest, close: DecisionClose) => void
+  private readonly closing = new Map<string, DecisionClose>()
+  /** T317: the one way to close a decision: settles it and announces it with `via`. */
+  close(id: string, change: { status: DecisionRequest["status"]; result?: string }, via: string, message?: string): DecisionRequest {
+    this.expectClose(id, via, message)
+    try { return this.update(id, change) } finally { this.closing.delete(id) }
+  }
+  /** Names how the next settlement of `id` is announced (for withdraw and reserve paths). */
+  expectClose(id: string, via: string, message?: string) { this.closing.set(id, { via, ...(message ? { message } : {}) }) }
+  forgetClose(id: string) { this.closing.delete(id) }
+  protected settled(request: DecisionRequest) {
+    const close = this.closing.get(request.id) ?? { via: DEFAULT_VIA[request.status] ?? "superseded" }
+    this.closing.delete(request.id)
+    queueMicrotask(() => this.onSettled?.(request, close))
+  }
   protected reviewChoices(request: DecisionRequest) { return decisionChoices(request) }
   /** T313: the owner asked for this confirmation too, so no session may withdraw it. */
   markOwnerRaised(id: string): DecisionRequest | undefined {

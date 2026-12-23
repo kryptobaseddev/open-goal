@@ -30,6 +30,8 @@ export type ReviewRequest = {
   ownerMessageID?: string
 }
 type ReviewData<T> = { version: 1; requests: Record<string, T> }
+/** An unsettled review: still open to the owner, or executing an answer. */
+const OPEN: readonly string[] = ["pending", "interrupted", "executing"]
 export type ReviewChoice = { value: string; label: string; description: string }
 
 /** Clock expiry is reserved for explicitly timed/legacy reviews. */
@@ -105,16 +107,31 @@ export class OwnerReviewStore<T extends ReviewRequest> {
         if (existsSync(lock)) pause(delay)
       }
     }
+    let closed: T[] = []
     try {
       const data = this.read()
+      const open = new Set(Object.values(data.requests).filter((p) => OPEN.includes(p.status)).map((p) => p.id))
       const result = fn(data)
-      const tmp = `${this.file}.${randomUUID()}.tmp`
-      const output = openSync(tmp, "wx", 0o600)
-      try { writeFileSync(output, `${JSON.stringify(data, null, 2)}\n`); fsyncSync(output) } finally { closeSync(output) }
-      renameSync(tmp, this.file)
+      // T317: every record this write took from open to settled, whichever path settled it,
+      // announced only once the write is on disk (a failed write settled nothing).
+      const settling = Object.values(data.requests).filter((p) => open.has(p.id) && !OPEN.includes(p.status))
+      this.commit(data)
+      closed = settling
       return result
-    } finally { removeIfSame(lock, raw, token) }
+    } finally {
+      removeIfSame(lock, raw, token)
+      for (const p of closed) this.settled(p)
+    }
   }
+  /** Write the whole store atomically (a temporary file renamed over it). */
+  protected commit(data: ReviewData<T>): void {
+    const tmp = `${this.file}.${randomUUID()}.tmp`
+    const output = openSync(tmp, "wx", 0o600)
+    try { writeFileSync(output, `${JSON.stringify(data, null, 2)}\n`); fsyncSync(output) } finally { closeSync(output) }
+    renameSync(tmp, this.file)
+  }
+  /** T317: called once for each record a write of this store settled (it left pending, interrupted or executing). */
+  protected settled(_request: T): void {}
   all(sessionID?: string): T[] {
     return Object.values(this.read().requests).filter((p) => !sessionID || p.sessionID === sessionID)
   }
@@ -132,10 +149,11 @@ export class OwnerReviewStore<T extends ReviewRequest> {
       return p
     })
   }
-  create(input: Omit<T, "id" | "status">, options: { keepOthers?: boolean } = {}): T {
+  /** `keep` (T317) names open reviews of the session the new one stands beside instead of cancelling. */
+  create(input: Omit<T, "id" | "status">, options: { keepOthers?: boolean; keep?: (p: T) => boolean } = {}): T {
     return this.mutate((data) => {
       if (!options.keepOthers) for (const p of Object.values(data.requests))
-        if (p.sessionID === input.sessionID && ["pending", "interrupted"].includes(p.status)) p.status = "cancelled"
+        if (p.sessionID === input.sessionID && ["pending", "interrupted"].includes(p.status) && !options.keep?.(p)) p.status = "cancelled"
       // T309: a record this process issues carries its start time beside its pid.
       const p = { ...input, ...(input.issuerPID === process.pid && input.issuerStartedAt === undefined ? { issuerStartedAt: issuerStart() } : {}), id: randomUUID(), status: "pending" } as T
       // The nonce is in the displayed question and must match the actual

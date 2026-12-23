@@ -94,7 +94,7 @@ var GoalRpc = {
           sessionID: { type: "string" },
           kind: { type: "string" },
           decisionId: { type: "string" },
-          via: { type: "string", enum: ["form", "dialog", "form-guidance", "amendment-invalidated", "withdrawn"] }
+          via: { type: "string", enum: ["form", "dialog", "form-guidance", "amendment-invalidated", "withdrawn", "moot", "superseded", "expired", "failed"] }
         },
         required: ["sessionID", "kind", "via"],
         additionalProperties: true
@@ -495,6 +495,34 @@ function dashboardLines(view, tab, now, width = 46, goals = []) {
   return lines;
 }
 
+// src/tui/open-decisions.ts
+class OpenDecisions {
+  open = new Map;
+  add(sessionID, decisionId) {
+    this.open.set(sessionID, (this.open.get(sessionID) ?? new Set).add(decisionId));
+  }
+  has(sessionID) {
+    return this.open.has(sessionID);
+  }
+  clear() {
+    this.open.clear();
+  }
+  reset(sessionID, decisionIds) {
+    if (decisionIds.length)
+      this.open.set(sessionID, new Set(decisionIds));
+    else
+      this.open.delete(sessionID);
+    return !decisionIds.length;
+  }
+  close(sessionID, decisionId) {
+    const ids = this.open.get(sessionID);
+    if (!ids?.delete(decisionId) || ids.size)
+      return false;
+    this.open.delete(sessionID);
+    return true;
+  }
+}
+
 // src/contract/types.ts
 var HOST_KINDS = ["command", "file", "contains", "absent", "diff"];
 var CHECK_KINDS = [...HOST_KINDS, "verifier", "human"];
@@ -681,6 +709,8 @@ var tui_default = {
     };
     const STALE_MS = 4000;
     const fetchedAt = new Map;
+    const resyncing = new Set;
+    let resyncDecisions = () => {};
     const fetchView = async (sessionID) => {
       fetchedAt.set(sessionID, Date.now());
       try {
@@ -693,6 +723,8 @@ var tui_default = {
         setViews(sessionID, reconcile(result?.view ?? null));
         if (Array.isArray(result?.launches))
           setLaunches(sessionID, reconcile(result.launches));
+        if (resyncing.delete(sessionID) && Array.isArray(result?.decisions))
+          resyncDecisions(sessionID, result.decisions.filter((id) => typeof id === "string"));
       } catch {}
     };
     const ensure = (sessionID) => {
@@ -750,7 +782,7 @@ var tui_default = {
           }
         });
     });
-    const openDecisions = new Map;
+    const openDecisions = new OpenDecisions;
     const pendingSummaries = new Map;
     const summaryTitle = (data) => {
       const label = String(data.status ?? "summary").replace(/_/g, " ");
@@ -808,8 +840,14 @@ var tui_default = {
       details
     }) => {
       if (details?.type === "server.connected") {
-        for (const id of requested)
+        openDecisions.clear();
+        for (const id of [...pendingSummaries.keys()])
+          if (!requested.has(id))
+            flushSummary(id);
+        for (const id of requested) {
+          resyncing.add(id);
           fetchView(id);
+        }
         if (goalsRequested)
           ensureGoals(true);
       }
@@ -1705,7 +1743,6 @@ var tui_default = {
       const id = currentSession();
       return !!(id && views[id]);
     };
-    const openDecisionIdentity = new Map;
     const offDecision = rpc.events.on("decision", (event) => {
       const data = event.data ?? {};
       const choices = data.choices ?? [];
@@ -1718,8 +1755,7 @@ var tui_default = {
           context.ui.panel.close();
       }
       if (typeof data.sessionID === "string" && typeof data.decisionId === "string" && choices.some((c) => c.act)) {
-        openDecisions.set(data.sessionID, 1);
-        openDecisionIdentity.set(data.sessionID, data.decisionId);
+        openDecisions.add(data.sessionID, data.decisionId);
       }
       context.ui.toast.show({
         title: "Goal decision",
@@ -1730,6 +1766,14 @@ var tui_default = {
         } : {}
       });
     });
+    const closeDecision = (sessionID, decisionId) => {
+      if (openDecisions.close(sessionID, decisionId))
+        flushSummary(sessionID);
+    };
+    resyncDecisions = (sessionID, decisionIds) => {
+      if (openDecisions.reset(sessionID, decisionIds))
+        flushSummary(sessionID);
+    };
     const offResolved = rpc.events.on("decision.resolved", (event) => {
       const data = event.data ?? {};
       if (data.message)
@@ -1738,11 +1782,7 @@ var tui_default = {
           message: data.message,
           variant: "success"
         });
-      if (openDecisionIdentity.get(data.sessionID) !== data.decisionId)
-        return;
-      openDecisions.delete(data.sessionID);
-      openDecisionIdentity.delete(data.sessionID);
-      flushSummary(data.sessionID);
+      closeDecision(data.sessionID, data.decisionId);
     });
     const offFailed = rpc.events.on("decision.failed", (event) => {
       const data = event.data ?? {};
@@ -1752,11 +1792,7 @@ var tui_default = {
         variant: "warning",
         duration: 8000
       });
-      if (openDecisionIdentity.get(data.sessionID) === data.decisionId) {
-        openDecisions.delete(data.sessionID);
-        openDecisionIdentity.delete(data.sessionID);
-        flushSummary(data.sessionID);
-      }
+      closeDecision(data.sessionID, data.decisionId);
     });
     disposers.push(context.ui.slot({
       append: "app",

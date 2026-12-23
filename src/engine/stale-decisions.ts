@@ -28,9 +28,11 @@ export type TargetLike = {
 
 export type Staleness =
   | { stale: false }
-  | { stale: true; code: "answered" | "expired" | "superseded" | "target-changed" | "missing"; reason: string }
+  | { stale: true; code: "answered" | "expired" | "superseded" | "target-changed" | "missing" | "moot"; reason: string }
 
 const OPEN = ["pending", "interrupted"]
+/** Terminal run statuses besides superseded (which has its own code). */
+const ENDED = ["complete", "failed", "aborted"]
 
 export function decisionStaleness(request: DecisionLike, current: TargetLike | undefined, now = Date.now()): Staleness {
   if (!OPEN.includes(request.status))
@@ -56,7 +58,7 @@ export function sameTarget(
 /** The full check the engine uses before re-presenting: staleness + tuple. */
 export function staleDecision(
   request: DecisionLike,
-  bound: { slug: string; runId?: string; sessionID?: string; lock: string },
+  bound: { slug: string; runId?: string; sessionID?: string; lock: string; status?: string },
   current: TargetLike | undefined,
   now = Date.now(),
 ): Staleness {
@@ -64,5 +66,8 @@ export function staleDecision(
   if (base.stale) return base
   if (!sameTarget(bound, current))
     return { stale: true, code: "target-changed", reason: "the goal generation or owning session changed; the old review is invalid" }
+  // T317: a decision raised about a live run is moot once the run ended (a lead aborted it directly, it completed).
+  if (bound.status !== undefined && !ENDED.includes(bound.status) && current?.status !== undefined && ENDED.includes(current.status))
+    return { stale: true, code: "moot", reason: `the run is ${current.status} since this decision was raised; it is moot` }
   return { stale: false }
 }

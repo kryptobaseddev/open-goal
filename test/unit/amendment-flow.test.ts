@@ -51,6 +51,8 @@ function fixture() {
   const notices: Array<{ sessionID: string | undefined; message: EngineMessage }> = []
   const updates: string[] = []
   const emitted: Array<{ name: string; data: any }> = []
+  // T317: the host announces every settled decision (GoalApp.announceSettled); the fixture does the same.
+  decisions.onSettled = (p, close) => { emitted.push({ name: "decision.resolved", data: { sessionID: p.sessionID, kind: p.kind, decisionId: p.id, via: close.via } }) }
   const runs = new Map<string, RunState>()
   const loaded: ContractCache = new Map()
   const facts = new Map<string, SessionFacts>()
@@ -142,7 +144,7 @@ describe("applyByPolicy", () => {
     expect(f.updates).toEqual(["demo"])
   })
 
-  test("a recovery adoption also journals divergence-adopted and invalidates the session's pending decision", () => {
+  test("a recovery adoption also journals divergence-adopted and invalidates the session's pending decision", async () => {
     const f = fixture()
     const state = f.goal()
     const decision = f.decisions.create({ sessionID: "ses_a", slug: "demo", kind: "resume", question: "Resume?", createdAt: 1, expiresAt: 0, issuerPID: process.pid } as any)
@@ -155,6 +157,7 @@ describe("applyByPolicy", () => {
     expect(f.ledger()[2]).toEqual({ type: "divergence-adopted", by: "agent-policy", decisionId: result.decisionId, oldLock: f.parsed.lock, newLock: next.lock, policyClasses: ["timeout"] })
     expect(f.decisions.get(decision.id)?.status).toBe("cancelled")
     expect(f.pendingDecisions.has("ses_a")).toBe(false)
+    await Promise.resolve()
     expect(f.emitted).toEqual([{ name: "decision.resolved", data: { sessionID: "ses_a", kind: "resume", decisionId: decision.id, via: "amendment-invalidated" } }])
     expect(f.notices[0]!.message).toEqual(M.policyApplied("divergence recovery", "timeout", result.diff.summary, "demo"))
   })

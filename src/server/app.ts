@@ -196,6 +196,8 @@ export class GoalApp {
   private legacyLaunchForms = new Map<string, { sessionID: string; slug: string; lock: string; fieldKey: string; value: string; label: string }>()
   /** T066: the session's offered-but-unanswered decision, for resolution pairing. */
   private pendingDecisions = new Map<string, { id: string; kind: string; slug: string; at: number; message: EngineMessage }>()
+  /** T317: runs whose verified completion is in progress (moot decisions close at its end). */
+  private readonly completing = new Set<string>()
   /** T075: the decision whose native form is (being) asked in the composer —
    *  a reply dispatches the same act the TUI dialog would. */
   private pendingFormDecisions = new Map<string, { decisionId: string; kind: string; slug: string; choices: Array<{ label: string; act?: string; arg?: string }>; formID?: string; askedAt: number }>()
@@ -257,6 +259,8 @@ export class GoalApp {
     this.launches = new LaunchStore(ownerStatePath(this.root, this.store.roots, ".owner-launches.json"), ownerStateReadPaths(this.root, this.store.roots, ".owner-launches.json").slice(1))
     this.amendmentReviews = new AmendmentStore(ownerStatePath(this.root, this.store.roots, ".owner-amendments.json"), ownerStateReadPaths(this.root, this.store.roots, ".owner-amendments.json").slice(1))
     this.decisions = new DecisionStore(ownerStatePath(this.root, this.store.roots, ".owner-decisions.json"), ownerStateReadPaths(this.root, this.store.roots, ".owner-decisions.json").slice(1))
+    // T317: the one announcement of a settled decision, whatever settled it.
+    this.decisions.onSettled = (request, close) => this.announceSettled(request, close)
     this.registry = new Registry()
     this.options = { ...DEFAULTS, ...(ctx.options as Partial<Options>) }
     this.workstreams = new WorkstreamsFlow({
@@ -532,6 +536,8 @@ export class GoalApp {
     // T061: priority rides the registry entry (absent stays absent).
     this.registry.update(this.rootReal, state.slug, { title: state.title, status: state.status, ...(state.runId ? { runId: state.runId } : {}), ...(state.lock ? { lock: state.lock } : {}), ...(state.priority ? { priority: state.priority } : {}), updatedAt: Date.now() })
     this.emitUpdate(state)
+    // T317: a completion closes them itself, after its complete card is published.
+    if (isTerminal(state.status) && !this.completing.has(state.runId)) this.closeMootDecisions(state)
     return outcome
   }
 
@@ -687,10 +693,25 @@ export class GoalApp {
   /** Resolves whether a form was asked (the TUI dialog is offered either way). */
   private decide(sessionID: string | undefined, slug: string, kind: DecisionKind, message: EngineMessage, extra: Record<string, unknown> = {}, origin?: DecisionOrigin): Promise<boolean> {
     if (!sessionID) { this.noticeM(sessionID, message); return Promise.resolve(false) }
-    // T197: a new decision supersedes the session's open ones (create cancels
+    // T317: a session's own request never removes an engine-raised decision or
+    // a confirmation the owner started, and an engine decision never removes the
+    // owner's confirmation: each stands beside the new one, its form untouched.
+    // Supersede is not reversible (a withdrawal cannot bring a cancelled card
+    // back), so the card is never cancelled in the first place.
+    const sessionRequest = origin === "tool" || extra.raisedBy === "session"
+    const keep = (open: DecisionRequest) => sessionRequest ? open.kind !== "owner-operation" || this.isOwnerRaised(open)
+      : kind !== "owner-operation" && open.kind === "owner-operation" && this.isOwnerRaised(open)
+    // T197: a new decision supersedes the session's other open ones (create cancels
     // them); a native form this host created for one is withdrawn with it.
+    const superseded: DecisionRequest[] = []
     for (const open of this.decisions.all(sessionID)) {
       if (!["pending", "interrupted"].includes(open.status)) continue
+      if (keep(open)) {
+        // T317: an ask of a kept decision whose question form never opened does not hold the new one's form.
+        if (!open.formID && this.pendingFormDecisions.get(sessionID)?.decisionId === open.id) this.pendingFormDecisions.delete(sessionID)
+        continue
+      }
+      superseded.push(open)
       // Any form bound to it closes too (a question-tool form included), or it
       // would hold the session and the new decision would never be asked.
       this.withdrawDecisionForm(open, { any: true })
@@ -703,7 +724,8 @@ export class GoalApp {
       candidates: Object.fromEntries(message.choices.filter((c) => c.act === "start" && c.arg).map((c) => [c.arg!, this.decisionTarget(c.arg!)])),
       title: message.id, message, extra, createdAt: now, expiresAt: 0, expiryPolicy: "target", issuerPID: process.pid,
       question: `${message.id}\n${renderMessage(message)}\nGoal: ${slug}; run: ${target.runId ?? "draft"}; lock: ${target.lock || "picker"}.\nOnly an offered option executes its described operation; commentary is not consent.`,
-    })
+    }, { keep })
+    // T317: the decisions create superseded are announced after this one is published (DecisionStore.onSettled).
     const decisionId = request.id
     this.publishDecision(request)
     // T070: guidance-only rows (no act) are MARKED as guidance in the payload
@@ -1162,7 +1184,7 @@ export class GoalApp {
     if (!["pending", "expired"].includes(request.status) || request.issuerPID !== process.pid && processAlive(request.issuerPID)) return
     if (request.status === "expired" || reviewExpired(request)) {
       const message = "Decision review expired; nothing executed. Request the exact review again."
-      this.decisions.update(request.id, { status: "expired", result: message })
+      this.decisions.close(request.id, { status: "expired", result: message }, "expired", message)
       this.store.ledger(request.slug, { type: "decision-form-operation-failed", decision: request.id, ok: false, message })
       this.noticeM(request.sessionID, M.ownerOperationFailed(message))
       void this.rpc?.events.emit("decision.failed", { sessionID: request.sessionID, decisionId: request.id, message }).catch(() => {})
@@ -1182,11 +1204,9 @@ export class GoalApp {
     } else {
       const value = request.fieldKey ? answer[request.fieldKey] : undefined
       if ((request.kind === "owner-operation" || STATUS_FREE_KINDS.has(request.kind)) && chosen?.label === "Cancel operation") {
-        this.decisions.update(request.id, { status: "rejected", result: "Owner cancelled; no operation executed." })
-        if (this.pendingDecisions.get(request.sessionID)?.id === request.id) this.pendingDecisions.delete(request.sessionID)
-        if (this.pendingFormDecisions.get(request.sessionID)?.decisionId === request.id) this.pendingFormDecisions.delete(request.sessionID)
+        this.decisions.close(request.id, { status: "rejected", result: "Owner cancelled; no operation executed." }, "form-guidance")
         this.store.ledger(request.slug, { type: "decision-declined", decision: request.id, actionExecuted: false })
-        void this.rpc?.events.emit("decision.resolved", { sessionID: request.sessionID, kind: request.kind, decisionId: request.id, via: "form-guidance" }).catch(() => {})
+        this.republishOpenDecision(request.sessionID)
         return
       }
       this.decisions.interruptForm(request.id)
@@ -1204,9 +1224,30 @@ export class GoalApp {
    */
   private silenceDecision(request: DecisionRequest, stale: { code: string; reason: string }) {
     if (stale.code === "answered") return
-    const status = stale.code === "expired" ? "expired" : stale.code === "superseded" ? "cancelled" : "failed"
-    this.decisions.update(request.id, { status: status as any, result: stale.reason })
+    const status = stale.code === "expired" ? "expired" : stale.code === "superseded" || stale.code === "moot" ? "cancelled" : "failed"
+    this.decisions.close(request.id, { status: status as any, result: stale.reason }, stale.code === "moot" ? "moot" : stale.code === "expired" ? "expired" : "superseded",
+      `Owner decision ${request.id} (${request.title}, goal ${request.slug}) was closed: ${stale.reason}. Nothing executed.`)
     this.store.ledger(request.slug, { type: "decision-silenced", decision: request.id, kind: request.kind, code: stale.code, reason: stale.reason, actionExecuted: false })
+  }
+
+  /** T317: every settled decision, by any path (DecisionStore.close, create's
+   *  supersede, withdraw, reserve's expiry), is announced here and only here; the
+   *  session's pending maps let it go, so no surface keeps holding it. */
+  private announceSettled(request: DecisionRequest, close: { via: string; message?: string }) {
+    if (this.pendingDecisions.get(request.sessionID)?.id === request.id) this.pendingDecisions.delete(request.sessionID)
+    if (this.pendingFormDecisions.get(request.sessionID)?.decisionId === request.id) this.pendingFormDecisions.delete(request.sessionID)
+    void this.rpc?.events.emit("decision.resolved", { sessionID: request.sessionID, kind: request.kind, decisionId: request.id, via: close.via, ...(close.message ? { message: close.message } : {}) }).catch(() => {})
+  }
+
+  /** T317: a run that reached a terminal state leaves the open decisions raised
+   *  about it live moot (an owner abort left open when the run completes cannot
+   *  execute): each is closed, and announced, as moot. */
+  private closeMootDecisions(state: RunState) {
+    for (const p of this.decisions.all()) {
+      if (p.slug !== state.slug || p.target.runId !== state.runId || p.kind === "complete" || !["pending", "interrupted"].includes(p.status)) continue
+      const stale = staleDecision(p, p.target, this.decisionTarget(p.slug))
+      if (stale.stale) this.closeStale(p, stale)
+    }
   }
 
   private async recoverDecisions() {
@@ -1215,7 +1256,7 @@ export class GoalApp {
       if (p.issuerPID !== process.pid && processAlive(p.issuerPID)) continue
       if (p.status === "executing") {
         // Lifecycle actions are not blindly replayable after a crash.
-        this.decisions.update(p.id, { status: "failed", result: "Operation interrupted with an uncertain outcome. Inspect target state before a new owner operation." })
+        this.decisions.close(p.id, { status: "failed", result: "Operation interrupted with an uncertain outcome. Inspect target state before a new owner operation." }, "failed")
         this.store.ledger(p.slug, { type: "decision-operation-interrupted", decision: p.id, ok: false })
         continue
       }
@@ -1257,7 +1298,10 @@ export class GoalApp {
       const as = await this.withdrawerOf(request, sessionID)
       if (!as) throw new Error(`Only the session that raised decision ${decisionId} (${request.sessionID}), or a lead above it, can withdraw it; this session is neither. Nothing was withdrawn.`)
       const by = as === "raiser" ? `session ${sessionID}` : `session ${sessionID}, a lead above raising session ${request.sessionID}`
+      const message = `Owner decision ${request.id} (${request.title}, goal ${request.slug}) was withdrawn by ${by} before it was answered; nothing executed and it will not be asked again.`
+      this.decisions.expectClose(decisionId, "withdrawn", message)
       const withdrawn = this.decisions.withdraw(decisionId, sessionID, `Withdrawn by ${by} before the owner answered; nothing executed.`)
+      if (!withdrawn) this.decisions.forgetClose(decisionId)
       if (!withdrawn) throw new Error(`Decision ${decisionId} was answered or settled meanwhile; nothing was withdrawn.`)
       // Closing an open form ends the question turn waiting on it; the pause it causes names this withdrawal (onInterrupted).
       if (withdrawn.formID) this.factsOf(withdrawn.sessionID).withdrawn = { decision: withdrawn.id, by: sessionID, at: Date.now() }
@@ -1265,9 +1309,8 @@ export class GoalApp {
       if (this.pendingDecisions.get(withdrawn.sessionID)?.id === withdrawn.id) this.pendingDecisions.delete(withdrawn.sessionID)
       if (this.pendingFormDecisions.get(withdrawn.sessionID)?.decisionId === withdrawn.id) this.pendingFormDecisions.delete(withdrawn.sessionID)
       this.store.ledger(withdrawn.slug, { type: "decision-withdrawn", decision: withdrawn.id, kind: withdrawn.kind, raisedBy: withdrawn.sessionID, withdrawnBy: sessionID, as, actionExecuted: false })
-      const message = `Owner decision ${withdrawn.id} (${withdrawn.title}, goal ${withdrawn.slug}) was withdrawn by ${by} before it was answered; nothing executed and it will not be asked again.`
-      void this.rpc?.events.emit("decision.resolved", { sessionID: withdrawn.sessionID, kind: withdrawn.kind, decisionId: withdrawn.id, via: "withdrawn", message }).catch(() => {})
       await this.transcript(withdrawn.sessionID, `◎ ${message}`)
+      this.republishOpenDecision(withdrawn.sessionID)
       return message
     })
   }
@@ -1281,8 +1324,53 @@ export class GoalApp {
    *  decision would cancel it (T197 supersede), so a session's own request is
    *  refused while it stands. */
   private ownerHeldDecision(sessionID: string): DecisionRequest | undefined {
-    return this.decisions.all(sessionID).find((p) => ["pending", "interrupted"].includes(p.status) && !reviewExpired(p)
-      && p.kind === "owner-operation" && this.isOwnerRaised(p))
+    return this.decisions.all(sessionID).find((p) => {
+      if (!["pending", "interrupted"].includes(p.status) || reviewExpired(p) || p.kind !== "owner-operation" || !this.isOwnerRaised(p)) return false
+      // T317: one made stale meanwhile (a lead aborted or archived the run directly) is closed as moot and holds nothing.
+      const stale = staleDecision(p, p.target, this.decisionTarget(p.slug))
+      if (stale.stale) this.closeStale(p, stale)
+      return !stale.stale
+    })
+  }
+
+  /** T317: silence a stale open decision and close every surface showing it. */
+  private closeStale(request: DecisionRequest, stale: { code: string; reason: string }) {
+    this.silenceDecision(request, stale)
+    this.withdrawDecisionForm(request, { any: true })
+    if (this.pendingDecisions.get(request.sessionID)?.id === request.id) this.pendingDecisions.delete(request.sessionID)
+    if (this.pendingFormDecisions.get(request.sessionID)?.decisionId === request.id) this.pendingFormDecisions.delete(request.sessionID)
+  }
+
+  /** T317: once a session's request closes, the decision it stood beside (pending, or
+   *  dismissed) is the session's open card again; a question that never opened is asked. */
+  private republishOpenDecision(sessionID: string) {
+    const request = this.decisions.all(sessionID).filter((p) => ["pending", "interrupted"].includes(p.status) && !reviewExpired(p))
+      .sort((a, b) => b.createdAt - a.createdAt)[0]
+    if (!request) return
+    const stale = staleDecision(request, request.target, this.decisionTarget(request.slug))
+    if (stale.stale) return this.closeStale(request, stale)
+    this.publishDecision(request)
+    if (request.status === "pending" && !request.formID) {
+      // Its question never opened: it is asked now, or when the session next goes idle (reaskDecisionForm).
+      askedDecisionIds.delete(request.id)
+      void this.askDecisionForm(sessionID, request.slug, request.kind, request.id, request.message)
+    }
+  }
+
+  /** T317: a granted decision that moved the run on closes the decisions it stood
+   *  beside that it left unanswerable (their run status moved; status-free kinds and
+   *  owner-started confirmations stay), as superseded; the rest is published again. */
+  private settleBeside(sessionID: string, granted: string) {
+    for (const p of this.decisions.all(sessionID)) {
+      if (p.id === granted || !["pending", "interrupted"].includes(p.status) || STATUS_FREE_KINDS.has(p.kind)
+        || p.kind === "owner-operation" && this.isOwnerRaised(p)) continue
+      const current = this.decisionTarget(p.slug)
+      const stale = staleDecision(p, p.target, current)
+      if (stale.stale) this.closeStale(p, stale)
+      else if (current.status !== p.target.status)
+        this.closeStale(p, { code: "superseded", reason: `decision ${granted} moved the run from ${p.target.status} to ${current.status}` })
+    }
+    this.republishOpenDecision(sessionID)
   }
 
   /** T297: a pending confirmation the owner or the engine started on this run, in any
@@ -1922,6 +2010,53 @@ export class GoalApp {
 
   // ───────────────────────────── verification
 
+
+  /** The verified completion: the terminal write, the CLEO bridge, continuation,
+   *  the summary and, when nothing continued, the complete card (T317: split out of
+   *  verify so the decisions it leaves moot close after the card is published). */
+  private async completeVerified(state: RunState, contract: Contract) {
+    setStatus(state, "complete", "all required criteria verified")
+    // T072: the terminal write happens BEFORE the reporting layer. The
+    // complete state used to reach disk only inside summarize()'s try —
+    // a reporting failure stranded the run as a zombie "running" on disk,
+    // and the next server reload recovered it into "paused" while the run
+    // had actually finished: the stale paused/20-of-22 card. persist() also
+    // pushes the final `updated` event, so a live TUI converges even if it
+    // never sees another transition.
+    this.persist(state, { announce: [{ type: "complete", turn: state.turn }] })
+    // v0.5.0: automatic at goal completion — a contract that names CLEO tasks
+    // records genuine per-gate evidence and completes them through the cleo CLI
+    // only. A refusal is journalled and shown verbatim; a closure is never faked.
+    const linkedCleo = contract.cleo?.tasks ?? []
+    if (linkedCleo.length) {
+      const outcomes = await runCleoBridge({ root: this.root, tasks: linkedCleo.map((t) => t.id), links: new Map(linkedCleo.map((t) => [t.id, cleoLinkFor(contract, t)] as const)) })
+      this.store.ledger(state.slug, { type: "cleo-bridge", results: outcomes.map((o) => ({ task: o.task, completed: o.completed, blocker: o.blocker ?? null, openAcs: o.openAcs })) })
+      await this.transcript(state.sessionID, `◎ CLEO bridge — ${bridgeReport(outcomes)}`)
+    }
+    // v0.8.0 C4/C5: look for the next work BEFORE the completion is reported.
+    // A started CLEO item means no owner question; otherwise the announcement
+    // policy runs and the existing completion decision stands.
+    const continued = await this.workstreams.continueWork(state, contract)
+    const summary = await this.summarize(state, contract, continued)
+    // D5: a completion must never offer a stale "Start the next goal". When
+    // auto-continuation started a successor, continueWork already reported it;
+    // otherwise this is a notification that names a successor already live or
+    // says honestly that nothing was started. No completion decision is made.
+    if (!continued) {
+      const successor = this.workstreams.liveSuccessor(state)
+      const caveats = summary ? summary.caveats.length + summary.scopeAudit.length : 0
+      this.noticeM(state.sessionID, M.completeFallback(contract.title, caveats, successor?.slug))
+      if (successor) {
+        this.store.ledger(state.slug, { type: "complete-decision-suppressed", successor: successor.slug, runId: successor.runId ?? null })
+      } else {
+        this.store.ledger(state.slug, { type: "complete-notification", reason: "no ready item and no live successor" })
+        // The fallback keeps Archive/Decompose as real acts, but never offers
+        // "Start the next goal": that offer is the stale one D5 removed.
+        this.decide(state.sessionID, state.slug, "complete", M.completeDecision(contract.title, Boolean(await cleoFacts(this.root, defaultRunner)), caveats))
+      }
+    }
+    await this.transcript(state.sessionID, `◎ Goal complete — "${contract.title}". Every required criterion was verified by the host${contract.verification.mode !== "host" ? " and the independent verifier" : ""}. The loop has stopped; follow-ups live in the summary dialog and ${relative(this.root, this.store.locate(state.slug)).split(sep).join("/")}/.`)
+  }
   private async verify(state: RunState, contract: Contract, source: "claim" | "owner") {
     clearTimeout(this.timers.get(state.sessionID))
     this.timers.delete(state.sessionID)
@@ -2027,47 +2162,13 @@ export class GoalApp {
     }
 
     if (outcome.passed) {
-      setStatus(state, "complete", "all required criteria verified")
-      // T072: the terminal write happens BEFORE the reporting layer. The
-      // complete state used to reach disk only inside summarize()'s try —
-      // a reporting failure stranded the run as a zombie "running" on disk,
-      // and the next server reload recovered it into "paused" while the run
-      // had actually finished: the stale paused/20-of-22 card. persist() also
-      // pushes the final `updated` event, so a live TUI converges even if it
-      // never sees another transition.
-      this.persist(state, { announce: [{ type: "complete", turn: state.turn }] })
-      // v0.5.0: automatic at goal completion — a contract that names CLEO tasks
-      // records genuine per-gate evidence and completes them through the cleo CLI
-      // only. A refusal is journalled and shown verbatim; a closure is never faked.
-      const linkedCleo = contract.cleo?.tasks ?? []
-      if (linkedCleo.length) {
-        const outcomes = await runCleoBridge({ root: this.root, tasks: linkedCleo.map((t) => t.id), links: new Map(linkedCleo.map((t) => [t.id, cleoLinkFor(contract, t)] as const)) })
-        this.store.ledger(state.slug, { type: "cleo-bridge", results: outcomes.map((o) => ({ task: o.task, completed: o.completed, blocker: o.blocker ?? null, openAcs: o.openAcs })) })
-        await this.transcript(state.sessionID, `◎ CLEO bridge — ${bridgeReport(outcomes)}`)
+      // T317: the decisions this completion leaves moot close after the complete card
+      // is published (the ordering rule of decide), so a queued summary never opens before it.
+      this.completing.add(state.runId)
+      try { await this.completeVerified(state, contract) } finally {
+        this.completing.delete(state.runId)
+        this.closeMootDecisions(state)
       }
-      // v0.8.0 C4/C5: look for the next work BEFORE the completion is reported.
-      // A started CLEO item means no owner question; otherwise the announcement
-      // policy runs and the existing completion decision stands.
-      const continued = await this.workstreams.continueWork(state, contract)
-      const summary = await this.summarize(state, contract, continued)
-      // D5: a completion must never offer a stale "Start the next goal". When
-      // auto-continuation started a successor, continueWork already reported it;
-      // otherwise this is a notification that names a successor already live or
-      // says honestly that nothing was started. No completion decision is made.
-      if (!continued) {
-        const successor = this.workstreams.liveSuccessor(state)
-        const caveats = summary ? summary.caveats.length + summary.scopeAudit.length : 0
-        this.noticeM(state.sessionID, M.completeFallback(contract.title, caveats, successor?.slug))
-        if (successor) {
-          this.store.ledger(state.slug, { type: "complete-decision-suppressed", successor: successor.slug, runId: successor.runId ?? null })
-        } else {
-          this.store.ledger(state.slug, { type: "complete-notification", reason: "no ready item and no live successor" })
-          // The fallback keeps Archive/Decompose as real acts, but never offers
-          // "Start the next goal": that offer is the stale one D5 removed.
-          this.decide(state.sessionID, state.slug, "complete", M.completeDecision(contract.title, Boolean(await cleoFacts(this.root, defaultRunner)), caveats))
-        }
-      }
-      await this.transcript(state.sessionID, `◎ Goal complete — "${contract.title}". Every required criterion was verified by the host${contract.verification.mode !== "host" ? " and the independent verifier" : ""}. The loop has stopped; follow-ups live in the summary dialog and ${relative(this.root, this.store.locate(state.slug)).split(sep).join("/")}/.`)
       return
     }
     const onlyHuman = outcome.integrity.length === 0 && outcome.results.every((r) => r.pass || r.by === "human" || !this.required(contract).has(r.id))
@@ -2309,13 +2410,15 @@ export class GoalApp {
         const target = action === "start" && arg ? request.candidates[arg] ?? request.target : request.target
         const current = this.decisionTarget(target.slug)
         // T197: status-free kinds stay bound to the exact run and lock; each act checks its own status.
-        const statusMoved = !STATUS_FREE_KINDS.has(request.kind) && current.status !== target.status
+        // T317: so do confirmations the owner started; an engine decision raised beside one (needs_review) does not void it.
+        const statusMoved = !STATUS_FREE_KINDS.has(request.kind) && !(request.kind === "owner-operation" && this.isOwnerRaised(request)) && current.status !== target.status
         // ...and to the baseline they were offered on: a bless or rebase offered
         // before the baseline moved must not move it again (or back).
         const baseMoved = STATUS_FREE_KINDS.has(request.kind) && typeof request.extra.base === "string"
           && [...this.runs.values()].find((s) => s.runId === target.runId)?.base.commit !== request.extra.base
         if (current.lock !== target.lock || current.runId !== target.runId || current.sessionID !== target.sessionID || statusMoved || baseMoved) {
-          this.decisions.update(request.id, { status: "failed", result: "Decision target changed since review; inspect and request a new decision." })
+          this.decisions.close(request.id, { status: "failed", result: "Decision target changed since review; inspect and request a new decision." }, "failed", "Decision target changed since review; nothing executed.")
+          this.withdrawDecisionForm(request, { any: true })
           return { ok: false, message: "Decision target changed since review; nothing executed." }
         }
         if (request.status === "interrupted") this.decisions.reopenForm(request.id)
@@ -2325,20 +2428,19 @@ export class GoalApp {
       let result: { ok: boolean; message: string }
       const targeted = typeof reserved?.extra.targetKey === "string" ? this.list().find((g) => g.key === reserved.extra.targetKey) : undefined
       if (reserved?.extra.targetKey && !targeted) {
-        this.decisions.update(reserved.id, { status: "failed", result: "Selected goal generation no longer exists." })
+        this.decisions.close(reserved.id, { status: "failed", result: "Selected goal generation no longer exists." }, "failed")
         return { ok: false, message: "Selected goal generation no longer exists; nothing executed." }
       }
       try { result = await this.ownerActLocked(sessionID, action, arg, reserved && action === "start" && arg ? reserved.candidates[arg]?.lock : undefined, targeted, { decided: !!reserved, source }) }
       catch (error) { result = { ok: false, message: `Owner operation failed: ${String(error)}` } }
       if (reserved) {
-        this.decisions.update(reserved.id, { status: result.ok ? "succeeded" : "interrupted", result: result.message })
+        if (result.ok) this.decisions.close(reserved.id, { status: "succeeded", result: result.message }, via, result.message)
+        else this.decisions.update(reserved.id, { status: "interrupted", result: result.message })
         this.store.ledger(reserved.slug, { type: result.ok ? "decision-resolved" : "decision-attempt", decision: reserved.id, kind: reserved.kind, action, ...(arg ? { arg } : {}), ok: result.ok, message: result.message }, { archived: result.ok && action === "archive" })
         if (result.ok) {
           // T197: answered elsewhere (a typed command, the TUI): withdraw its native form.
           this.withdrawDecisionForm(reserved)
-          if (this.pendingDecisions.get(sessionID)?.id === reserved.id) this.pendingDecisions.delete(sessionID)
-          if (this.pendingFormDecisions.get(sessionID)?.decisionId === reserved.id) this.pendingFormDecisions.delete(sessionID)
-          void this.rpc?.events.emit("decision.resolved", { sessionID, kind: reserved.kind, decisionId: reserved.id, via, message: result.message }).catch(() => {})
+          this.settleBeside(sessionID, reserved.id)
         } else {
           this.decisions.reopenForm(reserved.id)
           if (this.pendingFormDecisions.get(sessionID)?.decisionId === reserved.id) this.pendingFormDecisions.delete(sessionID)
@@ -2582,9 +2684,8 @@ export class GoalApp {
   private settleProtectedReviews(state: RunState, contract: Contract) {
     for (const p of this.decisions.all()) {
       if ((p.kind !== "protected-change" && p.kind !== "owner-acts") || p.slug !== state.slug || !["pending", "interrupted"].includes(p.status)) continue
-      this.decisions.update(p.id, { status: "cancelled", result: "Settled by a bless or rebase of this run; a fresh review covers any path still changed." })
+      this.decisions.close(p.id, { status: "cancelled", result: "Settled by a bless or rebase of this run; a fresh review covers any path still changed." }, "superseded")
       this.withdrawDecisionForm(p, { any: true })
-      if (this.pendingDecisions.get(p.sessionID)?.id === p.id) this.pendingDecisions.delete(p.sessionID)
       this.store.ledger(state.slug, { type: "decision-silenced", decision: p.id, kind: p.kind, code: "settled", reason: "a bless or rebase settled it", actionExecuted: false })
     }
     const left = this.committedProtectedChange(state, contract)
@@ -2639,8 +2740,7 @@ export class GoalApp {
     if (!asked && typeof this.nativeFormApi()?.create === "function") {
       // Never report a form that did not open: the acts would fail silently.
       if (decisionId) {
-        this.decisions.update(decisionId, { status: "cancelled", result: "No form could open in this session (another form holds it)." })
-        this.pendingDecisions.delete(sessionID)
+        this.decisions.close(decisionId, { status: "cancelled", result: "No form could open in this session (another form holds it)." }, "superseded")
       }
       return { ok: false, message: `No form opened for ${state.slug}: another form holds this session. Answer or dismiss it, then open the owner acts again; nothing executed.` }
     }
@@ -3445,7 +3545,7 @@ export class GoalApp {
           let result: { ok: boolean; message: string }
           try { result = await this.ownerActLocked(sessionID, "resume", undefined, undefined, selected) }
           catch (error) { result = { ok: false, message: `Owner operation failed: ${String(error)}` } }
-          this.decisions.update(request.id, { status: result.ok ? "succeeded" : "failed", result: result.message })
+          this.decisions.close(request.id, { status: result.ok ? "succeeded" : "failed", result: result.message }, result.ok ? "dialog" : "failed", result.message)
           this.store.ledger(state.slug, { type: result.ok ? "decision-resolved" : "decision-attempt", decision: request.id,
             kind: request.kind, action: "resume", via: "owner-message", ok: result.ok, message: result.message })
           return result
@@ -3626,7 +3726,9 @@ export class GoalApp {
         snapshot: async (input: { sessionID: string }) => {
           const state = this.stateFor(input.sessionID)
           const launches = this.launches.all(input.sessionID).map(launchView)
-          return { view: state ? (this.view(state) ?? null) : null, launches, engine: { id: this.instanceId, startedAt: this.capturedAt, recovered: this.startupRecovered, ...contractProviderStatus() } }
+          // T317: the session's open decisions with an act, so a TUI that reconnected holds exactly these.
+          const decisions = this.decisions.all(input.sessionID).filter((p) => ["pending", "interrupted"].includes(p.status) && !reviewExpired(p) && p.message.choices.some((c) => c.act)).map((p) => p.id)
+          return { view: state ? (this.view(state) ?? null) : null, launches, decisions, engine: { id: this.instanceId, startedAt: this.capturedAt, recovered: this.startupRecovered, ...contractProviderStatus() } }
         },
         list: async () => ({ goals: await this.withSessionMetadata(this.list()), directory: this.root }),
         details: async (input: { key: string }) => ({ goal: await this.goalDetails(input.key) }),
