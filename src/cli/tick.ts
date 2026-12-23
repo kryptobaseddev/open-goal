@@ -58,8 +58,8 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
       root,
       store,
       env,
-      // T339: only the tick's advance check may answer from the stat probe.
-      fingerprint: () => measuredFingerprint(root, env, { probe: true }),
+      // T339: only the tick's advance check may answer from the stat probe; T342: the run keeps it, so a fresh process reads it.
+      fingerprint: (run) => measuredFingerprint(root, env, { probe: run }),
       payload: stdinJson,
       // T212: the dispatcher's deadline, counted from origin when it states none.
       deadlineAt: tickDeadlineAt(env, origin),

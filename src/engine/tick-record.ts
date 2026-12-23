@@ -13,8 +13,8 @@ import { GitOutputOverflow } from "../util/git"
 
 /** What a Stop-time observer can see, injected so the recorder is testable. */
 export type RecordInputs = {
-  /** The repository fingerprint now (git), or undefined when it cannot be taken. */
-  fingerprint: () => string | undefined | Promise<string | undefined>
+  /** The repository fingerprint now (git), or undefined when it cannot be taken; given the run, which may keep its stat probe (T342). */
+  fingerprint: (state: RunState) => string | undefined | Promise<string | undefined>
   /** The raw harness Stop payload, if the harness passed one. */
   payload?: string
   /** Read a transcript the payload points at. Absent/unreadable is fine. */
@@ -158,7 +158,7 @@ export async function recordTurn(state: RunState, _contract: Contract, inputs: R
   // The fingerprint is the only progress the observer can measure itself.
   let changed = false
   try {
-    const fp = await inputs.fingerprint()
+    const fp = await inputs.fingerprint(state)
     changed = fp !== undefined && fp !== state.fingerprint
     state.fingerprint = fp
   } catch (error) {

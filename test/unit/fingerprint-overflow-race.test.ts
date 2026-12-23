@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { GitOutputOverflow, measuredFingerprint } from "../../src/util/git"
 
-// T330: measuredFingerprint starts the diff, the untracked listing and the worktree listing with its rev-parse probe. A git output
+// T330: measuredFingerprint starts the diff-index (T342: it replaced the diff), the untracked listing and the worktree listing with its rev-parse probe. A git output
 // overflow that lands before the probe answers must be raised by the call (inside a work tree) or dropped (outside one), exactly as
 // when they started after the probe, and never surface as an unhandled rejection. A git stub on PATH makes one subcommand print
 // more than 64 MiB at once while the probe answers late.
@@ -41,7 +41,7 @@ afterEach(() => void process.off("unhandledRejection", record))
 const stubEnv = (overflow: string, probe: "false" | "real") => ({ ...genv, PATH: `${bin}:${process.env.PATH}`, STUB_OVERFLOW: overflow, STUB_PROBE: probe })
 const settle = () => new Promise((resolve) => setTimeout(resolve, 100))
 
-for (const overflow of ["diff", "worktree"]) {
+for (const overflow of ["diff-index", "worktree"]) {
   test(`outside a work tree, a ${overflow} overflow before the probe answers is dropped: undefined, no unhandled rejection`, async () => {
     expect(await measuredFingerprint(repo, stubEnv(overflow, "false"))).toBeUndefined()
     await settle()

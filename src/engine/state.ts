@@ -5,6 +5,7 @@ import type { Contract } from "../contract/types"
 import type { HarnessIdentity } from "./harness-identity"
 import type { LockSkew } from "../contract/provider"
 import type { LedgerInput } from "./store"
+import type { SavedProbe } from "../util/git"
 
 export type Status =
   | "running"
@@ -98,6 +99,8 @@ export type RunState = {
   usage: { tokens: number; cost: number; baseTokens: number | null; baseCost: number | null }
   base: { commit?: string }
   fingerprint?: string
+  /** T342: the stat probe the tick's fingerprint was taken with, so a fresh tick process can answer from it without git; any writer may drop it. */
+  probe?: SavedProbe
   counters: { noProgress: number; failures: number }
   wrapup: boolean
   blocker?: { key: string; count: number; reason: string; needs?: string; lastTurn: number }

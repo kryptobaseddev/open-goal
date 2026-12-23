@@ -1,15 +1,16 @@
 import { afterAll, expect, test } from "bun:test"
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
 import { initialRun, setStatus } from "../../src/engine/state"
 import { onTurnEnd, type LoopHost, type SessionFacts } from "../../src/engine/turn-application"
 import { DEFAULTS } from "../../src/server/app"
-import { measuredFingerprint } from "../../src/util/git"
+import { measuredFingerprint, type ProbeSlot } from "../../src/util/git"
 
-// T339: measuredFingerprint with `probe: true` (the tick's advance check) returns the last fingerprint without spawning git when a
-// stat probe of the paths that decide it reads the same; any change, or a probe it cannot read, runs git. Without it (onTurnEnd and
+// T339: measuredFingerprint with `probe` (the tick's advance check, which passes the run) returns the last fingerprint without spawning
+// git when a stat probe of the paths that decide it reads the same; T342: when only tracked files of its own tree moved, it derives the
+// fingerprint from their bytes, also without git. Any other change, or a probe it cannot read, runs git. Without it (onTurnEnd and
 // every other caller) it always measures with git. A git stub on PATH logs every spawn.
 
 const scratch = mkdtempSync(join(tmpdir(), "ocgoal-fp-probe-"))
@@ -25,8 +26,14 @@ writeFileSync(join(bin, "git"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexe
 chmodSync(join(bin, "git"), 0o755)
 const base = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" }
 const env = { ...base, PATH: `${bin}:${process.env.PATH}` }
-/** The tick's call: a stat probe may stand in for git. */
-const probed = (cwd: string) => measuredFingerprint(cwd, env, { probe: true })
+/** The tick's call: the run (a slot per directory here) keeps the probe and the fingerprint it recorded. */
+const slots = new Map<string, ProbeSlot>()
+const probed = async (cwd: string, slot = slots.get(cwd) ?? {}) => {
+  slots.set(cwd, slot)
+  const fp = await measuredFingerprint(cwd, env, { probe: slot })
+  slot.fingerprint = fp
+  return fp
+}
 /** Every other caller's: always git. */
 const truth = (cwd: string) => measuredFingerprint(cwd, base)
 const spawns = () => (readFileSync(log, "utf8").match(/\n/g) ?? []).length
@@ -51,8 +58,9 @@ async function repo() {
   return root
 }
 
-/** Measures until a call is a probe hit (no spawn, the same answer), changes the repository, then expects the next call to run git and agree with an uncached measurement. */
-async function expectSeen(root: string, change: () => void | Promise<void>, moved = true) {
+/** Measures until a call is a probe hit (no spawn, the same answer), changes the repository, then expects the next call to run git (or,
+ *  with `derived`, not to) and to agree with an uncached measurement. */
+async function expectSeen(root: string, change: () => void | Promise<void>, moved = true, derived = false) {
   // A measurement may refresh the index (a file whose stat moved but not its content), which leaves that probe racy: settle once.
   await probed(root)
   await settle()
@@ -64,7 +72,8 @@ async function expectSeen(root: string, change: () => void | Promise<void>, move
   expect(spawns()).toBe(0)
   await change()
   const after = await probed(root)
-  expect(spawns()).toBeGreaterThan(0)
+  if (derived) expect(spawns()).toBe(0)
+  else expect(spawns()).toBeGreaterThan(0)
   expect(after).toBe((await truth(root))!)
   if (moved) expect(after).not.toBe(before!)
   return after
@@ -81,9 +90,9 @@ test("an unchanged worktree is a probe hit: no git spawn, the same fingerprint",
   expect(await probed(join(root, "sub"))).toBe((await truth(join(root, "sub")))!)
 })
 
-test("an unstaged same-size edit is seen, with its mtime moved and with its mtime put back", async () => {
+test("an unstaged same-size edit is derived without git, with its mtime moved and with its mtime put back", async () => {
   const root = await repo()
-  await expectSeen(root, () => writeFileSync(join(root, "sub", "b.txt"), "BBBB\n"))
+  await expectSeen(root, () => writeFileSync(join(root, "sub", "b.txt"), "BBBB\n"), true, true)
   // Same size and the very same mtime: only the ctime (and the content) moves. Git compares whole-second ctimes on a build
   // without USE_NSEC, so the edit waits for the next second for git's own answer to move too.
   const stamp = 1_700_000_000.25
@@ -95,7 +104,7 @@ test("an unstaged same-size edit is seen, with its mtime moved and with its mtim
     writeFileSync(join(root, "a.txt"), "AAAA\n")
     utimesSync(join(root, "a.txt"), stamp, stamp)
     expect(statSync(join(root, "a.txt"), { bigint: true }).mtimeNs).toBe(mtimeNs)
-  })
+  }, true, true)
 })
 
 test("a new untracked file is seen in an existing directory, in a new directory and in a directory made empty earlier", async () => {
@@ -155,9 +164,9 @@ test("an environment that moves the repository never uses a probe", async () => 
   const root = await repo()
   const moved = { ...env, GIT_DIR: join(root, ".git") }
   writeFileSync(log, "")
-  await measuredFingerprint(root, moved, { probe: true })
+  await measuredFingerprint(root, moved, { probe: {} })
   const spawned = spawns()
-  await measuredFingerprint(root, moved, { probe: true })
+  await measuredFingerprint(root, moved, { probe: {} })
   expect(spawns()).toBe(spawned * 2)
 })
 
@@ -205,12 +214,14 @@ test("onTurnEnd never answers from a cached probe: it counts no-progress from gi
   // onTurnEnd measures in this process's environment, so the logging stub goes on its PATH.
   const path = process.env.PATH
   process.env.PATH = env.PATH
+  const turnSlot: ProbeSlot = {}
   try {
-    await measuredFingerprint(root, undefined, { probe: true })
+    await measuredFingerprint(root, undefined, { probe: turnSlot })
     await settle()
-    const fp = await measuredFingerprint(root, undefined, { probe: true })
+    const fp = await measuredFingerprint(root, undefined, { probe: turnSlot })
+    turnSlot.fingerprint = fp
     writeFileSync(log, "")
-    expect(await measuredFingerprint(root, undefined, { probe: true })).toBe(fp!)
+    expect(await measuredFingerprint(root, undefined, { probe: turnSlot })).toBe(fp!)
     expect(spawns()).toBe(0)
     const state = initialRun(contract, { sessionID: "ses", runId: "r1", lock: "x".repeat(64) })
     setStatus(state, "running")
@@ -241,4 +252,148 @@ test("onTurnEnd never answers from a cached probe: it counts no-progress from gi
   } finally {
     process.env.PATH = path
   }
+})
+
+test("random edit sequences: the probed fingerprint equals git's at every step, and most content edits spawn no git", async () => {
+  // T342: the lean definition lives in src/util/git.ts alone; T341's in-process diff module is gone.
+  expect(existsSync(join(import.meta.dir, "..", "..", "src", "util", "git-inprocess.ts"))).toBe(false)
+  const root = await repo()
+  const files = ["a.txt", "sub/b.txt", "sub/c.txt", "d.txt"]
+  for (const f of files.slice(2)) writeFileSync(join(root, f), `${f}\n`)
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "more")
+  const committed = new Map(files.map((f) => [f, readFileSync(join(root, f), "utf8")]))
+  let seed = 342
+  const rand = (n: number) => {
+    seed = (seed * 1103515245 + 12345) % 2 ** 31
+    return seed % n
+  }
+  await probed(root)
+  await settle()
+  await probed(root)
+  let edits = 0
+  let derived = 0
+  for (let step = 0; step < 80; step++) {
+    const rel = files[rand(files.length)]!
+    const path = join(root, rel)
+    const op = rand(10)
+    // 0-4: a content edit of a tracked file (new bytes, its committed bytes back, an atomic replace, one byte more, the same bytes again).
+    if (op === 0) writeFileSync(path, `edit ${step}\n`)
+    else if (op === 1) writeFileSync(path, committed.get(rel)!)
+    else if (op === 2) {
+      writeFileSync(`${path}.tmp`, `atomic ${step}\n`)
+      renameSync(`${path}.tmp`, path)
+    } else if (op === 3) writeFileSync(path, `${existsSync(path) ? readFileSync(path, "utf8") : ""}x`)
+    else if (op === 4) writeFileSync(path, existsSync(path) ? readFileSync(path) : "")
+    // 5-9: everything else, which git judges: staging, an untracked file added or removed, a mode change, a deletion.
+    else if (op === 5) git(root, "add", "-A")
+    else if (op === 6) writeFileSync(join(root, `u${rand(3)}.txt`), `${step}\n`)
+    else if (op === 7) rmSync(join(root, `u${rand(3)}.txt`), { force: true })
+    else if (op === 8) existsSync(path) && chmodSync(path, rand(2) ? 0o755 : 0o644)
+    else rmSync(path, { force: true })
+    if (op > 4 || rand(2)) await settle()
+    writeFileSync(log, "")
+    const fp = await probed(root)
+    const spawned = spawns()
+    expect(fp).toBe((await truth(root))!)
+    if (op <= 4) {
+      edits++
+      if (!spawned) derived++
+    }
+  }
+  expect(edits).toBeGreaterThan(20)
+  expect(derived).toBeGreaterThan(edits / 3)
+}, 60000)
+
+test("staging an edit is not progress, and staging it then putting the file back is no change at all", async () => {
+  const root = await repo()
+  const clean = await truth(root)
+  writeFileSync(join(root, "a.txt"), "staged\n")
+  await settle()
+  const edited = await probed(root)
+  expect(edited).not.toBe(clean!)
+  git(root, "add", "a.txt")
+  await settle()
+  expect(await probed(root)).toBe(edited!)
+  expect(await truth(root)).toBe(edited!)
+  writeFileSync(join(root, "a.txt"), "aaaa\n")
+  await settle()
+  expect(await probed(root)).toBe(clean!)
+  expect(await truth(root)).toBe(clean!)
+})
+
+test("a measurement never refreshes the index, whatever diff.autoRefreshIndex says", async () => {
+  const root = await repo()
+  git(root, "config", "diff.autoRefreshIndex", "true")
+  const clean = await truth(root)
+  // Only the stat moves: git must not write the index for it, or the probe would move with every measurement.
+  utimesSync(join(root, "a.txt"), new Date(), new Date(Date.now() + 5000))
+  const before = statSync(join(root, ".git", "index"), { bigint: true })
+  expect(await truth(root)).toBe(clean!)
+  expect(await probed(root)).toBe(clean!)
+  const after = statSync(join(root, ".git", "index"), { bigint: true })
+  expect([after.ino, after.mtimeNs, after.size]).toEqual([before.ino, before.mtimeNs, before.size])
+})
+
+test("an unreadable tracked file is left to git, which still answers", async () => {
+  const root = await repo()
+  await probed(root)
+  await settle()
+  await probed(root)
+  writeFileSync(join(root, "a.txt"), "secret\n")
+  chmodSync(join(root, "a.txt"), 0o000)
+  try {
+    writeFileSync(log, "")
+    const fp = await probed(root)
+    expect(spawns()).toBeGreaterThan(0)
+    expect(fp).toMatch(/^[0-9a-f]{20}$/)
+    expect(fp).toBe((await truth(root))!)
+  } finally {
+    chmodSync(join(root, "a.txt"), 0o644)
+  }
+  expect(await probed(root)).toBe((await truth(root))!)
+})
+
+test("a filter attribute, a carriage return and a mode change are left to git; a plain file beside them is derived", async () => {
+  const root = await repo()
+  writeFileSync(join(root, ".gitattributes"), "*.up filter=up\n")
+  git(root, "config", "filter.up.clean", "tr a-z A-Z")
+  git(root, "config", "filter.up.smudge", "cat")
+  writeFileSync(join(root, "x.up"), "LOUD\n")
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "attributes")
+  await settle()
+  await expectSeen(root, () => writeFileSync(join(root, "x.up"), "QUIET\n"))
+  await settle()
+  // Raw bytes that move while the clean form does not are no change to git, and so to the probe.
+  await expectSeen(root, () => writeFileSync(join(root, "x.up"), "quiet\n"), false)
+  await settle()
+  await expectSeen(root, () => writeFileSync(join(root, "a.txt"), "plain\n"), true, true)
+  await settle()
+  await expectSeen(root, () => writeFileSync(join(root, "a.txt"), "crlf\r\n"))
+  await settle()
+  await expectSeen(root, () => chmodSync(join(root, "sub", "b.txt"), 0o755))
+})
+
+test("a submodule is measured by git, with diff.autoRefreshIndex pinned, and never probed", async () => {
+  const root = await repo()
+  const lib = join(scratch, `lib${n}`)
+  git(scratch, "init", "-q", "-b", "main", lib)
+  writeFileSync(join(lib, "l.txt"), "l\n")
+  git(lib, "add", "-A")
+  git(lib, "commit", "-q", "-m", "lib")
+  git(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "lib")
+  git(root, "commit", "-q", "-m", "submodule")
+  writeFileSync(join(root, "lib", "l.txt"), "dirty\n")
+  await settle()
+  writeFileSync(log, "")
+  const fp = await probed(root)
+  expect(fp).toBe((await truth(root))!)
+  expect(readFileSync(log, "utf8")).toContain("-c diff.autoRefreshIndex=false diff HEAD --no-color -- :(top)lib")
+  await settle()
+  writeFileSync(log, "")
+  expect(await probed(root)).toBe(fp!)
+  expect(spawns()).toBeGreaterThan(0)
+  writeFileSync(join(root, "lib", "l.txt"), "l\n")
+  expect(await probed(root)).not.toBe(fp!)
 })

@@ -2,8 +2,8 @@
 // not by how much the model talked.
 import { spawn, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
-import { dirname, join, resolve } from "node:path"
+import { type BigIntStats, type Dirent, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs"
+import { dirname, isAbsolute, join, resolve } from "node:path"
 import { CANONICAL_ARCHIVE_REL, CANONICAL_GOALS_REL, LEGACY_ARCHIVE_REL, LEGACY_GOALS_REL, goalStatePaths, resolveStoreRoots } from "../engine/store-root"
 
 /** The legacy goal-state exclude, still used by `changedSince` so a protect/diff check keeps reporting edits made through the legacy path. */
@@ -39,16 +39,18 @@ export class GitOutputOverflow extends Error {
   }
 }
 
-/** Non-blocking git with the sync form's argv and encoding (byte-identical fingerprints); output over the cap rejects with GitOutputOverflow. */
-function gitAsync(cwd: string, args: string[], env?: GitEnv): Promise<{ ok: boolean; out: string; code: number | null }> {
+/** Non-blocking git with the sync form's argv and encoding (byte-identical fingerprints), `input` on its stdin; output over the cap rejects with GitOutputOverflow. */
+function gitAsync(cwd: string, args: string[], env?: GitEnv, input?: string): Promise<{ ok: boolean; out: string; code: number | null }> {
   const max = 64 * 1024 * 1024
   return new Promise((resolve, reject) => {
     let child: ReturnType<typeof spawn>
     try {
-      child = spawn("git", ["--no-replace-objects", "-c", "core.quotePath=false", ...args], { cwd, stdio: ["ignore", "pipe", "pipe"], ...envOption(env) })
+      child = spawn("git", ["--no-replace-objects", "-c", "core.quotePath=false", ...args], { cwd, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"], ...envOption(env) })
     } catch {
       return resolve({ ok: false, out: "", code: null })
     }
+    child.stdin?.on("error", () => {})
+    child.stdin?.end(input)
     const chunks: Buffer[] = []
     let size = 0
     child.stdout!.on("data", (chunk: Buffer) => {
@@ -60,7 +62,9 @@ function gitAsync(cwd: string, args: string[], env?: GitEnv): Promise<{ ok: bool
     })
     child.stderr!.resume()
     child.on("error", () => resolve({ ok: false, out: Buffer.concat(chunks).toString("utf8"), code: null }))
-    child.on("close", (code) => (size > max ? reject(new GitOutputOverflow(`git ${args[0]} printed more than 64 MiB in ${cwd}`)) : resolve({ ok: code === 0, out: Buffer.concat(chunks).toString("utf8"), code })))
+    // The subcommand names it: the first argument that is neither an option nor a -c value.
+    const command = args.find((arg, i) => !arg.startsWith("-") && args[i - 1] !== "-c")
+    child.on("close", (code) => (size > max ? reject(new GitOutputOverflow(`git ${command} printed more than 64 MiB in ${cwd}`)) : resolve({ ok: code === 0, out: Buffer.concat(chunks).toString("utf8"), code })))
   })
 }
 
@@ -99,22 +103,104 @@ export const resolveCommit = (cwd: string, rev: string): string | undefined => {
   return r.ok ? r.out.trim() || undefined : undefined
 }
 
-/** One worktree's tree state; with `track`, also its tracked paths (T339's probe set), or undefined when they cannot be probed. */
-type TreeDetail = { hash: string; untracked: string[]; tracked?: string[]; ignoredDirs?: string[] }
+/** One worktree's tree state: the changed tracked paths with what each holds now, and the untracked files. With `track`, also its tracked
+ *  paths and, for each, the HEAD line a derivation compares it with ("" when it may not derive it), and its ignored directories (either
+ *  undefined when it cannot be probed). Every path is work-tree-root relative. */
+type TreeDetail = { hash: string; changed: Map<string, string>; contents: string; untracked: string[]; tracked?: string[]; heads?: string[]; ignoredDirs?: string[] }
 
-/** `ls-files --stage -z` as paths; undefined for a gitlink (a submodule's dirty state is not a stat of one path). */
-function trackedPaths(out: string): string[] | undefined {
+/** What a path holds now: its git mode and the blob id of its raw bytes ("gone" when absent or a directory), and whether the bytes hold a
+ *  carriage return (git's text conversion may change those); undefined when it cannot be read. Git's pass and the derivation both use it. */
+function contentOf(abs: string): { line: string; cr: boolean } | undefined {
+  try {
+    const s = lstatSync(abs)
+    if (s.isDirectory()) return { line: "gone", cr: false }
+    const bytes = s.isSymbolicLink() ? readlinkSync(abs, { encoding: "buffer" }) : readFileSync(abs)
+    const id = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex")
+    return { line: `${s.isSymbolicLink() ? "120000" : s.mode & 0o100 ? "100755" : "100644"} ${id}`, cr: bytes.includes(13) }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    return code === "ENOENT" || code === "ENOTDIR" ? { line: "gone", cr: false } : undefined
+  }
+}
+
+/** The hashed text of the changed paths: one sorted "path NUL line" line each. */
+const changedText = (changed: Iterable<[string, string]>) => [...changed].map(([path, line]) => `${path}\0${line}\n`).sort().join("")
+
+/** `ls-files --stage -v -z --full-name` as paths and the HEAD line of each (status's for a path it listed, else the index entry's, which
+ *  then equals HEAD's); "" for a path a derivation may not judge: assume-unchanged, skip-worktree or unmerged, not in HEAD, not a SHA-1
+ *  blob, or an attributes or ignore file. Undefined for a gitlink (a submodule's dirty state is not a stat of one path). */
+function trackedPaths(out: string, listed: Map<string, string>): { paths: string[]; heads: string[] } | undefined {
   const paths: string[] = []
+  const heads: string[] = []
   for (const entry of out.split("\0")) {
     if (!entry) continue
     const tab = entry.indexOf("\t")
-    if (tab === -1 || entry.startsWith("160000 ")) return undefined
-    paths.push(entry.slice(tab + 1))
+    if (tab === -1 || entry.startsWith("160000 ", 2)) return undefined
+    const path = entry.slice(tab + 1)
+    // An unmerged path has one entry per stage, together: it is listed once, and never derived.
+    if (paths[paths.length - 1] === path) {
+      heads[heads.length - 1] = ""
+      continue
+    }
+    paths.push(path)
+    const head = listed.get(path) ?? `${entry.slice(2, 8)} ${entry.slice(9, tab - 2)}`
+    const plain = entry[0] === "H" && entry[tab - 1] === "0" && head.length === 47 && !/(^|\/)\.git(attributes|ignore)$/.test(path)
+    heads.push(plain ? head : "")
   }
-  return paths
+  return { paths, heads }
 }
 
-/** The directories `status --ignored=matching` names as ignored by their own pattern (git never looks inside them), work-tree-root relative. */
+async function treeDetail(cwd: string, top: string | Promise<string>, env: GitEnv | undefined, track: boolean, ignoredKnown = false, known?: { paths: string[]; heads: string[] }): Promise<TreeDetail> {
+  const exclude = storePathspecs(cwd)
+  // T339: the tracked and ignored listings never fail the fingerprint; a listing it cannot read only means no probe.
+  const listing = track && !known ? gitAsync(cwd, ["ls-files", "--stage", "-v", "-z", "--full-name", "--", ".", ...exclude], env).then((r) => (r.ok ? r.out : undefined), () => undefined) : undefined
+  const ignored = track && !ignoredKnown ? ignoredListing(cwd, env) : undefined
+  // T342: diff-index names the paths that differ from HEAD (staged or not; it never refreshes the index, so no setting such as
+  // diff.autoRefreshIndex writes one), and ls-files the untracked files. They name candidates only: what a changed path holds is its raw
+  // bytes, so no diff or conversion setting shapes the fingerprint, and a path whose mode and bytes equal HEAD's (staged and put back, or
+  // only its stat moved) is not changed. --no-renames, --no-relative and --ignore-submodules=none: no setting changes what it lists.
+  const [raw, others] = await Promise.all([
+    gitAsync(cwd, ["diff-index", "--raw", "-z", "--no-renames", "--no-relative", "--ignore-submodules=none", "HEAD", "--", ".", ...exclude], env),
+    gitAsync(cwd, ["ls-files", "--others", "--exclude-standard", "-z", "--full-name", "--", ".", ...exclude], env),
+  ])
+  const root = await top
+  const changed = new Map<string, string>()
+  const listed = new Map<string, string>()
+  const parts = raw.out.split("\0")
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const [srcMode = "", dstMode, src = "", , status] = parts[i]!.slice(1).split(" ")
+    const path = parts[i + 1]!
+    const head = status === "U" || /^0+$/.test(src) ? "" : `${srcMode} ${src}`
+    listed.set(path, head)
+    let line: string
+    // A submodule holds a commit and its own dirty state, which git describes; diff.autoRefreshIndex is pinned so it writes no index.
+    if (srcMode === "160000" || dstMode === "160000") line = `S ${(await gitAsync(cwd, ["-c", "diff.autoRefreshIndex=false", "diff", "HEAD", "--no-color", "--", `:(top)${path}`], env)).out}`
+    else line = contentOf(join(root, path))?.line ?? `unreadable ${statOf(join(root, path))?.line ?? ""}`
+    if (line !== head) changed.set(path, line)
+  }
+  const untracked = others.out.split("\0").filter(Boolean)
+  const contents = untracked.slice(0, 500).map((file) => {
+    try {
+      const stat = statSync(join(root, file))
+      return `${file}:${stat.size}:${Math.trunc(stat.mtimeMs)}`
+    } catch {
+      return file
+    }
+  })
+  const joined = contents.join("\n")
+  const hash = createHash("sha256").update(changedText(changed)).update(joined).digest("hex").slice(0, 20)
+  const [out, ignoredDirs] = await Promise.all([listing, ignored])
+  const tracked = known ?? (out === undefined ? undefined : trackedPaths(out, listed))
+  return { hash, changed, contents: joined, untracked, tracked: tracked?.paths, heads: tracked?.heads, ignoredDirs }
+}
+
+/** The directories `status --ignored=matching` names as ignored by their own pattern (git never looks inside them), work-tree-root
+ *  relative; undefined when it cannot be read. --no-optional-locks: it never refreshes the index, which would leave the probe racy. */
+function ignoredListing(cwd: string, env: GitEnv | undefined): Promise<string[] | undefined> {
+  return gitAsync(cwd, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal", "--", ".", ...storePathspecs(cwd)], env).then((r) => (r.ok ? ignoredDirectories(r.out) : undefined), () => undefined)
+}
+
+/** The directories `status --ignored=matching` names as ignored by their own pattern, work-tree-root relative. */
 function ignoredDirectories(out: string): string[] {
   const dirs: string[] = []
   const entries = out.split("\0")
@@ -127,30 +213,11 @@ function ignoredDirectories(out: string): string[] {
   return dirs
 }
 
-async function treeDetail(cwd: string, env: GitEnv | undefined, track: boolean): Promise<TreeDetail> {
-  const exclude = storePathspecs(cwd)
-  // T339: the tracked listing never fails the fingerprint; a listing it cannot read only means no probe.
-  const listing = track ? gitAsync(cwd, ["ls-files", "--stage", "-z", "--", ".", ...exclude], env).then((r) => (r.ok ? trackedPaths(r.out) : undefined), () => undefined) : undefined
-  // --no-optional-locks: this status never refreshes the index, which would leave the probe racy.
-  const ignored = track ? gitAsync(cwd, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal", "--", ".", ...exclude], env).then((r) => (r.ok ? ignoredDirectories(r.out) : undefined), () => undefined) : undefined
-  const [diff, untracked] = (await Promise.all([gitAsync(cwd, ["diff", "HEAD", "--no-color", "--", ".", ...exclude], env), gitAsync(cwd, ["ls-files", "--others", "--exclude-standard", "--", ".", ...exclude], env)])).map((r) => r.out)
-  const listed = untracked.split("\n").filter(Boolean)
-  const contents = listed.slice(0, 500).map((file) => {
-    try {
-      const stat = statSync(`${cwd}/${file}`)
-      return `${file}:${stat.size}:${Math.trunc(stat.mtimeMs)}`
-    } catch {
-      return file
-    }
-  })
-  const hash = createHash("sha256").update(diff).update(contents.join("\n")).digest("hex").slice(0, 20)
-  const [tracked, ignoredDirs] = await Promise.all([listing, ignored])
-  return { hash, untracked: listed, tracked, ignoredDirs }
-}
-
-/** Hash of one worktree's staged/unstaged diff plus untracked file sizes and mtimes, excluding every goal store root (goal-state writes are not progress). */
+/** Hash of one worktree's changed tracked paths (the mode and blob id of their raw bytes) plus untracked file sizes and mtimes, excluding
+ *  every goal store root (goal-state writes are not progress). */
 export async function treeState(cwd: string, env?: GitEnv): Promise<string> {
-  return (await treeDetail(cwd, env, false)).hash
+  const r = await gitAsync(cwd, ["rev-parse", "--show-toplevel"], env)
+  return (await treeDetail(cwd, r.ok ? r.out.trim() : cwd, env, false)).hash
 }
 
 type WorktreeDetail = { text: string; trees?: { path: string; detail: TreeDetail }[] }
@@ -172,7 +239,7 @@ async function worktreeDetail(cwd: string, concurrency: number, top: string | Pr
       return block
     }
     if (path === self) return block
-    const detail = await treeDetail(path, env, track)
+    const detail = await treeDetail(path, path, env, track)
     trees?.push({ path, detail })
     return `${block}\n${detail.hash}`
   })
@@ -187,7 +254,8 @@ export async function worktreeSignature(cwd: string, concurrency = 8, top?: stri
   return (await worktreeDetail(cwd, concurrency, top, env, false)).text
 }
 
-/** Hash of HEAD, diff, untracked files and every linked worktree's state, excluding goal state; undefined (no progress) when git output exceeds 64 MiB. */
+/** Hash of HEAD, the changed tracked paths, untracked files and every linked worktree's state, excluding goal state; undefined (no progress)
+ *  when git output exceeds 64 MiB. */
 export async function fingerprint(cwd: string): Promise<string | undefined> {
   try {
     return await measuredFingerprint(cwd)
@@ -197,33 +265,63 @@ export async function fingerprint(cwd: string): Promise<string | undefined> {
   }
 }
 
-// T339: a stat probe in front of the git calls, for a caller that asks for it (`probe: true`: the tick's advance check only; the engine's
+// T339, T342: a stat probe in front of the git calls, for a caller that passes a slot to keep it in (`probe`: the tick's advance check
+// only, which passes the run, so the probe is stored in run.json and a fresh `ocg tick` or `cleo hook stop` process reads it; the engine's
 // onTurnEnd, start and resume always measure with git). After a measured fingerprint, the paths that decide it are stat'd: each
 // worktree's .git/HEAD and the ref it names, the index, packed-refs, the repository and user git config and ignore files, every tracked
 // file in scope, every untracked file git listed, and every directory git would look in at any depth (all but .git, a nested
-// repository, a store root and a directory `status --ignored=matching` names as ignored by its own pattern), so a file added anywhere,
-// in an empty directory tree or beside ignored files, moves a directory mtime. The next call whose probe reads the same (inode, mode,
-// size, mtime and ctime in nanoseconds, and the HEAD and ref contents) returns that fingerprint without spawning git. The probe is taken
-// after the git calls and kept only when no probed path changed since about `PROBE_RACY_MS` before they started (racy git), so an edit
-// during or after them is never hidden. Any doubt runs git: a probe path it cannot read, an environment that moves the repository
-// (GIT_DIR and the like), a gitlink, a reftable or symbolic ref, a bare worktree, a listing it cannot read or more than
-// `PROBE_MAX_PATHS` paths. Limit: a probe is reused for at most `PROBE_MAX_AGE_MS` and `PROBE_MAX_HITS` calls, then git runs again;
-// inside that bound a change the probe does not stat is not seen: a system gitconfig or /etc/gitattributes, a core.excludesFile,
-// core.attributesFile or include.path outside the default paths, and a filesystem whose clock is not this machine's.
+// repository, a store root and a directory `status --ignored=matching` names as ignored by its own pattern), each by its names, so a file
+// added anywhere, in an empty directory tree or beside ignored files, is seen. The next call whose probe reads the same (inode, mode,
+// size, mtime and ctime in nanoseconds of each file, the names of each directory, and the HEAD and ref contents) returns that fingerprint
+// without spawning git. When only tracked files of cwd's own tree moved, at most `PROBE_MAX_DERIVED` of them, it derives the fingerprint
+// from their bytes instead: the mode and blob id of each, against its HEAD line. A mode or type change, a deletion, a carriage return
+// (git's text conversion may change it), a file it cannot read, an assume-unchanged, skip-worktree or unmerged entry, a filter, ident or
+// working-tree-encoding attribute, an attributes or ignore file, a config with an include, core.attributesFile, core.checkStat or
+// core.trustctime, or a file that moves while it is read leaves the call to git. The probe is taken after the git calls; a path changed
+// since about `PROBE_RACY_MS` before they started (racy git) drops it, except a derivable tracked file, which is kept unread so the
+// next call reads its bytes. Any doubt runs git: a probe path it cannot read, an environment that moves the repository (GIT_DIR and the
+// like), a run whose fingerprint is not the probe's, a gitlink, a reftable or symbolic ref, a bare worktree, a listing it cannot read
+// or more than `PROBE_MAX_PATHS` paths. Limit: a probe is reused for at most `PROBE_MAX_AGE_MS` and `PROBE_MAX_HITS` calls, then git
+// runs again; inside that bound a change the probe does not stat is not seen: a system gitconfig or /etc/gitattributes, a
+// core.excludesFile outside the default paths, and a filesystem whose clock is not this machine's.
 const PROBE_MAX_PATHS = 4000
-const PROBE_MAX_AGE_MS = 30_000
+const PROBE_MAX_DERIVED = 64
+/** A Stop tick comes once per agent turn, usually more than a few seconds apart. */
+const PROBE_MAX_AGE_MS = 10 * 60_000
 const PROBE_MAX_HITS = 20
 const PROBE_RACY_MS = 50
 /** A timestamp with no sub-second part suggests a whole-second filesystem: then a path must be 2 s old to be trusted. */
 const PROBE_RACY_COARSE_MS = 2000
-const PROBE_CACHE_SIZE = 64
-type Probe = { stats: string[]; reads: string[] }
-const probes = new Map<string, { probe: Probe; snapshot: string; fp: string; at: number; hits: number }>()
+
+/** T342: a probe as run.json keeps it. `stats` are absolute, or relative to `top`; the first `own` are cwd's tracked files, in `base.heads`
+ *  order. `lines` are their stat lines ("" for a racy file, read again next call), `texts` the contents of `reads`. `base` is what a
+ *  derivation starts from: each own file's HEAD line ("" when it may not be derived), the changed paths with what each held, and the
+ *  other hashed parts. `key` hashes the environment git resolves the repository from. */
+export type SavedProbe = {
+  key: string
+  fp: string
+  at: number
+  hits: number
+  top: string
+  stats: string[]
+  lines: string[]
+  reads: string[]
+  texts: string[]
+  own: number
+  /** cwd's tree's directories git ignores by their own pattern, root-relative: the next measurement reuses them (see `ignoredHint`). */
+  ignored?: string[]
+  /** The tracked listing: the first `heads.length` stats with their HEAD lines as `trackedPaths` gave them, reused while the index, HEAD
+   *  and its ref read as `lines` of `deps` and `texts` say (both are a function of the index and HEAD only). */
+  listing?: { heads: string[]; deps: string[]; lines: string[] }
+  base?: { heads: string[]; changed: Record<string, string>; contents: string; head: string; worktrees: string }
+}
+/** Where a caller keeps the probe between calls (the run): `fingerprint` is the one the caller last recorded. */
+export type ProbeSlot = { probe?: SavedProbe; fingerprint?: string }
 
 /** Git variables that do not change which repository, index or config git reads; any other GIT_* variable means no probe. */
 const PROBE_SAFE_GIT_ENV = /^GIT_(AUTHOR_|COMMITTER_|EDITOR$|SEQUENCE_EDITOR$|PAGER$|TERMINAL_PROMPT$|ASKPASS$|SSH|MERGE_AUTOEDIT$)/
 
-/** The probe cache key: cwd and the environment git resolves the repository, config and binary from; undefined when that cannot be probed. */
+/** The probe key: a hash of cwd and the environment git resolves the repository, config and binary from; undefined when that cannot be probed. */
 function probeKey(cwd: string, env: GitEnv | undefined): string | undefined {
   const vars = env ?? process.env
   const gitVars: string[] = []
@@ -232,22 +330,34 @@ function probeKey(cwd: string, env: GitEnv | undefined): string | undefined {
     if (!PROBE_SAFE_GIT_ENV.test(name)) return undefined
     gitVars.push(`${name}=${value}`)
   }
-  return JSON.stringify([resolve(cwd), vars.PATH ?? "", vars.HOME ?? "", vars.XDG_CONFIG_HOME ?? "", gitVars.sort()])
+  return createHash("sha256").update(JSON.stringify([resolve(cwd), vars.PATH ?? "", vars.HOME ?? "", vars.XDG_CONFIG_HOME ?? "", gitVars.sort()])).digest("hex")
 }
 
-/** One path's stat line ("-" when absent); undefined when it cannot be read, which is doubt. */
-function statOf(path: string): { line: string; newest: bigint; whole: boolean } | undefined {
+/** One path read for the probe: its line, its newest timestamp (ns) and whether that is a whole second; a directory's entries too. */
+type Stat = { line: string; newest: bigint; whole: boolean; entries?: Dirent[] }
+
+/** One path's probe line ("-" when absent; see `dirLine` for a directory, whose names are not read again when `known`, a line read
+ *  earlier, has its stat line); undefined when it cannot be read, which is doubt. */
+function statOf(path: string, known?: string): Stat | undefined {
   try {
+    const first = lstatSync(path, { bigint: true })
+    const line = statLine(first)
+    if (!first.isDirectory()) return { line, ...stamps(first) }
+    if (known?.startsWith(`${line}/`)) return { line: known, ...stamps(first) }
+    // The names are read before the stat their line carries, so a name added in between moves that stat (racy, or read again next time).
+    const entries = readdirSync(path, { withFileTypes: true })
     const s = lstatSync(path, { bigint: true })
-    // Math.max takes no bigint.
-    let newest = s.ctimeNs
-    if (s.mtimeNs > newest) newest = s.mtimeNs
-    return { line: `${s.ino}:${s.mode}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`, newest, whole: s.mtimeNs % 1_000_000_000n === 0n }
+    return { line: dirLine(statLine(s), entries), ...stamps(s), entries }
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     return code === "ENOENT" || code === "ENOTDIR" ? { line: "-", newest: 0n, whole: false } : undefined
   }
 }
+
+const statLine = (s: BigIntStats) => `${s.ino}:${s.mode}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`
+/** A stat's newest timestamp (Math.max takes no bigint) and whether its mtime is a whole second. */
+// biome-ignore lint/complexity/useMathMinMax: the timestamps are bigints
+const stamps = (s: BigIntStats) => ({ newest: s.mtimeNs > s.ctimeNs ? s.mtimeNs : s.ctimeNs, whole: s.mtimeNs % 1_000_000_000n === 0n })
 
 function readOf(path: string): string | undefined {
   try {
@@ -258,29 +368,89 @@ function readOf(path: string): string | undefined {
   }
 }
 
-/** The probe read now, with the newest timestamp it saw; undefined when any path cannot be read. */
-function readProbe(probe: Probe): { snapshot: string; newest: bigint; whole: boolean } | undefined {
-  const lines: string[] = []
-  let newest = 0n
-  let whole = false
-  for (const path of probe.stats) {
-    const s = statOf(path)
-    if (!s) return undefined
-    lines.push(s.line)
-    if (s.newest > newest) newest = s.newest
-    whole ||= s.whole
+type ProbeRead = { lines: string[]; newest: bigint[]; texts: string[]; whole: boolean }
+
+/** T342: the paths this call already read, each after it started: a read taken before git reads a path is as good as one taken after
+ *  it, since anything that changes a path after the call started is racy (see `racyLimit`). */
+type ReadCache = Map<string, Stat>
+
+/** A path read through the cache; `known` as in `statOf`. */
+function cachedStat(path: string, cache: ReadCache, known?: string): Stat | undefined {
+  let s = cache.get(path)
+  if (!s) {
+    s = statOf(path, known)
+    if (s) cache.set(path, s)
   }
-  for (const path of probe.reads) {
-    const text = readOf(path)
-    if (text === undefined) return undefined
-    lines.push(text)
-  }
-  return { snapshot: lines.join("\n"), newest, whole }
+  return s
 }
 
-/** Adds one worktree's git files and tree to the probe; false when it cannot be probed. `scope` is the directory git listed from. */
-function probeTree(top: string, cwd: string, detail: TreeDetail, stats: Set<string>, reads: Set<string>): boolean {
-  if (!detail.tracked || !detail.ignoredDirs) return false
+/** The probe paths read now (or earlier in this call); undefined when any cannot be read. */
+function readProbe(stats: string[], reads: string[], cache: ReadCache): ProbeRead | undefined {
+  const read: ProbeRead = { lines: [], newest: [], texts: [], whole: false }
+  for (const path of stats) {
+    const s = cachedStat(path, cache)
+    if (!s) return undefined
+    read.lines.push(s.line)
+    read.newest.push(s.newest)
+    read.whole ||= s.whole
+  }
+  for (const path of reads) {
+    const text = readOf(path)
+    if (text === undefined) return undefined
+    read.texts.push(text)
+  }
+  return read
+}
+
+/** The newest timestamp (ns) a probe path may carry and still be trusted by its stat, for a call that started at `started`. */
+const racyLimit = (started: number, whole: boolean) => BigInt(started - (whole ? PROBE_RACY_COARSE_MS : PROBE_RACY_MS)) * 1_000_000n
+
+/** A directory's probe line: its stat line, then "/" and a hash of its entries' names and kinds. Only the names decide whether it moved
+ *  (an editor's atomic replace of a file moves the directory's mtime but keeps its names); the stat line spares a read of the names
+ *  while it stays the same. A file's line holds no "/". */
+const dirLine = (stat: string, entries: Dirent[]) =>
+  `${stat}/${createHash("sha1").update(entries.map((e) => `${e.isDirectory() ? "d" : e.isSymbolicLink() ? "l" : "f"}${e.name}`).sort().join("\0")).digest("hex")}`
+
+/** Whether two probe lines of one path say the same: equal, or directory lines with the same names. */
+const sameLine = (a: string, b: string) => a === b || (a.includes("/") && b.includes("/") && a.slice(a.indexOf("/")) === b.slice(b.indexOf("/")))
+
+/** T342: the last probe's ignored directories and walked directories (absolute), reused while nothing that decides what git ignores
+ *  moved: no ignore file, exclude file or config changed, and no ignore file is new. */
+type IgnoredHint = { ignored: Set<string>; dirs: Set<string>; lines: Map<string, string>; children: Map<string, string[]> }
+
+/** A file that can change what git ignores. */
+const IGNORE_SOURCE = /(^|\/)(\.gitignore|exclude|ignore|config|config\.worktree|\.gitconfig)$/
+
+function ignoredHint(last: SavedProbe | undefined, top: string, detail: TreeDetail, cache: ReadCache): IgnoredHint | undefined {
+  if (!last?.ignored || last.top !== top || !detail.tracked) return undefined
+  const known = new Set<string>()
+  const dirs = new Set<string>()
+  const lines = new Map<string, string>()
+  const children = new Map<string, string[]>()
+  for (let i = 0; i < last.stats.length; i++) {
+    const path = probePath(last, last.stats[i]!)
+    known.add(path)
+    if (last.lines[i]!.includes("/")) {
+      dirs.add(path)
+      lines.set(path, last.lines[i]!)
+      const parent = dirname(path)
+      const siblings = children.get(parent)
+      if (siblings) siblings.push(path)
+      else children.set(parent, [path])
+    }
+    if (!IGNORE_SOURCE.test(path)) continue
+    const now = cachedStat(path, cache)
+    if (!now || !sameLine(now.line, last.lines[i]!)) return undefined
+  }
+  for (const rel of [...detail.tracked, ...detail.untracked]) if (/(^|\/)\.gitignore$/.test(rel) && !known.has(join(top, rel))) return undefined
+  return { ignored: new Set(last.ignored.map((rel) => join(top, rel))), dirs, lines, children }
+}
+
+/** Adds one worktree's git files and tree to the probe; undefined when it cannot be probed. `cwd` is the directory git listed from. The
+ *  walk's reads go into `cache`; answers the git and common directories and every attributes file in or above the tree. Without git's
+ *  ignored directories it walks by `hint`, and answers "unknown" at a directory the hint does not know. */
+function probeTree(top: string, cwd: string, detail: TreeDetail, stats: Set<string>, reads: Set<string>, cache: ReadCache, hint?: IgnoredHint): { gitDir: string; commonDir: string; attributes: string[] } | "unknown" | undefined {
+  if (!detail.tracked || !(detail.ignoredDirs ?? hint)) return undefined
   // Git prints real paths (the root, and status paths under it); the walk compares against them, so it starts from cwd's real path.
   const scope = realpathSync(cwd)
   const dotGit = join(top, ".git")
@@ -288,126 +458,285 @@ function probeTree(top: string, cwd: string, detail: TreeDetail, stats: Set<stri
   let gitDir = dotGit
   if (kind.isFile()) {
     const pointer = /^gitdir: (.+)$/m.exec(readFileSync(dotGit, "utf8"))
-    if (!pointer) return false
+    if (!pointer) return undefined
     gitDir = resolve(top, pointer[1]!.trim())
     stats.add(dotGit)
-  } else if (!kind.isDirectory()) return false
+  } else if (!kind.isDirectory()) return undefined
   const commonText = readOf(join(gitDir, "commondir"))
-  if (commonText === undefined) return false
+  if (commonText === undefined) return undefined
   const commonDir = commonText === "-" ? gitDir : resolve(gitDir, commonText.trim())
-  if (existsSync(join(commonDir, "reftable"))) return false
+  if (existsSync(join(commonDir, "reftable"))) return undefined
   const head = readFileSync(join(gitDir, "HEAD"), "utf8")
   const ref = /^ref: (refs\/heads\/\S+)\s*$/.exec(head)?.[1]
   if (ref) {
     const target = readOf(join(commonDir, ref))
-    if (target === undefined || target.startsWith("ref:")) return false
+    if (target === undefined || target.startsWith("ref:")) return undefined
     reads.add(join(commonDir, ref))
     stats.add(join(commonDir, ref))
-  } else if (!/^[0-9a-f]{40,64}\s*$/.test(head)) return false
+  } else if (!/^[0-9a-f]{40,64}\s*$/.test(head)) return undefined
   reads.add(join(gitDir, "HEAD"))
-  for (const path of [join(gitDir, "HEAD"), join(gitDir, "index"), join(gitDir, "config.worktree"), join(gitDir, "locked"), join(commonDir, "packed-refs"), join(commonDir, "config"), join(commonDir, "info", "exclude"), join(commonDir, "worktrees")]) stats.add(path)
+  for (const path of [join(gitDir, "HEAD"), join(gitDir, "index"), join(gitDir, "config.worktree"), join(gitDir, "locked"), join(commonDir, "packed-refs"), join(commonDir, "config"), join(commonDir, "info", "exclude"), join(commonDir, "info", "attributes"), join(commonDir, "worktrees")]) stats.add(path)
   const store = storeExcludePaths(scope).map((rel) => join(scope, rel))
-  const ignored = new Set(detail.ignoredDirs.map((rel) => join(top, rel)))
-  const skipped = (dir: string) => ignored.has(dir) || store.some((root) => dir === root || dir.startsWith(`${root}/`)) || existsSync(join(dir, ".git"))
+  const ignored = detail.ignoredDirs ? new Set(detail.ignoredDirs.map((rel) => join(top, rel))) : hint!.ignored
   const dirs = new Set<string>([scope])
   for (const rel of [...detail.tracked, ...detail.untracked]) {
-    const path = join(scope, rel)
+    const path = join(top, rel)
     stats.add(path)
     for (let dir = dirname(path); dir.length > scope.length && !dirs.has(dir); dir = dirname(dir)) dirs.add(dir)
-    if (stats.size + dirs.size > PROBE_MAX_PATHS) return false
+    if (stats.size + dirs.size > PROBE_MAX_PATHS) return undefined
   }
   // Every directory git would look in, at any depth: all but .git, a nested repository, a store root and a directory ignored by its own
-  // pattern. A directory that holds only ignored files, or nothing yet, is walked too, so a file added anywhere below moves a mtime.
+  // pattern. A directory that holds only ignored files, or nothing yet, is walked too, so a file added anywhere below is seen.
+  const attributes: string[] = [join(commonDir, "info", "attributes")]
+  for (let dir = dirname(scope); dir.length >= top.length; dir = dirname(dir)) attributes.push(join(dir, ".gitattributes"))
   const walk = [scope]
   const seen = new Set(walk)
   for (let i = 0; i < walk.length; i++) {
-    for (const entry of readdirSync(walk[i]!, { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.name === ".git") continue
-      const child = join(walk[i]!, entry.name)
-      if (seen.has(child)) continue
+    const dir = walk[i]!
+    const was = hint?.lines.get(dir)
+    let read = cachedStat(dir, cache, was)
+    // A directory whose stat is the last probe's has the same names: its subdirectories are the ones the last walk took.
+    let subdirs = read && !read.entries && read.line === was ? hint!.children.get(dir) ?? [] : undefined
+    if (!subdirs) {
+      if (!read?.entries) {
+        read = statOf(dir)
+        if (!read?.entries) return undefined
+        cache.set(dir, read)
+      }
+      // A nested repository is git's untracked "dir/" entry, stat'd as such; the walk does not go in.
+      if (i > 0 && read.entries.some((e) => e.name === ".git")) continue
+      subdirs = read.entries.filter((e) => e.isDirectory() && e.name !== ".git").map((e) => join(dir, e.name))
+      if (read.entries.some((e) => e.name === ".gitattributes")) attributes.push(join(dir, ".gitattributes"))
+    } else attributes.push(join(dir, ".gitattributes"))
+    // A directory the last probe did not walk may be ignored: git's listing says.
+    if (!detail.ignoredDirs && !hint!.dirs.has(dir)) return "unknown"
+    dirs.add(dir)
+    for (const child of subdirs) {
+      if (seen.has(child) || ignored.has(child) || store.some((root) => child === root || child.startsWith(`${root}/`))) continue
       seen.add(child)
-      if (skipped(child)) continue
-      dirs.add(child)
       walk.push(child)
     }
-    if (stats.size + dirs.size > PROBE_MAX_PATHS) return false
+    if (stats.size + dirs.size > PROBE_MAX_PATHS) return undefined
   }
-  for (const dir of dirs) stats.add(dir)
-  return stats.size <= PROBE_MAX_PATHS
+  for (const dir of dirs) {
+    if (!seen.has(dir)) attributes.push(join(dir, ".gitattributes"))
+    stats.add(dir)
+  }
+  return stats.size <= PROBE_MAX_PATHS ? { gitDir, commonDir, attributes } : undefined
 }
 
-/** Keeps the probe for a measured fingerprint when every path in it is older than the git calls (minus the racy window). */
-function rememberProbe(key: string, fp: string, started: number, cwd: string, top: string, self: TreeDetail, others: WorktreeDetail["trees"], env: GitEnv | undefined) {
+/** The paths the tracked listing depends on besides HEAD's text (in `reads`): the index and the refs a HEAD may resolve through. */
+const listingDeps = (tree: { gitDir: string; commonDir: string }) => [join(tree.gitDir, "index"), join(tree.commonDir, "packed-refs")]
+
+/** T342: the last probe's tracked listing, when the index and HEAD read as they did (the listing depends on nothing else). */
+function knownListing(last: SavedProbe | undefined, cache: ReadCache): { paths: string[]; heads: string[] } | undefined {
+  const listing = last?.listing
+  if (!last || !listing || !Array.isArray(listing.heads) || listing.heads.length > last.stats.length || listing.deps.length !== listing.lines.length) return undefined
+  if (listing.deps.some((path, i) => !listing.lines[i] || cachedStat(probePath(last, path), cache)?.line !== listing.lines[i])) return undefined
+  if (last.reads.some((path, i) => readOf(probePath(last, path)) !== last.texts[i])) return undefined
+  return { paths: last.stats.slice(0, listing.heads.length), heads: [...listing.heads] }
+}
+
+/** Settings that leave a derivation to git: one may name an attributes file, or change when git reads a file's bytes. */
+const DERIVE_CONFIG_DOUBT = /^\s*\[\s*include|attributesfile|checkstat|trustctime/im
+/** Attributes that make git's blob differ from a file's raw bytes beyond line endings, or a macro that may set one. */
+const ATTRIBUTES_DOUBT = /filter|ident|working-tree-encoding|\[attr\]/
+
+/** A measured fingerprint's probe, kept when every path in it is older than the git calls (minus the racy window), or is a derivable
+ *  tracked file of cwd's tree (kept unread); undefined when it cannot be taken. */
+async function takeProbe(key: string, fp: string, started: number, cwd: string, top: string, head: string, self: TreeDetail, worktrees: WorktreeDetail, env: GitEnv | undefined, cache: ReadCache, last: SavedProbe | undefined): Promise<SavedProbe | undefined> {
   try {
-    if (!others) return
+    if (!worktrees.trees || !self.tracked || !self.heads) return undefined
     const stats = new Set<string>()
     const reads = new Set<string>()
-    if (!probeTree(top, cwd, self, stats, reads)) return
-    for (const { path, detail } of others) if (!probeTree(path, path, detail, stats, reads)) return
+    for (const rel of self.tracked) stats.add(join(top, rel))
+    const own = stats.size
+    const hint = self.ignoredDirs ? undefined : ignoredHint(last, top, self, cache)
+    let mine = probeTree(top, cwd, self, stats, reads, cache, hint)
+    if (mine === "unknown" || (!mine && !self.ignoredDirs)) {
+      // The hint did not cover the tree: git lists its ignored directories, and the walk starts again.
+      self.ignoredDirs = await ignoredListing(cwd, env)
+      stats.clear()
+      reads.clear()
+      for (const rel of self.tracked) stats.add(join(top, rel))
+      mine = probeTree(top, cwd, self, stats, reads, cache)
+    }
+    if (!mine || mine === "unknown") return undefined
+    const ignored = self.ignoredDirs ?? [...hint!.ignored].map((path) => path.slice(top.length + 1))
+    for (const { path, detail } of worktrees.trees) {
+      const other = probeTree(path, path, detail, stats, reads, cache)
+      if (!other || other === "unknown") return undefined
+    }
     const vars = env ?? process.env
     const config = vars.XDG_CONFIG_HOME || (vars.HOME ? join(vars.HOME, ".config") : undefined)
-    if (vars.HOME) stats.add(join(vars.HOME, ".gitconfig"))
-    if (config) for (const name of ["config", "ignore", "attributes"]) stats.add(join(config, "git", name))
-    const probe = { stats: [...stats], reads: [...reads] }
-    const read = readProbe(probe)
-    if (!read) return
-    const window = read.whole ? PROBE_RACY_COARSE_MS : PROBE_RACY_MS
-    if (read.newest >= BigInt(started - window) * 1_000_000n) return
-    probes.delete(key)
-    if (probes.size >= PROBE_CACHE_SIZE) probes.delete(probes.keys().next().value!)
-    probes.set(key, { probe, snapshot: read.snapshot, fp, at: Date.now(), hits: 0 })
+    const configs = [join(mine.commonDir, "config"), join(mine.gitDir, "config.worktree")]
+    if (vars.HOME) configs.push(join(vars.HOME, ".gitconfig"))
+    if (config) configs.push(join(config, "git", "config"))
+    for (const path of configs) stats.add(path)
+    if (config) for (const name of ["ignore", "attributes"]) stats.add(join(config, "git", name))
+    if (config) mine.attributes.push(join(config, "git", "attributes"))
+    let heads: string[] | undefined = configs.some((path) => DERIVE_CONFIG_DOUBT.test(readOf(path) ?? "")) ? undefined : [...self.heads]
+    // A filter, ident or working-tree-encoding attribute (or a macro, which may set one) makes git's blob differ from the raw bytes:
+    // when an attributes file may name one, git says which files carry it, and those are left to git.
+    if (heads && mine.attributes.some((path) => existsSync(path) && ATTRIBUTES_DOUBT.test(readOf(path) ?? "filter"))) {
+      const r = await gitAsync(top, ["check-attr", "--stdin", "-z", "filter", "ident", "working-tree-encoding"], env, self.tracked.map((rel) => `${rel}\0`).join(""))
+      if (!r.ok) heads = undefined
+      else {
+        const index = new Map(self.tracked.map((rel, i) => [rel, i]))
+        const parts = r.out.split("\0")
+        for (let i = 0; i + 2 < parts.length; i += 3) {
+          const at = index.get(parts[i]!)
+          if (at !== undefined && parts[i + 2] !== "unspecified" && parts[i + 2] !== "unset") heads[at] = ""
+        }
+      }
+    }
+    const paths = [...stats]
+    const read = readProbe(paths, [...reads], cache)
+    if (!read) return undefined
+    const limit = racyLimit(started, read.whole)
+    for (let i = 0; i < paths.length; i++) {
+      if (read.newest[i]! < limit) continue
+      if (i >= own || !heads?.[i]) return undefined
+      read.lines[i] = ""
+    }
+    const relative = (path: string) => (path.startsWith(`${top}/`) ? path.slice(top.length + 1) : path)
+    return {
+      key,
+      fp,
+      at: Date.now(),
+      hits: 0,
+      top,
+      stats: paths.map(relative),
+      lines: read.lines,
+      reads: [...reads].map(relative),
+      texts: read.texts,
+      own: heads ? own : 0,
+      ignored,
+      listing: { heads: self.heads, deps: listingDeps(mine).map(relative), lines: listingDeps(mine).map((path) => read.lines[paths.indexOf(path)] ?? "") },
+      ...(heads ? { base: { heads, changed: Object.fromEntries(self.changed), contents: self.contents, head, worktrees: worktrees.text } } : {}),
+    }
   } catch {
     // Any probe we cannot build is doubt: the next call runs git.
-  }
-}
-
-/** The fingerprint the last measurement left, when its probe reads the same and is within its bound; else undefined (run git). */
-function probedFingerprint(key: string): string | undefined {
-  const cached = probes.get(key)
-  if (!cached) return undefined
-  const read = Date.now() - cached.at < PROBE_MAX_AGE_MS && cached.hits < PROBE_MAX_HITS ? readProbe(cached.probe) : undefined
-  if (read?.snapshot !== cached.snapshot) {
-    probes.delete(key)
     return undefined
   }
-  cached.hits++
-  return cached.fp
 }
 
+const fingerprintOf = (head: string, tree: string, worktrees: string) => createHash("sha256").update(head).update(tree).update(worktrees).digest("hex").slice(0, 20)
+
+/** The fingerprint the slot's probe gives now: the stored one when the probe reads the same, a derived one when only derivable tracked
+ *  files moved; undefined (run git) otherwise. Every path but cwd's own tracked files is read first, so one that moved leaves the call to
+ *  git before the rest is read; what it read stays in `cache`. Updates the probe it answered from. */
+function probedFingerprint(slot: ProbeSlot, key: string, started: number, cache: ReadCache): string | undefined {
+  try {
+    const saved = slot.probe
+    if (!saved || saved.key !== key || saved.fp !== slot.fingerprint || !(Date.now() - saved.at < PROBE_MAX_AGE_MS) || !(saved.hits < PROBE_MAX_HITS)) return undefined
+    if (saved.lines.length !== saved.stats.length || saved.texts.length !== saved.reads.length) return undefined
+    if (saved.reads.some((path, i) => readOf(probePath(saved, path)) !== saved.texts[i])) return undefined
+    const stats = saved.stats.map((path) => probePath(saved, path))
+    const read: ProbeRead = { lines: [], newest: [], texts: saved.texts, whole: false }
+    for (let k = 0; k < stats.length; k++) {
+      const i = (k + saved.own) % stats.length
+      const s = cachedStat(stats[i]!, cache, saved.lines[i])
+      if (!s || (i >= saved.own && !sameLine(s.line, saved.lines[i]!))) return undefined
+      read.lines[i] = s.line
+      read.newest[i] = s.newest
+      read.whole ||= s.whole
+    }
+    const limit = racyLimit(started, read.whole)
+    // A directory whose names stayed while its stat moved keeps its new stat line once it is old enough, so it is not read again.
+    const refresh = (lines: string[]) => {
+      for (let i = saved.own; i < stats.length; i++) if (read.lines[i] !== lines[i] && read.newest[i]! < limit) lines[i] = read.lines[i]!
+    }
+    const moved: number[] = []
+    for (let i = 0; i < saved.own; i++) if (read.lines[i] !== saved.lines[i]) moved.push(i)
+    if (!moved.length) {
+      refresh(saved.lines)
+      saved.hits++
+      return saved.fp
+    }
+    const base = saved.base
+    if (!base || moved.length > PROBE_MAX_DERIVED) return undefined
+    const changed = { ...base.changed }
+    const lines = [...saved.lines]
+    for (const i of moved) {
+      const head = base.heads[i]
+      if (!head) return undefined
+      const now = contentOf(stats[i]!)
+      // A deletion, a mode or type change, a carriage return, or a file that moved while it was read is git's to judge.
+      if (!now || now.cr || now.line.slice(0, 7) !== head.slice(0, 7) || statOf(stats[i]!)?.line !== read.lines[i]) return undefined
+      const rel = saved.stats[i]!
+      if (now.line === head) delete changed[rel]
+      else changed[rel] = now.line
+      lines[i] = read.newest[i]! < limit ? read.lines[i]! : ""
+    }
+    const tree = createHash("sha256").update(changedText(Object.entries(changed))).update(base.contents).digest("hex").slice(0, 20)
+    saved.fp = fingerprintOf(base.head, tree, base.worktrees)
+    refresh(lines)
+    saved.lines = lines
+    base.changed = changed
+    saved.hits++
+    return saved.fp
+  } catch {
+    return undefined
+  }
+}
+
+/** A stored probe path as an absolute path. */
+const probePath = (saved: SavedProbe, path: string) => (isAbsolute(path) ? path : join(saved.top, path))
+
 /** T289: `fingerprint` that rejects with GitOutputOverflow instead of answering undefined, for a turn that names why it could not see.
- *  `probe` (T339) lets a stat probe stand in for git; without it the call always measures with git and leaves the probes alone. */
-export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { probe?: boolean } = {}): Promise<string | undefined> {
-  const key = options.probe ? probeKey(cwd, env) : undefined
-  const probed = key === undefined ? undefined : probedFingerprint(key)
-  if (probed !== undefined) return probed
+ *  `probe` (T339, T342) lets the probe kept in that slot stand in for git, and keeps the next one there; without it the call always
+ *  measures with git. */
+export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { probe?: ProbeSlot } = {}): Promise<string | undefined> {
+  const slot = options.probe
+  const key = slot ? probeKey(cwd, env) : undefined
   const started = Date.now()
+  const cache: ReadCache = new Map()
+  const last = key !== undefined && slot?.probe?.key === key ? slot.probe : undefined
+  if (slot) {
+    const probed = key === undefined ? undefined : probedFingerprint(slot, key, started, cache)
+    if (probed !== undefined) return probed
+    delete slot.probe
+  }
   const track = key !== undefined
   // One rev-parse prints inside-work-tree, root and HEAD a line each; it stops at the first failing option, so fewer than three lines falls back.
-  // T330: the diff, the untracked listing and the worktree listing start with it, not after it (they read nothing it prints but the
-  // root, which the worktree signature awaits); outside a work tree their answers are dropped, as before, and a rejection is never raised.
+  // T330: the status and the worktree listing start with it, not after it (they read nothing it prints but the root, which they await);
+  // outside a work tree their answers are dropped, as before, and a rejection is never raised.
   const probe = gitAsync(cwd, ["rev-parse", "--is-inside-work-tree", "--show-toplevel", "HEAD"], env).then(({ out }) => {
     const lines = out.split("\n")
     if (lines[0]?.trim() !== "true") return undefined
     lines.pop()
     const head = lines.length >= 3 ? `${lines.pop()}\n` : undefined
-    return { head, top: head === undefined ? undefined : lines.slice(1).join("\n").trim() }
+    return { head, top: lines.length >= 2 ? lines.slice(1).join("\n").trim() : undefined }
   })
   // Handlers are attached at creation, so an overflow that lands before the probe answers is raised by the await below (or dropped
-  // outside a work tree, as before), never as an unhandled rejection. Outside a work tree or in a bare repository this spawns four
-  // git processes where it spawned one; they run together, so the call takes no longer.
-  const tree = treeDetail(cwd, env, track)
+  // outside a work tree, as before), never as an unhandled rejection. Outside a work tree or in a bare repository this spawns more
+  // git processes than it needs; they run together, so the call takes no longer.
+  // T342: a last probe that kept the ignored directories lets the measurement skip git's listing of them (see `ignoredHint`).
+  // So does one whose index and HEAD read the same for its tracked listing (see `knownListing`).
+  const tree = treeDetail(cwd, probe.then((p) => p?.top ?? cwd, () => cwd), env, track, Array.isArray(last?.ignored), track ? knownListing(last, cache) : undefined)
   tree.catch(() => {})
   // Outside a work tree the listing is given cwd as its root, so it asks git nothing more; both are settled before the call returns.
   const worktrees = worktreeDetail(cwd, 8, probe.then((p) => (p ? p.top : cwd)), env, track)
   worktrees.catch(() => {})
+  // T342: while git runs, the last probe's paths are read for the next one; most of them are in it again.
+  if (track && last && Array.isArray(last.stats))
+    for (let i = 0; i < last.stats.length; i++) {
+      const path = last.stats[i]
+      if (typeof path !== "string") continue
+      cachedStat(probePath(last, path), cache, last.lines[i])
+    }
   const repo = await probe
   if (!repo) {
     await Promise.allSettled([tree, worktrees])
     return undefined
   }
   const [headOut, treeOut, worktreesOut] = await Promise.all([repo.head ?? gitAsync(cwd, ["rev-parse", "HEAD"], env).then((r) => r.out), tree, worktrees])
-  const fp = createHash("sha256").update(headOut).update(treeOut.hash).update(worktreesOut.text).digest("hex").slice(0, 20)
-  if (key !== undefined && repo.top !== undefined) rememberProbe(key, fp, started, cwd, repo.top, treeOut, worktreesOut.trees, env)
+  const fp = fingerprintOf(headOut, treeOut.hash, worktreesOut.text)
+  if (slot && key !== undefined && repo.top !== undefined) {
+    const saved = await takeProbe(key, fp, started, cwd, repo.top, headOut, treeOut, worktreesOut, env, cache, last)
+    if (saved) slot.probe = saved
+  }
   return fp
 }
 
