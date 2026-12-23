@@ -5,8 +5,8 @@ import { join } from "node:path"
 import { BUNDLED_PROVIDER, withDecide } from "../../src/contract/provider"
 import { parseContract, type ParseResult } from "../../src/contract/parse"
 import { DECIDE_THRESHOLD_DEFAULT, decideThreshold, type Autonomy } from "../../src/contract/types"
-import { councilDecider, deciderChain, validateVerdict, type Decider, type DeciderOutcome, type DeciderRequest } from "../../src/engine/decider"
-import { goalLineage, spawnedSessions } from "../../src/engine/authority"
+import { councilDecider, deciderChain, systemOneDecider, validateVerdict, type Decider, type DeciderOutcome, type DeciderRequest } from "../../src/engine/decider"
+import { goalLineage, listHostSessions, spawnedSessions } from "../../src/engine/authority"
 import type { CleoRun } from "../../src/engine/cleo-bridge"
 import {
   FLAG_QUESTIONS,
@@ -549,5 +549,52 @@ describe("AC2: a subagent the worker spawned may not sit on the deciding panel",
     // and with the spawn tree absent the same panel decides: that is the hole the host session list closes
     expect(await council.decide({ ...request(FLAG_QUESTIONS.routine), author: "ses_worker", exclude: ["ses_lead"] })).toMatchObject({ decided: true, decider: "council", answer: true })
     expect(calls).toHaveLength(1)
+  })
+})
+
+// Review round 3 on AC2: an exclude built from a host list that failed lacks the subagent, so the council must not
+// trust it. The request says the list is incomplete, the council declines without convening, and the chain journals why.
+describe("AC2: an incomplete host session list fails closed at the council", () => {
+  const votes = (voter: string) => ({
+    votes: [voter, "outsider", "executor"].map((v) => ({ voter: v, answer: true, confidence: 0.9, rationale: "read the tag history", evidence: ["git tag --list v0.13.*"] })),
+  })
+
+  test("a failed list leaves the subagent out of exclude; the council declines, convenes nobody, records nothing, and the chain journals why", async () => {
+    const listed = await listHostSessions({ list: async () => { throw new Error("503") } }, "/repo", "ses_worker")
+    expect(listed.complete).toBe(false)
+    const exclude = spawnedSessions(["ses_worker", "ses_lead"], listed.sessions)
+    expect(exclude).not.toContain("ses_sub") // the hole: the subagent is unknown
+    const calls: string[][] = []
+    let convened = 0
+    const runCleo: CleoRun = async (argv) => {
+      calls.push(argv)
+      return { stdout: JSON.stringify({ success: true, data: { id: "D1" } }), exit: 0 }
+    }
+    const lines: any[] = []
+    const chain = deciderChain([councilDecider({ panel: { convene: async () => { convened++; return votes("ses_sub") } }, runCleo })], (e) => lines.push(e))
+    const why = listed.complete ? "" : listed.why
+    const outcome = await chain.decide({ ...request(FLAG_QUESTIONS.routine), author: "ses_worker", exclude, excludeIncomplete: why })
+    expect(outcome).toMatchObject({ decided: false, decider: "council", reason: "incomplete-lineage", detail: expect.stringContaining("503") })
+    expect(convened).toBe(0)
+    expect(calls).toEqual([])
+    expect(lines).toEqual([expect.objectContaining({ type: "internal-decision", decider: "council", decided: false, reason: "incomplete-lineage", detail: expect.stringContaining("the panel was not convened") })])
+    // the same request with the list whole convenes the panel (the vote is then judged on its own)
+    await chain.decide({ ...request(FLAG_QUESTIONS.routine), author: "ses_worker", exclude })
+    expect(convened).toBe(1)
+  })
+
+  test("System One is no panel: an incomplete list does not stop it", async () => {
+    const runCleo: CleoRun = async (argv) => {
+      if (argv[1] === "status") return { stdout: JSON.stringify({ success: true, data: { state: "reachable", spend: { spentMicros: 0, reservedMicros: 0, capMicros: 1_000_000, capReached: false } } }), exit: 0 }
+      if (argv[1] === "ask") return { stdout: JSON.stringify({ success: true, data: { answer: { type: "noul", value: true, confidence: 0.9 }, source: "provider", costUsd: 0.0007 } }), exit: 0 }
+      return { stdout: JSON.stringify({ success: true, data: { id: "D2" } }), exit: 0 }
+    }
+    const outcome = await systemOneDecider({ runCleo }).decide({ ...request(FLAG_QUESTIONS.routine), excludeIncomplete: "the host's session surface has no list" })
+    expect(outcome).toMatchObject({ decided: true, decider: "system-one", decisionId: "D2" })
+  })
+
+  test("the flag's ledger line journals why exclude may be incomplete", () => {
+    const line = flagFallbackEvent({ kind: "fallback", criterion: "C2", stage: "routine", answers: { routine: "undecided", holds: "not asked", moot: "not asked" }, decider: "council", answer: "undecided", reason: "incomplete-lineage", detail: "d" }, { runId: "run-1", lock: "l", turn: 1, kind: "contradictory", reason: "r", exclude: ["ses_worker"], excludeIncomplete: "the host's session list did not settle within 2000 ms" })
+    expect(line).toMatchObject({ excluded: ["ses_worker"], excludeIncomplete: "the host's session list did not settle within 2000 ms" })
   })
 })

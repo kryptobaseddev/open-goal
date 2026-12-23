@@ -453,6 +453,8 @@ describe("the flag path's internal decision (T297)", () => {
       expect(excluded).not.toContain(stranger)
       expect(excluded).not.toContain(strangerChild)
       expect(new Set(excluded).size).toBe(excluded.length)
+      // the real host's list is whole (this directory and unfiltered, under the deadline), so nothing marks it incomplete
+      expect(fallback(events)[0].excludeIncomplete).toBeUndefined()
       // so a panel vote from the subagent, or from what it spawned, buys nothing: the council adapter refuses it and records nothing
       const { runCleo, calls } = recordingCleo()
       const ask = (voter: string) => councilDecider({ panel: { convene: async () => panelVotes(voter) }, runCleo }).decide({ question: FLAG_QUESTIONS.routine, state: "s", threshold: 0.75, author: worker, exclude: excluded, goal: { slug: "demo", runId: "run-1" } })

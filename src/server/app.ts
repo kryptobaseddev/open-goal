@@ -88,7 +88,7 @@ import { blobAt, changedSince, commitObjects, filesBetween, gitDigest, headCommi
 import { AttributionStore, opencodeDataDir, writeStartRecord, type AttributionRecord } from "../engine/attribution-store"
 import { HostGuard } from "./host-guard"
 import { githubProof, proofPrefix, proofTools, type ProofTools, type ReviewLineage } from "./github-proof"
-import { actRefusal, goalLineage, isParentAct, isSensitive, parentOf, spawnedSessions, standingOf, type ActFacts, type SessionLink, type Standing } from "../engine/authority"
+import { actRefusal, goalLineage, isParentAct, isSensitive, listHostSessions, parentOf, spawnedSessions, standingOf, type ActFacts, type HostSessionList, type Standing } from "../engine/authority"
 import { delegationDecision, isDelegable, repoPath, reviewedDecision, type CommitFacts } from "../engine/delegation"
 import { LineageStore, lineageAtSight as sightOf, lineageKey, lineageOf, type Lineage } from "../engine/lineage-store"
 import { verifyClaim, type VerifierVerdict } from "../verify/pipeline"
@@ -3540,45 +3540,14 @@ export class GoalApp {
 
   /**
    * T297 (AC2): the sessions the host lists, each with the session that
-   * spawned it, paged to the end. A plain subagent the worker spawned never
-   * ran a goal, so no run record names it; only the host's list does. The
-   * directory filter is trusted only when it answers with `mustInclude` (the
-   * worker's own session): a directory spelled differently from the one the
-   * host files the worker under would silently hide its subagents. A host
-   * whose session surface has no `list` (the 2.0.22 typed API has none), or a
-   * failed call, lists none: the exclude then holds the lineage alone.
+   * spawned it (engine/authority.ts listHostSessions). A plain subagent the
+   * worker spawned never ran a goal, so no run record names it; only the
+   * host's list does. The result says whether the list is whole: a missing,
+   * failed, malformed or unsettled list (2 s deadline) is incomplete, and the
+   * decider request then says so, so a panel declines rather than trust it.
    */
-  private async hostSessions(mustInclude: string): Promise<SessionLink[]> {
-    const session = this.ctx.session as any
-    if (typeof session?.list !== "function") return []
-    const read = async (query: Record<string, unknown>) => {
-      const out: SessionLink[] = []
-      const seen = new Set<string>()
-      let cursor: string | undefined
-      // 50 pages of 100: the last page of a listing comes back empty, and a page that adds nothing ends it.
-      for (let page = 0; page < 50; page++) {
-        const result: any = await session.list({ limit: 100, ...query, ...(cursor ? { cursor } : {}) })
-        const items: any[] = Array.isArray(result) ? result : Array.isArray(result?.data) ? result.data : []
-        let fresh = 0
-        for (const item of items) {
-          const id = typeof item?.id === "string" ? item.id : ""
-          if (!id || seen.has(id)) continue
-          seen.add(id)
-          fresh++
-          out.push({ id, ...(typeof item.parentID === "string" && item.parentID ? { parentID: item.parentID } : {}) })
-        }
-        const next = result?.cursor?.next
-        if (!fresh || typeof next !== "string" || !next) break
-        cursor = next
-      }
-      return out
-    }
-    try {
-      const here = await read({ directory: this.root })
-      return here.some((s) => s.id === mustInclude) ? here : await read({})
-    } catch {
-      return []
-    }
+  private hostSessions(mustInclude: string): Promise<HostSessionList> {
+    return listHostSessions(this.ctx.session, this.root, mustInclude)
   }
 
   /**
@@ -3599,8 +3568,11 @@ export class GoalApp {
     // Nobody from the goal's lineage may decide its flag: not the worker, not what it spawned, not what is above it.
     // The lineage is read from run records; what the worker spawned without ever running a goal only the host's session list names.
     const lineage = goalLineage(state, this.knownRuns())
-    const exclude = spawnedSessions([state.sessionID, ...lineage.workers, ...lineage.descendants, ...lineage.ancestors], await this.hostSessions(state.sessionID))
-    const facts = { runId: state.runId, lock: state.lock, turn: state.turn, kind: flag.kind, reason: flag.reason, exclude }
+    // An incomplete host list fails closed: the request says so, and a panel declines it (System One is no panel).
+    const listed = await this.hostSessions(state.sessionID)
+    const exclude = spawnedSessions([state.sessionID, ...lineage.workers, ...lineage.descendants, ...lineage.ancestors], listed.sessions)
+    const excludeIncomplete = listed.complete ? undefined : listed.why
+    const facts = { runId: state.runId, lock: state.lock, turn: state.turn, kind: flag.kind, reason: flag.reason, exclude, ...(excludeIncomplete ? { excludeIncomplete } : {}) }
     const text = flagStateText({
       contract,
       state,
@@ -3618,6 +3590,7 @@ export class GoalApp {
         threshold,
         author: state.sessionID,
         exclude,
+        ...(excludeIncomplete ? { excludeIncomplete } : {}),
         ...(task ? { task } : {}),
         goal: { slug: state.slug, runId: state.runId },
       })),

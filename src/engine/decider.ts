@@ -36,6 +36,8 @@ export type DeciderRequest = {
   author: string
   /** The author's lineage: its parent chain and its sub-sessions or agents (e.g. engine/authority.ts goalLineage), as ids or id prefixes. A voter whose id equals or starts with the author or any entry may not sit on the panel. */
   exclude: string[]
+  /** Set when `exclude` may be incomplete (the host's session list was missing, failed, malformed or did not settle), saying why. A panel declines such a request: a session the author spawned might be missing from `exclude` and could vote. */
+  excludeIncomplete?: string
   /** The CLEO task the decision is linked to, when the goal has one. */
   task?: string
   /** The goal and run the question belongs to; named in the recorded decision so CLEO's text dedupe never merges two goals' decisions. */
@@ -53,6 +55,7 @@ export type UndecidedReason =
   | "contested" // the panel's top two answers within 0.1
   | "invalid-verdict" // the panel's verdict failed validation
   | "unrecorded" // CLEO refused to record it, so it is not honoured
+  | "incomplete-lineage" // the request's exclude may miss a session the author spawned, so no panel may sit on it
 
 export type DeciderOutcome =
   | { decided: true; decider: DeciderName; answer: boolean; confidence: number; decisionId: string; rationale: string; costUsd?: number }
@@ -264,6 +267,8 @@ export function councilDecider(options: CouncilOptions): Decider {
     async decide(request) {
       const invalid = invalidRequest(request)
       if (invalid) return undecided("malformed", invalid)
+      // Fail closed: who may not vote is unknown, so no vote can be checked against it.
+      if (request.excludeIncomplete !== undefined) return undecided("incomplete-lineage", `the author's lineage may be incomplete (${request.excludeIncomplete || "no reason given"}), so a vote from a session it spawned could not be refused; the panel was not convened`)
       let raw: unknown
       try {
         raw = await within(options.panel.convene({ question: request.question, state: request.state, threshold: request.threshold, exclude: excluded(request), ...(request.task ? { task: request.task } : {}) }), timeoutMs)

@@ -302,10 +302,15 @@ export type FlagEventFacts = {
   reason: string
   /** T297 (AC2): the request's `exclude` — the goal's lineage and every session spawned below it — journalled as `excluded`, so who may not decide is on the record with the decision. */
   exclude?: string[]
+  /** T297 (AC2): why `exclude` may be incomplete (the host's session list failed closed), journalled as `excludeIncomplete`. */
+  excludeIncomplete?: string
 }
 
 /** The excluded sessions of a decision, when the caller named them. */
-const excluded = (facts: FlagEventFacts): { excluded?: string[] } => (facts.exclude ? { excluded: facts.exclude } : {})
+const excluded = (facts: FlagEventFacts): { excluded?: string[]; excludeIncomplete?: string } => ({
+  ...(facts.exclude ? { excluded: facts.exclude } : {}),
+  ...(facts.excludeIncomplete ? { excludeIncomplete: facts.excludeIncomplete } : {}),
+})
 
 /** The line that proves a criterion was passed by the internal decider: verification honours the pass only with it. */
 export function criterionDecidedEvent(d: Extract<FlagDecision, { kind: "passed" }>, facts: FlagEventFacts, threshold: number): LedgerInput {
