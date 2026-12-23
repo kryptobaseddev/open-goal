@@ -63,6 +63,8 @@ case "$1" in
       echo "{\\"success\\":true,\\"data\\":{\\"state\\":\\"\${CLEO_FIXTURE_STATE:-reachable}\\",\\"profile\\":\\"jev/default\\",\\"spend\\":{\\"month\\":\\"2026-12\\",\\"spentMicros\\":0,\\"reservedMicros\\":0,\\"capMicros\\":1000000,\\"capReached\\":false}}}"
       exit 0
     fi
+    # T325: a test can stand in for another process that moves the run while the decider is asked.
+    [ -f "$dir/on-ask.js" ] && bun "$dir/on-ask.js"
     q=""; prev=""
     for a in "$@"; do [ "$prev" = --question ] && q="$a"; prev="$a"; done
     case "$q" in
@@ -661,6 +663,49 @@ describe("a decided retire never goes around the owner (T297 AC5, round 2)", () 
       expect((await cleoCalls(host)).filter((c) => c.startsWith("decide ask"))).toEqual([])
       expect(JSON.parse(await Bun.file(file).text()).requests[clicked.decisionId].status).toBe("pending")
       expect(host.fixture.requests.flatMap((r) => history(r).results).some((t) => t.includes(`Decision ${clicked.decisionId}`) && t.includes("still pending in another session"))).toBe(true)
+    } finally {
+      await host.stop()
+    }
+  }, 240000)
+
+  test("a run another process holds and moves during the decider's ask: the owner's card carries the run as it stands after the ask, and the owner's answer runs (T325)", async () => {
+    const io: Io = {}
+    const host = await retireHost(retireWorker(io, flagged), { CLEO_FIXTURE_RETIRE: NO })
+    try {
+      const rpc: any = (host.client as any).rpc(GoalRpc)
+      // the goal ran here and ended
+      const { sessionID: first, stopped } = await flaggedRun(host)
+      const ended = await rpc.manage({ sessionID: first, action: "abort", target: { key: `live:demo:${stopped.runId}`, runId: stopped.runId, lock: stopped.lock, sessionID: stopped.sessionID } })
+      expect((await rpc.act({ sessionID: first, action: "abort", decisionId: ended.decisionId })).ok).toBe(true)
+      await waitStatus(host, ["aborted"], 30000)
+      await quiescent(host)
+      // another process restarted it: its run is on disk only, never in this process's memory
+      const elsewhere = await newSession(host)
+      const runFile = `${host.project}/${STORE}/run.json`
+      const aborted = JSON.parse(await Bun.file(runFile).text())
+      const held = { ...aborted, runId: "elsewhere0001", sessionID: elsewhere, status: "needs_review", reason: aborted.reason, createdAt: Date.now(), updatedAt: Date.now() }
+      await Bun.write(runFile, JSON.stringify(held, null, 2))
+      // ...and pauses it while the decider is being asked
+      await Bun.write(`${host.project}/.bin/on-ask.js`, `const { readFileSync, writeFileSync } = require("node:fs")
+const file = ${JSON.stringify(runFile)}
+const state = JSON.parse(readFileSync(file, "utf8"))
+writeFileSync(file, JSON.stringify({ ...state, status: "paused", reason: "paused by another process", updatedAt: Date.now() + 1000 }, null, 2))
+`)
+      const stranger = await newSession(host)
+      await act(host, stranger, io, "abort", held, CLAIM)
+      const events = await waitLedger(host, "demo", (all) => all.some((e) => e.type === "retire-fallback"))
+      expect(internal(events).at(-1)).toMatchObject({ decided: true, answer: false })
+      expect((await run(host)).status).toBe("paused")
+      // the owner's card is bound to the run as it stands after the ask
+      const file = `${host.project}/.opencode/goals/.owner-decisions.json`
+      const card = await until(async () => Object.values<any>(JSON.parse(await Bun.file(file).text()).requests)
+        .find((p) => p.sessionID === stranger && p.kind === "owner-operation" && p.status === "pending"), 15000)
+      expect(card.target).toMatchObject({ runId: "elsewhere0001", sessionID: elsewhere, status: "paused" })
+      // so the owner's answer runs the abort
+      const answered = await rpc.act({ sessionID: stranger, action: "abort", decisionId: card.id })
+      expect(answered.message).not.toContain("Decision target changed")
+      expect(answered.ok).toBe(true)
+      expect(await waitStatus(host, ["aborted"], 30000)).toMatchObject({ runId: "elsewhere0001" })
     } finally {
       await host.stop()
     }

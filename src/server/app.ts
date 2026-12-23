@@ -1451,7 +1451,8 @@ export class GoalApp {
         throw new Error("The legacy review lacks validated criterion identities; no approval or new review was inferred.")
       if (request.formID) await (this.ctx.session as any).form?.cancel?.({ sessionID, formID: request.formID }).catch(() => {})
       this.pendingFormDecisions.delete(sessionID)
-      this.decide(sessionID, request.slug, "needs_review", M.needsReview(state.reason ?? "criterion review", [...new Set(ids)]), request.extra, undefined, state)
+      // T325: re-read the exact run after the form cancel; another process may have moved it meanwhile.
+      this.decide(sessionID, request.slug, "needs_review", M.needsReview(state.reason ?? "criterion review", [...new Set(ids)]), request.extra, undefined, runOf(this.reads, state.slug, state.runId) ?? state)
       this.store.ledger(request.slug, { type: "decision-review-replaced", previousDecision: request.id, reason: "legacy approval missing criterion; new explicit owner choice required" })
       return "Legacy unbound approval replaced with a new criterion-specific native review. The old answer was not replayed; nothing was approved or executed."
     }
@@ -3427,7 +3428,8 @@ export class GoalApp {
       if (!plan.totals.migratable)
         return { ok: false, actionExecuted: false, plan,
           message: `Nothing is migratable${plan.goals.length ? `: ${plan.goals.map((goal) => `${goal.slug} (${goal.reason ?? "not migratable"})`).join(", ")}` : ": the legacy store holds no goal folders"}. Nothing moved.` }
-      const state = this.runs.get(sessionID) ?? [...this.runs.values()].find((run) => !isTerminal(run.status))
+      // T325: this session's current run (an ended run whose goal was restarted elsewhere is not it), else a live one.
+      const state = this.stateFor(sessionID) ?? [...this.runs.values()].find((run) => !isTerminal(run.status))
       if (!state)
         return { ok: false, actionExecuted: false,
           message: "Open this project's goal (or start one) so the migration review is bound to a real generation; nothing moved." }
@@ -3520,7 +3522,7 @@ export class GoalApp {
             this.decide(sessionID, state.slug, "owner-operation", { id: "goal.amendment.prerequisite", level: "warning",
               text: "An amendment is awaiting review; resume is not available until its disposition. Restore the exact review without accepting or resuming it.",
               choices: [{ label: "Review pending amendment", act: "amend", arg: `review:${amendment.id}`, run: "show the exact staged diff; no approval or resume" },
-                { label: "Keep stopped", run: "leave the run and staged contract unchanged" }] }, { targetKey: selected.key, amendmentId: amendment.id, raisedBy: "session" }, "tool", state)
+                { label: "Keep stopped", run: "leave the run and staged contract unchanged" }] }, { targetKey: selected.key, amendmentId: amendment.id, raisedBy: "session" }, "tool", runOf(this.reads, state.slug, state.runId) ?? state)
           return { ok: false, actionExecuted: false, requiredReview: { id: amendment.id, sessionID: amendment.sessionID, kind: "amendment" },
             message: amendment.status === "executing"
             ? "An accepted amendment is committing; inspect its recovery receipt. No impossible resume review was offered."
@@ -3547,7 +3549,7 @@ export class GoalApp {
         if (consent && !this.decisions.all(sessionID).some((p) => p.ownerMessageID === consent.id)) {
           const message = M.managerOperation("resume", selected.title), now = Date.now()
           const request = this.decisions.create({ sessionID, slug: state.slug, kind: "owner-operation", lock: state.lock,
-            target: this.decisionTarget(state.slug, state), candidates: {}, title: message.id, message,
+            target: this.decisionTarget(state.slug, runOf(this.reads, state.slug, state.runId) ?? state), candidates: {}, title: message.id, message,
             extra: { targetKey: selected.key }, ownerMessageID: consent.id, question: consent.text,
             createdAt: now, expiresAt: 0, expiryPolicy: "target", issuerPID: process.pid })
           const reserved = this.decisions.reserve(request.id)
@@ -3593,7 +3595,8 @@ export class GoalApp {
           return retire.result
         }
         // T313: the RPC (the TUI manager) is the owner's surface; only a tool call is the session's own request.
-        this.decide(sessionID, selected.slug, "owner-operation", M.managerOperation(action, selected.title), { targetKey: selected.key, raisedBy: forceReview ? "session" : "owner" }, forceReview ? "tool" : "tui", state)
+        // T325: the exact run as it stands after the decider's ask (another process may have moved its status), not the copy read before it.
+        this.decide(sessionID, selected.slug, "owner-operation", M.managerOperation(action, selected.title), { targetKey: selected.key, raisedBy: forceReview ? "session" : "owner" }, forceReview ? "tool" : "tui", runOf(this.reads, state.slug, state.runId) ?? state)
         const decisionId = this.pendingDecisions.get(sessionID)?.id
         const fallback = retire?.kind === "fallback" ? retire : undefined
         if (fallback) this.store.ledger(selected.slug, retireFallbackEvent(fallback.decision, fallback.facts))

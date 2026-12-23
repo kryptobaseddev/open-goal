@@ -139,3 +139,40 @@ test("the goal-side migration surface: dry run writes nothing, the native owner 
     expect((await run(host)).status).toBe("waiting")
   } finally { await host.stop() }
 }, 120000)
+
+// T325 (review of #146): from the session of an ended run whose goal was
+// restarted in another session, the migration review binds to the current
+// run, not the ended one, so the owner's answer runs the move.
+test("a migration confirmed from the session of an ended, since-restarted goal binds to the current run and the owner's answer moves (T325)", async () => {
+  const host = await goalHost(script((req) => {
+    const waited = req.messages.some((m: any) => m.role === "assistant" && (m.tool_calls ?? []).some((c: any) => c?.function?.name === "goal_wait"))
+    return waited ? { text: "Waiting." } : { toolCalls: [{ name: "goal_wait", args: { seconds: 300, reason: "idle while the owner migrates" } }] }
+  }), { ...finishedGoal("finished", "complete") })
+  try {
+    const rpc = (host.client as any).rpc(GoalRpc)
+    // the goal runs in one session and the owner ends it there
+    const first = await newSession(host)
+    await host.client.session.command({ sessionID: first, name: "goal", text: "start demo" } as any)
+    const live = await waitStatus(host, ["waiting"], 20000)
+    const abort = await rpc.manage({ sessionID: first, action: "abort", target: { key: `live:demo:${live.runId}`, runId: live.runId, lock: live.lock, sessionID: live.sessionID } })
+    expect((await rpc.act({ sessionID: first, action: "abort", decisionId: abort.decisionId })).ok).toBe(true)
+    await waitStatus(host, ["aborted"], 20000)
+    // it is started again from another session
+    const second = await newSession(host)
+    await host.client.session.command({ sessionID: second, name: "goal", text: "start demo" } as any)
+    const again = await waitStatus(host, ["waiting"], 20000)
+    expect(again.sessionID).toBe(second)
+    // the owner confirms the migration from the first session
+    const offered = await rpc.migrate({ sessionID: first, confirm: true })
+    expect(offered).toMatchObject({ ok: true, pending: true })
+    const card = JSON.parse(readFileSync(join(host.project, ".opencode", "goals", ".owner-decisions.json"), "utf8")).requests[offered.decisionId]
+    expect(card.target).toMatchObject({ slug: "demo", runId: again.runId, sessionID: second })
+    const choice = card.message.choices.find((c: any) => c.act === "migrate")
+    const answered = await rpc.act({ sessionID: first, action: "migrate", ...(choice.arg ? { arg: choice.arg } : {}), decisionId: offered.decisionId })
+    expect(answered.message).not.toContain("Decision target changed")
+    expect(answered.ok).toBe(true)
+    await until(() => existsSync(join(host.project, ".cleo", "goals", "finished", "goal.yaml")), 20000)
+    expect(existsSync(join(host.project, ".cleo", "goals", "demo"))).toBe(false)
+    expect((await run(host)).status).toBe("waiting")
+  } finally { await host.stop() }
+}, 120000)
