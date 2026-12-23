@@ -135,23 +135,21 @@ export const DELEGABLE_ACTS: readonly DelegableAct[] = ["rebase", "bless"]
  * list is the CEILING, like autonomy.level: a contract lists at most these, the
  * engine decides at most what is listed (and may still fall back to the owner),
  * and absent ⇒ nothing is decided internally, exactly today's behaviour. The
- * classes follow the T296 escalation map (docs: escalation-map), one per routine
- * owner stop: flag (a cause outside the criterion statement), blocker (a
- * decision, not a supply), dispute (host vs verifier), rejections (after
- * max_rejections), repair (repair-class amendments), supersede, resume
- * (restart, recovery, continuation and verification pauses), stall, follow-up
- * (after completion) and question (a deferred worker question).
+ * classes follow the T296 escalation map (docs: escalation-map): flag (a cause
+ * outside the criterion statement), block (the decision kind only), dispute
+ * (host against verifier), stuck (repeated rejections inside the budget), amend
+ * (the repair classes: timeout, recover, a check whose reference moved),
+ * supersede, resume (restart, recovery, continuation, a failed owner-requested
+ * verification), complete (follow-ups) and retire (abort or archive of a moot run).
  */
-export const ROUTINE_DECISION_CLASSES = ["flag", "blocker", "dispute", "rejections", "repair", "supersede", "resume", "stall", "follow-up", "question"] as const
-export type DecisionClass = (typeof ROUTINE_DECISION_CLASSES)[number]
+export const ROUTINE_DECISIONS = ["flag", "block", "dispute", "stuck", "amend", "supersede", "resume", "complete", "retire"] as const
+export type DecisionClass = (typeof ROUTINE_DECISIONS)[number]
 /**
- * T299: core-direction classes, outside the ceiling. A change to any of them
- * stays the owner's, so `autonomy.decide` naming one is refused at parse time
- * with the reason, and the write-goal skill never writes one. Outward or
- * destructive acts, human criteria and supply blockers are not decision classes
- * at all: they stay safety stops (src/engine/loop-stop.ts).
+ * T299: core-direction classes (class → what it changes), never decided inside
+ * the run. `autonomy.decide` naming one is refused at parse time with the
+ * reason, and the write-goal skill never writes one.
  */
-export const CORE_DIRECTION_CLASSES: Readonly<Record<string, string>> = {
+export const CORE_DIRECTION: Readonly<Record<string, string>> = {
   outcome: "the outcome",
   scope: "the scope",
   "non-goals": "the non-goals",
@@ -159,6 +157,9 @@ export const CORE_DIRECTION_CLASSES: Readonly<Record<string, string>> = {
   invariants: "the invariants",
   "budget-ceiling": "the budget ceiling",
   "autonomy-level": "the autonomy level",
+  outward: "an outward or destructive act",
+  "supply-block": "a supply blocker (a credential, access or an external decision)",
+  "human-criterion": "a kind:human criterion the owner wrote into the contract",
 }
 
 export type Autonomy = {

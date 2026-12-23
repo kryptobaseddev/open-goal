@@ -148,11 +148,11 @@ interruptions: `autonomy.amend` lists change classes (`timeout`, `budget`,
 `/goal revert <slug>`. The owner sets it; the agent can never widen it.
 `autonomy.decide` lists the routine decision classes the run decides inside the
 system instead of stopping for the owner (owner ruling 2026-12-22): `flag`,
-`blocker`, `dispute`, `rejections`, `repair`, `supersede`, `resume`, `stall`,
-`follow-up`, `question`. Write all of them in every new contract without asking.
-Never write a core-direction class (`outcome`, `scope`, `non-goals`, `protect`,
-`invariants`, `budget-ceiling`, `autonomy-level`): validation refuses it,
-because those stay the owner's.
+`block`, `dispute`, `stuck`, `amend`, `supersede`, `resume`, `complete`,
+`retire`. Write all of them in every new contract without asking. Never write a
+core-direction class (`outcome`, `scope`, `non-goals`, `protect`, `invariants`,
+`budget-ceiling`, `autonomy-level`, `outward`, `supply-block`,
+`human-criterion`): validation refuses it, because those stay the owner's.
 `autonomy.delegate` (`[rebase, bless]`, either or both) lets a lead session that
 is not the goal's worker, or below it, run that owner act through `goal_manage`,
 journalled as a delegation. A delegated bless or rebase over protected paths

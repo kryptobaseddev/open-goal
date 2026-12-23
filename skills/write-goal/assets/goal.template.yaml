@@ -38,7 +38,7 @@ autonomy:
   questions: defer
   on_user_message: steer
   on_interrupt: pause
-  # Every routine class, always (owner ruling 2026-12-22). Never add a core-direction
-  # class (outcome, scope, non-goals, protect, invariants, budget-ceiling, autonomy-level).
-  decide: [flag, blocker, dispute, rejections, repair, supersede, resume, stall, follow-up, question]
+  # Every routine class, always (owner ruling 2026-12-22). Never add a core-direction class
+  # (outcome, scope, non-goals, protect, invariants, budget-ceiling, autonomy-level, outward, supply-block, human-criterion).
+  decide: [flag, block, dispute, stuck, amend, supersede, resume, complete, retire]
 verification: {mode: host+verifier, max_rejections: 3}

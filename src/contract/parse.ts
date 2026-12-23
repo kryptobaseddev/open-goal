@@ -8,9 +8,9 @@ import {
   AMEND_CLASSES,
   AUTONOMY_LEVEL_POLICY,
   AUTONOMY_LEVELS,
-  CORE_DIRECTION_CLASSES,
+  CORE_DIRECTION,
   DELEGABLE_ACTS,
-  ROUTINE_DECISION_CLASSES,
+  ROUTINE_DECISIONS,
   CHECK_KINDS,
   CLEO_GATES,
   type AmendClass,
@@ -388,12 +388,12 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
   // the ceiling; a core-direction class is refused with the reason, never dropped.
   const decide: DecisionClass[] = []
   if (autonomyRaw.decide !== undefined) {
-    if (!Array.isArray(autonomyRaw.decide)) err("autonomy.decide", `decide must be a list of ${ROUTINE_DECISION_CLASSES.join(", ")}`)
+    if (!Array.isArray(autonomyRaw.decide)) err("autonomy.decide", `decide must be a list of ${ROUTINE_DECISIONS.join(", ")}`)
     else for (const value of autonomyRaw.decide) {
       const v = str(value)
-      if ((ROUTINE_DECISION_CLASSES as readonly string[]).includes(v)) { if (!decide.includes(v as DecisionClass)) decide.push(v as DecisionClass) }
-      else if (Object.hasOwn(CORE_DIRECTION_CLASSES, v)) err("autonomy.decide", `"${v}" is a core-direction class: a change to ${CORE_DIRECTION_CLASSES[v]} is the owner's to decide, never the run's; routine classes: ${ROUTINE_DECISION_CLASSES.join(", ")}`)
-      else err("autonomy.decide", `unknown decision class "${String(value)}"; routine classes: ${ROUTINE_DECISION_CLASSES.join(", ")}`)
+      if ((ROUTINE_DECISIONS as readonly string[]).includes(v)) { if (!decide.includes(v as DecisionClass)) decide.push(v as DecisionClass) }
+      else if (Object.hasOwn(CORE_DIRECTION, v)) err("autonomy.decide", `"${v}" is a core-direction class (${CORE_DIRECTION[v]}): only the owner decides it, never the run; routine classes: ${ROUTINE_DECISIONS.join(", ")}`)
+      else err("autonomy.decide", `unknown decision class "${String(value)}"; routine classes: ${ROUTINE_DECISIONS.join(", ")}`)
     }
   }
   const ceiling = level ? AUTONOMY_LEVEL_POLICY[level] : undefined

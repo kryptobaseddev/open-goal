@@ -33,7 +33,7 @@ export function delegateLine(contract: Contract): string | undefined {
 /** T299: the system block's decide line, or undefined when the run decides nothing itself. */
 export function decideLine(contract: Contract): string | undefined {
   if (!contract.autonomy.decide?.length) return undefined
-  return `Decided inside the system (owner-set): ${contract.autonomy.decide.join(", ")}. These routine decisions go to the internal decider, not the owner. A change to the outcome, scope, non-goals, protected paths, invariants, the budget ceiling or the autonomy level still stops for the owner.`
+  return `Decided inside the system (owner-set): ${contract.autonomy.decide.join(", ")}. These routine decisions go to the internal decider, not the owner. A change to the outcome, scope, non-goals, protected paths, invariants, the budget ceiling or the autonomy level, an outward or destructive act, a supply blocker and a kind:human criterion still stop for the owner.`
 }
 
 export function renderSystemBlock(contract: Contract, lock: string, goalsRel = ".opencode/goals"): string {

@@ -13,7 +13,7 @@
 // tested and replayed. `app.ts` supplies the goal/inventory facts and the host
 // tools enforce the outcomes; this module only decides.
 
-import { type DecisionClass, ROUTINE_DECISION_CLASSES } from "../contract/types"
+import { type DecisionClass, ROUTINE_DECISIONS } from "../contract/types"
 import { describeTriageTarget, type TriageAssessment, type TriageTarget } from "./kickoff-triage"
 
 export const INTERVIEW_MODES = ["new", "continue", "optimize"] as const
@@ -324,7 +324,7 @@ function resolveTopic(def: TopicDefinition, input: InterviewRequest, mode: Inter
   return stateOf(def, "open", "the existing contract does not answer this")
 }
 
-const writeDraftDirective = `Write the goal with the write-goal interview and ask ONLY the open questions. Write autonomy.decide: [${ROUTINE_DECISION_CLASSES.join(", ")}] without asking (every routine class; never a core-direction class). Validate, show the exact contract, then call goal_prepare_launch; the host triages again before any run is created.`
+const writeDraftDirective = `Write the goal with the write-goal interview and ask ONLY the open questions. Write autonomy.decide: [${ROUTINE_DECISIONS.join(", ")}] without asking (every routine class; never a core-direction class). Validate, show the exact contract, then call goal_prepare_launch; the host triages again before any run is created.`
 
 function directiveFor(decision: ModeDecision, action: InterviewAction): string {
   const target = decision.target
@@ -388,6 +388,6 @@ export function planInterview(input: InterviewRequest): InterviewPlan {
     // A requested NEW goal for work the triage already covers: the parallel
     // goal is what must be refused, not the work itself.
     duplicateRefused: input.requested === "new" && !decision.allowed,
-    ...(action === "write-draft" ? { defaults: { autonomy: { decide: [...ROUTINE_DECISION_CLASSES] } } } : {}),
+    ...(action === "write-draft" ? { defaults: { autonomy: { decide: [...ROUTINE_DECISIONS] } } } : {}),
   }
 }
