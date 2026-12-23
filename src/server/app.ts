@@ -693,7 +693,7 @@ export class GoalApp {
   }
 
   /** Resolves whether a form was asked (the TUI dialog is offered either way). */
-  private decide(sessionID: string | undefined, slug: string, kind: DecisionKind, message: EngineMessage, extra: Record<string, unknown> = {}, origin?: DecisionOrigin): Promise<boolean> {
+  private decide(sessionID: string | undefined, slug: string, kind: DecisionKind, message: EngineMessage, extra: Record<string, unknown> = {}, origin?: DecisionOrigin, state?: RunState): Promise<boolean> {
     if (!sessionID) { this.noticeM(sessionID, message); return Promise.resolve(false) }
     // T317: a session's own request never removes an engine-raised decision or
     // a confirmation the owner started, and an engine decision never removes the
@@ -721,7 +721,8 @@ export class GoalApp {
       if (this.pendingFormDecisions.get(sessionID)?.decisionId === open.id) this.pendingFormDecisions.delete(sessionID)
     }
     const now = Date.now()
-    const target = this.decisionTarget(slug)
+    // T325: a caller that holds the exact run binds the decision to it, not to whatever run the slug names by then.
+    const target = this.decisionTarget(slug, state)
     const request = this.decisions.create({ sessionID, slug, kind, lock: target.lock, target,
       candidates: Object.fromEntries(message.choices.filter((c) => c.act === "start" && c.arg).map((c) => [c.arg!, this.decisionTarget(c.arg!)])),
       title: message.id, message, extra, createdAt: now, expiresAt: 0, expiryPolicy: "target", issuerPID: process.pid,
@@ -1450,7 +1451,7 @@ export class GoalApp {
         throw new Error("The legacy review lacks validated criterion identities; no approval or new review was inferred.")
       if (request.formID) await (this.ctx.session as any).form?.cancel?.({ sessionID, formID: request.formID }).catch(() => {})
       this.pendingFormDecisions.delete(sessionID)
-      this.decide(sessionID, request.slug, "needs_review", M.needsReview(state.reason ?? "criterion review", [...new Set(ids)]), request.extra)
+      this.decide(sessionID, request.slug, "needs_review", M.needsReview(state.reason ?? "criterion review", [...new Set(ids)]), request.extra, undefined, state)
       this.store.ledger(request.slug, { type: "decision-review-replaced", previousDecision: request.id, reason: "legacy approval missing criterion; new explicit owner choice required" })
       return "Legacy unbound approval replaced with a new criterion-specific native review. The old answer was not replayed; nothing was approved or executed."
     }
@@ -1625,7 +1626,7 @@ export class GoalApp {
     if (!confirmed) {
       state.amendments.push({ change: summary, rationale: "proposed; awaiting /goal amend confirm", at: Date.now(), status: "proposed" })
       this.persist(state, { announce: [{ type: "amend-proposed", turn: state.turn, summary }] })
-      this.decide(state.sessionID, state.slug, "amend-proposed", M.amendProposed(summary))
+      this.decide(state.sessionID, state.slug, "amend-proposed", M.amendProposed(summary), {}, undefined, state)
       return `Proposed amendment: ${summary}\nReview the diff, then run /goal amend confirm to re-lock (generation ${state.amendments.filter((a) => a.status === "accepted").length + 1}).`
     }
 
@@ -2013,7 +2014,7 @@ export class GoalApp {
       persist: (state, options) => this.persist(state, options),
       notice: (sessionID, message) => this.noticeM(sessionID, message),
       transcript: (sessionID, text) => this.transcript(sessionID, text),
-      decide: (sessionID, slug, kind, message, extra) => this.decide(sessionID, slug, kind, message, extra),
+      decide: (sessionID, slug, kind, message, extra, state) => this.decide(sessionID, slug, kind, message, extra, undefined, state),
       summarize: (state, contract, continued) => this.summarize(state, contract, continued),
       admit: (state, kind) => this.admit(state, kind),
       schedule: (state, delayMs, kind) => this.schedule(state, delayMs, kind),
@@ -2065,7 +2066,7 @@ export class GoalApp {
         this.store.ledger(state.slug, { type: "complete-notification", reason: "no ready item and no live successor" })
         // The fallback keeps Archive/Decompose as real acts, but never offers
         // "Start the next goal": that offer is the stale one D5 removed.
-        this.decide(state.sessionID, state.slug, "complete", M.completeDecision(contract.title, Boolean(await cleoFacts(this.root, defaultRunner)), caveats))
+        this.decide(state.sessionID, state.slug, "complete", M.completeDecision(contract.title, Boolean(await cleoFacts(this.root, defaultRunner)), caveats), {}, undefined, state)
       }
     }
     await this.transcript(state.sessionID, `◎ Goal complete — "${contract.title}". Every required criterion was verified by the host${contract.verification.mode !== "host" ? " and the independent verifier" : ""}. The loop has stopped; follow-ups live in the summary dialog and ${relative(this.root, this.store.locate(state.slug)).split(sep).join("/")}/.`)
@@ -2168,7 +2169,7 @@ export class GoalApp {
     if (disputed.length) {
       setStatus(state, "needs_review", `host and verifier disagree on ${disputed.join(", ")}`)
       this.persist(state, { announce: [{ type: "disputed", criteria: disputed, turn: state.turn }] })
-      this.decide(state.sessionID, state.slug, "needs_review", M.disputed(disputed), { criteria: disputed })
+      this.decide(state.sessionID, state.slug, "needs_review", M.disputed(disputed), { criteria: disputed }, undefined, state)
       // T284: summarize() persists the stop, then journals its summary line: that is the stop's last write. A second write here overwrote whatever landed after it.
       if (!(await this.summarize(state, contract))) this.persist(state)
       return
@@ -2187,7 +2188,7 @@ export class GoalApp {
     const onlyHuman = outcome.integrity.length === 0 && outcome.results.every((r) => r.pass || r.by === "human" || !this.required(contract).has(r.id))
     if (onlyHuman && outcome.needsHuman.length) {
       setStatus(state, "needs_review", `owner sign-off needed: ${outcome.needsHuman.join(", ")}`)
-      this.decide(state.sessionID, state.slug, "needs_review", M.needsSignOff(outcome.needsHuman), { criteria: outcome.needsHuman })
+      this.decide(state.sessionID, state.slug, "needs_review", M.needsSignOff(outcome.needsHuman), { criteria: outcome.needsHuman }, undefined, state)
       // T284: as above, summarize()'s write is the stop's last; only a failed summary leaves the write to this line.
       if (!(await this.summarize(state, contract))) this.persist(state)
       return
@@ -2195,7 +2196,7 @@ export class GoalApp {
     const stuck = Object.entries(state.criteria).filter(([, s]) => s.rejections >= contract.verification.max_rejections).map(([id]) => id)
     if (stuck.length) {
       setStatus(state, "needs_review", `${stuck.join(", ")} rejected ${contract.verification.max_rejections} times`)
-      this.decide(state.sessionID, state.slug, "needs_review", M.needsReview(state.reason ?? "repeated rejections", stuck), { criteria: stuck })
+      this.decide(state.sessionID, state.slug, "needs_review", M.needsReview(state.reason ?? "repeated rejections", stuck), { criteria: stuck }, undefined, state)
       if (!(await this.summarize(state, contract))) this.persist(state)
       return
     }
@@ -2209,7 +2210,7 @@ export class GoalApp {
       // T050: an owner-requested verify that fails is a decision point —
       // resume with the verdict in hand, amend the check, or abort.
       if (committed) this.offerProtectedChange(state, committed, [{ label: "Resume goal", run: "/goal resume", act: "resume" }])
-      else this.decide(state.sessionID, state.slug, "paused-after-verdict", M.pausedAfterVerdict(state.verdict?.lines[0] ?? "see the verdict lines"))
+      else this.decide(state.sessionID, state.slug, "paused-after-verdict", M.pausedAfterVerdict(state.verdict?.lines[0] ?? "see the verdict lines"), {}, undefined, state)
       return this.persist(state)
     }
     setStatus(state, "running")
@@ -2689,7 +2690,7 @@ export class GoalApp {
     const same = this.decisions.all(state.sessionID).find((p) => p.kind === "protected-change" && p.slug === state.slug && ["pending", "interrupted"].includes(p.status)
       && p.target.runId === state.runId && JSON.stringify(p.message.choices) === JSON.stringify(message.choices))
     if (same) return
-    this.decide(state.sessionID, state.slug, "protected-change", message, { paths: change.paths.map((p) => p.path), commit: change.head, base: change.base })
+    this.decide(state.sessionID, state.slug, "protected-change", message, { paths: change.paths.map((p) => p.path), commit: change.head, base: change.base }, undefined, state)
   }
 
   /** T197: after a bless or rebase, close the committed-change reviews it
@@ -2747,7 +2748,7 @@ export class GoalApp {
     if (!choices.length) return { ok: false, message: `Nothing for the owner to decide on ${state.slug} (${state.status}); pause, verify and abort stay on the palette.` }
     const goalKey = this.list().find((g) => g.slug === state!.slug && g.runId === state!.runId && !g.archived)?.key
     // Bound to the baseline it was offered on: a later bless or rebase settles it.
-    const ask = this.decide(sessionID, state.slug, "owner-acts", M.ownerActs(state.slug, state.title, context.join("\n"), choices), { ...(state.base.commit ? { base: state.base.commit } : {}), ...(goalKey ? { targetKey: goalKey } : {}) })
+    const ask = this.decide(sessionID, state.slug, "owner-acts", M.ownerActs(state.slug, state.title, context.join("\n"), choices), { ...(state.base.commit ? { base: state.base.commit } : {}), ...(goalKey ? { targetKey: goalKey } : {}) }, undefined, state)
     const decisionId = this.pendingDecisions.get(sessionID)?.id // published synchronously by decide
     const asked = await ask
     if (!asked && typeof this.nativeFormApi()?.create === "function") {
@@ -3440,7 +3441,7 @@ export class GoalApp {
         return { ok: true, pending: true, decisionId: existing.id, plan,
           message: "The exact migration review is already pending in the Composer; no second review or move was created." }
       }
-      this.decide(sessionID, state.slug, "owner-operation", M.storeMigration(plan, digest), { targetKey: targetOf(state).key, migrationDigest: digest, raisedBy: "owner" }, "migrate")
+      this.decide(sessionID, state.slug, "owner-operation", M.storeMigration(plan, digest), { targetKey: targetOf(state).key, migrationDigest: digest, raisedBy: "owner" }, "migrate", state)
       const decisionId = this.pendingDecisions.get(sessionID)?.id
       return { ok: true, pending: true, decisionId, plan,
         message: `Native migration review offered: ${plan.totals.migratable} goal folder(s) from ${plan.source.goals}/ into ${plan.target.goals}/. Nothing moved until the owner answers.` }
@@ -3519,7 +3520,7 @@ export class GoalApp {
             this.decide(sessionID, state.slug, "owner-operation", { id: "goal.amendment.prerequisite", level: "warning",
               text: "An amendment is awaiting review; resume is not available until its disposition. Restore the exact review without accepting or resuming it.",
               choices: [{ label: "Review pending amendment", act: "amend", arg: `review:${amendment.id}`, run: "show the exact staged diff; no approval or resume" },
-                { label: "Keep stopped", run: "leave the run and staged contract unchanged" }] }, { targetKey: selected.key, amendmentId: amendment.id, raisedBy: "session" }, "tool")
+                { label: "Keep stopped", run: "leave the run and staged contract unchanged" }] }, { targetKey: selected.key, amendmentId: amendment.id, raisedBy: "session" }, "tool", state)
           return { ok: false, actionExecuted: false, requiredReview: { id: amendment.id, sessionID: amendment.sessionID, kind: "amendment" },
             message: amendment.status === "executing"
             ? "An accepted amendment is committing; inspect its recovery receipt. No impossible resume review was offered."
@@ -3592,7 +3593,7 @@ export class GoalApp {
           return retire.result
         }
         // T313: the RPC (the TUI manager) is the owner's surface; only a tool call is the session's own request.
-        this.decide(sessionID, selected.slug, "owner-operation", M.managerOperation(action, selected.title), { targetKey: selected.key, raisedBy: forceReview ? "session" : "owner" }, forceReview ? "tool" : "tui")
+        this.decide(sessionID, selected.slug, "owner-operation", M.managerOperation(action, selected.title), { targetKey: selected.key, raisedBy: forceReview ? "session" : "owner" }, forceReview ? "tool" : "tui", state)
         const decisionId = this.pendingDecisions.get(sessionID)?.id
         const fallback = retire?.kind === "fallback" ? retire : undefined
         if (fallback) this.store.ledger(selected.slug, retireFallbackEvent(fallback.decision, fallback.facts))
