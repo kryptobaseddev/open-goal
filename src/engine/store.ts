@@ -288,7 +288,7 @@ export class Store {
   /** Redo an accepted generation from a durable host write-ahead receipt.
    * Recovery runs before hooks admit work: consumers cannot see half of a
    * generation. Neither a new run nor an unexpected third lock is overwritten. */
-  commitAmendment(request: AmendmentRequest, beforeAdopt?: () => void): RunState {
+  commitAmendment(request: AmendmentRequest, hooks: { beforeAdopt?: () => void; adoptFailed?: (error: unknown) => void } = {}): RunState {
     if (!request.commit || request.status !== "executing") throw new Error("Amendment has no host-recorded acceptance")
     const read = this.readContract(request.slug), state = this.readRun(request.slug)
     const next = parseContract(request.nextText, { slug: request.slug })
@@ -299,20 +299,29 @@ export class Store {
     if (state.lock !== request.lock && state.lock !== request.nextLock) throw new Error("Amendment run lock conflicts with a different generation")
     if (!read || !holds(read.text, request.lock) && !holds(read.text, request.nextLock)) throw new Error("Amendment disk contract changed outside the reviewed generation")
     if (request.commit.state.lock !== request.nextLock || request.commit.state.runId !== state.runId) throw new Error("Invalid host write-ahead state")
-    // T309: what the new generation supersedes is persisted before any reader
-    // can see it adopted (goal.yaml, run.json), never after.
-    beforeAdopt?.()
     const result = state.lock === request.nextLock ? state : request.commit.state
     // T172: the commit re-read the run above and bound this exact runId/lock.
     // Carry that just-read generation so a legitimate amendment commit is
     // forward progress even when its write-ahead snapshot predates it.
     result.revision = Math.max(result.revision ?? 0, state.revision ?? 0)
-    this.writeContractSnapshot(request.slug, request.runId, request.lock, holds(read.text, request.lock) ? read.text : this.lockedText(request.slug, request.runId, request.lock))
-    this.writeContractSnapshot(request.slug, request.runId, request.nextLock, request.nextText)
-    if (!holds(read.text, request.nextLock)) this.writeAtomic(this.contractPath(request.slug), request.nextText)
-    if (state.lock !== request.nextLock) {
-      const write = this.writeRun(result)
-      if (!write.written) throw new Error(`The run row on disk is a newer generation (${write.disk.revision}) than this accepted amendment (${write.mine.revision}); the accepted generation was not written over it`)
+    // Everything fallible that writes nothing is prepared before beforeAdopt.
+    const lockedText = holds(read.text, request.lock) ? read.text : this.lockedText(request.slug, request.runId, request.lock)
+    const writesContract = !holds(read.text, request.nextLock)
+    // T309: what the new generation supersedes is persisted before any reader
+    // can see it adopted (goal.yaml, run.json), never after; a write that then
+    // fails or is refused before the run adopts the lock hands it back.
+    hooks.beforeAdopt?.()
+    try {
+      this.writeContractSnapshot(request.slug, request.runId, request.lock, lockedText)
+      this.writeContractSnapshot(request.slug, request.runId, request.nextLock, request.nextText)
+      if (writesContract) this.writeAtomic(this.contractPath(request.slug), request.nextText)
+      if (state.lock !== request.nextLock) {
+        const write = this.writeRun(result)
+        if (!write.written) throw new Error(`The run row on disk is a newer generation (${write.disk.revision}) than this accepted amendment (${write.mine.revision}); the accepted generation was not written over it`)
+      }
+    } catch (error) {
+      hooks.adoptFailed?.(error)
+      throw error
     }
     const generation = result.amendments.filter((a) => a.status === "accepted").length
     this.evidence(request.slug, request.runId, `amendment-${generation}-${request.id}`, {

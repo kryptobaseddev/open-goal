@@ -226,6 +226,46 @@ describe("resolveRecovery", () => {
     expect(f.reviews.get(other.id)).toMatchObject({ status: "cancelled", result: `Generation accepted by ${request.id}; this unanswered proposal was superseded, not replayed.` })
   })
 
+  test("T309: an Adopt that fails before writing (locked snapshot missing) leaves the superseded proposal pending", async () => {
+    const f = fixture()
+    const state = f.goal()
+    const { request } = f.divergence(state)
+    const other = f.reviews.create({ ...request, sessionID: "ses_c", recovery: undefined, question: "Amend?" } as Omit<AmendmentRequest, "id" | "status">, { keepOthers: true })
+    // The live host holds the locked contract in its cache; only the snapshot file is gone.
+    f.loaded.set("demo", { contract: f.parsed.contract!, lock: f.parsed.lock, text: YAML })
+    rmSync(join(f.store.dir("demo"), "evidence", "run_1"), { recursive: true, force: true })
+    await f.flow.resolveRecovery(request, { action: "Adopt disk version" })
+    expect(f.store.readRun("demo")?.lock).toBe(f.parsed.lock)
+    expect(f.ledger().map((e) => e.type)).toEqual(["amendment-commit-interrupted"])
+    expect(f.reviews.get(other.id)?.status).toBe("pending")
+    expect(() => f.flow.recoverAmendmentCommits()).toThrow()
+    expect(f.reviews.get(other.id)?.status).toBe("pending")
+  })
+
+  test("T309: an Adopt whose run.json write is refused by a newer revision restores the superseded proposal", async () => {
+    const f = fixture()
+    const state = f.goal()
+    const { request, next } = f.divergence(state)
+    const other = f.reviews.create({ ...request, sessionID: "ses_c", recovery: undefined, question: "Amend?" } as Omit<AmendmentRequest, "id" | "status">, { keepOthers: true })
+    const writeRun = f.store.writeRun.bind(f.store)
+    f.store.writeRun = ((run: RunState, options?: any) => {
+      // A concurrent writer lands a newer generation of the old lock first.
+      if (run.lock === next.lock) { const disk = f.store.readRun("demo")!; writeRun({ ...disk, revision: (disk.revision ?? 0) + 5 }) }
+      return writeRun(run, options)
+    }) as typeof f.store.writeRun
+    await f.flow.resolveRecovery(request, { action: "Adopt disk version" })
+    expect(f.store.readRun("demo")?.lock).toBe(f.parsed.lock)
+    expect(f.reviews.get(other.id)).toMatchObject({ status: "pending" })
+    expect(f.reviews.get(other.id)?.result).toBeUndefined()
+    const restored = f.ledger().find((e) => e.type === "amendment-review-restored") as any
+    expect(restored).toMatchObject({ decisionId: other.id, acceptedDecisionId: request.id, status: "pending" })
+    expect(restored.reason).toContain("newer generation")
+    // goal.yaml is edited before reload: recovery cannot redo the generation.
+    writeFileSync(f.store.contractPath("demo"), YAML.replace("title: demo goal", "title: edited again"))
+    expect(() => f.flow.recoverAmendmentCommits()).toThrow()
+    expect(f.reviews.get(other.id)?.status).toBe("pending")
+  })
+
   test("a changed binding fails the review and applies nothing", async () => {
     const f = fixture()
     const state = f.goal()

@@ -1,7 +1,7 @@
 // The amendment and divergence state machine (v0.7/v0.8, T106, T124, T232):
 // propose, apply by policy, recover, resolve, revert and retire contract
 // generations. Pattern B: one class, because the members call each other
-// (proposeAmendment → applyByPolicy → supersedeReviews →
+// (proposeAmendment → applyByPolicy → cancelSuperseded →
 // invalidateOldDecision; resolveAmendment → resolveRecovery). The host port
 // carries the serial queue, the shared maps (runs, the contract cache, the
 // timers, the pending-decision maps — the SAME objects GoalApp uses), the three
@@ -78,7 +78,12 @@ export class AmendmentFlow {
 
   /** Commit an approved generation into the live run and the contract cache, then persist the run. */
   private commitGeneration(state: RunState, approved: AmendmentRequest, contract: Contract, lock: string, text: string): RunWriteOutcome {
-    Object.assign(state, this.host.store.commitAmendment(approved, () => this.supersedeReviews(approved)))
+    let cancelled: AmendmentRequest[] = []
+    Object.assign(state, this.host.store.commitAmendment(approved, {
+      beforeAdopt: () => { cancelled = this.cancelSuperseded(approved) },
+      adoptFailed: (error) => this.restoreSuperseded(approved, cancelled, error),
+    }))
+    this.releaseSuperseded(approved, cancelled)
     delete state.claim
     delete state.verdict
     if (!contract.priority) delete state.priority
@@ -538,18 +543,39 @@ export class AmendmentFlow {
     const state = this.host.store.readRun(accepted.slug)
     if (!accepted.commit || this.host.amendmentReviews.get(accepted.id)?.status !== "succeeded"
       || state?.runId !== accepted.runId || state.lock !== accepted.nextLock) return
-    this.supersedeReviews(accepted)
+    this.releaseSuperseded(accepted, this.cancelSuperseded(accepted))
   }
 
-  /** Cancel the unanswered proposals an accepted generation supersedes. A
-   * live commit calls it from commitAmendment, before the run adopts the lock. */
-  private supersedeReviews(accepted: AmendmentRequest) {
+  /** Cancel the unanswered proposals an accepted generation supersedes and
+   * return them as they were. A live commit calls it from commitAmendment,
+   * before the run adopts the lock (T309). */
+  private cancelSuperseded(accepted: AmendmentRequest): AmendmentRequest[] {
+    const cancelled: AmendmentRequest[] = []
     for (const other of this.host.amendmentReviews.all()) {
       if (other.id === accepted.id || other.slug !== accepted.slug || other.runId !== accepted.runId || other.lock !== accepted.lock
         || !["pending", "interrupted"].includes(other.status)) continue
+      cancelled.push(structuredClone(other))
       this.host.amendmentReviews.update(other.id, { status: "cancelled", result: `Generation accepted by ${accepted.id}; this unanswered proposal was superseded, not replayed.` })
       this.host.store.ledger(accepted.slug, { type: "amendment-review-superseded", decisionId: other.id, acceptedDecisionId: accepted.id,
         lock: accepted.lock, nextLock: accepted.nextLock, actionExecuted: false })
+    }
+    return cancelled
+  }
+
+  /** The commit failed or was refused before the run adopted the lock: the
+   * proposals cancelled for it get their previous status back (T309). */
+  private restoreSuperseded(accepted: AmendmentRequest, cancelled: AmendmentRequest[], error: unknown) {
+    for (const other of cancelled) {
+      if (this.host.amendmentReviews.get(other.id)?.status !== "cancelled") continue
+      this.host.amendmentReviews.update(other.id, { status: other.status, result: other.result })
+      this.host.store.ledger(accepted.slug, { type: "amendment-review-restored", decisionId: other.id, acceptedDecisionId: accepted.id,
+        status: other.status, reason: `the accepted generation was not adopted: ${String(error)}` })
+    }
+  }
+
+  /** Once the lock is adopted, release the native forms of cancelled proposals. */
+  private releaseSuperseded(accepted: AmendmentRequest, cancelled: AmendmentRequest[]) {
+    for (const other of cancelled) {
       const forms = this.host.factsOf(other.sessionID).forms
       // Plugin contexts can lack Core's form.cancel capability. Release
       // only a sole nonce-bound obsolete review, never an unrelated form.
