@@ -1,3 +1,0 @@
-# Alpha
-
-Unicode: éè ✓

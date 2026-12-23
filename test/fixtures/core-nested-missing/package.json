@@ -1,9 +1,0 @@
-{
-  "name": "@cleocode/core",
-  "version": "0.0.0-fixture",
-  "private": true,
-  "type": "module",
-  "exports": {
-    "./goal": "./goal/api.js"
-  }
-}
