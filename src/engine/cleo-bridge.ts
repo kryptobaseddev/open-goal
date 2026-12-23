@@ -372,13 +372,26 @@ export async function deriveChangeSet(task: string, git: Git, explicitCommit?: s
   // CLEO binds a report to the TREE it ran on, so the change it judges is the
   // commit PLUS whatever the working tree changed. The report must therefore
   // also run the test files the working tree adds or edits, or CLEO refuses it.
-  const working = local(
-    (await git(["status", "--porcelain"]))
-      .split("\n")
-      .map((line) => line.slice(3).trim())
-      .filter((f) => f && isTest(f)),
-  )
+  const working = local(statusPaths(await git(["status", "--porcelain=v1", "-z"])).filter(isTest))
   return { commit, files, testFiles: [...new Set([...files.filter(isTest), ...working])] }
+}
+
+/**
+ * The paths `git status --porcelain=v1 -z` reports, each as its current name.
+ * Every entry is `XY path\0`; a rename or copy is `XY new\0old\0`, so its old
+ * name is skipped. -z neither quotes a path nor joins a rename with " -> ", so
+ * spaces and arrows in a name survive. Pure.
+ */
+export function statusPaths(z: string): string[] {
+  const parts = z.split("\0")
+  const paths: string[] = []
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i]!
+    if (entry.length < 4) continue
+    paths.push(entry.slice(3))
+    if (/[RC]/.test(entry.slice(0, 2))) i++
+  }
+  return paths
 }
 
 /** The CLEO task ids a set of commit subjects appears to reference (`type(T###): …`). */

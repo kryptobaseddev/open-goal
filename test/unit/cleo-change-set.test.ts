@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { deriveChangeSet } from "../../src/engine/cleo-bridge"
 
-// git show --name-only and git status --porcelain print git-root-relative
+// git show --name-only and git status --porcelain=v1 -z print git-root-relative
 // paths; cleo-sync runs bun test and records files: from the package dir. With
 // the package at packages/goal of a monorepo, the change-set must be
 // package-relative, or bun test resolves packages/goal/packages/goal/...
@@ -12,7 +12,7 @@ test("deriveChangeSet returns package-relative paths when the package sits below
     "log --all --format=%H --grep T209": "deadbeef",
     "rev-parse --show-prefix": "packages/goal/\n",
     "show --name-only --format= deadbeef": "packages/goal/src/a.ts\npackages/goal/test/unit/a.test.ts\npackages/other/b.test.ts\nREADME.md",
-    "status --porcelain": " M packages/goal/test/unit/w.test.ts\n?? packages/other/x.test.ts\n M packages/goal/src/a.ts",
+    "status --porcelain=v1 -z": " M packages/goal/test/unit/w.test.ts\0?? packages/other/x.test.ts\0 M packages/goal/src/a.ts\0",
   })
   expect(await deriveChangeSet("T209", git)).toEqual({
     commit: "deadbeef",
@@ -24,7 +24,7 @@ test("deriveChangeSet returns package-relative paths when the package sits below
 test("deriveChangeSet keeps paths unchanged at the git root", async () => {
   const git = gitOf({
     "show --name-only --format= facefeed": "src/a.ts\ntest/unit/a.test.ts",
-    "status --porcelain": "?? test/unit/w.test.ts",
+    "status --porcelain=v1 -z": "?? test/unit/w.test.ts\0",
   })
   expect(await deriveChangeSet("T1", git, "facefeed")).toEqual({
     commit: "facefeed",
