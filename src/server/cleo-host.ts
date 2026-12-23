@@ -127,11 +127,12 @@ export async function scopedCleoReport(root: string, changedTestFiles: string[],
     let text: string | undefined
     try { text = readFileSync(xml, "utf8") } catch { text = undefined }
     const one = judgeJunit(root, files, text, run)
-    // A batch of files with no test cases: bun exits 0, says "Ran 0 tests" and may
-    // write no XML. In one run beside other files it would add nothing, so it is
-    // marked empty. Any other missing XML (a test that calls process.exit(0)
-    // stops bun before it writes one) stays red, as in #150.
-    const empty = run.exit === 0 && !run.timedOut && one.report.numTotalTests === 0 && /(^|\n)\s*Ran 0 tests across \d+ files?\b/.test(`${run.stdout}\n${run.stderr}`)
+    // A batch of files with no test cases: bun exits 0 and may write no XML. In
+    // one run beside other files it would add nothing, so it is marked empty, but
+    // only when a static read of every file in it finds no test declaration: bun's
+    // output can be forged by a test file, and any other missing XML (a test that
+    // calls process.exit(0) stops bun before it writes one) stays red, as in #150.
+    const empty = run.exit === 0 && !run.timedOut && one.report.numTotalTests === 0 && files.every((f) => declaresNoTests(root, f))
     judged.push({ ...one, ...(empty ? { empty } : {}) })
   }
   const { report, reason } = mergeJudged(judged)
@@ -153,6 +154,16 @@ export function testBatches(args: string[], maxChars: number): number[][] {
     size += arg.length + 1
   }
   return batches
+}
+
+/** True only when `file` reads and holds no bun:test import and no test(, it( or describe( call (test.each and the like included); unreadable is false, erring toward red. */
+function declaresNoTests(root: string, file: string): boolean {
+  try {
+    const text = readFileSync(resolve(root, file), "utf8")
+    return !text.includes("bun:test") && !/\b(?:test|it|describe)\s*(?:\.\s*\w+\s*)*\(/.test(text)
+  } catch {
+    return false
+  }
 }
 
 type Judged = { report: VitestReport; reason?: string; empty?: boolean }

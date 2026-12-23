@@ -844,6 +844,21 @@ describe("review of #154, round 3 (T333)", () => {
     }
   })
 
+  test("scopedCleoReport: a file that prints bun's \"Ran 0 tests\" line and exits 0 does not hide a failing test in its batch", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ocgoal-spoof-batch-"))
+    try {
+      writeFileSync(join(root, "fail.test.ts"), FAILING)
+      writeFileSync(join(root, "spoof.test.ts"), `console.log("Ran 0 tests across 1 file.")\nprocess.exit(0)\n`)
+      writeFileSync(join(root, "ok.test.ts"), `import { test } from "bun:test"\ntest("ok", () => {})\n`)
+      // 40 characters: './spoof.test.ts' and './fail.test.ts' share a batch, ok.test.ts gets its own.
+      const report = await scopedCleoReport(root, ["spoof.test.ts", "fail.test.ts", "ok.test.ts"], 40)
+      expect(report?.passed).toBe(false)
+      expect(report?.reason).toStartWith("batch 1 of 2:")
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test("namesTask: subject-shaped body lines and Closes/Refs/Fixes trailers, never prose", () => {
     for (const line of ["* fix(T900): one", "- test(T900): two", "feat(T899,T900)!: both", "T900: fix it", "Closes T900", "Closes: T900 AC1,AC2", "Refs T900", "fixes: T899, T900"])
       expect([line, namesTask(line, "T900")]).toEqual([line, true])
