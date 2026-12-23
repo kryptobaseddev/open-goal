@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A stored decision recorded under the engine's or the tick's own CLEO identity is refused (T335, #159).** The engine and the tick now refuse a stored decision whose recorder agent or session is the `CLEO_AGENT_ID` or `CLEO_SESSION_ID` of their own environment, naming the variable; the owner's own answer is never affected, and `ocg approve|reject` is not subject to the rule, since it runs in the caller's shell. Every shell a process spawned inherited its environment, so a cleo call from a worker's shell recorded under the server's or the tick's identity and passed every other check. An OpenCode server or a tick started from a shell that carries a listed `CLEO_AGENT_ID` therefore refuses every record under it: start them without one.
+
 ## 0.14.3 — 2026-12-23
 
 A contract can now cite the owner's standing launch directive and launch with no launch card: the engine re-proves the owner's answer through `cleo ask show`, and its internal decider confirms the contract adds no scope the owner did not ask for, at no lower than the engine's default threshold (T297, T336). A `kind: human` criterion is now routine unless it says `owner: true`: `ocg pending` lists the unsettled ones, and `ocg approve` and `ocg reject` settle one only through a decision the cleo CLI proves; out of the box only the owner's own answer does. Owner confirmations bind to the right run: an owner card on a goal restarted from another session binds to the new run, so the decider no longer ends that run past it, a card still pending on an ended run no longer blocks a decided retire, and `rpc.review` shows a confirmation the owner started after the run's status moves. The CLEO evidence bridge takes a task's change set from the task's own non-merge commits rather than the newest commit naming it, runs a huge test selection in batches, and no longer lets a failing or unreadable bun run, a staged rename of a test or a test in a new untracked directory pass. `readStatus` without a `cleo:` block is about twice as fast (the all-goals read is about 195x the spawned `ocg status --json`), the in-process tick with a live goal is about a third faster, and src goes from 23,455 to 21,418 lines.
