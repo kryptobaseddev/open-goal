@@ -2,7 +2,7 @@
 // and the plugin's run.json, ledger.jsonl and evidence/. Where <goals> lives is
 // a project setting resolved once in store-root.ts; today, with nothing
 // configured, it is still `.opencode/goals`, so existing projects are untouched.
-import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
+import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { dirname, join } from "node:path"
 import type { ParseOptions, ParseResult } from "../contract/parse"
 import { checkLockSettled, contractProvider, parseContract } from "../contract/provider"
@@ -11,7 +11,28 @@ import { type Lineage, withLineage } from "./lineage-store"
 import type { AmendmentRequest } from "./amendments"
 import { resolveStoreRoots, type StoreRoots } from "./store-root"
 import { writeAtomic } from "../util/atomic"
+import { type ProbeSlot, type ProbeWait, parseProbe, type SavedProbe, serializeProbe } from "../util/git"
 import { ADR_DECISIONS_PATH } from "../contract/adr-guard"
+
+/** T342: the tick's stat probe, the one that last missed, and how long its rebuild waits, beside run.json. */
+const PROBE_FILES = ["probe.json", "probe.stale.json", "probe.wait.json"] as const
+
+function readWaitFile(path: string): ProbeWait | undefined {
+  try {
+    const wait = JSON.parse(readFileSync(path, "utf8")) as ProbeWait
+    return Number.isInteger(wait?.until) && Number.isInteger(wait?.backoff) ? wait : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function readProbeFile(path: string): SavedProbe | undefined {
+  try {
+    return parseProbe(readFileSync(path, "utf8"))
+  } catch {
+    return undefined
+  }
+}
 
 export type LedgerEvent = { t: number; type: string; [key: string]: unknown }
 
@@ -160,7 +181,46 @@ export class Store {
     const legacySource = from === join(this.roots.legacy.goals, slug) && this.roots.legacy.goals !== this.goalsDir
     const to = legacySource ? join(this.roots.legacy.archive, slug) : join(this.archiveDir, slug)
     mkdirSync(dirname(to), { recursive: true })
+    // The stat probe is a cache of this checkout's run, never history: it does not travel into the archive.
+    for (const name of PROBE_FILES) rmSync(join(from, name), { force: true })
     renameSync(from, to)
+  }
+
+  /** T342: the tick's stat probe, in sidecars beside run.json, so nothing that reads the run parses it: probe.json, or else the probe that
+   *  missed (probe.stale.json, whose hints the next measurements reuse) and how long its rebuild waits (probe.wait.json). Unreadable or
+   *  malformed is none. */
+  readProbe(slug: string): Pick<ProbeSlot, "probe" | "stale" | "wait"> {
+    const dir = this.locate(slug)
+    const probe = readProbeFile(join(dir, PROBE_FILES[0]))
+    if (probe) return { probe }
+    const wait = readWaitFile(join(dir, PROBE_FILES[2]))
+    return { wait, stale: readProbeFile(join(dir, PROBE_FILES[1])) }
+  }
+
+  /** Keep what a measurement left in `slot`: its probe over probe.json; or else the probe `had` that missed moved to probe.stale.json,
+   *  with its wait. Each file is written to a temporary file renamed over it, not fsynced: a probe lost to a crash only means git runs. Never throws. */
+  keepProbe(slug: string, had: SavedProbe | undefined, slot: ProbeSlot): void {
+    try {
+      const dir = this.locate(slug)
+      const [current, stale, wait] = PROBE_FILES.map((name) => join(dir, name)) as [string, string, string]
+      const put = (path: string, text: string) => {
+        const tmp = `${path}.${process.pid}.tmp`
+        writeFileSync(tmp, text, { mode: 0o600 })
+        renameSync(tmp, path)
+      }
+      if (slot.probe) {
+        put(current, serializeProbe(slot.probe))
+        rmSync(stale, { force: true })
+        rmSync(wait, { force: true })
+        return
+      }
+      if (had && slot.stale === had) {
+        renameSync(current, stale)
+        if (slot.wait) put(wait, JSON.stringify(slot.wait))
+      }
+    } catch {
+      // A probe that cannot be kept only means the next tick runs git.
+    }
   }
 
   readContract(slug: string, options: { archived?: boolean } = {}): (ParseResult & { text: string }) | undefined {

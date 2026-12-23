@@ -13,7 +13,7 @@ import { GitOutputOverflow } from "../util/git"
 
 /** What a Stop-time observer can see, injected so the recorder is testable. */
 export type RecordInputs = {
-  /** The repository fingerprint now (git), or undefined when it cannot be taken; given the run, which may keep its stat probe (T342). */
+  /** The repository fingerprint now (git), or undefined when it cannot be taken; given the run, whose fingerprint a stored stat probe must match (T342). */
   fingerprint: (state: RunState) => string | undefined | Promise<string | undefined>
   /** The raw harness Stop payload, if the harness passed one. */
   payload?: string

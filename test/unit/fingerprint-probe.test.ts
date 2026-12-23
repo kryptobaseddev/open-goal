@@ -216,10 +216,12 @@ test("onTurnEnd never answers from a cached probe: it counts no-progress from gi
   process.env.PATH = env.PATH
   const turnSlot: ProbeSlot = {}
   try {
-    await measuredFingerprint(root, undefined, { probe: turnSlot })
-    await settle()
     const fp = await measuredFingerprint(root, undefined, { probe: turnSlot })
     turnSlot.fingerprint = fp
+    await settle()
+    // A probe the first call could not keep (racy) is rebuilt here.
+    await measuredFingerprint(root, undefined, { probe: turnSlot })
+    await settle()
     writeFileSync(log, "")
     expect(await measuredFingerprint(root, undefined, { probe: turnSlot })).toBe(fp!)
     expect(spawns()).toBe(0)
@@ -396,4 +398,53 @@ test("a submodule is measured by git, with diff.autoRefreshIndex pinned, and nev
   expect(spawns()).toBeGreaterThan(0)
   writeFileSync(join(root, "lib", "l.txt"), "l\n")
   expect(await probed(root)).not.toBe(fp!)
+})
+
+test("a miss measures with git alone and names HEAD from the probe's git directory; a loose ref only, else rev-parse", async () => {
+  const root = await repo()
+  const slot: ProbeSlot = {}
+  await probed(root, slot)
+  await settle()
+  await probed(root, slot)
+  expect(slot.probe).toBeDefined()
+  const steps: [string, () => void, boolean][] = [
+    ["new file", () => writeFileSync(join(root, "sub", `n${n}.txt`), "n\n"), false],
+    ["commit", () => git(root, "commit", "-q", "--allow-empty", "-m", "c"), false],
+    ["branch switch", () => git(root, "checkout", "-q", "-b", `b${n}`), false],
+    ["detached HEAD", () => git(root, "checkout", "-q", "--detach"), false],
+    // A packed ref (no loose one): rev-parse answers.
+    ["packed ref", () => { git(root, "checkout", "-q", "main"); git(root, "pack-refs", "--all") }, true],
+  ]
+  for (const [, change, revParse] of steps) {
+    change()
+    await settle()
+    writeFileSync(log, "")
+    const fp = await probed(root, slot)
+    const spawned = readFileSync(log, "utf8")
+    expect(fp).toBe((await truth(root))!)
+    expect(spawned.includes("rev-parse")).toBe(revParse)
+    // Each miss leaves the probe aside; the next call rebuilds it (no turns: no wait).
+    await settle()
+    await probed(root, slot)
+    expect(slot.probe?.fp).toBe(slot.fingerprint!)
+  }
+})
+
+test("a probe that misses before it is used delays the next rebuild 1, 2, 4, then 8 turns", async () => {
+  const root = await repo()
+  const slot: ProbeSlot = { turn: 1 }
+  await probed(root, slot)
+  await settle()
+  const rebuilds: number[] = []
+  for (let turn = 2; turn <= 30; turn++) {
+    slot.turn = turn
+    writeFileSync(join(root, `f${turn}.txt`), "x\n")
+    await settle()
+    writeFileSync(log, "")
+    expect(await probed(root, slot)).toBe((await truth(root))!)
+    // Every turn adds a file, so a probe left after the call was built by it.
+    if (slot.probe) rebuilds.push(turn)
+  }
+  // Each probe misses on the turn after it was built, never used: the next rebuild waits 1, 2, 4, then 8 turns.
+  expect(rebuilds).toEqual([4, 8, 14, 24])
 })

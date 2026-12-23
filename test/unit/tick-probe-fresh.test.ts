@@ -1,15 +1,15 @@
 import { afterAll, expect, test } from "bun:test"
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
 import { initialRun, type RunState } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
-import { measuredFingerprint } from "../../src/util/git"
+import { measuredFingerprint, parseProbe } from "../../src/util/git"
 
-// T342: the tick keeps its stat probe in run.json, so a fresh tick process (`ocg tick`, `cleo hook stop`) on an unchanged worktree, or
-// one where only tracked files' contents changed, spawns no git; a new file or a branch switch runs git. Each tick here is a new bun
-// process with a logging git stub first on its PATH.
+// T342: the tick keeps its stat probe in probe.json beside run.json (which never carries it), so a fresh tick process (`ocg tick`, `cleo hook stop`) on an unchanged worktree, or
+// one where only tracked files' contents changed, spawns no git; a new file or a branch switch runs git, and a probe that missed is
+// rebuilt by the next tick, not the one that missed. Each tick here is a new bun process with a logging git stub first on its PATH.
 
 const scratch = mkdtempSync(join(tmpdir(), "ocgoal-tick-fresh-"))
 afterAll(() => rmSync(scratch, { recursive: true, force: true }))
@@ -46,7 +46,15 @@ const run: RunState = initialRun(parsed.contract!, { sessionID: "ses_fresh", run
 run.turn = 1
 store.writeRun(run)
 store.ledger(SLUG, { type: "start", runId: run.runId })
-const runJson = () => JSON.parse(readFileSync(join(store.dir(SLUG), "run.json"), "utf8")) as RunState
+const runJson = () => {
+  const text = readFileSync(join(store.dir(SLUG), "run.json"), "utf8")
+  expect(text).not.toContain('"probe"')
+  return JSON.parse(text) as RunState
+}
+const probeFile = (name = "probe.json") => {
+  const path = join(store.dir(SLUG), name)
+  return existsSync(path) ? parseProbe(readFileSync(path, "utf8")) : undefined
+}
 
 const script = join(scratch, "tick.ts")
 writeFileSync(script, `import { runTick } from ${JSON.stringify(join(import.meta.dir, "..", "..", "src", "cli", "tick"))}\nconst out = await runTick(process.argv[2]!, { projectRoot: process.argv[3]! })\nprocess.stdout.write(out.stdout)\n`)
@@ -60,13 +68,13 @@ function freshTick(): { stdout: string; git: string[] } {
   return { stdout: r.stdout.toString(), git: readFileSync(log, "utf8").split("\n").filter(Boolean) }
 }
 
-test("a fresh tick process answers from the probe in run.json: no git when unchanged or only contents changed", async () => {
+test("a fresh tick process answers from the probe in probe.json: no git when unchanged or only contents changed", async () => {
   await settle()
   const first = freshTick()
   expect(first.stdout).toContain('"decision":"block"')
   expect(first.git.length).toBeGreaterThan(0)
   const kept = runJson()
-  expect(kept.probe?.fp).toBe(kept.fingerprint!)
+  expect(probeFile()?.fp).toBe(kept.fingerprint!)
   expect(kept.fingerprint).toBe((await measuredFingerprint(root, base))!)
 
   await settle()
@@ -87,8 +95,12 @@ test("a fresh tick process answers from the probe in run.json: no git when uncha
   writeFileSync(join(root, "src", "b.ts"), "export const b = 1\n")
   await settle()
   const added = freshTick()
+  // The miss measures with git alone: no tracked listing, no probe; the probe that missed is kept aside for the rebuild's hints.
   expect(added.git.length).toBeGreaterThan(0)
+  expect(added.git.some((args) => args.includes("--stage"))).toBe(false)
   expect(runJson().fingerprint).toBe((await measuredFingerprint(root, base))!)
+  expect(probeFile()).toBeUndefined()
+  expect(probeFile("probe.stale.json")?.fp).toBe(afterEdit.fingerprint!)
 
   // The edits ride along: only HEAD moves.
   git(root, "checkout", "-q", "other")
@@ -97,6 +109,14 @@ test("a fresh tick process answers from the probe in run.json: no git when uncha
   const switched = freshTick()
   expect(switched.git.length).toBeGreaterThan(0)
   expect(runJson().fingerprint).toBe((await measuredFingerprint(root, base))!)
+  // The tick after a miss rebuilds the probe.
+  expect(probeFile()?.fp).toBe(runJson().fingerprint!)
+  expect(probeFile("probe.stale.json")).toBeUndefined()
   await settle()
   expect(freshTick().git).toEqual([])
+
+  // The probe is a cache of this checkout's run: it does not travel into the archive.
+  store.archive(SLUG)
+  expect(existsSync(join(store.archivedPath(SLUG), "run.json"))).toBe(true)
+  expect(existsSync(join(store.archivedPath(SLUG), "probe.json"))).toBe(false)
 }, 60000)
