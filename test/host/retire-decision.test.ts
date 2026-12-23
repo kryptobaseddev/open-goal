@@ -549,4 +549,39 @@ describe("a decided retire never goes around the owner (T297 AC5, round 2)", () 
       await host.stop()
     }
   }, 150000)
+
+  test("an abort card the owner started holds after the run's status moves: a stranger's abort on the paused run is refused, the decider is never asked, and the card stays pending (T320)", async () => {
+    const io: Io = {}
+    const host = await retireHost(retireWorker(io, idled), { CLEO_FIXTURE_RETIRE: YES })
+    try {
+      const sessionID = await newSession(host)
+      await host.client.session.command({ sessionID, name: "goal", text: "start demo" } as any)
+      const waiting = await waitStatus(host, ["waiting"], 60000)
+      await quiescent(host)
+      const rpc: any = (host.client as any).rpc(GoalRpc)
+      // the owner clicks Abort while the run is waiting
+      const clicked = await rpc.manage({ sessionID, action: "abort", target: { key: `live:demo:${waiting.runId}`, runId: waiting.runId, lock: waiting.lock, sessionID: waiting.sessionID } })
+      expect(clicked).toMatchObject({ ok: true, pending: true })
+      await quiescent(host)
+      // then the run is paused: its status moves under the owner's card
+      await host.client.session.command({ sessionID, name: "goal", text: "pause" } as any)
+      const paused = await waitStatus(host, ["paused"], 30000)
+      expect(paused).toMatchObject({ runId: waiting.runId, lock: waiting.lock, sessionID: waiting.sessionID })
+      await quiescent(host)
+      // an unrelated session asks for the abort: the owner's card still stands
+      const stranger = await newSession(host)
+      await act(host, stranger, io, "abort", paused, CLAIM)
+      await quiescent(host)
+      await Bun.sleep(1500) // a decided retire would land here
+      const events = await ledger(host, "demo")
+      expect((await run(host)).status).toBe("paused")
+      expect(events.filter((e) => ["retire-decided", "retire-fallback", "aborted", "internal-decision"].includes(e.type))).toEqual([])
+      expect((await cleoCalls(host)).filter((c) => c.startsWith("decide ask"))).toEqual([])
+      const card = JSON.parse(await host.readProject(".opencode/goals/.owner-decisions.json")).requests[clicked.decisionId]
+      expect(card.status).toBe("pending")
+      expect(host.fixture.requests.flatMap((r) => history(r).results).some((t) => t.includes("still pending in another session"))).toBe(true)
+    } finally {
+      await host.stop()
+    }
+  }, 240000)
 })
