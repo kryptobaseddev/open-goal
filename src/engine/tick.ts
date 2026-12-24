@@ -367,6 +367,54 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   }
   // T364: leave the budget stop intact until the owner resumes. Even capability checks can append ledger entries.
   if (live.status === "budget_limited") {
+    // T370: a crash after the budget-stop run write and before the checkpoint, budget_limited or summary ledger
+    // append leaves run.json budget_limited with one or more of those lines missing. The next Stop repairs exactly the
+    // missing lines once, in their original order, without recording a turn, scanning the worktree or spawning git.
+    if (deps.recentEvents) {
+      const events = deps.recentEvents(live.slug, 1000) ?? []
+      const started = events.findLastIndex((e) => e.type === "start" && e.runId === live.runId)
+      const since = started === -1 ? events : events.slice(started + 1)
+      const hasCheckpoint = since.some((e) => e.type === "progress" && e.source === "host" && e.kind === "budget_limited" && e.runId === live.runId && Number(e.turn) === live.turn)
+      const hasBudgetLine = since.some((e) => e.type === "budget_limited")
+      const hasSummary = since.some((e) => e.type === "summary" && e.status === "budget_limited" && Number(e.turn) === live.turn)
+      if (!hasCheckpoint || !hasBudgetLine || !hasSummary) {
+        let read: { contract?: Contract; text: string } | undefined
+        try {
+          read = deps.store.readContract(live.slug)
+        } catch (error) {
+          log.push(`could not read the contract for ${live.slug} (${why(error)}); cannot recover the budget-stop ledger lines`)
+        }
+        if (read?.contract) {
+          const checkpoint = budgetCheckpoint(read.contract, live)
+          const ledgerEvents = [...events]
+          if (!hasCheckpoint) {
+            deps.store.ledger(live.slug, checkpoint)
+            ledgerEvents.push(checkpoint)
+            log.push(`recovered the missing host checkpoint line for ${live.slug} (turn ${live.turn})`)
+          }
+          if (!hasBudgetLine) {
+            deps.store.ledger(live.slug, { type: "budget_limited" })
+            ledgerEvents.push({ type: "budget_limited" })
+            log.push(`recovered the missing budget_limited line for ${live.slug} (turn ${live.turn})`)
+          }
+          if (!hasSummary) {
+            // No shell probe on recovery: config fallback only, so the held Stop stays read-only apart from the missing lines.
+            const cleo = await cleoFacts(deps.root, async () => ({ stdout: "", exit: 1 }), 1)
+            const summary = buildPostGoalSummary({
+              contract: read.contract,
+              state: live,
+              checkpoint,
+              ledgerEvents,
+              cleo,
+              scopeAudit: completionAudit(read.contract, live),
+            })
+            const file = deps.store.evidence(live.slug, live.runId, `summary-turn-${live.turn}-${Date.now()}`, summary)
+            deps.store.ledger(live.slug, { type: "summary", turn: live.turn, status: live.status, headline: summary.headline, file })
+            log.push(`recovered the missing budget-stop summary line for ${live.slug} (turn ${live.turn})`)
+          }
+        }
+      }
+    }
     log.push(`goal ${live.slug} is budget_limited; holding without recording a turn`)
     return { stdout: HOLD, log, harness }
   }
