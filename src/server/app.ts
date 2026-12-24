@@ -1922,9 +1922,11 @@ export class GoalApp {
     clearTimeout(this.timers.get(state.sessionID))
     this.timers.delete(state.sessionID)
     state.wait = undefined
+    // T249: an owner/server verify is not a tick verification; never inherit a tick marker; name the producer.
+    state.verifyTick = undefined
     setStatus(state, "verifying", source === "claim" ? "checking your claim" : "owner requested verification")
     state.activity = { kind: "verifying", since: Date.now() }
-    this.persist(state, { announce: [{ type: "verify-start", source, turn: state.turn }] })
+    this.persist(state, { announce: [{ type: "verify-start", source, turn: state.turn, by: "engine" }] })
     this.noticeM(state.sessionID, M.verifying())
     const text = existsSync(this.store.contractPath(state.slug)) ? readFileSync(this.store.contractPath(state.slug), "utf8") : ""
     // The host records its own serving artifact before checks start, bound to this run and process rather than any discoverable service.
@@ -2681,30 +2683,42 @@ export class GoalApp {
         this.emitUpdate(target)
         return { ok: true, message: `Goal "${target.slug}" attached to this session (${target.status}).` }
       }
-       let state = selected ? runOf(this.reads, selected.slug, selected.runId) : undefined
-      // T345 review: `/goal rebind <slug> <session>` resolves the named slug first, even in a session that has its own
-      // live goal; a session's own run never stands in for the named one.
-      if (!selected && action === "rebind" && arg) {
-        const diskLive = this.store.slugs().flatMap((slug) => {
-          try {
-            const r = this.store.readRun(slug)
-            return r && !isTerminal(r.status) ? [r] : []
-          } catch {
-            return []
-          }
-        })
-        const live = [...new Map([...this.runs.values(), ...diskLive].map((r) => [`${r.slug}:${r.runId}`, r] as const)).values()].filter((r) => !isTerminal(r.status))
-        const target = resolveOwnerTarget({ action, arg, live, owned: new Set(), known: new Set([...this.store.slugs(), ...this.store.archivedSlugs()]) })
-        if ("state" in target) {
-          state = target.state
-          arg = target.arg
-        } else if (target.refusal === "not-live") return { ok: false, message: `No live goal "${target.slug}". Live goal(s): ${live.map((r) => r.slug).join(", ") || "none"}.` }
-        else return { ok: false, message: ownerTargetRefusal(action, target.owned, target.waiting, live.length) }
+      const knownSlugs = new Set([...this.store.slugs(), ...this.store.archivedSlugs()])
+      const tokens = (arg ?? "").trim().split(/\s+/).filter(Boolean)
+      const slugAt = action === "approve" || action === "reject" ? 1 : 0
+      // T249 round 4: for approve/reject, the token after the criterion names another goal only when this session has no
+      // live goal of its own; otherwise it is part of the reason (main's behavior), so the reply must name the goal it hit.
+      const ownLive = (action === "approve" || action === "reject") && (() => { const own = this.stateFor(sessionID); return !!own && !isTerminal(own.status) })()
+      const namedSlug = tokens[slugAt] && knownSlugs.has(tokens[slugAt]!) && !ownLive ? tokens[slugAt]! : undefined
+      let state = selected ? runOf(this.reads, selected.slug, selected.runId) : undefined
+      // T249 review / T345: an owner command that names a known slug (including `/goal rebind <slug> <session>`) acts on
+      // that named goal even when this session has its own live goal; the named slug is resolved before the session's
+      // own run for every owner command that takes one.
+      if (!selected && namedSlug) {
+        // T249 review: read the named goal through currentRunOf so the live in-memory copy wins when current and disk
+        // wins when its generation is newer; a finished named run resolves too, for the owner commands that act on it
+        // (archive).
+        const named = currentRunOf(this.reads, namedSlug)
+        if (!named) {
+          const diskLive = this.store.slugs().flatMap((slug) => {
+            try {
+              const r = this.store.readRun(slug)
+              return r && !isTerminal(r.status) ? [r] : []
+            } catch {
+              return []
+            }
+          })
+          const live = [...new Map([...diskLive, ...this.runs.values()].map((r) => [`${r.slug}:${r.runId}`, r] as const)).values()].filter((r) => !isTerminal(r.status))
+          return { ok: false, message: `No live goal "${namedSlug}". Live goal(s): ${live.map((r) => r.slug).join(", ") || "none"}.` }
+        }
+        state = named
+        arg = tokens.filter((_, i) => i !== slugAt).join(" ") || undefined
       }
       if (!state && !selected) state = this.stateFor(sessionID)
        if (selected && !state) return { ok: false, message: "The selected goal has no live run to manage." }
       // Mirror a disk-resolved generation only after the action's own guards; it carries engine lineage only, so a forged parent is never written back.
-      if (state && !adopt(this.runs, state) && this.runs.get(state.sessionID)?.runId !== state.runId)
+      // T249 round 3: a finished named run (archive) is acted on without mirroring over a different live goal its old session owns.
+      if (state && !isTerminal(state.status) && !adopt(this.runs, state) && this.runs.get(state.sessionID)?.runId !== state.runId)
         return { ok: false, message: `Session ${state.sessionID} already owns a different live goal; nothing executed.` }
       if (!state) {
         // With no goal here, infer the target before asking: the named goal, else the unique staked goal needing the owner, else the unique live goal.

@@ -75,6 +75,43 @@ export function boundStatusOf(run: Pick<RunState, "bound" | "turn" | "runId">, l
   }
 }
 
+/**
+ * T249: a run left `verifying` by a verify-start from before T212 (the event carries no producer `by`) or by a tick
+ * verify-start from released v0.14.3 (by "tick", no run revision recorded), so no tick recovers it. Status surfaces it
+ * to the owner with the exact owner commands that recover it.
+ */
+export type StrandedVerification = {
+  reason: "legacy-verify-start" | "legacy-tick-verify-start"
+  since: number | null
+  note: string
+  resume: string
+  abort: string
+}
+
+/** T249: the stranded-verifying recovery view of a run from its ledger; undefined unless it is a legacy stranded run. */
+export function strandedVerification(
+  run: Pick<RunState, "status" | "slug" | "updatedAt">,
+  ledger: readonly LedgerEvent[],
+): StrandedVerification | undefined {
+  if (run.status !== "verifying") return undefined
+  const last = ledger.findLast((e) => e.type === "verify-start")
+  if (!last) return undefined
+  const by = typeof last.by === "string" ? last.by.trim() : ""
+  const legacyNoProducer = !by
+  const legacyTickNoRevision = by === "tick" && typeof last.revision !== "number"
+  if (!legacyNoProducer && !legacyTickNoRevision) return undefined
+  const resume = `/goal resume ${run.slug}`
+  const abort = `/goal abort ${run.slug}`
+  const origin = legacyTickNoRevision ? "a tick verify-start from before T249 (no run revision recorded, as in released v0.14.3)" : "a verify-start from before T212 (no verifier producer recorded)"
+  return {
+    reason: legacyTickNoRevision ? "legacy-tick-verify-start" : "legacy-verify-start",
+    since: run.updatedAt ?? null,
+    note: `goal ${run.slug} was left verifying by ${origin}, so no tick recovers it automatically: run ${resume} to return it to running, or ${abort} to stop it.`,
+    resume,
+    abort,
+  }
+}
+
 export type GoalStateJson = {
   schema: typeof GOAL_STATE_SCHEMA
   slug: string
@@ -94,6 +131,8 @@ export type GoalStateJson = {
   provenance?: StartProvenance
   /** T345: additive and optional: the bound harness session and whether a Stop from it has arrived. */
   bound?: BoundRunStatus
+  /** T249: additive and optional: set only for a run left verifying by a legacy stranded verify-start. */
+  recovery?: StrandedVerification
 }
 
 /** The goal's ledger, from wherever its folder is (active or archived); tolerant of a torn line, and (T275) of one that is not an object. */
@@ -146,6 +185,7 @@ export function goalState(store: Store, slug: string): GoalStateJson {
     .at(-1)
   // An archived run is finished whatever its last status said.
   const finished = isTerminal(run.status) || archived !== undefined
+  const recovery = finished ? undefined : strandedVerification(run, ledger)
   return {
     schema: GOAL_STATE_SCHEMA,
     slug,
@@ -160,5 +200,6 @@ export function goalState(store: Store, slug: string): GoalStateJson {
     updatedAt: run.updatedAt,
     ...(run.provenance ? { provenance: run.provenance } : {}),
     ...(run.bound ? { bound: boundStatusOf(run, ledger) } : {}),
+    ...(recovery ? { recovery } : {}),
   }
 }
