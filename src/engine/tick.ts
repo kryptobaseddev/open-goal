@@ -479,7 +479,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     // T289: a fingerprint that could not be taken is named, so a repo that stays over 64 MiB says why it stalls.
     stallReason: `stalled: no change the host could see for ${live.counters.noProgress} turns${unseenFingerprint(record.couldNotSee)}`,
     onStall: contract.autonomy.on_stall,
-    budgetRatio: budgetUse(live, contract).ratio,
+    budgetRatio: budgetUse(live, contract, now).ratio,
     backstop: false,
     cooldownMs: deps.cooldownMs ?? TICK_COOLDOWN_MS,
     now,
@@ -572,7 +572,11 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     case "schedule": {
       const tail = continuationTail(action)!
       if (!canContinue) return refuse(tail)
-      if (!write(live)) return { stdout: HOLD, log, harness }
+      // T351: a wrap-up admission marks the run so the next Stop can stop it (the in-process adapter does the same in
+      // turn-application). Without this flag every Stop admitted another wrap-up turn and run.json kept wrapup: false.
+      const wrapup = tail === "wrapup"
+      if (wrapup) live.wrapup = true
+      if (!write(live, wrapup ? [{ type: "wrapup", ratio: budgetUse(live, contract, now).ratio, backstop: false }] : [])) return { stdout: HOLD, log, harness }
       const reason = renderTailNote(live, contract, tail, now).slice(0, REASON_CAP)
       log.push(`goal ${live.slug}: decision ${action.kind}; continuing with the ${tail} continuation (${reason.length} chars)`)
       return { stdout: block(tail, reason), log, harness }
