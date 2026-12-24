@@ -79,6 +79,9 @@ export type TickDeps = {
   pid?: number
   /** The declared harness. Defaults to the tick adapter for the real environment. */
   harness?: HarnessAdapter
+  /** T369: observes the budget-stop CLEO probe decision in the tick's own clock: time left at decision, the probe
+   *  budget after the write reserve, the reserve left after that budget, and whether the probe was spawned. */
+  onBudgetProbe?: (probe: { remainingMs: number; probeMs: number; reserveMs: number; spawned: boolean }) => void
 }
 
 export type TickResult = {
@@ -613,8 +616,12 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
         // by the remaining Stop time after the write margin (and never above the probe's own 2.5 s default). runShell
         // raises any timeout under 1 s to its 1 s floor, so below 1 s skip the spawn (T361 round 2) and still read
         // .cleo/project-context.json through cleoFacts' config fallback.
-        const probeMs = Math.max(0, Math.min(2_500, deadlineAt - TICK_WRITE_MARGIN_MS - clock()))
+        const probeAt = clock()
+        const remainingMs = Math.max(0, deadlineAt - probeAt)
+        const probeMs = Math.max(0, Math.min(2_500, deadlineAt - TICK_WRITE_MARGIN_MS - probeAt))
+        const reserveMs = Math.max(0, remainingMs - probeMs)
         const runProbe = probeMs >= 1_000
+        deps.onBudgetProbe?.({ remainingMs, probeMs, reserveMs, spawned: runProbe })
         const cleo = await cleoFacts(
           deps.root,
           runProbe ? tickCleoRunner(deps.root, deps.env) : async () => ({ stdout: "", exit: 1 }),
