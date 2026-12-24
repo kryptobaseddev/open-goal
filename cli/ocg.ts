@@ -23,6 +23,9 @@
 //               it records a claim on the live run through OCG's own store, so the
 //               next tick can verify it. (OpenCode agents use the goal_claim tool.)
 //   ocg progress  Record a progress note and optional next action for the next Stop.
+//   ocg resume <slug>
+//               resume a stopped run on this project's store (paused, blocked, needs_review, or a
+//               budget/backstop stop whose confirmed amendment lifted the limit); the next Stop drives it.
 //   ocg pending --json
 //               every kind:human criterion a live run still waits for, with the
 //               exact question to route: one JSON line, read-only.
@@ -46,7 +49,8 @@ import { readStatus, statusRollupInput, statusSummary } from "../src/cli/status"
 import { cleoReader, cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
 import { tickAdapter } from "../src/engine/harness"
 import { announceAfterWrite, Store } from "../src/engine/store"
-import { isTerminal, modelCan, newestRun, type RunState } from "../src/engine/state"
+import { budgetHoldRefusal, isTerminal, modelCan, newestRun, ownerCan, resumeRunState, type RunState } from "../src/engine/state"
+import { lockedContract } from "../src/engine/locked-contract"
 import { recordProgress } from "../src/engine/worker-tools"
 import { why } from "../src/util/why"
 import { runTick } from "../src/cli/tick"
@@ -175,6 +179,7 @@ const USAGE = [
   "usage: ocg tick   (alias; same contract)",
   "       cleo-goal claim --summary <text> [--evidence C1=<note> ...] [--session <harness session id>]",
   `       ${PROGRESS_USAGE}`,
+  "       cleo-goal resume <slug>   (resume a stopped run; a budget/backstop stop needs its confirmed amendment; the next Stop drives it)",
   "       cleo-goal pending --json   (every kind:human criterion a live run still waits for, with the question to route; read-only)",
   "       cleo-goal approve <slug> --criterion <C-id> --run <runId> --lock <lock> --decision <cleo decision id>   (settle a kind:human criterion through a proven CLEO decision; reject takes the same flags)",
   "                env OCGOAL_DECIDER_AGENTS=<id,id,…> — the CLEO agent ids whose stored decisions may settle a routine human",
@@ -507,6 +512,44 @@ if (sub === "claim" || sub === "progress") {
   store.ledger(live.slug, { type: "claim", turn: live.turn, source: "ocg-claim", evidence: Object.keys(evidence).length })
   console.error(`ocg claim: recorded on ${live.slug} (turn ${live.turn})`)
   writeStdout(`${JSON.stringify({ ok: true, slug: live.slug, turn: live.turn, criteria: Object.keys(evidence) })}\n`)
+  process.exit(0)
+}
+
+// T367: the owner's CLI resume for a stopped run. It reads the locked contract for a budget/backstop
+// stop, so an unconfirmed goal.yaml edit never lifts the hold; the next Stop drives the resumed run.
+if (sub === "resume") {
+  const slug = positionals((a) => !a.startsWith("-"))[0]
+  if (!slug) {
+    console.error("usage: ocg resume <slug>")
+    process.exit(2)
+  }
+  const refuseResume = (reason: string, runId?: string): never => {
+    console.error(`ocg resume: ${reason}`)
+    writeStdout(`${JSON.stringify({ ok: false, slug, ...(runId ? { runId } : {}), reason })}\n`)
+    process.exit(1)
+  }
+  if (!SLUG_SHAPE.test(slug)) refuseResume(`"${slug}" is not a goal id`)
+  const found = store.readRun(slug)
+  if (!found) refuseResume(`no run for "${slug}" here`)
+  const state = found!
+  if (state.status === "running" && !state.wait) {
+    console.error(`ocg resume: ${slug} is already running`)
+    writeStdout(`${JSON.stringify({ ok: true, slug, runId: state.runId, status: state.status, alreadyRunning: true })}\n`)
+    process.exit(0)
+  }
+  const why = ownerCan(state, "resume")
+  if (why) refuseResume(why, state.runId)
+  if (state.status === "budget_limited" || state.status === "backstop_limited") {
+    const contract = lockedContract(store, new Map(), state)
+    const refusal = budgetHoldRefusal(state, contract)
+    if (refusal) refuseResume(refusal, state.runId)
+  }
+  resumeRunState(state)
+  const written = store.writeRun(state)
+  if (!written.written) refuseResume(`the run record changed while resuming (${written.reason}); nothing was changed; read status and try again`, state.runId)
+  store.ledger(slug, { type: "resumed", by: "owner", source: "ocg-resume", lock: state.lock, turn: state.turn })
+  console.error(`ocg resume: resumed ${slug} (run ${state.runId})`)
+  writeStdout(`${JSON.stringify({ ok: true, slug, runId: state.runId, status: state.status })}\n`)
   process.exit(0)
 }
 

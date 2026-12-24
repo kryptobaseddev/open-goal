@@ -63,7 +63,7 @@ export function boundStatusOf(run: Pick<RunState, "bound" | "turn" | "runId">, l
   // from before T345 or a turn of the previous session never counts as a Stop of the new binding.
   const rebound = sinceStart.findLastIndex((e) => e.type === "rebound" && e.runId === run.runId)
   const since = rebound >= 0 ? sinceStart.slice(rebound + 1) : sinceStart
-  const stops = since.filter((e) => e.type === "turn" && e.kind === "tick" && e.boundSessionID === bound.sessionID).length
+  const stops = since.filter((e) => (e.type === "turn" && e.kind === "tick" && e.boundSessionID === bound.sessionID) || (e.type === "held" && e.boundSessionID === bound.sessionID)).length
   const seen = stops > 0
   return {
     harness: bound.harness,
