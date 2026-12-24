@@ -8,7 +8,7 @@ import type { TailKind } from "../contract/render"
 import type { Contract } from "../contract/types"
 import { decideThreshold, isHostCheck } from "../contract/types"
 import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageAction } from "../rpc"
-import { account, isActive, isTerminal, modelCan, noteLockSkew, ownerCan, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
+import { account, isActive, isTerminal, modelCan, noteLockSkew, opencodeDriven, ownerCan, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
 import { Store, announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "../engine/store"
 import { storePathKind } from "../engine/store-root"
 import { targetPaths } from "../engine/write-guard"
@@ -350,6 +350,11 @@ export class GoalApp {
     this.ownerReceipts.set(this.receiptKey(state), receipts)
   }
 
+  /** T348: whether this engine drives the run. A harnessless run whose latest turn line is a tick's is tick-driven. */
+  private drivesRun(state: Pick<RunState, "harness" | "slug">): boolean {
+    return opencodeDriven(state, state.harness ? [] : this.store.recent(state.slug, 500))
+  }
+
   /** Resume a clean restart's runs without an owner decision, deferred until setup completes (admitting during setup would wait on our own hooks).
    *  A verifying run re-verifies, a waiting run re-arms its deadline, anything else gets its pending continuation or a plain continue.
    *  Settles once every job settles; a rejected job is ledgered on its goal as resume-recovery-error, never swallowed. */
@@ -358,6 +363,8 @@ export class GoalApp {
       this.serial(async () => {
         const live = this.runs.get(state.sessionID)
         if (this.disposed || !live || live.runId !== state.runId) return
+        // T348: only an OpenCode-driven run is resumed by this engine; a tick-harness run is left to its tick.
+        if (!this.drivesRun(live)) return
         if (!isActive(live.status)) return
         const contract = this.contractOf(live)
         if (!contract) {
@@ -1547,7 +1554,7 @@ export class GoalApp {
   /** The accepted generation continues at once: clear the review pause and admit the continuation; a verifying run is left alone, a terminal one never revived. */
   private async resumeAccepted(state: RunState, decisionId: string) {
     const live = this.runs.get(state.sessionID)
-    if (!live || live.runId !== state.runId || isTerminal(live.status) || live.status === "verifying") return false
+    if (!live || !this.drivesRun(live) || live.runId !== state.runId || isTerminal(live.status) || live.status === "verifying") return false
     if (!this.contractOf(live)) return false
     live.wait = undefined
     setStatus(live, "running", "owner accepted an amendment")
@@ -1563,6 +1570,9 @@ export class GoalApp {
 
   private async admit(state: RunState, kind: PendingKind) {
     if (this.disposed || !isActive(state.status)) return
+    // T348: the OpenCode engine never admits or continues a run driven by a Stop-tick harness (and never pauses it for a
+    // missing contract or failed prompt): its tick owns that run.
+    if (!this.drivesRun(state)) return
     const contract = this.contractOf(state)
     if (!contract) {
       setStatus(state, "paused", "contract unavailable")
@@ -1623,6 +1633,12 @@ export class GoalApp {
 
   private schedule(state: RunState, delayMs: number, kind: PendingKind) {
     const key = state.sessionID
+    // T348: never arm a continuation/retry timer for a run driven by a Stop-tick harness; cancel any pending one.
+    if (!this.drivesRun(state)) {
+      clearTimeout(this.timers.get(key))
+      this.timers.delete(key)
+      return
+    }
     const waiting = state.wait !== undefined
     clearTimeout(this.timers.get(key))
     // T053: the tracer counts down the cooldown before the next turn
@@ -1636,7 +1652,7 @@ export class GoalApp {
         this.timers.delete(key)
         void this.serial(async () => {
           const live = this.runs.get(key)
-          if (this.disposed || !live || live.runId !== state.runId || !isActive(live.status) || live.status === "verifying" || (waiting && !live.wait)) return
+          if (this.disposed || !live || live.runId !== state.runId || !this.drivesRun(live) || !isActive(live.status) || live.status === "verifying" || (waiting && !live.wait)) return
           // Keep one quiet timer while execution/forms hold the session;
           // an expired deadline must not disappear without a future wake.
           const facts = this.factsOf(key)
@@ -1817,6 +1833,8 @@ export class GoalApp {
     }
     const state = this.runs.get(sid)
     if (!state) return
+    // T348: an OpenCode session event never drives, continues or pauses a run belonging to a Stop-tick harness.
+    if (!this.drivesRun(state)) return
     // Turns the run did not drive accrue no accounting; a turn in flight at load has no start event, so the run's status decides.
     const drives = this.factsOf(sid).drives ?? isActive(state.status)
     switch (type) {
@@ -1919,6 +1937,9 @@ export class GoalApp {
     await this.transcript(state.sessionID, `◎ Goal complete — "${contract.title}". Every required criterion was verified by the host${contract.verification.mode !== "host" ? " and the independent verifier" : ""}. The loop has stopped; follow-ups live in the summary dialog and ${relative(this.root, this.store.locate(state.slug)).split(sep).join("/")}/.`)
   }
   private async verify(state: RunState, contract: Contract, source: "claim" | "owner") {
+    // T348 round 3: an explicit owner verify (or approve that verifies) runs in the engine for any harness, as on main;
+    // only an automatic claim verification of a tick-harness run is left to its tick.
+    if (source === "claim" && !this.drivesRun(state)) return
     clearTimeout(this.timers.get(state.sessionID))
     this.timers.delete(state.sessionID)
     state.wait = undefined
@@ -2673,11 +2694,24 @@ export class GoalApp {
           this.notes.set(sessionID, note)
         }
         target.sessionID = sessionID
+        // T348 round 3: attaching a stopped goal hands it to this OpenCode engine: record the opencode harness and clear
+        // the Stop-session binding, so a following /goal resume continues it here (with a ledger line saying so).
+        const previousHarness = target.harness?.name
+        const clearedBound = target.bound?.sessionID
+        const handedOver = previousHarness !== "opencode" || !!target.bound
+        const opencode = this.adapter.identity({ version: this.packageVersion })
+        target.harness = opencode
+        delete target.bound
         // T207: a session that ran this goal stays its worker after it moves.
         target.workers = [...new Set([...(target.workers ?? []), from])].filter((s) => s !== sessionID)
         this.runs.set(sessionID, target)
         this.witnessLineage(target)
-        this.persist(target, { announce: [{ type: "attached", from, to: sessionID, by: "owner" }] })
+        this.persist(target, {
+          announce: [
+            { type: "attached", from, to: sessionID, by: "owner" },
+            ...(handedOver ? [{ type: "harness", name: opencode.name, version: opencode.version, capabilities: opencode.capabilities, source: "attach", from: previousHarness ?? "unknown", ...(clearedBound ? { clearedBoundSessionID: clearedBound } : {}) }] : []),
+          ],
+        })
         this.noticeM(sessionID, M.attached(target.title, target.status))
         await this.transcript(sessionID, `◎ owner attached the goal "${target.title}" (${target.status}) to this session. It continues here from now on — re-read the contract and run.json before acting.`)
         this.emitUpdate(target)
@@ -2788,6 +2822,21 @@ export class GoalApp {
       if (action !== "archive") parentAct(result.ok)
       // T197: a bless or rebase settles the committed-change review it answered.
       if (result.ok && (action === "bless" || action === "rebase") && contract) this.settleProtectedReviews(run, contract)
+      // T348: a successful rebind may have written a disk-resolved copy of the run; adopt the rebound run from disk so the
+      // server replaces any older in-memory snapshot and no stale-write refusal notice follows the success message.
+      if (result.ok && action === "rebind") {
+        // T348: cancel any pending continuation timer, queued restart resume or note for the run so nothing can undo the rebind.
+        clearTimeout(this.timers.get(run.sessionID))
+        this.timers.delete(run.sessionID)
+        this.notes.delete(run.sessionID)
+        this.pendingResumes = this.pendingResumes.filter((s) => !(s.slug === run.slug && s.runId === run.runId))
+        const fresh = this.store.readRun(run.slug)
+        if (fresh) {
+          if (fresh.sessionID !== run.sessionID) this.runs.delete(run.sessionID)
+          this.runs.set(fresh.sessionID, fresh)
+          this.emitUpdate(fresh)
+        }
+      }
       return result
   }
 
