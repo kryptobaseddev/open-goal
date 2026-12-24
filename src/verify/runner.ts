@@ -162,10 +162,16 @@ const STOP_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"] as const
  * dispatcher's cleanup grace. A host that calls the tick in-process (`@cleocode/goal/tick`, runTick) installs nothing: its
  * own signal listeners are left alone and it is never ended from here. Returns what removes the handlers.
  */
-export function endRoundsOnSignal(): () => void {
+export function endRoundsOnSignal(beforeStop?: () => void): () => void {
   const installed: Array<{ signal: NodeJS.Signals; handler: () => void }> = []
   for (const signal of STOP_SIGNALS) {
     const handler = () => {
+      // T212: whatever the bin must write before it dies (the interrupted verification of the run it was checking).
+      try {
+        beforeStop?.()
+      } catch {
+        // the interruption write must never stop the signal from ending the bin
+      }
       killLiveRounds()
       for (const i of installed) process.off(i.signal, i.handler)
       process.kill(process.pid, signal)

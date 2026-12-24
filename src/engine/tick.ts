@@ -62,6 +62,8 @@ export type TickDeps = {
   deadlineAt?: number
   /** The last n ledger events of a goal, oldest first; only a store that shows them lets the tick recover a run left verifying. */
   recentEvents?: (slug: string, n: number) => Array<{ type: string; [key: string]: unknown }>
+  /** T212: the pid recorded in verify-start (default process.pid). A test names a process that is gone. */
+  pid?: number
   /** The declared harness. Defaults to the tick adapter for the real environment. */
   harness?: HarnessAdapter
 }
@@ -115,6 +117,10 @@ export const TICK_MAX_DEADLINE_MS = 60_000
 export const TICK_WRITE_MARGIN_MS = 2_000
 /** A run `verifying` for longer than this was left by a tick that died: no tick can still be verifying. */
 export const TICK_STALE_VERIFY_MS = TICK_MAX_DEADLINE_MS * 2
+/** T212: the grace CLEO's Stop dispatcher allows between SIGTERM and SIGKILL (stop-dispatch-entry.ts), ms. A verifying tick past its deadline by this and our write margin cannot still be running. */
+export const TICK_KILL_GRACE_MS = 250
+/** T212: the verdict line a run gets when the tick verifying it was stopped at its deadline before the checks finished. */
+export const VERIFY_INTERRUPTED = "the previous verification ended without a verdict: the goal tick was stopped before its checks finished. Claim again to verify."
 
 /** The deadline the dispatcher kills this tick at, from its start: the rule stop-dispatch-entry.ts applies. */
 export function tickDeadlineMs(env: Record<string, string | undefined> = process.env): number {
@@ -152,6 +158,58 @@ export function tickBudget(deadlineAt: number, clock: () => number, deadlineMs: 
   }
 }
 
+/** T212: the harness session a Stop payload names: the session field each harness puts in its Stop input (`session_id` for Claude Code, Codex and Kimi, `conversationId`/`conversation_id` for Antigravity). Absent or malformed names none. */
+export function payloadSession(payload: string | undefined): string | undefined {
+  if (!payload?.trim()) return undefined
+  try {
+    const parsed = JSON.parse(payload) as Record<string, unknown>
+    for (const key of ["session_id", "sessionId", "conversationId", "conversation_id"]) {
+      const value = parsed?.[key]
+      if (typeof value === "string" && value.trim()) return value.trim()
+    }
+  } catch {
+    // not JSON: the payload names no session
+  }
+  return undefined
+}
+
+/** T212: whether `pid` is a live process of this machine (a permission error means it exists). */
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "EPERM"
+  }
+}
+
+/**
+ * T212: whether the tick that wrote `start` can no longer be verifying a run. It recorded its pid at verify-start (gone:
+ * a kill, so no handler wrote an interruption) and its deadline (past it by the dispatcher's SIGTERM-to-SIGKILL grace and
+ * our write margin: it can be killed and the dispatcher has moved on). An event from before those fields existed is judged
+ * by age alone. `pidOf` is this tick's own pid: a tick never recovers its own verification.
+ */
+export function verifyingTickGone(start: Record<string, unknown> | undefined, now: number, updatedAt: number, pidOf: number): boolean {
+  if (!start) return false
+  if (typeof start.pid === "number" && Number.isFinite(start.pid) && start.pid !== pidOf && !processAlive(start.pid)) return true
+  if (typeof start.deadlineAt === "number" && Number.isFinite(start.deadlineAt)) return now > start.deadlineAt + TICK_KILL_GRACE_MS + TICK_WRITE_MARGIN_MS
+  return now - updatedAt > TICK_STALE_VERIFY_MS
+}
+
+/**
+ * T212: what to do when a stop signal arrives while this process is verifying a run: write the interruption, so the run
+ * is not left `verifying` for want of a verdict. Set in the verify branch, called synchronously by the tick's signal
+ * handler (cli/ocg.ts, the bin) before the rounds end and the process dies.
+ */
+let interrupting: (() => void) | undefined
+export function interruptVerifyingTick(): boolean {
+  const write = interrupting
+  if (!write) return false
+  interrupting = undefined
+  write()
+  return true
+}
+
 const HOLD = JSON.stringify({ final: false })
 
 /** The newest non-terminal run in the project, by `updatedAt`.
@@ -159,8 +217,18 @@ const HOLD = JSON.stringify({ final: false })
  * An absent or unreadable store is a stated degradation, never an exception: a
  * crash looks exactly like "no live goal" to the dispatcher (empty stdout), which
  * would silently drop the run. If a record cannot be read we cannot rule out a
- * live goal, so the caller HOLDS rather than printing nothing. */
-function liveRun(store: TickStore, log: string[]): { live?: RunState; unreadable: boolean; foreign?: string[] } {
+ * live goal, so the caller HOLDS rather than printing nothing.
+ *
+ * T212: when the Stop payload names a harness session (`session`), the run bound to that session drives this Stop; then
+ * an unbound run whose recorded session (`state.sessionID`, from `ocg start --session`) is that session (review round 1:
+ * matched before any other rule); then a single unbound run is bound to it now; several unbound runs are ambiguous (the
+ * caller holds and names them); live runs bound to other sessions are not this session's goal. A payload naming no
+ * session keeps the old rule: the newest run. Exported so `ocg claim` resolves its run through the same binding. */
+export function liveRun(
+  store: Pick<TickStore, "slugs" | "readRun">,
+  log: string[],
+  session: string | undefined,
+): { live?: RunState; unreadable: boolean; foreign?: string[]; ambiguous?: string[]; elsewhere?: string[] } {
   let slugs: string[]
   try {
     slugs = store.slugs()
@@ -188,7 +256,17 @@ function liveRun(store: TickStore, log: string[]): { live?: RunState; unreadable
     }
     candidates.push(state)
   }
-  return { live: newestRun(candidates), unreadable, foreign }
+  if (!session) return { live: newestRun(candidates), unreadable, foreign }
+  const mine = candidates.filter((state) => state.bound?.sessionID === session)
+  if (mine.length) return { live: newestRun(mine), unreadable, foreign }
+  const unbound = candidates.filter((state) => !state.bound)
+  // Review round 1: an unbound run started for this session is matched on its recorded session id before the
+  // single-unbound and newest rules, so two runs started for two sessions never cross over.
+  const recorded = unbound.filter((state) => state.sessionID === session)
+  if (recorded.length) return { live: newestRun(recorded), unreadable, foreign }
+  if (unbound.length === 1) return { live: unbound[0], unreadable, foreign }
+  if (unbound.length > 1) return { unreadable, foreign, ambiguous: unbound.map((state) => state.slug).sort() }
+  return { unreadable, foreign, elsewhere: candidates.map((state) => `${state.slug} (${state.bound?.sessionID ?? state.sessionID ?? "unnamed"})`).sort() }
 }
 
 export async function tick(deps: TickDeps): Promise<TickResult> {
@@ -235,14 +313,21 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     log.push("no .opencode/goals or .cleo/goals directory; nothing to tick")
     return { stdout: "", log, harness }
   }
-  const { live, unreadable, foreign } = liveRun(deps.store, log)
+  // T212: the session this Stop came from (the Stop payload's own id; never the model's word) selects the run.
+  const session = payloadSession(deps.payload)
+  const { live, unreadable, foreign, ambiguous, elsewhere } = liveRun(deps.store, log, session)
   for (const slug of foreign ?? []) log.push(`goal ${slug} is driven by OpenCode, which keeps its own record of the owner's approvals; not ticked`)
   if (!live && unreadable) {
     log.push("a run record could not be read; cannot rule out a live goal - holding")
     return { stdout: HOLD, log, harness }
   }
+  if (ambiguous?.length) {
+    log.push(`several live goals are unbound to a session (${ambiguous.join(", ")}); cannot tell which one this Stop is for - holding`)
+    return { stdout: HOLD, log, harness }
+  }
   if (!live) {
-    log.push("no live goal here; nothing to tick")
+    if (elsewhere?.length) log.push(`no live goal in this session; live goal(s) bound to another session: ${elsewhere.join(", ")}`)
+    else log.push("no live goal here; nothing to tick")
     return { stdout: "", log, harness }
   }
   log.push(`harness ${identity.name}: ${identity.capabilities ? identity.capabilities.join(", ") : "capabilities not declared by the dispatcher"}`)
@@ -285,21 +370,31 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     return { stdout: HOLD, log, harness }
   }
 
-  // A run left `verifying` by a tick killed at the deadline before its verdict goes back to `running`, with a verdict saying what
-  // happened, once no tick could still be verifying; the claim was consumed, so the agent claims again. Only when the run's last
-  // `verify-start` was written by a tick: an owner's Verify in the server is left alone, whatever the run's producer or files say.
+  // A run left `verifying` by a tick that died before its verdict goes back to `running`, with a verdict saying what
+  // happened, once no tick could still be verifying; the claim was consumed, so the agent claims again. Only when the run's
+  // last `verify-start` was written by a tick: an owner's Verify in the server is left alone, whatever the run's producer or
+  // files say. T212: the killed tick recorded its pid and its deadline at verify-start, so its run is recovered by the next
+  // Stop of the session it is bound to as soon as that tick is gone (a kill, no handler ran), not only by age.
   const lastVerifyStart = deps.recentEvents?.(live.slug, 500).findLast((e) => e.type === "verify-start")
-  if (live.status === "verifying" && lastVerifyStart?.by === "tick" && now - (live.updatedAt ?? 0) > TICK_STALE_VERIFY_MS) {
+  if (live.status === "verifying" && lastVerifyStart?.by === "tick" && verifyingTickGone(lastVerifyStart, now, live.updatedAt ?? 0, deps.pid ?? process.pid)) {
     const since = live.updatedAt ?? 0
     setStatus(live, "running", "verification interrupted")
     live.verdict = {
       passed: false,
-      lines: ["the previous verification ended without a verdict: the goal tick was stopped before its checks finished. Claim again to verify."],
+      lines: [VERIFY_INTERRUPTED],
       at: now,
       turn: live.turn,
     }
     log.push(`goal ${live.slug} was left verifying by an earlier tick; returned to running so it can be claimed again`)
-    if (!write(live, [{ type: "verify-interrupted", turn: live.turn, since }])) return { stdout: HOLD, log, harness }
+    if (!write(live, [{ type: "verify-interrupted", turn: live.turn, since, killed: true }])) return { stdout: HOLD, log, harness }
+  }
+
+  // Review round 1: a Stop that finds a verification still in flight must not touch the run. Recording a turn here would
+  // bump the revision, and the verifying tick's verdict would then be refused as a stale write. Hold without writing; the
+  // tick that is verifying owns the run until its verdict lands (or its death is detected above).
+  if (live.status === "verifying") {
+    log.push(`goal ${live.slug} is verifying in another tick; holding without recording a turn`)
+    return { stdout: HOLD, log, harness }
   }
 
   // ── 1. RECORD the turn, through OCG's own store, in the adapter's own shape.
@@ -316,6 +411,13 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     log.push(`recorded harness ${identity.name}${identity.name === "unknown" ? " (no CLEO_HOOK_PROVIDER declared)" : ""}`)
   } else if (live.harness.name !== identity.name && identity.name !== "unknown") {
     log.push(`harness is already recorded as ${live.harness.name}; the dispatcher declared ${identity.name} - keeping the producer`)
+  }
+  // T212: bind the run to the harness session this Stop came from, once, when it carries none (a run started for a
+  // recorded session was sealed at start; selection already leaves runs bound to other sessions out).
+  if (session && !live.bound) {
+    live.bound = { harness: live.harness?.name ?? identity.name, sessionID: session, at: now }
+    recorded.push({ type: "bound", harness: live.bound.harness, sessionID: session, runId: live.runId, source: "tick" })
+    log.push(`goal ${live.slug} bound to harness session ${session}`)
   }
   recorded.push({
     type: "turn",
@@ -365,10 +467,28 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       }
       live.claim = undefined
       setStatus(live, "verifying", "tick verification")
-      // T212: `by: "tick"` is what lets a later tick tell its own dead verification from one still running elsewhere.
-      if (!write(live, [{ type: "verify-start", source: "claim", turn: live.turn, by: "tick" }])) return { stdout: HOLD, log, harness }
-      // T212: the checks get only the time this tick has left, so a slow one fails by name instead of being cut off with the tick.
-      const outcome = await deps.verify(live, contract, read.text, tickBudget(deadlineAt, clock, deadlineMs))
+      // T212: `by: "tick"` lets a later tick tell its own dead verification from one still running elsewhere; the pid and
+      // the deadline let the next Stop of this run's session recover it as soon as this tick is certainly gone.
+      if (!write(live, [{ type: "verify-start", source: "claim", turn: live.turn, by: "tick", pid: deps.pid ?? process.pid, deadlineAt }])) return { stdout: HOLD, log, harness }
+      // T212: a stop signal while these checks run writes the interruption before this process dies, so the run is never
+      // left verifying for want of a verdict (interruptVerifyingTick, called from the signal handler in cli/ocg.ts).
+      // `stopped` keeps a tick whose signal handler let it continue (an in-process caller, not a dying process) from folding
+      // an outcome over the interruption it just wrote.
+      let stopped = false
+      interrupting = () => {
+        stopped = true
+        setStatus(live, "running", "verification interrupted")
+        live.verdict = { passed: false, lines: [VERIFY_INTERRUPTED], at: now, turn: live.turn }
+        write(live, [{ type: "verify-interrupted", turn: live.turn, since: now, killed: true }])
+      }
+      let outcome: VerifyOutcome
+      try {
+        // T212: the checks get only the time this tick has left, so a slow one fails by name instead of being cut off with the tick.
+        outcome = await deps.verify(live, contract, read.text, tickBudget(deadlineAt, clock, deadlineMs))
+      } finally {
+        interrupting = undefined
+      }
+      if (stopped) return { stdout: HOLD, log, harness }
       noteLockSkew(live, outcome.lockSkew, deps.store, "tick")
       const demoted = new Set((outcome.demotions ?? []).map((d) => d.criterion))
       for (const r of outcome.results) {
