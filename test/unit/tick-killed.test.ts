@@ -423,18 +423,39 @@ describe("real processes: the dispatcher stops a tick mid-check (T212)", () => {
     const env = { ...(process.env as Record<string, string>), PATH: "/usr/bin:/bin:/usr/sbin:/sbin", CLEO_HOOK_PROVIDER: "claude-code", CLEO_GOAL_TICK_TIMEOUT_MS: "30000", CLEO_GOAL_TICK_DEADLINE_MS: String(Date.now() + 30_000) }
     const read = () => JSON.parse(readFileSync(join(dir, "run.json"), "utf8"))
     const ledger = () => readFileSync(join(dir, "ledger.jsonl"), "utf8")
-    /** Start a tick on this project and wait until it is verifying the claim (its slow check `sleep 20` is running). */
+    /** Start a tick on this project and wait until it is verifying the claim, with its `verify-start` line on disk
+     *  (T358: run.json is written verifying just before that line, so a test that killed on status alone could kill
+     *  the tick in the gap under load). */
     const startVerifying = async (cmd: string[]) => {
       const t = spawn(cmd[0]!, [...cmd.slice(1), "tick"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] })
       ticks.push(t)
       t.stdout!.resume()
       t.stderr!.resume()
       t.stdin!.end(STOP_A)
-      for (let i = 0; i < 600 && read().status !== "verifying"; i++) {
+      const verifyingWithStart = () => {
+        if (read().status !== "verifying") return false
+        try {
+          return ledger()
+            .split("\n")
+            .filter(Boolean)
+            .map((l) => JSON.parse(l))
+            .some((e) => e.type === "verify-start" && e.pid === t.pid)
+        } catch {
+          return false
+        }
+      }
+      for (let i = 0; i < 600 && !verifyingWithStart(); i++) {
         if (t.exitCode !== null || t.signalCode !== null) throw new Error(`the tick ended before verifying (${t.exitCode ?? t.signalCode})`)
         await new Promise((r) => setTimeout(r, 20))
       }
       expect(read().status).toBe("verifying")
+      expect(
+        ledger()
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => JSON.parse(l))
+          .findLast((e) => e.type === "verify-start" && e.pid === t.pid),
+      ).toMatchObject({ type: "verify-start", by: "tick", pid: t.pid })
       return t
     }
     const ended = (t: ChildProcess, withinMs = 10_000) =>
