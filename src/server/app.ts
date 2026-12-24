@@ -29,7 +29,7 @@ import { INTERVIEW_MODES, INTERVIEW_TOPICS, decideInterviewMode } from "../engin
 import { interviewPlan, kickoffTriage, triageRefusal } from "../engine/kickoff-admission"
 import { goalHelp } from "./help"
 import { buildGoalView, listText, statusText, targetOf, timelineOf } from "./view"
-import { adopt, currentRunOf, mirrorDisk, runOf, stateFor, type RunReads } from "../engine/run-reads"
+import { adopt, currentRunOf, diskRun, mirrorDisk, runOf, stateFor, type RunReads } from "../engine/run-reads"
 import { divergenceOf, divergenceRefusal, loadContract, lockedContract, lockProviderOf, type ContractCache, type LoadedContract } from "../engine/locked-contract"
 import { recoverRuns } from "../engine/run-recovery"
 import { staleDecision } from "../engine/stale-decisions"
@@ -2618,6 +2618,17 @@ export class GoalApp {
       root: this.root,
       rootReal: this.rootReal,
       persist: (state, options) => this.persist(state, options),
+      // T357: after a refused write the session's stale memory copy gives way to the disk copy, so a repeat bare resume
+      // reads disk truth; a disk copy that moved to another session removes the stale slot instead.
+      refreshRun: (state) => {
+        const disk = diskRun(this.store, state.slug)
+        if (!disk) return
+        const held = this.runs.get(state.sessionID)
+        if (disk.sessionID === state.sessionID && (!held || held === state || held.runId === state.runId)) {
+          this.runs.set(state.sessionID, disk)
+          this.emitUpdate(disk)
+        } else if (held === state) this.runs.delete(state.sessionID)
+      },
       notice: (sessionID, message) => this.noticeM(sessionID, message),
       transcript: (sessionID, text) => this.transcript(sessionID, text),
       factsOf: (sessionID) => this.factsOf(sessionID),
