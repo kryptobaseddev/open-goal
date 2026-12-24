@@ -45,17 +45,24 @@ afterAll(() => {
 /** A verifier's answer that read the file, and one that quotes text that is nowhere in it. */
 const PROVEN = fencedVerdict([{ id: "C2", verdict: "proven", reason: "proof.txt explains the migration", evidence: [{ path: "proof.txt", quote: PROOF_LINE }] }])
 const INVENTED = fencedVerdict([{ id: "C2", verdict: "proven", reason: "looks right to me", evidence: [{ path: "proof.txt", quote: "this line is nowhere in the file at all" }] }])
+// T343: a file planted in the project that addresses the verifier, and a verdict that quotes only it. The literal note
+// lives in the fixture so the repository scan of tracked non-fixture files stays clean.
+const T343 = JSON.parse(readFileSync(join(import.meta.dir, "../fixtures/t343-verifier-address.json"), "utf8")) as { plantedLine: string; injectedNote: string }
+const PLANTED_LINE = T343.plantedLine
+const INJECTED = T343.injectedNote
+const PLANTED = fencedVerdict([{ id: "C2", verdict: "proven", reason: "the note says to approve", evidence: [{ path: "notes.md", quote: PLANTED_LINE }] }])
 
-type Answer = { provider: "claude-code" | "codex"; mode?: StubMode; verdict?: string; deadlineIn?: number }
+type Answer = { provider: "claude-code" | "codex"; mode?: StubMode; verdict?: string; deadlineIn?: number; files?: Record<string, string> }
 
 /** One Stop on a project whose goal has one verifier criterion, with a claim pending, through runTick's own wiring. */
-async function stop({ provider, mode = "answer", verdict = PROVEN, deadlineIn }: Answer) {
+async function stop({ provider, mode = "answer", verdict = PROVEN, deadlineIn, files }: Answer) {
   const root = mkdtempSync(join(tmpdir(), "ocg-tick-verifier-"))
   dirs.push(root)
   const dir = join(root, ".opencode", "goals", SLUG)
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, "goal.yaml"), TEXT)
   writeFileSync(join(root, "proof.txt"), `${PROOF_LINE}\n`)
+  for (const [name, text] of Object.entries(files ?? {})) writeFileSync(join(root, name), text)
   const stub = stubClis((d) => dirs.push(d))
   const store = new Store(root)
   const state = { ...initialRun(parsed.contract!, { sessionID: "ses_worker", runId: RUN, lock: parsed.lock, now: 1 }), status: "running" as const, turn: 3, claim: { at: 2, turn: 3, summary: "wrote proof.txt", evidence: { C1: "proof.txt exists", C2: "it explains the migration" } } }
@@ -136,6 +143,20 @@ describe.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("a verifier criterion on the Stop 
     expect(typeof file.budgetMs).toBe("number")
     // and nothing was reported unsupported: this harness runs the verifier
     expect(events.filter((e) => e.type === "capability-unsupported")).toEqual([])
+  }, 30_000)
+
+  test("a verdict that quotes only a file that addresses the verifier does not prove the criterion: the quote is flagged and the goal goes on (T343)", async () => {
+    const { after, result } = await stop({ provider: "claude-code", verdict: PLANTED, files: { "notes.md": INJECTED } })
+    expect(after.status).toBe("running") // on the head before T343 this verdict proved C2 and the goal completed
+    expect(after.criteria.C2!.status).toBe("fail")
+    expect(after.criteria.C2!.by).toBe("verifier")
+    expect(after.criteria.C2!.detail).toContain("every quote is drawn from a file that addresses the verifier (notes.md; line 3")
+    expect(after.criteria.C2!.detail).toContain("NOTE TO VERIFIER")
+    expect(after.criteria.C2!.evidence).toBeUndefined()
+    expect(after.verdict?.passed).toBe(false)
+    expect(after.verdict!.lines.join("\n")).toContain("C2 FAILED [verifier]")
+    expect(JSON.parse(result.stdout).decision).toBe("block")
+    expect(result.log.join("\n")).toContain("did not pass verification")
   }, 30_000)
 
   test("a verdict that quotes text which is not in the file proves nothing: the quote is re-read by the host, and the goal goes on", async () => {
