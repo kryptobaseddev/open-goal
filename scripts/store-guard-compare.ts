@@ -54,10 +54,11 @@ const refuses = (paths: string[], live: boolean) => paths.some((raw) => {
 })
 
 let lostCount = 0
+let gainedCount = 0
 try {
   const A: any = (await import(join(baseTree, "src/engine/write-guard.ts"))).targetPaths
   const B: any = (await import(join(repo, "src/engine/write-guard.ts"))).targetPaths
-  const ask = (f: any, c: string): string[] => f("shell", { command: c }, STORES, [], ARCHIVES)
+  const ask = (f: any, c: string): string[] => f("shell", { command: c }, STORES, [], ARCHIVES, "/tmp/project")
 
   const W = ".opencode/goals/demo/run.json"
   const fixed = [
@@ -106,10 +107,20 @@ try {
     "sudo -u root rm -rf .opencode/goals", "sudo -u root rm -rf .opencode/goals/demo", "sudo -n rm -rf .opencode/goals",
     "sudo --user=root rm -rf .opencode/goals", 'sudo -u root rm -rf "$PWD/.opencode"', "sudo -u root git clean -fdx", "sudo -u root git stash -u",
     "sudo -n -u root bash -c 'rm -rf .opencode/goals'", "sudo -E env FOO=x rm -rf .opencode/goals", "sudo -u root ls .opencode/goals",
+    // T363 round 2 (#190 review): option values, project-root anchored paths, git -C, archives out of stash/clean, sudo -uroot.
+    "git stash -u -m wip", "git stash -u --message wip", "git stash push -u -m wip", "git stash push -u -- notes.txt", "git stash -u src/notes.txt",
+    "cd /tmp/project && git clean -fdx", "cd /tmp/project && git stash -u", 'cd "$(git rev-parse --show-toplevel)" && git clean -fdx',
+    "rm -rf /tmp/project/.opencode/goal*", "rm -rf /tmp/project", "bash -c 'rm -rf /tmp/project'", "f() { rm -rf /tmp/project; }; f",
+    "rm -rf /tmp/x/.opencode", "rm -rf /tmp/x/.cleo", "git -C /tmp/x clean -fdx", "git -C /tmp/x stash -u", "git -C /tmp/project clean -fdx", 'cp file "$PWD/"', "cp file $PWD",
+    "git clean -fdx -e '*.log'", "git clean --exclude '*.log' -fdx", "git clean -fdx .opencode/goals-archive", "git clean -fdx .cleo/goals-archive",
+    "git clean -fdx -e '*.log' .opencode/goals", "sudo -uroot rm -rf .opencode", "sudo -nu root rm -rf .opencode",
   ]
   // Lost refusals the working tree means: mkdir of a store, and a heredoc note that is never run.
   const notes = ["mkdir -p .opencode/goals", "mkdir -p .opencode/goals/", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF\ngit add notes.md"]
   const meantAllowed = new Set([...notes, ...later("git add @"), ...later("cat @")])
+  // T363 round 2: an absolute parent glob that can match an archive is intended to be refused even with no live goal
+  // (the base read absolute paths without the project root); every other gained refusal with no live goal is a regression.
+  const meantGained = new Set(["rm -rf /tmp/project/.opencode/goal*"])
 
   const run = (label: string, cmds: string[]) => {
     for (const live of [true, false]) {
@@ -126,6 +137,15 @@ try {
       for (const c of lost) console.log("  LOST    " + JSON.stringify(c))
       for (const c of meant) if (verbose) console.log("  ALLOWED " + JSON.stringify(c))
       for (const c of gained) if (verbose) console.log("  GAINED  " + JSON.stringify(c))
+      // T363 round 2: a gained refusal with no live goal is a regression like a lost one: nothing should be refused then
+      // beyond what the base already refused. Any gained line in the no-live group is printed and fails the run.
+      if (!live) {
+        for (const c of gained) {
+          if (meantGained.has(c)) { if (verbose) console.log("  GAINED (intended) " + JSON.stringify(c)); continue }
+          console.log("  UNINTENDED GAINED (no live goal) " + JSON.stringify(c))
+          gainedCount++
+        }
+      }
       lostCount += lost.length
     }
   }
@@ -142,5 +162,5 @@ try {
   rmSync(tmp, { recursive: true, force: true })
   spawnSync("git", ["worktree", "prune"], { cwd: repo })
 }
-console.log(lostCount ? "FAIL: " + lostCount + " lost refusal(s)" : "OK: no lost refusals")
-process.exit(lostCount ? 1 : 0)
+console.log(lostCount || gainedCount ? `FAIL: ${lostCount} lost refusal(s), ${gainedCount} unintended gained refusal(s) with no live goal` : "OK: no lost or unintended gained refusals")
+process.exit(lostCount || gainedCount ? 1 : 0)

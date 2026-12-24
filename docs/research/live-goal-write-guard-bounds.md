@@ -24,8 +24,13 @@ forms that reach a store without naming it: `git clean -fdx`/`-fd` and
 `git stash -u`/`--include-untracked` when the working tree reaches a store;
 `bash -c` / `sh -c` command strings (checked recursively like the outer command);
 absolute or `$PWD`-written parents of a store such as `rm -rf "$PWD/.opencode"`
-and `.opencode`; and `sudo` with options (`sudo -u root rm ...`) skipped like a
-plain `sudo` prefix. A refused write names
+and `.opencode`; and `sudo` with options (`sudo -u root rm ...`, attached
+`-uroot`) skipped like a plain `sudo` prefix. The project root is passed into
+the guard, so absolute paths, `cd` and `git -C` resolve against it (a path in
+another directory, `rm -rf /tmp/x/.opencode` or `git -C /tmp/x clean -fdx`,
+passes); `git stash`/`git clean` parse value-taking options (`-m wip`) and
+pathspecs, and keep archives out of their branches; `cp file "$PWD/"` is a
+copy into the directory, not a store parent. A refused write names
 the supported tools: `goal_progress`, `goal_wait`, `goal_block`, `goal_flag`,
 `goal_claim`, `goal_manage`, `goal_recover_divergence`.
 
@@ -45,9 +50,10 @@ supported tool and that `run.json` is unchanged. Its captured shapes:
 | `python3 -c "open('run.json','w').write(...)"` | **refused** |
 | `sed -i '' 's/paused/running/' run.json` | **refused** |
 | `mv /dev/null run.json` | **refused** |
-| `git clean -fdx` · `git clean -fd` · `git stash -u` · `git stash --include-untracked` | **refused** (working tree reaches the store) |
+| `git clean -fdx` · `git clean -fd` · `git stash -u` · `git stash -u -m wip` · `git stash --include-untracked` | **refused** (working tree reaches the store; archives excluded) |
 | `bash -c 'rm -rf .opencode/goals/demo/run.json'` · `sh -c "rm -rf .opencode/goals"` | **refused** |
-| `rm -rf "$PWD/.opencode"` · `rm -rf <project>/.opencode` · `sudo -u root rm -rf .opencode/goals` | **refused** |
+| `rm -rf "$PWD/.opencode"` · `rm -rf <project>/.opencode` · `rm -rf <project>` · `sudo -u root rm -rf .opencode/goals` · `sudo -uroot rm -rf .opencode` | **refused** |
+| `rm -rf /tmp/x/.opencode` · `git -C /tmp/x clean -fdx` · `cp file "$PWD/"` · `git stash push -u -- notes.txt` | **allowed** (other directory, copy into cwd, limited stash) |
 | `cat run.json` · `grep -c version run.json` · `ls -la .opencode/goals/demo` | **allowed** (reads) |
 | `python3 -c "import json;print(json.load(open('run.json'))['status'])"` | **allowed** (read interpreter) |
 

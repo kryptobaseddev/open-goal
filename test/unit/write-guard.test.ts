@@ -207,13 +207,96 @@ test("T363: bash -c and sh -c command strings are checked like the outer command
 })
 
 test("T363: absolute and $PWD-written parents of a store are refused, but siblings and files beside the store pass", () => {
+  const ROOT = "/tmp/project"
   for (const command of ['rm -rf "$PWD/.opencode"', "rm -rf $PWD/.opencode", "rm -rf /tmp/project/.opencode", "rm -rf /tmp/project/.opencode/", "rm -rf .opencode", "rm -rf ./.opencode", 'rm -rf "$PWD"', "rm -rf ."])
-    expect(shellWriteTargets(command, LEGACY), command).toContain(".opencode/goals")
-  expect(shellWriteTargets('rm -rf "$PWD/.cleo"', CANONICAL)).toEqual([".cleo/goals"])
+    expect(shellWriteTargets(command, LEGACY, [], "", [], ROOT), command).toContain(".opencode/goals")
+  expect(shellWriteTargets('rm -rf "$PWD/.cleo"', CANONICAL, [], "", [], ROOT)).toEqual([".cleo/goals"])
   for (const command of ["rm -rf .opencode/notes.txt", "rm -rf .opencode/goals-archive", "rm -rf src", "rm -rf /tmp/other", "echo x > .opencode/notes.txt", "echo x > /tmp/project/.opencode/notes.txt"])
-    expect(shellWriteTargets(command, LEGACY), command).toEqual([])
+    expect(shellWriteTargets(command, LEGACY, [], "", [], ROOT), command).toEqual([])
   expect(targetPaths("shell", { command: "git clean -fdx", workdir: ".opencode" }, LEGACY)).toEqual([".opencode/goals"])
   expect(targetPaths("shell", { command: "rm -rf .opencode", workdir: "/tmp/project" }, LEGACY)).toEqual([".opencode/goals"])
+})
+
+const T363B_ALL = [".cleo/goals", ".cleo/goals-archive", ".opencode/goals", ".opencode/goals-archive"] as const
+const T363B_ARCHIVES = [".cleo/goals-archive", ".opencode/goals-archive"] as const
+const t363b = (command: string, root = "/tmp/project", cwd = "") => shellWriteTargets(command, T363B_ALL, [], cwd, T363B_ARCHIVES, root)
+
+test("T363 round 2: project root anchors cd, $(git rev-parse --show-toplevel), absolute paths and git -C", () => {
+  const ROOT = "/tmp/project"
+  for (const command of [
+    "cd /tmp/project && git clean -fdx",
+    "cd /tmp/project && git stash -u",
+    "cd /tmp/project && git stash -u -m wip",
+    'cd "$(git rev-parse --show-toplevel)" && git clean -fdx',
+    "git -C /tmp/project clean -fdx",
+    'git -C "$PWD" clean -fdx',
+    "rm -rf /tmp/project",
+    "bash -c 'rm -rf /tmp/project'",
+    "f() { rm -rf /tmp/project; }; f",
+  ]) {
+    const found = t363b(command)
+    expect(found, command).toContain(".opencode/goals")
+    expect(found, command).not.toContain(".opencode/goals-archive")
+    expect(found, command).not.toContain(".cleo/goals-archive")
+  }
+  for (const command of ["rm -rf /tmp/project/.opencode/goal*", "rm -rf '/tmp/project'/.opencode/goal*"]) {
+    const found = t363b(command)
+    expect(found, command).toEqual(expect.arrayContaining([".opencode/goals", ".opencode/goals-archive"]))
+  }
+  // Other directories are not this project; $PWD is the real cwd.
+  for (const command of [
+    "rm -rf /tmp/x/.opencode",
+    "rm -rf /tmp/x/.cleo",
+    "git -C /tmp/x clean -fdx",
+    "git -C /tmp/x stash -u",
+    "git -C /tmp/x rm -rf .opencode/goals",
+    "cd /tmp/x && rm -rf .opencode",
+    'cp file "$PWD/"',
+    "cp file $PWD",
+    "cd /tmp && git stash -u",
+    "cd /tmp && git clean -fdx",
+    "cd /tmp/project/src && git clean -fdx",
+  ])
+    expect(t363b(command), command).toEqual([])
+  expect(t363b('cp file "$PWD/"', "/tmp/elsewhere")).toEqual([])
+  expect(t363b('cp file "$PWD/"', "/tmp/project", "/tmp/project/src")).toEqual([])
+  expect(t363b('rm -rf "$PWD/.opencode"', "/tmp/project", "/tmp/elsewhere")).toEqual([])
+  expect(t363b('cd /tmp/project && rm -rf .opencode', "/tmp/project")).toEqual([".opencode/goals"])
+})
+
+test("T363 round 2: git clean/stash parse value options, obey pathspecs and keep archives out", () => {
+  for (const command of [
+    "git stash -u -m wip",
+    "git stash -u --message wip",
+    "git stash push -u -m wip",
+    "git stash push --include-untracked --message=wip",
+    "git stash save -u wip message",
+    "git clean -fdx",
+    "git clean -fdx -e '*.log'",
+    "git clean -fdx --exclude '*.log'",
+    "git clean --force -d -x",
+  ]) {
+    expect(t363b(command), command).toEqual([".cleo/goals", ".opencode/goals"])
+  }
+  for (const command of [
+    "git stash push -u -- notes.txt",
+    "git stash -u src/notes.txt",
+    "git stash pop",
+    "git stash list -u",
+    "git clean -fdx src",
+    "git clean -fdx .opencode/goals-archive",
+    "git clean -fdx .cleo/goals-archive",
+  ])
+    expect(t363b(command), command).toEqual([])
+  // A pathspec naming the live store is refused even with options before it.
+  expect(t363b("git stash push -u -m wip -- .opencode/goals/demo/run.json")).toEqual([".opencode/goals/demo/run.json"])
+  expect(t363b("git clean -fdx -e '*.log' .opencode/goals")).toEqual([".opencode/goals"])
+})
+
+test("T363 round 2: sudo -uroot and other attached options do not hide the command", () => {
+  for (const command of ["sudo -uroot rm -rf .opencode", "sudo -uroot rm -rf /tmp/project/.opencode", "sudo -nu root rm -rf .opencode", "sudo --user=root rm -rf .opencode"])
+    expect(t363b(command), command).toEqual([".opencode/goals"])
+  expect(t363b("sudo -uroot ls .opencode/goals")).toEqual([])
 })
 
 test("T363: sudo options (sudo -u root, -n, --user=root) are skipped like a plain sudo prefix", () => {
