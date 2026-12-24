@@ -137,20 +137,12 @@ test("a branch switch, a commit and a stash are seen", async () => {
   await expectSeen(root, () => void git(root, "stash", "-q"))
 })
 
-test("an edit in a linked worktree inside the project, and a commit in one outside it, are seen", async () => {
+test("an edit in another linked worktree is seen", async () => {
   const root = await repo()
-  const inside = join(root, ".worktrees", "wt")
-  git(root, "worktree", "add", "-q", "-b", "wt", inside)
-  // T346: a worktree outside the project is signed by its listing (HEAD, branch), and its probe reads exactly that.
-  const outside = join(scratch, `linked${n}`)
-  git(root, "worktree", "add", "-q", "-b", "out", outside)
+  const linked = join(scratch, `linked${n}`)
+  git(root, "worktree", "add", "-q", "-b", "wt", linked)
   await settle()
-  await expectSeen(root, () => writeFileSync(join(inside, "a.txt"), "LINK\n"))
-  await settle()
-  await expectSeen(root, () => {
-    writeFileSync(join(outside, "a.txt"), "OUT\n")
-    git(outside, "commit", "-q", "-am", "outside")
-  })
+  await expectSeen(root, () => writeFileSync(join(linked, "a.txt"), "LINK\n"))
 })
 
 test("a probe it cannot read falls back to git", async () => {
@@ -607,8 +599,7 @@ test("(a) core.autocrlf on the section header line", async () => {
 
 test("(b) eol=crlf attributes in a linked worktree", async () => {
   const root = await repo()
-  // T346: inside the project, where the fingerprint reads a linked worktree's state (one outside is signed by its HEAD and branch).
-  const tree = join(root, ".worktrees", `wt${n}`)
+  const tree = join(scratch, `wt${n}`)
   git(root, "worktree", "add", "-q", "-b", `side${n}`, tree)
   writeFileSync(join(tree, ".gitattributes"), "*.txt eol=crlf\n")
   await noFalseProgress(tree, join(tree, "a.txt"))

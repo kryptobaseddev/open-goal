@@ -11,11 +11,11 @@ import { type Lineage, withLineage } from "./lineage-store"
 import type { AmendmentRequest } from "./amendments"
 import { resolveStoreRoots, type StoreRoots } from "./store-root"
 import { writeAtomic } from "../util/atomic"
-import { type ProbeSlot, type ProbeWait, parseProbe, type SavedProbe, serializeProbe } from "../util/git"
+import { type ProbeSlot, type ProbeWait, parseProbe, type SavedProbe, serializeProbe, type TreeCache } from "../util/git"
 import { ADR_DECISIONS_PATH } from "../contract/adr-guard"
 
 /** T342: the tick's stat probe, the one that last missed, and the probe's state (a rebuild's wait, or unsupported for a run), beside run.json. */
-const PROBE_FILES = ["probe.json", "probe.stale.json", "probe.state.json"] as const
+const PROBE_FILES = ["probe.json", "probe.stale.json", "probe.state.json", "probe.trees.json"] as const
 
 function readStateFile(path: string): (Partial<ProbeWait> & { unsupported?: string; run?: string }) | undefined {
   try {
@@ -230,6 +230,32 @@ export class Store {
       }
     } catch {
       // A probe that cannot be kept only means the next tick runs git.
+    }
+  }
+
+  /** T346: the tick's cache of each linked worktree's last read (probe.trees.json), for the run `run`; empty when absent or another run's. */
+  readTreeCache(slug: string, run?: string): TreeCache {
+    try {
+      const saved = JSON.parse(readFileSync(join(this.locate(slug), PROBE_FILES[3]), "utf8")) as { run?: string; trees?: TreeCache }
+      if (saved?.run !== run || !saved.trees || typeof saved.trees !== "object") return {}
+      const trees: TreeCache = {}
+      for (const [path, entry] of Object.entries(saved.trees))
+        if (typeof entry?.hash === "string" && typeof entry.at === "number") trees[path] = { hash: entry.hash, at: entry.at }
+      return trees
+    } catch {
+      return {}
+    }
+  }
+
+  /** T346: keeps the cache, renamed over probe.trees.json and not fsynced (a lost cache only means more reads). Never throws. */
+  keepTreeCache(slug: string, trees: TreeCache, run?: string): void {
+    try {
+      const path = join(this.locate(slug), PROBE_FILES[3])
+      const tmp = `${path}.${process.pid}.tmp`
+      writeFileSync(tmp, JSON.stringify({ run, trees }), { mode: 0o600 })
+      renameSync(tmp, path)
+    } catch {
+      // The next tick reads the worktrees again.
     }
   }
 

@@ -14,7 +14,7 @@ import { GitOutputOverflow } from "../util/git"
 /** What a Stop-time observer can see, injected so the recorder is testable. */
 export type RecordInputs = {
   /** The repository fingerprint now (git), or undefined when it cannot be taken; given the run, whose fingerprint a stored stat probe must match (T342). */
-  fingerprint: (state: RunState) => string | undefined | Promise<string | undefined>
+  fingerprint: (state: RunState) => FingerprintReading | Promise<FingerprintReading>
   /** The raw harness Stop payload, if the harness passed one. */
   payload?: string
   /** Read a transcript the payload points at. Absent/unreadable is fine. */
@@ -23,6 +23,9 @@ export type RecordInputs = {
   readTranscriptFrom?: (path: string, offset: number, ino?: number) => TranscriptBytes | undefined
   now?: number
 }
+
+/** A fingerprint, or (T346) one taken with some linked worktrees not read this turn: `partial`, and undefined when one was never read. */
+export type FingerprintReading = string | undefined | { fingerprint: string | undefined; partial: boolean }
 
 /** T270: how many bytes each half of a cursor's content anchor covers. */
 const ANCHOR = 4096
@@ -157,10 +160,18 @@ export async function recordTurn(state: RunState, _contract: Contract, inputs: R
 
   // The fingerprint is the only progress the observer can measure itself.
   let changed = false
+  // T346: a turn whose fingerprint left linked worktrees unread and saw no change counts neither as progress nor as a stall.
+  let unseen = false
   try {
-    const fp = await inputs.fingerprint(state)
+    const reading = await inputs.fingerprint(state)
+    const { fingerprint: fp, partial } = typeof reading === "object" ? reading : { fingerprint: reading, partial: false }
     changed = fp !== undefined && fp !== state.fingerprint
-    state.fingerprint = fp
+    // A worktree never read leaves the fingerprint unknown: the run keeps the last one, so its first read is compared with that.
+    if (!(partial && fp === undefined)) state.fingerprint = fp
+    if (partial && !changed) {
+      unseen = true
+      couldNotSee.push("the repository fingerprint in full (some linked worktrees were not read before the tick's budget ran out; this turn counts neither as progress nor as a stall)")
+    }
   } catch (error) {
     couldNotSee.push(error instanceof GitOutputOverflow ? error.gap : "the repository fingerprint (it could not be taken)")
   }
@@ -213,7 +224,7 @@ export async function recordTurn(state: RunState, _contract: Contract, inputs: R
   }
 
   const progress = changed || progressCall
-  state.counters.noProgress = progress ? 0 : (state.counters.noProgress ?? 0) + 1
+  state.counters.noProgress = progress ? 0 : (state.counters.noProgress ?? 0) + (unseen ? 0 : 1)
   state.pending = undefined
   state.turnFacts = { tools: mined?.toolCalls ?? 0, goalCalls: progressCall ? 1 : 0, stepsChanged: false, progressRecorded: progressCall }
   state.updatedAt = inputs.now ?? Date.now()
