@@ -11,7 +11,7 @@ import { resolve } from "node:path"
 import type { CleoReader } from "../engine/cleo-rollup"
 import { resetContractProvider } from "../contract/provider"
 import { Store } from "../engine/store"
-import { tick as engineTick, TICK_LIMITS, tickDeadlineAt } from "../engine/tick"
+import { tick as engineTick, TICK_LIMITS, TICK_WRITE_MARGIN_MS, tickDeadlineAt } from "../engine/tick"
 import { readTranscriptFrom } from "../engine/tick-record"
 import { measuredFingerprint, type ProbeSlot } from "../util/git"
 import { why } from "../util/why"
@@ -37,6 +37,16 @@ export type TickOptions = {
 
 /** What one tick prints on stdout, exactly (empty when no goal is live), and its exit code; its stderr lines went to log. */
 export type TickOutput = { stdout: string; exit: 0 }
+
+/** T352: when worktree reads must stop starting. A share of the remaining deadline, except the would-pause 3/4 read:
+ *  that is capped at deadline minus TICK_WRITE_MARGIN_MS so the in-flight reads and the run/ledger writes fit inside the
+ *  Stop deadline, but never below a quarter of the remaining time. */
+export function worktreeReadDeadline(now: number, deadlineAt: number, share: number): number {
+  const remaining = Math.max(0, deadlineAt - now)
+  if (share < 3 / 4) return now + remaining * share
+  const capped = Math.min(remaining * 3 / 4, remaining - TICK_WRITE_MARGIN_MS)
+  return now + Math.max(remaining / 4, capped)
+}
 
 /** T346: the real path of the run's bound workspace, read first by the fingerprint; none when unbound or unresolvable. */
 function workspaceOf(store: Store, slug: string, root: string): string[] {
@@ -69,7 +79,7 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
     const deadlineAt = tickDeadlineAt(env, origin)
     // T346: linked worktree reads stop starting a quarter of the way to the deadline, leaving the rest to the checks (the workspace is always
     // read); three quarters on a turn that could pause the run as stalled, so that pause rests on a full reading wherever one fits.
-    const readsBy = (share: number) => Date.now() + Math.max(0, deadlineAt - Date.now()) * share
+    const readsBy = (share: number) => worktreeReadDeadline(Date.now(), deadlineAt, share)
     const result = await engineTick({
       root,
       store,
