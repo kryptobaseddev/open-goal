@@ -11,8 +11,9 @@
 //                --disable apps --disable plugins` (apps and plugins off in that call too, since their bundled servers
 //                cannot be disabled one by one) and each configured server is then disabled by name
 //                (`-c mcp_servers.<name>.enabled=false`), with apps and plugins off in the round as well; the user's model
-//                and provider are kept. `codex exec --help` (0.179.0) has no approval-policy flag (only --approve-for-me
-//                and the bypass flag) and non-interactive exec prompts for nothing, so no approval policy is pinned.
+//                and provider are kept. `-c approval_policy="never"` pins approvals off (T344): by source reading of
+//                codex 0.179.0 a user config with `approvals_reviewer = "auto_review"` could otherwise route an approval
+//                request through automatic review and let an escalation out of the sandbox.
 // Every runner also keeps to:
 //   - the prompt goes in on stdin and never on the command line;
 //   - the environment is passed through with OCGOAL_VERIFIER_CHILD=1, so a Stop hook that fires inside the round starts no
@@ -314,12 +315,14 @@ const CODEX_LIST_MS = 5_000
  * Codex's hooks off (round 2: the flag exists and works; OCGOAL_VERIFIER_CHILD stays as a second guard). The user's config
  * is still read, so their model and provider are kept. `--json` is the JSONL event stream parsed above;
  * `--skip-git-repo-check` lets the round run in a project root that is not a Git repository, and changes nothing in one
- * that is. `codex exec --help` (0.179.0) has no approval-policy flag (only --approve-for-me and the bypass flag) and
- * non-interactive exec prompts for nothing, so no approval policy is pinned. Verified: every flag in `codex exec --help`
- * (0.179.0); what the rules, the `enabled` key and the features do in the documentation. Not observed live.
+ * that is. T344: `-c approval_policy="never"` pins approvals off, because by source reading of codex 0.179.0 a user config
+ * with `approvals_reviewer = "auto_review"` could otherwise route an approval request through automatic review and let an
+ * escalation out of the sandbox; `-c` overrides a configuration key ("Override a legacy configuration key", the help).
+ * Verified: every flag in `codex exec --help` (0.179.0); what the rules, the `enabled` key, the features and
+ * `approval_policy` do in the documentation. Not observed live.
  */
 export function codexVerifierArgv(servers: readonly string[] = []): string[] {
-  return ["exec", "--sandbox", "read-only", "--ignore-rules", "--disable", "hooks", "--json", "--skip-git-repo-check", "--disable", "apps", "--disable", "plugins", ...servers.flatMap((name) => ["-c", `mcp_servers.${name}.enabled=false`])]
+  return ["exec", "--sandbox", "read-only", "--ignore-rules", "--disable", "hooks", "-c", 'approval_policy="never"', "--json", "--skip-git-repo-check", "--disable", "apps", "--disable", "plugins", ...servers.flatMap((name) => ["-c", `mcp_servers.${name}.enabled=false`])]
 }
 
 /**

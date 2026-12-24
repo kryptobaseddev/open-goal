@@ -184,7 +184,7 @@ describe.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("Codex's runner (T210)", () => {
     const out = await run(stubEnv(stub.dir, { stdout: codexJsonl(answer) }), { readRoots: ["/tmp/extra-a"] })
     // the answer is the LAST agent_message, as the documentation's event stream carries it
     expect(out).toEqual({ done: "completed", text: answer, model: null })
-    expect(stub.recorded().argv).toEqual(["exec", "--sandbox", "read-only", "--ignore-rules", "--disable", "hooks", "--json", "--skip-git-repo-check", "--disable", "apps", "--disable", "plugins"])
+    expect(stub.recorded().argv).toEqual(["exec", "--sandbox", "read-only", "--ignore-rules", "--disable", "hooks", "-c", 'approval_policy="never"', "--json", "--skip-git-repo-check", "--disable", "apps", "--disable", "plugins"])
     expect(stub.recorded().argv).toEqual(codexVerifierArgv())
     // the listing call disabled apps and plugins too, so no plugin-bundled server was named
     expect(stub.recorded().listArgv).toEqual(["mcp", "list", "--json", "--disable", "apps", "--disable", "plugins"])
@@ -207,6 +207,8 @@ describe.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("Codex's runner (T210)", () => {
       "--ignore-rules",
       "--disable",
       "hooks",
+      "-c",
+      'approval_policy="never"',
       "--json",
       "--skip-git-repo-check",
       "--disable",
@@ -309,7 +311,7 @@ describe.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("Codex's runner (T210)", () => {
   test("a non-zero exit is a failure whose cause names the exit code, read back through the watchdog", async () => {
     const out = await run(stubEnv(stub.dir, { mode: "fail" }))
     expect(out.done).toBe("failed")
-    expect(out.cause).toContain(`${CODEX_RUNNER} --sandbox read-only --ignore-rules --disable hooks --json --skip-git-repo-check --disable apps --disable plugins exited with code 3`)
+    expect(out.cause).toContain(`${CODEX_RUNNER} --sandbox read-only --ignore-rules --disable hooks -c approval_policy="never" --json --skip-git-repo-check --disable apps --disable plugins exited with code 3`)
   })
 
   test("a round that outlives its budget is killed, together with the watchdog and the process it spawned, and says what the budget was", async () => {

@@ -103,14 +103,20 @@ await runTick(process.env.STOP_PAYLOAD!, { projectRoot: process.env.HOST_ROOT!, 
   host.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
     said += chunk
   })
-  // the round is running once the stub has written its pid
+  // the round is running once the stub has written its pid. T344: the stub creates the file before it holds its content, so
+  // the wait is for a pid that parses (the round used to be read as started on an empty file, 2 runs in 5 failing).
   const pidFile = join(stub.dir, "recorded", "pid")
-  for (let i = 0; i < 900 && !existsSync(pidFile); i++) {
+  let stubPid = 0
+  for (let i = 0; i < 900 && !(stubPid > 0); i++) {
     if (host.exitCode !== null || host.signalCode !== null) throw new Error(`the host ended before its round started (${host.exitCode ?? host.signalCode}):\n${said}`)
-    await new Promise((r) => setTimeout(r, 20))
+    try {
+      stubPid = Number(readFileSync(pidFile, "utf8").trim())
+    } catch {
+      stubPid = 0 // not there yet
+    }
+    if (!(stubPid > 0)) await new Promise((r) => setTimeout(r, 20))
   }
-  expect(existsSync(pidFile)).toBe(true)
-  const stubPid = Number(readFileSync(pidFile, "utf8"))
+  expect(stubPid).toBeGreaterThan(0)
   expect(alive(stubPid)).toBe(true)
 
   // SIGTERM to the host: its own listener runs (the library installed none and removed none), and the host lives on
