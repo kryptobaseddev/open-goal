@@ -206,7 +206,7 @@ describe.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("a verifier criterion on the Stop 
     expect(after.criteria.C2!.by).toBe("verifier")
     expect(after.criteria.C2!.detail).toMatch(/^proven with 1 quote\(s\)/)
     // rules off, apps and plugins off, no MCP server configured here (the stub's list is empty), the sandbox read-only
-    expect(stub.recorded().argv).toEqual(["exec", "--sandbox", "read-only", "--ignore-rules", "--disable", "hooks", "--json", "--skip-git-repo-check", "--disable", "apps", "--disable", "plugins"])
+    expect(stub.recorded().argv).toEqual(["exec", "--sandbox", "read-only", "--ignore-rules", "--disable", "hooks", "-c", 'approval_policy="never"', "--json", "--skip-git-repo-check", "--disable", "apps", "--disable", "plugins"])
     expect(stub.recorded().childEnv).toBe("1")
     expect(stub.recorded().stdin).toContain("Then reply with ONLY a fenced json block as your final message:")
     expect(events.find((e) => e.type === "verifier-transcript")).toMatchObject({ type: "verifier-transcript", source: "tick", runner: "codex exec", done: "completed", by: "verifier" })
