@@ -1,7 +1,7 @@
 import { afterAll, expect, test } from "bun:test"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
 import { initialRun, setStatus } from "../../src/engine/state"
 import { onTurnEnd, type LoopHost, type SessionFacts } from "../../src/engine/turn-application"
@@ -337,6 +337,18 @@ test("a measurement that builds a probe never refreshes the index, whatever diff
   expect([after.ino, after.mtimeNs, after.size]).toEqual([before.ino, before.mtimeNs, before.size])
 })
 
+test("any other measurement honours a diff.autoRefreshIndex the user set", async () => {
+  const root = await repo()
+  git(root, "config", "diff.autoRefreshIndex", "false")
+  utimesSync(join(root, "a.txt"), new Date(), new Date(Date.now() + 5000))
+  const before = statSync(join(root, ".git", "index"), { bigint: true })
+  writeFileSync(log, "")
+  await measuredFingerprint(root, env)
+  expect(readFileSync(log, "utf8")).not.toContain("autoRefreshIndex")
+  const after = statSync(join(root, ".git", "index"), { bigint: true })
+  expect([after.ino, after.mtimeNs, after.size]).toEqual([before.ino, before.mtimeNs, before.size])
+})
+
 test("an unreadable tracked file is left to git, which still answers", async () => {
   const root = await repo()
   await probed(root)
@@ -489,7 +501,7 @@ test("over PROBE_MAX_PATHS, or on a symbolic branch ref, the probe is unsupporte
   }
 }, 60000)
 
-test("a submodule is measured by git, with diff.autoRefreshIndex pinned, and never probed", async () => {
+test("a submodule is its commit and whether it is dirty, as git's diff describes it, with no git call beyond the plain path", async () => {
   const root = await repo()
   const lib = join(scratch, `lib${n}`)
   git(scratch, "init", "-q", "-b", "main", lib)
@@ -498,21 +510,124 @@ test("a submodule is measured by git, with diff.autoRefreshIndex pinned, and nev
   git(lib, "commit", "-q", "-m", "lib")
   git(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "lib")
   git(root, "commit", "-q", "-m", "submodule")
-  writeFileSync(join(root, "lib", "l.txt"), "dirty\n")
   await settle()
-  writeFileSync(log, "")
-  const fp = await probed(root)
-  expect(fp).toBe((await truth(root))!)
-  expect(readFileSync(log, "utf8")).toContain("-c diff.autoRefreshIndex=false diff HEAD --no-color --submodule=short --ignore-submodules=none -- :(top)lib")
+  const clean = await probed(root)
   expect(slots.get(root)?.unsupported).toBe("a submodule")
-  await settle()
-  writeFileSync(log, "")
-  expect(await probed(root)).toBe(fp!)
-  expect(readFileSync(log, "utf8")).not.toMatch(/--stage|--ignored/)
+  const tick = async () => {
+    await settle()
+    writeFileSync(log, "")
+    const fp = await probed(root)
+    expect(fp).toBe((await truth(root))!)
+    const calls = readFileSync(log, "utf8").split("\n").filter(Boolean)
+    expect(calls.length).toBeLessThanOrEqual(4)
+    expect(calls.some((args) => /--submodule|--stage|--ignored/.test(args))).toBe(false)
+    return fp
+  }
+  writeFileSync(join(root, "lib", "l.txt"), "dirty\n")
+  const dirty = await tick()
+  expect(dirty).not.toBe(clean!)
+  // More edits inside a dirty submodule are no change to git's diff of it (before T339 too).
+  writeFileSync(join(root, "lib", "l.txt"), "dirtier\n")
+  expect(await tick()).toBe(dirty!)
   writeFileSync(join(root, "lib", "l.txt"), "l\n")
-  expect(await probed(root)).not.toBe(fp!)
+  expect(await tick()).toBe(clean!)
+  git(join(root, "lib"), "commit", "-q", "--allow-empty", "-m", "one")
+  const one = await tick()
+  expect(one).not.toBe(clean!)
+  git(join(root, "lib"), "commit", "-q", "--allow-empty", "-m", "two")
+  const two = await tick()
+  expect(two).not.toBe(one!)
+  // A packed ref is read too.
+  git(join(root, "lib"), "pack-refs", "--all")
+  expect(await tick()).toBe(two!)
 })
 
+// T342 review round 3: wherever git converts, however it is configured, a stat-only change (a touch, git status, git add of the same
+// content) and a CRLF save that converts to HEAD's content move nothing, from the run's first tick on.
+async function noFalseProgress(root: string, file: string, environment: Record<string, string | undefined> = env) {
+  const slot: ProbeSlot = {}
+  const measure = async () => {
+    const fp = await measuredFingerprint(root, environment, { probe: slot })
+    slot.fingerprint = fp
+    return fp
+  }
+  // A new file, then the CRLF save, before the run's first tick.
+  writeFileSync(join(root, `new${n}.txt`), "new\n")
+  writeFileSync(file, "aaaa\r\n")
+  await settle()
+  const first = await measure()
+  expect(first).toBe((await measuredFingerprint(root, environment))!)
+  // Unsupported, or (with GIT_CONFIG_SYSTEM) no probe at all.
+  expect(slot.probe).toBeUndefined()
+  const now = new Date()
+  const dir = dirname(file)
+  // The user's own git, under the same settings.
+  const run = (...args: string[]) => expect(Bun.spawnSync([real, ...args], { cwd: dir, env: { ...base, GIT_CONFIG_SYSTEM: environment.GIT_CONFIG_SYSTEM } }).exitCode).toBe(0)
+  for (const step of [() => utimesSync(file, now, now), () => run("status", "--porcelain"), () => run("add", "--", basename(file)), () => utimesSync(file, now, new Date(Date.now() + 2000))]) {
+    step()
+    await settle()
+    expect(await measure()).toBe(first!)
+  }
+  writeFileSync(file, "changed\r\n")
+  expect(await measure()).not.toBe(first!)
+}
+
+test("(a) core.autocrlf on the section header line", async () => {
+  const root = await repo()
+  writeFileSync(join(root, ".git", "config"), `${readFileSync(join(root, ".git", "config"), "utf8")}[core] autocrlf = true\n`)
+  await noFalseProgress(root, join(root, "a.txt"))
+})
+
+test("(b) eol=crlf attributes in a linked worktree", async () => {
+  const root = await repo()
+  const tree = join(scratch, `wt${n}`)
+  git(root, "worktree", "add", "-q", "-b", `side${n}`, tree)
+  writeFileSync(join(tree, ".gitattributes"), "*.txt eol=crlf\n")
+  await noFalseProgress(tree, join(tree, "a.txt"))
+  // Measured from the main worktree, the linked one's state is part of the fingerprint too.
+  await noFalseProgress(root, join(tree, "sub", "b.txt"))
+})
+
+test("(c) a submodule or a symbolic branch ref, with core.autocrlf", async () => {
+  const root = await repo()
+  const lib = join(scratch, `lib${n}`)
+  git(scratch, "init", "-q", "-b", "main", lib)
+  writeFileSync(join(lib, "l.txt"), "l\n")
+  git(lib, "add", "-A")
+  git(lib, "commit", "-q", "-m", "lib")
+  git(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "lib")
+  git(root, "commit", "-q", "-m", "submodule")
+  git(root, "config", "core.autocrlf", "true")
+  await noFalseProgress(root, join(root, "a.txt"))
+  const alias = await repo()
+  git(alias, "symbolic-ref", "refs/heads/alias", "refs/heads/main")
+  git(alias, "symbolic-ref", "HEAD", "refs/heads/alias")
+  git(alias, "config", "core.autocrlf", "input")
+  await noFalseProgress(alias, join(alias, "a.txt"))
+})
+
+test("(d) core.autocrlf in the system gitconfig, and eol=crlf attributes deleted from the tree but still in the index", async () => {
+  const root = await repo()
+  const system = join(scratch, `system${n}`)
+  writeFileSync(system, "[core]\n\tautocrlf = true\n")
+  await noFalseProgress(root, join(root, "a.txt"), { ...env, GIT_CONFIG_SYSTEM: system })
+  const other = await repo()
+  writeFileSync(join(other, ".gitattributes"), "*.txt eol=crlf\n")
+  git(other, "add", ".gitattributes")
+  git(other, "commit", "-q", "-m", "attributes")
+  rmSync(join(other, ".gitattributes"))
+  await noFalseProgress(other, join(other, "a.txt"))
+})
+
+test("an in-place edit of an ignored .gitignore is seen", async () => {
+  const root = await repo()
+  writeFileSync(join(root, ".gitignore"), "sub/.gitignore\n")
+  git(root, "add", ".gitignore")
+  git(root, "commit", "-q", "-m", "ignore")
+  writeFileSync(join(root, "sub", ".gitignore"), "x.dat\n")
+  writeFileSync(join(root, "sub", "x.dat"), "dat\n")
+  await expectSeen(root, () => writeFileSync(join(root, "sub", ".gitignore"), "y.dat\n"))
+})
 test("a miss measures with git alone and names HEAD from the probe's git directory; a loose ref only, else rev-parse", async () => {
   const root = await repo()
   const slot: ProbeSlot = {}
