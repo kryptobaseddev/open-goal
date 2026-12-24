@@ -275,9 +275,21 @@ export async function treeState(cwd: string, env?: GitEnv): Promise<string> {
   return (await treeDetail(cwd, r.ok ? r.out.trim() : cwd, env, false)).hash
 }
 
-type WorktreeDetail = { text: string; trees?: { path: string; detail: TreeDetail }[] }
+/** `trees`: the linked worktrees whose state was read; `heads`: those signed by their listing alone (HEAD, branch); `unread`: those the deadline left unread. */
+type WorktreeDetail = { text: string; trees?: { path: string; detail: TreeDetail }[]; heads: string[]; unread: string[] }
 
-async function worktreeDetail(cwd: string, concurrency: number, top: string | Promise<string | undefined> | undefined, env: GitEnv | undefined, track: boolean): Promise<WorktreeDetail> {
+/** T346: `deadlineAt` (epoch ms) is when no further linked worktree's state is started. */
+export type WorktreeOptions = { deadlineAt?: number }
+
+// T346: a linked worktree's dirty state (its status and listings, git processes that stat its whole tree) is read only for the main
+// worktree and the worktrees inside it, the only ones a contract can bind as its workspace (`.worktrees/<slug>`, T099 and T116). Every
+// other worktree is signed by its listing alone, its HEAD and branch, so a commit there is still progress. On a clone of cleocode with
+// 169 worktrees outside the project, reading every one ran 682 git processes per tick (35 s wall, 213 s system CPU, past the 30 s Stop
+// deadline). Limit: uncommitted work in a worktree outside the project is not progress until it is committed. With `deadlineAt`, a
+// worktree not started by then is signed "unread" and named in `unread`, never an error.
+const insideProject = (path: string, main: string | undefined) => main !== undefined && (path === main || path.startsWith(`${main}/`))
+
+async function worktreeDetail(cwd: string, concurrency: number, top: string | Promise<string | undefined> | undefined, env: GitEnv | undefined, track: boolean, options: WorktreeOptions = {}): Promise<WorktreeDetail> {
   const listing = gitAsync(cwd, ["worktree", "list", "--porcelain"], env)
   // A listing that overflows while `top` is awaited is still raised below, by the await of `listing`, never as an unhandled rejection.
   listing.catch(() => {})
@@ -285,7 +297,12 @@ async function worktreeDetail(cwd: string, concurrency: number, top: string | Pr
   const [root, list] = await Promise.all([known === undefined ? gitAsync(cwd, ["rev-parse", "--show-toplevel"], env) : undefined, listing])
   const self = known ?? (root!.ok ? root!.out.trim() : cwd)
   const blocks = list.out.split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean)
+  // git lists the main worktree first; a bare repository has no main work tree to hold others.
+  const first = blocks[0]?.split("\n").map((line) => line.trim())
+  const main = first && !first.includes("bare") ? first.find((line) => line.startsWith("worktree "))?.slice("worktree ".length) : undefined
   let trees: WorktreeDetail["trees"] = []
+  const heads: string[] = []
+  const unread: string[] = []
   const signed = await mapLimit(blocks, concurrency, async (block) => {
     const lines = block.split("\n").map((line) => line.trim()).filter(Boolean)
     const path = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length)
@@ -294,14 +311,22 @@ async function worktreeDetail(cwd: string, concurrency: number, top: string | Pr
       return block
     }
     if (path === self) return block
+    if (!insideProject(path, main)) {
+      heads.push(path)
+      return block
+    }
+    if (options.deadlineAt !== undefined && Date.now() >= options.deadlineAt) {
+      unread.push(path)
+      return `${block}\nunread`
+    }
     const detail = await treeDetail(path, path, env, track)
     trees?.push({ path, detail })
     return `${block}\n${detail.hash}`
   })
-  return { text: signed.join("\n\n"), trees }
+  return { text: signed.join("\n\n"), trees, heads, unread }
 }
 
-/** HEAD/branch and dirty state of every linked worktree except cwd's (hashed by `fingerprint`): their work is invisible to the root diff,
+/** HEAD/branch of every linked worktree except cwd's, and the dirty state of those in the project (hashed by `fingerprint`): their work is invisible to the root diff,
  *  and without this uncommitted work there would not count as progress and would trip the stall auto-pause.
  *  Read `concurrency` at a time with identical output; `top` is cwd's work-tree root when the caller already has it, or a
  *  promise of it (T330: the listing starts before the caller's probe ends; undefined then asks git as if no top was passed). */
@@ -518,15 +543,9 @@ function ignoredHint(last: SavedProbe | undefined, top: string, detail: TreeDeta
   return { ignored: new Set(last.ignored.map((rel) => join(top, rel))), dirs, lines, children, known }
 }
 
-/** Adds one worktree's git files and tree to the probe; undefined when it cannot be probed. `cwd` is the directory git listed from. The
- *  walk's reads go into `cache`; answers the git and common directories and every attributes file in or above the tree. Without git's
- *  ignored directories it walks by `hint`, and answers "unknown" at a directory the hint does not know. */
-function probeTree(top: string, cwd: string, detail: TreeDetail, stats: Set<string>, reads: Set<string>, cache: ReadCache, hint?: IgnoredHint): { gitDir: string; commonDir: string } | Unsupported | "unknown" | undefined {
-  if (detail.gitlink) return { unsupported: "a submodule" }
-  if (!detail.tracked || !(detail.ignoredDirs ?? hint)) return undefined
-  if (detail.tracked.length + detail.untracked.length > PROBE_MAX_PATHS) return TOO_MANY
-  // Git prints real paths (the root, and status paths under it); the walk compares against them, so it starts from cwd's real path.
-  const scope = realpathSync(cwd)
+/** Adds one worktree's git files (its .git, HEAD and the ref it names, index and the shared refs and config) to the probe; answers its git
+ *  and common directories, or undefined when it cannot be probed now. */
+function probeGitFiles(top: string, stats: Set<string>, reads: Set<string>): { gitDir: string; commonDir: string } | Unsupported | undefined {
   const dotGit = join(top, ".git")
   const kind = lstatSync(dotGit)
   let gitDir = dotGit
@@ -551,6 +570,21 @@ function probeTree(top: string, cwd: string, detail: TreeDetail, stats: Set<stri
   } else if (!/^[0-9a-f]{40,64}\s*$/.test(head)) return { unsupported: "a HEAD that is neither a branch nor a commit" }
   reads.add(join(gitDir, "HEAD"))
   for (const path of [join(gitDir, "HEAD"), join(gitDir, "index"), join(gitDir, "config.worktree"), join(gitDir, "locked"), join(commonDir, "packed-refs"), join(commonDir, "config"), join(commonDir, "info", "exclude"), join(commonDir, "info", "attributes"), join(commonDir, "worktrees")]) stats.add(path)
+  return { gitDir, commonDir }
+}
+
+/** Adds one worktree's git files and tree to the probe; undefined when it cannot be probed. `cwd` is the directory git listed from. The
+ *  walk's reads go into `cache`; answers the git and common directories and every attributes file in or above the tree. Without git's
+ *  ignored directories it walks by `hint`, and answers "unknown" at a directory the hint does not know. */
+function probeTree(top: string, cwd: string, detail: TreeDetail, stats: Set<string>, reads: Set<string>, cache: ReadCache, hint?: IgnoredHint): { gitDir: string; commonDir: string } | Unsupported | "unknown" | undefined {
+  if (detail.gitlink) return { unsupported: "a submodule" }
+  if (!detail.tracked || !(detail.ignoredDirs ?? hint)) return undefined
+  if (detail.tracked.length + detail.untracked.length > PROBE_MAX_PATHS) return TOO_MANY
+  // Git prints real paths (the root, and status paths under it); the walk compares against them, so it starts from cwd's real path.
+  const scope = realpathSync(cwd)
+  const git = probeGitFiles(top, stats, reads)
+  if (!git || isUnsupported(git)) return git
+  const { gitDir, commonDir } = git
   const store = storeExcludePaths(scope).map((rel) => join(scope, rel))
   const ignored = detail.ignoredDirs ? new Set(detail.ignoredDirs.map((rel) => join(top, rel))) : hint!.ignored
   const dirs = new Set<string>([scope])
@@ -771,6 +805,11 @@ async function takeProbe(key: string, fp: string, started: number, cwd: string, 
       const other = probeTree(path, path, detail, stats, reads, cache)
       if (!other || other === "unknown" || isUnsupported(other)) return other === "unknown" ? undefined : other
     }
+    // T346: a worktree outside the project is signed by its listing, so only what the listing reads is probed: its HEAD and branch.
+    for (const path of worktrees.heads) {
+      const other = probeGitFiles(path, stats, reads)
+      if (!other || isUnsupported(other)) return other
+    }
     const vars = env ?? process.env
     const config = vars.XDG_CONFIG_HOME || (vars.HOME ? join(vars.HOME, ".config") : undefined)
     // Every config file git read, and the user and system ignore and attributes files, so an edit to any of them misses the probe.
@@ -894,7 +933,7 @@ const probePath = (saved: SavedProbe, path: string) => (isAbsolute(path) ? path 
 /** T289: `fingerprint` that rejects with GitOutputOverflow instead of answering undefined, for a turn that names why it could not see.
  *  `probe` (T339, T342) lets the probe kept in that slot stand in for git, and keeps the next one there; without it the call always
  *  measures with git. */
-export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { probe?: ProbeSlot } = {}): Promise<string | undefined> {
+export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { probe?: ProbeSlot; onUnread?: (paths: string[]) => void } & WorktreeOptions = {}): Promise<string | undefined> {
   const slot = options.probe
   const key = slot ? probeKey(cwd, env) : undefined
   const started = Date.now()
@@ -937,7 +976,7 @@ export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { 
   const tree = treeDetail(cwd, probe.then((p) => p?.top ?? cwd, () => cwd), env, track, Array.isArray(last?.ignored), last && listingKnown(last, cache) ? () => listingOf(last) : undefined)
   tree.catch(() => {})
   // Outside a work tree the listing is given cwd as its root, so it asks git nothing more; both are settled before the call returns.
-  const worktrees = worktreeDetail(cwd, 8, probe.then((p) => (p ? p.top : cwd)), env, track)
+  const worktrees = worktreeDetail(cwd, 8, probe.then((p) => (p ? p.top : cwd)), env, track, options)
   worktrees.catch(() => {})
   // T342: while git runs, the last probe is parsed whole and its paths are read for the next one; most of them are in it again.
   let usable = last !== undefined
@@ -959,7 +998,9 @@ export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { 
   }
   const [headOut, treeOut, worktreesOut] = await Promise.all([repo.head ?? gitAsync(cwd, ["rev-parse", "HEAD"], env).then((r) => r.out), tree, worktrees])
   const fp = fingerprintOf(headOut, treeOut.hash, worktreesOut.text)
-  if (slot && track && key !== undefined && repo.top !== undefined) {
+  if (worktreesOut.unread.length) options.onUnread?.(worktreesOut.unread)
+  // T346: a fingerprint that left a worktree unread keeps no probe; the next call reads it.
+  if (slot && track && key !== undefined && repo.top !== undefined && !worktreesOut.unread.length) {
     const saved = await takeProbe(key, fp, started, cwd, repo.top, headOut, treeOut, worktreesOut, env, cache, usable ? last : undefined)
     if (isUnsupported(saved)) {
       slot.unsupported = saved.unsupported

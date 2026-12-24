@@ -137,6 +137,49 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
   }
 }
 
+/** T346: what `ocg status --json --summary` prints: the live goal in a bounded object (every string capped), no criteria and no CLEO read. */
+export type GoalStatusSummary = {
+  schemaVersion: typeof STATUS_SCHEMA_VERSION
+  summary: true
+  goal: string | null
+  runId: string | null
+  title: string
+  status: Status | "none"
+  turn: number
+  reason: string | null
+  proven: number
+  total: number
+  activeStep: { id: string; title: string } | null
+  blocker: { key: string; count: number; reason: string } | null
+  updatedAt: number
+}
+
+/** The longest string a summary carries, so a summary stays a few KiB whatever the goal holds. */
+export const SUMMARY_TEXT_CAP = 280
+const cap = (text: string) => (text.length > SUMMARY_TEXT_CAP ? `${text.slice(0, SUMMARY_TEXT_CAP - 1)}…` : text)
+
+/** T346: the bounded status summary for the project the store belongs to; the same run, counts and blocker as goalStatus. */
+export function statusSummary(store: Store, now = Date.now(), view: StatusView = statusView(store)): GoalStatusSummary {
+  const full = goalStatus(store, now, {}, view)
+  const active = view ? Object.entries(view.run.steps ?? {}).find(([, step]) => step === "active")?.[0] : undefined
+  const title = active === undefined ? undefined : (view?.contract?.plan.find((step) => step.id === active)?.title ?? "")
+  return {
+    schemaVersion: STATUS_SCHEMA_VERSION,
+    summary: true,
+    goal: full.goal,
+    runId: full.runId,
+    title: cap(full.title),
+    status: full.status,
+    turn: full.turn,
+    reason: full.reason === null ? null : cap(full.reason),
+    proven: full.proven,
+    total: full.total,
+    activeStep: active === undefined ? null : { id: cap(active), title: cap(title!) },
+    blocker: full.blocker ? { key: cap(full.blocker.key), count: full.blocker.count, reason: cap(full.blocker.reason) } : null,
+    updatedAt: full.updatedAt,
+  }
+}
+
 /** T171 — the read-only inputs the CLI passes to `readRollup`, from the locked contract and run state; no CLEO call happens here. */
 export function statusRollupInput(store: Store, view: StatusView = statusView(store)): { targets: CleoRollupTargets; goal: GoalCriterionRollup[] } | undefined {
   return view ? rollupInput(view.contract, view.run) : undefined

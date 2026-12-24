@@ -54,6 +54,9 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
   try {
     const root = projectRoot
     const store = new Store(root, undefined, { log, contract: { projectRoot: root, onWarning: (message) => log(`ocg tick: goal.yaml warning: ${message}`) } })
+    const deadlineAt = tickDeadlineAt(env, origin)
+    // T346: the linked worktrees' reads stop starting a quarter of the way to the deadline, leaving the rest to the checks.
+    const fingerprintBy = Date.now() + Math.max(0, deadlineAt - Date.now()) / 4
     const result = await engineTick({
       root,
       store,
@@ -63,13 +66,17 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
       fingerprint: async (run) => {
         const slot: ProbeSlot = { ...store.readProbe(run.slug, run.runId), fingerprint: run.fingerprint, turn: run.turn }
         const before = { probe: slot.probe, unsupported: slot.unsupported }
-        const fp = await measuredFingerprint(root, env, { probe: slot })
+        const fp = await measuredFingerprint(root, env, {
+          probe: slot,
+          deadlineAt: fingerprintBy,
+          onUnread: (paths) => log(`ocg tick: ${paths.length} linked worktree(s) not read before the fingerprint budget ran out, counted as unread: ${paths.join(", ")}`),
+        })
         store.keepProbe(run.slug, before, slot, run.runId)
         return fp
       },
       payload: stdinJson,
       // T212: the dispatcher's deadline, counted from origin when it states none.
-      deadlineAt: tickDeadlineAt(env, origin),
+      deadlineAt,
       // T212: lets the tick tell a verification an earlier tick left dead from one still running elsewhere.
       recentEvents: (slug, n) => store.recent(slug, n),
       // T270: only the bytes appended since the run's stored cursor are parsed.
