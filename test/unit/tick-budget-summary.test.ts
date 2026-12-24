@@ -1,11 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
 import { initialRun, type RunState } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
-import { tick } from "../../src/engine/tick"
+import { tick, TICK_WRITE_MARGIN_MS } from "../../src/engine/tick"
 import { buildPostGoalSummary, findingsFromLedger } from "../../src/summary/build"
 import { completionAudit } from "../../src/summary/audit"
 
@@ -119,4 +119,94 @@ describe("a Stop-tick budget stop writes the budget_limited ledger line and summ
     expect(summary.text).toContain("already linked")
     expect(summary.text).not.toContain("no .cleo workspace")
   })
+
+  test("the budget-stop CLEO probe is bounded by the remaining Stop deadline minus the 2 s write reserve (T361)", async () => {
+    for (const deadlineMs of [5_000, 8_000]) {
+      const p = project()
+      mkdirSync(join(p.root, ".cleo"), { recursive: true })
+      writeFileSync(join(p.root, ".cleo", "project-context.json"), JSON.stringify({ projectTypes: ["cli"] }))
+      // a probe that would block for 10 s if not bounded
+      const bin = join(p.root, "slow-bin")
+      mkdirSync(bin)
+      writeFileSync(join(bin, "cleo"), "#!/bin/sh\nsleep 10\n", { mode: 0o755 })
+      // a login shell resets PATH ahead of the fake bin, so run the command through a non-login wrapper with our PATH
+      const shell = join(p.root, "shell.sh")
+      writeFileSync(shell, '#!/bin/sh\nexec /bin/sh -c "$2"\n', { mode: 0o755 })
+      p.state.wrapup = true
+      expect(p.store.writeRun(p.state).written).toBe(true)
+      p.store.ledger(SLUG, { type: "start", runId: "run1", sessionID: "ses_A", lock: p.parsed.lock })
+      const now = 1_000_000
+      const deadlineAt = now + deadlineMs
+      // 1.8 s of the Stop's time is spent before the budget stop: 3.2 s remain, leaving 1.2 s after the 2 s reserve
+      // (above runShell's 1 s floor) so the slow probe is spawned and then cut off
+      const clock = () => deadlineAt - 3_200
+      const started = Date.now()
+      const result = await tick({
+        root: p.root,
+        store: p.store,
+        recentEvents: (slug: string, n: number) => p.store.recent(slug, n).map((e) => ({ ...e })),
+        env: { ...env, PATH: `${bin}:/bin:/usr/bin:/usr/sbin:/sbin`, SHELL: shell },
+        payload: STOP,
+        fingerprint: () => undefined,
+        now,
+        deadlineAt,
+        clock,
+      })
+      const elapsed = Date.now() - started
+      expect(JSON.parse(result.stdout)).toEqual({ final: false })
+      expect(elapsed, `${deadlineMs}ms deadline probe bound`).toBeLessThan(2_000)
+      const events = p.store.recent(SLUG, 100)
+      const budgetAt = events.findIndex((e) => e.type === "budget_limited")
+      const summaryAt = events.findIndex((e) => e.type === "summary")
+      expect(budgetAt).toBeGreaterThanOrEqual(0)
+      expect(summaryAt).toBeGreaterThan(budgetAt)
+      const summaryEvent = events[summaryAt] as unknown as { file: string }
+      expect(JSON.parse(readFileSync(summaryEvent.file, "utf8")).status).toBe("budget_limited")
+      expect(readRun(p.store).status).toBe("budget_limited")
+    }
+  }, 30_000)
+
+  test("with 10, 500 or 900 ms left after the reserve the probe is skipped, keeping the 2 s write reserve intact (T361 round 2)", async () => {
+    for (const bound of [10, 500, 900]) {
+      const p = project()
+      mkdirSync(join(p.root, ".cleo"), { recursive: true })
+      writeFileSync(join(p.root, ".cleo", "project-context.json"), JSON.stringify({ projectTypes: ["cli"] }))
+      const bin = join(p.root, "slow-bin")
+      mkdirSync(bin)
+      const marker = join(p.root, "probe-ran")
+      writeFileSync(join(bin, "cleo"), `#!/bin/sh\ntouch '${marker}'\nsleep 10\n`, { mode: 0o755 })
+      const shell = join(p.root, "shell.sh")
+      writeFileSync(shell, '#!/bin/sh\nexec /bin/sh -c "$2"\n', { mode: 0o755 })
+      p.state.wrapup = true
+      expect(p.store.writeRun(p.state).written).toBe(true)
+      p.store.ledger(SLUG, { type: "start", runId: "run1", sessionID: "ses_A", lock: p.parsed.lock })
+      const now = Date.now()
+      const deadlineAt = now + TICK_WRITE_MARGIN_MS + bound
+      const result = await tick({
+        root: p.root,
+        store: p.store,
+        recentEvents: (slug: string, n: number) => p.store.recent(slug, n).map((e) => ({ ...e })),
+        env: { ...env, PATH: `${bin}:/bin:/usr/bin:/usr/sbin:/sbin`, SHELL: shell },
+        payload: STOP,
+        fingerprint: () => undefined,
+        now,
+        deadlineAt,
+        clock: () => Date.now(),
+      })
+      const remainingAtExit = deadlineAt - Date.now()
+      expect(JSON.parse(result.stdout)).toEqual({ final: false })
+      // the probe was skipped rather than spawned into runShell's 1 s floor
+      expect(existsSync(marker), `${bound}ms bound must not spawn the probe`).toBe(false)
+      // the 2 s write reserve is intact at exit (small tolerance for the summary write itself)
+      expect(remainingAtExit, `${bound}ms bound leaves the write reserve`).toBeGreaterThanOrEqual(TICK_WRITE_MARGIN_MS - 200)
+      const events = p.store.recent(SLUG, 100)
+      const budgetAt = events.findIndex((e) => e.type === "budget_limited")
+      const summaryAt = events.findIndex((e) => e.type === "summary")
+      expect(budgetAt).toBeGreaterThanOrEqual(0)
+      expect(summaryAt).toBeGreaterThan(budgetAt)
+      const summaryEvent = events[summaryAt] as unknown as { file: string }
+      expect(JSON.parse(readFileSync(summaryEvent.file, "utf8")).status).toBe("budget_limited")
+      expect(readRun(p.store).status).toBe("budget_limited")
+    }
+  }, 30_000)
 })

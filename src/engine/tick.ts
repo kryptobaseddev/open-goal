@@ -603,11 +603,22 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       if (budgetStop) {
         const events = [...(deps.recentEvents?.(live.slug, 200) ?? [])]
         if (!events.some((e) => e.type === "budget_limited")) events.push({ type: "budget_limited" })
+        // T361: the CLEO linkage probe must leave room to write the summary before the dispatcher's deadline: bound it
+        // by the remaining Stop time after the write margin (and never above the probe's own 2.5 s default). runShell
+        // raises any timeout under 1 s to its 1 s floor, so below 1 s skip the spawn (T361 round 2) and still read
+        // .cleo/project-context.json through cleoFacts' config fallback.
+        const probeMs = Math.max(0, Math.min(2_500, deadlineAt - TICK_WRITE_MARGIN_MS - clock()))
+        const runProbe = probeMs >= 1_000
+        const cleo = await cleoFacts(
+          deps.root,
+          runProbe ? tickCleoRunner(deps.root, deps.env) : async () => ({ stdout: "", exit: 1 }),
+          runProbe ? probeMs : 1,
+        )
         const summary = buildPostGoalSummary({
           contract,
           state: live,
           ledgerEvents: events,
-          cleo: await cleoFacts(deps.root, tickCleoRunner(deps.root, deps.env)),
+          cleo,
           scopeAudit: completionAudit(contract, live),
         })
         const file = deps.store.evidence(live.slug, live.runId, `summary-turn-${live.turn}-${Date.now()}`, summary)

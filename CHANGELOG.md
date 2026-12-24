@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **The budget-stop CLEO probe is bounded by the remaining Stop deadline after the write reserve (T361, #189).** At a budget stop the tick's CLEO linkage probe now asks for at most the time left before the dispatcher's deadline minus `TICK_WRITE_MARGIN_MS` (2 s) and never more than its 2.5 s default, so a slow `cleo doctor project-identity` is cut off in time for the `budget_limited` line and the post-goal summary to both be written before the tick exits; with less than 1 s left after the reserve (runShell raises sub-second timeouts to its 1 s floor) it skips the spawn and still reads `.cleo/project-context.json`, so the 2 s write reserve stays intact. README updated; dist rebuilt.
+
 ## 0.14.5 — 2026-12-24
 
 Stop-tick goals now read right on every harness and fit inside CLEO's Stop deadline. On Claude Code, Codex and Kimi the tick's prompts name only commands that run (`ocg status --json --summary`, `ocg claim`), never OpenCode tools (T356). A long continuation reason keeps its plan, every STOP, the budget and the closing tag, and shortens only the criteria list, in a format CLEO's Stop dispatcher reads (T359, AC1; cleocode PR 3540 adapts to the totals line). A would-pause Stop leaves room for its writes with ~170 worktrees (T352), and a budget stop writes the same receipts as the in-process engine (T354). Shell writes into a goal store are caught through `cd`, variables and split quotes, archives included, while ordinary commands with no live goal run (T247). Attach and rebind never leave two drivers, an OpenCode goal can be handed back to a Stop session, and refused resumes say so and name the retry (T350, T357). A flaky killed-tick test is deterministic (T358).
