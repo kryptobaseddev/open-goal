@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- **Automatic checkpoints when a Stop hook reaches its budget (T365).** The host records the open work and a next action in the ledger and summary even if the agent never edits a file. Prior worker reports keep their original turn. Repeated Stops leave the checkpoint intact.
+
 - **The budget-stop CLEO probe is bounded by the remaining Stop deadline after the write reserve (T361, #189).** At a budget stop the tick's CLEO linkage probe now asks for at most the time left before the dispatcher's deadline minus `TICK_WRITE_MARGIN_MS` (2 s) and never more than its 2.5 s default, so a slow `cleo doctor project-identity` is cut off in time for the `budget_limited` line and the post-goal summary to both be written before the tick exits; with less than 1 s left after the reserve (runShell raises sub-second timeouts to its 1 s floor) it skips the spawn and still reads `.cleo/project-context.json`, so the 2 s write reserve stays intact. README updated; dist rebuilt.
 
 ## 0.14.5 — 2026-12-24

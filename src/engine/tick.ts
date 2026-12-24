@@ -21,7 +21,7 @@ import { resolveStoreRoots } from "./store-root"
 import { announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "./store"
 import type { VerifyOutcome } from "../verify/pipeline"
 import { why } from "../util/why"
-import { buildPostGoalSummary } from "../summary/build"
+import { budgetCheckpoint, buildPostGoalSummary } from "../summary/build"
 import { completionAudit } from "../summary/audit"
 import { cleoFacts, type Runner } from "./cleo-link"
 import { runShell } from "../util/shell"
@@ -602,10 +602,11 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     default: {
       // T354: a budget stop has the same receipts as the OpenCode engine: the budget_limited ledger line and a
       // post-goal summary whose findings name the budget stop (summary evidence + ledger line, after the run write).
-      const budgetStop = action.kind === "stop" && action.status === "budget_limited"
       if (action.kind === "stop") setStatus(live, action.status, action.reason)
-      if (!write(live, budgetStop ? [{ type: "budget_limited" }] : [])) return { stdout: HOLD, log, harness }
-      if (budgetStop) {
+      // T365: announce host progress only if this stop wins the run write. Keep the worker's own progress unchanged.
+      const checkpoint = action.kind === "stop" && action.status === "budget_limited" ? budgetCheckpoint(contract, live) : undefined
+      if (!write(live, checkpoint ? [checkpoint, { type: "budget_limited" }] : [])) return { stdout: HOLD, log, harness }
+      if (checkpoint) {
         const events = [...(deps.recentEvents?.(live.slug, 200) ?? [])]
         if (!events.some((e) => e.type === "budget_limited")) events.push({ type: "budget_limited" })
         // T361: the CLEO linkage probe must leave room to write the summary before the dispatcher's deadline: bound it
@@ -622,6 +623,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
         const summary = buildPostGoalSummary({
           contract,
           state: live,
+          checkpoint,
           ledgerEvents: events,
           cleo,
           scopeAudit: completionAudit(contract, live),

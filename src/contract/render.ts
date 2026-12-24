@@ -178,7 +178,7 @@ export function renderTailNote(state: RunState, contract: Contract, kind: TailKi
       : "Your recent turns did not change anything the host can see. Do not restate status. Write down the 1-3 next concrete actions for yourself, then execute the first one with tools now. If you are truly blocked, stop and state the blocker with a short stable key in your final message.",
     wrapup: tools
       ? "The goal's budget is used up. Do not start new substantive work. Record where things stand with goal_progress (what is done, what remains, the exact next step), then end your turn."
-      : "The goal's budget is used up. Do not start new substantive work. Record where things stand in a commit or file edit (the tick counts commits and edits as progress): what is done, what remains, the exact next step, then end your turn.",
+      : "The goal's budget is used up. Do not start new substantive work. End your turn. The host automatically saves a checkpoint using the last recorded next action or a fallback based on open work. During the run, the tick counts commits and edits as progress. No commit or file edit is required to wrap up.",
     resume: "The owner resumed this goal. Re-read the contract and the current repository state, then continue from the first unfinished step.",
   }
   out.push(header[kind])

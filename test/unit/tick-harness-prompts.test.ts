@@ -78,7 +78,7 @@ describe("a live tick sends a tick harness only harness-aware prompts (T356 roun
     expect(reason2).not.toContain("goal_block")
   })
 
-  test("the wrap-up continuation tells the agent to record state in a commit or file edit, not goal_progress", async () => {
+  test("the wrap-up continuation explains the automatic checkpoint without requiring a commit or file edit", async () => {
     const p = project(BUDGETED, (parsed) => {
       const s = initialRun(parsed.contract!, { sessionID: "ses_A", runId: "run1", lock: parsed.lock, now: 999_000, harness: CLAUDE })
       s.turn = 6
@@ -90,7 +90,8 @@ describe("a live tick sends a tick harness only harness-aware prompts (T356 roun
     const reason = String((JSON.parse(first.stdout) as { reason?: string }).reason)
     expect(first.stdout).toContain('"decision":"block"')
     expect(reason).not.toMatch(FORBIDDEN)
-    expect(reason).toContain("commit or file edit")
+    expect(reason).toContain("automatically saves a checkpoint using the last recorded next action or a fallback based on open work")
+    expect(reason).toContain("No commit or file edit is required")
     expect(reason).toContain("the tick counts commits and edits as progress")
     expect(reason).not.toContain("goal_progress")
   })

@@ -58,7 +58,8 @@ describe("rendered prompts are harness-aware (T356)", () => {
       for (const kind of KINDS) expect(notes[kind], `${name} ${kind}`).not.toMatch(FORBIDDEN)
       expect(notes.verdict).toContain(OGC_CLAIM_COMMAND)
       expect(notes.recovery).toContain("state the blocker")
-      expect(notes.wrapup).toContain("commit or file edit")
+      expect(notes.wrapup).toContain("automatically saves a checkpoint")
+      expect(notes.wrapup).toContain("No commit or file edit is required")
       expect(notes.wrapup).toContain("the tick counts commits and edits as progress")
       // the budget warning also names a command that runs, not a bare subcommand that prints usage
       const warning = renderTailNote(near, contract, "continue", 2_000, ".opencode/goals", caps)

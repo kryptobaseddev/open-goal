@@ -25,11 +25,42 @@ export type ScopeAuditFlag = {
 
 export type SummaryFinding = { kind: string; text: string; at?: number }
 
+/** T365: the host records what it can establish at the budget stop. A worker's last report keeps its own turn. */
+export function budgetCheckpoint(contract: Contract, state: RunState) {
+  const criteria = [...contract.criteria, ...contract.invariants]
+  const open = criteria.filter((c) => state.criteria[c.id]?.status !== "pass")
+  const ids = open.slice(0, 8).map((c) => c.id).filter((id) => id.length <= 64)
+  const proven = criteria.length - open.length
+  const step = contract.plan.find((s) => state.steps[s.id] === "active")
+    ?? contract.plan.find((s) => state.steps[s.id] === "pending" && s.depends_on.every((id) => state.steps[id] === "done"))
+  const { progress, blocker } = state
+  // A malformed older report must not prevent the stop. Keep the worker tool's 400-character bounds.
+  const historical = progress && Number.isSafeInteger(progress.turn) ? {
+    turn: progress.turn, at: progress.at, note: typeof progress.note === "string" ? progress.note.slice(0, 400) : "",
+    ...(typeof progress.next === "string" && { next: progress.next.slice(0, 400) }),
+  } : undefined
+  const quote = (text: string) => JSON.stringify(text?.length > 160 ? text.slice(0, 159) + "…" : text)
+  const review = blocker ? `Review blocker ${quote(blocker.key)} from turn ${blocker.lastTurn} (${quote(blocker.reason)}).`
+    : historical?.next ? `Recheck the proposed next action from turn ${historical.turn} with the owner.`
+    : step ? `Review plan step ${step.id.length <= 64 ? step.id : "in goal.yaml"} (${quote(step.title)}).`
+    : open[0] ? `Check the missing proof for ${open[0].id.length <= 64 ? open[0].id : "the first open criterion"} (${quote(open[0].statement)}).`
+    : "Review the recorded proofs with the owner."
+  return {
+    type: "progress", source: "host", kind: "budget_limited", runId: state.runId, turn: state.turn,
+    note: `Budget reached. ${proven}/${criteria.length} criteria recorded as passing, ${open.length} still open.`,
+    proven, total: criteria.length, open: ids, omitted: open.length - ids.length,
+    next: `${review} Resuming requires owner authorization.`,
+    ...(historical && { historical }),
+  } as const
+}
+
 export type PostGoalSummary = {
   slug: string
   title: string
   status: string
   turns: number
+  /** Host checkpoint emitted by the Stop tick, separate from worker progress. */
+  checkpoint?: ReturnType<typeof budgetCheckpoint>
   headline: string
   /** One line saying what this run actually finished, for a 3-second read. */
   completed: string
@@ -82,6 +113,7 @@ export function buildDigest(s: Omit<PostGoalSummary, "digest" | "text">): string
   const stopped = LOOP_STOPPED.has(s.status) ? "loop stopped" : "loop running"
   lines.push(`${icon} ${s.status.replace(/_/g, " ")} · ${proven}/${s.criteria.length} proven · ${s.turns} turn${s.turns === 1 ? "" : "s"} · ${stopped}`)
   lines.push(s.completed)
+  if (s.checkpoint) lines.push(`NEXT  ${s.checkpoint.next}`)
   if (s.tasks.length) lines.push(`TASKS  ${s.tasks.slice(0, 2).join(" · ")}${s.tasks.length > 2 ? ` · +${s.tasks.length - 2}` : ""}`)
   const section = (title: string, items: string[], mark: string, cap: number, overflow = true) => {
     lines.push(title)
@@ -91,7 +123,7 @@ export function buildDigest(s: Omit<PostGoalSummary, "digest" | "text">): string
   section("WENT RIGHT", s.wentRight.length ? s.wentRight : ["nothing recorded"], "+", 2)
   section("WENT WRONG", s.wentWrong.length ? s.wentWrong : ["nothing — no failed checks"], "−", 2)
   section("STILL OPEN", s.stillOpen.length ? s.stillOpen : ["nothing blocking"], "·", 1)
-  section("NEXT", s.nextSteps.length ? s.nextSteps : ["/goal status"], "→", 2, false)
+  if (!s.checkpoint) section("NEXT", s.nextSteps.length ? s.nextSteps : ["/goal status"], "→", 2, false)
   return lines.slice(0, 14).join("\n")
 }
 
@@ -134,6 +166,7 @@ export function findingsFromLedger(events: Array<Record<string, unknown>>): Summ
 export type SummaryInput = {
   contract: Contract
   state: RunState
+  checkpoint?: ReturnType<typeof budgetCheckpoint>
   ledgerEvents?: Array<Record<string, unknown>>
   /** the project's cleo-linkage probe result; absent → install suggestion */
   cleo?: { source: string } | undefined
@@ -144,7 +177,7 @@ export type SummaryInput = {
 }
 
 export function buildPostGoalSummary(input: SummaryInput): PostGoalSummary {
-  const { contract, state } = input
+  const { contract, state, checkpoint } = input
   const criteria: SummaryCriterion[] = [...contract.criteria, ...contract.invariants].map((c) => {
     const s = state.criteria[c.id]
     const status = s?.status === "pass" ? ("pass" as const) : s?.status === "fail" ? ("fail" as const) : s?.status === "stale" ? ("stale" as const) : s?.status === "disputed" ? ("disputed" as const) : ("unknown" as const)
@@ -156,7 +189,7 @@ export function buildPostGoalSummary(input: SummaryInput): PostGoalSummary {
   const findings = findingsFromLedger(input.ledgerEvents ?? [])
   const proven = criteria.filter((c) => c.status === "pass").length
 
-  const followUps: string[] = []
+  const followUps: string[] = checkpoint ? [checkpoint.next] : []
   if (state.status === "complete") {
     followUps.push(input.continued
       ? "The loop kept going: the next ready item was started by itself. Inspect it in the Goal manager (/goal list)."
@@ -220,7 +253,7 @@ export function buildPostGoalSummary(input: SummaryInput): PostGoalSummary {
   for (const candidate of state.peer?.candidates ?? []) tasks.push(`peer ${candidate.from ?? candidate.project}: ${candidate.title}${candidate.taskId ? ` (${candidate.taskId})` : ""}`)
 
   // Suggested next actions, shortest path first.
-  const nextSteps: string[] = []
+  const nextSteps: string[] = checkpoint ? [checkpoint.next] : []
   if (state.status === "complete") {
     nextSteps.push(input.continued ? "Inspect the goal that started by itself — /goal list" : "Start the next goal — /goal new <what you want done>")
     nextSteps.push(`Break this into tasks — /goal decompose ${state.slug}`)
@@ -251,6 +284,12 @@ export function buildPostGoalSummary(input: SummaryInput): PostGoalSummary {
   lines.push("")
   lines.push("## The short version")
   lines.push(completed)
+  if (checkpoint?.historical) {
+    const { turn, note, next } = checkpoint.historical
+    lines.push("", `## Historical worker report from turn ${turn}`, "Unverified at this stop. Check with the owner before acting.")
+    lines.push(`- Reported progress: ${JSON.stringify(note)}`)
+    if (next) lines.push(`- Proposed next action: ${JSON.stringify(next)}`)
+  }
   lines.push("")
   lines.push("## What went right")
   for (const item of wentRight) lines.push(`- ${item}`)
@@ -304,6 +343,7 @@ export function buildPostGoalSummary(input: SummaryInput): PostGoalSummary {
     title: state.title,
     status: state.status,
     turns: state.turn,
+    ...(checkpoint && { checkpoint }),
     headline,
     completed,
     wentRight,
