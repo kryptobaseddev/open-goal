@@ -6,7 +6,7 @@
 //   cleo-goal status --json         the live goal, schemaVersion 1 (CLEO's read contract)
 //   cleo-goal status --json --summary  the live goal in a few hundred bytes: status, turn, proven/total, active step, blocker
 //   cleo-goal status --json <slug>  one goal, live, finished or missing (open-goal.status/v1, read-only)
-//   cleo-goal start <slug> --session <id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--json]
+//   cleo-goal start <slug> --session <id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--parent <lead session id>] [--json]
 //                                   start a validated goal; --json prints one object, {ok, code, reason} on refusal
 //   cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]
 //                                   register the plugin in .opencode/opencode.json
@@ -59,7 +59,7 @@ import { loadContractProvider } from "../src/contract/provider"
 import { witnessStart } from "../src/engine/lineage-store"
 import { AttributionStore, opencodeDataDir, writeStartRecord } from "../src/engine/attribution-store"
 import { admitStart, commitStart, SLUG_SHAPE, type StartPorts } from "../src/engine/start"
-import { parseProvenance, splitValueFlags, START_VALUE_FLAGS, startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
+import { parseParentSession, parseProvenance, splitValueFlags, START_VALUE_FLAGS, startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
 import { GoalStateError, readTier } from "../src/cli/goal-state"
 import { DECISION_USAGE, decisionRefusal, decideThroughCleo, parseDecisionArgs, pendingDecisions } from "../src/cli/human-decisions"
 
@@ -183,7 +183,7 @@ const USAGE = [
   "                OpenCode server and the tick without a listed CLEO_AGENT_ID: under one they refuse every record it names.",
   "                A stored decision's recorder is read as CLEO returns it (recorder: {sessionId, agentId}; an unbound recording call, with a",
   "                null session, is refused), and a record that names a successor is refused.",
-  "       cleo-goal start <slug> --session <harness session id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--json]   (start a validated goal on this harness)",
+  "       cleo-goal start <slug> --session <harness session id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--parent <lead session id>] [--json]   (start a validated goal on this harness)",
 ]
 const usage = (): never => {
   for (const line of USAGE) console.error(line)
@@ -326,8 +326,12 @@ if (sub === "start") {
   const json = argv.includes("--json")
   // T277 (CLEO D001): who started it, for whom, under which delegation, from where.
   const parsed = parseProvenance(argv.slice(1), process.env)
-  if (!slug || slug.startsWith("-") || !sessionID || sessionID.startsWith("--") || !parsed.ok) {
-    const line = `${parsed.ok ? "" : `ocg start: ${parsed.reason}\n`}usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--json]`
+  // T263: the launching lead's session (CLEO_SESSION_ID or --parent) keeps parent standing on the started run; a CLEO
+  // session id resolves to the shell's host session id when known, and a fallback naming the started session itself is ignored.
+  const parentParsed = parseParentSession(argv.slice(1), process.env, sessionID)
+  if (!slug || slug.startsWith("-") || !sessionID || sessionID.startsWith("--") || !parsed.ok || !parentParsed.ok) {
+    const why = !parsed.ok ? parsed.reason : !parentParsed.ok ? parentParsed.reason : ""
+    const line = `${why ? `ocg start: ${why}\n` : ""}usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--parent <lead session id>] [--json]`
     console.error(line)
     if (json) answer(startRefusal("E_USAGE", line).body, 2)
     process.exit(2)
@@ -357,9 +361,10 @@ if (sub === "start") {
     console.error('ocg start: warning: CLEO_HOOK_PROVIDER is not set or is not recognised, so the run will record its harness as "unknown". Set it to claude-code or codex, as `cleo goal install` does.')
   // T281: the provenance's actor and agent, env fallbacks included, are the start line's actorSessionID and agent.
   const actor = { sessionID: provenance?.actor, agent: provenance?.agent }
+  const parentSessionID = parentParsed.parentSessionID
   const ports: StartPorts = { root, runs: new Map(), store, cache: new Map(), witness: (state) => void witnessStart(root, state), hostRecord: (state, exec) => void writeStartRecord(new AttributionStore(root, opencodeDataDir(process.env)), state, exec) }
   const started = await (async () => {
-    const admitted = await admitStart(ports, { slug, sessionID, source: "command", adapter, actor, interrupted: () => interrupted })
+    const admitted = await admitStart(ports, { slug, sessionID, parentSessionID, source: "command", adapter, actor, interrupted: () => interrupted })
     if (!admitted.ok) return admitted
     const committed = commitStart(ports, admitted, { sessionID, source: "command", actor, provenance })
     return committed.ok ? admitted : committed

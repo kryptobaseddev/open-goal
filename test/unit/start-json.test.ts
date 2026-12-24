@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { goalState, GoalStateError, GOAL_STATE_SCHEMA } from "../../src/cli/goal-state"
-import { parseProvenance, PROVENANCE_MAX, START_JSON_CODES, splitValueFlags, startRefusal, startSuccess } from "../../src/cli/start-json"
+import { parseParentSession, parseProvenance, PROVENANCE_MAX, START_JSON_CODES, splitValueFlags, startRefusal, startSuccess } from "../../src/cli/start-json"
 import { adapterFor } from "../../src/engine/harness"
 import { admitStart, commitStart, type StartPorts, type StartRefusalCode } from "../../src/engine/start"
 import { initialRun, type RunState } from "../../src/engine/state"
@@ -179,6 +179,72 @@ const snapshot = (root: string): string => {
 }
 
 const KEYS = ["schema", "slug", "state", "status", "runId", "lock", "harness", "turn", "lastTick", "holds", "updatedAt"]
+
+describe("start parent session (T263)", () => {
+  test("--parent names the launching lead, --flag=value splits, else CLEO_SESSION_ID falls back; invalid or repeated --parent is refused", () => {
+    expect(parseParentSession(["--parent", "ses_lead"])).toEqual({ ok: true, parentSessionID: "ses_lead" })
+    expect(parseParentSession(splitValueFlags(["--parent=ses_lead"]))).toEqual({ ok: true, parentSessionID: "ses_lead" })
+    expect(parseParentSession([], { CLEO_SESSION_ID: "ses_env" })).toEqual({ ok: true, parentSessionID: "ses_env" })
+    expect(parseParentSession(["--parent", "ses_flag"], { CLEO_SESSION_ID: "ses_env" })).toEqual({ ok: true, parentSessionID: "ses_flag" })
+    expect(parseParentSession(["--parent", ""], { CLEO_SESSION_ID: "ses_env" })).toEqual({ ok: true, parentSessionID: "ses_env" })
+    expect(parseParentSession(["--parent", ""])).toEqual({ ok: true })
+    expect(parseParentSession([], { CLEO_SESSION_ID: "a\nb" })).toEqual({ ok: true })
+    expect(parseParentSession(["--parent", "a\nb"])).toEqual({ ok: false, reason: expect.stringContaining("--parent must be a single line") })
+    expect(parseParentSession(["--parent", "ses_a", "--parent", "ses_b"])).toEqual({ ok: false, reason: "--parent is given more than once" })
+    expect(parseParentSession(["--parent"])).toEqual({ ok: false, reason: "--parent needs a value" })
+    expect(parseParentSession(["--parent", "--json"])).toEqual({ ok: false, reason: "--parent needs a value" })
+  })
+
+  test("round 2: a CLEO session id fallback naming the started session itself is ignored, and a lead's CLEO session id resolves to its host session id", () => {
+    // the caller's own CLEO session id is never its parent
+    expect(parseParentSession([], { CLEO_SESSION_ID: "ses_worker" }, "ses_worker")).toEqual({ ok: true })
+    expect(parseParentSession([], { CLEO_SESSION_ID: "ses_worker", OPENCODE_SESSION_ID: "ses_worker" }, "ses_worker")).toEqual({ ok: true })
+    // a lead named only by its CLEO session id resolves to its host session id (what the lineage store records)
+    expect(parseParentSession([], { CLEO_SESSION_ID: "ses_cleo", OPENCODE_SESSION_ID: "ses_host" }, "ses_worker")).toEqual({ ok: true, parentSessionID: "ses_host" })
+    expect(parseParentSession(["--parent", "ses_cleo"], { CLEO_SESSION_ID: "ses_cleo", OPENCODE_SESSION_ID: "ses_host" }, "ses_worker")).toEqual({ ok: true, parentSessionID: "ses_host" })
+    expect(parseParentSession(["--parent", "ses_host"], { CLEO_SESSION_ID: "ses_cleo", OPENCODE_SESSION_ID: "ses_host" }, "ses_worker")).toEqual({ ok: true, parentSessionID: "ses_host" })
+    // with no host session variable the CLEO id stays, and another session's id is never translated
+    expect(parseParentSession(["--parent", "ses_cleo"], { CLEO_SESSION_ID: "ses_cleo" }, "ses_worker")).toEqual({ ok: true, parentSessionID: "ses_cleo" })
+    expect(parseParentSession(["--parent", "ses_other"], { CLEO_SESSION_ID: "ses_cleo", OPENCODE_SESSION_ID: "ses_host" }, "ses_worker")).toEqual({ ok: true, parentSessionID: "ses_other" })
+  })
+
+  test("round 3: nested host shells keep the CLEO id when host sessions are ambiguous, translate only on one unambiguous host session, and any host var naming the started session drops the parent", () => {
+    // Codex launched from a Claude shell, as lead: two distinct host ids (Claude ancestor + Codex lead) -> keep CLEO id
+    const nestedLead = { CLEO_SESSION_ID: "ses_cleo_lead", CLAUDE_CODE_SESSION_ID: "ses_claude_ancestor", CODEX_THREAD_ID: "ses_codex_lead" }
+    expect(parseParentSession(["--parent", "ses_cleo_lead"], nestedLead, "ses_worker")).toEqual({ ok: true, parentSessionID: "ses_cleo_lead" })
+    expect(parseParentSession([], nestedLead, "ses_worker")).toEqual({ ok: true, parentSessionID: "ses_cleo_lead" })
+    // Codex from a Claude shell as a self-start: CODEX_THREAD_ID names the started session -> no parent at all
+    expect(parseParentSession(["--session", "ses_codex_lead"], nestedLead, "ses_codex_lead")).toEqual({ ok: true })
+    expect(parseParentSession(["--parent", "ses_claude_ancestor"], { ...nestedLead, CODEX_THREAD_ID: "ses_codex_lead" }, "ses_codex_lead")).toEqual({ ok: true })
+    // Claude lead with an inherited OPENCODE_SESSION_ID: two distinct host ids -> keep CLEO id, never the OpenCode session
+    const inherited = { CLEO_SESSION_ID: "ses_cleo_lead", CLAUDE_CODE_SESSION_ID: "ses_claude_lead", OPENCODE_SESSION_ID: "ses_opencode_inherited" }
+    expect(parseParentSession(["--parent", "ses_cleo_lead"], inherited, "ses_worker")).toEqual({ ok: true, parentSessionID: "ses_cleo_lead" })
+    expect(parseParentSession([], inherited, "ses_worker")).toEqual({ ok: true, parentSessionID: "ses_cleo_lead" })
+    // unambiguous: exactly one host session (or several vars naming the same one) translates the CLEO id
+    expect(parseParentSession([], { CLEO_SESSION_ID: "ses_cleo_lead", CLAUDE_CODE_SESSION_ID: "ses_claude_lead" }, "ses_worker")).toEqual({ ok: true, parentSessionID: "ses_claude_lead" })
+    expect(parseParentSession([], { CLEO_SESSION_ID: "ses_cleo_lead", CLAUDE_SESSION_ID: "ses_claude_lead", CLAUDE_CODE_SESSION_ID: "ses_claude_lead" }, "ses_worker")).toEqual({ ok: true, parentSessionID: "ses_claude_lead" })
+    // any single host variable naming the started session drops the parent
+    expect(parseParentSession([], { CLEO_SESSION_ID: "ses_cleo_self", CLAUDE_CODE_SESSION_ID: "ses_worker" }, "ses_worker")).toEqual({ ok: true })
+    expect(parseParentSession([], { CLEO_SESSION_ID: "ses_cleo_self", OPENCODE_SESSION_ID: "ses_worker" }, "ses_worker")).toEqual({ ok: true })
+  })
+
+  test("round 2: the shared admission guard drops a self parent on both paths and keeps a real parent", async () => {
+    const p = project()
+    const self = await ask(p.ports(), { parentSessionID: "ses_worker" })
+    expect(self.ok).toBe(true)
+    if (!self.ok) return
+    expect(self.state.parentSessionID).toBeUndefined()
+    expect(commitStart(p.ports(), self, { sessionID: "ses_worker", source: "command" }).ok).toBe(true)
+    const runSelf = p.store.readRun("g")!
+    expect("parentSessionID" in runSelf).toBe(false)
+    expect(p.store.recent("g", 100).find((e) => e.type === "start")?.parentSessionID).toBeUndefined()
+
+    const p2 = project()
+    const real = await ask(p2.ports(), { parentSessionID: "ses_lead" })
+    expect(real.ok).toBe(true)
+    if (real.ok) expect(real.state.parentSessionID).toBe("ses_lead")
+  })
+})
 
 describe("ocg status --json <slug>: open-goal.status/v1, read-only (T266)", () => {
   test("a missing goal, and a goal with only a draft contract", () => {

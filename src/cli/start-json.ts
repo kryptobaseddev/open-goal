@@ -39,8 +39,11 @@ export const startSuccess = (slug: string, runId: string, harness: string, lock:
 /** T277: the start's provenance flags, and the key each records (T281: --agent too). */
 export const PROVENANCE_FLAGS = { "--actor": "actor", "--on-behalf-of": "onBehalfOf", "--delegation": "delegation", "--source": "source", "--agent": "agent" } as const satisfies Record<string, keyof StartProvenance>
 
+/** T263: `ocg start --parent <session id>` records the launching lead as parentSessionID. */
+export const PARENT_FLAG = "--parent"
+
 /** T281: the start's value flags. */
-export const START_VALUE_FLAGS: readonly string[] = ["--session", ...Object.keys(PROVENANCE_FLAGS)]
+export const START_VALUE_FLAGS: readonly string[] = ["--session", PARENT_FLAG, ...Object.keys(PROVENANCE_FLAGS)]
 
 /** T281: split each `--flag=value` of a start value flag into `--flag value`, so neither form is ever ignored. */
 export const splitValueFlags = (args: readonly string[]): string[] =>
@@ -52,6 +55,55 @@ export const splitValueFlags = (args: readonly string[]): string[] =>
 /** The longest provenance value accepted. */
 export const PROVENANCE_MAX = 200
 
+const validValue = (value: string) => !!value.trim() && value.length <= PROVENANCE_MAX && ![...value].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)
+
+/** T263 round 2: the harness host session variables a lead's shell carries (the session id the engine records leads by). */
+export const HOST_SESSION_ENV = ["OPENCODE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID"] as const
+
+/** The distinct valid host session ids the shell environment names (T263 round 3: a nested shell can carry several). */
+export function hostSessionIds(env: Readonly<Record<string, string | undefined>> = {}): string[] {
+  const ids = new Set<string>()
+  for (const key of HOST_SESSION_ENV) {
+    const value = env[key]
+    if (value !== undefined && validValue(value)) ids.add(value)
+  }
+  return [...ids]
+}
+
+/**
+ * T263: the launching lead's session: `--parent <id>` (split by splitValueFlags), else CLEO_SESSION_ID when valid.
+ * A repeated --parent or one without a valid value is refused; an invalid env value is ignored.
+ * T263 round 2: the CLEO_SESSION_ID fallback is ignored when it names the caller itself (the session starting the goal).
+ * T263 round 3: if ANY host session variable names the session starting the goal, there is no parent (a session is
+ * never its own or an ancestor's parent when it launches itself). A lead named by its CLEO session id resolves to its
+ * host session id only when the host variables name exactly one unambiguous session; with a nested shell's several
+ * host ids (Codex from a Claude shell, or a Claude shell inheriting OPENCODE_SESSION_ID) the CLEO id is kept.
+ * Accepted limit: a worker whose harness exports no host session variable still records its own CLEO id as parent.
+ * @returns The parent session id (absent when none was named), or why it is refused.
+ */
+export function parseParentSession(args: readonly string[], env: Readonly<Record<string, string | undefined>> = {}, sessionID?: string): { ok: true; parentSessionID?: string } | { ok: false; reason: string } {
+  let parent: string | undefined
+  let seen = false
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] !== PARENT_FLAG) continue
+    const value = args[++i]
+    if (seen) return { ok: false, reason: `${PARENT_FLAG} is given more than once` }
+    seen = true
+    if (value === undefined || value.startsWith("--")) return { ok: false, reason: `${PARENT_FLAG} needs a value` }
+    if (value === "") continue
+    if (!validValue(value)) return { ok: false, reason: `${PARENT_FLAG} must be a single line of 1 to ${PROVENANCE_MAX} characters` }
+    parent = value
+  }
+  const hosts = hostSessionIds(env)
+  // T263 round 3 (a): a host session variable naming the started session itself drops the parent, explicit or fallback.
+  if (sessionID !== undefined && hosts.includes(sessionID)) return { ok: true }
+  const fromEnv = env.CLEO_SESSION_ID
+  if (parent === undefined && fromEnv !== undefined && validValue(fromEnv) && fromEnv !== sessionID) parent = fromEnv
+  // T263 round 3 (b): translate a CLEO session id only when the host variables name exactly one unambiguous session.
+  if (parent !== undefined && fromEnv !== undefined && parent === fromEnv && hosts.length === 1 && hosts[0] !== parent) parent = hosts[0]
+  return parent ? { ok: true, parentSessionID: parent } : { ok: true }
+}
+
 /**
  * Read the provenance flags (split by splitValueFlags) in any order, values verbatim; a missing, repeated, blank,
  * over-PROVENANCE_MAX or multi-line value is refused. An empty value is absent, and an absent actor or agent falls
@@ -61,7 +113,7 @@ export const PROVENANCE_MAX = 200
 export function parseProvenance(args: readonly string[], env: Readonly<Record<string, string | undefined>> = {}): { ok: true; provenance?: StartProvenance } | { ok: false; reason: string } {
   const provenance: StartProvenance = {}
   const seen = new Set<string>()
-  const valid = (value: string) => !!value.trim() && value.length <= PROVENANCE_MAX && ![...value].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)
+  const valid = validValue
   for (let i = 0; i < args.length; i++) {
     const name = args[i] as keyof typeof PROVENANCE_FLAGS
     if (!Object.hasOwn(PROVENANCE_FLAGS, name)) continue

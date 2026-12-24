@@ -1460,6 +1460,8 @@ export class GoalApp {
     const admitted = await admitStart(ports, {
       slug,
       sessionID,
+      // T263 round 2: handoff.fromSessionID goes through the shared self-parent guard in admitStart.
+      ...(options.handoff?.fromSessionID ? { parentSessionID: options.handoff.fromSessionID } : {}),
       source,
       adapter: { capabilities: this.adapter.capabilities, identity: () => this.adapter.identity({ version: this.packageVersion }) },
       expectedLock: options.expectedLock,
@@ -1484,8 +1486,6 @@ export class GoalApp {
     if (plannedWorkstreams.length)
       state.workstreams = Object.fromEntries(plannedWorkstreams.map((workstream) => [workstream.id, { id: workstream.id, task: workstream.task, worker: workstream.worker, status: "pending" as const }]))
     if (options.handoff) state.handoff = options.handoff
-    // The parent is the session the host saw invoke this fresh start; a session starting its own goal in place is its worker.
-    if (options.handoff?.fromSessionID && options.handoff.fromSessionID !== sessionID) state.parentSessionID = options.handoff.fromSessionID
     // A fresh launch carries a handoff built from what the host already knows.
     if (options.handoff) this.workstreams.writeHandoff(state, contract, options.handoff, exec, rehearsal)
     // Record CLEO linkage and health via the CLI only; without the CLI nothing is recorded, and nothing is ever installed.
