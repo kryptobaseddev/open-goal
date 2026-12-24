@@ -6,7 +6,7 @@ import { M, type EngineMessage } from "../server/messages"
 import type { AmendmentStore } from "./amendments"
 import { isHarnessIdentity } from "./harness-identity"
 import { restartDecision } from "./interrupt-policy"
-import { initialRun, isActive, isTerminal, setStatus, type RunState } from "./state"
+import { initialRun, isActive, isTerminal, opencodeDriven, setStatus, type RunState } from "./state"
 import { applyLineage, type Lineage } from "./lineage-store"
 import { announceAfterWrite, type Store } from "./store"
 
@@ -36,7 +36,10 @@ export function recoverRuns(host: RecoveryHost) {
     if (host.lineageOf) applyLineage(state, host.lineageOf(state))
     // A paused run whose accepted amendment was recovered at startup is judged as active, under every restart guard; other paused runs stay the owner's.
     const acceptedBeforeRestart = state.status === "paused" && host.recoveredAmendmentRuns.has(state.runId)
-    if (isActive(state.status) || acceptedBeforeRestart) {
+    // T348: a run driven by a Stop-tick harness is never resumed or paused by the OpenCode engine; it is only mirrored.
+    // A harnessless run is tick-driven when its latest turn line is a tick's (older v0.9.4- runs).
+    const driven = opencodeDriven(state, state.harness ? [] : host.store.recent(slug, 500))
+    if ((isActive(state.status) || acceptedBeforeRestart) && driven) {
       let disk: { lock: string; text: string } | undefined
       try { disk = host.store.readContract(slug) } catch { disk = undefined }
       // T279: a lock only the other contract provider reproduces is skew, not an edit.
