@@ -9,9 +9,9 @@ import { aggregate, workstreamRows } from "../engine/workstreams"
 import { cleoReader, readRollup, rollupInput, type CleoReader, type CleoRollup, type CleoRollupTargets, type GoalCriterionRollup } from "../engine/cleo-rollup"
 import { Store } from "../engine/store"
 import { cleoRunner } from "./cleo-runner"
-import { boundStatusOf, goalState, type BoundRunStatus, type GoalStateJson } from "./goal-state"
+import { boundStatusOf, goalState, strandedVerification, type BoundRunStatus, type GoalStateJson, type StrandedVerification } from "./goal-state"
 
-export { GoalStateError, GOAL_STATE_SCHEMA, type BoundRunStatus, type GoalStateJson, type GoalHold } from "./goal-state"
+export { GoalStateError, GOAL_STATE_SCHEMA, type BoundRunStatus, type GoalStateJson, type GoalHold, type StrandedVerification } from "./goal-state"
 export type { CleoReader, CleoTaskRecord, CleoEvidenceAtom, CleoSagaMember, CleoSagaCounts, CleoRollup } from "../engine/cleo-rollup"
 
 export const STATUS_SCHEMA_VERSION = 1
@@ -37,6 +37,8 @@ export type GoalStatusJson = {
   harness?: HarnessIdentity
   /** T345: optional and additive; present only for a run bound to a harness session. */
   bound?: BoundRunStatus
+  /** T249: optional and additive; present only for a run left verifying by a legacy stranded verify-start. */
+  recovery?: StrandedVerification
   turn: number
   reason: string | null
   criteria: StatusCriterion[]
@@ -118,14 +120,16 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
   const budget = contract ? budgetUse(run, contract, now) : { ratio: 0, parts: [] }
   const workstreams = contract ? workstreamRows(contract, run.workstreams) : []
   let bound: BoundRunStatus | undefined
-  if (run.bound) {
+  let recovery: StrandedVerification | undefined
+  if (run.bound || run.status === "verifying") {
     let events: ReturnType<Store["recent"]> = []
     try {
       events = store.recent(run.slug, 5000)
     } catch {
       events = []
     }
-    bound = boundStatusOf(run, events)
+    if (run.bound) bound = boundStatusOf(run, events)
+    if (run.status === "verifying") recovery = strandedVerification(run, events)
   }
   return {
     schemaVersion: STATUS_SCHEMA_VERSION,
@@ -136,6 +140,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     ...(run.priority ? { priority: run.priority } : {}),
     ...(run.harness ? { harness: run.harness } : {}),
     ...(bound ? { bound } : {}),
+    ...(recovery ? { recovery } : {}),
     turn: run.turn,
     reason: run.reason ?? null,
     criteria,

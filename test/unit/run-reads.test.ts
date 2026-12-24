@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
-import { adopt, mirrorDisk, runOf, stateFor, type RunReads } from "../../src/engine/run-reads"
+import { adopt, currentRunOf, liveRunOf, mirrorDisk, runOf, stateFor, type RunReads } from "../../src/engine/run-reads"
 import { initialRun, type RunState, type Status } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
 
@@ -145,6 +145,57 @@ describe("runOf", () => {
     const read = runOf(reads, "alpha", "run_1")
     expect(read).not.toBe(held)
     expect(read?.status).toBe("paused")
+  })
+})
+
+describe("liveRunOf (T249 round 3)", () => {
+  test("a newer disk write of the same run wins over an older memory snapshot; an older disk copy and a terminal disk copy do not", () => {
+    const { reads, run, disk, store } = fixture()
+    const held = run("alpha", { at: 1000 })
+    reads.runs.set("ses_a", held)
+    // disk moved the same generation on (e.g. a Claude tick stranded it in verifying)
+    disk(run("alpha", { at: 2000, status: "verifying" }))
+    expect(liveRunOf(reads, "alpha")?.status).toBe("verifying")
+    expect(liveRunOf(reads, "alpha")).not.toBe(held)
+    // equal recency: the newer revision on disk wins
+    const sameTime = run("alpha", { at: 2000, status: "needs_review" })
+    disk(sameTime)
+    writeFileSync(join(store.dir("alpha"), "run.json"), JSON.stringify({ ...sameTime, revision: 3 }, null, 2))
+    const heldAt2000 = run("alpha", { at: 2000 })
+    reads.runs.set("ses_a", heldAt2000)
+    expect(liveRunOf(reads, "alpha")?.status).toBe("needs_review")
+    // an older disk copy leaves memory in place
+    disk(run("alpha", { at: 500, status: "running" }))
+    expect(liveRunOf(reads, "alpha")).toBe(heldAt2000)
+    // a live memory run is not shadowed by a newer terminal disk copy
+    disk(run("alpha", { at: 9000, status: "complete" }))
+    expect(liveRunOf(reads, "alpha")).toBe(heldAt2000)
+  })
+
+  test("a different disk generation wins; a missing memory copy reads disk", () => {
+    const { reads, run, disk } = fixture()
+    disk(run("alpha", { runId: "run_2", lock: "b".repeat(64), at: 1000 }))
+    expect(liveRunOf(reads, "alpha")?.runId).toBe("run_2")
+    reads.runs.set("ses_a", run("alpha", { at: 5000 }))
+    expect(liveRunOf(reads, "alpha")?.runId).toBe("run_2")
+    expect(liveRunOf(reads, "missing")).toBeUndefined()
+  })
+})
+
+describe("currentRunOf (T249 round 4)", () => {
+  test("a newer disk write of the same generation wins even when it finished the run; an older or equal disk copy does not", () => {
+    const { reads, run, disk, store } = fixture()
+    const held = run("alpha", { at: 1000 })
+    reads.runs.set("ses_a", held)
+    const done = run("alpha", { at: 2000, status: "complete" })
+    disk(done)
+    writeFileSync(join(store.dir("alpha"), "run.json"), JSON.stringify({ ...done, revision: 2 }, null, 2))
+    const current = currentRunOf(reads, "alpha")
+    expect(current?.status).toBe("complete")
+    expect(current).not.toBe(held)
+    // an older finished disk copy does not replace the live memory copy
+    disk(run("alpha", { at: 500, status: "complete" }))
+    expect(currentRunOf(reads, "alpha")).toBe(held)
   })
 })
 

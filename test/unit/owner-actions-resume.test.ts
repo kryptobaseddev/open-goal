@@ -37,6 +37,41 @@ test("resume sets running only after the fingerprint, and persists it in the sam
   }
 })
 
+// T249 round 4: archiving a finished goal never clears the wake timer of the run its old session now owns.
+test("archiving a finished goal leaves the wake timer and slot of whatever goal its old session now runs (T249 round 4)", async () => {
+  const demo: RunState = initialRun(contract, { sessionID: "ses_a", runId: "r_demo", lock: "L", now: 1 })
+  setStatus(demo, "complete", "done")
+  const other: RunState = initialRun(contract, { sessionID: "ses_a", runId: "r_other", lock: "L", now: 2 })
+  setStatus(other, "waiting", "waiting for the other goal")
+  const timers = new Map<string, any>()
+  const fired: string[] = []
+  const timer = setTimeout(() => fired.push("other-wake"), 40)
+  timers.set("ses_a", timer)
+  const archived: string[] = []
+  const host = {
+    timers, runs: new Map([["ses_a", other]]), loaded: new Map(),
+    store: { archive: (slug: string) => archived.push(slug), ledger: () => {} },
+    registry: { update: () => {} }, rootReal: "/tmp/r", notice: () => {},
+    transcript: async () => {}, factsOf: () => ({ busy: false }), executionRoot: () => "/tmp/r",
+    persist: () => ({ written: true }), admit: async () => {},
+  } as unknown as OwnerActionHost
+  const result = await applyOwnerAction(host, { sessionID: "ses_a", action: "archive", state: demo, contract })
+  expect(result.ok).toBe(true)
+  expect(archived).toEqual(["demo"])
+  expect(timers.has("ses_a")).toBe(true)
+  expect(host.runs.get("ses_a")).toBe(other)
+  await new Promise((r) => setTimeout(r, 110))
+  expect(fired).toEqual(["other-wake"])
+  // when the session still holds the archived run, its timer and slot are cleared
+  const t2 = setTimeout(() => {}, 500)
+  const timers2 = new Map<string, any>([["ses_a", t2]])
+  const host2 = { ...host, timers: timers2, runs: new Map([["ses_a", demo]]) } as unknown as OwnerActionHost
+  const again = await applyOwnerAction(host2, { sessionID: "ses_a", action: "archive", state: demo, contract })
+  expect(again.ok).toBe(true)
+  expect(timers2.has("ses_a")).toBe(false)
+  expect(host2.runs.has("ses_a")).toBe(false)
+})
+
 // T287: the guard passed before the fingerprint was awaited; an abort that
 // lands during that await is never overwritten with running.
 test("an abort that lands while resume awaits its fingerprint stands: resume asks ownerCan again (T287)", async () => {

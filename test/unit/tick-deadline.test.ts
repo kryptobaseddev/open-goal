@@ -302,7 +302,7 @@ describe("a run left verifying by a dead tick (T212)", () => {
     expect(JSON.parse(result.stdout), name).toEqual({ final: false })
   }
   const verifying = (over: Partial<RunState> = {}) => run({ status: "verifying", updatedAt: 1, ...over })
-  const tickStarted: Event = { type: "verify-start", source: "claim", turn: 3, by: "tick" }
+  const tickStarted: Event = { type: "verify-start", source: "claim", turn: 3, by: "tick", revision: 0 }
 
   test("is returned to running with a verdict that says what happened, and the agent is continued", async () => {
     const state = verifying({ harness: CLAUDE })

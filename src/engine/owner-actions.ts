@@ -21,7 +21,7 @@ export type OwnerActionHost = {
   timers: Map<string, ReturnType<typeof setTimeout>>
   runs: Map<string, RunState>
   loaded: ContractCache
-  store: Pick<Store, "archive" | "ledger">
+  store: Pick<Store, "archive" | "ledger"> & { recent?: Store["recent"] }
   registry: Pick<Registry, "update">
   amendmentReviews: Pick<AmendmentStore, "all" | "get">
   /** The project directory and its canonical form (the registry key). */
@@ -46,10 +46,29 @@ export type OwnerActionHost = {
 /** The guards every owner act passes before its separation-of-duties check:
  *  ownerCan, the prerequisite-review branch of amend, and the two staged-
  *  amendment refusals. undefined when the act may proceed. */
+/**
+ * T249: a stranded verifying run the owner may resume: its last verify-start names no producer (before T212), or it is
+ * a tick verify-start from released v0.14.3 with no run revision recorded. No tick recovers either automatically.
+ */
+function legacyStrandedVerifying(state: RunState, host: OwnerActionHost): boolean {
+  if (state.status !== "verifying") return false
+  let events: ReturnType<Store["recent"]> = []
+  try {
+    events = host.store.recent?.(state.slug, 500) ?? []
+  } catch {
+    return false
+  }
+  const last = events.findLast((e) => e.type === "verify-start")
+  if (!last) return false
+  const by = typeof last.by === "string" ? last.by.trim() : ""
+  return !by || (by === "tick" && typeof last.revision !== "number")
+}
+
 export async function ownerActionGuard(host: OwnerActionHost, input: { sessionID: string; action: OwnerAction; arg?: string; state: RunState }): Promise<OwnerActionResult | undefined> {
   const { sessionID, action, arg, state } = input
   const why = ownerCan(state, action)
-  if (why) return { ok: false, message: why }
+  // T249: the owner's resume is the recovery path for a legacy stranded verifying run (see status recovery commands).
+  if (why && !(action === "resume" && legacyStrandedVerifying(state, host))) return { ok: false, message: why }
   if (action === "amend" && arg?.startsWith("review:")) {
     const review = host.amendmentReviews.get(arg.slice("review:".length))
     if (!review || review.sessionID !== sessionID || review.slug !== state.slug || review.runId !== state.runId || review.lock !== state.lock)
@@ -78,17 +97,20 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
       setStatus(state, "paused", "paused by you")
       host.persist(state, { announce: [{ type: "paused", reason: "owner" }] })
       await host.transcript(state.sessionID, `◎ owner paused the goal (${state.title}). Stand by; the owner resumes it with /goal resume.`)
-      return { ok: true, message: `Goal paused: ${state.title} — /goal resume · /goal abort` }
+      return { ok: true, message: `Goal paused: ${state.title} (${state.slug}) — /goal resume · /goal abort` }
     case "resume": {
       // Await the fingerprint before changing any field, so no reader sees a running state that is not persisted.
       const resumeFingerprint = await fingerprint(host.executionRoot(contract))
       if (state.status === "budget_limited") return { ok: false, message: "The goal used its budget. Raise budget in goal.yaml and start a new run, or abort it." }
       if (state.status === "backstop_limited") return { ok: false, message: "The goal stopped at the turn backstop because no budget was set. Set budget.turns in goal.yaml and amend it, or abort it." }
       // Resume is idempotent: an already-running run journals no second receipt and is not admitted twice.
-      if (state.status === "running" && !state.wait) return { ok: true, message: `Goal already running: ${state.title} — /goal status · /goal pause` }
+      if (state.status === "running" && !state.wait) return { ok: true, message: `Goal already running: ${state.title} (${state.slug}) — /goal status · /goal pause` }
       // The run may have moved (an abort, say) during the await, so ask the guard again; a resume never overwrites it.
-      const moved = ownerCan(state, "resume")
+      // T249: a legacy stranded verifying run (pre-T212 verify-start, no tick will recover it) is resumed to running here.
+      const stranded = legacyStrandedVerifying(state, host)
+      const moved = stranded ? undefined : ownerCan(state, "resume")
       if (moved) return { ok: false, message: moved }
+      if (stranded) state.activity = undefined
       // Clear the obsolete wakeup and leftover wait, or the busy turn's end resurrects it and the run loses its one continuation.
       clearTimeout(host.timers.get(state.sessionID))
       host.timers.delete(state.sessionID)
@@ -103,7 +125,7 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
       // While a turn is still busy the end-of-turn continuation admits
       // exactly once; otherwise kick off now.
       if (!host.factsOf(state.sessionID).busy) await host.admit(state, "resume")
-      return { ok: true, message: `Goal resumed: ${state.title} — /goal status · /goal pause` }
+      return { ok: true, message: `Goal resumed: ${state.title} (${state.slug}) — /goal status · /goal pause` }
     }
     case "abort": {
       clearTimeout(host.timers.get(state.sessionID))
@@ -116,7 +138,7 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
           ? `◎ goal ${decider.reason} The run is moot, superseded or unable to meet its outcome, so the owner was not asked. Stop working on it; the ledger and evidence stay on disk.`
           : `◎ owner aborted the goal (${state.title}). Stop working on it; the ledger and evidence stay on disk.`,
       )
-      return { ok: true, message: `Goal aborted: ${state.title} — /goal archive (history intact) · /goal new <next>` }
+      return { ok: true, message: `Goal aborted: ${state.title} (${state.slug}) — /goal archive (history intact) · /goal new <next>` }
     }
     case "amend": {
       if (!contract) return { ok: false, message: "contract unavailable" }
@@ -203,20 +225,26 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
     }
     case "archive": {
       // Demote, never delete: the folder moves to goals-archive/ intact and the registry still answers yes.
-      clearTimeout(host.timers.get(state.sessionID))
+      // T249 round 4: only clear the wake timer and in-memory slot when the session still holds this archived run; a
+      // session that moved on to another goal keeps its timer and its run.
+      const held = host.runs.get(state.sessionID)
+      if (held?.runId === state.runId) {
+        clearTimeout(host.timers.get(state.sessionID))
+        host.timers.delete(state.sessionID)
+        host.runs.delete(state.sessionID)
+      }
       const finalStatus = state.status
       host.store.ledger(state.slug, { type: "archived", from: finalStatus })
       host.registry.update(host.rootReal, state.slug, { title: state.title, status: finalStatus, ...(state.runId ? { runId: state.runId } : {}), ...(state.lock ? { lock: state.lock } : {}), archived: true, updatedAt: Date.now() })
       host.store.archive(state.slug)
       host.loaded.delete(state.slug)
-      if (host.runs.get(state.sessionID)?.runId === state.runId) host.runs.delete(state.sessionID)
       host.notice(sessionID, M.archived(state.title, state.slug))
-      return { ok: true, message: `Goal archived: ${state.title} — /goal list all · /goal new <next>` }
+      return { ok: true, message: `Goal archived: ${state.title} (${state.slug}) — /goal list all · /goal new <next>` }
     }
     case "verify":
       if (!contract) return { ok: false, message: "contract unavailable" }
       await host.verify(state, contract, "owner")
-      return { ok: true, message: `Verification ${state.status === "complete" ? "passed" : "did not pass"}: ${state.verdict?.lines[0] ?? ""} — /goal approve <C#> · /goal status` }
+      return { ok: true, message: `Verification of ${state.slug} ${state.status === "complete" ? "passed" : "did not pass"}: ${state.verdict?.lines[0] ?? ""} — /goal approve <C#> · /goal status` }
     case "approve":
     case "reject": {
       const id = (arg ?? "").trim().split(/\s+/)[0]?.toUpperCase()
@@ -230,7 +258,7 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
         host.persist(state, { announce: [judged] })
         await host.transcript(state.sessionID, `◎ owner approved ${criterion.id} (final — never re-checked). ${criterion.statement}`)
         await host.verify(state, contract, "owner")
-        return { ok: true, message: `${criterion.id} approved; goal is ${state.status} — /goal verify · /goal status` }
+        return { ok: true, message: `${criterion.id} approved on ${state.slug}; goal is ${state.status} — /goal verify · /goal status` }
       }
       host.persist(state, { announce: [judged] })
       await host.transcript(
@@ -239,7 +267,7 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
           ? `◎ owner approved ${criterion.id} (final — never re-checked). ${criterion.statement}`
           : `◎ owner rejected ${criterion.id}: ${(arg ?? "").slice(id.length).trim() || "no reason given"}. Address the reason or flag the criterion if it is impossible as written.`,
       )
-      return { ok: true, message: `${criterion.id} ${action === "approve" ? "approved" : "rejected"} — /goal verify · /goal status` }
+      return { ok: true, message: `${criterion.id} ${action === "approve" ? "approved" : "rejected"} on ${state.slug} — /goal verify · /goal status` }
     }
   }
   return { ok: false, message: `Unsupported owner action "${action}".` }

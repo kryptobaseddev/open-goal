@@ -98,6 +98,15 @@ export type BoundRunStatus = {
   note: string
 }
 
+/** T249: a run left verifying by a legacy verify-start (pre-T212 no producer, or a tick line from v0.14.3 with no revision). */
+export type StrandedVerification = {
+  reason: "legacy-verify-start" | "legacy-tick-verify-start"
+  since: number | null
+  note: string
+  resume: string
+  abort: string
+}
+
 /** What `ocg status --json` prints (no slug): the live goal, else the newest finished one, else status "none". */
 export type GoalStatusJson = {
   schemaVersion: typeof STATUS_SCHEMA_VERSION
@@ -108,6 +117,7 @@ export type GoalStatusJson = {
   priority?: "low" | "medium" | "high"
   harness?: HarnessIdentity
   bound?: BoundRunStatus
+  recovery?: StrandedVerification
   turn: number
   reason: string | null
   criteria: StatusCriterion[]
@@ -144,6 +154,7 @@ export type GoalStateJson = {
   updatedAt: number | null
   provenance?: StartProvenance
   bound?: BoundRunStatus
+  recovery?: StrandedVerification
 }
 
 /** A status read with no honest answer: E_STATUS (not a goal id) or E_STATE_CORRUPT (an unreadable run.json). */
