@@ -22,6 +22,7 @@
 //   ocg claim   The agent-side claim surface for a harness that has no OCG tools:
 //               it records a claim on the live run through OCG's own store, so the
 //               next tick can verify it. (OpenCode agents use the goal_claim tool.)
+//   ocg progress  Record a progress note and optional next action for the next Stop.
 //   ocg pending --json
 //               every kind:human criterion a live run still waits for, with the
 //               exact question to route: one JSON line, read-only.
@@ -44,8 +45,9 @@ import { assertOutsideStores, canonicalJson, exportGoals, verifyBundle } from ".
 import { readStatus, statusRollupInput, statusSummary } from "../src/cli/status"
 import { cleoReader, cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
 import { tickAdapter } from "../src/engine/harness"
-import { Store } from "../src/engine/store"
-import { isTerminal, newestRun, type RunState } from "../src/engine/state"
+import { announceAfterWrite, Store } from "../src/engine/store"
+import { isTerminal, modelCan, newestRun, type RunState } from "../src/engine/state"
+import { recordProgress } from "../src/engine/worker-tools"
 import { why } from "../src/util/why"
 import { runTick } from "../src/cli/tick"
 // T210 (review of #164 round 2): the bin alone ties the verifier rounds it starts to its own stop signals.
@@ -159,6 +161,7 @@ const store = (() => {
     throw error
   }
 })()
+const PROGRESS_USAGE = "cleo-goal progress --summary <text> [--next <text>] [--session <harness session id>]"
 const USAGE = [
   "usage: cleo-goal --version",
   "       cleo-goal status --json [<slug>]   (with a slug: that goal's open-goal.status/v1 state, read-only)",
@@ -171,6 +174,7 @@ const USAGE = [
   "       cleo-goal tick   (reads the harness Stop JSON on stdin; writes JSON on stdout)",
   "usage: ocg tick   (alias; same contract)",
   "       cleo-goal claim --summary <text> [--evidence C1=<note> ...] [--session <harness session id>]",
+  `       ${PROGRESS_USAGE}`,
   "       cleo-goal pending --json   (every kind:human criterion a live run still waits for, with the question to route; read-only)",
   "       cleo-goal approve <slug> --criterion <C-id> --run <runId> --lock <lock> --decision <cleo decision id>   (settle a kind:human criterion through a proven CLEO decision; reject takes the same flags)",
   "                env OCGOAL_DECIDER_AGENTS=<id,id,…> — the CLEO agent ids whose stored decisions may settle a routine human",
@@ -375,21 +379,27 @@ if (sub === "start") {
   answer(json ? startSuccess(slug, started.state.runId, harness, started.lock, provenance) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock, ...(provenance ? { provenance } : {}) }, 0)
 }
 
-if (sub === "claim") {
+if (sub === "claim" || sub === "progress") {
   const summary = flag("--summary") ?? ""
-  if (!summary) {
+  if (sub === "progress") {
+    // A missing or repeated session must not silently select a run from the environment.
+    const invalid = () => {
+      console.error(`usage: ${PROGRESS_USAGE}`)
+      process.exit(2)
+    }
+    if (!summary) invalid()
+    for (let i = 1; i < argv.length; i += 2) {
+      const name = argv[i]!
+      const value = argv[i + 1]
+      if (!["--summary", "--next", "--session"].includes(name) || argv.indexOf(name) !== i || !value?.trim() || value.startsWith("--")) invalid()
+    }
+  } else if (!summary) {
     console.error("usage: ocg claim --summary <text> [--evidence C1=<note> ...] [--session <harness session id>]")
     process.exit(2)
   }
-  const evidence: Record<string, string> = {}
-  for (let i = 0; i < argv.length; i++) {
-    if (argv[i] !== "--evidence") continue
-    const pair = argv[i + 1] ?? ""
-    const eq = pair.indexOf("=")
-    if (eq > 0) evidence[pair.slice(0, eq)] = pair.slice(eq + 1)
-  }
-  // T212 (review round 1): the claim is resolved through the same session binding as the Stop tick, never "the newest
-  // run whichever session claims". An explicit --session wins; else the harness session the environment names.
+  const request = sub === "claim" ? "claim" : "progress report"
+  const action = sub === "claim" ? "claim" : "record progress on"
+  // T212/T366: both worker commands use the Stop tick's binding. An explicit --session wins over the environment.
   // T345: the environment is read for the harness actually running (CLEO_HOOK_PROVIDER), not by blind precedence — a
   // Codex launched from a Claude Code shell inherits CLAUDE_CODE_SESSION_ID and also exports CODEX_THREAD_ID, and its
   // claim must resolve its Codex session (or refuse as ambiguous), never another run's session. Without a declared
@@ -409,7 +419,7 @@ if (sub === "claim") {
     return { session: named[0]?.value }
   })()
   if (!explicit && envPick.ambiguous) {
-    console.error(`ocg claim: ambiguous harness session: ${envPick.ambiguous} are all set and CLEO_HOOK_PROVIDER names no harness; pass --session <harness session id> or set CLEO_HOOK_PROVIDER to the harness running this claim`)
+    console.error(`ocg ${sub}: ambiguous harness session: ${envPick.ambiguous} are all set and CLEO_HOOK_PROVIDER names no harness; pass --session <harness session id> or set CLEO_HOOK_PROVIDER to the harness running this ${request}`)
     process.exit(1)
   }
   const envSession = explicit ? undefined : envPick.session
@@ -419,20 +429,17 @@ if (sub === "claim") {
     const picked = liveRun(store, log, explicit ?? envSession)
     if (picked.live) live = picked.live
     else if (picked.unreadable) {
-      console.error(`ocg claim: ${log.join("; ") || "could not read the run store"}; cannot tell which goal this claim is for`)
+      console.error(`ocg ${sub}: ${log.join("; ") || "could not read the run store"}; cannot tell which goal this ${request} is for`)
       process.exit(1)
     } else if (picked.ambiguous?.length) {
-      console.error(`ocg claim: several live goals are unbound to a session (${picked.ambiguous.join(", ")}); cannot tell which one this claim is for`)
+      console.error(`ocg ${sub}: several live goals are unbound to a session (${picked.ambiguous.join(", ")}); cannot tell which one this ${request} is for`)
       process.exit(1)
     } else if (picked.elsewhere?.length) {
-      console.error(`ocg claim: no live goal in this session; live goal(s) bound to another session: ${picked.elsewhere.join(", ")}`)
-      process.exit(1)
-    } else if (explicit) {
-      console.error("no live goal here; nothing to claim")
+      console.error(`ocg ${sub}: no live goal in this session; live goal(s) bound to another session: ${picked.elsewhere.join(", ")}`)
       process.exit(1)
     }
   }
-  if (!live) {
+  if (!live && !explicit) {
     const states = store
       .slugs()
       .flatMap((slug) => {
@@ -444,7 +451,7 @@ if (sub === "claim") {
         }
       })
     if (states.length > 1) {
-      console.error(`ocg claim: several live goals here (${states.map((state) => state.slug).sort().join(", ")}); pass --session <harness session id> to choose`)
+      console.error(`ocg ${sub}: several live goals here (${states.map((state) => state.slug).sort().join(", ")}); pass --session <harness session id> to choose`)
       process.exit(1)
     }
     // T345/T348 review: a declared harness whose own session variable is unset (Kimi always; Codex with only an inherited
@@ -460,14 +467,39 @@ if (sub === "claim") {
           : declaredHarness === "claude"
             ? "set CLAUDE_CODE_SESSION_ID to this run's session or pass --session <harness session id>"
             : "pass --session <harness session id>"
-      console.error(`ocg claim: CLEO_HOOK_PROVIDER=${declaredHarness} names no harness session for this claim and the only live goal ${bound.slug} is bound to another session (${bound.bound!.sessionID}); ${fix} to claim your run`)
+      console.error(`ocg ${sub}: CLEO_HOOK_PROVIDER=${declaredHarness} names no harness session for this ${request} and the only live goal ${bound.slug} is bound to another session (${bound.bound!.sessionID}); ${fix} to ${action} your run`)
       process.exit(1)
     }
     live = newestRun(states)
   }
-  if (!live) {
-    console.error("no live goal here; nothing to claim")
+  if (!live || (sub === "progress" && live.harness?.name === "opencode")) {
+    console.error(sub === "claim" ? "no live goal here; nothing to claim" : "ocg progress: no live Stop goal here; no progress recorded")
     process.exit(1)
+  }
+  if (sub === "progress") {
+    // A separate CLI write during verification would invalidate the verifying tick's revision.
+    const refusal = modelCan(live, "progress") ?? (live.status === "verifying" ? "the goal is verifying; wait for its verdict" : undefined)
+    if (refusal) {
+      console.error(`ocg progress: ${refusal}`)
+      process.exit(1)
+    }
+    const result = recordProgress({
+      persist(state, options) {
+        state.updatedAt = Date.now()
+        const outcome = store.writeRun(state)
+        announceAfterWrite((event) => store.ledger(state.slug, event), outcome.written, options?.announce)
+        return outcome
+      },
+    }, live, { note: summary, next: flag("--next") })
+    console.error(`ocg progress: ${result.message}`)
+    answer({ ...result, turn: live.turn }, result.ok ? 0 : 1)
+  }
+  const evidence: Record<string, string> = {}
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] !== "--evidence") continue
+    const pair = argv[i + 1] ?? ""
+    const eq = pair.indexOf("=")
+    if (eq > 0) evidence[pair.slice(0, eq)] = pair.slice(eq + 1)
   }
   live.claim = { at: Date.now(), turn: live.turn, summary, evidence }
   live.updatedAt = Date.now()

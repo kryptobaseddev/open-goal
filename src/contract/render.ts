@@ -33,6 +33,7 @@ export const renderHasGoalTools = (harness?: RenderHarness): boolean => harness?
 
 /** The exact commands a tick harness can run; every place the rendered text names one uses these, and the tests execute them against the built bin. */
 export const OCG_STATUS_COMMAND = "ocg status --json --summary"
+const OCG_PROGRESS_COMMAND = 'ocg progress --summary "<changes>" --next "<step>"'
 export const OCG_CLAIM_COMMAND = 'ocg claim --summary "<what changed>" --evidence C1="<note>"'
 
 /** T197: the system block's delegate line, or undefined when nothing is delegated. */
@@ -128,14 +129,14 @@ export function renderSystemBlock(contract: Contract, lock: string, goalsRel = "
     if (contract.autonomy.questions === "defer")
       out.push("- Do not ask the owner questions during the run. Make the most reasonable reversible choice and note it in goal_progress as an assumption, or call goal_block if it truly needs an owner decision.")
   } else {
-    out.push(`- Read the current run with \`${OCG_STATUS_COMMAND}\`; record progress by committing or editing files in the repository — the tick counts commits and file edits as progress. Say what changed and what is next.`)
+    out.push(`- Read the current run with \`${OCG_STATUS_COMMAND}\`. Save a next action with \`${OCG_PROGRESS_COMMAND}\`. The tick counts commits and file edits as progress too.`)
     out.push(`- When you believe every criterion holds, run \`${OCG_CLAIM_COMMAND}\` (repeat \`--evidence\` for each criterion), then end your turn. The next Stop runs the host checks and an independent verifier reviews the rest; you never grade your own work.`)
     out.push("- If a criterion is contradictory, impossible or unsafe as written, stop and report it to the owner in your final message. Do not edit tests or checks to make them pass.")
     out.push("- If you are blocked on something only the owner can provide, stop and state the blocker with a short stable key in your final message. Hard, slow or uncertain work is not blocked.")
     out.push("- To wait on an external process, end your turn; the next Stop continues the goal.")
     out.push(`- Never edit the contract or anything under ${goalsRel}/, and never touch protected paths.`)
     if (contract.autonomy.questions === "defer")
-      out.push("- Do not ask the owner questions during the run. Make the most reasonable reversible choice and note it in a commit or file edit as an assumption, or stop and state the blocker if it truly needs an owner decision.")
+      out.push("- Do not ask the owner questions during the run. Make the most reasonable reversible choice and record the assumption in your progress summary, or stop and state the blocker if it truly needs an owner decision.")
   }
   out.push("</goal_protocol>")
   return out.join("\n")
@@ -169,7 +170,9 @@ export function renderTailNote(state: RunState, contract: Contract, kind: TailKi
   out.push(`<goal_status turn="${state.turn}" run="${state.runId}">`)
   const header: Record<TailKind, string> = {
     kickoff: `Start the goal "${contract.title}". Read the contract above, inspect the current state of the repository, then begin with the first unfinished plan step. Take concrete actions now.`,
-    continue: "Continue the goal from its current state. Choose the next concrete action toward the outcome and take it with tools.",
+    continue: tools
+      ? "Continue the goal from its current state. Choose the next concrete action toward the outcome and take it with tools."
+      : `Continue the goal from its current state. Act now. You can run \`${OCG_PROGRESS_COMMAND}\`.`,
     verdict: tools
       ? "The host checked your completion claim and it did not pass. Fix what the verdict below names, then claim again with fresh evidence."
       : `The host checked your completion claim and it did not pass. Fix what the verdict below names, then run \`${OCG_CLAIM_COMMAND}\` again with fresh evidence.`,
@@ -182,6 +185,7 @@ export function renderTailNote(state: RunState, contract: Contract, kind: TailKi
     resume: "The owner resumed this goal. Re-read the contract and the current repository state, then continue from the first unfinished step.",
   }
   out.push(header[kind])
+  if (!tools && kind === "wrapup") out.push(`You can save the next action with \`${OCG_PROGRESS_COMMAND}\`.`)
   out.push(`Budget: ${budget}`)
   if (use.ratio >= 0.8 && use.ratio < 1 && kind !== "wrapup")
     out.push(`Budget warning: ${pct(use.ratio, 1)} used. Finish the current step and move toward ${tools ? "a claim" : `a claim (\`${OCG_CLAIM_COMMAND}\`)`} or a clean handoff.`)

@@ -30,7 +30,9 @@ afterAll(() => {
 const goalText = (id: string) =>
   `schema: goal/v1\nid: ${id}\ntitle: ${id} goal\nintent:\n  verbatim: "x"\noutcome: y\nnon_goals: [z]\ncriteria:\n  - id: C1\n    statement: s\n    check: {kind: file, path: "ok.txt"}\nplan:\n  - {id: S1, title: do it, proves: [C1]}\n`
 
-function project(slugs: string[]) {
+function project(slugs: string[], entry: "source" | "built" = "source") {
+  const runner = entry === "built" ? "node" : BUN!
+  const cli = entry === "built" ? join(import.meta.dir, "../../dist/cli.js") : BIN
   const root = mkdtempSync(join(tmpdir(), "ocg-t345-"))
   dirs.push(root)
   writeFileSync(join(root, "README.md"), "# t345\n")
@@ -57,11 +59,11 @@ function project(slugs: string[]) {
       .filter(Boolean)
       .map((l) => JSON.parse(l) as Record<string, unknown>)
   const bin = (args: string[], over: Record<string, string> = {}, stdin?: string) => {
-    const r = spawnSync(BUN!, [BIN, ...args], { cwd: root, env: { ...env, ...over }, input: stdin, encoding: "utf8", timeout: 30_000 })
+    const r = spawnSync(runner, [cli, ...args], { cwd: root, env: { ...env, ...over }, input: stdin, encoding: "utf8", timeout: 30_000 })
     return { code: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" }
   }
   const start = (slug: string, session: string) => {
-    const r = spawnSync(BUN!, [BIN, "start", slug, "--session", session], { cwd: root, env, encoding: "utf8", timeout: 60_000 })
+    const r = spawnSync(runner, [cli, "start", slug, "--session", session], { cwd: root, env, encoding: "utf8", timeout: 60_000 })
     if (r.status !== 0) throw new Error(`ocg start ${slug}: ${r.stderr}${r.stdout}`)
     return JSON.parse(r.stdout) as { ok: boolean; slug: string; sessionID: string; harness: string }
   }
@@ -133,6 +135,86 @@ describe("ocg claim picks the harness actually running, never another run's sess
     expect(claudeOnlyCodex.stderr).toContain("--session <harness session id>")
     expect(c.run("alpha").claim).toBeUndefined()
   }, 90_000)
+})
+
+describe("cleo-goal progress on the built CLI (T366)", () => {
+  test("uses the claim binding and leaves both runs untouched on ambiguous, foreign or held sessions", () => {
+    const f = project(["alpha", "beta"], "built")
+    f.start("alpha", "ses_A")
+    f.start("beta", "ses_B")
+    const both = { CLAUDE_CODE_SESSION_ID: "ses_A", CODEX_THREAD_ID: "ses_B" }
+    const args = ["progress", "--summary", "Checked receipt 45"]
+    const snapshot = () => ["alpha", "beta"].map((slug) => [f.run(slug), f.ledger(slug)])
+    const before = snapshot()
+    for (const bad of [["progress", "--summary", " "], [...args, "--session"], [...args, "--session=ses_A", "--session", "ses_B"]]) {
+      expect(f.bin(bad, { CLAUDE_CODE_SESSION_ID: "ses_A" }).code).toBe(2)
+    }
+    const ambiguous = f.bin(args, { ...both, CLEO_HOOK_PROVIDER: "" })
+    expect(ambiguous.code).toBe(1)
+    expect(ambiguous.stderr).toContain("--session")
+    expect(f.bin([...args, "--session", "ses_C"], both).code).toBe(1)
+    expect(snapshot()).toEqual(before)
+
+    const codex = f.bin(args, { ...both, CLEO_HOOK_PROVIDER: "codex" })
+    expect(codex.code, codex.stderr).toBe(0)
+    expect(f.run("beta").progress).toEqual({ note: "Checked receipt 45", at: expect.any(Number), turn: 0 })
+    expect(snapshot()[0]).toEqual(before[0])
+    // An explicit session overrides the declared provider's environment.
+    const note = "x".repeat(400)
+    const next = "y".repeat(400)
+    const explicit = f.bin(["progress", "--summary", note + "tail", "--next", next + "end", "--session", "ses_A"], { ...both, CLEO_HOOK_PROVIDER: "codex" })
+    expect(explicit.code, explicit.stderr).toBe(0)
+    expect(f.run("alpha").progress).toMatchObject({ note, next })
+    expect(f.ledger("alpha").at(-1)).toMatchObject({ type: "progress", note, next })
+    expect(f.ledger("beta").filter((e) => e.type === "progress")).toHaveLength(1)
+
+    const store = new Store(f.root)
+    for (const status of ["budget_limited", "verifying"] as const) {
+      expect(store.writeRun({ ...f.run("alpha"), status }).written).toBe(true)
+      const held = snapshot()
+      const refused = f.bin(["progress", "--summary", "Resume it", "--session", "ses_A"])
+      expect(refused.code).toBe(1)
+      expect(refused.stderr).toContain(status)
+      expect(snapshot()).toEqual(held)
+    }
+  }, 60_000)
+
+  for (const mode of ["bin", "in-process"]) test(`${mode} Stop counts a progress report exactly once without an edit or transcript`, async () => {
+    const f = project(["alpha"], "built")
+    f.start("alpha", "ses_A")
+    const stop = async () => {
+      if (mode === "in-process") {
+        const { tick } = await import("../../dist/tick.js")
+        return tick(STOP_A, { projectRoot: f.root, env: f.env })
+      }
+      const result = f.bin(["tick"], {}, STOP_A)
+      expect(result.code, result.stderr).toBe(0)
+      return result.stdout
+    }
+    // Establish the git fingerprint before measuring progress on an unchanged checkout.
+    expect(JSON.parse(await stop()).decision).toBe("block")
+    const { turn, steps, criteria } = f.run("alpha")
+    const note = "STOP. Waiting for QA."
+    const next = "Check receipt 45 before deployment."
+    const result = f.bin(["progress", "--summary", note, "--next", next, "--session", "ses_A"], { CLEO_HOOK_PROVIDER: "kimi" })
+    expect(result.code, result.stderr).toBe(0)
+    expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, slug: "alpha" })
+    const saved = f.run("alpha")
+    expect(saved.progress).toEqual({ turn, note, next, at: expect.any(Number) })
+    expect(saved.turnFacts.progressRecorded).toBe(true)
+    expect(saved.claim).toBeUndefined()
+    expect(saved).toMatchObject({ turn, steps, criteria, status: "running" })
+    expect(f.ledger("alpha").at(-1)).toMatchObject({ type: "progress", turn, note, next, done: false })
+
+    for (const progress of [true, false]) {
+      expect(JSON.parse(await stop()).decision).toBe("block")
+      const after = f.run("alpha")
+      expect(after.progress).toEqual(saved.progress)
+      expect(after.counters.noProgress).toBe(progress ? 0 : 1)
+      expect(f.ledger("alpha").filter((e) => e.type === "turn").at(-1)).toMatchObject({ changed: false, progress })
+    }
+    expect(f.ledger("alpha").filter((e) => e.type === "progress")).toHaveLength(1)
+  }, 60_000)
 })
 
 describe("a bound run whose session never stops is visible in status and the ledger, and its owner can rebind it (T345 AC3)", () => {

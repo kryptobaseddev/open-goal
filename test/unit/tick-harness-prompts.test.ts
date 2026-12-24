@@ -67,6 +67,7 @@ describe("a live tick sends a tick harness only harness-aware prompts (T356 roun
     expect(first.stdout).toContain('"decision":"block"')
     expect(reason1).not.toMatch(FORBIDDEN)
     expect(reason1).toContain("Continue the goal from its current state")
+    expect(reason1).toContain("ocg progress --summary")
     expect(reason1).toContain('Reported blocker "await-owner"')
     expect(reason1).not.toContain("goal_progress")
 
@@ -92,6 +93,7 @@ describe("a live tick sends a tick harness only harness-aware prompts (T356 roun
     expect(reason).not.toMatch(FORBIDDEN)
     expect(reason).toContain("automatically saves a checkpoint using the last recorded next action or a fallback based on open work")
     expect(reason).toContain("No commit or file edit is required")
+    expect(reason).toContain("ocg progress --summary")
     expect(reason).toContain("the tick counts commits and edits as progress")
     expect(reason).not.toContain("goal_progress")
   })

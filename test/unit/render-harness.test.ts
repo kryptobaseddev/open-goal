@@ -26,6 +26,7 @@ const KINDS: TailKind[] = ["kickoff", "continue", "verdict", "recovery", "wrapup
 // `<goal_status>` is the tail note's XML tag, not a tool instruction; the OpenCode worker tool names are forbidden.
 const FORBIDDEN = /\bgoal_(?:progress|claim|block|flag|wait|manage|validate|verdict)\b/
 const OGC_STATUS_COMMAND = "ocg status --json --summary"
+const OGC_PROGRESS_COMMAND = 'ocg progress --summary "<changes>" --next "<step>"'
 const OGC_CLAIM_COMMAND = 'ocg claim --summary "<what changed>" --evidence C1="<note>"'
 
 const capsOf = (harness: string) => adapterFor(harness as Parameters<typeof adapterFor>[0]).capabilities
@@ -51,12 +52,15 @@ describe("rendered prompts are harness-aware (T356)", () => {
       const system = renderSystemBlock(contract, lock, ".opencode/goals", caps)
       expect(system).not.toMatch(FORBIDDEN)
       expect(system).toContain(OGC_STATUS_COMMAND)
+      expect(system).toContain(OGC_PROGRESS_COMMAND)
       expect(system).toContain(OGC_CLAIM_COMMAND)
       expect(system).toContain("tick counts commits and file edits as progress")
       expect(providerRenderSystemBlock(contract, lock, ".opencode/goals", caps)).not.toMatch(FORBIDDEN)
       const notes = Object.fromEntries(KINDS.map((kind) => [kind, renderTailNote(state, contract, kind, 2_000, ".opencode/goals", caps)]))
       for (const kind of KINDS) expect(notes[kind], `${name} ${kind}`).not.toMatch(FORBIDDEN)
       expect(notes.verdict).toContain(OGC_CLAIM_COMMAND)
+      expect(notes.continue).toContain(OGC_PROGRESS_COMMAND)
+      expect(notes.wrapup).toContain(OGC_PROGRESS_COMMAND)
       expect(notes.recovery).toContain("state the blocker")
       expect(notes.wrapup).toContain("automatically saves a checkpoint")
       expect(notes.wrapup).toContain("No commit or file edit is required")
@@ -82,7 +86,7 @@ describe("rendered prompts are harness-aware (T356)", () => {
       renderTailNote(near, contract, "continue", 2_000, ".opencode/goals", caps),
     ].join("\n")
     const commands = [...new Set([...rendered.matchAll(/`(ocg [^`]+)`/g)].map((m) => m[1]!))]
-    expect(commands.length).toBeGreaterThanOrEqual(2)
+    expect(commands.length).toBeGreaterThanOrEqual(3)
 
     const root = mkdtempSync(join(tmpdir(), "ocg-t356-bin-"))
     try {
@@ -105,6 +109,8 @@ describe("rendered prompts are harness-aware (T356)", () => {
         expect(run.status, `${command}\n${run.stderr}`).toBe(0)
       }
       expect(commands).toContain(OGC_STATUS_COMMAND)
+      expect(commands).toContain(OGC_PROGRESS_COMMAND)
+      expect(store.readRun(contract.id)?.progress).toMatchObject({ note: "<changes>", next: "<step>", turn: 1 })
       expect(commands).toContain(OGC_CLAIM_COMMAND)
     } finally {
       rmSync(root, { recursive: true, force: true })
