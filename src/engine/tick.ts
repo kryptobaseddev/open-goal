@@ -391,12 +391,27 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
 
   // A run left `verifying` by a tick that died before its verdict goes back to `running`, with a verdict saying what
   // happened, once no tick could still be verifying; the claim was consumed, so the agent claims again. Only when the run's
-  // last `verify-start` was written by a tick: an owner's Verify in the server is left alone, whatever the run's producer or
-  // files say. T212: the killed tick recorded its pid and its deadline at verify-start, so its run is recovered by the next
-  // Stop of the session it is bound to as soon as that tick is gone (a kill, no handler ran), not only by age.
+  // last `verify-start` was written by a tick AND carries the run revision that tick recorded, matching run.json: an
+  // owner's Verify in the server is left alone, whatever the run's producer or files say, and a forged ledger line cannot
+  // reset it (T249). T212: the killed tick recorded its pid and its deadline at verify-start, so its run is recovered by
+  // the next Stop of the session it is bound to as soon as that tick is gone (a kill, no handler ran), not only by age.
   const lastVerifyStart = deps.recentEvents?.(live.slug, 500).findLast((e) => e.type === "verify-start")
-  if (live.status === "verifying" && lastVerifyStart?.by === "tick" && verifyingTickGone(lastVerifyStart, now, live.updatedAt ?? 0, deps.pid ?? process.pid)) {
+  // T249 review: a tick verification is bound by the verifying marker token written with the verifying run, so a later
+  // claim write that only bumps run.json's revision does not break recovery; older/handcrafted runs without the marker
+  // fall back to the tick-recorded revision matching run.json. A tick killed between writing run.json (the marker) and
+  // appending verify-start leaves no matching line: the marker itself carries the pid and deadline, so its run is still
+  // recovered once that tick is gone. In every case the T212 pid/deadline check applies.
+  const marker = live.verifyTick
+  let tickStart: Record<string, unknown> | undefined
+  if (marker) {
+    const line = lastVerifyStart?.by === "tick" && typeof lastVerifyStart.token === "string" && lastVerifyStart.token === marker.token ? lastVerifyStart : undefined
+    tickStart = { ...(marker.pid !== undefined ? { pid: marker.pid } : {}), ...(marker.deadlineAt !== undefined ? { deadlineAt: marker.deadlineAt } : {}), ...(line ?? {}) }
+  } else if (lastVerifyStart?.by === "tick" && typeof lastVerifyStart.revision === "number" && lastVerifyStart.revision === live.revision) {
+    tickStart = lastVerifyStart
+  }
+  if (live.status === "verifying" && tickStart && verifyingTickGone(tickStart, now, live.updatedAt ?? 0, deps.pid ?? process.pid)) {
     const since = live.updatedAt ?? 0
+    live.verifyTick = undefined
     setStatus(live, "running", "verification interrupted")
     live.verdict = {
       passed: false,
@@ -489,7 +504,16 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       setStatus(live, "verifying", "tick verification")
       // T212: `by: "tick"` lets a later tick tell its own dead verification from one still running elsewhere; the pid and
       // the deadline let the next Stop of this run's session recover it as soon as this tick is certainly gone.
-      if (!write(live, [{ type: "verify-start", source: "claim", turn: live.turn, by: "tick", pid: deps.pid ?? process.pid, deadlineAt }])) return { stdout: HOLD, log, harness }
+      // T249: the run is written first, then verify-start records the revision of that verifying run.json and the
+      // verifying marker token, so a later tick recovers only a verify-start matching this verification (a later claim
+      // does not break it; a forged line cannot reset an owner Verify).
+      const verifyToken = `${process.pid}:${now}:${Math.random().toString(36).slice(2)}`
+      const pid = deps.pid ?? process.pid
+      // T249 round 3: the marker also records the pid and deadline, so a tick killed between this run.json write and the
+      // verify-start line is still recoverable by the next Stop.
+      live.verifyTick = { token: verifyToken, at: now, pid, deadlineAt }
+      if (!write(live)) return { stdout: HOLD, log, harness }
+      deps.store.ledger(live.slug, { type: "verify-start", source: "claim", turn: live.turn, by: "tick", revision: live.revision, token: verifyToken, pid, deadlineAt })
       // T212: a stop signal while these checks run writes the interruption before this process dies, so the run is never
       // left verifying for want of a verdict (interruptVerifyingTick, called from the signal handler in cli/ocg.ts).
       // `stopped` keeps a tick whose signal handler let it continue (an in-process caller, not a dying process) from folding
@@ -497,6 +521,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       let stopped = false
       interrupting = () => {
         stopped = true
+        live.verifyTick = undefined
         setStatus(live, "running", "verification interrupted")
         live.verdict = { passed: false, lines: [VERIFY_INTERRUPTED], at: now, turn: live.turn }
         write(live, [{ type: "verify-interrupted", turn: live.turn, since: now, killed: true }])
@@ -509,6 +534,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
         interrupting = undefined
       }
       if (stopped) return { stdout: HOLD, log, harness }
+      live.verifyTick = undefined
       noteLockSkew(live, outcome.lockSkew, deps.store, "tick")
       const demoted = new Set((outcome.demotions ?? []).map((d) => d.criterion))
       for (const r of outcome.results) {

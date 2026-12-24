@@ -217,8 +217,8 @@ describe("a run left verifying by a killed tick is recovered by its own session'
     const dead = await deadPid()
     // killed 1 s ago, far inside TICK_STALE_VERIFY_MS: recovered because the pid that wrote verify-start has exited
     for (const start of [
-      { type: "verify-start", source: "claim", turn: 3, by: "tick", pid: dead, deadlineAt: 1_000_000 },
-      { type: "verify-start", source: "claim", turn: 3, by: "tick", pid: process.pid, deadlineAt: 1_000 },
+      { type: "verify-start", source: "claim", turn: 3, by: "tick", revision: 0, pid: dead, deadlineAt: 1_000_000 },
+      { type: "verify-start", source: "claim", turn: 3, by: "tick", revision: 0, pid: process.pid, deadlineAt: 1_000 },
     ]) {
       const state = verifying()
       const turn = state.turn
@@ -239,7 +239,7 @@ describe("a run left verifying by a killed tick is recovered by its own session'
     const dead = await deadPid()
     // alive, deadline 30 s ahead: the verifying tick may still finish
     const live = verifying()
-    const h = storeOf(live, [{ type: "verify-start", source: "claim", turn: 3, by: "tick", pid: process.pid, deadlineAt: 31_000 }])
+    const h = storeOf(live, [{ type: "verify-start", source: "claim", turn: 3, by: "tick", revision: 0, pid: process.pid, deadlineAt: 31_000 }])
     const held = await tick({ root: project(), store: h.store, recentEvents: h.recentEvents, payload: STOP_A, env: claudeEnv, fingerprint: () => "fp", now: 10_000 })
     expect(h.runs.get(SLUG)!.status).toBe("verifying")
     expect(h.events.some((e) => e.type === "verify-interrupted")).toBe(false)
@@ -247,7 +247,7 @@ describe("a run left verifying by a killed tick is recovered by its own session'
 
     // its tick is gone, but this Stop is another session's: no goal for it, and the run is not touched
     const killed = verifying()
-    const k = storeOf(killed, [{ type: "verify-start", source: "claim", turn: 3, by: "tick", pid: dead, deadlineAt: 1_000_000 }])
+    const k = storeOf(killed, [{ type: "verify-start", source: "claim", turn: 3, by: "tick", revision: 0, pid: dead, deadlineAt: 1_000_000 }])
     const before = JSON.stringify(k.runs.get(SLUG))
     const other = await tick({ root: project(), store: k.store, recentEvents: k.recentEvents, payload: STOP_B, env: claudeEnv, fingerprint: () => "fp", now: 20 })
     expect(other.stdout).toBe("")

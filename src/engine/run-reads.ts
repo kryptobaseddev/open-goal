@@ -81,8 +81,18 @@ export function runOf(reads: RunReads, slug: string, runId: string | undefined):
 export function liveRunOf(reads: RunReads, slug: string): RunState | undefined {
   const held = [...reads.runs.values()].find((s) => s.slug === slug && !isTerminal(s.status))
   const disk = diskRun(reads.store, slug)
-  if (disk && !isTerminal(disk.status) && (!held || disk.runId !== held.runId || disk.lock !== held.lock)) return disk
-  return held ?? (disk && !isTerminal(disk.status) ? disk : undefined)
+  const diskLive = disk && !isTerminal(disk.status) ? disk : undefined
+  if (!held) return diskLive
+  if (!diskLive) return held
+  if (diskLive.runId !== held.runId || diskLive.lock !== held.lock) return diskLive
+  // T249 round 3: a newer disk write of the same generation wins over an older memory snapshot (the server may have
+  // mirrored a harness run before a tick or owner moved it on). A newer recency, then a newer revision, marks disk ahead.
+  return diskAhead(diskLive, held) ? diskLive : held
+}
+
+/** T249 round 4: whether the disk copy of the same run is a newer generation than the memory snapshot. */
+function diskAhead(disk: RunState, held: RunState): boolean {
+  return recency(disk) > recency(held) || (recency(disk) === recency(held) && (disk.revision ?? 0) > (held.revision ?? 0))
 }
 
 /** T325: the slug's current generation, whatever its status: the live run,
@@ -92,6 +102,12 @@ export function liveRunOf(reads: RunReads, slug: string): RunState | undefined {
  *  stands in for the current one. */
 export function currentRunOf(reads: RunReads, slug: string): RunState | undefined {
   const disk = diskRun(reads.store, slug)
+  // T249 round 4: a newer disk write of the same generation wins even when it finished the run (so a named
+  // /goal archive <slug> acts on the finished disk run instead of the server's stale running mirror).
+  if (disk) {
+    const held = [...reads.runs.values()].find((s) => s.slug === slug && s.runId === disk.runId && s.lock === disk.lock)
+    if (held && diskAhead(disk, held)) return disk
+  }
   return liveRunOf(reads, slug) ?? (disk ? runOf(reads, slug, disk.runId) : undefined) ?? [...reads.runs.values()].find((s) => s.slug === slug)
 }
 

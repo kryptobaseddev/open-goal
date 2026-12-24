@@ -84,6 +84,12 @@ export type RunState = {
   lock: string
   /** Monotonic generation: every accepted host write stamps the next; a writer may replace the row only when disk is not ahead of its snapshot (absent: 0). */
   revision?: number
+  /**
+   * T249 review: the tick verification this `verifying` run belongs to. Its token is bound to the tick's verify-start
+   * and survives a later run bump (an `ocg claim` write) that does not change the verification; cleared when the tick's
+   * verdict or owner verify begins. A legacy verifying run has none.
+   */
+  verifyTick?: { token: string; at: number; pid?: number; deadlineAt?: number }
   /** T172: the process that wrote the bytes this snapshot carries. */
   writtenBy?: RunWriter
   /** T172: wall clock of the accepted write that produced these bytes. */
