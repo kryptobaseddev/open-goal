@@ -10,7 +10,7 @@ import { decideThreshold, isHostCheck } from "../contract/types"
 import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageAction } from "../rpc"
 import { account, isActive, isTerminal, modelCan, noteLockSkew, opencodeDriven, ownerCan, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
 import { Store, announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "../engine/store"
-import { storePathKind } from "../engine/store-root"
+import { goalStatePaths, storePathKind } from "../engine/store-root"
 import { targetPaths } from "../engine/write-guard"
 import { migrationPlanDigest } from "../engine/store-migration"
 import { describeMigrationPlan, migrateStoreLocked, storeMigrationPlan } from "../engine/store-migration-surface"
@@ -3483,7 +3483,8 @@ export class GoalApp {
           // Exception: the engine-initiated decision form is the owner's ask; the worker's own questions stay deferred.
           throw new Error("Goal mode defers questions to the owner during a run. Make the most reasonable reversible choice and note it as an assumption in goal_progress, or call goal_block if this truly needs the owner.")
         // The goal folder and protected paths (the host record and mirror live outside the worktree; HostGuard below).
-        const paths = targetPaths(event.tool, event.input, [this.store.roots.goalsRel, this.store.roots.legacy.goalsRel], [this.lineage.path])
+        // T247: shell writes cover the archives too, as storePathKind does for edit, write and patch.
+        const paths = targetPaths(event.tool, event.input, goalStatePaths(this.store.roots), [this.lineage.path], [this.store.roots.archiveRel, this.store.roots.legacy.archiveRel])
         for (const p of paths) {
           // T214: the lineage store is outside the project and written only by the engine.
           if (this.lineage.covers(p.startsWith("~") ? p : isAbsolute(p) ? p : resolve(this.root, p)))
@@ -3494,7 +3495,8 @@ export class GoalApp {
           const kind = storePathKind(this.store.roots, rel)
           const ownedRunPath = live.some((s) => {
             const dirRel = relative(this.root, this.store.locate(s.slug))
-            return rel === dirRel || rel.startsWith(`${dirRel}/`)
+            // T247: the store root, or any parent of a live run folder, reaches it too.
+            return rel === dirRel || rel.startsWith(`${dirRel}/`) || dirRel.startsWith(`${rel}/`)
           })
           const ownerReceipt = (kind === "active" || kind === "legacy") && /(^|\/)\.(?:owner-|launch-approvals)/.test(rel)
           if (kind === "active-archive" || kind === "legacy-archive" || ownerReceipt || ownedRunPath || (state && !isTerminal(state.status) && (kind === "active" || kind === "legacy")))

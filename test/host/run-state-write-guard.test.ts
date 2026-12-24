@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { existsSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 import { DEMO_GOAL, goalHost, newSession, script, waitStatus } from "./goal.helpers"
 import { until } from "./harness"
@@ -84,11 +85,14 @@ test("a shell write into a live goal folder is refused and names the supported t
   } finally { await host.stop() }
 }, 90000)
 
-test("a shell write to another project's or an archived folder is not newly blocked", async () => {
+test("a shell write outside a live goal folder still runs", async () => {
+  // T247: this test once answered only OUT prompts while attempt() sends SHELL ones, so its commands never ran. Each now runs
+  // and leaves its marker in the project. The archive is the exception: shell writes into it are refused, as storePathKind refuses
+  // edit, write and patch there, so its case is a refusal and its file never lands.
   let command = ""
   const host = await goalHost(script((_request, turn) => {
-    if (turn.trigger.startsWith("OUT ") && turn.results === 0) return { toolCalls: [{ name: "shell", args: { command } }] }
-    if (turn.trigger.startsWith("OUT ")) return { text: "done" }
+    if (turn.trigger.startsWith("SHELL ") && turn.results === 0) return { toolCalls: [{ name: "shell", args: { command } }] }
+    if (turn.trigger.startsWith("SHELL ")) return { text: "shell done" }
     if (!turn.results) return { toolCalls: [{ name: "goal_wait", args: { seconds: 300, reason: "hold" } }] }
     return { text: "Holding." }
   }), {}, { plugin: process.env.OCGOAL_GIT_SPEC })
@@ -96,13 +100,45 @@ test("a shell write to another project's or an archived folder is not newly bloc
     const owner = await newSession(host)
     await host.client.session.command({ sessionID: owner, name: "goal", text: "start demo" } as never)
     await waitStatus(host, ["waiting"], 15000)
-    for (const [tag, cmd] of [
-      ["archived", "echo x > .opencode/goals-archive/old/goal.yaml"],
-      ["elsewhere", `echo x > ${join(host.project, "notes.txt")}`],
+    for (const [tag, cmd, marker] of [
+      ["elsewhere", `echo x > ${join(host.project, "notes-elsewhere.txt")}`, "notes-elsewhere.txt"],
+      ["cd - out of the store", "cd .opencode/goals/demo && cat run.json > /dev/null; cd - > /dev/null; echo x > notes-cd.txt", "notes-cd.txt"],
+      ["popd out of the store", "pushd .opencode/goals/demo > /dev/null && cat run.json > /dev/null; popd > /dev/null; echo x > notes-popd.txt", "notes-popd.txt"],
+      ["substituted prefix", "tmp=$(mktemp -d); mkdir -p $tmp/.opencode/goals/demo && echo x > notes-tmp.txt", "notes-tmp.txt"],
+      ["heredoc note", "cat > notes-heredoc.md <<'EOF'\ncd .opencode/goals/demo\necho x > ledger.jsonl\nEOF", "notes-heredoc.md"],
     ] as const) {
       command = cmd
       const result = await attempt(host, owner, cmd, tag)
       expect(result, `${tag}: only a live goal folder is guarded`).not.toMatch(/owned by the owner and the host/i)
+      expect(await host.readProject(marker), `${tag}: the command ran`).toContain("x")
+    }
+    // The archive: the folder exists (made first, as the engine's archive would), and a shell write into it is refused.
+    mkdirSync(join(host.project, ".opencode/goals-archive/old"), { recursive: true })
+    command = "echo x > .opencode/goals-archive/old/goal.yaml"
+    const archived = await attempt(host, owner, command, "archived")
+    expect(archived, "archived: a shell write into archived history is refused").toMatch(/owned by the owner and the host/i)
+    expect(existsSync(join(host.project, ".opencode/goals-archive/old/goal.yaml")), "archived: the write did not land").toBe(false)
+  } finally { await host.stop() }
+}, 90000)
+
+test("T247: with no live goal, goal authoring and commands that only mention a store still run", async () => {
+  let command = ""
+  const host = await goalHost(script((_request, turn) => {
+    if (turn.trigger.startsWith("SHELL ") && turn.results === 0) return { toolCalls: [{ name: "shell", args: { command } }] }
+    if (turn.trigger.startsWith("SHELL ")) return { text: "shell done" }
+    return { text: "ok" }
+  }), {}, { plugin: process.env.OCGOAL_GIT_SPEC })
+  try {
+    const session = await newSession(host)
+    for (const [tag, cmd, marker] of [
+      ["authoring after a substituted cd", 'cd "$(git rev-parse --show-toplevel)" && mkdir -p .opencode/goals/new2 && echo x > .opencode/goals/new2/goal.yaml', ".opencode/goals/new2/goal.yaml"],
+      ["store behind $PWD", "mkdir -p .opencode/goals/new && echo x > $PWD/.opencode/goals/new/b.yaml", ".opencode/goals/new/b.yaml"],
+      ["a count of the store in a file name", "n=$(ls .opencode/goals | wc -l | tr -d ' '); echo x$n > notes-n.txt; echo x > notes-$n.txt", "notes-n.txt"],
+    ] as const) {
+      command = cmd
+      const result = await attempt(host, session, cmd, tag)
+      expect(result, `${tag}: no live goal, so nothing is refused`).not.toMatch(/owned by the owner and the host|protected by the goal contract/i)
+      expect(await host.readProject(marker), `${tag}: the command ran`).toContain("x")
     }
   } finally { await host.stop() }
 }, 90000)
