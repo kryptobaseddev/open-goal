@@ -142,7 +142,7 @@ const ASKED: Record<string, number | null> = { SIGTERM: 143, SIGINT: 130, SIGHUP
 const endedAsAsked = (signal: NodeJS.Signals | null, code: number | null, asked: string) => signal === asked || (signal === null && code === ASKED[asked])
 
 describe.each(RUNNERS)("a verifier round ends with its tick (%s)", (_name, cmd) => {
-  test.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("SIGTERM to the tick: every round's process group is killed at once, the run is left as it was, and the tick ends as the signal asked", async () => {
+  test.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("SIGTERM to the tick: every round's process group is killed at once, the run is returned to running with its interrupted verdict, and the tick ends as the signal asked", async () => {
     const { tick, stub, runFile, root, said } = await tickInARound(cmd)
     const { pid, watchdog, sleepPid } = stub.recorded()
     expect(alive(pid)).toBe(true)
@@ -157,8 +157,11 @@ describe.each(RUNNERS)("a verifier round ends with its tick (%s)", (_name, cmd) 
     // the stub, the child it spawned and the watchdog are gone within two seconds of the signal
     const gone = await allGone([pid, sleepPid!, watchdog], 2_000)
     expect(gone, `the round outlived its tick (stub ${alive(pid)}, watchdog ${alive(watchdog)})`).not.toBeNull()
-    // nothing was written after the signal: the run is exactly as it was when the round started
-    expect(readFileSync(join(root, ".opencode", "goals", SLUG, "run.json"), "utf8")).toBe(runFile)
+    // T212: the signal handler wrote the interruption before the tick ended: the run is not left verifying, and its verdict says why
+    const after = JSON.parse(readFileSync(join(root, ".opencode", "goals", SLUG, "run.json"), "utf8"))
+    expect(after.status).toBe("running")
+    expect(after.verdict.lines[0]).toBe("the previous verification ended without a verdict: the goal tick was stopped before its checks finished. Claim again to verify.")
+    expect(readFileSync(join(root, ".opencode", "goals", SLUG, "ledger.jsonl"), "utf8")).toContain('"type":"verify-interrupted"')
   }, 60_000)
 
   test.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("SIGKILL to the tick, so no handler can run: the round's watchdog sees its parent gone and kills its own group within two seconds", async () => {

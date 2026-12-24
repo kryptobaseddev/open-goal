@@ -44,11 +44,13 @@ import { readStatus, statusRollupInput } from "../src/cli/status"
 import { cleoReader, cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
 import { tickAdapter } from "../src/engine/harness"
 import { Store } from "../src/engine/store"
-import { newestRun } from "../src/engine/state"
+import { isTerminal, newestRun, type RunState } from "../src/engine/state"
 import { why } from "../src/util/why"
 import { runTick } from "../src/cli/tick"
 // T210 (review of #164 round 2): the bin alone ties the verifier rounds it starts to its own stop signals.
 import { endRoundsOnSignal } from "../src/verify/runner"
+// T212: and before it ends, a stop signal writes the interrupted verification of the run this bin was checking.
+import { interruptVerifyingTick, liveRun } from "../src/engine/tick"
 import { killRunningShells } from "../src/util/shell"
 import { executeStoreMigration, planStoreMigration } from "../src/engine/store-migration"
 import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
@@ -148,7 +150,7 @@ const USAGE = [
   "       cleo-goal migrate [--confirm]   (dry run by default; copies legacy goals into the active store)",
   "       cleo-goal tick   (reads the harness Stop JSON on stdin; writes JSON on stdout)",
   "usage: ocg tick   (alias; same contract)",
-  "       cleo-goal claim --summary <text> [--evidence C1=<note> ...]",
+  "       cleo-goal claim --summary <text> [--evidence C1=<note> ...] [--session <harness session id>]",
   "       cleo-goal pending --json   (every kind:human criterion a live run still waits for, with the question to route; read-only)",
   "       cleo-goal approve <slug> --criterion <C-id> --run <runId> --lock <lock> --decision <cleo decision id>   (settle a kind:human criterion through a proven CLEO decision; reject takes the same flags)",
   "                env OCGOAL_DECIDER_AGENTS=<id,id,…> — the CLEO agent ids whose stored decisions may settle a routine human",
@@ -350,7 +352,7 @@ if (sub === "start") {
 if (sub === "claim") {
   const summary = flag("--summary") ?? ""
   if (!summary) {
-    console.error("usage: ocg claim --summary <text> [--evidence C1=<note> ...]")
+    console.error("usage: ocg claim --summary <text> [--evidence C1=<note> ...] [--session <harness session id>]")
     process.exit(2)
   }
   const evidence: Record<string, string> = {}
@@ -360,7 +362,48 @@ if (sub === "claim") {
     const eq = pair.indexOf("=")
     if (eq > 0) evidence[pair.slice(0, eq)] = pair.slice(eq + 1)
   }
-  const live = newestRun(store.slugs().map((slug) => store.readRun(slug)))
+  // T212 (review round 1): the claim is resolved through the same session binding as the Stop tick, never "the newest
+  // run whichever session claims". An explicit --session wins; else the harness session the environment names (the
+  // harness vars CLEO itself reads: Claude Code and Codex); without one, a single live run may be claimed, several are
+  // refused rather than guessed.
+  const explicit = flag("--session")?.trim() || undefined
+  const envSession = [process.env.CLAUDE_CODE_SESSION_ID, process.env.CLAUDE_SESSION_ID, process.env.CODEX_THREAD_ID].map((v) => v?.trim()).find(Boolean)
+  let live: RunState | undefined
+  const log: string[] = []
+  if (explicit ?? envSession) {
+    const picked = liveRun(store, log, explicit ?? envSession)
+    if (picked.live) live = picked.live
+    else if (picked.unreadable) {
+      console.error(`ocg claim: ${log.join("; ") || "could not read the run store"}; cannot tell which goal this claim is for`)
+      process.exit(1)
+    } else if (picked.ambiguous?.length) {
+      console.error(`ocg claim: several live goals are unbound to a session (${picked.ambiguous.join(", ")}); cannot tell which one this claim is for`)
+      process.exit(1)
+    } else if (picked.elsewhere?.length) {
+      console.error(`ocg claim: no live goal in this session; live goal(s) bound to another session: ${picked.elsewhere.join(", ")}`)
+      process.exit(1)
+    } else if (explicit) {
+      console.error("no live goal here; nothing to claim")
+      process.exit(1)
+    }
+  }
+  if (!live) {
+    const states = store
+      .slugs()
+      .flatMap((slug) => {
+        try {
+          const state = store.readRun(slug)
+          return state && !isTerminal(state.status) ? [state] : []
+        } catch {
+          return []
+        }
+      })
+    if (states.length > 1) {
+      console.error(`ocg claim: several live goals here (${states.map((state) => state.slug).sort().join(", ")}); pass --session <harness session id> to choose`)
+      process.exit(1)
+    }
+    live = newestRun(states)
+  }
   if (!live) {
     console.error("no live goal here; nothing to claim")
     process.exit(1)
@@ -421,7 +464,10 @@ const payload = await readStdin().catch(() => "")
 // SIGHUP it kills every verifier round this process started first and then ends this process as the signal asked (within
 // CLEO's cleanup grace before its SIGKILL). runTick installs nothing, so a host calling it in-process keeps its own signal
 // listeners and lives on; a round whose parent is SIGKILLed is ended by its watchdog.
-const endRounds = endRoundsOnSignal()
+// T212: first writes the interrupted verification of the run the bin was checking (never left `verifying`), then ends rounds.
+const endRounds = endRoundsOnSignal(() => {
+  if (interruptVerifyingTick()) console.error("ocg tick: stopped while verifying; the run is returned to running so it can be claimed again")
+})
 let out: Awaited<ReturnType<typeof runTick>>
 try {
   // T307: the same function the in-process export runs (src/cli/tick.ts); the deadline counts from this process's start.

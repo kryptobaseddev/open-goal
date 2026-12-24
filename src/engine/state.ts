@@ -72,6 +72,13 @@ export type RunState = {
   priority?: "low" | "medium" | "high"
   /** Which harness produced this run and what it can deliver; optional so older runs still parse. */
   harness?: HarnessIdentity
+  /**
+   * T212: the harness session this run's Stops are bound to: sealed at start when a session is recorded
+   * (`ocg start --session` / an engine start on a tick harness), otherwise by the first Stop that drives it from the Stop
+   * payload's own session id (which the model does not write). A run bound to one session is never driven by another
+   * session's Stop, so a killed tick's run is recovered by the Stop of the session it belongs to.
+   */
+  bound?: { harness: string; sessionID: string; at: number }
   sessionID: string
   runId: string
   lock: string
@@ -150,6 +157,9 @@ export function initialRun(contract: Contract, args: { sessionID: string; runId:
     title: contract.title,
     ...(contract.priority ? { priority: contract.priority } : {}),
     ...(args.harness ? { harness: args.harness } : {}),
+    // T212 (review round 1): a run started for a recorded harness session is sealed to it now, so its own Stops drive it
+    // and no other session's Stop can take it over.
+    ...(args.harness && args.harness.name !== "opencode" && args.sessionID ? { bound: { harness: args.harness.name, sessionID: args.sessionID, at: now } } : {}),
     sessionID: args.sessionID,
     runId: args.runId,
     lock: args.lock,
