@@ -21,6 +21,19 @@ import { resolveStoreRoots } from "./store-root"
 import { announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "./store"
 import type { VerifyOutcome } from "../verify/pipeline"
 import { why } from "../util/why"
+import { buildPostGoalSummary } from "../summary/build"
+import { completionAudit } from "../summary/audit"
+import { cleoFacts, type Runner } from "./cleo-link"
+import { runShell } from "../util/shell"
+
+/** T354 round 2: the tick's CLEO linkage probe for its summary, through the shell like the engine's runner. */
+function tickCleoRunner(root: string, env: Record<string, string | undefined> | undefined): Runner {
+  const quote = (arg: string) => `'${arg.replace(/'/g, "'\\''")}'`
+  return async (command, args, timeoutMs = 2500) => {
+    const result = await runShell([command, ...args].map(quote).join(" "), root, timeoutMs / 1000, {}, { env: env ?? process.env })
+    return { stdout: result.stdout, exit: result.exit }
+  }
+}
 
 /** The plugin's own defaults, so a tick agrees with the adapter unless overridden. */
 export const TICK_LIMITS: LoopLimits = { blockerRepeats: 3, stallTurns: 3, recoveryAt: 2, backstopTurns: 200 }
@@ -582,8 +595,24 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       return { stdout: block(tail, reason), log, harness }
     }
     default: {
+      // T354: a budget stop has the same receipts as the OpenCode engine: the budget_limited ledger line and a
+      // post-goal summary whose findings name the budget stop (summary evidence + ledger line, after the run write).
+      const budgetStop = action.kind === "stop" && action.status === "budget_limited"
       if (action.kind === "stop") setStatus(live, action.status, action.reason)
-      if (!write(live)) return { stdout: HOLD, log, harness }
+      if (!write(live, budgetStop ? [{ type: "budget_limited" }] : [])) return { stdout: HOLD, log, harness }
+      if (budgetStop) {
+        const events = [...(deps.recentEvents?.(live.slug, 200) ?? [])]
+        if (!events.some((e) => e.type === "budget_limited")) events.push({ type: "budget_limited" })
+        const summary = buildPostGoalSummary({
+          contract,
+          state: live,
+          ledgerEvents: events,
+          cleo: await cleoFacts(deps.root, tickCleoRunner(deps.root, deps.env)),
+          scopeAudit: completionAudit(contract, live),
+        })
+        const file = deps.store.evidence(live.slug, live.runId, `summary-turn-${live.turn}-${Date.now()}`, summary)
+        if (!write(live, [{ type: "summary", turn: live.turn, status: live.status, headline: summary.headline, file }])) return { stdout: HOLD, log, harness }
+      }
       log.push(`goal ${live.slug}: decision ${action.kind}${action.kind === "stop" ? ` (${action.code})` : ""}; holding the session`)
       return { stdout: HOLD, log, harness }
     }
