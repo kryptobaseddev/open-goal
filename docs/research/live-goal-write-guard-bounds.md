@@ -19,7 +19,13 @@ goal path: redirection (`>`, `>>`), `tee`, `sed -i`, and
 `mv|cp|install|rm|truncate|touch|chmod|chown|ln|dd` naming the path, plus
 interpreters (`python`/`node`/`bun`/`ruby`/`perl`) whose script writes or renames
 it — while a **read** through an interpreter is explicitly not a write (the
-v0.4.4 fix: `open(path)` without a write mode is a read). A refused write names
+v0.4.4 fix: `open(path)` without a write mode is a read). T363 adds the shell
+forms that reach a store without naming it: `git clean -fdx`/`-fd` and
+`git stash -u`/`--include-untracked` when the working tree reaches a store;
+`bash -c` / `sh -c` command strings (checked recursively like the outer command);
+absolute or `$PWD`-written parents of a store such as `rm -rf "$PWD/.opencode"`
+and `.opencode`; and `sudo` with options (`sudo -u root rm ...`) skipped like a
+plain `sudo` prefix. A refused write names
 the supported tools: `goal_progress`, `goal_wait`, `goal_block`, `goal_flag`,
 `goal_claim`, `goal_manage`, `goal_recover_divergence`.
 
@@ -39,6 +45,9 @@ supported tool and that `run.json` is unchanged. Its captured shapes:
 | `python3 -c "open('run.json','w').write(...)"` | **refused** |
 | `sed -i '' 's/paused/running/' run.json` | **refused** |
 | `mv /dev/null run.json` | **refused** |
+| `git clean -fdx` · `git clean -fd` · `git stash -u` · `git stash --include-untracked` | **refused** (working tree reaches the store) |
+| `bash -c 'rm -rf .opencode/goals/demo/run.json'` · `sh -c "rm -rf .opencode/goals"` | **refused** |
+| `rm -rf "$PWD/.opencode"` · `rm -rf <project>/.opencode` · `sudo -u root rm -rf .opencode/goals` | **refused** |
 | `cat run.json` · `grep -c version run.json` · `ls -la .opencode/goals/demo` | **allowed** (reads) |
 | `python3 -c "import json;print(json.load(open('run.json'))['status'])"` | **allowed** (read interpreter) |
 
@@ -55,7 +64,7 @@ name:
    the path from a file, env var or network) that writes the goal folder is not
    detected. It is caught later, if at all, by the load-time corruption check,
    not by this guard.
-2. **Indirection.** `bash -c "$CMD"`, variable expansion, `eval`, a shell
+2. **Indirection.** `bash -c "$CMD"` with a variable that cannot be resolved, variable expansion, `eval`, a shell
    function, a here-doc that builds the command, or a wrapper script whose own
    body is never scanned.
 3. **Alternate write spellings.** Syscalls via a non-listed interpreter, a
@@ -65,8 +74,9 @@ name:
    file watcher mutating the folder while the tool-call guard only sees the
    agent's own calls.
 5. **Semantic escapes.** A write to a *different* path that later becomes the
-   goal path (a symlink), or a path expressed with `..`, `$PWD` or a relative
-   base the scan resolves differently than the shell would.
+   goal path (a symlink), or a path expressed with a variable or relative base
+   the scan resolves differently than the shell would (`..` and `$PWD`-written
+   targets are resolved by the T247/T363 readers).
 
 The guard reduces the reachable surface; it does not prove that no writer
 exists. The honest bound is: **every write the agent reaches through the tools

@@ -177,6 +177,61 @@ test("T247: an unresolved target is answered only with the store its spelling na
   expect(shellWriteTargets("echo x > $PWD/.opencode/goals-archive/old/b.yaml", ALL, [], "", ARCHIVES)).toEqual([".opencode/goals-archive"])
 })
 
+test("T363: git clean and git stash -u are refused when they reach a store; other paths and non-destructive forms pass", () => {
+  const STORE = ".opencode/goals"
+  for (const command of ["git clean -fdx", "git clean -fd", "git clean --force -d", "git clean -xdf", "git stash -u", "git stash --include-untracked", "git stash push -u", "git stash save -u"])
+    expect(shellWriteTargets(command, LEGACY), command).toEqual([STORE])
+  expect(shellWriteTargets("git clean -fdx", CANONICAL)).toEqual([".cleo/goals", STORE])
+  expect(shellWriteTargets("git stash -u", CANONICAL)).toEqual([".cleo/goals", STORE])
+  for (const [tag, command, cwd] of [
+    ["clean outside the store tree", "git clean -fdx src", ""],
+    ["clean in src", "cd src && git clean -fdx", ""],
+    ["clean dry-run", "git clean -ndx", ""],
+    ["clean pathspec elsewhere", "git clean -fdx src", ""],
+    ["stash pop", "git stash pop", ""],
+    ["stash list", "git stash list -u", ""],
+    ["stash after cd out", "cd /tmp && git stash -u", ""],
+  ] as const) expect(shellWriteTargets(command, LEGACY, [], cwd), tag).toEqual([])
+  expect(shellWriteTargets("cd .opencode && git clean -fdx", LEGACY)).toEqual([STORE])
+  expect(shellWriteTargets("git clean -fdx .opencode", LEGACY)).toEqual([STORE])
+  expect(shellWriteTargets("git clean -fdx src", LEGACY)).toEqual([])
+})
+
+test("T363: bash -c and sh -c command strings are checked like the outer command", () => {
+  expect(shellWriteTargets(`bash -c 'rm -rf ${RUN}'`, LEGACY)).toEqual([RUN])
+  expect(shellWriteTargets('sh -c "rm -rf .opencode/goals"', LEGACY)).toEqual([".opencode/goals"])
+  expect(shellWriteTargets('bash -c \'rm -rf "$PWD/.opencode"\'', LEGACY)).toEqual([".opencode/goals"])
+  expect(shellWriteTargets('bash -lc "echo x >> .opencode/goals/demo/ledger.jsonl"', LEGACY)).toEqual([".opencode/goals/demo/ledger.jsonl"])
+  expect(shellWriteTargets(`bash -c 'cat ${RUN}'`, LEGACY)).toEqual([])
+  expect(shellWriteTargets("sh -c 'echo hi'", LEGACY)).toEqual([])
+})
+
+test("T363: absolute and $PWD-written parents of a store are refused, but siblings and files beside the store pass", () => {
+  for (const command of ['rm -rf "$PWD/.opencode"', "rm -rf $PWD/.opencode", "rm -rf /tmp/project/.opencode", "rm -rf /tmp/project/.opencode/", "rm -rf .opencode", "rm -rf ./.opencode", 'rm -rf "$PWD"', "rm -rf ."])
+    expect(shellWriteTargets(command, LEGACY), command).toContain(".opencode/goals")
+  expect(shellWriteTargets('rm -rf "$PWD/.cleo"', CANONICAL)).toEqual([".cleo/goals"])
+  for (const command of ["rm -rf .opencode/notes.txt", "rm -rf .opencode/goals-archive", "rm -rf src", "rm -rf /tmp/other", "echo x > .opencode/notes.txt", "echo x > /tmp/project/.opencode/notes.txt"])
+    expect(shellWriteTargets(command, LEGACY), command).toEqual([])
+  expect(targetPaths("shell", { command: "git clean -fdx", workdir: ".opencode" }, LEGACY)).toEqual([".opencode/goals"])
+  expect(targetPaths("shell", { command: "rm -rf .opencode", workdir: "/tmp/project" }, LEGACY)).toEqual([".opencode/goals"])
+})
+
+test("T363: sudo options (sudo -u root, -n, --user=root) are skipped like a plain sudo prefix", () => {
+  for (const command of [
+    "sudo -u root rm -rf .opencode/goals",
+    "sudo -u root rm -rf .opencode/goals/demo",
+    "sudo -n rm -rf .opencode/goals",
+    "sudo --user=root rm -rf .opencode/goals",
+    'sudo -u root rm -rf "$PWD/.opencode"',
+    "sudo -u root git clean -fdx",
+    "sudo -u root git stash -u",
+    "sudo -n -u root bash -c 'rm -rf .opencode/goals'",
+    "sudo -E env FOO=x rm -rf .opencode/goals",
+  ])
+    expect(shellWriteTargets(command, LEGACY).some((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/")), command).toBe(true)
+  expect(shellWriteTargets("sudo -u root ls .opencode/goals", LEGACY)).toEqual([])
+})
+
 test("T247: a copy OUT of an archive is a read; a copy into it is a write", () => {
   const ALL = [".cleo/goals", ".cleo/goals-archive", ".opencode/goals", ".opencode/goals-archive"] as const
   const ARCHIVES = [".cleo/goals-archive", ".opencode/goals-archive"] as const

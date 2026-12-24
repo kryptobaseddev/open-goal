@@ -60,6 +60,15 @@ test("a shell write into a live goal folder is refused and names the supported t
       ["interpreter", `python3 -c "open('${RUN}','w').write('{\\"version\\":1,\\"status\\":\\"complete\\"}')"`],
       ["in-place edit", `sed -i '' 's/paused/running/' ${RUN}`],
       ["move", `mv /dev/null ${RUN}`],
+      ["git clean -fdx", "git clean -fdx"],
+      ["git clean -fd", "git clean -fd"],
+      ["git stash -u", "git stash -u"],
+      ["git stash untracked", "git stash --include-untracked"],
+      ["bash -c", `bash -c 'rm -rf ${RUN}'`],
+      ["sh -c", 'sh -c "rm -rf .opencode/goals/demo"'],
+      ["PWD parent", 'rm -rf "$PWD/.opencode"'],
+      ["absolute parent", `rm -rf '${host.project}/.opencode'`],
+      ["sudo options", `sudo -u root rm -rf '${host.project}/.opencode'`],
     ] as const) {
       command = cmd
       const result = await attempt(host, owner, cmd, tag)

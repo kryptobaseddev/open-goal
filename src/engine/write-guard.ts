@@ -72,6 +72,8 @@ export function shellWriteTargets(input: string, goalsRel: readonly string[] = [
 
 /** T247: the commands whose operands are written (dd only through of=; cp, install and rsync only through the destination or -t). */
 const WRITERS = /^(?:mv|cp|install|rsync|rm|rmdir|truncate|touch|chmod|chown|ln|dd|shred|unlink|tee)$/
+/** T363: shells whose -c string is read recursively like the outer command. */
+const SHELLS = /^(?:bash|sh|zsh|dash|ksh)$/
 /** T360: the commands that also reach a store through a parent of it (rm -rf .opencode, find . -delete): removes, moves, recursive modes. */
 const REMOVERS = /^(?:rm|rmdir|mv|shred|unlink)$/
 /** What find -exec or xargs may run on store paths and only read. */
@@ -82,6 +84,8 @@ const globPart = (part: string) => {
   try { return new RegExp(`^${part.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`) } catch { return /^/ }
 }
 const PREFIX_WORDS = new Set(["sudo", "env", "command", "nohup", "exec", "time", "builtin", "nice", "stdbuf", "timeout"])
+/** T363: sudo options that take a following argument (e.g. `sudo -u root rm ...`); skipped with that argument. */
+const SUDO_ARG_OPTIONS = new Set(["-u", "-g", "-p", "-C", "-D", "-R", "-T", "-r", "-t", "-U", "--user", "--group", "--prompt", "--close-from", "--chdir", "--chroot", "--command-timeout", "--role", "--type", "--other-user", "--host"])
 const OPERATORS = new Set([";", "&&", "||", "|", "&", "(", ")", ";;"])
 const REDIRECTS = /^(?:>>|>\||>|&>|&>>|<>|>&)$/
 const NAME_VALUE = /^(?:export\s+|local\s+|readonly\s+|declare\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s
@@ -171,10 +175,31 @@ function withoutText(command: string, keepRun = false): string {
  * Limits (an accident guard, not a sandbox): symlinks are not followed, inline interpreters and eval are left to the pattern pass
  * above, and an unresolvable target that never spells the store (a variable from the environment) passes.
  */
-function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd: string, archives: readonly string[] = []): string[] {
+function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd: string, archives: readonly string[] = [], depth = 0): string[] {
   const found = new Set<string>()
-  // The stores a spelling names, each as a whole path part (.opencode/goals is not .opencode/goals-archive); an unresolved target is answered with those alone.
-  const named = (text: string) => goalsRel.filter((dir) => new RegExp(`(?:^|[^\\w.-])${dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w.-])`).test(text))
+  const rootAbs = cwd.startsWith("/") ? normalize(cwd) : undefined
+  const storeRel = goalsRel.map((dir) => normalize(dir))
+  const storeAbs = goalsRel.map((dir) => (rootAbs ? normalize(join(rootAbs, dir)) : undefined))
+  const parentOf = (dir: string) => (dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : "")
+  const endsWithPath = (text: string, suffix: string) => {
+    const clean = text.replace(/\/+$/, "")
+    const s = suffix.replace(/^\.\//, "")
+    return clean === suffix || clean.endsWith(`/${s}`) || (s.includes("/") && clean.endsWith(s))
+  }
+  // The stores a spelling names, each as a whole path part (.opencode/goals is not .opencode/goals-archive), or a
+  // parent of a live store written as an absolute or $PWD/$(pwd) path (T363: rm -rf "$PWD/.opencode"). An archive is
+  // answered only when its own spelling is there, as T247 requires. An unresolved target is answered with the store root alone.
+  const named = (text: string) =>
+    goalsRel.filter((dir, i) => {
+      const d = storeRel[i]!
+      const esc = d.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      if (new RegExp(`(?:^|[^\\w.-])${esc}(?![\\w.-])`).test(text)) return true
+      if (archives.includes(dir)) return false
+      const parent = parentOf(d)
+      if (parent && endsWithPath(text, parent)) return true
+      if (/^(?:\$\{?PWD\}?|\$\(pwd\)|`pwd`|\.)\/?$/.test(text.trim())) return true
+      return false
+    })
   const refuse = (text: string) => { for (const dir of named(text)) found.add(dir) }
   // A path read without its trailing slash (.opencode/ is .opencode).
   const tidy = (p: string) => normalize(p).replace(/(.)\/+$/, "$1")
@@ -250,10 +275,18 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (!word || word === "-" || /^&?[0-9]+$/.test(word) || /^\/dev\//.test(word)) return
     if (temporary(word)) return
     // T360: a whole operand that is a variable this command never set may name anything below the cwd, the cwd itself included.
+    // T363: $PWD is the cwd itself, so removing it at the project root reaches the live stores too.
     const whole = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(word)
     if (whole && vars.get(whole[1]!)?.value === undefined) {
       if (here.base === undefined) { if (!here.outside) refuse(here.spell); return }
-      for (const dir of goalsRel) if (relation(tidy(here.base), dir) === "in") found.add(tidy(here.base))
+      const base = tidy(here.base)
+      for (const dir of goalsRel) {
+        if (archives.includes(dir)) continue
+        if (!absolute(base)) {
+          const at = relation(base, dir)
+          if (at === "in" || (whole[1] === "PWD" && at === "above")) found.add(whole[1] === "PWD" ? dir : base)
+        } else if (whole[1] === "PWD" && rootAbs && (base === rootAbs || rootAbs.startsWith(`${base}/`))) found.add(dir)
+      }
       return
     }
     const { value, raw } = expand(word)
@@ -266,10 +299,20 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       return
     }
     const path = absolute(value) ? tidy(value) : tidy(join(here.base!, value))
-    for (const dir of goalsRel) {
+    for (let i = 0; i < goalsRel.length; i++) {
+      const dir = goalsRel[i]!
+      const d = storeRel[i]!
+      const parent = parentOf(d)
       const at = relation(path, dir)
-      if (at === "in") found.add(/[*?[]/.test(path) && !path.startsWith(`${dir}/`) ? dir : path)
+      if (at === "in") found.add(absolute(path) ? dir : /[*?[]/.test(path) && !path.startsWith(`${dir}/`) ? dir : path)
       else if (at === "above" && reach && !archives.includes(dir) && (reach === 2 || tidy(path) !== ".")) found.add(dir)
+      else if (absolute(path) && reach && !archives.includes(dir)) {
+        // T363: absolute store paths and their parents (rm -rf /tmp/project/.opencode, "absolute parent" host case).
+        const absStore = storeAbs[i]
+        if ((absStore && absStore.startsWith(`${path}/`)) || (parent && endsWithPath(path, parent)) || endsWithPath(path, d)) {
+          if (reach === 2 || path !== rootAbs) found.add(dir)
+        }
+      }
     }
   }
   // A cd the guard cannot resolve leaves the known cwd: from there a relative write is judged by its spelling and the cd's.
@@ -299,10 +342,24 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (/^(?:export|local|readonly|declare)$/.test(w[0] ?? "")) { w.shift(); while (w.length && NAME_VALUE.test(w[0]!)) assignments.push(w.shift()!) }
     // Only an assignment standing alone sets a shell variable; one before a command is that command's environment.
     if (!w.length) for (const a of assignments) { const [, name, text] = NAME_VALUE.exec(a)!; const { value, raw } = expand(text!); vars.set(name!, { value, raw }) }
-    // Prefixes and keywords in any order (time { …; }, sudo if …).
+    // Prefixes and keywords in any order (time { …; }, sudo if …); T363 skips sudo's options and their arguments.
     for (let again = true; again; ) {
       again = false
-      while (w.length && PREFIX_WORDS.has(w[0]!)) { again = true; w = w.slice(1); while (w.length && (w[0]!.startsWith("-") || NAME_VALUE.test(w[0]!) || /^[0-9]+[smhd]?$/.test(w[0]!))) w = w.slice(1) }
+      while (w.length && PREFIX_WORDS.has(w[0]!)) {
+        again = true
+        const prefix = w.shift()!
+        if (prefix === "sudo") {
+          while (w.length && w[0]!.startsWith("-")) {
+            const opt = w.shift()!
+            if (opt === "--") break
+            const takesArg = SUDO_ARG_OPTIONS.has(opt) || (/^-[A-Za-z]{2,}$/.test(opt) && "ugpCDRTrtU".includes(opt[opt.length - 1]!))
+            if (takesArg && w.length) w.shift()
+          }
+          while (w.length && NAME_VALUE.test(w[0]!)) w.shift()
+          continue
+        }
+        while (w.length && (w[0]!.startsWith("-") || NAME_VALUE.test(w[0]!) || /^[0-9]+[smhd]?$/.test(w[0]!))) w = w.slice(1)
+      }
       while (w.length && NAME_KEYWORDS.test(w[0]!)) { again = true; w = w.slice(1) }
     }
     const name = (w[0] ?? "").split("/").pop() ?? ""
@@ -333,11 +390,70 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       if (inner && !READERS.test(inner)) for (const p of fed) write(p, 1)
       return
     }
-    // git checkout, restore, rm and mv of a store path (or a parent) rewrite or remove it.
+    // T363: bash -c / sh -c strings are checked like the outer command.
+    if (SHELLS.test(name)) {
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i]!
+        if (/^-[A-Za-z]*c[A-Za-z]*$/.test(a) && args[i + 1] !== undefined && depth < 4) {
+          for (const p of resolvedWriteTargets(args[i + 1]!, goalsRel, here.base ?? here.spell ?? cwd, archives, depth + 1)) found.add(p)
+        }
+      }
+      return
+    }
+    // git checkout, restore, rm and mv of a store path (or a parent) rewrite or remove it; T363: clean and stash -u reach an
+    // untracked goal store under the working tree.
     if (name === "git") {
-      let k = 0
-      while (k < args.length && args[k]!.startsWith("-")) k += /^-[Cc]$/.test(args[k]!) ? 2 : 1
-      if (/^(?:checkout|restore|rm|mv)$/.test(args[k] ?? "")) for (const p of args.slice(k + 1)) if (!p.startsWith("-")) write(p, 1)
+      let i = 0
+      while (i < args.length) {
+        const a = args[i]!
+        if (["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"].includes(a)) { i += 2; continue }
+        if (a.startsWith("-")) { i++; continue }
+        break
+      }
+      const sub = args[i]
+      const rest = args.slice(i + 1)
+      if (sub === "clean") {
+        let force = false
+        let dry = false
+        let afterDash = false
+        const paths: string[] = []
+        for (let j = 0; j < rest.length; j++) {
+          const a = rest[j]!
+          if (afterDash) { paths.push(a); continue }
+          if (a === "--") { afterDash = true; continue }
+          if (a === "-e" || a === "--exclude") { j++; continue }
+          if (a.startsWith("--exclude=")) continue
+          if (a.startsWith("--")) {
+            if (a === "--force") force = true
+            else if (a === "--dry-run") dry = true
+            continue
+          }
+          if (a.startsWith("-")) {
+            if (a.includes("f")) force = true
+            if (a.includes("n")) dry = true
+            if (a.endsWith("e")) j++
+            continue
+          }
+          paths.push(a)
+        }
+        if (force && !dry) {
+          if (paths.length) for (const op of paths) write(op, 2)
+          else write(".", 2)
+        }
+        return
+      }
+      if (sub === "stash") {
+        const action = rest.find((a) => !a.startsWith("-"))
+        const push = !action || action === "push" || action === "save"
+        const includesUntracked = rest.some((a) => a === "--include-untracked" || a === "--all" || a === "-u" || a === "-a" || (/^-[^-]/.test(a) && /[ua]/.test(a)))
+        if (push && includesUntracked) {
+          // A stash spans the whole repository wherever cwd sits inside it.
+          const inside = !here.outside && (here.base === undefined || (!absolute(here.base) ? !here.base.startsWith("..") : rootAbs !== undefined && (here.base === rootAbs || here.base.startsWith(`${rootAbs}/`))))
+          if (inside) for (const dir of goalsRel) found.add(normalize(dir))
+        }
+        return
+      }
+      if (/^(?:checkout|restore|rm|mv)$/.test(sub ?? "")) for (const p of rest) if (!p.startsWith("-")) write(p, 1)
       return
     }
     const operands = args.filter((a) => !a.startsWith("-"))

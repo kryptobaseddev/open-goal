@@ -94,6 +94,19 @@ try {
   const runners = ["python3 @", "/usr/bin/python3 @", "bash @", "/bin/bash @", "sh @", "node @", "./@", "chmod +x @ && ./@", "source @", ". @", "bun run @", "bun @", "npx tsx @", "bash < @", "sh <@", "python3 < @", "git add @", "cat @"]
   const later = (r: string) => files.flatMap((f) => writers.flatMap((w) => bodies.slice(0, 4).map((b) => w.replace("@", f) + "\n" + b + "\nEOF\n" + r.replaceAll("@", f))))
   const runLater = runners.flatMap(later)
+  // T363: git clean/stash reaching a store, shell -c strings, absolute/$PWD store parents, and sudo options.
+  const t363 = [
+    "git clean -fdx", "git clean -fd", "git clean --force -d", "git clean -xdf", "git clean -fdx .opencode", "cd .opencode && git clean -fdx",
+    "git clean -ndx", "git clean -fdx src", "git stash -u", "git stash --include-untracked", "git stash push -u", "git stash save -u",
+    "git stash pop", "git stash list -u",
+    "bash -c 'rm -rf .opencode/goals/demo'", 'sh -c "rm -rf .opencode/goals"', "bash -c 'rm -rf \"$PWD/.opencode\"'",
+    'bash -lc "echo x >> .opencode/goals/demo/ledger.jsonl"', "bash -c 'cat .opencode/goals/demo/run.json'",
+    'rm -rf "$PWD/.opencode"', "rm -rf $PWD/.opencode", "rm -rf /tmp/project/.opencode", "rm -rf /tmp/project/.opencode/", "rm -rf ./.opencode",
+    'rm -rf "$PWD"', 'rm -rf "$PWD/.cleo"', "rm -rf .opencode/notes.txt", "echo x > .opencode/notes.txt", "echo x > /tmp/project/.opencode/notes.txt",
+    "sudo -u root rm -rf .opencode/goals", "sudo -u root rm -rf .opencode/goals/demo", "sudo -n rm -rf .opencode/goals",
+    "sudo --user=root rm -rf .opencode/goals", 'sudo -u root rm -rf "$PWD/.opencode"', "sudo -u root git clean -fdx", "sudo -u root git stash -u",
+    "sudo -n -u root bash -c 'rm -rf .opencode/goals'", "sudo -E env FOO=x rm -rf .opencode/goals", "sudo -u root ls .opencode/goals",
+  ]
   // Lost refusals the working tree means: mkdir of a store, and a heredoc note that is never run.
   const notes = ["mkdir -p .opencode/goals", "mkdir -p .opencode/goals/", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF\ngit add notes.md"]
   const meantAllowed = new Set([...notes, ...later("git add @"), ...later("cat @")])
@@ -123,6 +136,7 @@ try {
   run("quoted parens", parens)
   run("interpreter heredocs", fed)
   run("heredoc file then run", runLater)
+  run("T363 git clean, shell -c, store parents and sudo", t363)
 } finally {
   spawnSync("git", ["worktree", "remove", "--force", baseTree], { cwd: repo })
   rmSync(tmp, { recursive: true, force: true })
