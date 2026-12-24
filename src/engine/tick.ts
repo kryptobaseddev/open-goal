@@ -17,6 +17,7 @@ import { budgetUse, isTerminal, newestRun, noteLockSkew, setStatus, type RunStat
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
 import { type RecordInputs, recordTurn, unseenFingerprint } from "./tick-record"
 import { tickAdapter, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
+import { startedAfter } from "./lineage-store"
 import { resolveStoreRoots } from "./store-root"
 import { announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "./store"
 import type { VerifyOutcome } from "../verify/pipeline"
@@ -212,6 +213,17 @@ export function verifyingTickGone(start: Record<string, unknown> | undefined, no
   return now - updatedAt > TICK_STALE_VERIFY_MS
 }
 
+/** T370 round 2: whether the tick that wrote this budget-stop run.json can no longer be finishing its ledger appends.
+ *  Reuses the T249/T212 pid liveness (verifyingTickGone): a live writer process skips recovery until it is gone (or
+ *  stale); our own pid from an earlier in-process tick is gone, as the lineage store's lock rule treats it. */
+function budgetStopWriterGone(live: RunState, now: number, pidOf: number): boolean {
+  const writer = live.writtenBy
+  if (!writer) return true
+  if (writer.pid === pidOf) return true
+  if (startedAfter(writer.pid, writer.startedAt)) return true
+  return verifyingTickGone({ pid: writer.pid }, now, live.writtenAt ?? live.updatedAt ?? 0, pidOf)
+}
+
 /**
  * T212: what to do when a stop signal arrives while this process is verifying a run: write the interruption, so the run
  * is not left `verifying` for want of a verdict. Set in the verify branch, called synchronously by the tick's signal
@@ -377,7 +389,11 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       const hasCheckpoint = since.some((e) => e.type === "progress" && e.source === "host" && e.kind === "budget_limited" && e.runId === live.runId && Number(e.turn) === live.turn)
       const hasBudgetLine = since.some((e) => e.type === "budget_limited")
       const hasSummary = since.some((e) => e.type === "summary" && e.status === "budget_limited" && Number(e.turn) === live.turn)
-      if (!hasCheckpoint || !hasBudgetLine || !hasSummary) {
+      if ((!hasCheckpoint || !hasBudgetLine || !hasSummary) && !budgetStopWriterGone(live, now, deps.pid ?? process.pid)) {
+        // T370 round 2: the tick that wrote run.json may still be in its CLEO probe and about to append the lines:
+        // skip recovery so two Stops cannot write a second summary.
+        log.push(`the tick that wrote run.json for ${live.slug} is still alive (pid ${live.writtenBy?.pid}); not repairing the budget-stop ledger lines here`)
+      } else if (!hasCheckpoint || !hasBudgetLine || !hasSummary) {
         let read: { contract?: Contract; text: string } | undefined
         try {
           read = deps.store.readContract(live.slug)

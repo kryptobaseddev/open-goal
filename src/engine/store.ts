@@ -2,7 +2,7 @@
 // and the plugin's run.json, ledger.jsonl and evidence/. Where <goals> lives is
 // a project setting resolved once in store-root.ts; today, with nothing
 // configured, it is still `.opencode/goals`, so existing projects are untouched.
-import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
+import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { dirname, join } from "node:path"
 import type { ParseOptions, ParseResult } from "../contract/parse"
 import { checkLockSettled, contractProvider, parseContract } from "../contract/provider"
@@ -487,7 +487,26 @@ export class Store {
   ledger(slug: string, event: LedgerInput, options: { archived?: boolean } = {}) {
     const dir = options.archived ? this.archivedPath(slug) : this.locate(slug)
     mkdirSync(dir, { recursive: true })
-    appendFileSync(join(dir, "ledger.jsonl"), `${JSON.stringify({ t: Date.now(), ...event })}\n`, { mode: 0o600 })
+    const path = join(dir, "ledger.jsonl")
+    // T370 round 2: a crash can leave a half-written final line. Start a new line before appending, so the next
+    // event is its own line instead of being swallowed by the torn one (readers already skip a torn line).
+    let prefix = ""
+    try {
+      const size = statSync(path).size
+      if (size > 0) {
+        const fd = openSync(path, "r")
+        try {
+          const last = Buffer.alloc(1)
+          readSync(fd, last, 0, 1, size - 1)
+          if (last[0] !== 0x0a) prefix = "\n"
+        } finally {
+          closeSync(fd)
+        }
+      }
+    } catch {
+      // absent or unreadable file: append as before
+    }
+    appendFileSync(path, `${prefix}${JSON.stringify({ t: Date.now(), ...event })}\n`, { mode: 0o600 })
   }
 
   readLedger(slug: string, limit = 50): LedgerEvent[] {

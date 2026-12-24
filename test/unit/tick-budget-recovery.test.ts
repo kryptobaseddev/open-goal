@@ -1,9 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { spawn } from "node:child_process"
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
-import { initialRun, type RunState } from "../../src/engine/state"
+import { initialRun, setStatus, type RunState } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
 import { tick, type TickStore } from "../../src/engine/tick"
 import { budgetCheckpoint } from "../../src/summary/build"
@@ -191,4 +192,126 @@ describe("a crash between the budget-stop run write and a ledger append is recov
       expect(ledgers(p.store).filter((e) => e.type === "summary")).toHaveLength(1)
     })
   }
+
+  test("a second Stop while the tick that wrote run.json is still alive skips recovery; once it is gone, the next Stop recovers once (T370 round 2)", async () => {
+    const p = project()
+    setStatus(p.state, "budget_limited", "budget used", 1_000_000)
+    p.state.wrapup = true
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" })
+    try {
+      if (!child.pid) throw new Error("no child pid")
+      const now = Date.now()
+      const runJson = { ...p.state, writtenAt: now, writtenBy: { pid: child.pid, startedAt: now - 1000, sessionID: "ses_A" } }
+      writeFileSync(join(p.store.dir(SLUG), "run.json"), `${JSON.stringify(runJson, null, 2)}\n`)
+      p.store.ledger(SLUG, { type: "start", runId: "run1", sessionID: "ses_A", lock: p.parsed.lock })
+      const ledgerBefore = readFileSync(join(p.store.dir(SLUG), "ledger.jsonl"), "utf8")
+
+      // The writing tick is alive: this Stop holds and writes nothing (its own probe may still append the summary).
+      const held = await tick({
+        root: p.root,
+        store: p.store,
+        recentEvents: recent(p.store),
+        env,
+        payload: STOP,
+        fingerprint: () => undefined,
+        now: Date.now(),
+      })
+      expect(JSON.parse(held.stdout)).toEqual({ final: false })
+      expect(held.log.join("\n")).toContain("still alive")
+      expect(readFileSync(join(p.store.dir(SLUG), "ledger.jsonl"), "utf8")).toBe(ledgerBefore)
+      expect(ledgers(p.store).filter((e) => e.type === "progress" || e.type === "budget_limited" || e.type === "summary")).toHaveLength(0)
+
+      // The writing process is gone (the crash the recovery is for): the next Stop repairs the missing lines once.
+      const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()))
+      child.kill("SIGKILL")
+      await exited
+      const recovered = await tick({
+        root: p.root,
+        store: p.store,
+        recentEvents: recent(p.store),
+        env,
+        payload: STOP,
+        fingerprint: () => undefined,
+        now: Date.now(),
+      })
+      expect(JSON.parse(recovered.stdout)).toEqual({ final: false })
+      expect(recovered.log.join("\n")).toContain("recovered the missing host checkpoint line")
+      expect(recovered.log.join("\n")).toContain("recovered the missing budget-stop summary line")
+      const events = ledgers(p.store)
+      expect(events.filter((e) => e.type === "progress" && e.source === "host")).toHaveLength(1)
+      expect(events.filter((e) => e.type === "budget_limited")).toHaveLength(1)
+      expect(events.filter((e) => e.type === "summary" && e.status === "budget_limited")).toHaveLength(1)
+      const after = readFileSync(join(p.store.dir(SLUG), "ledger.jsonl"), "utf8")
+      const again = await tick({
+        root: p.root,
+        store: p.store,
+        recentEvents: recent(p.store),
+        env,
+        payload: STOP,
+        fingerprint: () => undefined,
+        now: Date.now(),
+      })
+      expect(JSON.parse(again.stdout)).toEqual({ final: false })
+      expect(readFileSync(join(p.store.dir(SLUG), "ledger.jsonl"), "utf8")).toBe(after)
+    } finally {
+      try { child.kill("SIGKILL") } catch {}
+    }
+  })
+
+  test("a half-written final ledger line does not swallow the repaired line; the next Stop does not rewrite it out of order (T370 round 2)", async () => {
+    const p = project()
+    expect(p.store.writeRun(p.state).written).toBe(true)
+    p.store.ledger(SLUG, { type: "start", runId: "run1", sessionID: "ses_A", lock: p.parsed.lock })
+    const crashingStore: TickStore = {
+      slugs: () => p.store.slugs(),
+      readRun: (slug) => p.store.readRun(slug),
+      writeRun: (state, options) => p.store.writeRun(state, options),
+      readContract: (slug) => p.store.readContract(slug),
+      evidence: (slug, runId, name, data) => p.store.evidence(slug, runId, name, data),
+      ledger: (slug, event) => {
+        if (event.type === "progress") throw new Error("simulated crash before progress append")
+        p.store.ledger(slug, event)
+      },
+    }
+    await expect(
+      tick({ root: p.root, store: crashingStore, recentEvents: recent(p.store), env, payload: STOP, fingerprint: () => undefined, now: 1_000_000 }),
+    ).rejects.toThrow("simulated crash before progress append")
+    const ledgerPath = join(p.store.dir(SLUG), "ledger.jsonl")
+    // A crash mid-append leaves a half-written final line with no newline; readers skip it.
+    appendFileSync(ledgerPath, '{"t":1,"type":"progress","turn":')
+    const torn = readFileSync(ledgerPath, "utf8")
+    expect(torn.endsWith("\n")).toBe(false)
+    expect(p.store.recent(SLUG, 100).some((e) => e.type === "progress")).toBe(false)
+
+    const recovered = await tick({ root: p.root, store: p.store, recentEvents: recent(p.store), env, payload: STOP, fingerprint: () => undefined, now: 1_000_100 })
+    expect(JSON.parse(recovered.stdout)).toEqual({ final: false })
+    expect(recovered.log.join("\n")).toContain("recovered the missing host checkpoint line")
+    const raw = readFileSync(ledgerPath, "utf8")
+    expect(raw.endsWith("\n")).toBe(true)
+    // The torn line stayed its own (skipped) line; the repaired lines are separate valid JSON lines in original order.
+    expect(raw).toContain('{"t":1,"type":"progress","turn":\n')
+    const parsed = raw.split("\n").filter(Boolean).flatMap((line) => {
+      try {
+        return [JSON.parse(line) as { type: string; source?: string; status?: string }]
+      } catch {
+        return []
+      }
+    })
+    const repaired = parsed.filter((e) => e.type === "progress" || e.type === "budget_limited" || e.type === "summary")
+    expect(repaired.map((e) => e.type)).toEqual(["progress", "budget_limited", "summary"])
+    expect(repaired[0]).toMatchObject({ type: "progress", source: "host" })
+    expect(repaired[1]).toMatchObject({ type: "budget_limited" })
+    expect(repaired[2]).toMatchObject({ type: "summary", status: "budget_limited" })
+    expect(ledgers(p.store).filter((e) => e.type === "summary")).toHaveLength(1)
+
+    // A later Stop sees every repaired line (the torn line is skipped, not swallowing the next one) and writes nothing.
+    const rawBefore = readFileSync(ledgerPath, "utf8")
+    const again = await tick({ root: p.root, store: p.store, recentEvents: recent(p.store), env, payload: STOP, fingerprint: () => undefined, now: 1_000_200 })
+    expect(JSON.parse(again.stdout)).toEqual({ final: false })
+    expect(again.log.join("\n")).not.toContain("recovered the missing")
+    expect(readFileSync(ledgerPath, "utf8")).toBe(rawBefore)
+    expect(ledgers(p.store).filter((e) => e.type === "progress" && e.source === "host")).toHaveLength(1)
+    expect(ledgers(p.store).filter((e) => e.type === "budget_limited")).toHaveLength(1)
+    expect(ledgers(p.store).filter((e) => e.type === "summary")).toHaveLength(1)
+  })
 })
