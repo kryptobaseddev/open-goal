@@ -50,7 +50,7 @@ Pin a version. A git tag still works as a spec: `github:kryptobaseddev/open-goal
 | `cleo-goal --version` | prints `cleo-goal <version>` |
 | `cleo-goal status --json` | the live goal (else the newest finished one, else `status: "none"`) as JSON with `schemaVersion: 1`; exits 0 whenever the project was readable |
 | `cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]` | adds this plugin to `.opencode/opencode.json`; replies `{schemaVersion, action: installed\|already-present\|updated\|dry-run, file, spec, plugins}`; exit 1 `{schemaVersion, error}`, exit 2 usage |
-| `cleo-goal tick` | the Stop-hook tick CLEO's dispatcher runs: harness Stop JSON on stdin, JSON only on stdout |
+| `cleo-goal tick` | the Stop-hook tick CLEO's dispatcher runs: harness Stop JSON on stdin, JSON only on stdout. A continuation reason over CLEO's 4000-character cap is clipped structurally: every non-criteria line — plan, holds and STOPs, budget/progress counts, verdict, blocker and the closing `</goal_status>` tag — stays verbatim; the criteria list becomes the stable two-line contract (a marks-only `Criteria: ...` line with as many marks as fit, and a `Criteria omitted: <N> criteria omitted (<proven>/<total> proven) — run \`cleo-goal status --json\` for the full criteria list.` line). Under the cap the reason is byte-identical; a single STOP longer than the cap still appears in full |
 | `cleo-goal claim --summary <text> [--evidence C1=<note> ...] [--session <harness session id>]` | records a claim from a harness with no OCG tools, on the run bound to that session (or the harness session in the environment) |
 | `cleo-goal start <slug> --session <id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--json]` | starts a validated goal through the runtime. The provenance flags (CLEO decision D001: who started it, for whom, under which delegation, from where; and which agent) are optional, any order, as `--flag value` or `--flag=value`, each a single line of at most 200 characters, else `E_USAGE`; an empty value is absent, and an absent `--actor` or `--agent` falls back to `CLEO_SESSION_ID` or `CLEO_AGENT_ID`. They are recorded verbatim as `provenance` on the run and its `start` ledger line. With `--json`, stdout is exactly one object: `{"ok":true,"runId","slug","harness","lock"}` (plus `"provenance"` when given), or `{"ok":false,"code","reason"}` with a non-zero exit (codes below); warnings go to stderr only |
 | `cleo-goal status --json <slug>` | one goal, read-only, in the stable `open-goal.status/v1` schema below; works for a live, finished (archived included) or missing goal |
@@ -146,6 +146,15 @@ const stdout = await tick(stopHookJson, { projectRoot, env, log: (line) => proce
 ```
 
 `env` (default `process.env`, read and never changed) is the dispatcher's environment: `CLEO_HOOK_PROVIDER`, `CLEO_GOAL_TICK_DEADLINE_MS` / `CLEO_GOAL_TICK_TIMEOUT_MS`, and the environment the goal's command checks run in. `log` gets each line the bin writes to stderr, as it happens. `cleo` takes the same `CleoReader` as `readStatus`; the tick reads nothing from CLEO today. The function never exits, never writes to stdout or stderr, never reads stdin and never changes the working directory; a tick that fails (an invalid `.cleo/goal-store.json` included) resolves `{"final":false}` and logs `ocg tick: failed (…); holding the session`, as the bin does. Git and the goal's checks run in `env`; goal.yaml warnings are log lines. With no `CLEO_GOAL_TICK_DEADLINE_MS`, the deadline counts from the call (the bin counts from its process start). Timing (Node 26.12.1, Apple M5 Pro, median of 20, a live goal that continues): in-process 14.4 ms against 120.1 ms for a spawned `node dist/cli.js tick`.
+
+When a continuation reason exceeds CLEO's 4000-character cap, the tick clips it structurally; under the cap the bytes are unchanged. Every non-criteria line is kept verbatim and in order (the plan, holds and STOPs, budget and progress counts, verdict, blocker and the closing `</goal_status>` tag). The criteria list is replaced by the stable two-line contract CLEO #3540 reads:
+
+```
+Criteria: <marks only — as many as fit, attribution dropped when that fits more>
+Criteria omitted: <N> criteria omitted (<proven>/<total> proven) — run `cleo-goal status --json` for the full criteria list.
+```
+
+The first `Criteria: ` line is always marks only, so CLEO's goalContinuation mark parser reads it; the `Criteria omitted:` line never starts with `Criteria: ` and carries the true omitted count, proven/total counts and the command that prints the full list. A single STOP or other non-criteria line longer than the cap is not cut, so the reason then exceeds the cap and the STOP appears in full.
 
 #### A run bound to its Stop session, and a tick killed at its deadline (T212)
 

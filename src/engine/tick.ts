@@ -10,7 +10,7 @@
 import { existsSync } from "node:fs"
 import { join } from "node:path"
 import type { Contract } from "../contract/types"
-import { renderTailNote } from "../contract/provider"
+import { clipTailNote, renderTailNote } from "../contract/provider"
 import type { TailKind } from "../contract/render"
 import { capabilityReport, missingCapabilities, reportingAdapter } from "./capabilities"
 import { budgetUse, isTerminal, newestRun, noteLockSkew, setStatus, type RunState } from "./state"
@@ -579,7 +579,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       if (!write(live)) return { stdout: HOLD, log, harness }
       log.push(`goal ${live.slug} did not pass verification: ${outcome.lines.slice(0, 2).join(" ").slice(0, 200)}`)
       if (!canContinue) return refuse("verdict")
-      return { stdout: block("verdict", renderTailNote(live, contract, "verdict", now, ".opencode/goals", adapter.capabilities).slice(0, REASON_CAP)), log, harness }
+      return { stdout: block("verdict", clipTailNote(renderTailNote(live, contract, "verdict", now, ".opencode/goals", adapter.capabilities), REASON_CAP)), log, harness }
     }
     case "admit":
     case "schedule": {
@@ -590,7 +590,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       const wrapup = tail === "wrapup"
       if (wrapup) live.wrapup = true
       if (!write(live, wrapup ? [{ type: "wrapup", ratio: budgetUse(live, contract, now).ratio, backstop: false }] : [])) return { stdout: HOLD, log, harness }
-      const reason = renderTailNote(live, contract, tail, now, ".opencode/goals", adapter.capabilities).slice(0, REASON_CAP)
+      const reason = clipTailNote(renderTailNote(live, contract, tail, now, ".opencode/goals", adapter.capabilities), REASON_CAP)
       log.push(`goal ${live.slug}: decision ${action.kind}; continuing with the ${tail} continuation (${reason.length} chars)`)
       return { stdout: block(tail, reason), log, harness }
     }
