@@ -550,8 +550,11 @@ for a `goal.yaml` with no run, else `null`), `runId`, `lock`, `harness` (the
 recorded name), `turn`, `lastTick` (`{at, turn}` of the newest Stop tick after
 this run's start, or `null`), `holds` (what keeps a live run from moving on its
 own: `blocker`, `wait`, `pending`; empty for a finished run), `steps` (T368: the
-locked plan's `{id, title, status}` entries in contract order; `[]` when none),
-`progress` (T368: the last run.json progress note `{note, next?, at, turn}`, or
+locked plan's `{id, title, status}` entries in contract order; `[]` when none;
+`null` with an additive `stepsReason` when no locked contract can be read —
+unreadable/invalid goal.yaml, or a diverged goal.yaml with no recorded locked
+snapshot; the unlocked file is never used and the recorded snapshot answers
+when present), `progress` (T368: the last run.json progress note `{note, next?, at, turn}`, or
 `null`), and `updatedAt`. Both `steps` and `progress` are also on
 `status --json` without a slug, so the clipped tick reason's
 `cleo-goal status --json` restores an omitted Plan or Last progress.

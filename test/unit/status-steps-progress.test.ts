@@ -78,6 +78,65 @@ describe("status carries plan steps and the last progress note (T368)", () => {
     expect(goalState(reordered.store, SLUG).steps).toEqual(goalStatus(reordered.store).steps)
   })
 
+  test("an unreadable or invalid goal.yaml answers from run.json with steps null and a reason, never E_INTERNAL", () => {
+    const p = project("unreadable", [{ id: "S1", title: "read it" }], (run) => {
+      run.progress = { note: "still working", next: "fix the contract", at: 55, turn: 2 }
+    })
+    const goalPath = p.store.contractPath(SLUG)
+    rmSync(goalPath)
+    mkdirSync(goalPath)
+    const unreadable = goalState(p.store, SLUG)
+    expect(unreadable).toMatchObject({ state: "live", steps: null, progress: { note: "still working", next: "fix the contract", at: 55, turn: 2 } })
+    expect(unreadable.stepsReason).toMatch(/goal\.yaml could not be read/)
+    const live = goalStatus(p.store)
+    expect(live.steps).toBeNull()
+    expect(live.stepsReason).toMatch(/goal\.yaml could not be read/)
+    // The CLI answers 0 from run.json, never exit 1 E_INTERNAL as the regression did.
+    if (Bun.which("node")) {
+      const r = spawnSync("node", [join(ROOT, "dist", "cli.js"), "status", "--json", SLUG], { cwd: p.root, encoding: "utf8", env: { PATH: process.env.PATH, HOME: scratch } })
+      expect(r.status, r.stderr).toBe(0)
+      expect(JSON.parse(r.stdout)).toMatchObject({ state: "live", steps: null, progress: { note: "still working", next: "fix the contract", at: 55, turn: 2 } })
+      expect(JSON.parse(r.stdout).stepsReason).toMatch(/goal\.yaml could not be read/)
+    }
+
+    const bad = project("invalid", [{ id: "S1", title: "locked step" }], (run) => {
+      run.steps = { S1: "done" }
+    })
+    writeFileSync(bad.store.contractPath(SLUG), "schema: goal/v1\nid: demo\ntitle: no outcome\n")
+    const invalid = goalState(bad.store, SLUG)
+    expect(invalid.state).toBe("live")
+    expect(invalid.steps).toBeNull()
+    expect(invalid.stepsReason).toMatch(/goal\.yaml could not be parsed/)
+    expect(invalid.progress).toBeNull()
+    expect(goalStatus(bad.store).steps).toBeNull()
+  })
+
+  test("a diverged goal.yaml never supplies steps: null with a reason without a snapshot, and the recorded locked snapshot's steps with one", () => {
+    const p = project("diverged", [{ id: "S1", title: "locked step" }], (run) => {
+      run.steps = { S1: "done" }
+    })
+    writeFileSync(p.store.contractPath(SLUG), goalText([{ id: "S1", title: "unlocked step" }]))
+    const diverged = goalState(p.store, SLUG)
+    expect(diverged.steps).toBeNull()
+    expect(diverged.stepsReason).toMatch(/changed since the run's contract was locked/)
+    expect(JSON.stringify(diverged)).not.toContain("unlocked step")
+    const live = goalStatus(p.store)
+    expect(live.steps).toBeNull()
+    expect(live.stepsReason).toMatch(/changed since the run's contract was locked/)
+    expect(JSON.stringify(live)).not.toContain("unlocked step")
+
+    const lockedText = goalText([{ id: "S1", title: "recorded locked step" }])
+    const q = project("snapshot", [{ id: "S1", title: "recorded locked step" }], (run) => {
+      run.steps = { S1: "active" }
+    })
+    q.store.writeContractSnapshot(SLUG, q.run.runId, q.run.lock, lockedText)
+    writeFileSync(q.store.contractPath(SLUG), goalText([{ id: "S1", title: "later unlocked step" }]))
+    const fromSnapshot = goalState(q.store, SLUG)
+    expect(fromSnapshot.steps).toEqual([{ id: "S1", title: "recorded locked step", status: "active" }])
+    expect(fromSnapshot.stepsReason).toBeUndefined()
+    expect(goalStatus(q.store).steps).toEqual([{ id: "S1", title: "recorded locked step", status: "active" }])
+  })
+
   test("progress without a next action keeps next absent; missing steps and no progress are empty and null", () => {
     const p = project("nonext", [{ id: "S1", title: "only step" }], (run) => {
       run.steps = { S1: "pending" }

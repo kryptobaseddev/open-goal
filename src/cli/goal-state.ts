@@ -46,11 +46,11 @@ export type GoalPlanStep = { id: string; title: string; status: "pending" | "act
 /** T368: the last progress note from run.json, with `next` absent when none was recorded. */
 export type GoalProgress = { note: string; next?: string; at: number; turn: number }
 
-/** T368: the plan steps from the locked contract with the run's recorded statuses; without a readable
- *  locked contract the run's own step ids and statuses are reported with an empty title, never invented. */
-export function planStepsOf(contract: Contract | undefined, run: Pick<RunState, "steps">): GoalPlanStep[] {
-  if (contract?.plan.length) return contract.plan.map((step) => ({ id: step.id, title: step.title, status: run.steps?.[step.id] ?? "pending" }))
-  return Object.entries(run.steps ?? {}).map(([id, status]) => ({ id, title: "", status }))
+/** T368: the plan steps from the locked contract with the run's recorded statuses, in contract order; [] when the
+ *  locked contract has no plan, and null when no locked contract could be read (the caller reports the reason). */
+export function planStepsOf(contract: Contract | undefined, run: Pick<RunState, "steps">): GoalPlanStep[] | null {
+  if (!contract) return null
+  return contract.plan.map((step) => ({ id: step.id, title: step.title, status: run.steps?.[step.id] ?? "pending" }))
 }
 
 /** T368: the last progress note recorded in run.json, or null when none was recorded. */
@@ -60,24 +60,43 @@ export function progressOf(run: Pick<RunState, "progress">): GoalProgress | null
   return { note: p.note, ...(p.next !== undefined ? { next: p.next } : {}), at: p.at, turn: p.turn }
 }
 
-/** T368: the run's locked contract for a read-only status reply: the disk generation when its lock matches,
- *  else the run's evidence snapshot (active or archived), else the disk contract as the prior status read did. */
-export function readLockedContract(store: Pick<Store, "readContract" | "locate" | "archivedPath">, run: Pick<RunState, "slug" | "runId" | "lock">, archived = false): Contract | undefined {
-  const disk = store.readContract(run.slug, archived ? { archived: true } : {})
-  if (disk?.contract && disk.lock === run.lock) return disk.contract
+/** T368: what a read-only status reply read for steps: the locked contract, or why none could be used. Never the
+ *  unlocked goal.yaml when it diverged from the run's lock. */
+export type LockedContractRead = { contract?: Contract; reason?: string }
+
+/** T368: the run's locked contract for status steps: the disk generation when its lock matches, else the run's
+ *  recorded evidence snapshot (active or archived). An unreadable or invalid goal.yaml is a reason, not an exception;
+ *  a diverged goal.yaml never lends its steps, with or without a snapshot. */
+export function readLockedContract(store: Pick<Store, "readContract" | "locate" | "archivedPath">, run: Pick<RunState, "slug" | "runId" | "lock">, archived = false): LockedContractRead {
+  let disk: ReturnType<Pick<Store, "readContract">["readContract"]> | undefined
+  let readError: string | undefined
+  try {
+    disk = store.readContract(run.slug, archived ? { archived: true } : {})
+  } catch (error) {
+    readError = error instanceof Error ? error.message : String(error)
+  }
+  if (disk?.contract && disk.lock === run.lock) return { contract: disk.contract }
   const dir = archived ? store.archivedPath(run.slug) : store.locate(run.slug)
+  let snapshotError: string | undefined
   for (const file of [`contract-${run.lock}.yaml`, "contract.yaml"]) {
     const path = join(dir, "evidence", run.runId, file)
     if (!existsSync(path)) continue
     try {
       const raw = readFileSync(path, "utf8")
       const parsed = parseContract(raw, { slug: run.slug })
-      if (parsed.contract && checkLockSettled(raw, run.lock).ok) return parsed.contract
-    } catch {
-      // a torn or unreadable snapshot is skipped; the next fallback or the disk contract answers
+      if (parsed.contract && checkLockSettled(raw, run.lock).ok) return { contract: parsed.contract }
+      if (!parsed.contract) snapshotError ??= `locked contract snapshot ${file} is invalid`
+    } catch (error) {
+      snapshotError ??= `locked contract snapshot ${file} could not be read (${error instanceof Error ? error.message : String(error)})`
     }
   }
-  return disk?.contract
+  if (disk?.contract && disk.lock !== run.lock) return { reason: "goal.yaml changed since the run's contract was locked and no locked contract snapshot was found; steps are unavailable" }
+  if (readError) return { reason: `goal.yaml could not be read (${readError}); steps are unavailable` }
+  if (disk && !disk.contract) {
+    const detail = disk.issues.slice(0, 3).map((issue) => issue.message).filter(Boolean).join("; ")
+    return { reason: `goal.yaml could not be parsed${detail ? ` (${detail})` : ""}; steps are unavailable` }
+  }
+  return { reason: snapshotError ? `${snapshotError}; steps are unavailable` : "no goal.yaml or locked contract snapshot was found; steps are unavailable" }
 }
 
 /**
@@ -168,8 +187,11 @@ export type GoalStateJson = {
   /** The newest Stop tick the ledger recorded for the run. */
   lastTick: { at: number; turn: number } | null
   holds: GoalHold[]
-  /** T368: the locked plan's steps (id, title, status) in contract order; empty when none or missing. */
-  steps: GoalPlanStep[]
+  /** T368: the locked plan's steps (id, title, status) in contract order; empty when none or missing; null when no locked
+   *  contract could be read (goal.yaml unreadable/invalid or diverged with no snapshot), with `stepsReason` saying why. */
+  steps: GoalPlanStep[] | null
+  /** T368: why `steps` is null; absent when steps is an array. */
+  stepsReason?: string
   /** T368: the last progress note and next action recorded in run.json; null when none. */
   progress: GoalProgress | null
   updatedAt: number | null
@@ -221,7 +243,8 @@ export function goalState(store: Store, slug: string): GoalStateJson {
     return { schema: GOAL_STATE_SCHEMA, slug, state: "missing", status: draft ? "draft" : null, runId: null, lock: null, harness: null, turn: null, lastTick: null, holds: [], steps: [], progress: null, updatedAt: null }
   }
   const dir = active ? store.locate(slug) : store.archivedPath(slug)
-  const contract = readLockedContract(store, run, !active)
+  const locked = readLockedContract(store, run, !active)
+  const steps = planStepsOf(locked.contract, run)
   // A tick's turn line names no run, so only lines after this run's own start count: a restart's ledger keeps its predecessor's.
   const ledger = ledgerOf(dir)
   const started = ledger.findLastIndex((e) => e.type === "start" && e.runId === run.runId)
@@ -244,7 +267,8 @@ export function goalState(store: Store, slug: string): GoalStateJson {
     turn: run.turn,
     lastTick: tick ? { at: tick.t, turn: Number(tick.turn) } : null,
     holds: holdsOf(run, finished),
-    steps: planStepsOf(contract, run),
+    steps,
+    ...(steps === null ? { stepsReason: locked.reason ?? "the locked contract is unavailable" } : {}),
     progress: progressOf(run),
     updatedAt: run.updatedAt,
     ...(run.provenance ? { provenance: run.provenance } : {}),

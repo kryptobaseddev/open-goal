@@ -128,7 +128,8 @@ export type GoalStatusJson = {
   criteria: StatusCriterion[]
   proven: number
   total: number
-  steps: GoalPlanStep[]
+  steps: GoalPlanStep[] | null
+  stepsReason?: string
   progress: GoalProgress | null
   cleo?: CleoRollup
   workstreams?: Array<{ id: string; title: string; task: string; worker: string; done_when: string; status: string; reason?: string; at?: number }>
@@ -158,7 +159,8 @@ export type GoalStateJson = {
   turn: number | null
   lastTick: { at: number; turn: number } | null
   holds: GoalHold[]
-  steps: GoalPlanStep[]
+  steps: GoalPlanStep[] | null
+  stepsReason?: string
   progress: GoalProgress | null
   updatedAt: number | null
   provenance?: StartProvenance
