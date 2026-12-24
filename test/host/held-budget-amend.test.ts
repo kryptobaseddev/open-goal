@@ -23,9 +23,13 @@ budget: {turns: ${turns}}
 `
 
 test("a confirmed budget amendment resumes a budget_limited run and the next turn drives it (T367 AC1)", async () => {
+  // The amend confirm may land while the wrap-up turn is still busy: the next turn after the budget stop is then a
+  // normal continuation rather than a `resume` admission, so park on the first turn after the wrap-up turn either way.
+  let wrapupSeen = false
   const host = await goalHost(
     script((_req, turn) => {
-      if (turn.trigger.includes("resumed") && turn.results === 0)
+      if (turn.trigger.includes("goal budget reached")) wrapupSeen = true
+      if (wrapupSeen && turn.trigger.startsWith("↻ goal turn") && turn.results === 0)
         return { toolCalls: [{ name: "goal_wait", args: { seconds: 60, reason: "parked after budget amend" } }] }
       return { text: "thinking" }
     }),
@@ -59,7 +63,7 @@ test("a confirmed budget amendment resumes a budget_limited run and the next tur
     const resumedAt = events.findIndex((e) => e.type === "resumed" && e.by === "owner amendment")
     expect(resumedAt).toBeGreaterThanOrEqual(0)
     expect(events[resumedAt]).toMatchObject({ type: "resumed", by: "owner amendment", lock: parked.lock })
-    expect(events.slice(resumedAt + 1).some((e) => e.type === "admit" && e.kind === "resume")).toBe(true)
+    expect(events.slice(resumedAt + 1).some((e) => e.type === "admit" && ["resume", "continue", "recovery"].includes(String(e.kind)))).toBe(true)
   } finally {
     await host.stop()
   }
