@@ -258,6 +258,47 @@ describe("a crash between the budget-stop run write and a ledger append is recov
     }
   })
 
+  test("two concurrent Stops after a crash repair the missing lines exactly once (T370 round 3)", async () => {
+    const p = project()
+    expect(p.store.writeRun(p.state).written).toBe(true)
+    p.store.ledger(SLUG, { type: "start", runId: "run1", sessionID: "ses_A", lock: p.parsed.lock })
+    const crashingStore: TickStore = {
+      slugs: () => p.store.slugs(),
+      readRun: (slug) => p.store.readRun(slug),
+      writeRun: (state, options) => p.store.writeRun(state, options),
+      readContract: (slug) => p.store.readContract(slug),
+      evidence: (slug, runId, name, data) => p.store.evidence(slug, runId, name, data),
+      ledger: (slug, event) => {
+        if (event.type === "progress") throw new Error("simulated crash before progress append")
+        p.store.ledger(slug, event)
+      },
+    }
+    await expect(
+      tick({ root: p.root, store: crashingStore, recentEvents: recent(p.store), env, payload: STOP, fingerprint: () => undefined, now: 1_000_000 }),
+    ).rejects.toThrow("simulated crash before progress append")
+    expect(readRun(p.store)).toMatchObject({ status: "budget_limited", wrapup: true })
+
+    // Both Stops see the missing lines before either writes; the recovery lock plus re-read inside it lets one repair
+    // and makes the other find every line present.
+    const [a, b] = await Promise.all([
+      tick({ root: p.root, store: p.store, recentEvents: recent(p.store), env, payload: STOP, fingerprint: () => undefined, now: 1_000_100 }),
+      tick({ root: p.root, store: p.store, recentEvents: recent(p.store), env, payload: STOP, fingerprint: () => undefined, now: 1_000_100 }),
+    ])
+    expect(JSON.parse(a.stdout)).toEqual({ final: false })
+    expect(JSON.parse(b.stdout)).toEqual({ final: false })
+    const repairLogs = [a.log.join("\n"), b.log.join("\n")].filter((l) => l.includes("recovered the missing"))
+    expect(repairLogs).toHaveLength(1)
+    const events = ledgers(p.store)
+    expect(events.filter((e) => e.type === "progress" && e.source === "host")).toHaveLength(1)
+    expect(events.filter((e) => e.type === "budget_limited")).toHaveLength(1)
+    expect(events.filter((e) => e.type === "summary" && e.status === "budget_limited")).toHaveLength(1)
+
+    const ledgerBefore = readFileSync(join(p.store.dir(SLUG), "ledger.jsonl"), "utf8")
+    const again = await tick({ root: p.root, store: p.store, recentEvents: recent(p.store), env, payload: STOP, fingerprint: () => undefined, now: 1_000_200 })
+    expect(JSON.parse(again.stdout)).toEqual({ final: false })
+    expect(readFileSync(join(p.store.dir(SLUG), "ledger.jsonl"), "utf8")).toBe(ledgerBefore)
+  })
+
   test("a half-written final ledger line does not swallow the repaired line; the next Stop does not rewrite it out of order (T370 round 2)", async () => {
     const p = project()
     expect(p.store.writeRun(p.state).written).toBe(true)
