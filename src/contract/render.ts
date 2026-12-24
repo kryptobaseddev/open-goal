@@ -32,8 +32,8 @@ export type RenderHarness = { tools?: boolean }
 export const renderHasGoalTools = (harness?: RenderHarness): boolean => harness?.tools !== false
 
 /** The exact commands a tick harness can run; every place the rendered text names one uses these, and the tests execute them against the built bin. */
-export const OGC_STATUS_COMMAND = "ocg status --json --summary"
-export const OGC_CLAIM_COMMAND = 'ocg claim --summary "<what changed>" --evidence C1="<note>"'
+export const OCG_STATUS_COMMAND = "ocg status --json --summary"
+export const OCG_CLAIM_COMMAND = 'ocg claim --summary "<what changed>" --evidence C1="<note>"'
 
 /** T197: the system block's delegate line, or undefined when nothing is delegated. */
 export function delegateLine(contract: Contract, harness?: RenderHarness): string | undefined {
@@ -128,8 +128,8 @@ export function renderSystemBlock(contract: Contract, lock: string, goalsRel = "
     if (contract.autonomy.questions === "defer")
       out.push("- Do not ask the owner questions during the run. Make the most reasonable reversible choice and note it in goal_progress as an assumption, or call goal_block if it truly needs an owner decision.")
   } else {
-    out.push(`- Read the current run with \`${OGC_STATUS_COMMAND}\`; record progress by committing or editing files in the repository — the tick counts commits and file edits as progress. Say what changed and what is next.`)
-    out.push(`- When you believe every criterion holds, run \`${OGC_CLAIM_COMMAND}\` (repeat \`--evidence\` for each criterion), then end your turn. The next Stop runs the host checks and an independent verifier reviews the rest; you never grade your own work.`)
+    out.push(`- Read the current run with \`${OCG_STATUS_COMMAND}\`; record progress by committing or editing files in the repository — the tick counts commits and file edits as progress. Say what changed and what is next.`)
+    out.push(`- When you believe every criterion holds, run \`${OCG_CLAIM_COMMAND}\` (repeat \`--evidence\` for each criterion), then end your turn. The next Stop runs the host checks and an independent verifier reviews the rest; you never grade your own work.`)
     out.push("- If a criterion is contradictory, impossible or unsafe as written, stop and report it to the owner in your final message. Do not edit tests or checks to make them pass.")
     out.push("- If you are blocked on something only the owner can provide, stop and state the blocker with a short stable key in your final message. Hard, slow or uncertain work is not blocked.")
     out.push("- To wait on an external process, end your turn; the next Stop continues the goal.")
@@ -172,7 +172,7 @@ export function renderTailNote(state: RunState, contract: Contract, kind: TailKi
     continue: "Continue the goal from its current state. Choose the next concrete action toward the outcome and take it with tools.",
     verdict: tools
       ? "The host checked your completion claim and it did not pass. Fix what the verdict below names, then claim again with fresh evidence."
-      : `The host checked your completion claim and it did not pass. Fix what the verdict below names, then run \`${OGC_CLAIM_COMMAND}\` again with fresh evidence.`,
+      : `The host checked your completion claim and it did not pass. Fix what the verdict below names, then run \`${OCG_CLAIM_COMMAND}\` again with fresh evidence.`,
     recovery: tools
       ? "Your recent turns did not change anything the host can see. Do not restate status. Write down the 1-3 next concrete actions for yourself, then execute the first one with tools now. If you are truly blocked, call goal_block."
       : "Your recent turns did not change anything the host can see. Do not restate status. Write down the 1-3 next concrete actions for yourself, then execute the first one with tools now. If you are truly blocked, stop and state the blocker with a short stable key in your final message.",
@@ -184,7 +184,7 @@ export function renderTailNote(state: RunState, contract: Contract, kind: TailKi
   out.push(header[kind])
   out.push(`Budget: ${budget}`)
   if (use.ratio >= 0.8 && use.ratio < 1 && kind !== "wrapup")
-    out.push(`Budget warning: ${pct(use.ratio, 1)} used. Finish the current step and move toward ${tools ? "a claim" : `a claim (\`${OGC_CLAIM_COMMAND}\`)`} or a clean handoff.`)
+    out.push(`Budget warning: ${pct(use.ratio, 1)} used. Finish the current step and move toward ${tools ? "a claim" : `a claim (\`${OCG_CLAIM_COMMAND}\`)`} or a clean handoff.`)
   out.push(`Criteria: ${boardLine(state, contract)}`)
   if (contract.plan.length) out.push(`Plan: ${contract.plan.map((s) => `${s.id} ${state.steps[s.id] ?? "pending"}`).join(" · ")}`)
   if (state.progress) out.push(`Last progress (turn ${state.progress.turn}): ${state.progress.note}${state.progress.next ? ` → next: ${state.progress.next}` : ""}`)
@@ -196,6 +196,55 @@ export function renderTailNote(state: RunState, contract: Contract, kind: TailKi
   if (state.compacted) out.push(`Context was compacted. Before acting, re-read ${goalsRel}/${contract.id}/goal.yaml and the recent entries of ${goalsRel}/${contract.id}/ledger.jsonl; do not redo finished work.`)
   out.push("</goal_status>")
   return out.join("\n")
+}
+
+/** The command that prints the full criteria list (cleo-goal is the published bin name; ocg is its alias). */
+export const FULL_CRITERIA_COMMAND = "cleo-goal status --json"
+
+/**
+ * T359: CLEO's Stop dispatcher reads the goal_status block structure and caps a forwarded reason at 4000
+ * characters. Under the cap the note is returned byte-identical. Over it, every line except the criteria list is
+ * kept verbatim and in order (the plan, holds and STOPs, budget and progress counts, verdict, blocker, closing tag).
+ * The clipped criteria list is the stable two-line contract CLEO #3540 reads:
+ *   Criteria: <marks only>            (as many marks as fit, attribution dropped when that lets more fit)
+ *   Criteria omitted: <N> criteria omitted (<proven>/<total> proven) — run `cleo-goal status --json` for the full criteria list.
+ * The first "Criteria: " line stays marks-only for CLEO's parser; the "Criteria omitted:" line never starts with
+ * "Criteria: " and carries the true totals, the omitted count and the full-list command. A single non-criteria line
+ * longer than the cap (a long STOP) still appears in full, even though the result then exceeds the cap.
+ */
+export function clipTailNote(note: string, cap = 4_000): string {
+  if (note.length <= cap) return note
+  const lines = note.split("\n")
+  const index = lines.findIndex((line) => line.startsWith("Criteria: "))
+  if (index < 0) return note
+  const criteriaLine = lines[index]!
+  const marks = criteriaLine.slice("Criteria: ".length).split("  ").filter(Boolean)
+  if (!marks.length) return note
+  const passed = marks.filter((mark) => mark.startsWith("✓")).length
+  const total = marks.length
+  const stripped = marks.map((mark) => mark.replace(/ \([\w.-]+\)$/, ""))
+  const omitted = (dropped: number) =>
+    `Criteria omitted: ${dropped} ${dropped === 1 ? "criterion" : "criteria"} omitted (${passed}/${total} proven) — run \`${FULL_CRITERIA_COMMAND}\` for the full criteria list.`
+  // Replacing one line with two adds one newline; keep the result within cap when the non-criteria lines allow it.
+  const room = cap - (note.length - criteriaLine.length) - 1
+  const withOmitted = (shown: string[], dropped: number) => {
+    const line = `Criteria: ${shown.join("  ")}`
+    const tail = omitted(dropped)
+    return { line, tail, fits: line.length + tail.length <= room }
+  }
+  for (let kept = total; kept >= 1; kept--) {
+    const dropped = total - kept
+    // Attribution kept when it fits, otherwise dropped to fit more marks (the omitted line keeps true totals).
+    const attributed = withOmitted(marks.slice(0, kept), dropped)
+    if (attributed.fits) return lines.flatMap((line, i) => (i === index ? [attributed.line, attributed.tail] : [line])).join("\n")
+    const plain = withOmitted(stripped.slice(0, kept), dropped)
+    if (plain.fits) return lines.flatMap((line, i) => (i === index ? [plain.line, plain.tail] : [line])).join("\n")
+  }
+  // Even one mark cannot make the cap (a single STOP line alone exceeds it): still emit a marks-only line and the
+  // omitted totals line; the long STOP stays in full.
+  const line = `Criteria: ${stripped[0]}`
+  const tail = omitted(total - 1)
+  return lines.flatMap((l, i) => (i === index ? [line, tail] : [l])).join("\n")
 }
 
 export const triggerText = (state: RunState, contract: Contract, kind: TailKind) =>
