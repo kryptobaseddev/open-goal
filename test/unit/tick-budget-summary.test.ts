@@ -7,7 +7,7 @@ import { parseContract } from "../../src/contract/parse"
 import { initialRun, type RunState } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
 import { tick, TICK_WRITE_MARGIN_MS } from "../../src/engine/tick"
-import { buildPostGoalSummary, findingsFromLedger } from "../../src/summary/build"
+import { budgetCheckpoint, buildPostGoalSummary, findingsFromLedger } from "../../src/summary/build"
 import { completionAudit } from "../../src/summary/audit"
 
 // T354: a Stop-tick run that stops budget_limited after its wrap-up turn writes the same budget_limited ledger line and
@@ -94,8 +94,11 @@ describe("a Stop-tick budget stop writes the budget_limited ledger line and summ
     expect(findingsFromLedger(events as unknown as Array<Record<string, unknown>>)).toContainEqual({ kind: "budget_limited", text: "the run hit its budget", at: undefined })
   })
 
-  test("later Stops on a budget-limited run skip the fingerprint and preserve the CLI's budget receipts (T364)", async () => {
+  const prior = { turn: 69, at: 998_000, note: "STOP. Wait for QA.", next: "Check receipt 45 before deployment." }
+  for (const progress of [undefined, prior]) test(`CLI budget checkpoint ${progress ? "with a historical STOP" : "without a progress call"} survives later Stops without another fingerprint (T364, T365)`, async () => {
     const { root, store, state, parsed } = project()
+    state.turn = 103
+    if (progress) state.progress = progress
     expect(store.writeRun(state).written).toBe(true)
     store.ledger(SLUG, { type: "start", runId: state.runId, sessionID: state.sessionID, lock: parsed.lock })
     const stop = () => {
@@ -111,12 +114,40 @@ describe("a Stop-tick budget stop writes the budget_limited ledger line and summ
       return JSON.parse(result.stdout)
     }
     expect(stop()).toMatchObject({ decision: "block" })
+    expect(store.all(SLUG).some((e) => e.type === "progress")).toBe(false)
     expect(stop()).toEqual({ final: false })
-    expect(readRun(store)).toMatchObject({ status: "budget_limited", wrapup: true, turn: state.turn + 2 })
+    const stopped = readRun(store)
+    expect(stopped).toMatchObject({ status: "budget_limited", wrapup: true, turn: 105, steps: state.steps, criteria: state.criteria })
+    expect(stopped.progress).toEqual(progress)
+    expect(stopped.turnFacts.progressRecorded).toBe(false)
     const events = store.all(SLUG)
-    expect(events.slice(-2).map((e) => e.type)).toEqual(["budget_limited", "summary"])
+    expect(events.slice(-3).map((e) => e.type)).toEqual(["progress", "budget_limited", "summary"])
+    const checkpoints = events.filter((e) => e.type === "progress")
+    expect(checkpoints).toHaveLength(1)
     const file = events.at(-1)?.file
     if (typeof file !== "string") throw new Error("Missing budget summary file")
+    const summary: ReturnType<typeof buildPostGoalSummary> = JSON.parse(readFileSync(file, "utf8"))
+    const checkpoint = summary.checkpoint
+    if (!checkpoint) throw new Error("Missing host checkpoint")
+    expect(checkpoints[0]).toMatchObject(checkpoint)
+    expect(checkpoint).toMatchObject({
+      runId: state.runId, turn: 105, type: "progress", source: "host", kind: "budget_limited",
+      proven: 0, total: 1, open: ["C1"], omitted: 0,
+    })
+    expect(checkpoint.historical).toEqual(progress)
+    expect(checkpoint.next).toContain("owner authorization")
+    expect(summary.nextSteps[0]).toBe(checkpoint.next)
+    expect(summary.followUps[0]).toBe(checkpoint.next)
+    expect(summary.digest).toContain(checkpoint.next)
+    if (progress) {
+      expect(summary.text).toContain("Historical worker report from turn 69")
+      expect(summary.text).toContain(progress.note)
+      expect(summary.text).toContain(progress.next)
+      expect(summary.nextSteps.join(" ")).not.toContain(progress.next)
+    } else {
+      expect(checkpoint.next).toContain("S1")
+      expect(checkpoint.next).toContain("Write proof.txt")
+    }
     const receipts = () => [join(store.dir(SLUG), "run.json"), join(store.dir(SLUG), "ledger.jsonl"), file].map((path) => readFileSync(path, "utf8"))
     const before = receipts()
     expect(stop()).toEqual({ final: false })
@@ -134,6 +165,26 @@ describe("a Stop-tick budget stop writes the budget_limited ledger line and summ
     expect(scans).toBe(0)
     expect(receipts()).toEqual(before)
   }, 30_000)
+
+  test("the host checks blockers before pending work, then names unproven criteria and counts overflow (T365)", () => {
+    const { state, parsed } = project()
+    const contract = parsed.contract!
+    state.blocker = { key: "qa", reason: "Waiting for sign-off", count: 1, lastTurn: 5 }
+    expect(budgetCheckpoint(contract, state).next).toContain("Waiting for sign-off")
+    state.blocker = undefined
+    state.steps.S1 = "pending"
+    expect(budgetCheckpoint(contract, state).next).toContain("S1")
+    state.steps.S1 = "done"
+    state.criteria.C1 = { status: "claimed", rejections: 0 }
+    contract.invariants = Array.from({ length: 10 }, (_, i) => ({ ...contract.criteria[0]!, id: `I${i + 1}` }))
+    state.criteria.I1 = { status: "pass", by: "host", rejections: 0 }
+    const checkpoint = budgetCheckpoint(contract, state)
+    expect(checkpoint).toMatchObject({ proven: 1, total: 11, omitted: 2 })
+    expect(checkpoint.open).toHaveLength(8)
+    expect(checkpoint.open).not.toContain("I1")
+    expect(checkpoint.next).toContain("C1")
+    expect(state.criteria.C1.status).toBe("claimed")
+  })
 
   test("the tick budget-stop summary receives CLEO linkage like the engine, not 'no .cleo workspace' (T354 round 2)", async () => {
     const p = project()
