@@ -25,8 +25,9 @@ export type RecordInputs = {
 }
 
 /** A fingerprint, or (T346) one taken with some linked worktrees not read this turn: `partial`, and undefined when one was never read;
- *  `confirmed` when every worktree was read since the run's last progress, so no change is a stall turn as for a full reading. */
-export type FingerprintReading = string | undefined | { fingerprint: string | undefined; partial: boolean; confirmed?: boolean }
+ *  `confirmed` when every worktree was read since the run's last progress or stall turn, so no change is a stall turn as for a full reading;
+ *  `moved` when a tree read this turn changed since its last read, which is progress whatever was left unread. */
+export type FingerprintReading = string | undefined | { fingerprint: string | undefined; partial: boolean; confirmed?: boolean; moved?: boolean }
 
 /** T270: how many bytes each half of a cursor's content anchor covers. */
 const ANCHOR = 4096
@@ -162,12 +163,12 @@ export async function recordTurn(state: RunState, _contract: Contract, inputs: R
   // The fingerprint is the only progress the observer can measure itself.
   let changed = false
   // T346: a turn whose fingerprint left linked worktrees unread and saw no change counts neither as progress nor as a stall, unless every
-  // worktree was read since the last progress (a full rotation confirmed no change).
+  // worktree was read since the last progress or stall turn (a fresh rotation confirmed no change).
   let unseen = false
   try {
     const reading = await inputs.fingerprint(state)
-    const { fingerprint: fp, partial, confirmed = false } = typeof reading === "object" ? reading : { fingerprint: reading, partial: false }
-    changed = fp !== undefined && fp !== state.fingerprint
+    const { fingerprint: fp, partial, confirmed = false, moved = false } = typeof reading === "object" ? reading : { fingerprint: reading, partial: false }
+    changed = (fp !== undefined && fp !== state.fingerprint) || moved
     // A worktree never read leaves the fingerprint unknown: the run keeps the last one, so its first read is compared with that.
     if (!(partial && fp === undefined)) state.fingerprint = fp
     if (partial && !changed && !confirmed) {

@@ -80,24 +80,28 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
         const before = { probe: slot.probe, unsupported: slot.unsupported }
         const kept = store.readTreeCache(run.slug, run.runId)
         let partial = false
+        let moved = false
         const fp = await measuredFingerprint(root, env, {
           probe: slot,
           deadlineAt: fingerprintBy,
           first: workspaceOf(store, run.slug, root),
-          project: root,
           cache: kept.trees,
-          onPartial: ({ cached, unread }) => {
-            partial = true
-            log(`ocg tick: ${cached.length + unread.length} linked worktree(s) not read before the fingerprint budget ran out (${cached.length} answered from their last read, ${unread.length} never read); the next tick reads them first`)
+          onReading: (reading) => {
+            partial = reading.cached.length + reading.unread.length > 0
+            moved = reading.moved.length > 0
+            if (partial)
+              log(`ocg tick: ${reading.cached.length + reading.unread.length} linked worktree(s) not read before the fingerprint budget ran out (${reading.cached.length} answered from their last read, ${reading.unread.length} never read); the next tick reads them first${moved ? `; ${reading.moved.length} read changed since their last read (progress)` : ""}`)
           },
         })
         store.keepProbe(run.slug, before, slot, run.runId)
-        // T346: a move is progress, and dates it after this tick's reads; a partial reading confirms no change only when every worktree
-        // was read since then (a full rotation), so the turn counts as a stall as on main, one rotation later.
-        if (fp !== undefined && fp !== run.fingerprint) kept.progressAt = Date.now()
-        const confirmed = partial && fp !== undefined && Object.values(kept.trees).every((tree) => tree.at > kept.progressAt)
+        // T346: a tree read this turn that moved is progress. A partial reading with no move is a stall turn only when every tree was read
+        // since the last progress or stall turn (a fresh rotation each), so no stall rests on an old read; when every tree fits in one
+        // tick that is every turn, as on main.
+        const changed = moved || (fp !== undefined && fp !== run.fingerprint)
+        const confirmed = partial && fp !== undefined && Object.values(kept.trees).every((tree) => tree.at > kept.since)
+        if (changed || !partial || confirmed) kept.since = Date.now()
         store.keepTreeCache(run.slug, kept, run.runId)
-        return { fingerprint: fp, partial, confirmed }
+        return { fingerprint: fp, partial, confirmed, moved }
       },
       payload: stdinJson,
       // T212: the dispatcher's deadline, counted from origin when it states none.

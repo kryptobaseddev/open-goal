@@ -35,7 +35,7 @@ function readProbeFile(path: string): SavedProbe | undefined {
 }
 
 /** T346: the linked worktrees' last reads and the instant the run last made progress by its fingerprint. */
-export type KeptTrees = { trees: TreeCache; progressAt: number }
+export type KeptTrees = { trees: TreeCache; since: number }
 
 export type LedgerEvent = { t: number; type: string; [key: string]: unknown }
 
@@ -236,18 +236,20 @@ export class Store {
     }
   }
 
-  /** T346: the tick's cache of each linked worktree's last read (probe.trees.json) and when the run last made progress (`progressAt`, epoch
-   *  ms, 0 before any), for the run `run`; empty when absent or another run's. */
+  /** T346: the tick's cache of each tree's last read (probe.trees.json) and when the run last counted a progress or stall turn (`since`,
+   *  epoch ms, 0 before any), for the run `run`; empty when absent or another run's. A read or `since` dated after now (a clock set back)
+   *  is dropped: that tree counts as never read, and `since` as now. */
   readTreeCache(slug: string, run?: string): KeptTrees {
     try {
-      const saved = JSON.parse(readFileSync(join(this.locate(slug), PROBE_FILES[3]), "utf8")) as { run?: string; trees?: TreeCache; progressAt?: number }
-      if (saved?.run !== run || !saved.trees || typeof saved.trees !== "object") return { trees: {}, progressAt: 0 }
+      const saved = JSON.parse(readFileSync(join(this.locate(slug), PROBE_FILES[3]), "utf8")) as { run?: string; trees?: TreeCache; since?: number }
+      if (saved?.run !== run || !saved.trees || typeof saved.trees !== "object") return { trees: {}, since: 0 }
+      const now = Date.now()
       const trees: TreeCache = {}
       for (const [path, entry] of Object.entries(saved.trees))
-        if (typeof entry?.hash === "string" && typeof entry.at === "number") trees[path] = { hash: entry.hash, at: entry.at }
-      return { trees, progressAt: typeof saved.progressAt === "number" ? saved.progressAt : 0 }
+        if (typeof entry?.hash === "string" && typeof entry.at === "number" && entry.at <= now) trees[path] = { hash: entry.hash, at: entry.at }
+      return { trees, since: typeof saved.since === "number" ? Math.min(saved.since, now) : 0 }
     } catch {
-      return { trees: {}, progressAt: 0 }
+      return { trees: {}, since: 0 }
     }
   }
 

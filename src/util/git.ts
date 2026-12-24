@@ -275,10 +275,11 @@ export async function treeState(cwd: string, env?: GitEnv): Promise<string> {
   return (await treeDetail(cwd, r.ok ? r.out.trim() : cwd, env, false)).hash
 }
 
-/** `trees`: the linked worktrees read by this call; `cached`: those answered from the options' cache; `unread`: those with no answer at all. */
-type WorktreeDetail = { text: string; trees?: { path: string; detail: TreeDetail }[]; cached: string[]; unread: string[] }
+/** `trees`: the linked worktrees read by this call; `cached`: those answered from the options' cache; `unread`: those with no answer at all;
+ *  `moved`: those this call read whose state differs from their last read in the cache; `self`: the work tree measured itself. */
+type WorktreeDetail = { text: string; trees?: { path: string; detail: TreeDetail }[]; cached: string[]; unread: string[]; moved: string[]; self: string }
 
-/** T346: per linked worktree (by its listed path), the tree hash its last read gave and when it was read (epoch ms). */
+/** T346: per linked worktree (by its listed path), and for the measured work tree itself, the hash its last read gave and when it was read (epoch ms). */
 export type TreeCache = Record<string, { hash: string; at: number }>
 
 /** T346: how a caller with a deadline reads the linked worktrees. */
@@ -287,12 +288,11 @@ export type WorktreeOptions = {
   deadlineAt?: number
   /** Real paths of the worktrees read first and whatever the deadline: the run's workspace. */
   first?: string[]
-  /** The project root: worktrees inside it, or inside the main worktree, are read before the others. */
-  project?: string
   /** Each read is kept here, and a worktree the deadline leaves unread is answered from here. */
   cache?: TreeCache
-  /** Called when some linked worktree was not read: answered from `cache`, or with no answer (then the fingerprint is undefined). */
-  onPartial?: (partial: { cached: string[]; unread: string[] }) => void
+  /** Called after each reading with `cache`: the linked worktrees not read (answered from `cache`, or with no answer, and then the
+   *  fingerprint is undefined), and the trees read whose state moved since their last read (the work tree itself included). */
+  onReading?: (reading: { cached: string[]; unread: string[]; moved: string[] }) => void
 }
 
 const realOrSelf = (path: string) => {
@@ -307,9 +307,10 @@ const realOrSelf = (path: string) => {
 // worktrees outside the project) is progress. Reading them is the whole cost of a tick in a repository with many: on a clone of cleocode
 // with 169 worktrees one pass is 15 to 27 s on this machine whatever the parallelism (the kernel's stat of 2.6 million entries; a stat
 // walk in this process is slower than git's), past a 30 s Stop deadline once each worktree took four git processes. So a caller with a
-// deadline reads, in order, the run's workspace (whatever the deadline), the worktrees inside the project or the main worktree, then the
-// least recently read, and stops starting reads at the deadline; a worktree it did not read is answered from the cache of its last read,
-// and the caller is told (`onPartial`) so such a turn counts neither as progress nor as a stall. One never read leaves the fingerprint
+// deadline reads the run's workspace first (whatever the deadline), then every other worktree, inside the project or not, least recently
+// read first and never read before all, and stops starting reads at the deadline; a worktree it did not read is answered from the cache of
+// its last read. The caller is told (`onReading`) which were not read and which read moved since their last read: a move is progress
+// whatever else was unread; otherwise such a turn counts neither as progress nor as a stall. One never read leaves the fingerprint
 // undefined, so a first read never looks like progress.
 async function worktreeDetail(cwd: string, concurrency: number, top: string | Promise<string | undefined> | undefined, env: GitEnv | undefined, track: boolean, options: WorktreeOptions = {}): Promise<WorktreeDetail> {
   const listing = gitAsync(cwd, ["worktree", "list", "--porcelain"], env)
@@ -322,19 +323,15 @@ async function worktreeDetail(cwd: string, concurrency: number, top: string | Pr
   let trees: WorktreeDetail["trees"] = []
   const cached: string[] = []
   const unread: string[] = []
+  const moved: string[] = []
   const { cache, deadlineAt } = options
   const pathOf = (block: string) => block.split("\n").map((line) => line.trim()).find((line) => line.startsWith("worktree "))?.slice("worktree ".length)
   const first = new Set(options.first ?? [])
-  const firstLines = blocks[0]?.split("\n").map((line) => line.trim())
-  const main = firstLines && !firstLines.includes("bare") ? pathOf(blocks[0]!) : undefined
-  const scopes = [options.project, main].filter((p): p is string => p !== undefined).map(realOrSelf)
   // The order reads are started in; the text keeps git's listing order.
   const rank = (path: string | undefined) => {
     if (path === undefined || deadlineAt === undefined) return [0, 0]
-    const real = realOrSelf(path)
-    if (first.has(real)) return [0, 0]
-    if (scopes.some((scope) => real === scope || real.startsWith(`${scope}/`))) return [1, 0]
-    return [2, cache?.[path]?.at ?? 0]
+    if (first.has(realOrSelf(path))) return [0, 0]
+    return [1, cache?.[path]?.at ?? 0]
   }
   const ranks = blocks.map((block) => rank(pathOf(block)))
   const order = blocks.map((_, i) => i).sort((a, b) => ranks[a]![0]! - ranks[b]![0]! || ranks[a]![1]! - ranks[b]![1]! || a - b)
@@ -363,14 +360,17 @@ async function worktreeDetail(cwd: string, concurrency: number, top: string | Pr
     if (ranks[i]![0] !== 0) started++
     const detail = await treeDetail(path, path, env, track)
     trees?.push({ path, detail })
-    if (cache) cache[path] = { hash: detail.hash, at: Date.now() }
+    if (cache) {
+      if (cache[path] && cache[path].hash !== detail.hash) moved.push(path)
+      cache[path] = { hash: detail.hash, at: Date.now() }
+    }
     signed[i] = `${block}\n${detail.hash}`
   })
   if (cache) {
     const listed = new Set(blocks.map(pathOf))
-    for (const path of Object.keys(cache)) if (!listed.has(path)) delete cache[path]
+    for (const path of Object.keys(cache)) if (!listed.has(path) && path !== self) delete cache[path]
   }
-  return { text: signed.join("\n\n"), trees, cached, unread }
+  return { text: signed.join("\n\n"), trees, cached, unread, moved, self }
 }
 
 /** HEAD/branch and dirty state of every linked worktree except cwd's (hashed by `fingerprint`): their work is invisible to the root diff,
@@ -1032,7 +1032,14 @@ export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { 
   const [headOut, treeOut, worktreesOut] = await Promise.all([repo.head ?? gitAsync(cwd, ["rev-parse", "HEAD"], env).then((r) => r.out), tree, worktrees])
   // T346: a worktree with no answer leaves the fingerprint unknown; one answered from the cache keeps no probe (the next call reads it).
   const partial = worktreesOut.cached.length + worktreesOut.unread.length > 0
-  if (partial) options.onPartial?.({ cached: worktreesOut.cached, unread: worktreesOut.unread })
+  if (options.cache) {
+    // The work tree measured itself is read every call: kept too, so its own move is seen while a linked worktree is still unread.
+    const own = createHash("sha256").update(headOut).update("\0").update(treeOut.hash).digest("hex").slice(0, 20)
+    const known = options.cache[worktreesOut.self]
+    const moved = known && known.hash !== own ? [...worktreesOut.moved, worktreesOut.self] : worktreesOut.moved
+    options.cache[worktreesOut.self] = { hash: own, at: Date.now() }
+    options.onReading?.({ cached: worktreesOut.cached, unread: worktreesOut.unread, moved })
+  }
   // A partial measurement takes no probe, but one already over the probe's path bound records why, so later calls stop listing for one.
   const paths = (detail: TreeDetail) => (detail.tracked?.length ?? 0) + detail.untracked.length
   if (partial && slot && track && paths(treeOut) + (worktreesOut.trees ?? []).reduce((sum, tree) => sum + paths(tree.detail), 0) > PROBE_MAX_PATHS) {
