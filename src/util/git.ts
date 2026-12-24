@@ -275,9 +275,44 @@ export async function treeState(cwd: string, env?: GitEnv): Promise<string> {
   return (await treeDetail(cwd, r.ok ? r.out.trim() : cwd, env, false)).hash
 }
 
-type WorktreeDetail = { text: string; trees?: { path: string; detail: TreeDetail }[] }
+/** `trees`: the linked worktrees read by this call; `cached`: those answered from the options' cache; `unread`: those with no answer at all;
+ *  `moved`: those this call read whose state differs from their last read in the cache; `self`: the work tree measured itself. */
+type WorktreeDetail = { text: string; trees?: { path: string; detail: TreeDetail }[]; cached: string[]; unread: string[]; moved: string[]; self: string }
 
-async function worktreeDetail(cwd: string, concurrency: number, top: string | Promise<string | undefined> | undefined, env: GitEnv | undefined, track: boolean): Promise<WorktreeDetail> {
+/** T346: per linked worktree (by its listed path), and for the measured work tree itself, the hash its last read gave and when it was read (epoch ms). */
+export type TreeCache = Record<string, { hash: string; at: number }>
+
+/** T346: how a caller with a deadline reads the linked worktrees. */
+export type WorktreeOptions = {
+  /** No further linked worktree's read is started after this instant (epoch ms), except those in `first`. */
+  deadlineAt?: number
+  /** Real paths of the worktrees read first and whatever the deadline: the run's workspace. */
+  first?: string[]
+  /** Each read is kept here, and a worktree the deadline leaves unread is answered from here. */
+  cache?: TreeCache
+  /** Called after each reading with `cache`: the linked worktrees not read (answered from `cache`, or with no answer, and then the
+   *  fingerprint is undefined), and the trees read whose state moved since their last read (the work tree itself included). */
+  onReading?: (reading: { cached: string[]; unread: string[]; moved: string[] }) => void
+}
+
+const realOrSelf = (path: string) => {
+  try {
+    return realpathSync(path)
+  } catch {
+    return path
+  }
+}
+
+// T346: every linked worktree's state is read, as since T116, so uncommitted work in any of them (a CLEO lead's workers in their own
+// worktrees outside the project) is progress. Reading them is the whole cost of a tick in a repository with many: on a clone of cleocode
+// with 169 worktrees one pass is 15 to 27 s on this machine whatever the parallelism (the kernel's stat of 2.6 million entries; a stat
+// walk in this process is slower than git's), past a 30 s Stop deadline once each worktree took four git processes. So a caller with a
+// deadline reads the run's workspace first (whatever the deadline), then every other worktree, inside the project or not, least recently
+// read first and never read before all, and stops starting reads at the deadline; a worktree it did not read is answered from the cache of
+// its last read. The caller is told (`onReading`) which were not read and which read moved since their last read: a move is progress
+// whatever else was unread; otherwise such a turn counts neither as progress nor as a stall. One never read leaves the fingerprint
+// undefined, so a first read never looks like progress.
+async function worktreeDetail(cwd: string, concurrency: number, top: string | Promise<string | undefined> | undefined, env: GitEnv | undefined, track: boolean, options: WorktreeOptions = {}): Promise<WorktreeDetail> {
   const listing = gitAsync(cwd, ["worktree", "list", "--porcelain"], env)
   // A listing that overflows while `top` is awaited is still raised below, by the await of `listing`, never as an unhandled rejection.
   listing.catch(() => {})
@@ -286,19 +321,56 @@ async function worktreeDetail(cwd: string, concurrency: number, top: string | Pr
   const self = known ?? (root!.ok ? root!.out.trim() : cwd)
   const blocks = list.out.split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean)
   let trees: WorktreeDetail["trees"] = []
-  const signed = await mapLimit(blocks, concurrency, async (block) => {
-    const lines = block.split("\n").map((line) => line.trim()).filter(Boolean)
-    const path = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length)
+  const cached: string[] = []
+  const unread: string[] = []
+  const moved: string[] = []
+  const { cache, deadlineAt } = options
+  const pathOf = (block: string) => block.split("\n").map((line) => line.trim()).find((line) => line.startsWith("worktree "))?.slice("worktree ".length)
+  const first = new Set(options.first ?? [])
+  // The order reads are started in; the text keeps git's listing order.
+  const rank = (path: string | undefined) => {
+    if (path === undefined || deadlineAt === undefined) return [0, 0]
+    if (first.has(realOrSelf(path))) return [0, 0]
+    return [1, cache?.[path]?.at ?? 0]
+  }
+  const ranks = blocks.map((block) => rank(pathOf(block)))
+  const order = blocks.map((_, i) => i).sort((a, b) => ranks[a]![0]! - ranks[b]![0]! || ranks[a]![1]! - ranks[b]![1]! || a - b)
+  const signed: string[] = new Array(blocks.length)
+  // At least `concurrency` worktrees are read per call whatever the deadline, least recently read first, so a rotation always completes.
+  let started = 0
+  await mapLimit(order, concurrency, async (i) => {
+    const block = blocks[i]!
+    const path = pathOf(block)
     if (!path) {
       trees = undefined
-      return block
+      signed[i] = block
+      return
     }
-    if (path === self) return block
+    if (path === self) {
+      signed[i] = block
+      return
+    }
+    if (deadlineAt !== undefined && ranks[i]![0] !== 0 && started >= concurrency && Date.now() >= deadlineAt) {
+      const known = cache?.[path]
+      if (known) cached.push(path)
+      else unread.push(path)
+      signed[i] = `${block}\n${known ? known.hash : "unread"}`
+      return
+    }
+    if (ranks[i]![0] !== 0) started++
     const detail = await treeDetail(path, path, env, track)
     trees?.push({ path, detail })
-    return `${block}\n${detail.hash}`
+    if (cache) {
+      if (cache[path] && cache[path].hash !== detail.hash) moved.push(path)
+      cache[path] = { hash: detail.hash, at: Date.now() }
+    }
+    signed[i] = `${block}\n${detail.hash}`
   })
-  return { text: signed.join("\n\n"), trees }
+  if (cache) {
+    const listed = new Set(blocks.map(pathOf))
+    for (const path of Object.keys(cache)) if (!listed.has(path) && path !== self) delete cache[path]
+  }
+  return { text: signed.join("\n\n"), trees, cached, unread, moved, self }
 }
 
 /** HEAD/branch and dirty state of every linked worktree except cwd's (hashed by `fingerprint`): their work is invisible to the root diff,
@@ -818,7 +890,7 @@ const fingerprintOf = (head: string, tree: string, worktrees: string) => createH
 /** The fingerprint the slot's probe gives now: the stored one when the probe reads the same, a derived one when only derivable tracked
  *  files moved; undefined (run git) otherwise. Every path but cwd's own tracked files is read first, so one that moved leaves the call to
  *  git before the rest is read; what it read stays in `cache`. Updates the probe it answered from. */
-function probedFingerprint(slot: ProbeSlot, key: string, started: number, cache: ReadCache): string | undefined {
+function probedFingerprint(slot: ProbeSlot, key: string, started: number, cache: ReadCache, hit?: (saved: SavedProbe, tree: string) => void): string | undefined {
   try {
     const saved = slot.probe
     if (!saved || saved.key !== key || saved.fp !== slot.fingerprint || !(Date.now() - saved.at < PROBE_MAX_AGE_MS) || !(saved.hits < PROBE_MAX_HITS)) return undefined
@@ -882,11 +954,33 @@ function probedFingerprint(slot: ProbeSlot, key: string, started: number, cache:
     saved.lines = lines
     base.changed = changed
     saved.hits++
+    hit?.(saved, tree)
     return saved.fp
   } catch {
     return undefined
   }
 }
+
+/** T346: a probe hit stats every tree, so it is a full reading: the kept reads take what it answered, the measured work tree's as a
+ *  measurement would (`selfHash`) and each linked worktree's from the listing the probe was taken with, all read now. */
+function keepProbeHit(trees: TreeCache, saved: SavedProbe, tree: string) {
+  const base = saved.base
+  if (!base) return
+  const at = Date.now()
+  const listed = new Set<string>([saved.top])
+  trees[saved.top] = { hash: selfHash(base.head, tree), at }
+  for (const block of base.worktrees.split("\n\n")) {
+    const lines = block.split("\n")
+    const path = lines.find((line) => line.trim().startsWith("worktree "))?.trim().slice("worktree ".length)
+    if (!path || path === saved.top || lines.length < 2) continue
+    listed.add(path)
+    trees[path] = { hash: lines.at(-1)!, at }
+  }
+  for (const path of Object.keys(trees)) if (!listed.has(path)) delete trees[path]
+}
+
+/** T346: the kept read of the measured work tree: its HEAD and tree hash. */
+const selfHash = (head: string, tree: string) => createHash("sha256").update(head).update("\0").update(tree).digest("hex").slice(0, 20)
 
 /** A stored probe path as an absolute path. */
 const probePath = (saved: SavedProbe, path: string) => (isAbsolute(path) ? path : join(saved.top, path))
@@ -894,7 +988,7 @@ const probePath = (saved: SavedProbe, path: string) => (isAbsolute(path) ? path 
 /** T289: `fingerprint` that rejects with GitOutputOverflow instead of answering undefined, for a turn that names why it could not see.
  *  `probe` (T339, T342) lets the probe kept in that slot stand in for git, and keeps the next one there; without it the call always
  *  measures with git. */
-export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { probe?: ProbeSlot } = {}): Promise<string | undefined> {
+export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { probe?: ProbeSlot } & WorktreeOptions = {}): Promise<string | undefined> {
   const slot = options.probe
   const key = slot ? probeKey(cwd, env) : undefined
   const started = Date.now()
@@ -902,7 +996,7 @@ export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { 
   // T342: a repository the probe cannot stand in for is measured with git alone: no probe, no listings, no walk.
   let track = key !== undefined && !slot?.unsupported
   if (slot?.probe && track) {
-    const probed = key === undefined ? undefined : probedFingerprint(slot, key, started, cache)
+    const probed = key === undefined ? undefined : probedFingerprint(slot, key, started, cache, options.cache && ((saved, tree) => keepProbeHit(options.cache!, saved, tree)))
     if (probed !== undefined) return probed
     // T342: a probe that missed is not rebuilt by this call, which measures as git alone (no listing, no probe): it is kept as `stale`,
     // and a later call rebuilds the probe with its hints, so a miss costs no more than the git calls. That is the next call, unless the
@@ -937,7 +1031,7 @@ export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { 
   const tree = treeDetail(cwd, probe.then((p) => p?.top ?? cwd, () => cwd), env, track, Array.isArray(last?.ignored), last && listingKnown(last, cache) ? () => listingOf(last) : undefined)
   tree.catch(() => {})
   // Outside a work tree the listing is given cwd as its root, so it asks git nothing more; both are settled before the call returns.
-  const worktrees = worktreeDetail(cwd, 8, probe.then((p) => (p ? p.top : cwd)), env, track)
+  const worktrees = worktreeDetail(cwd, 8, probe.then((p) => (p ? p.top : cwd)), env, track, options)
   worktrees.catch(() => {})
   // T342: while git runs, the last probe is parsed whole and its paths are read for the next one; most of them are in it again.
   let usable = last !== undefined
@@ -958,8 +1052,27 @@ export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { 
     return undefined
   }
   const [headOut, treeOut, worktreesOut] = await Promise.all([repo.head ?? gitAsync(cwd, ["rev-parse", "HEAD"], env).then((r) => r.out), tree, worktrees])
+  // T346: a worktree with no answer leaves the fingerprint unknown; one answered from the cache keeps no probe (the next call reads it).
+  const partial = worktreesOut.cached.length + worktreesOut.unread.length > 0
+  if (options.cache) {
+    // The work tree measured itself is read every call: kept too, so its own move is seen while a linked worktree is still unread.
+    const own = selfHash(headOut, treeOut.hash)
+    const known = options.cache[worktreesOut.self]
+    const moved = known && known.hash !== own ? [...worktreesOut.moved, worktreesOut.self] : worktreesOut.moved
+    options.cache[worktreesOut.self] = { hash: own, at: Date.now() }
+    options.onReading?.({ cached: worktreesOut.cached, unread: worktreesOut.unread, moved })
+  }
+  // A partial measurement takes no probe, but one already over the probe's path bound records why, so later calls stop listing for one.
+  const paths = (detail: TreeDetail) => (detail.tracked?.length ?? 0) + detail.untracked.length
+  if (partial && slot && track && paths(treeOut) + (worktreesOut.trees ?? []).reduce((sum, tree) => sum + paths(tree.detail), 0) > PROBE_MAX_PATHS) {
+    slot.unsupported = TOO_MANY.unsupported
+    delete slot.probe
+    delete slot.stale
+    delete slot.wait
+  }
+  if (worktreesOut.unread.length) return undefined
   const fp = fingerprintOf(headOut, treeOut.hash, worktreesOut.text)
-  if (slot && track && key !== undefined && repo.top !== undefined) {
+  if (slot && track && key !== undefined && repo.top !== undefined && !partial) {
     const saved = await takeProbe(key, fp, started, cwd, repo.top, headOut, treeOut, worktreesOut, env, cache, usable ? last : undefined)
     if (isUnsupported(saved)) {
       slot.unsupported = saved.unsupported

@@ -4,6 +4,7 @@
 //
 //   cleo-goal --version             the package version
 //   cleo-goal status --json         the live goal, schemaVersion 1 (CLEO's read contract)
+//   cleo-goal status --json --summary  the live goal in a few hundred bytes: status, turn, proven/total, active step, blocker
 //   cleo-goal status --json <slug>  one goal, live, finished or missing (open-goal.status/v1, read-only)
 //   cleo-goal start <slug> --session <id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--json]
 //                                   start a validated goal; --json prints one object, {ok, code, reason} on refusal
@@ -40,7 +41,7 @@ import pkg from "../package.json"
 import { InstallError, installProject, PACKAGE_NAME } from "../src/cli/install"
 import { cleoRunner } from "../src/cli/cleo-runner"
 import { assertOutsideStores, canonicalJson, exportGoals, verifyBundle } from "../src/cli/export"
-import { readStatus, statusRollupInput } from "../src/cli/status"
+import { readStatus, statusRollupInput, statusSummary } from "../src/cli/status"
 import { cleoReader, cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
 import { tickAdapter } from "../src/engine/harness"
 import { Store } from "../src/engine/store"
@@ -87,14 +88,32 @@ const positionals = (accept: (arg: string) => boolean): string[] => {
 }
 // status takes no flag but --json, so anything else is its slug (a "-bad" slug is refused as one).
 // T289: and at most one: any further argument (a start flag before or after the slug) is E_STATUS, never ignored.
-const statusArgs = sub === "status" ? argv.slice(1).filter((a) => a !== "--json") : []
+// T346: --summary (live goal only) prints the bounded summary instead of the full schemaVersion 1 object.
+const statusArgs = sub === "status" ? argv.slice(1).filter((a) => a !== "--json" && a !== "--summary") : []
 const statusSlug = statusArgs[0]
 const jsonOnce = argv.includes("--json") && (sub === "start" || statusSlug !== undefined)
+// T346: every stdout write is synchronous and whole, so no process.exit below can cut it. process.stdout.write to a pipe is
+// asynchronous on macOS, and process.exit right after it dropped whatever the 64 KiB pipe buffer had not taken: a 71,536-byte
+// status --json arrived as exactly 65,536 bytes. A full non-blocking pipe (EAGAIN) waits for the reader; a closed one (EPIPE)
+// has no one left to read.
+function writeStdout(text: string): void {
+  const bytes = Buffer.from(text)
+  for (let at = 0; at < bytes.length; ) {
+    try {
+      at += writeSync(1, bytes, at)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === "EPIPE") return
+      if (code !== "EAGAIN") throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1)
+    }
+  }
+}
 let answered = false
 function answer(body: unknown, exit: number): never {
   if (!answered) {
     answered = true
-    writeSync(1, `${JSON.stringify(body)}\n`)
+    writeStdout(`${JSON.stringify(body)}\n`)
   }
   process.exit(exit)
 }
@@ -143,6 +162,7 @@ const store = (() => {
 const USAGE = [
   "usage: cleo-goal --version",
   "       cleo-goal status --json [<slug>]   (with a slug: that goal's open-goal.status/v1 state, read-only)",
+  "       cleo-goal status --json --summary   (the live goal bounded: status, turn, proven/total, active step, blocker)",
   "       cleo-goal rollup [--json]",
   "       cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]",
   "       cleo-goal export --json [--slug <slug>] [--out <file>]   (read-only bundle of every goal folder)",
@@ -171,7 +191,7 @@ const usage = (): never => {
 }
 
 if (sub === "--version" || sub === "-v" || sub === "version") {
-  process.stdout.write(`cleo-goal ${pkg.version}\n`)
+  writeStdout(`cleo-goal ${pkg.version}\n`)
   process.exit(0)
 }
 
@@ -188,6 +208,7 @@ if (sub === "status") {
   if (!argv.includes("--json")) usage()
   // T266: with a slug, that one goal in the stable open-goal.status/v1 schema, read-only.
   if (statusSlug !== undefined) {
+    if (argv.includes("--summary")) answer({ ok: false, code: "E_STATUS", reason: "--summary applies to the live status only (status --json --summary), not to one goal's state" }, 1)
     if (statusArgs.length > 1) answer({ ok: false, code: "E_STATUS", reason: `status takes --json and at most one slug; unexpected: ${statusArgs.slice(1).join(" ")}` }, 1)
     let state: Awaited<ReturnType<typeof readStatus>>
     try {
@@ -200,10 +221,10 @@ if (sub === "status") {
   }
   try {
     // T290: the same reader CLEO imports from @cleocode/goal/status.
-    process.stdout.write(`${JSON.stringify(await readStatus(root, { env: process.env }))}\n`)
+    writeStdout(`${JSON.stringify(argv.includes("--summary") ? statusSummary(store) : await readStatus(root, { env: process.env }))}\n`)
     process.exit(0)
   } catch (error) {
-    process.stdout.write(`${JSON.stringify({ schemaVersion: 1, error: why(error) })}\n`)
+    writeStdout(`${JSON.stringify({ schemaVersion: 1, error: why(error) })}\n`)
     process.exit(1)
   }
 }
@@ -212,11 +233,11 @@ if (sub === "rollup") {
   // A human-readable form of the same read-only view status --json carries.
   const input = statusRollupInput(store)
   if (!input) {
-    process.stdout.write("No CLEO rollup: the live goal's contract has no cleo saga/epics/tasks.\n")
+    writeStdout("No CLEO rollup: the live goal's contract has no cleo saga/epics/tasks.\n")
     process.exit(0)
   }
   const rollup = await readRollup(input.targets, cleoReader(cleoRunner()), input.goal)
-  process.stdout.write(argv.includes("--json") ? `${JSON.stringify(rollup)}\n` : `${cleoRollupReport(rollup)}\n`)
+  writeStdout(argv.includes("--json") ? `${JSON.stringify(rollup)}\n` : `${cleoRollupReport(rollup)}\n`)
   process.exit(0)
 }
 
@@ -235,18 +256,18 @@ if (sub === "export") {
       process.exit(1)
     }
     const result = verifyBundle(root, text)
-    process.stdout.write(`${JSON.stringify(result)}\n`)
+    writeStdout(`${JSON.stringify(result)}\n`)
     process.exit(result.ok ? 0 : 1)
   }
   if (!argv.includes("--json") || (argv.includes("--slug") && (!slug || slug.startsWith("--"))) || (argv.includes("--out") && (!out || out.startsWith("--")))) usage()
   try {
     const text = canonicalJson(exportGoals(root, slug === undefined ? {} : { slug }))
-    if (out === undefined) process.stdout.write(text)
+    if (out === undefined) writeStdout(text)
     else {
       const target = assertOutsideStores(root, out)
       writeFileSync(target, text)
       const bundle = JSON.parse(text)
-      process.stdout.write(`${JSON.stringify({ ok: true, out: target, goals: bundle.goals.length, bytes: Buffer.byteLength(text) })}\n`)
+      writeStdout(`${JSON.stringify({ ok: true, out: target, goals: bundle.goals.length, bytes: Buffer.byteLength(text) })}\n`)
     }
     process.exit(0)
   } catch (error) {
@@ -264,7 +285,7 @@ if (sub === "migrate") {
     const result = argv.includes("--confirm")
       ? executeStoreMigration(source, target, { confirm: true })
       : planStoreMigration(source, target)
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+    writeStdout(`${JSON.stringify(result, null, 2)}\n`)
     process.exit(0)
   } catch (error) {
     console.error(`ocg migrate: ${why(error)}`)
@@ -278,12 +299,12 @@ if (sub === "install") {
   const json = argv.includes("--json")
   try {
     const result = installProject(root, spec, { dryRun: argv.includes("--dry-run") })
-    process.stdout.write(json ? `${JSON.stringify(result)}\n` : `${result.action}: ${result.spec} in ${result.file}\n`)
+    writeStdout(json ? `${JSON.stringify(result)}\n` : `${result.action}: ${result.spec} in ${result.file}\n`)
     process.exit(0)
   } catch (error) {
     const message = why(error)
     if (!(error instanceof InstallError)) console.error(`cleo-goal install: ${message}`)
-    process.stdout.write(json ? `${JSON.stringify({ schemaVersion: 1, error: message })}\n` : `error: ${message}\n`)
+    writeStdout(json ? `${JSON.stringify({ schemaVersion: 1, error: message })}\n` : `error: ${message}\n`)
     process.exit(1)
   }
 }
@@ -448,7 +469,7 @@ if (sub === "claim") {
   store.writeRun(live)
   store.ledger(live.slug, { type: "claim", turn: live.turn, source: "ocg-claim", evidence: Object.keys(evidence).length })
   console.error(`ocg claim: recorded on ${live.slug} (turn ${live.turn})`)
-  process.stdout.write(`${JSON.stringify({ ok: true, slug: live.slug, turn: live.turn, criteria: Object.keys(evidence) })}\n`)
+  writeStdout(`${JSON.stringify({ ok: true, slug: live.slug, turn: live.turn, criteria: Object.keys(evidence) })}\n`)
   process.exit(0)
 }
 
@@ -510,5 +531,5 @@ try {
 } finally {
   endRounds()
 }
-if (out.stdout) process.stdout.write(out.stdout) // JSON ONLY on stdout
+if (out.stdout) writeStdout(out.stdout) // JSON ONLY on stdout
 process.exit(out.exit)

@@ -6,10 +6,12 @@
 // runs is built beside it (src/cli/tick-verification.ts), where a test can drive it. The library installs no
 // signal handlers and never ends its host (T210, review of #164 round 2: the bin `ocg tick` installs the stop
 // handler that ends the rounds it started; a host calling this in-process keeps its own listeners and lives on).
+import { realpathSync } from "node:fs"
+import { resolve } from "node:path"
 import type { CleoReader } from "../engine/cleo-rollup"
 import { resetContractProvider } from "../contract/provider"
 import { Store } from "../engine/store"
-import { tick as engineTick, tickDeadlineAt } from "../engine/tick"
+import { tick as engineTick, TICK_LIMITS, tickDeadlineAt } from "../engine/tick"
 import { readTranscriptFrom } from "../engine/tick-record"
 import { measuredFingerprint, type ProbeSlot } from "../util/git"
 import { why } from "../util/why"
@@ -36,6 +38,16 @@ export type TickOptions = {
 /** What one tick prints on stdout, exactly (empty when no goal is live), and its exit code; its stderr lines went to log. */
 export type TickOutput = { stdout: string; exit: 0 }
 
+/** T346: the real path of the run's bound workspace, read first by the fingerprint; none when unbound or unresolvable. */
+function workspaceOf(store: Store, slug: string, root: string): string[] {
+  try {
+    const workspace = store.readContract(slug)?.contract?.workspace
+    return workspace ? [realpathSync(resolve(root, workspace))] : []
+  } catch {
+    return []
+  }
+}
+
 /** One Stop tick for projectRoot; origin is the deadline's clock when the dispatcher states none (the bin's process start, or the call's entry). */
 export async function runTick(stdinJson: string, { projectRoot, env = process.env, log = () => {} }: TickOptions, origin = Date.now()): Promise<TickOutput> {
   // T210: a Stop hook that fires inside a headless verifier round (`claude -p`, `codex exec`) reaches this code with the
@@ -54,6 +66,10 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
   try {
     const root = projectRoot
     const store = new Store(root, undefined, { log, contract: { projectRoot: root, onWarning: (message) => log(`ocg tick: goal.yaml warning: ${message}`) } })
+    const deadlineAt = tickDeadlineAt(env, origin)
+    // T346: linked worktree reads stop starting a quarter of the way to the deadline, leaving the rest to the checks (the workspace is always
+    // read); three quarters on a turn that could pause the run as stalled, so that pause rests on a full reading wherever one fits.
+    const readsBy = (share: number) => Date.now() + Math.max(0, deadlineAt - Date.now()) * share
     const result = await engineTick({
       root,
       store,
@@ -63,13 +79,36 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
       fingerprint: async (run) => {
         const slot: ProbeSlot = { ...store.readProbe(run.slug, run.runId), fingerprint: run.fingerprint, turn: run.turn }
         const before = { probe: slot.probe, unsupported: slot.unsupported }
-        const fp = await measuredFingerprint(root, env, { probe: slot })
+        const kept = store.readTreeCache(run.slug, run.runId)
+        let reading: { cached: string[]; unread: string[]; moved: string[] } = { cached: [], unread: [], moved: [] }
+        const lastBeforeStall = (run.counters.noProgress ?? 0) >= TICK_LIMITS.stallTurns - 1 && !run.claim
+        const fp = await measuredFingerprint(root, env, {
+          probe: slot,
+          deadlineAt: readsBy(lastBeforeStall ? 3 / 4 : 1 / 4),
+          first: workspaceOf(store, run.slug, root),
+          cache: kept.trees,
+          onReading: (read) => {
+            reading = read
+          },
+        })
         store.keepProbe(run.slug, before, slot, run.runId)
-        return fp
+        const partial = reading.cached.length + reading.unread.length > 0
+        // A known fingerprint decides by itself; a move counts only when a never-read worktree leaves it unknown.
+        const moved = fp === undefined && reading.moved.length > 0
+        if (partial)
+          log(`ocg tick: ${reading.cached.length + reading.unread.length} linked worktree(s) not read before the fingerprint budget ran out (${reading.cached.length} answered from their last read, ${reading.unread.length} never read); the next tick reads them first${moved ? `; ${reading.moved.length} read changed since their last read (progress)` : ""}`)
+        // T346: a moved fingerprint, or a tree read this turn that moved while the fingerprint is unknown, is progress. A partial reading with no move is a stall turn only when every tree was read
+        // since the last progress or stall turn (a fresh rotation each), so no stall rests on an old read; when every tree fits in one
+        // tick that is every turn, as on main.
+        const changed = moved || (fp !== undefined && fp !== run.fingerprint)
+        const confirmed = partial && fp !== undefined && Object.values(kept.trees).every((tree) => tree.at > kept.since)
+        if (changed || !partial || confirmed) kept.since = Date.now()
+        store.keepTreeCache(run.slug, kept, run.runId)
+        return { fingerprint: fp, partial, confirmed, moved }
       },
       payload: stdinJson,
       // T212: the dispatcher's deadline, counted from origin when it states none.
-      deadlineAt: tickDeadlineAt(env, origin),
+      deadlineAt,
       // T212: lets the tick tell a verification an earlier tick left dead from one still running elsewhere.
       recentEvents: (slug, n) => store.recent(slug, n),
       // T270: only the bytes appended since the run's stored cursor are parsed.

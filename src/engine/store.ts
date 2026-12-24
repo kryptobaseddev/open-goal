@@ -11,11 +11,11 @@ import { type Lineage, withLineage } from "./lineage-store"
 import type { AmendmentRequest } from "./amendments"
 import { resolveStoreRoots, type StoreRoots } from "./store-root"
 import { writeAtomic } from "../util/atomic"
-import { type ProbeSlot, type ProbeWait, parseProbe, type SavedProbe, serializeProbe } from "../util/git"
+import { type ProbeSlot, type ProbeWait, parseProbe, type SavedProbe, serializeProbe, type TreeCache } from "../util/git"
 import { ADR_DECISIONS_PATH } from "../contract/adr-guard"
 
 /** T342: the tick's stat probe, the one that last missed, and the probe's state (a rebuild's wait, or unsupported for a run), beside run.json. */
-const PROBE_FILES = ["probe.json", "probe.stale.json", "probe.state.json"] as const
+const PROBE_FILES = ["probe.json", "probe.stale.json", "probe.state.json", "probe.trees.json"] as const
 
 function readStateFile(path: string): (Partial<ProbeWait> & { unsupported?: string; run?: string }) | undefined {
   try {
@@ -33,6 +33,9 @@ function readProbeFile(path: string): SavedProbe | undefined {
     return undefined
   }
 }
+
+/** T346: the linked worktrees' last reads and the instant the run last made progress by its fingerprint. */
+export type KeptTrees = { trees: TreeCache; since: number }
 
 export type LedgerEvent = { t: number; type: string; [key: string]: unknown }
 
@@ -230,6 +233,35 @@ export class Store {
       }
     } catch {
       // A probe that cannot be kept only means the next tick runs git.
+    }
+  }
+
+  /** T346: the tick's cache of each tree's last read (probe.trees.json) and when the run last counted a progress or stall turn (`since`,
+   *  epoch ms, 0 before any), for the run `run`; empty when absent or another run's. A read or `since` dated after now (a clock set back)
+   *  is dropped: that tree counts as never read, and `since` as now. */
+  readTreeCache(slug: string, run?: string): KeptTrees {
+    try {
+      const saved = JSON.parse(readFileSync(join(this.locate(slug), PROBE_FILES[3]), "utf8")) as { run?: string; trees?: TreeCache; since?: number }
+      if (saved?.run !== run || !saved.trees || typeof saved.trees !== "object") return { trees: {}, since: 0 }
+      const now = Date.now()
+      const trees: TreeCache = {}
+      for (const [path, entry] of Object.entries(saved.trees))
+        if (typeof entry?.hash === "string" && typeof entry.at === "number" && entry.at <= now) trees[path] = { hash: entry.hash, at: entry.at }
+      return { trees, since: typeof saved.since === "number" ? Math.min(saved.since, now) : 0 }
+    } catch {
+      return { trees: {}, since: 0 }
+    }
+  }
+
+  /** T346: keeps the cache, renamed over probe.trees.json and not fsynced (a lost cache only means more reads). Never throws. */
+  keepTreeCache(slug: string, kept: KeptTrees, run?: string): void {
+    try {
+      const path = join(this.locate(slug), PROBE_FILES[3])
+      const tmp = `${path}.${process.pid}.tmp`
+      writeFileSync(tmp, JSON.stringify({ run, ...kept }), { mode: 0o600 })
+      renameSync(tmp, path)
+    } catch {
+      // The next tick reads the worktrees again.
     }
   }
 

@@ -161,6 +161,50 @@ describe.skipIf(!Bun.which("node"))("the published bin on plain Node", () => {
     expect(node(["install"], root).status).toBe(2)
   })
 
+  test("T346: a status over 64 KiB arrives whole through a slow pipe, unchanged, and --summary is bounded", () => {
+    const root = project("bin-large")
+    const store = new Store(root)
+    mkdirSync(store.dir("big"), { recursive: true })
+    const criteria = Array.from({ length: 150 }, (_, i) => `  - id: C${i + 1}\n    statement: ${"a long criterion statement ".repeat(20)}${i + 1}\n    check: {kind: file, path: f${i + 1}}\n`).join("")
+    const text = `schema: goal/v1\nid: big\ntitle: Big goal\nintent:\n  verbatim: "x"\noutcome: y\nnon_goals: [z]\ncriteria:\n${criteria}plan:\n  - id: S1\n    title: the first step\n    proves: [C1]\nbudget: {turns: 10}\n`
+    writeFileSync(store.contractPath("big"), text)
+    const parsed = parseContract(text, { slug: "big" })
+    const run = initialRun(parsed.contract!, { sessionID: "ses_x", runId: "r1", lock: parsed.lock, now: 1000 })
+    run.turn = 3
+    run.criteria.C1 = { status: "pass", by: "host", detail: "exists", rejections: 0 }
+    run.blocker = { key: "k", count: 2, reason: "stuck", lastTurn: 3 }
+    store.writeRun(run)
+    // The reader sleeps before it reads, so the bin's exit races a full 64 KiB pipe (process.exit used to cut it there on macOS).
+    const piped = (args: string) => spawnSync("sh", ["-c", `node "${bin}" ${args} | (sleep 1; cat)`], { cwd: root, encoding: "utf8", env: { PATH: process.env.PATH, HOME: scratch }, maxBuffer: 1 << 24 })
+    const full = piped("status --json")
+    expect(full.status).toBe(0)
+    expect(Buffer.byteLength(full.stdout)).toBeGreaterThan(64 * 1024)
+    // The default output is byte for byte what the reader returns, as before.
+    expect(full.stdout).toBe(`${JSON.stringify(goalStatus(store))}\n`)
+    expect(JSON.parse(full.stdout).criteria).toHaveLength(150)
+    const summary = piped("status --json --summary")
+    expect(summary.status).toBe(0)
+    expect(Buffer.byteLength(summary.stdout)).toBeLessThan(2048)
+    expect(JSON.parse(summary.stdout)).toEqual({
+      schemaVersion: 1,
+      summary: true,
+      goal: "big",
+      runId: "r1",
+      title: "Big goal",
+      status: "running",
+      turn: 3,
+      reason: null,
+      proven: 1,
+      total: 150,
+      activeStep: { id: "S1", title: "the first step" },
+      blocker: { key: "k", count: 2, reason: "stuck" },
+      updatedAt: store.readRun("big")!.updatedAt,
+    })
+    const slug = node(["status", "--json", "big", "--summary"], root)
+    expect(slug.status).toBe(1)
+    expect(JSON.parse(slug.stdout)).toMatchObject({ ok: false, code: "E_STATUS" })
+  })
+
   test("T267: an uncaught error in the built bin names its class and the throwing function", () => {
     const root = project("bin-bad-store")
     mkdirSync(join(root, ".cleo"))
