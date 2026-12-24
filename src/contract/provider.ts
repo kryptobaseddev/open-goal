@@ -8,7 +8,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import pkg from "../../package.json"
 import { formatIssues as bundledFormat, lockOf as bundledLock, type ParseOptions, type ParseResult, parseContract as bundledParse } from "./parse"
-import { decideLine, renderSystemBlock as bundledRender, renderTailNote, triggerText } from "./render"
+import { decideLine, renderHasGoalTools, renderSystemBlock as bundledRender, renderTailNote, triggerText, type RenderHarness } from "./render"
 import type { Contract, Issue } from "./types"
 import { why } from "../util/why"
 
@@ -315,7 +315,8 @@ export const contractProviderStatus = (): { contractProvider: string; contractFa
 export const parseContract = (text: string, options?: ParseOptions): ParseResult => current.impl.parseContract(text, options)
 export const lockOf = (text: string) => current.impl.lockOf(text)
 export const formatIssues = (issues: Issue[]) => current.impl.formatIssues(issues)
-export const renderSystemBlock = (contract: Contract, lock: string, goalsRel?: string) => current.impl.renderSystemBlock(contract, lock, goalsRel)
+export const renderSystemBlock = (contract: Contract, lock: string, goalsRel?: string, harness?: RenderHarness) =>
+  harness && !renderHasGoalTools(harness) ? bundledRender(contract, lock, goalsRel, harness) : current.impl.renderSystemBlock(contract, lock, goalsRel)
 
 /** T276: a run lock only the other provider reproduces; both providers by name. */
 export type LockSkew = { lock: string; bundled: string; core: string }

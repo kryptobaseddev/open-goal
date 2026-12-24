@@ -369,11 +369,14 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
   const lock = await checkLock(deps.contractText, state.lock, deps.loadCore)
   // With only one lock provider able to check, a mismatch is no proof of an edit when the ledger names another provider as the current lock's writer.
   const started = !lock.ok && lock.sole ? deps.lockProvider?.() : undefined
+  // T356 round 2: `/goal amend confirm` is an OpenCode command; on a Stop-tick harness the verdict says re-locking needs OpenCode instead of offering it there.
+  const tickHarness = state.harness?.name !== undefined && state.harness.name !== "opencode"
+  const relock = tickHarness ? " from OpenCode" : ""
   if (!lock.ok)
     integrity.push(
       started && started !== lock.sole
-        ? `the run's lock could not be reproduced by the installed contract provider (${lock.sole}): the run's current lock was written under ${started}, which did not load here, and its lock algorithm may differ, or the contract was edited. Reinstall ${started.replace(/^cleocode-core@/, "@cleocode/core@")}; otherwise the owner re-locks with /goal amend confirm or aborts and starts fresh; a worker must never edit .opencode/goals/.`
-        : "goal.yaml changed since the run started: the contract is sha256-locked for this run. The owner re-locks an amended contract with /goal amend confirm (audit-trailed, generation-bound) or aborts and starts fresh; a worker must never edit .opencode/goals/.",
+        ? `the run's lock could not be reproduced by the installed contract provider (${lock.sole}): the run's current lock was written under ${started}, which did not load here, and its lock algorithm may differ, or the contract was edited. Reinstall ${started.replace(/^cleocode-core@/, "@cleocode/core@")}; otherwise the owner re-locks${relock} with /goal amend confirm or aborts and starts fresh; a worker must never edit .opencode/goals/.`
+        : `goal.yaml changed since the run started: the contract is sha256-locked for this run. The owner re-locks an amended contract${relock} with /goal amend confirm (audit-trailed, generation-bound) or aborts and starts fresh; a worker must never edit .opencode/goals/.`,
     )
   if (contract.protect.length) {
     // An owner-blessed path is exempt only while it holds the exact blessed blob, so a later edit is caught again.
