@@ -207,6 +207,7 @@ export class GoalApp {
   private launchRecoveryTimer?: ReturnType<typeof setTimeout>
   /** Read-only diagnostics: which engine instance answers the RPC (two may share a process after reload), and whether startup recovery settled. */
   private readonly instanceId = randomUUID()
+  /** T256: waits for the owner-review recovery and every clean-restart resume job to settle (fulfilled or rejected); never flips on a disposed engine. */
   private startupRecovered = false
   /** Runs a clean restart decided to resume; admitted after setup completes. */
   private pendingResumes: RunState[] = []

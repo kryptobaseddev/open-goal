@@ -68,6 +68,44 @@ test("a resume whose verify() throws is ledgered as resume-recovery-error with i
   }
 })
 
+test("engine.recovered waits for every restart resume job to settle, not only the first (T256)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ocg-startup-recovered-"))
+  try {
+    const app = new GoalApp(OPENCODE_ADAPTER, fakeHost({ location: { directory: root }, options: {} })) as any
+    const a = { sessionID: "ses_a", runId: "run_a", slug: "alpha", status: "running", lock: "lock_a", turn: 1 }
+    const b = { sessionID: "ses_b", runId: "run_b", slug: "beta", status: "running", lock: "lock_b", turn: 1 }
+    app.runs.set(a.sessionID, a)
+    app.runs.set(b.sessionID, b)
+    app.pendingResumes.push(a, b)
+    app.recoverOwnerReviews = async () => {}
+    app.contractOf = () => ({})
+    app.store.ledger = () => {}
+    let releaseA!: () => void
+    let releaseB!: () => void
+    const settledA = new Promise<void>((resolve) => { releaseA = resolve })
+    const settledB = new Promise<void>((resolve) => { releaseB = resolve })
+    const admitted: string[] = []
+    app.admit = (state: { slug: string }) => {
+      admitted.push(state.slug)
+      return state.slug === "alpha" ? settledA : settledB
+    }
+
+    const done = app.deferredRecovery()
+    await Bun.sleep(20)
+    expect(admitted).toEqual(["alpha"])
+    releaseA()
+    // the first job settled and the serial queue reached the second, which is still running
+    for (let i = 0; i < 100 && admitted.length < 2; i++) await Bun.sleep(10)
+    expect(admitted).toEqual(["alpha", "beta"])
+    expect(app.startupRecovered).toBe(false)
+    releaseB()
+    await done
+    expect(app.startupRecovered).toBe(true)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test("a stop() during recovery leaves startupRecovered false", async () => {
   const root = mkdtempSync(join(tmpdir(), "ocg-startup-recovered-"))
   try {

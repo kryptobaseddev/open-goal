@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Startup recovery documentation pins that `startupRecovered` waits for every restart resume job to settle (T256, #179).** The `startupRecovered` doc states it waits for the owner-review recovery and every clean-restart resume job (fulfilled or rejected), and never flips on a disposed engine; `run-state-corruption.test.ts`'s unprovable case reads the new engine's snapshot without a swallowed `.catch`; `startup-recovered.test.ts` adds a two-job case showing recovery stays false while the second resume is held.
+
 ## 0.14.4 — 2026-12-24
 
 The Stop tick now holds up on CLEO-sized repositories. `ocg status --json` arrives whole through a pipe instead of being cut at 64 KiB. A tick on a repository with 169 linked worktrees takes about 8 s, down from 35 s, which was past CLEO's 30 s Stop deadline. Every worktree's progress still counts, including external worker worktrees. A stuck run still pauses, on a full reading of every worktree whenever one fits in the deadline. `status --json --summary` gives the live goal in a few hundred bytes (T346). A `kind: verifier` criterion is verified on Claude Code and Codex through the Stop tick, read-only by what each CLI's host enforces (T210, T344). A fresh tick on an unchanged worktree spawns no git (T339, T342). A run is bound to its Stop session, and a killed tick no longer strands it in verifying (T212, T249). Owner commands that name a goal act on that goal (T249, T345, T348). A planted note addressing the verifier no longer passes a verdict (T343, T347). A stored decision recorded under the engine's or tick's own identity is refused (T335, T337).
