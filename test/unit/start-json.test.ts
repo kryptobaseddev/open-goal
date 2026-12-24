@@ -209,7 +209,7 @@ describe("ocg status --json <slug>: open-goal.status/v1, read-only (T266)", () =
     expect(p.store.writeRun(run).written).toBe(true)
     const before = snapshot(p.root)
     const live = goalState(p.store, "g")
-    expect(Object.keys(live)).toEqual(KEYS)
+    expect(Object.keys(live)).toEqual([...KEYS, "bound"])
     expect(live).toMatchObject({
       schema: "open-goal.status/v1",
       slug: "g",
@@ -356,7 +356,7 @@ describe("start provenance (T277)", () => {
     if (!admitted.ok) throw new Error("not admitted")
     expect(commitStart(p.ports(), admitted, { sessionID: "ses_worker", source: "command", provenance: { actor: "lead" } }).ok).toBe(true)
     const state = goalState(p.store, "g")
-    expect(Object.keys(state)).toEqual([...KEYS, "provenance"])
+    expect(Object.keys(state)).toEqual([...KEYS, "provenance", "bound"])
     expect(state.provenance).toEqual({ actor: "lead" })
     const q = project()
     const plain = await ask(q.ports())
@@ -364,6 +364,6 @@ describe("start provenance (T277)", () => {
     expect(commitStart(q.ports(), plain, { sessionID: "ses_worker", source: "command" }).ok).toBe(true)
     expect(q.store.readRun("g")!.provenance).toBeUndefined()
     expect(q.store.recent("g", 100).find((e) => e.type === "start")!.provenance).toBeUndefined()
-    expect(Object.keys(goalState(q.store, "g"))).toEqual(KEYS)
+    expect(Object.keys(goalState(q.store, "g"))).toEqual([...KEYS, "bound"])
   })
 })

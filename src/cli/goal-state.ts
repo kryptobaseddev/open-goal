@@ -38,6 +38,43 @@ export type GoalHold =
   | { kind: "wait"; reason: string; until: number }
   | { kind: "pending"; reason: string; since: number }
 
+/**
+ * T345: a run bound to a harness session, as `ocg status` reports it: the bound session, how many Stops were recorded
+ * from it (0 means none has arrived), and a plain note saying so. A run whose session never stops is not silently
+ * goal-less: status names the bound session and says that no Stop from it has arrived.
+ */
+export type BoundRunStatus = {
+  harness: string
+  sessionID: string
+  at: number
+  /** Stops recorded from the bound session (a run bound on a Stop counts that Stop). */
+  stops: number
+  seen: boolean
+  note: string
+}
+
+/** T345: the bound-session view of a run from its ledger; undefined when the run is not bound. */
+export function boundStatusOf(run: Pick<RunState, "bound" | "turn" | "runId">, ledger: readonly LedgerEvent[]): BoundRunStatus | undefined {
+  const bound = run.bound
+  if (!bound) return undefined
+  const started = ledger.findLastIndex((e) => e.type === "start" && e.runId === run.runId)
+  const sinceStart = started === -1 ? ledger : ledger.slice(started + 1)
+  // T345 review: count only Stops tagged with the bound session, and only since the latest rebinding: an untagged turn
+  // from before T345 or a turn of the previous session never counts as a Stop of the new binding.
+  const rebound = sinceStart.findLastIndex((e) => e.type === "rebound" && e.runId === run.runId)
+  const since = rebound >= 0 ? sinceStart.slice(rebound + 1) : sinceStart
+  const stops = since.filter((e) => e.type === "turn" && e.kind === "tick" && e.boundSessionID === bound.sessionID).length
+  const seen = stops > 0
+  return {
+    harness: bound.harness,
+    sessionID: bound.sessionID,
+    at: bound.at,
+    stops,
+    seen,
+    note: seen ? `bound to harness session ${bound.sessionID}; ${stops} Stop${stops === 1 ? "" : "s"} arrived` : `bound to harness session ${bound.sessionID}; no Stop from it has arrived`,
+  }
+}
+
 export type GoalStateJson = {
   schema: typeof GOAL_STATE_SCHEMA
   slug: string
@@ -55,6 +92,8 @@ export type GoalStateJson = {
   updatedAt: number | null
   /** T277: additive and optional, the one key that may be absent: the start's provenance, only when the run recorded one. */
   provenance?: StartProvenance
+  /** T345: additive and optional: the bound harness session and whether a Stop from it has arrived. */
+  bound?: BoundRunStatus
 }
 
 /** The goal's ledger, from wherever its folder is (active or archived); tolerant of a torn line, and (T275) of one that is not an object. */
@@ -120,5 +159,6 @@ export function goalState(store: Store, slug: string): GoalStateJson {
     holds: holdsOf(run, finished),
     updatedAt: run.updatedAt,
     ...(run.provenance ? { provenance: run.provenance } : {}),
+    ...(run.bound ? { bound: boundStatusOf(run, ledger) } : {}),
   }
 }

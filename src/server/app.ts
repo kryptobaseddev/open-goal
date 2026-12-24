@@ -514,7 +514,7 @@ export class GoalApp {
     // immediate for the same reason pause is: it is the owner's control over
     // what the next verification measures, and holding it behind a busy turn
     // would make the very claim that follows measure the old baseline.
-    if (["", "status", "list", "help", "pause", "abort", "approve", "reject", "rebase", "bless"].includes(sub)) return false
+    if (["", "status", "list", "help", "pause", "abort", "approve", "reject", "rebase", "bless", "rebind"].includes(sub)) return false
     // A direct OWNER command can resume this session's stopped run while
     // an unrelated inspection turn is still busy. ownerAct still validates
     // the exact state/lock/reviews and never admits a competing kickoff.
@@ -2201,7 +2201,7 @@ export class GoalApp {
     ].map((p) => p.slug))
   }
 
-  async ownerAct(sessionID: string, action: "pause" | "resume" | "abort" | "verify" | "approve" | "reject" | "amend" | "archive" | "attach" | "start" | "start-next" | "decompose" | "revert" | "rebase" | "bless" | "migrate", arg?: string, via: "form" | "dialog" = "dialog", decisionId?: string, source: "command" | "rpc" | "form" = "rpc"): Promise<{ ok: boolean; message: string }> {
+  async ownerAct(sessionID: string, action: "pause" | "resume" | "abort" | "verify" | "approve" | "reject" | "amend" | "archive" | "attach" | "start" | "start-next" | "decompose" | "revert" | "rebase" | "bless" | "rebind" | "migrate", arg?: string, via: "form" | "dialog" = "dialog", decisionId?: string, source: "command" | "rpc" | "form" = "rpc"): Promise<{ ok: boolean; message: string }> {
     return this.serial(async () => {
       const pending = this.pendingDecisions.get(sessionID)
       const request = this.decisions.get(decisionId ?? pending?.id ?? "")
@@ -2681,7 +2681,27 @@ export class GoalApp {
         this.emitUpdate(target)
         return { ok: true, message: `Goal "${target.slug}" attached to this session (${target.status}).` }
       }
-       let state = selected ? runOf(this.reads, selected.slug, selected.runId) : this.stateFor(sessionID)
+       let state = selected ? runOf(this.reads, selected.slug, selected.runId) : undefined
+      // T345 review: `/goal rebind <slug> <session>` resolves the named slug first, even in a session that has its own
+      // live goal; a session's own run never stands in for the named one.
+      if (!selected && action === "rebind" && arg) {
+        const diskLive = this.store.slugs().flatMap((slug) => {
+          try {
+            const r = this.store.readRun(slug)
+            return r && !isTerminal(r.status) ? [r] : []
+          } catch {
+            return []
+          }
+        })
+        const live = [...new Map([...this.runs.values(), ...diskLive].map((r) => [`${r.slug}:${r.runId}`, r] as const)).values()].filter((r) => !isTerminal(r.status))
+        const target = resolveOwnerTarget({ action, arg, live, owned: new Set(), known: new Set([...this.store.slugs(), ...this.store.archivedSlugs()]) })
+        if ("state" in target) {
+          state = target.state
+          arg = target.arg
+        } else if (target.refusal === "not-live") return { ok: false, message: `No live goal "${target.slug}". Live goal(s): ${live.map((r) => r.slug).join(", ") || "none"}.` }
+        else return { ok: false, message: ownerTargetRefusal(action, target.owned, target.waiting, live.length) }
+      }
+      if (!state && !selected) state = this.stateFor(sessionID)
        if (selected && !state) return { ok: false, message: "The selected goal has no live run to manage." }
       // Mirror a disk-resolved generation only after the action's own guards; it carries engine lineage only, so a forged parent is never written back.
       if (state && !adopt(this.runs, state) && this.runs.get(state.sessionID)?.runId !== state.runId)
@@ -2979,6 +2999,7 @@ export class GoalApp {
       case "revert":
       case "rebase":
       case "bless":
+      case "rebind":
       case "decompose": {
         const result = await this.ownerAct(sessionID, sub as any, arg, "dialog", undefined, "command")
         return say(result.message, result.ok ? "success" : "error")

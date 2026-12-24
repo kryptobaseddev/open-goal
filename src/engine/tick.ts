@@ -228,7 +228,7 @@ export function liveRun(
   store: Pick<TickStore, "slugs" | "readRun">,
   log: string[],
   session: string | undefined,
-): { live?: RunState; unreadable: boolean; foreign?: string[]; ambiguous?: string[]; elsewhere?: string[] } {
+): { live?: RunState; unreadable: boolean; foreign?: string[]; ambiguous?: string[]; elsewhere?: string[]; elsewhereRuns?: RunState[] } {
   let slugs: string[]
   try {
     slugs = store.slugs()
@@ -266,7 +266,7 @@ export function liveRun(
   if (recorded.length) return { live: newestRun(recorded), unreadable, foreign }
   if (unbound.length === 1) return { live: unbound[0], unreadable, foreign }
   if (unbound.length > 1) return { unreadable, foreign, ambiguous: unbound.map((state) => state.slug).sort() }
-  return { unreadable, foreign, elsewhere: candidates.map((state) => `${state.slug} (${state.bound?.sessionID ?? state.sessionID ?? "unnamed"})`).sort() }
+  return { unreadable, foreign, elsewhere: candidates.map((state) => `${state.slug} (${state.bound?.sessionID ?? state.sessionID ?? "unnamed"})`).sort(), elsewhereRuns: candidates }
 }
 
 export async function tick(deps: TickDeps): Promise<TickResult> {
@@ -315,7 +315,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   }
   // T212: the session this Stop came from (the Stop payload's own id; never the model's word) selects the run.
   const session = payloadSession(deps.payload)
-  const { live, unreadable, foreign, ambiguous, elsewhere } = liveRun(deps.store, log, session)
+  const { live, unreadable, foreign, ambiguous, elsewhere, elsewhereRuns } = liveRun(deps.store, log, session)
   for (const slug of foreign ?? []) log.push(`goal ${slug} is driven by OpenCode, which keeps its own record of the owner's approvals; not ticked`)
   if (!live && unreadable) {
     log.push("a run record could not be read; cannot rule out a live goal - holding")
@@ -326,8 +326,27 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     return { stdout: HOLD, log, harness }
   }
   if (!live) {
-    if (elsewhere?.length) log.push(`no live goal in this session; live goal(s) bound to another session: ${elsewhere.join(", ")}`)
-    else log.push("no live goal here; nothing to tick")
+    if (elsewhere?.length) {
+      log.push(`no live goal in this session; live goal(s) bound to another session: ${elsewhere.join(", ")}`)
+      // T345: a run bound to a session that never stops must not be silently goal-less. The first Stop from another
+      // session writes one ledger line per binding on the run naming its bound session and that no Stop from it has
+      // arrived since the binding; only Stops tagged with the bound session count (an untagged pre-T345 turn does not),
+      // and a run rebound after earlier turns is unseen again until its new session stops.
+      for (const run of elsewhereRuns ?? []) {
+        if (!run.bound) continue
+        const events = deps.recentEvents?.(run.slug, 1000) ?? []
+        const started = events.findLastIndex((e) => e.type === "start" && e.runId === run.runId)
+        const sinceStart = started === -1 ? events : events.slice(started + 1)
+        const rebound = sinceStart.findLastIndex((e) => e.type === "rebound" && e.runId === run.runId)
+        const since = rebound >= 0 ? sinceStart.slice(rebound + 1) : sinceStart
+        if (since.some((e) => e.type === "turn" && e.kind === "tick" && e.boundSessionID === run.bound!.sessionID)) continue
+        const already = events.some((e) => e.type === "bound-unseen" && e.runId === run.runId && e.boundSessionID === run.bound!.sessionID && e.boundAt === run.bound!.at)
+        if (already) continue
+        const text = `goal ${run.slug} is bound to harness session ${run.bound.sessionID}, and no Stop from it has arrived; the Stop from ${session ?? "another session"} does not drive it`
+        log.push(text)
+        deps.store.ledger(run.slug, { type: "bound-unseen", runId: run.runId, boundSessionID: run.bound.sessionID, boundHarness: run.bound.harness, boundAt: run.bound.at, fromSessionID: session, turn: run.turn, text, source: "tick" })
+      }
+    } else log.push("no live goal here; nothing to tick")
     return { stdout: "", log, harness }
   }
   log.push(`harness ${identity.name}: ${identity.capabilities ? identity.capabilities.join(", ") : "capabilities not declared by the dispatcher"}`)
@@ -423,6 +442,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     type: "turn",
     turn: live.turn,
     kind: "tick",
+    ...(live.bound ? { boundSessionID: live.bound.sessionID } : {}),
     tools: live.turnFacts.tools,
     activity: live.turnFacts.tools > 0,
     changed: record.changed,

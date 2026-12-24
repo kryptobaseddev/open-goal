@@ -310,6 +310,8 @@ export function commitStart(ports: StartPorts, admitted: StartAdmitted, request:
     commit: state.base.commit,
     ...(state.parentSessionID ? { parentSessionID: state.parentSessionID } : {}),
     ...(state.harness ? { harness: state.harness } : {}),
+    // T345: when the run was sealed to its harness session at start, the start line names that bound session too.
+    ...(state.bound ? { boundSessionID: state.bound.sessionID, boundHarness: state.bound.harness } : {}),
     ...(request.actor?.sessionID ? { actorSessionID: request.actor.sessionID } : {}),
     ...(request.actor?.agent ? { agent: request.actor.agent } : {}),
     ...(state.provenance ? { provenance: state.provenance } : {}),

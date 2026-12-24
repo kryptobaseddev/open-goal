@@ -7,7 +7,7 @@ import { ownerCan, type RunState } from "./state"
 
 /** Every owner action that reaches the resolver. `attach`, `start`,
  *  `start-next`, `decompose` and `migrate` resolve their target earlier. */
-export type OwnerTargetAction = "pause" | "resume" | "abort" | "verify" | "approve" | "reject" | "amend" | "archive" | "revert" | "rebase" | "bless"
+export type OwnerTargetAction = "pause" | "resume" | "abort" | "verify" | "approve" | "reject" | "amend" | "archive" | "revert" | "rebase" | "bless" | "rebind"
 
 /** A stopped run only the owner can move: the statuses `resume` accepts. */
 export const needsOwner = (state: RunState) => !ownerCan(state, "resume")

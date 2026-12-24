@@ -183,6 +183,24 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
       await host.transcript(state.sessionID, `◎ owner blessed the protected path ${path} at ${commit.slice(0, 12)}. It is accepted while it holds exactly those bytes; never edit it yourself. Any later change is still caught.`)
       return { ok: true, message: `Blessed ${path} at ${commit.slice(0, 12)} for ${state.slug}. It is exempt while it matches that commit; any later edit is caught again. The contract and its protect list are unchanged.` }
     }
+    case "rebind": {
+      // T345: move a live run's bound harness session (a session that never stops) to the one that will drive it. Only
+      // the binding changes; the ledger, claim, contract and progress stay.
+      const to = (arg ?? "").trim().split(/\s+/)[0] || ""
+      if (!to) return { ok: false, message: "Usage: /goal rebind <slug> <harness session id> — move a live run's bound harness session." }
+      const from = state.bound?.sessionID ?? null
+      const harness = state.bound?.harness ?? state.harness?.name ?? "unknown"
+      const previousBound = state.bound
+      state.bound = { harness, sessionID: to, at: Date.now() }
+      const written = host.persist(state, { announce: [{ type: "rebound", runId: state.runId, fromSessionID: from, toSessionID: to, harness, by: "owner", actorSessionID: sessionID, source: "owner-command", turn: state.turn }] })
+      if (!written.written) {
+        state.bound = previousBound
+        const disk = written.disk ? `generation ${written.disk.revision} is on disk` : `the write was refused (${written.reason ?? "stale"})`
+        return { ok: false, message: `Could not rebind "${state.slug}": the run record changed while rebinding (${disk}; this owner holds generation ${written.mine?.revision ?? state.revision ?? 0}). Nothing was changed; read status and try again.` }
+      }
+      await host.transcript(sessionID, `◎ owner rebound the goal "${state.title}" to harness session ${to}${from ? ` (was ${from})` : ""}; its Stops now drive the run.`)
+      return { ok: true, message: `Goal "${state.slug}" rebound to harness session ${to}${from ? ` (was ${from})` : ""} — its Stops now drive the run.` }
+    }
     case "archive": {
       // Demote, never delete: the folder moves to goals-archive/ intact and the registry still answers yes.
       clearTimeout(host.timers.get(state.sessionID))
