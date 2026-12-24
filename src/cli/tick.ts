@@ -11,7 +11,7 @@ import { resolve } from "node:path"
 import type { CleoReader } from "../engine/cleo-rollup"
 import { resetContractProvider } from "../contract/provider"
 import { Store } from "../engine/store"
-import { tick as engineTick, tickDeadlineAt } from "../engine/tick"
+import { tick as engineTick, TICK_LIMITS, tickDeadlineAt } from "../engine/tick"
 import { readTranscriptFrom } from "../engine/tick-record"
 import { measuredFingerprint, type ProbeSlot } from "../util/git"
 import { why } from "../util/why"
@@ -67,8 +67,9 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
     const root = projectRoot
     const store = new Store(root, undefined, { log, contract: { projectRoot: root, onWarning: (message) => log(`ocg tick: goal.yaml warning: ${message}`) } })
     const deadlineAt = tickDeadlineAt(env, origin)
-    // T346: linked worktree reads stop starting a quarter of the way to the deadline, leaving the rest to the checks (the workspace is always read).
-    const fingerprintBy = Date.now() + Math.max(0, deadlineAt - Date.now()) / 4
+    // T346: linked worktree reads stop starting a quarter of the way to the deadline, leaving the rest to the checks (the workspace is always
+    // read); three quarters on a turn that could pause the run as stalled, so that pause rests on a full reading wherever one fits.
+    const readsBy = (share: number) => Date.now() + Math.max(0, deadlineAt - Date.now()) * share
     const result = await engineTick({
       root,
       store,
@@ -79,22 +80,24 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
         const slot: ProbeSlot = { ...store.readProbe(run.slug, run.runId), fingerprint: run.fingerprint, turn: run.turn }
         const before = { probe: slot.probe, unsupported: slot.unsupported }
         const kept = store.readTreeCache(run.slug, run.runId)
-        let partial = false
-        let moved = false
+        let reading: { cached: string[]; unread: string[]; moved: string[] } = { cached: [], unread: [], moved: [] }
+        const lastBeforeStall = (run.counters.noProgress ?? 0) >= TICK_LIMITS.stallTurns - 1 && !run.claim
         const fp = await measuredFingerprint(root, env, {
           probe: slot,
-          deadlineAt: fingerprintBy,
+          deadlineAt: readsBy(lastBeforeStall ? 3 / 4 : 1 / 4),
           first: workspaceOf(store, run.slug, root),
           cache: kept.trees,
-          onReading: (reading) => {
-            partial = reading.cached.length + reading.unread.length > 0
-            moved = reading.moved.length > 0
-            if (partial)
-              log(`ocg tick: ${reading.cached.length + reading.unread.length} linked worktree(s) not read before the fingerprint budget ran out (${reading.cached.length} answered from their last read, ${reading.unread.length} never read); the next tick reads them first${moved ? `; ${reading.moved.length} read changed since their last read (progress)` : ""}`)
+          onReading: (read) => {
+            reading = read
           },
         })
         store.keepProbe(run.slug, before, slot, run.runId)
-        // T346: a tree read this turn that moved is progress. A partial reading with no move is a stall turn only when every tree was read
+        const partial = reading.cached.length + reading.unread.length > 0
+        // A known fingerprint decides by itself; a move counts only when a never-read worktree leaves it unknown.
+        const moved = fp === undefined && reading.moved.length > 0
+        if (partial)
+          log(`ocg tick: ${reading.cached.length + reading.unread.length} linked worktree(s) not read before the fingerprint budget ran out (${reading.cached.length} answered from their last read, ${reading.unread.length} never read); the next tick reads them first${moved ? `; ${reading.moved.length} read changed since their last read (progress)` : ""}`)
+        // T346: a moved fingerprint, or a tree read this turn that moved while the fingerprint is unknown, is progress. A partial reading with no move is a stall turn only when every tree was read
         // since the last progress or stall turn (a fresh rotation each), so no stall rests on an old read; when every tree fits in one
         // tick that is every turn, as on main.
         const changed = moved || (fp !== undefined && fp !== run.fingerprint)

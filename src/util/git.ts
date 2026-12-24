@@ -890,7 +890,7 @@ const fingerprintOf = (head: string, tree: string, worktrees: string) => createH
 /** The fingerprint the slot's probe gives now: the stored one when the probe reads the same, a derived one when only derivable tracked
  *  files moved; undefined (run git) otherwise. Every path but cwd's own tracked files is read first, so one that moved leaves the call to
  *  git before the rest is read; what it read stays in `cache`. Updates the probe it answered from. */
-function probedFingerprint(slot: ProbeSlot, key: string, started: number, cache: ReadCache): string | undefined {
+function probedFingerprint(slot: ProbeSlot, key: string, started: number, cache: ReadCache, hit?: (saved: SavedProbe, tree: string) => void): string | undefined {
   try {
     const saved = slot.probe
     if (!saved || saved.key !== key || saved.fp !== slot.fingerprint || !(Date.now() - saved.at < PROBE_MAX_AGE_MS) || !(saved.hits < PROBE_MAX_HITS)) return undefined
@@ -954,11 +954,33 @@ function probedFingerprint(slot: ProbeSlot, key: string, started: number, cache:
     saved.lines = lines
     base.changed = changed
     saved.hits++
+    hit?.(saved, tree)
     return saved.fp
   } catch {
     return undefined
   }
 }
+
+/** T346: a probe hit stats every tree, so it is a full reading: the kept reads take what it answered, the measured work tree's as a
+ *  measurement would (`selfHash`) and each linked worktree's from the listing the probe was taken with, all read now. */
+function keepProbeHit(trees: TreeCache, saved: SavedProbe, tree: string) {
+  const base = saved.base
+  if (!base) return
+  const at = Date.now()
+  const listed = new Set<string>([saved.top])
+  trees[saved.top] = { hash: selfHash(base.head, tree), at }
+  for (const block of base.worktrees.split("\n\n")) {
+    const lines = block.split("\n")
+    const path = lines.find((line) => line.trim().startsWith("worktree "))?.trim().slice("worktree ".length)
+    if (!path || path === saved.top || lines.length < 2) continue
+    listed.add(path)
+    trees[path] = { hash: lines.at(-1)!, at }
+  }
+  for (const path of Object.keys(trees)) if (!listed.has(path)) delete trees[path]
+}
+
+/** T346: the kept read of the measured work tree: its HEAD and tree hash. */
+const selfHash = (head: string, tree: string) => createHash("sha256").update(head).update("\0").update(tree).digest("hex").slice(0, 20)
 
 /** A stored probe path as an absolute path. */
 const probePath = (saved: SavedProbe, path: string) => (isAbsolute(path) ? path : join(saved.top, path))
@@ -974,7 +996,7 @@ export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { 
   // T342: a repository the probe cannot stand in for is measured with git alone: no probe, no listings, no walk.
   let track = key !== undefined && !slot?.unsupported
   if (slot?.probe && track) {
-    const probed = key === undefined ? undefined : probedFingerprint(slot, key, started, cache)
+    const probed = key === undefined ? undefined : probedFingerprint(slot, key, started, cache, options.cache && ((saved, tree) => keepProbeHit(options.cache!, saved, tree)))
     if (probed !== undefined) return probed
     // T342: a probe that missed is not rebuilt by this call, which measures as git alone (no listing, no probe): it is kept as `stale`,
     // and a later call rebuilds the probe with its hints, so a miss costs no more than the git calls. That is the next call, unless the
@@ -1034,7 +1056,7 @@ export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { 
   const partial = worktreesOut.cached.length + worktreesOut.unread.length > 0
   if (options.cache) {
     // The work tree measured itself is read every call: kept too, so its own move is seen while a linked worktree is still unread.
-    const own = createHash("sha256").update(headOut).update("\0").update(treeOut.hash).digest("hex").slice(0, 20)
+    const own = selfHash(headOut, treeOut.hash)
     const known = options.cache[worktreesOut.self]
     const moved = known && known.hash !== own ? [...worktreesOut.moved, worktreesOut.self] : worktreesOut.moved
     options.cache[worktreesOut.self] = { hash: own, at: Date.now() }

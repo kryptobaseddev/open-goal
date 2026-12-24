@@ -249,3 +249,78 @@ test("a worktree never read leaves the fingerprint unknown; the cache answers on
   expect(await measuredFingerprint(project, env, { deadlineAt: 0, cache, onReading: (p) => void partial.push(p) })).toBe(full!)
   expect(partial[1]).toEqual({ cached: [expect.any(String)], unread: [], moved: [] })
 })
+
+/** Stops on a plain repository with its stat probe, 2.2 s apart (the probe's mtime granularity), each after its act: the noProgress after each. */
+async function stops(project: string, store: Store, acts: Array<() => void>) {
+  const out: number[] = []
+  for (const act of acts) {
+    act()
+    await Bun.sleep(2200)
+    out.push((await tick(project, store)).noProgress)
+  }
+  return out
+}
+
+/** A plain repository with a live goal that starts with the fingerprint it has now, as `ocg start` records it. */
+async function started(setup?: (project: string) => void) {
+  const project = repository()
+  setup?.(project)
+  const store = goal(project)
+  const run = store.readRun("demo")!
+  run.fingerprint = await measuredFingerprint(project, env)
+  store.writeRun(run)
+  return { project, store }
+}
+
+const nothing = () => {}
+
+test("an edit counted from the stat probe is not progress again when only git status runs next", async () => {
+  const { project, store } = await started()
+  const edit = () => writeFileSync(join(project, "a.txt"), "b\n")
+  const status = () => git(project, "status", "--short")
+  // As on main: the edit is progress once; git status (which rewrites the index) and quiet Stops are stall turns.
+  expect(await stops(project, store, [nothing, edit, status, nothing])).toEqual([1, 0, 1, 2])
+}, 60000)
+
+test("an edit counted from the stat probe is not progress again when an empty directory is created next", async () => {
+  const { project, store } = await started()
+  const edit = () => writeFileSync(join(project, "a.txt"), "b\n")
+  const empty = () => mkdirSync(join(project, "empty"))
+  expect(await stops(project, store, [nothing, edit, empty, nothing])).toEqual([1, 0, 1, 2])
+}, 60000)
+
+test("with core.autocrlf, rewriting a file to the same normalized content is never progress", async () => {
+  const { project, store } = await started((root) => {
+    git(root, "config", "core.autocrlf", "true")
+    writeFileSync(join(root, "a.txt"), "a\r\n")
+  })
+  const touch = () => writeFileSync(join(project, "a.txt"), "a\r\n")
+  expect(await stops(project, store, [nothing, touch])).toEqual([1, 2])
+}, 60000)
+
+test("the Stop that could pause a run as stalled reads to three quarters of its deadline, so the pause rests on a full reading", async () => {
+  const project = repository()
+  const trees = Array.from({ length: 32 }, (_, i) => join(scratch, "Worktrees.noindex", `r${n}`, `T${i}`))
+  for (const [i, tree] of trees.entries()) git(project, "worktree", "add", "-q", "-b", `t${i}`, tree)
+  const bin = join(scratch, `slow${n}`)
+  mkdirSync(bin)
+  writeFileSync(join(bin, "git"), `#!/bin/sh\nsleep 0.3\nexec '${Bun.which("git")}' "$@"\n`, { mode: 0o755 })
+  const slow = { PATH: `${bin}:${process.env.PATH}` }
+  const stop = async (noProgress: number) => {
+    const store = goal(project)
+    const run = store.readRun("demo")!
+    run.fingerprint = await measuredFingerprint(project, env)
+    run.counters.noProgress = noProgress
+    store.writeRun(run)
+    rmSync(join(store.dir("demo"), "probe.trees.json"), { force: true })
+    return tickOnce(project, store, false, { ...slow, CLEO_GOAL_TICK_DEADLINE_MS: String(Date.now() + 4800) })
+  }
+  // A quarter of 4.8 s leaves worktrees never read (32 at 8 in parallel, each read taking 0.6 s or more): neither progress nor a stall.
+  const early = await stop(0)
+  expect(early.logs.join("\n")).toContain("not read before the fingerprint budget ran out")
+  expect(early.noProgress).toBe(0)
+  // One turn short of the stall pause, three quarters read every worktree: the pause rests on a full reading, as on main.
+  const last = await stop(2)
+  expect(last.logs.join("\n")).not.toContain("not read before the fingerprint budget ran out")
+  expect(`${last.status}:${last.noProgress}`).toBe("paused:3")
+}, 120000)
