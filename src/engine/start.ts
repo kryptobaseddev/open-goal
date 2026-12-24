@@ -59,6 +59,8 @@ export type StartRequest = {
   slug: string
   /** The session that will do the work: the harness's own id for it. */
   sessionID: string
+  /** T263: the launching lead's session, when CLEO_SESSION_ID or --parent names one, so the lead keeps parent standing. */
+  parentSessionID?: string
   source: StartSurface
   adapter: Pick<HarnessAdapter, "capabilities" | "identity">
   actor?: StartActor
@@ -233,6 +235,8 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
   // The seam names the producer: the adapter knows its own identity, so the
   // run and the adapter can never disagree.
   const state = initialRun(contract, { sessionID, runId: runId(), lock, commit: headCommit(exec), harness: request.adapter.identity() })
+  // T263 round 2: one self-parent guard shared by the bin and the in-process start: a session is never its own parent.
+  if (request.parentSessionID && request.parentSessionID !== sessionID) state.parentSessionID = request.parentSessionID
   state.fingerprint = startFingerprint
   // Supersede the predecessor (terminal, archived, ledgered) after re-reading and re-checking it with no await before the write; if it changed meanwhile, refuse and leave it.
   if (supersession) {

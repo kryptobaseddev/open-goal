@@ -43,9 +43,13 @@ function project(slug: string, goal: string) {
 async function bin(root: string, args: string[], extraEnv: Record<string, string | undefined> = {}) {
   const base = { ...(process.env as Record<string, string>) }
   delete base.CLEO_HOOK_PROVIDER
-  // T281: the start falls back to these for provenance, so a test sets them itself.
+  // T281/T263: the start falls back to these for provenance and the launching lead, so a test sets them itself.
   delete base.CLEO_SESSION_ID
   delete base.CLEO_AGENT_ID
+  delete base.OPENCODE_SESSION_ID
+  delete base.CLAUDE_CODE_SESSION_ID
+  delete base.CLAUDE_SESSION_ID
+  delete base.CODEX_THREAD_ID
   const env = Object.fromEntries(Object.entries({ ...base, ...extraEnv }).filter(([, v]) => v !== undefined)) as Record<string, string>
   const proc = Bun.spawn(["node", DIST, ...args], { cwd: root, stdin: "ignore", stdout: "pipe", stderr: "pipe", env })
   const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
@@ -139,6 +143,100 @@ describe.skipIf(!Bun.which("node"))("node dist/cli.js start --json (T266)", () =
     const start = readFileSync(join(p.root, ".opencode", "goals", "eqform", "ledger.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((e) => e.type === "start")
     expect(start).toMatchObject({ sessionID: "ses_worker", provenance: prov, actorSessionID: "ses_env", agent: "lead-agent" })
     expect(one((await bin(p.root, ["status", "--json", "eqform"])).stdout)).toMatchObject({ state: "live", provenance: prov })
+  }, 30000)
+
+  test("T263: ocg start records the launching lead as parentSessionID from --parent or CLEO_SESSION_ID, in run.json, the start line and the lineage store", async () => {
+    const p = project("parented", GOAL("parented"))
+    const lineageFile = join(p.root, "lineage.json")
+    const started = await bin(p.root, ["start", "parented", "--session", "ses_worker", "--parent", "ses_lead", "--json"], { CLEO_HOOK_PROVIDER: "claude-code", OCGOAL_LINEAGE: lineageFile })
+    expect(started.code).toBe(0)
+    const body = one(started.stdout)
+    expect(JSON.parse(readFileSync(p.runFile, "utf8")).parentSessionID).toBe("ses_lead")
+    const start = readFileSync(join(p.root, ".opencode", "goals", "parented", "ledger.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((e) => e.type === "start")
+    expect(start).toMatchObject({ runId: body.runId, sessionID: "ses_worker", parentSessionID: "ses_lead" })
+    const lineage = JSON.parse(readFileSync(lineageFile, "utf8"))
+    const lineageProject = Object.values(lineage.projects)[0] as { runs: Record<string, Record<string, { parentSessionID?: string; sessionID?: string }>> }
+    expect(lineageProject.runs.parented[body.runId]).toMatchObject({ parentSessionID: "ses_lead", sessionID: "ses_worker" })
+
+    const q = project("parentenv", GOAL("parentenv"))
+    const fromEnv = await bin(q.root, ["start", "parentenv", "--session", "ses_worker", "--json"], { CLEO_HOOK_PROVIDER: "claude-code", CLEO_SESSION_ID: "ses_lead_env", OCGOAL_LINEAGE: join(q.root, "lineage.json") })
+    expect(fromEnv.code).toBe(0)
+    expect(JSON.parse(readFileSync(q.runFile, "utf8")).parentSessionID).toBe("ses_lead_env")
+    const envStart = readFileSync(join(q.root, ".opencode", "goals", "parentenv", "ledger.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((e) => e.type === "start")
+    expect(envStart.parentSessionID).toBe("ses_lead_env")
+
+    const bad = await bin(p.root, ["start", "parented", "--session", "ses_other", "--parent", "a\nb", "--json"], { CLEO_HOOK_PROVIDER: "claude-code" })
+    expect(bad.code).toBe(2)
+    expect(one(bad.stdout)).toMatchObject({ ok: false, code: "E_USAGE", reason: expect.stringContaining("--parent must be a single line") })
+  }, 30000)
+
+  test("T263 round 2: a session is never its own parent, and a lead's CLEO session id resolves to its host session id in the lineage store", async () => {
+    // --parent equal to --session: nothing recorded as parent
+    const p = project("selfparent", GOAL("selfparent"))
+    const self = await bin(p.root, ["start", "selfparent", "--session", "ses_same", "--parent", "ses_same", "--json"], { CLEO_HOOK_PROVIDER: "claude-code", OCGOAL_LINEAGE: join(p.root, "lineage.json") })
+    expect(self.code).toBe(0)
+    expect(JSON.parse(readFileSync(p.runFile, "utf8")).parentSessionID).toBeUndefined()
+    const selfStart = readFileSync(join(p.root, ".opencode", "goals", "selfparent", "ledger.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((e) => e.type === "start")
+    expect(selfStart.parentSessionID).toBeUndefined()
+
+    // CLEO_SESSION_ID equal to --session: the fallback is ignored
+    const q = project("selfenv", GOAL("selfenv"))
+    const envSelf = await bin(q.root, ["start", "selfenv", "--session", "ses_same", "--json"], { CLEO_HOOK_PROVIDER: "claude-code", CLEO_SESSION_ID: "ses_same", OCGOAL_LINEAGE: join(q.root, "lineage.json") })
+    expect(envSelf.code).toBe(0)
+    expect(JSON.parse(readFileSync(q.runFile, "utf8")).parentSessionID).toBeUndefined()
+
+    // a lead named only by its CLEO session id resolves to its host session id (the session the engine matches for standing)
+    const r = project("resolved", GOAL("resolved"))
+    const lineageFile = join(r.root, "lineage.json")
+    const resolved = await bin(r.root, ["start", "resolved", "--session", "ses_worker", "--parent", "ses_cleo_lead", "--json"], { CLEO_HOOK_PROVIDER: "claude-code", CLEO_SESSION_ID: "ses_cleo_lead", OPENCODE_SESSION_ID: "ses_host_lead", OCGOAL_LINEAGE: lineageFile })
+    expect(resolved.code).toBe(0)
+    const body = one(resolved.stdout)
+    expect(JSON.parse(readFileSync(r.runFile, "utf8")).parentSessionID).toBe("ses_host_lead")
+    const startLine = readFileSync(join(r.root, ".opencode", "goals", "resolved", "ledger.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((e) => e.type === "start")
+    expect(startLine).toMatchObject({ runId: body.runId, sessionID: "ses_worker", parentSessionID: "ses_host_lead" })
+    const lineageProject = Object.values(JSON.parse(readFileSync(lineageFile, "utf8")).projects)[0] as { runs: Record<string, Record<string, { parentSessionID?: string }>> }
+    expect(lineageProject.runs.resolved[body.runId]).toMatchObject({ parentSessionID: "ses_host_lead", sessionID: "ses_worker" })
+    expect(startLine.actorSessionID).toBe("ses_cleo_lead")
+
+    // the CLEO_SESSION_ID fallback alone resolves the same way
+    const s = project("envresolved", GOAL("envresolved"))
+    const envResolved = await bin(s.root, ["start", "envresolved", "--session", "ses_worker", "--json"], { CLEO_HOOK_PROVIDER: "claude-code", CLEO_SESSION_ID: "ses_cleo_lead", OPENCODE_SESSION_ID: "ses_host_lead", OCGOAL_LINEAGE: join(s.root, "lineage.json") })
+    expect(envResolved.code).toBe(0)
+    expect(JSON.parse(readFileSync(s.runFile, "utf8")).parentSessionID).toBe("ses_host_lead")
+  }, 30000)
+
+  test("T263 round 3: nested Codex-from-Claude and inherited OpenCode host vars never pick the wrong parent; a host var naming the started session drops it; unambiguous host resolves", async () => {
+    // Codex launched from a Claude shell, as lead: two distinct host ids -> keep CLEO id
+    const lead = project("nestedlead", GOAL("nestedlead"))
+    const nestedLeadEnv = { CLEO_HOOK_PROVIDER: "codex", CLEO_SESSION_ID: "ses_cleo_lead", CLAUDE_CODE_SESSION_ID: "ses_claude_ancestor", CODEX_THREAD_ID: "ses_codex_lead", OCGOAL_LINEAGE: join(lead.root, "lineage.json") }
+    const nestedLead = await bin(lead.root, ["start", "nestedlead", "--session", "ses_worker", "--parent", "ses_cleo_lead", "--json"], nestedLeadEnv)
+    expect(nestedLead.code).toBe(0)
+    expect(JSON.parse(readFileSync(lead.runFile, "utf8")).parentSessionID).toBe("ses_cleo_lead")
+    const nestedLine = readFileSync(join(lead.root, ".opencode", "goals", "nestedlead", "ledger.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((e) => e.type === "start")
+    expect(nestedLine.parentSessionID).toBe("ses_cleo_lead")
+
+    // Codex from a Claude shell as a self-start: CODEX_THREAD_ID names the started session -> no parent at all
+    const self = project("nestedself", GOAL("nestedself"))
+    const nestedSelf = await bin(self.root, ["start", "nestedself", "--session", "ses_codex_lead", "--json"], { ...nestedLeadEnv, CLEO_SESSION_ID: "ses_cleo_self", OCGOAL_LINEAGE: join(self.root, "lineage.json") })
+    expect(nestedSelf.code).toBe(0)
+    expect(JSON.parse(readFileSync(self.runFile, "utf8")).parentSessionID).toBeUndefined()
+    // ...even with an explicit --parent
+    const selfExplicit = project("nestedself2", GOAL("nestedself2"))
+    const nestedSelfExplicit = await bin(selfExplicit.root, ["start", "nestedself2", "--session", "ses_codex_lead", "--parent", "ses_claude_ancestor", "--json"], { ...nestedLeadEnv, OCGOAL_LINEAGE: join(selfExplicit.root, "lineage.json") })
+    expect(nestedSelfExplicit.code).toBe(0)
+    expect(JSON.parse(readFileSync(selfExplicit.runFile, "utf8")).parentSessionID).toBeUndefined()
+
+    // Claude lead with an inherited OPENCODE_SESSION_ID: two distinct host ids -> keep CLEO id, not the OpenCode session
+    const inherited = project("inherited", GOAL("inherited"))
+    const inheritedStart = await bin(inherited.root, ["start", "inherited", "--session", "ses_worker", "--parent", "ses_cleo_lead", "--json"], { CLEO_HOOK_PROVIDER: "claude-code", CLEO_SESSION_ID: "ses_cleo_lead", CLAUDE_CODE_SESSION_ID: "ses_claude_lead", OPENCODE_SESSION_ID: "ses_opencode_inherited", OCGOAL_LINEAGE: join(inherited.root, "lineage.json") })
+    expect(inheritedStart.code).toBe(0)
+    expect(JSON.parse(readFileSync(inherited.runFile, "utf8")).parentSessionID).toBe("ses_cleo_lead")
+
+    // unambiguous: one host session variable translates the CLEO id
+    const one = project("onehost", GOAL("onehost"))
+    const oneStart = await bin(one.root, ["start", "onehost", "--session", "ses_worker", "--json"], { CLEO_HOOK_PROVIDER: "claude-code", CLEO_SESSION_ID: "ses_cleo_lead", CLAUDE_CODE_SESSION_ID: "ses_claude_lead", OCGOAL_LINEAGE: join(one.root, "lineage.json") })
+    expect(oneStart.code).toBe(0)
+    expect(JSON.parse(readFileSync(one.runFile, "utf8")).parentSessionID).toBe("ses_claude_lead")
   }, 30000)
 
   test("without --json the start answers as it always did", async () => {

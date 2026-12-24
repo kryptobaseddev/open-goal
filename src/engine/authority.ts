@@ -9,9 +9,11 @@
 //     never makes a protected change (bless, or a rebase over a range touching a protected
 //     path). A merge alone proves nothing;
 //   - a session OUTSIDE the lineage (the owner, another lead) may always act.
-// The parent is only what the host observed: the session that invoked a fresh start
-// (handoff.fromSessionID). No tool argument, contract field or environment variable can name
-// one; every session ID here is the session the command or tool event was delivered on.
+// The parent is what the host recorded: the session that invoked a fresh start
+// (handoff.fromSessionID), or the launching lead recorded at start (T263: --parent /
+// CLEO_SESSION_ID, resolved by the bin to the host session id; T263 round 2). No tool
+// argument or contract field can name one; every session ID here is the session the
+// command or tool event was delivered on.
 import type { RunState } from "./state"
 
 /** The acts that judge work: refused to the worker, restricted for lineage. */

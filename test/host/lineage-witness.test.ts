@@ -342,12 +342,23 @@ describe("who launched a goal is what the engine observed, never what a record s
     const { io, worker } = actor()
     const host = await goalHost(worker, { ".opencode/goals/demo/goal.yaml": GOAL })
     try {
-      const { lead, target, review } = await launched(host)
+      const { lead, target, review, runFile } = await launched(host)
+      // a record that claims a parent, a worker and a handoff
+      const claimed = JSON.parse(readFileSync(runFile, "utf8"))
+      claimed.workers = ["ses_old_worker"]
+      writeFileSync(runFile, JSON.stringify(claimed))
       // The store knows the goal, but as another run: what an accidentally restored or rewritten record looks like.
       expect(renameEntry(lineageStoreOf(host), review.runId, "run_ghost")).toBe(true)
       await reloadRecovered(host)
 
-      expect((await ledger(host)).find((e) => e.type === "lineage-adoption-refused")).toMatchObject({ source: "record", sight: "first", runId: review.runId, lock: review.lock, heldRuns: ["run_ghost"], dropped: { parentSessionID: lead } })
+      expect((await ledger(host)).find((e) => e.type === "lineage-adoption-refused")).toMatchObject({
+        source: "record",
+        sight: "first",
+        runId: review.runId,
+        lock: review.lock,
+        heldRuns: ["run_ghost"],
+        dropped: { parentSessionID: lead, workers: ["ses_old_worker"], handoff: { fromSessionID: lead, toSessionID: review.sessionID } },
+      })
       expect((await ledger(host)).some((e) => e.type === "lineage-adopted")).toBe(false)
       await approveAs(host, io, lead, target)
       const outcome = await leadSigns(host, lead)
