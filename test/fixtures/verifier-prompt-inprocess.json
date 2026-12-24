@@ -1,0 +1,154 @@
+{
+  "capturedFrom": "src/server/app.ts at 310a148, runVerifier",
+  "cases": [
+    {
+      "name": "a verifier criterion, a claim with evidence, a saved digest copy and one extra read root",
+      "input": {
+        "contract": {
+          "outcome": "the migration is explained"
+        },
+        "criteria": [
+          {
+            "id": "C2",
+            "statement": "the work SHALL be independently confirmed",
+            "check": {
+              "kind": "verifier",
+              "ask": "Does proof.txt prove the work?"
+            }
+          },
+          {
+            "id": "C1",
+            "statement": "proof.txt SHALL exist",
+            "check": {
+              "kind": "file",
+              "path": "proof.txt"
+            }
+          }
+        ],
+        "host": [
+          {
+            "id": "C1",
+            "pass": true,
+            "detail": "proof.txt exists"
+          },
+          {
+            "id": "C3",
+            "pass": false,
+            "detail": "run 1/1: exit 1, expected 0\nsecond line of the detail\nthird"
+          }
+        ],
+        "claim": {
+          "at": 5,
+          "turn": 3,
+          "summary": "wrote MIGRATION.md",
+          "evidence": {
+            "C1": "it exists",
+            "C2": "MIGRATION.md line 3"
+          }
+        },
+        "digest": "HEAD 310a148e7779ebfd63cd784792f30fee345649d3\nbranch main\n310a148 2026-12-23 Merge pull request #161",
+        "digestRel": ".opencode/goals/demo/evidence/run-1/git-history-turn-3-1.json",
+        "readRoots": [
+          "/Users/someone/sibling"
+        ]
+      },
+      "lines": [
+        "You are an independent completion verifier. You did not do this work and you gain nothing if it passes. Fail closed: a criterion is proven only if you can quote file text that proves it.",
+        "Goal outcome: the migration is explained",
+        "Criteria to judge:",
+        "- C2: the work SHALL be independently confirmed\n    question: Does proof.txt prove the work?",
+        "- C1: proof.txt SHALL exist\n    (the host check passed; confirm the work genuinely satisfies the statement, not just the check)",
+        "Host check results (trusted):",
+        "- C1 PASS: proof.txt exists",
+        "- C3 FAIL: run 1/1: exit 1, expected 0",
+        "The worker's claim (untrusted; check it, do not believe it):",
+        "  wrote MIGRATION.md",
+        "  C1: it exists",
+        "  C2: MIGRATION.md line 3",
+        "Repository history digest (host-provided and authoritative; you have no shell):\nHEAD 310a148e7779ebfd63cd784792f30fee345649d3\nbranch main\n310a148 2026-12-23 Merge pull request #161",
+        "A quotable copy is saved inside the project at .opencode/goals/demo/evidence/run-1/git-history-turn-3-1.json; read it and quote a line from it when a criterion is about commit history.",
+        "Besides the project, the owner lets you READ (never write) these paths: /Users/someone/sibling. Every other path outside the project is denied.",
+        "Use read, glob and grep to inspect the repository. Then call goal_verdict exactly once with one entry per criterion above: verdict proven, not_proven or contradicted; a one-line reason; and for proven, evidence items with the file path (relative to the project root) and a verbatim quote of at least one full line. Do not answer in prose instead of calling the tool. If the tool is unavailable or fails, reply with ONLY a fenced json block as your final message: ```json {\"verdicts\":[{\"id\":\"C1\",\"verdict\":\"proven\",\"reason\":\"...\",\"evidence\":[{\"path\":\"relative/path\",\"quote\":\"verbatim line\"}]}]} ```"
+      ]
+    },
+    {
+      "name": "no claim, no saved digest copy, no extra read root, one criterion, an empty host list",
+      "input": {
+        "contract": {
+          "outcome": "y"
+        },
+        "criteria": [
+          {
+            "id": "C2",
+            "statement": "the work SHALL be independently confirmed",
+            "check": {
+              "kind": "verifier",
+              "ask": "Does proof.txt prove the work?"
+            }
+          }
+        ],
+        "host": [],
+        "digest": "HEAD 310a148e7779ebfd63cd784792f30fee345649d3\nbranch main\n310a148 2026-12-23 Merge pull request #161",
+        "readRoots": []
+      },
+      "lines": [
+        "You are an independent completion verifier. You did not do this work and you gain nothing if it passes. Fail closed: a criterion is proven only if you can quote file text that proves it.",
+        "Goal outcome: y",
+        "Criteria to judge:",
+        "- C2: the work SHALL be independently confirmed\n    question: Does proof.txt prove the work?",
+        "Host check results (trusted):",
+        "Repository history digest (host-provided and authoritative; you have no shell):\nHEAD 310a148e7779ebfd63cd784792f30fee345649d3\nbranch main\n310a148 2026-12-23 Merge pull request #161",
+        "Use read, glob and grep to inspect the repository. Then call goal_verdict exactly once with one entry per criterion above: verdict proven, not_proven or contradicted; a one-line reason; and for proven, evidence items with the file path (relative to the project root) and a verbatim quote of at least one full line. Do not answer in prose instead of calling the tool. If the tool is unavailable or fails, reply with ONLY a fenced json block as your final message: ```json {\"verdicts\":[{\"id\":\"C1\",\"verdict\":\"proven\",\"reason\":\"...\",\"evidence\":[{\"path\":\"relative/path\",\"quote\":\"verbatim line\"}]}]} ```"
+      ]
+    },
+    {
+      "name": "a claim with no evidence entries and two extra read roots",
+      "input": {
+        "contract": {
+          "outcome": "the checkout suite passes on Node 24"
+        },
+        "criteria": [
+          {
+            "id": "C1",
+            "statement": "proof.txt SHALL exist",
+            "check": {
+              "kind": "file",
+              "path": "proof.txt"
+            }
+          }
+        ],
+        "host": [
+          {
+            "id": "C1",
+            "pass": true,
+            "detail": "exists"
+          }
+        ],
+        "claim": {
+          "at": 1,
+          "turn": 1,
+          "summary": "done",
+          "evidence": {}
+        },
+        "digest": "(not a git repository)",
+        "readRoots": [
+          "/a/one",
+          "/a/two"
+        ]
+      },
+      "lines": [
+        "You are an independent completion verifier. You did not do this work and you gain nothing if it passes. Fail closed: a criterion is proven only if you can quote file text that proves it.",
+        "Goal outcome: the checkout suite passes on Node 24",
+        "Criteria to judge:",
+        "- C1: proof.txt SHALL exist\n    (the host check passed; confirm the work genuinely satisfies the statement, not just the check)",
+        "Host check results (trusted):",
+        "- C1 PASS: exists",
+        "The worker's claim (untrusted; check it, do not believe it):",
+        "  done",
+        "Repository history digest (host-provided and authoritative; you have no shell):\n(not a git repository)",
+        "Besides the project, the owner lets you READ (never write) these paths: /a/one, /a/two. Every other path outside the project is denied.",
+        "Use read, glob and grep to inspect the repository. Then call goal_verdict exactly once with one entry per criterion above: verdict proven, not_proven or contradicted; a one-line reason; and for proven, evidence items with the file path (relative to the project root) and a verbatim quote of at least one full line. Do not answer in prose instead of calling the tool. If the tool is unavailable or fails, reply with ONLY a fenced json block as your final message: ```json {\"verdicts\":[{\"id\":\"C1\",\"verdict\":\"proven\",\"reason\":\"...\",\"evidence\":[{\"path\":\"relative/path\",\"quote\":\"verbatim line\"}]}]} ```"
+      ]
+    }
+  ]
+}

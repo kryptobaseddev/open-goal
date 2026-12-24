@@ -3,7 +3,9 @@
 // stderr line to a log callback as it happens, so a tick killed at its deadline has said what it did. It
 // never writes to a stream, reads stdin or exits, and takes the project root and environment as arguments:
 // nothing on this path reads process.cwd() or process.env past the export's default. The verification it
-// runs is built beside it (src/cli/tick-verification.ts), where a test can drive it.
+// runs is built beside it (src/cli/tick-verification.ts), where a test can drive it. The library installs no
+// signal handlers and never ends its host (T210, review of #164 round 2: the bin `ocg tick` installs the stop
+// handler that ends the rounds it started; a host calling this in-process keeps its own listeners and lives on).
 import type { CleoReader } from "../engine/cleo-rollup"
 import { resetContractProvider } from "../contract/provider"
 import { Store } from "../engine/store"
@@ -11,6 +13,7 @@ import { tick as engineTick, tickDeadlineAt } from "../engine/tick"
 import { readTranscriptFrom } from "../engine/tick-record"
 import { measuredFingerprint } from "../util/git"
 import { why } from "../util/why"
+import { VERIFIER_CHILD_ENV } from "../verify/runner"
 import { tickVerification } from "./tick-verification"
 
 export type { CleoReader, CleoTaskRecord, CleoEvidenceAtom, CleoSagaMember, CleoSagaCounts } from "../engine/cleo-rollup"
@@ -35,13 +38,23 @@ export type TickOutput = { stdout: string; exit: 0 }
 
 /** One Stop tick for projectRoot; origin is the deadline's clock when the dispatcher states none (the bin's process start, or the call's entry). */
 export async function runTick(stdinJson: string, { projectRoot, env = process.env, log = () => {} }: TickOptions, origin = Date.now()): Promise<TickOutput> {
+  // T210: a Stop hook that fires inside a headless verifier round (`claude -p`, `codex exec`) reaches this code with the
+  // round's environment, which carries OCGOAL_VERIFIER_CHILD=1. It must start no nested tick: the outer tick still holds the
+  // run in `verifying`, and a second writer here would turn the outer tick's own completion into a refused stale write.
+  if (env[VERIFIER_CHILD_ENV] === "1") {
+    log(`ocg tick: this Stop fired inside a verifier round (${VERIFIER_CHILD_ENV}=1); nothing to tick`)
+    return { stdout: "", exit: 0 }
+  }
   // A fresh bin starts on the bundled contract copy; so does every call here (T272).
   resetContractProvider()
   if (stdinJson.trim()) log(`ocg tick: received ${stdinJson.length} bytes of Stop payload`)
-  const result = await (async () => {
+  // T210 (review of #164 round 2): no signal handlers are installed here. The in-process export answers a host that may hold
+  // its own listeners; the bin (`ocg tick`) installs the stop handler (endRoundsOnSignal) that ends the rounds it started and
+  // ends the bin as the signal asked. A SIGKILL needs no handler: each round's watchdog watches for its parent.
+  try {
     const root = projectRoot
     const store = new Store(root, undefined, { log, contract: { projectRoot: root, onWarning: (message) => log(`ocg tick: goal.yaml warning: ${message}`) } })
-    return engineTick({
+    const result = await engineTick({
       root,
       store,
       env,
@@ -54,18 +67,19 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
       recentEvents: (slug, n) => store.recent(slug, n),
       // T270: only the bytes appended since the run's stored cursor are parsed.
       readTranscriptFrom,
-      // Host checks only, and a word routed through CLEO re-verified through the cleo CLI: the wiring lives beside this file.
+      // The host checks, a word routed through CLEO, and where the harness runs one the verifier round: the wiring lives beside this file.
       verify: tickVerification({ root, env, log, store }),
     })
-  })().catch((error: unknown) => {
+    for (const line of result.log) log(line) // logs ONLY on stderr
+    return { stdout: result.stdout ? `${result.stdout}\n` : "", exit: 0 } // JSON ONLY on stdout
+  } catch (error) {
     // A crash is never the answer. Empty stdout means "no live goal" to the
     // dispatcher, which would silently drop the run; holding keeps the session
-    // alive and the reason goes to stderr where it belongs.
+    // alive and the reason goes to stderr where it belongs. The store is built
+    // inside this try too: an unreadable goal-store config is a hold, not a crash.
     log(`ocg tick: failed (${why(error)}); holding the session`)
-    return { stdout: JSON.stringify({ final: false }), log: [] as string[] }
-  })
-  for (const line of result.log) log(line) // logs ONLY on stderr
-  return { stdout: result.stdout ? `${result.stdout}\n` : "", exit: 0 } // JSON ONLY on stdout
+    return { stdout: `${JSON.stringify({ final: false })}\n`, exit: 0 }
+  }
 }
 
 /** The exact stdout `ocg tick` prints for this Stop JSON ("" when no goal is live); never throws for a tick failure, that is the bin's {"final":false}. */

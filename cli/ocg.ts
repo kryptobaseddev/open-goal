@@ -47,6 +47,8 @@ import { Store } from "../src/engine/store"
 import { newestRun } from "../src/engine/state"
 import { why } from "../src/util/why"
 import { runTick } from "../src/cli/tick"
+// T210 (review of #164 round 2): the bin alone ties the verifier rounds it starts to its own stop signals.
+import { endRoundsOnSignal } from "../src/verify/runner"
 import { killRunningShells } from "../src/util/shell"
 import { executeStoreMigration, planStoreMigration } from "../src/engine/store-migration"
 import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
@@ -415,7 +417,17 @@ const readStdin = async (): Promise<string> => {
   return text
 }
 const payload = await readStdin().catch(() => "")
-// T307: the same function the in-process export runs (src/cli/tick.ts); the deadline counts from this process's start.
-const out = await runTick(payload, { projectRoot: root, env: process.env, log: (line) => console.error(line) }, performance.timeOrigin) // logs ONLY on stderr
+// T210 (review of #164 round 2): this bin, not the shared library, installs the stop-signal handler. On SIGTERM, SIGINT or
+// SIGHUP it kills every verifier round this process started first and then ends this process as the signal asked (within
+// CLEO's cleanup grace before its SIGKILL). runTick installs nothing, so a host calling it in-process keeps its own signal
+// listeners and lives on; a round whose parent is SIGKILLed is ended by its watchdog.
+const endRounds = endRoundsOnSignal()
+let out: Awaited<ReturnType<typeof runTick>>
+try {
+  // T307: the same function the in-process export runs (src/cli/tick.ts); the deadline counts from this process's start.
+  out = await runTick(payload, { projectRoot: root, env: process.env, log: (line) => console.error(line) }, performance.timeOrigin) // logs ONLY on stderr
+} finally {
+  endRounds()
+}
 if (out.stdout) process.stdout.write(out.stdout) // JSON ONLY on stdout
 process.exit(out.exit)

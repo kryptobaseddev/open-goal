@@ -1,17 +1,24 @@
-// The verification the Stop tick runs (src/cli/tick.ts runTick): host checks only, each with the time left before the
-// dispatcher's kill, and a word routed through CLEO re-verified through the cleo CLI. It is built here, apart from
-// runTick, so a test can drive this very wiring with a harness adapter that declares humanApproval. No dispatched harness
-// declares it, so runTick itself holds every Stop for a run whose contract has a kind:human criterion before any
-// verification (src/engine/tick.ts, step 0), and the decision port below is otherwise never reached with a stored decision
+// The verification the Stop tick runs (src/cli/tick.ts runTick): the host checks, each with the time left before the
+// dispatcher's kill; a word routed through CLEO re-verified through the cleo CLI; and, where the declared harness runs one
+// (Claude Code, Codex; T210), the independent verifier as a detached read-only round. It is built here, apart from runTick,
+// so a test can drive this very wiring with a harness adapter and a stub CLI. No dispatched harness declares humanApproval,
+// so runTick itself holds every Stop for a run whose contract has a kind:human criterion before any verification
+// (src/engine/tick.ts, step 0), and the decision port below is otherwise never reached with a stored decision
 // (test/unit/tick-decision-call-site.test.ts).
+import { relative, resolve } from "node:path"
 import { coreLockProvider } from "../contract/provider"
+import { capabilityReport, missingCapabilities, reportingAdapter } from "../engine/capabilities"
 import { HUMAN_DECISION_TIMEOUT_MS, humanDecisionRequest, verifyHumanDecision } from "../engine/human-decision"
 import { hasWriteGuard, tickAdapter } from "../engine/harness"
 import { lockProviderOf } from "../engine/locked-contract"
+import type { RunState } from "../engine/state"
 import type { Store } from "../engine/store"
-import type { TickDeps } from "../engine/tick"
+import type { TickBudget, TickDeps } from "../engine/tick"
 import { boundedShell, runShell } from "../util/shell"
-import { verifyClaim } from "../verify/pipeline"
+import { gitDigest } from "../util/git"
+import { verifyClaim, type VerifierRun } from "../verify/pipeline"
+import { parseFallbackVerdicts } from "../verify/verifier-transcript"
+import { verifierPrompt } from "../verify/verifier-prompt"
 import { cleoRunner } from "./cleo-runner"
 
 /**
@@ -30,14 +37,61 @@ export function tickVerification({
   store: Store
 }): NonNullable<TickDeps["verify"]> {
   const shellHost = { env, log }
-  // Host checks only, each with the time left before the dispatcher's kill; the tick has no journaled approval or write guard, so no human pass counts.
-  return (state, contract, contractText, budget) =>
-    verifyClaim(contract, state, {
+  const adapter = tickAdapter(env)
+  /**
+   * T210: the verifier port where the declared harness runs one detached and read-only (src/verify/runner.ts). `budget` is
+   * read when the round runs, so the round gets what the tick has left after its host checks, never more. A harness without a
+   * runner gets no port: verifyClaim then fails the verifier criteria closed, here with the report that names the harness.
+   */
+  const detachedVerifier = (state: RunState, budget: TickBudget): VerifierRun | undefined => {
+    const surface = adapter.verification
+    if (surface.kind !== "detached-read-only") return undefined
+    return async ({ contract, criteria, host }) => {
+      const at = Date.now()
+      // The verifier cannot run git, so the host supplies a commit digest in the prompt and a quotable copy inside the project, as the in-process path does.
+      const digest = await gitDigest(root)
+      let digestRel: string | undefined
+      try {
+        digestRel = relative(root, store.evidence(state.slug, state.runId, `git-history-turn-${state.turn}-${at}`, { schema: "opencode-goal/git-history/v1", digest }))
+      } catch {
+        digestRel = undefined
+      }
+      const readRoots = contract.verification.read.map((p) => resolve(root, p))
+      // There is no goal_verdict tool on this path, so the fenced JSON block is the only answer shape. The worker's claim was consumed before verification (src/engine/tick.ts), so the prompt carries none.
+      const prompt = verifierPrompt({ contract, criteria, host, claim: state.claim, digest, digestRel, readRoots, verdictTool: false }).join("\n")
+      const budgetMs = budget.remainingMs()
+      const run = await surface.run({ prompt, cwd: root, readRoots, budgetMs, env: { ...env } })
+      // The final text in the message shape the existing fallback reader takes: no second parser.
+      const messages = [{ type: "assistant", role: "assistant", parts: [{ type: "text", text: run.text }] }]
+      const verdicts = run.done === "completed" ? parseFallbackVerdicts(messages, new Set(criteria.map((c) => c.id))) : []
+      // A round that did not finish, failed, or answered with no verdict block, fails closed and says which.
+      const error = verdicts.length
+        ? undefined
+        : run.done === "timeout"
+          ? `the verifier round did not finish: ${run.cause}`
+          : run.done === "failed"
+            ? `the verifier round failed: ${run.cause}`
+            : run.text.trim()
+              ? "the verifier answered without a verdict block"
+              : "the verifier returned no text"
+      // Recorded as the in-process child's transcript is, so a silent or prose-answering verifier is diagnosable.
+      const file = store.evidence(state.slug, state.runId, `verifier-transcript-turn-${state.turn}-${at}`, { runner: surface.runner, done: run.done, by: "verifier", model: run.model, budgetMs, prompt, ...(run.cause ? { cause: run.cause } : {}), messages })
+      store.ledger(state.slug, { type: "verifier-transcript", turn: state.turn, by: "verifier", rounds: 1, retried: false, model: run.model, file, source: "tick", runner: surface.runner, done: run.done, ...(run.cause ? { cause: run.cause } : {}) })
+      return { verdicts, by: "verifier", ...(error ? { error } : {}) }
+    }
+  }
+  // Host checks, each with the time left before the dispatcher's kill; the tick has no journaled approval or write guard, so no human pass counts.
+  return (state, contract, contractText, budget) => {
+    // T210: on a harness with no verifier, each criterion the verifier was asked about carries the report that names the harness:
+    // the run's recorded one when the dispatcher declared nothing recognizable, as the tick's own ledger event does.
+    const verifierNeed = adapter.capabilities.verifier ? undefined : missingCapabilities(adapter, contract).find((need) => need.capability === "verifier")
+    const verifier = detachedVerifier(state, budget)
+    return verifyClaim(contract, state, {
       root,
       contractText,
       shell: boundedShell((command, cwd, seconds, extraEnv) => runShell(command, cwd, seconds, extraEnv, shellHost), budget.remainingMs),
       ledger: () => store.all(state.slug),
-      guarded: hasWriteGuard(tickAdapter(env).identity()),
+      guarded: hasWriteGuard(adapter.identity()),
       lockProvider: () => lockProviderOf(store, state),
       // T307: a lock re-check needs only core's lockOf; core never parses here.
       loadCore: () => coreLockProvider(log),
@@ -52,5 +106,8 @@ export function tickVerification({
       decision: ({ decisionId, act, criterion }) =>
         verifyHumanDecision(cleoRunner(env.OCGOAL_CLEO_BIN ?? "cleo", HUMAN_DECISION_TIMEOUT_MS, root), humanDecisionRequest(state, env, { decisionId, act, criterion }), HUMAN_DECISION_TIMEOUT_MS),
       env,
+      ...(verifier ? { verifier } : {}),
+      ...(verifierNeed ? { verifierUnavailable: capabilityReport(reportingAdapter(adapter, state.harness), verifierNeed).text } : {}),
     })
+  }
 }

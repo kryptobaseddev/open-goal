@@ -25,14 +25,17 @@ import {
 // is the same table as docs/research/harness-adapter.md; if the note and the code
 // ever disagree, this file fails. Codex/Hermes/Kimi are install-and-tick smoke
 // cases (assumption A3): they get the tick's capabilities and no parity claim —
-// except Kimi's continuation, which its Stop hook cannot deliver (T211).
+// except Kimi's continuation, which its Stop hook cannot deliver (T211), and the
+// verifier on Claude Code and Codex (T210), which each runs as a detached read-only
+// round of the harness's own CLI.
 
 const MATRIX: Record<HarnessName, HarnessCapabilities> = {
   opencode: { start: true, continuation: true, events: true, tools: true, forms: true, verifier: true, tui: true, steering: true, transcript: false, version: true, humanApproval: true },
-  claude: { start: false, continuation: true, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: true, version: false, humanApproval: false },
-  codex: { start: false, continuation: true, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: true, version: false, humanApproval: false },
+  claude: { start: false, continuation: true, events: false, tools: false, forms: false, verifier: true, tui: false, steering: false, transcript: true, version: false, humanApproval: false },
+  codex: { start: false, continuation: true, events: false, tools: false, forms: false, verifier: true, tui: false, steering: false, transcript: true, version: false, humanApproval: false },
   hermes: { start: false, continuation: true, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: true, version: false, humanApproval: false },
   kimi: { start: false, continuation: false, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: true, version: false, humanApproval: false },
+  antigravity: { start: false, continuation: false, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: false, version: false, humanApproval: false },
   unknown: { start: false, continuation: true, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: true, version: false, humanApproval: false },
 }
 
@@ -44,15 +47,59 @@ describe("the harness capability matrix (C5)", () => {
     for (const name of HARNESS_NAMES) expect({ name, capabilities: adapterFor(name).capabilities }).toEqual({ name, capabilities: MATRIX[name] })
   })
 
-  test("only OpenCode gets tools, forms, the verifier child, steering and the TUI", () => {
+  test("only OpenCode gets tools, forms, steering and the TUI; the verifier is OpenCode's child session, or Claude Code's and Codex's detached read-only run, and nobody else's", () => {
     for (const name of HARNESS_NAMES) {
       const caps = adapterFor(name).capabilities
       expect(caps.forms).toBe(name === "opencode")
-      expect(caps.verifier).toBe(name === "opencode")
       expect(caps.tui).toBe(name === "opencode")
       expect(caps.tools).toBe(name === "opencode")
       expect(caps.steering).toBe(name === "opencode")
+      // T210: the verifier where a surface backs it, and nowhere else
+      expect(caps.verifier).toBe(name === "opencode" || name === "claude" || name === "codex")
     }
+  })
+
+  test("Claude Code and Codex declare the verifier with a detached read-only surface; Kimi, Hermes, Antigravity and unknown stay host-only (T210)", () => {
+    for (const [name, runner] of [
+      ["claude", "claude -p"],
+      ["codex", "codex exec"],
+    ] as const) {
+      const adapter = adapterFor(name)
+      const surface = adapter.verification
+      expect(surface.kind).toBe("detached-read-only")
+      if (surface.kind !== "detached-read-only") throw new Error("unreachable")
+      expect(surface.runner).toBe(runner)
+      expect(typeof surface.run).toBe("function")
+      // the shared profile plus the verifier, and nothing else moved
+      expect({ ...adapter.capabilities, verifier: false }).toEqual(TICK_CAPABILITIES)
+      expect(adapter.capabilities.verifier).toBe(true)
+      // read through the dispatcher's own signal, which is how the tick gets it
+      expect(tickAdapter({ [CLEO_HOOK_PROVIDER]: name === "claude" ? "claude-code" : "codex" }).verification.kind).toBe("detached-read-only")
+    }
+    // no runner, no capability: Kimi, Hermes, Antigravity and anything the dispatcher did not name
+    for (const name of ["kimi", "hermes", "antigravity", "unknown"] as const) {
+      const adapter = adapterFor(name)
+      expect(adapter.capabilities.verifier).toBe(false)
+      expect(adapter.verification.kind).toBe("host-only")
+    }
+    expect(tickAdapter({}).verification.kind).toBe("host-only")
+  })
+
+  test("Antigravity is named, declares only what the tick can deliver there (nothing), each absence with its surface, and no Stop dispatcher value names it (T210, review of #164)", () => {
+    expect(HARNESS_NAMES).toContain("antigravity")
+    const antigravity = adapterFor("antigravity")
+    expect(antigravity.name).toBe("antigravity")
+    expect(antigravity.capabilities).toEqual(MATRIX.antigravity)
+    expect(Object.values(antigravity.capabilities).every((value) => value === false)).toBe(true)
+    // what it cannot do is said, each with its surface, never guessed
+    expect(antigravity.continuation("continue", "keep going")).toEqual({ kind: "none", reason: expect.stringContaining('"decision":"continue"') })
+    expect(antigravity.verification).toEqual({ kind: "host-only", reason: expect.stringContaining("no headless agy -p runner is built for the independent verifier") })
+    expect(antigravity.forms).toBeNull()
+    expect(antigravity.identity()).toEqual({ name: "antigravity", version: null, capabilities: null })
+    expect(antigravity.admission().kind).toBe("cleo-start")
+    // CLEO's STOP_DISPATCH_PROVIDERS is ['claude-code', 'codex', 'kimi']: nothing a dispatcher can send names Antigravity
+    for (const value of ["antigravity", "agy", "google-antigravity", "Antigravity"]) expect(harnessFromHookProvider(value), value).toBe("unknown")
+    expect(tickAdapter({ CLEO_HOOK_PROVIDER: "antigravity" }).name).toBe("unknown")
   })
 
   test("CLEO_HOOK_PROVIDER is the only signal, and an unknown value stays unknown", () => {
@@ -69,7 +116,7 @@ describe("the harness capability matrix (C5)", () => {
     expect(harnessFromHookProvider("some-harness")).toBe("unknown")
   })
 
-  test("the tick records the declared harness and marks forms/verifier absent", async () => {
+  test("the tick records the declared harness, name-only; the shared profile with no runner declares neither forms nor a verifier", async () => {
     const seen: Array<{ provider: string | undefined; name: HarnessName }> = []
     for (const [provider, expected] of [
       [undefined, "unknown"],
@@ -98,15 +145,15 @@ describe("the harness capability matrix (C5)", () => {
       { provider: "codex", name: "codex" },
       { provider: "other", name: "unknown" },
     ])
-    // The capability set the tick declares alongside that identity.
+    // The capability set the profile with no runner declares (T210: Claude Code and Codex add the verifier on top of it).
     expect(TICK_CAPABILITIES.forms).toBe(false)
     expect(TICK_CAPABILITIES.verifier).toBe(false)
   })
 
-  test("the tick fails a verifier criterion closed instead of pretending to verify (T147)", async () => {
-    // The matrix says the tick has no verifier child. A goal that asks for one
-    // must therefore fail closed with a stated reason — never a pass invented
-    // from the host checks, and never a silently skipped criterion.
+  test("a verify that supplies no verifier port still fails a verifier criterion closed instead of pretending to verify (T147)", async () => {
+    // T210: through the tick's own wiring, Claude Code and Codex now run the verifier (test/unit/tick-verifier.test.ts).
+    // This is the other kind of caller: a verify that hands verifyClaim no verifier port at all. The pipeline must then fail
+    // the criterion closed with its bare, stated reason: never a pass invented from the host checks, never a skipped criterion.
     const root = project()
     writeFileSync(join(root, "proof.txt"), "status: ok\n")
     const parsed = parseContract(VERIFIER_GOAL, { slug: VERIFIER_SLUG })
@@ -149,9 +196,15 @@ describe("the harness capability matrix (C5)", () => {
     await tick({ root: project(), store, harness: kimi })
     expect(runs.get(SLUG)!.harness).toEqual(KIMI_IDENTITY)
     expect(runs.get(SLUG)!.harness?.capabilities).not.toContain("continuation")
-    // The four other tick harnesses keep their profile and their name-only identity.
-    for (const name of ["claude", "codex", "hermes", "unknown"] as const) {
+    // Hermes and unknown keep the shared profile and their name-only identity; Claude Code and Codex keep the identity and add the verifier (T210).
+    for (const name of ["hermes", "unknown"] as const) {
       expect(adapterFor(name).capabilities).toBe(TICK_CAPABILITIES)
+      expect(adapterFor(name).identity()).toEqual({ name, version: null, capabilities: null })
+    }
+    for (const name of ["claude", "codex"] as const) {
+      // T210: the shared profile plus the verifier, and the name-only identity kept
+      expect({ ...adapterFor(name).capabilities, verifier: false }).toEqual(TICK_CAPABILITIES)
+      expect(adapterFor(name).capabilities.verifier).toBe(true)
       expect(adapterFor(name).identity()).toEqual({ name, version: null, capabilities: null })
     }
     // CLEO's dispatcher names Kimi (CLEO T15415, T251), and gets the Kimi profile.
@@ -226,8 +279,7 @@ describe("the harness capability matrix (C5)", () => {
 const SLUG = "demo"
 const GOAL = `schema: goal/v1\nid: ${SLUG}\ntitle: demo goal\nintent:\n  verbatim: "x"\noutcome: y\nnon_goals: [z]\ncriteria:\n  - id: C1\n    statement: s\n    check: {kind: file, path: proof.txt}\nplan:\n  - {id: S1, title: first, proves: [C1]}\n`
 const contract = parseContract(GOAL, { slug: SLUG }).contract!
-// A goal whose second criterion needs the independent verifier child the tick
-// does not have.
+// A goal whose second criterion needs the independent verifier, which a verify with no verifier port cannot run.
 const VERIFIER_SLUG = "tick-verifier"
 const VERIFIER_GOAL = `schema: goal/v1\nid: ${VERIFIER_SLUG}\ntitle: a goal that asks for the verifier\nintent:\n  verbatim: "x"\noutcome: y\nnon_goals: [z]\ncriteria:\n  - id: C1\n    statement: proof.txt SHALL exist\n    check: {kind: file, path: proof.txt}\n  - id: C2\n    statement: the work SHALL be independently confirmed\n    check: {kind: verifier, ask: "Does proof.txt prove the work?"}\n`
 const dirs: string[] = []

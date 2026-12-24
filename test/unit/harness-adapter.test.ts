@@ -14,6 +14,7 @@ import {
   type HarnessAdapter,
 } from "../../src/engine/harness"
 import { GoalApp } from "../../src/server/app"
+import { fakeHost } from "./fake-host"
 
 // T214: an engine in this process witnesses lineage to a file under the real HOME. Never the real one from a test.
 process.env.OCGOAL_LINEAGE ??= join(mkdtempSync(join(tmpdir(), "ocgoal-lineage-")), "lineage.json")
@@ -77,14 +78,21 @@ describe("the HarnessAdapter seam (C1)", () => {
     expect(JSON.parse(surface.payload)).toEqual({ decision: "block", reason: "keep going" })
   })
 
-  test("the tick is admitted by cleo goal start and host-only; the in-process path starts and verifies", () => {
+  test("the tick is admitted by cleo goal start; the in-process path starts and verifies in a child session, and Claude Code's tick verifies detached", () => {
     expect(OPENCODE_ADAPTER.admission().kind).toBe("in-process")
     expect(OPENCODE_ADAPTER.verification.kind).toBe("verifier-child")
     const owner = tick.admission()
     expect(owner.kind).toBe("cleo-start")
     if (owner.kind !== "cleo-start") throw new Error("unreachable")
     expect(owner.reason).toContain("CLEO starts the goal")
-    expect(tick.verification.kind).toBe("host-only")
+    // T210: the dispatcher named Claude Code, whose tick runs the verifier as a detached read-only `claude -p`.
+    const surface = tick.verification
+    expect(surface.kind).toBe("detached-read-only")
+    if (surface.kind !== "detached-read-only") throw new Error("unreachable")
+    expect(surface.runner).toBe("claude -p")
+    expect(typeof surface.run).toBe("function")
+    // A harness the dispatcher did not name has no runner, and says why.
+    expect(tickAdapter({}).verification).toEqual({ kind: "host-only", reason: "the tick has no session to spawn the independent verifier child in" })
   })
 
   // The invariant that makes the model worth having: a `true` capability always
@@ -99,7 +107,9 @@ describe("the HarnessAdapter seam (C1)", () => {
       expect(adapter.capabilities.start).toBe(s.admission.kind === "in-process")
       expect(adapter.capabilities.events).toBe(s.events.kind === "session-events")
       expect(adapter.capabilities.forms).toBe(s.forms !== null)
-      expect(adapter.capabilities.verifier).toBe(s.verification.kind === "verifier-child")
+      // T210: the verifier is a child session (OpenCode) or a detached read-only run, and a run needs its runner.
+      expect(adapter.capabilities.verifier).toBe(s.verification.kind === "verifier-child" || s.verification.kind === "detached-read-only")
+      if (s.verification.kind === "detached-read-only") expect(typeof s.verification.run).toBe("function")
       // T211: a continuation surface is `session-prompt` or `stop-block`; `none` is
       // a harness saying it cannot loop, and it must not claim the capability.
       expect(adapter.capabilities.continuation).toBe(s.continuation.kind !== "none")
@@ -109,7 +119,8 @@ describe("the HarnessAdapter seam (C1)", () => {
       expect(adapter.capabilities.steering).toBe(name === "opencode")
       expect(adapter.capabilities.tools).toBe(name === "opencode")
       expect(adapter.capabilities.version).toBe(name === "opencode")
-      expect(adapter.capabilities.transcript).toBe(name !== "opencode")
+      // OpenCode sees session events instead; Antigravity's Stop names no transcript (review of #164).
+      expect(adapter.capabilities.transcript).toBe(name !== "opencode" && name !== "antigravity")
     }
   })
 
@@ -119,23 +130,58 @@ describe("the HarnessAdapter seam (C1)", () => {
     // and that a tick adapter cannot be smuggled into the in-process engine.
     const root = mkdtempSync(join(tmpdir(), "ocg-adapter-seam-"))
     try {
-      const ctx = { location: { directory: root }, options: {} } as any
-      const app = new GoalApp(ctx)
+      const host = fakeHost({ location: { directory: root }, options: {} })
+      const app = new GoalApp(OPENCODE_ADAPTER, host)
       expect(app.adapter).toBe(OPENCODE_ADAPTER)
-      const tickApp = new GoalApp(ctx, tickAdapter({ CLEO_HOOK_PROVIDER: "claude-code" }))
+      const tickApp = new GoalApp(tickAdapter({ CLEO_HOOK_PROVIDER: "claude-code" }), host)
       await expect(tickApp.start()).rejects.toThrow("cannot admit a goal into the in-process engine")
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
   })
 
+  test("T210 AC2: an engine whose harness declares no tools says so with the harness's name, not a bare line: one capability-unsupported event carrying the report", async () => {
+    // The old registerTools wrote `{type:"tools-unsupported", harness}` under _errors and nothing else: what the harness
+    // could not do was dropped without a word to anyone. start() refuses a tick adapter before it reaches registerTools, so
+    // the guard is called as start() calls it, on an engine constructed with an adapter that declares no tools.
+    // The way out, in the design note's words (docs/research/multi-harness-surface.md, section 3.2): harness-native tool
+    // registration stays OpenCode-only, and the catalogue over cleo-goal mcp is designed, not shipped.
+    const WAY_OUT = "Run the goal on OpenCode, where the agent calls the goal tools by name; on every other harness, tool registration stays OpenCode-only until the tool catalogue ships over cleo-goal mcp."
+    const root = mkdtempSync(join(tmpdir(), "ocg-adapter-seam-"))
+    try {
+      const app = new GoalApp(tickAdapter({ CLEO_HOOK_PROVIDER: "claude-code" }), fakeHost({ location: { directory: root }, options: {} }))
+      expect(app.adapter.capabilities.tools).toBe(false)
+      await (app as any).registerTools()
+      const said = app.store.all("_errors")
+      expect(said.filter((e) => e.type === "tools-unsupported")).toEqual([]) // the bare line is gone
+      expect(said).toHaveLength(1)
+      expect(said[0]).toEqual({
+        t: expect.any(Number),
+        type: "capability-unsupported",
+        harness: "claude",
+        harnessVersion: null,
+        capability: "tools",
+        neededBy: ["every goal tool"],
+        remedy: WAY_OUT,
+        source: "engine",
+        text: `Claude Code cannot run this goal: every goal tool needs a way for the agent to call it by name, which this harness does not provide here. ${WAY_OUT}`,
+      })
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test("a harness without a surface never claims the capability", () => {
-    // Named explicitly: these are the three the tick genuinely cannot do, and the
-    // three a future harness must not inherit by accident.
-    for (const capability of ["forms", "verifier", "tui"] as const) {
+    // Named explicitly: these are two the tick genuinely cannot do, and the
+    // two a future harness must not inherit by accident.
+    for (const capability of ["forms", "tui"] as const) {
       expect(TICK_CAPABILITIES[capability]).toBe(false)
       for (const name of HARNESS_NAMES.filter((n) => n !== "opencode")) expect(adapterFor(name).capabilities[capability]).toBe(false)
     }
+    // T210: the verifier is claimed only where a surface backs it. The shared profile claims none, and so does every tick
+    // harness without a runner; Claude Code and Codex claim it with a runner.
+    expect(TICK_CAPABILITIES.verifier).toBe(false)
+    for (const name of HARNESS_NAMES.filter((n) => n !== "opencode")) expect(adapterFor(name).capabilities.verifier).toBe(surfaces(adapterFor(name)).verification.kind === "detached-read-only")
     // T211: the same rule for continuation. Kimi is the one tick harness with no
     // continuation surface, because its Stop hook "can only re-trigger once to
     // prevent infinite loops" (Kimi Code CLI docs, Hooks (Beta)).
@@ -144,6 +190,16 @@ describe("the HarnessAdapter seam (C1)", () => {
     expect(KIMI_NO_CONTINUATION).toContain("re-trigger once")
     expect(kimi.identity()).toEqual({ name: "kimi", version: null, capabilities: ["transcript"], continuationLimit: KIMI_STOP_RETRIGGER_LIMIT })
     expect(KIMI_STOP_RETRIGGER_LIMIT).toBe(1)
-    for (const name of HARNESS_NAMES.filter((n) => n !== "opencode" && n !== "kimi")) expect(surfaces(adapterFor(name)).continuation.kind).not.toBe("none")
+    // Review of #164: Antigravity is the other one. Its Stop answers `{"decision":"continue"}`, which the dispatcher's block
+    // cannot speak, so it claims no continuation; and it claims no transcript.
+    const antigravity = adapterFor("antigravity")
+    expect(surfaces(antigravity).continuation).toEqual({ kind: "none", reason: expect.stringContaining('"decision":"continue"') })
+    expect(antigravity.capabilities.transcript).toBe(false)
+    expect(antigravity.capabilities.verifier).toBe(false)
+    expect(surfaces(antigravity).verification.kind).toBe("host-only")
+    // every other tick harness can loop
+    for (const name of HARNESS_NAMES.filter((n) => n !== "opencode" && n !== "kimi" && n !== "antigravity")) expect(surfaces(adapterFor(name)).continuation.kind).not.toBe("none")
+    // and claims a transcript, being the ones whose Stop payload names one
+    for (const name of ["claude", "codex", "hermes", "kimi", "unknown"] as const) expect(adapterFor(name).capabilities.transcript, name).toBe(true)
   })
 })

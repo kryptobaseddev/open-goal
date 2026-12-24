@@ -12,7 +12,7 @@ import { join } from "node:path"
 import type { Contract } from "../contract/types"
 import { renderTailNote } from "../contract/provider"
 import type { TailKind } from "../contract/render"
-import { missingCapabilities, unsupportedCapability } from "./capabilities"
+import { capabilityReport, missingCapabilities, reportingAdapter } from "./capabilities"
 import { budgetUse, isTerminal, newestRun, noteLockSkew, setStatus, type RunState } from "./state"
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
 import { type RecordInputs, recordTurn, unseenFingerprint } from "./tick-record"
@@ -259,19 +259,29 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   }
   const contract = read.contract
 
-  // ── 0. ASK whether this harness can give the goal what only the owner can. A goal started where it could run and continued
-  // by a Stop here cannot meet a human criterion honestly (a worker here has no approval it cannot forge). The other needs are
-  // handled further down: a harness without a loop refuses by name, a verifier criterion fails closed at verification.
-  // Keyed on the declared capability, never a harness name. Nothing is recorded, the run is left as is, the reason goes to
-  // the ledger and the log, and the session is held.
-  const unmet = missingCapabilities(adapter, contract).filter((need) => need.capability === "humanApproval")
-  if (unmet.length) {
-    // A Stop arrives many times for a held run; the reason is said once per
-    // run and lock, and the log says it every time.
-    const said = deps.recentEvents?.(live.slug, 1000).some((e) => e.type === "capability-unsupported" && e.runId === live.runId && e.lock === live.lock)
-    if (!said)
-      deps.store.ledger(live.slug, { type: "capability-unsupported", runId: live.runId, lock: live.lock, harness: identity.name, needs: unmet.map((need) => ({ capability: need.capability, neededBy: need.neededBy, remedy: need.remedy })), source: "tick" })
-    log.push(`goal ${live.slug}: not driven from ${identity.name} - ${unsupportedCapability(adapter, unmet[0]!)}`)
+  // ── 0. SAY what this harness cannot give the goal: every unmet need, each said once per run, lock and capability, as a
+  // structured report with the harness's name (T210). Keyed on the declared capability, never a harness name. What follows
+  // depends on the need. An approval the worker cannot forge, unmet, holds the session here: a goal started where it could
+  // run and continued by a Stop here cannot meet a human criterion honestly. A verifier unmet does not hold: the goal goes
+  // on, and at verification the criterion's detail is this report (tickVerification hands it to verifyClaim). A continuation
+  // unmet keeps its own refusal further down.
+  // Review of #164: when the dispatcher declared nothing recognizable and the run records its own producer (Hermes and
+  // Antigravity have no dispatcher value), the reports name that recorded harness, which is the one the owner can act on.
+  const unmet = missingCapabilities(adapter, contract)
+  const reporting = reportingAdapter(adapter, live.harness)
+  // A Stop arrives many times for a held run; each reason is said once per run and lock.
+  const said = (capability: string) => deps.recentEvents?.(live.slug, 1000).some((e) => e.type === "capability-unsupported" && e.runId === live.runId && e.lock === live.lock && e.capability === capability)
+  for (const need of unmet) {
+    const report = capabilityReport(reporting, need)
+    if (!said(report.capability))
+      deps.store.ledger(live.slug, { type: "capability-unsupported", runId: live.runId, lock: live.lock, harness: report.harness, harnessVersion: report.harnessVersion, capability: report.capability, neededBy: report.neededBy, remedy: report.remedy, text: report.text, source: "tick" })
+    // The owner's approval is logged with the hold below; the log says every other need here.
+    if (need.capability !== "humanApproval") log.push(`goal ${live.slug}: ${report.text}`)
+  }
+  const unapproved = unmet.find((need) => need.capability === "humanApproval")
+  if (unapproved) {
+    // Nothing is recorded, the run is left as it was, and the session is held.
+    log.push(`goal ${live.slug}: not driven from ${identity.name} - ${capabilityReport(reporting, unapproved).text}`)
     return { stdout: HOLD, log, harness }
   }
 
