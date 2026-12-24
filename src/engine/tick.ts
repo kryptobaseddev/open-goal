@@ -378,6 +378,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     return { stdout: "", log, harness }
   }
   // T364: leave the budget stop intact until the owner resumes. Even capability checks can append ledger entries.
+  let budgetWriterAlive = false
   if (live.status === "budget_limited") {
     // T370: a crash after the budget-stop run write and before the checkpoint, budget_limited or summary ledger
     // append leaves run.json budget_limited with one or more of those lines missing. The next Stop repairs exactly the
@@ -400,6 +401,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
         if (!budgetStopWriterGone(live, now, pidOf)) {
           // T370 round 2: the tick that wrote run.json may still be in its CLEO probe and about to append the lines:
           // skip recovery so two Stops cannot write a second summary.
+          budgetWriterAlive = true
           log.push(`the tick that wrote run.json for ${live.slug} is still alive (pid ${live.writtenBy?.pid}); not repairing the budget-stop ledger lines here`)
         } else {
           // Resolve optional linkage before taking the lock (await outside it), config fallback only.
@@ -470,6 +472,8 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       }
     }
   }
+  // T370 round 2: while the tick that wrote run.json may still append the budget-stop lines, this Stop writes nothing at all.
+  if (budgetWriterAlive) return { stdout: HOLD, log, harness }
   // T364/T367: a held run (paused, budget_limited, backstop_limited) leaves the Stop read-only: no turn, no worktree
   // scan, no git spawn. An unbound held run still binds to the first session that stops (as before #191), once; a held
   // Stop from the bound session is recorded once per binding (a `held` line) when no turn or held line records it yet,

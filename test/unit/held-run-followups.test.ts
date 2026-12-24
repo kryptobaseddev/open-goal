@@ -280,6 +280,12 @@ describe("a paused or backstop_limited run holds a Stop read-only like budget_li
       expect(p.store.writeRun(state).written).toBe(true)
       p.store.ledger(SLUG, { type: "start", runId: "run1", sessionID: "ses_A", lock: p.parsed.lock })
       p.store.ledger(SLUG, { type: "turn", kind: "tick", turn: 5, boundSessionID: "ses_A", runId: "run1" })
+      // A normal budget stop already wrote its T365/T370 checkpoint, budget_limited and summary lines.
+      if (status === "budget_limited") {
+        p.store.ledger(SLUG, { type: "progress", source: "host", kind: "budget_limited", runId: "run1", turn: 5, done: false, note: "held", proven: 0, total: 1, open: ["C1"], omitted: 0, next: "resume" })
+        p.store.ledger(SLUG, { type: "budget_limited" })
+        p.store.ledger(SLUG, { type: "summary", turn: 5, status: "budget_limited", headline: "held", file: "summary.json" })
+      }
 
       // A git on PATH that touches a marker would prove any git spawn; the held branch never runs git or the fingerprint.
       const fakeBin = join(p.root, "fake-bin")
