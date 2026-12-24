@@ -29,6 +29,8 @@ export type OwnerActionHost = {
   root: string
   rootReal: string
   persist(state: RunState, options?: { announce?: LedgerInput[] }): RunWriteOutcome
+  /** T357: after a refused write, replace the stale in-memory run with its disk copy so a repeat bare resume reads disk truth. */
+  refreshRun?(state: RunState): void
   notice(sessionID: string | undefined, message: EngineMessage): void
   transcript(sessionID: string, text: string): Promise<void>
   factsOf(sessionID: string): SessionFacts
@@ -83,6 +85,14 @@ export async function ownerActionGuard(host: OwnerActionHost, input: { sessionID
   return undefined
 }
 
+/** T357: what a rebind says about the new harness's Stops. A harness that declares no continuation has its next Stop
+ *  refused by the tick, so the reply says so instead of claiming its Stops drive the run. */
+function reboundSuffix(harness: HarnessName): string {
+  const surface = adapterFor(harness).continuation("continue", "")
+  if (surface.kind !== "none") return "its Stops now drive the run."
+  return `${harness} cannot continue a goal (${surface.reason}); its Stops will not drive the run.`
+}
+
 /** T297: the internal decider's retire decision an abort runs on, with the run's reason text, so the owner-facing record names the decider and never the owner. */
 export type DeciderRetire = { decider: string; decisionId: string; confidence: number; reason: string }
 
@@ -123,8 +133,11 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
       const written = host.persist(state, { announce: [{ type: "resumed", by: "owner" }] })
       if (!written.written) {
         Object.assign(state, before)
+        // T357: drop the stale memory copy so a repeat bare /goal resume reads disk truth; the reply names the retry
+        // (`/goal resume <slug>`), which always resolves the disk copy.
+        host.refreshRun?.(state)
         const disk = written.disk ? `generation ${written.disk.revision} is on disk` : `the write was refused (${written.reason ?? "stale"})`
-        return { ok: false, message: `Could not resume "${state.slug}": the run record changed while resuming (${disk}; this owner holds generation ${written.mine?.revision ?? state.revision ?? 0}). Nothing was changed; read status and try again.` }
+        return { ok: false, message: `Could not resume "${state.slug}": the run record changed while resuming (${disk}; this owner holds generation ${written.mine?.revision ?? state.revision ?? 0}). Nothing was changed; read status and try again with /goal resume ${state.slug}.` }
       }
       // Clear the obsolete wakeup and leftover wait, or the busy turn's end resurrects it and the run loses its one continuation.
       clearTimeout(host.timers.get(state.sessionID))
@@ -244,8 +257,9 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
           const disk = written.disk ? `generation ${written.disk.revision} is on disk` : `the write was refused (${written.reason ?? "stale"})`
           return { ok: false, message: `Could not hand "${state.slug}" back to ${requested}: the run record changed while rebinding (${disk}; this owner holds generation ${written.mine?.revision ?? state.revision ?? 0}). Nothing was changed; read status and try again.` }
         }
-        await host.transcript(sessionID, `◎ owner handed the goal "${state.title}" back to the ${requested} Stop harness session ${to}; its Stops now drive the run.`)
-        return { ok: true, message: `Goal "${state.slug}" handed back to the ${requested} Stop harness session ${to} — its Stops now drive the run.` }
+        const suffix = reboundSuffix(requested as HarnessName)
+        await host.transcript(sessionID, `◎ owner handed the goal "${state.title}" back to the ${requested} Stop harness session ${to}; ${suffix}`)
+        return { ok: true, message: `Goal "${state.slug}" handed back to the ${requested} Stop harness session ${to} — ${suffix}` }
       }
       const changed = requested !== undefined && requested !== currentName
       const identity = changed || requested !== undefined ? adapterFor((requested ?? currentName) as HarnessName).identity() : previousHarness
@@ -265,8 +279,9 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
         const disk = written.disk ? `generation ${written.disk.revision} is on disk` : `the write was refused (${written.reason ?? "stale"})`
         return { ok: false, message: `Could not rebind "${state.slug}": the run record changed while rebinding (${disk}; this owner holds generation ${written.mine?.revision ?? state.revision ?? 0}). Nothing was changed; read status and try again.` }
       }
-      await host.transcript(sessionID, `◎ owner rebound the goal "${state.title}" to harness session ${to}${changed ? ` on ${harness}` : ""}${from ? ` (was ${from})` : ""}; its Stops now drive the run.`)
-      return { ok: true, message: `Goal "${state.slug}" rebound to harness session ${to}${changed ? ` on ${harness}` : ""}${from ? ` (was ${from})` : ""} — its Stops now drive the run.` }
+      const suffix = reboundSuffix(harness as HarnessName)
+      await host.transcript(sessionID, `◎ owner rebound the goal "${state.title}" to harness session ${to}${changed ? ` on ${harness}` : ""}${from ? ` (was ${from})` : ""}; ${suffix}`)
+      return { ok: true, message: `Goal "${state.slug}" rebound to harness session ${to}${changed ? ` on ${harness}` : ""}${from ? ` (was ${from})` : ""} — ${suffix}` }
     }
     case "archive": {
       // Demote, never delete: the folder moves to goals-archive/ intact and the registry still answers yes.

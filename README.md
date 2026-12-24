@@ -205,13 +205,13 @@ Check kinds: `command` (exit code / output expectations, timeout, repeated runs,
 | `/goal new <words>` | run the write-goal interview (an admission probe surfaces existing/similar goals first) |
 | `/goal start <slug>` [acknowledge-supersede] | rehearse every command check, then lock and run |
 | `/goal` · `/goal status` | full status dialog |
-| `/goal pause` · `/goal resume` | stop / continue the loop (resume resets the stall and failure counters) |
+| `/goal pause` · `/goal resume` | stop / continue the loop (resume resets the stall and failure counters); after a refused resume write the reply names `/goal resume <slug>` and the stale in-memory copy is refreshed from disk |
 | `/goal verify` | run the completion checks now |
 | `/goal amend` · `/goal amend confirm` | propose / re-lock an owner-edited contract (generation-bound audit trail) |
 | `/goal archive` | demote a finished goal to `.opencode/goals-archive/` (never deleted; the registry still answers "was this ever a goal?") |
 | `/goal approve C3` · `/goal reject C3 <why>` | sign off on a `human` criterion (a routine one may also be settled through CLEO: `cleo-goal approve`) |
 | `/goal abort` | stop the run for good (ledger and evidence stay) |
-| `/goal rebind <slug> <harness session id> [harness]` | owner-only: move a live run's bound harness session when the session it was started for never stops (a `rebound` ledger line; the new session's Stops drive it); naming a valid Stop `harness` applies that harness change on any goal, including handing an OpenCode-attached goal back to that Stop-tick harness session (a `harness` ledger line); any other third word stays agent text |
+| `/goal rebind <slug> <harness session id> [harness]` | owner-only: move a live run's bound harness session when the session it was started for never stops (a `rebound` ledger line; the new session's Stops drive it); naming a valid Stop `harness` applies that harness change on any goal, including handing an OpenCode-attached goal back to that Stop-tick harness session (a `harness` ledger line); any other third word stays agent text. Rebinding to a harness whose Stop cannot continue a goal (Kimi) says so instead of claiming its Stops drive the run |
 | `/goal validate <slug>` · `/goal list [all]` | check a contract · list live (+archived) goals; a machine-level registry also lists goals across projects |
 | `/goal cleo` · `/goal cleo install\|init\|sync` | probe the CLEO CLI and this project's `.cleo` workspace (initialized / uninitialized / CLI absent); `install`/`init` run the exact documented command **only on your explicit choice** (never silent, never sudo); `sync [<slug>] T123[@sha] …` records genuine per-gate CLEO evidence and completes the linked tasks through the CLI |
 | `/goal help` | the agent-forward guide: commands, tool split, storage, mid-run rules |

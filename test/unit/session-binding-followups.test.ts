@@ -247,6 +247,30 @@ describe("a bound run whose session never stops is visible in status and the led
     expect(state.bound).toMatchObject({ sessionID: "ses_A" })
   })
 
+  test("rebinding to a harness whose Stop cannot continue a goal (kimi) says so instead of claiming its Stops drive the run (T357)", async () => {
+    const f = project(["alpha"])
+    f.start("alpha", "ses_A")
+    const store = new Store(f.root)
+    const host = {
+      persist(state: RunState, options?: { announce?: Array<Record<string, unknown>> }) {
+        const w = store.writeRun(state)
+        if (w.written) for (const e of options?.announce ?? []) store.ledger(state.slug, e as any)
+        return w
+      },
+      async transcript() {},
+    } as unknown as OwnerActionHost
+    const state = store.readRun("alpha")!
+    const rebound = await applyOwnerAction(host, { sessionID: "ses_owner", action: "rebind", arg: "ses_B kimi", state, contract: undefined })
+    expect(rebound.ok).toBe(true)
+    expect(rebound.message).toContain("rebound to harness session ses_B on kimi")
+    expect(rebound.message).toContain("kimi cannot continue a goal")
+    expect(rebound.message).toContain("Kimi Code's Stop hook can only re-trigger once")
+    expect(rebound.message).toContain("its Stops will not drive the run")
+    expect(rebound.message).not.toContain("its Stops now drive the run")
+    expect(store.readRun("alpha")!.bound).toMatchObject({ sessionID: "ses_B", harness: "kimi" })
+    expect(store.readRun("alpha")!.harness?.name).toBe("kimi")
+  })
+
   test("a refused stale write during rebind is reported and leaves the binding unchanged (T345 review)", async () => {
     const f = project(["alpha"])
     f.start("alpha", "ses_A")

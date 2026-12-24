@@ -346,4 +346,32 @@ describe("owner /goal rebind on a real host (T345)", () => {
       await host.stop()
     }
   }, 60000)
+
+  test("rebinding to kimi says its Stop cannot continue a goal instead of claiming its Stops drive the run (T357)", async () => {
+    const parsed = parseContract(STOP_GOAL, { slug: "demo" })
+    const state = initialRun(parsed.contract!, { sessionID: "ses_A", runId: "run_claude", lock: parsed.lock, now: 1000, harness: { name: "claude", version: null, capabilities: null } })
+    const host = await goalHost(noop, {
+      ".opencode/goals/demo/goal.yaml": STOP_GOAL,
+      ".opencode/goals/demo/run.json": JSON.stringify(state, null, 2),
+    })
+    try {
+      const owner = await newSession(host)
+      const notice = await commandNotice(host, owner, "rebind demo ses_B kimi", /kimi/i, 15000)
+      expect(notice).toContain("rebound to harness session ses_B on kimi")
+      expect(notice).toContain("kimi cannot continue a goal")
+      expect(notice).toContain("Kimi Code's Stop hook can only re-trigger once")
+      expect(notice).toContain("its Stops will not drive the run")
+      expect(notice).not.toContain("its Stops now drive the run")
+      const rebound = (await until(async () => {
+        const r = (await run(host, "demo")) as { bound?: { sessionID?: string } }
+        return r.bound?.sessionID === "ses_B" ? r : undefined
+      }, 15000)) as { harness?: { name?: string; capabilities?: string[] | null }; bound?: { harness?: string; sessionID?: string } }
+      expect(rebound.bound).toMatchObject({ harness: "kimi", sessionID: "ses_B" })
+      expect(rebound.harness?.name).toBe("kimi")
+      expect(rebound.harness?.capabilities ?? []).not.toContain("continuation")
+      expect((await ledger(host, "demo")).findLast((e: any) => e.type === "rebound")).toMatchObject({ toSessionID: "ses_B", harness: "kimi", fromHarness: "claude" })
+    } finally {
+      await host.stop()
+    }
+  }, 60000)
 })

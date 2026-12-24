@@ -45,9 +45,11 @@ test("resume reports a refused write and changes nothing (T350 round 2)", async 
     setStatus(state, "paused", "paused by you")
     const admitted: string[] = []
     const said: string[] = []
+    const refreshed: RunState[] = []
     const host = {
       timers: new Map(), runs: new Map([["ses_a", state]]), loaded: new Map(),
       persist: () => ({ written: false, reason: "stale", mine: { revision: 1 }, disk: { revision: 2 } }),
+      refreshRun: (s: RunState) => { refreshed.push(s) },
       transcript: async (_sessionID: string, text: string) => { said.push(text) },
       factsOf: () => ({ busy: false }),
       executionRoot: () => root,
@@ -58,9 +60,12 @@ test("resume reports a refused write and changes nothing (T350 round 2)", async 
     expect(refused.message).toMatch(/Could not resume/)
     expect(refused.message).toMatch(/generation 2 is on disk/)
     expect(refused.message).toMatch(/Nothing was changed/)
+    // T357: the reply suggests the named resume, and the stale memory copy is refreshed from disk
+    expect(refused.message).toContain("/goal resume demo")
     expect(refused.message).not.toMatch(/Goal resumed/)
     expect(state.status).toBe("paused")
     expect(state.reason).toBe("paused by you")
+    expect(refreshed).toEqual([state])
     expect(admitted).toEqual([])
     expect(said).toEqual([])
   } finally {

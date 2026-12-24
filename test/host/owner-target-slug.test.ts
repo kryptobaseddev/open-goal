@@ -174,4 +174,39 @@ describe("owner commands name their goal first (T249 review)", () => {
       await host.stop()
     }
   }, 60000)
+
+  test("after a refused bare /goal resume the reply suggests /goal resume <slug>, and a repeat bare resume reads the disk copy (T357)", async () => {
+    const parsed = parseContract(DEMO_GOAL, { slug: "demo" })
+    const host = await goalHost(noop, {})
+    try {
+      const owner = await newSession(host)
+      const store = new Store(host.project)
+      const paused = initialRun(parsed.contract!, { sessionID: owner, runId: "run_demo", lock: parsed.lock, now: 1000 })
+      setStatus(paused, "paused", "paused by you", 1500)
+      expect(store.writeRun(paused).written).toBe(true)
+      store.ledger("demo", { type: "start", runId: "run_demo", sessionID: owner })
+      // the server mirrors the paused copy into memory
+      await commandNotice(host, owner, "reload", /re-announced/, 15000)
+      // another writer advances the same generation on disk within the same recency; memory is now stale
+      const disk = store.readRun("demo")!
+      const recency = disk.updatedAt
+      const revision = disk.revision ?? 0
+      expect(store.writeRun({ ...disk }).written).toBe(true)
+      expect(store.readRun("demo")!.updatedAt).toBe(recency)
+      expect(store.readRun("demo")!.revision).toBeGreaterThan(revision)
+      // bare /goal resume acts on the stale memory copy and is refused; the reply names the named resume
+      const refused = await commandNotice(host, owner, "resume", /Could not resume/, 15000)
+      expect(refused).toContain("/goal resume demo")
+      expect((await run(host, "demo")).status).toBe("paused")
+      // a repeat bare resume reads the disk copy (not the stale memory copy) and resumes the goal
+      await host.client.session.command({ sessionID: owner, name: "goal", text: "resume" } as any)
+      const resumed = await until(async () => {
+        const r = (await run(host, "demo")) as { status?: string }
+        return r.status === "running" ? r : undefined
+      }, 15000)
+      expect(resumed.status).toBe("running")
+    } finally {
+      await host.stop()
+    }
+  }, 60000)
 })
