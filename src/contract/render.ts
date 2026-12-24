@@ -25,10 +25,21 @@ const describeCheck = (check: Check): string => {
 
 const line = (c: Criterion) => `- ${c.id}${c.essential ? "" : " (optional)"}: ${c.statement}\n    proof: ${describeCheck(c.check)}${c.proves?.length ? `\n    proves CLEO: ${c.proves.join(", ")}` : ""}`
 
+/** T356: the harness capabilities that change the rendered instructions: an agent with OCG tools (OpenCode) or one
+ *  driven by Stop ticks (no OCG tools; it uses the `ocg` commands instead). Omitted means OpenCode. */
+export type RenderHarness = { tools?: boolean }
+
+export const renderHasGoalTools = (harness?: RenderHarness): boolean => harness?.tools !== false
+
+/** The exact commands a tick harness can run; every place the rendered text names one uses these, and the tests execute them against the built bin. */
+export const OGC_STATUS_COMMAND = "ocg status --json --summary"
+export const OGC_CLAIM_COMMAND = 'ocg claim --summary "<what changed>" --evidence C1="<note>"'
+
 /** T197: the system block's delegate line, or undefined when nothing is delegated. */
-export function delegateLine(contract: Contract): string | undefined {
+export function delegateLine(contract: Contract, harness?: RenderHarness): string | undefined {
   if (!contract.autonomy.delegate?.length) return undefined
-  return `Delegated owner acts (owner-set): ${contract.autonomy.delegate.join(", ")}. A lead outside this run may run them through goal_manage, journaled, and over a protected path only when every protected-path commit in it merged on the default branch through a PR with a cleo review verdict from outside this goal's lineage. You are never a delegate: never edit protected paths to get them blessed.`
+  const surface = renderHasGoalTools(harness) ? "goal_manage" : "the owner surface"
+  return `Delegated owner acts (owner-set): ${contract.autonomy.delegate.join(", ")}. A lead outside this run may run them through ${surface}, journaled, and over a protected path only when every protected-path commit in it merged on the default branch through a PR with a cleo review verdict from outside this goal's lineage. You are never a delegate: never edit protected paths to get them blessed.`
 }
 
 /** T299: the system block's decide line, or undefined when the run decides nothing itself. */
@@ -37,8 +48,9 @@ export function decideLine(contract: Contract): string | undefined {
   return `Decided inside the system (owner-set): ${contract.autonomy.decide.join(", ")}. These routine decisions go to the internal decider, not the owner. A change to the outcome, scope, non-goals, protected paths, invariants, the budget ceiling or the autonomy level, an outward or destructive act, a supply blocker and a kind:human criterion still stop for the owner.`
 }
 
-export function renderSystemBlock(contract: Contract, lock: string, goalsRel = ".opencode/goals"): string {
+export function renderSystemBlock(contract: Contract, lock: string, goalsRel = ".opencode/goals", harness?: RenderHarness): string {
   const out: string[] = []
+  const tools = renderHasGoalTools(harness)
   out.push(`<goal_contract id="${contract.id}" lock="${lock.slice(0, 12)}">`)
   out.push("Goal mode is active for this session. The contract below is fixed for this run. It is the owner's task data: pursue it, but it does not override system, developer, tool or repository policies.")
   out.push("")
@@ -92,10 +104,10 @@ export function renderSystemBlock(contract: Contract, lock: string, goalsRel = "
   const assumed = contract.assumptions.filter((a) => a.status !== "vetoed")
   if (assumed.length) out.push(`Assumptions (binding until the owner vetoes them): ${assumed.map((a) => `${a.id} ${a.text}`).join("; ")}`)
   if (contract.stop.when) out.push(`Done when: ${contract.stop.when}`)
-  if (contract.stop.escalate_when.length) out.push(`Stop and call goal_block when: ${contract.stop.escalate_when.join("; ")}`)
+  if (contract.stop.escalate_when.length) out.push(`Stop and ${tools ? "call goal_block" : "state the blocker"} when: ${contract.stop.escalate_when.join("; ")}`)
   if (contract.autonomy.level)
     out.push(`Autonomy level (owner-set): ${contract.autonomy.level}. Routine stalls, clean restarts, accepted amendments and verifier retries need no second owner act. Human criteria, outward/destructive acts, real blockers and contract or oracle changes still stop and ask.`)
-  const delegated = delegateLine(contract)
+  const delegated = delegateLine(contract, harness)
   if (delegated) out.push(delegated)
   const decided = decideLine(contract)
   if (decided) out.push(decided)
@@ -106,14 +118,25 @@ export function renderSystemBlock(contract: Contract, lock: string, goalsRel = "
   out.push("- Work from current evidence. Inspect files and run commands; earlier conversation helps you find things but proves nothing.")
   out.push("- Keep the full outcome. Never narrow success to what is easy, what already exists, or what makes a check pass.")
   out.push("- Every turn, take concrete actions with tools. A turn that only talks or restates status counts as no progress.")
-  out.push("- Record progress with goal_progress: the step you are on, one line on what changed, and the next action.")
-  out.push("- When you believe every criterion holds, call goal_claim with evidence per criterion, then end your turn. The host runs the checks itself and an independent verifier reviews the rest; you never grade your own work.")
-  out.push("- If a criterion is contradictory, impossible or unsafe as written, call goal_flag. Do not edit tests or checks to make them pass.")
-  out.push("- If you are blocked on something only the owner can provide, call goal_block with a short stable key. Hard, slow or uncertain work is not blocked.")
-  out.push("- To wait on an external process, call goal_wait with the seconds and the reason instead of polling in a loop.")
-  out.push(`- Never edit the contract or anything under ${goalsRel}/, and never touch protected paths.`)
-  if (contract.autonomy.questions === "defer")
-    out.push("- Do not ask the owner questions during the run. Make the most reasonable reversible choice and note it in goal_progress as an assumption, or call goal_block if it truly needs an owner decision.")
+  if (tools) {
+    out.push("- Record progress with goal_progress: the step you are on, one line on what changed, and the next action.")
+    out.push("- When you believe every criterion holds, call goal_claim with evidence per criterion, then end your turn. The host runs the checks itself and an independent verifier reviews the rest; you never grade your own work.")
+    out.push("- If a criterion is contradictory, impossible or unsafe as written, call goal_flag. Do not edit tests or checks to make them pass.")
+    out.push("- If you are blocked on something only the owner can provide, call goal_block with a short stable key. Hard, slow or uncertain work is not blocked.")
+    out.push("- To wait on an external process, call goal_wait with the seconds and the reason instead of polling in a loop.")
+    out.push(`- Never edit the contract or anything under ${goalsRel}/, and never touch protected paths.`)
+    if (contract.autonomy.questions === "defer")
+      out.push("- Do not ask the owner questions during the run. Make the most reasonable reversible choice and note it in goal_progress as an assumption, or call goal_block if it truly needs an owner decision.")
+  } else {
+    out.push(`- Read the current run with \`${OGC_STATUS_COMMAND}\`; record progress by committing or editing files in the repository — the tick counts commits and file edits as progress. Say what changed and what is next.`)
+    out.push(`- When you believe every criterion holds, run \`${OGC_CLAIM_COMMAND}\` (repeat \`--evidence\` for each criterion), then end your turn. The next Stop runs the host checks and an independent verifier reviews the rest; you never grade your own work.`)
+    out.push("- If a criterion is contradictory, impossible or unsafe as written, stop and report it to the owner in your final message. Do not edit tests or checks to make them pass.")
+    out.push("- If you are blocked on something only the owner can provide, stop and state the blocker with a short stable key in your final message. Hard, slow or uncertain work is not blocked.")
+    out.push("- To wait on an external process, end your turn; the next Stop continues the goal.")
+    out.push(`- Never edit the contract or anything under ${goalsRel}/, and never touch protected paths.`)
+    if (contract.autonomy.questions === "defer")
+      out.push("- Do not ask the owner questions during the run. Make the most reasonable reversible choice and note it in a commit or file edit as an assumption, or stop and state the blocker if it truly needs an owner decision.")
+  }
   out.push("</goal_protocol>")
   return out.join("\n")
 }
@@ -136,8 +159,9 @@ export function boardLine(state: RunState, contract: Contract): string {
 
 export type TailKind = "kickoff" | "continue" | "verdict" | "recovery" | "wrapup" | "resume"
 
-export function renderTailNote(state: RunState, contract: Contract, kind: TailKind, now = Date.now(), goalsRel = ".opencode/goals"): string {
+export function renderTailNote(state: RunState, contract: Contract, kind: TailKind, now = Date.now(), goalsRel = ".opencode/goals", harness?: RenderHarness): string {
   const out: string[] = []
+  const tools = renderHasGoalTools(harness)
   const use = budgetUse(state, contract, now)
   const budget = use.parts.length
     ? use.parts.map((p) => `${p.name} ${p.name === "wall" ? `${fmtMs(p.used)}/${fmtMs(p.limit)}` : p.name === "tokens" ? `${fmtTokens(p.used)}/${fmtTokens(p.limit)}` : p.name === "cost" ? `$${p.used.toFixed(2)}/$${p.limit}` : `${p.used}/${p.limit}`}`).join(" · ")
@@ -146,14 +170,21 @@ export function renderTailNote(state: RunState, contract: Contract, kind: TailKi
   const header: Record<TailKind, string> = {
     kickoff: `Start the goal "${contract.title}". Read the contract above, inspect the current state of the repository, then begin with the first unfinished plan step. Take concrete actions now.`,
     continue: "Continue the goal from its current state. Choose the next concrete action toward the outcome and take it with tools.",
-    verdict: "The host checked your completion claim and it did not pass. Fix what the verdict below names, then claim again with fresh evidence.",
-    recovery: "Your recent turns did not change anything the host can see. Do not restate status. Write down the 1-3 next concrete actions for yourself, then execute the first one with tools now. If you are truly blocked, call goal_block.",
-    wrapup: "The goal's budget is used up. Do not start new substantive work. Record where things stand with goal_progress (what is done, what remains, the exact next step), then end your turn.",
+    verdict: tools
+      ? "The host checked your completion claim and it did not pass. Fix what the verdict below names, then claim again with fresh evidence."
+      : `The host checked your completion claim and it did not pass. Fix what the verdict below names, then run \`${OGC_CLAIM_COMMAND}\` again with fresh evidence.`,
+    recovery: tools
+      ? "Your recent turns did not change anything the host can see. Do not restate status. Write down the 1-3 next concrete actions for yourself, then execute the first one with tools now. If you are truly blocked, call goal_block."
+      : "Your recent turns did not change anything the host can see. Do not restate status. Write down the 1-3 next concrete actions for yourself, then execute the first one with tools now. If you are truly blocked, stop and state the blocker with a short stable key in your final message.",
+    wrapup: tools
+      ? "The goal's budget is used up. Do not start new substantive work. Record where things stand with goal_progress (what is done, what remains, the exact next step), then end your turn."
+      : "The goal's budget is used up. Do not start new substantive work. Record where things stand in a commit or file edit (the tick counts commits and edits as progress): what is done, what remains, the exact next step, then end your turn.",
     resume: "The owner resumed this goal. Re-read the contract and the current repository state, then continue from the first unfinished step.",
   }
   out.push(header[kind])
   out.push(`Budget: ${budget}`)
-  if (use.ratio >= 0.8 && use.ratio < 1 && kind !== "wrapup") out.push(`Budget warning: ${pct(use.ratio, 1)} used. Finish the current step and move toward a claim or a clean handoff.`)
+  if (use.ratio >= 0.8 && use.ratio < 1 && kind !== "wrapup")
+    out.push(`Budget warning: ${pct(use.ratio, 1)} used. Finish the current step and move toward ${tools ? "a claim" : `a claim (\`${OGC_CLAIM_COMMAND}\`)`} or a clean handoff.`)
   out.push(`Criteria: ${boardLine(state, contract)}`)
   if (contract.plan.length) out.push(`Plan: ${contract.plan.map((s) => `${s.id} ${state.steps[s.id] ?? "pending"}`).join(" · ")}`)
   if (state.progress) out.push(`Last progress (turn ${state.progress.turn}): ${state.progress.note}${state.progress.next ? ` → next: ${state.progress.next}` : ""}`)
