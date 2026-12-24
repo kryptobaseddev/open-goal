@@ -186,3 +186,85 @@ test("T247: a copy OUT of an archive is a read; a copy into it is a write", () =
   // The live store keeps its documented copy-out limit: a cp source there is still read as a write by the pattern pass.
   expect(targetPaths("shell", { command: "cp .opencode/goals/demo/run.json /tmp/x" }, ALL, [], ARCHIVES)).toEqual([RUN])
 })
+
+// T360: follow-ups from the #173 review.
+const T360_ALL = [".cleo/goals", ".cleo/goals-archive", ".opencode/goals", ".opencode/goals-archive"] as const
+const T360_ARCHIVES = [".cleo/goals-archive", ".opencode/goals-archive"] as const
+const t360 = (command: string) => targetPaths("shell", { command }, T360_ALL, [], T360_ARCHIVES)
+
+test("T360: removals by find, xargs, a glob, a parent, git, a brace group and an unset variable reach the live store", () => {
+  const live = (command: string) => t360(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  for (const [tag, command] of [
+    ["find -delete", "find .opencode/goals -delete"],
+    ["find -exec rm", "find .opencode/goals -name '*.json' -exec rm {} \\;"],
+    ["find piped to xargs rm", "find .opencode/goals -name '*.json' | xargs rm"],
+    ["find of a parent piped to xargs -0 rm", "find .opencode -type f -print0 | xargs -0 rm -f"],
+    ["a glob that matches the store", "rm -rf .opencode/goal*"],
+    ["a parent of the store", "rm -rf .opencode"],
+    ["the project root", "rm -rf ."],
+    ["git checkout of a store file", "git checkout -- .opencode/goals/demo/run.json"],
+    ["git checkout of a commit's store file", "git checkout HEAD~1 .opencode/goals/demo/run.json"],
+    ["git restore of a store file", "git restore .opencode/goals/demo/ledger.jsonl"],
+    ["git rm of a store file", "git rm -q .opencode/goals/demo/run.json"],
+    ["time over a brace group", "time { rm -rf .opencode/goals; }"],
+    ["an unset variable as a whole operand inside the store", "cd .opencode/goals && rm -rf $SLUG"],
+    ["chmod -R of a parent", "chmod -R a-w .opencode"],
+    ["a parent with a trailing slash", "rm -rf .opencode/"],
+    ["a parent with doubled trailing slashes", "rm -rf ./.opencode//"],
+    ["find of a parent with a trailing slash", "find .opencode/ -delete"],
+    ["a cd with a trailing slash", "cd .opencode/ && rm -rf goals/"],
+    ["find with an escaped group", "find .opencode/goals \\( -name a -o -name b \\) -delete"],
+    ["find with a quoted group", "find .opencode/goals '(' -name a -o -name b ')' -exec rm {} +"],
+    ["a quote-paren-quote inside $( ) before a removal", 'x=$(basename "$f")"-x"; rm -rf .opencode/goals'],
+    ["a quoted paren in a string before a removal", 'n=$(echo "(" | wc -c); rm -rf .opencode/goals/demo'],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  expect(t360("rm -rf .opencode/")).toEqual([".opencode/goals"])
+  expect(t360("find .opencode/goals \\( -name a -o -name b \\) -delete")).toEqual([".opencode/goals"])
+  // A glob that also matches the archive names it, which is refused at all times, as a write into it.
+  expect(t360("rm -rf .opencode/goal*")).toEqual([".opencode/goals", ".opencode/goals-archive"])
+  // A parent's removal answers the live stores only: with no live goal it runs (app.ts refuses a store answer only for a live run).
+  expect(t360("rm -rf .opencode")).toEqual([".opencode/goals"])
+})
+
+test("T360: mkdir of a store, a note naming a store redirect, reads and ordinary cleanups are not writes", () => {
+  for (const [tag, command] of [
+    ["mkdir -p of the store", "mkdir -p .opencode/goals"],
+    ["mkdir -p inside the store", "mkdir -p .opencode/goals/new/evidence"],
+    ["a heredoc note naming a store redirect", "cat > notes.md <<'EOF'\necho x > .opencode/goals/demo/run.json\nrm -rf .opencode/goals\nEOF"],
+    ["a comment naming a store redirect", "echo ok # echo x > .opencode/goals/demo/run.json"],
+    ["a python heredoc that only reads", "python3 - <<'EOF'\nprint(open('.opencode/goals/demo/run.json').read())\nEOF"],
+    ["find -exec of a reader", "find .opencode/goals -name '*.json' -exec cat {} \\;"],
+    ["find piped to xargs grep", "find .opencode/goals -name '*.json' | xargs grep status"],
+    ["ls piped to xargs echo", "ls .opencode/goals | xargs echo"],
+    ["a dotless glob at the root", "rm -rf *"],
+    ["other folders", "rm -rf build/* node_modules dist/tmp"],
+    ["find of the root with a filter", "find . -name '*.pyc' -delete"],
+    ["chmod -R of the root", "chmod -R u+w ."],
+    ["git checkout of a branch", "git checkout main && git checkout -b feat"],
+    ["git checkout of the root", "git checkout ."],
+    ["an unset variable read in the store", "cd .opencode/goals && cat $F"],
+    ["an unset variable removed at the root", "rm -rf $BUILD_DIR"],
+    ["xargs fed by a command that is not a path producer", "gh run list --json databaseId --jq '.[0].databaseId' | xargs -I{} gh run view {}"],
+    ["a bracket class that is not a valid pattern", "rm -f 'notes[z-a].txt'"],
+    ["find with a group that only prints", "find .opencode/goals \\( -name a -o -name b \\) -print"],
+    ["find with a group elsewhere", "find src \\( -name a -o -name b \\) -delete"],
+    ["ls of a parent with a trailing slash", "ls .opencode/"],
+    ["a heredoc file that is only staged", "cat > notes.md <<'EOF'\necho x > .opencode/goals/demo/run.json\nEOF\ngit add notes.md"],
+    ["a heredoc script that writes elsewhere, then run", "cat > fix.py <<'EOF'\nprint(1)\nEOF\npython3 fix.py"],
+  ] as const) expect(t360(command), tag).toEqual([])
+})
+
+test("T360: a heredoc body fed to an interpreter or a shell is still read", () => {
+  expect(t360("python3 - <<'EOF'\nopen('.opencode/goals/demo/run.json','w').write('x')\nEOF")).toEqual([RUN])
+  expect(t360("bash <<EOF\necho x > .opencode/goals/demo/run.json\nEOF")).toEqual([RUN])
+  // An interpreter by absolute path, and a heredoc file the same command then runs.
+  expect(t360("/bin/bash <<EOF\necho x > .opencode/goals/demo/run.json\nEOF")).toEqual([RUN])
+  expect(t360("/usr/bin/python3 <<'EOF'\nopen('.opencode/goals/demo/run.json','w').write('x')\nEOF")).toEqual([RUN])
+  expect(t360("cat > fix.py <<EOF\nopen('.opencode/goals/demo/run.json','w').write('x')\nEOF\npython3 fix.py")).toEqual([RUN])
+  expect(t360("cat <<'EOF' > /tmp/fix.sh\necho x > .opencode/goals/demo/run.json\nEOF\nchmod +x /tmp/fix.sh && /tmp/fix.sh")).toEqual([RUN])
+  // Any later command naming the file that is not a reader runs it (bun run, npx tsx, input redirection); a continued line is one line.
+  expect(t360("cat > fix.ts <<'EOF'\necho x > .opencode/goals/demo/run.json\nEOF\nbun run fix.ts")).toEqual([RUN])
+  expect(t360("cat > fix.ts <<'EOF'\necho x > .opencode/goals/demo/run.json\nEOF\nnpx tsx fix.ts")).toEqual([RUN])
+  expect(t360("cat > fix.sh <<'EOF'\necho x > .opencode/goals/demo/run.json\nEOF\nbash < fix.sh")).toEqual([RUN])
+  expect(t360("python3 - \\\n<<'EOF'\nopen('.opencode/goals/demo/run.json','w').write('x')\nEOF")).toEqual([RUN])
+})
