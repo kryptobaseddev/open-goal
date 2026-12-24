@@ -363,11 +363,30 @@ if (sub === "claim") {
     if (eq > 0) evidence[pair.slice(0, eq)] = pair.slice(eq + 1)
   }
   // T212 (review round 1): the claim is resolved through the same session binding as the Stop tick, never "the newest
-  // run whichever session claims". An explicit --session wins; else the harness session the environment names (the
-  // harness vars CLEO itself reads: Claude Code and Codex); without one, a single live run may be claimed, several are
-  // refused rather than guessed.
+  // run whichever session claims". An explicit --session wins; else the harness session the environment names.
+  // T345: the environment is read for the harness actually running (CLEO_HOOK_PROVIDER), not by blind precedence — a
+  // Codex launched from a Claude Code shell inherits CLAUDE_CODE_SESSION_ID and also exports CODEX_THREAD_ID, and its
+  // claim must resolve its Codex session (or refuse as ambiguous), never another run's session. Without a declared
+  // harness, distinct session variables at once are refused with the fix (--session or CLEO_HOOK_PROVIDER); without any
+  // session, a single live run may be claimed and several are refused rather than guessed.
   const explicit = flag("--session")?.trim() || undefined
-  const envSession = [process.env.CLAUDE_CODE_SESSION_ID, process.env.CLAUDE_SESSION_ID, process.env.CODEX_THREAD_ID].map((v) => v?.trim()).find(Boolean)
+  const declaredHarness = tickAdapter(process.env).identity().name
+  const envPick = ((): { session?: string; ambiguous?: string } => {
+    const first = (...keys: string[]) => keys.map((key) => process.env[key]?.trim()).find(Boolean)
+    if (declaredHarness === "claude") return { session: first("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID") }
+    if (declaredHarness === "codex") return { session: first("CODEX_THREAD_ID") }
+    if (declaredHarness === "kimi") return {} // Kimi exports no session id; never borrow another harness's
+    const named = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID"]
+      .map((key) => ({ key, value: process.env[key]?.trim() ?? "" }))
+      .filter((x) => x.value)
+    if (new Set(named.map((x) => x.value)).size > 1) return { ambiguous: named.map((x) => x.key).join(", ") }
+    return { session: named[0]?.value }
+  })()
+  if (!explicit && envPick.ambiguous) {
+    console.error(`ocg claim: ambiguous harness session: ${envPick.ambiguous} are all set and CLEO_HOOK_PROVIDER names no harness; pass --session <harness session id> or set CLEO_HOOK_PROVIDER to the harness running this claim`)
+    process.exit(1)
+  }
+  const envSession = explicit ? undefined : envPick.session
   let live: RunState | undefined
   const log: string[] = []
   if (explicit ?? envSession) {
@@ -400,6 +419,13 @@ if (sub === "claim") {
       })
     if (states.length > 1) {
       console.error(`ocg claim: several live goals here (${states.map((state) => state.slug).sort().join(", ")}); pass --session <harness session id> to choose`)
+      process.exit(1)
+    }
+    // T345 review: Kimi exports no harness session id, so a claim under CLEO_HOOK_PROVIDER=kimi must never fall back to
+    // the only live run when that run is bound to another session; refuse it and name the fix.
+    if (declaredHarness === "kimi" && states.length === 1 && states[0]!.bound) {
+      const bound = states[0]!
+      console.error(`ocg claim: CLEO_HOOK_PROVIDER=kimi names no harness session and the only live goal ${bound.slug} is bound to another session (${bound.bound!.sessionID}); pass --session <harness session id> to claim your run`)
       process.exit(1)
     }
     live = newestRun(states)

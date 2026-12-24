@@ -39,16 +39,24 @@ verification: {mode: host}
 const dirs: string[] = []
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })))
 
+/** T345: clear the harness session variables of the process running this test (as tick-killed does), so the goal under
+ * test is never claimed for the session of the Claude Code or Codex shell that happens to run the suite. */
+function envWithoutSession(extra: Record<string, string> = {}): Record<string, string> {
+  const env = { ...(process.env as Record<string, string>) }
+  for (const key of ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID"]) delete env[key]
+  return { ...env, ...extra }
+}
+
 const git = (cwd: string, ...args: string[]) =>
   Bun.spawnSync(["git", ...args], {
     cwd,
     stdout: "pipe",
     stderr: "pipe",
-    env: { ...(process.env as Record<string, string>), GIT_AUTHOR_NAME: "harness", GIT_AUTHOR_EMAIL: "h@test.invalid", GIT_COMMITTER_NAME: "harness", GIT_COMMITTER_EMAIL: "h@test.invalid" },
+    env: envWithoutSession({ GIT_AUTHOR_NAME: "harness", GIT_AUTHOR_EMAIL: "h@test.invalid", GIT_COMMITTER_NAME: "harness", GIT_COMMITTER_EMAIL: "h@test.invalid" }),
   })
 
 async function ocg(root: string, args: string[], stdin = "") {
-  const proc = Bun.spawn([...runner, ...args], { cwd: root, stdin: "pipe", stdout: "pipe", stderr: "pipe" })
+  const proc = Bun.spawn([...runner, ...args], { cwd: root, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: envWithoutSession() })
   proc.stdin.write(stdin)
   await proc.stdin.end()
   const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])

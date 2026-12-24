@@ -23,6 +23,8 @@ export function directGoalCommand(text: string, slugs: readonly string[]): boole
     case "rebase": return rest.length <= 1 || rest.length === 2 && named(rest[0]!)
     // The owner blesses one protected path, optionally at one commit; a leading known slug may precede the path and commit.
     case "bless": return rest.length >= 1 && (rest.length <= 2 || rest.length === 3 && named(rest[0]!))
+    // T345: the owner moves a live run bound to a session that never stops to the session that will drive it: /goal rebind <slug> <harness session id>.
+    case "rebind": return rest.length === 2 && named(rest[0]!)
     case "approve": return /^C\d+(?:\s+[a-z0-9-]+)?$/i.test(arg)
     case "reject": return /^C\d+(?:\s|$)/i.test(arg)
     default: return false

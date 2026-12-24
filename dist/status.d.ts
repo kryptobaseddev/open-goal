@@ -88,6 +88,16 @@ export type CleoRollup = {
 export declare const STATUS_SCHEMA_VERSION = 1
 export type StatusCriterion = { id: string; statement: string; status: CriterionStatus; essential: boolean; invariant: boolean; by: string | null; detail: string | null }
 
+/** T345: a run bound to a harness session: the bound session, how many Stops came from it (0 = none arrived), and a note. */
+export type BoundRunStatus = {
+  harness: string
+  sessionID: string
+  at: number
+  stops: number
+  seen: boolean
+  note: string
+}
+
 /** What `ocg status --json` prints (no slug): the live goal, else the newest finished one, else status "none". */
 export type GoalStatusJson = {
   schemaVersion: typeof STATUS_SCHEMA_VERSION
@@ -97,6 +107,7 @@ export type GoalStatusJson = {
   status: Status | "none"
   priority?: "low" | "medium" | "high"
   harness?: HarnessIdentity
+  bound?: BoundRunStatus
   turn: number
   reason: string | null
   criteria: StatusCriterion[]
@@ -132,6 +143,7 @@ export type GoalStateJson = {
   holds: GoalHold[]
   updatedAt: number | null
   provenance?: StartProvenance
+  bound?: BoundRunStatus
 }
 
 /** A status read with no honest answer: E_STATUS (not a goal id) or E_STATE_CORRUPT (an unreadable run.json). */

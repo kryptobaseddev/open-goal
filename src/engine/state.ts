@@ -204,7 +204,7 @@ export function setStatus(state: RunState, status: Status, reason?: string, now 
   return state
 }
 
-export type OwnerAction = "pause" | "resume" | "abort" | "verify" | "approve" | "reject" | "amend" | "archive" | "revert" | "rebase" | "bless"
+export type OwnerAction = "pause" | "resume" | "abort" | "verify" | "approve" | "reject" | "amend" | "archive" | "revert" | "rebase" | "bless" | "rebind"
 
 /** Owner transitions; returns an error string when the action does not apply. */
 export function ownerCan(state: RunState, action: OwnerAction): string | undefined {
@@ -236,6 +236,9 @@ export function ownerCan(state: RunState, action: OwnerAction): string | undefin
     case "approve":
     case "reject":
       return isTerminal(state.status) ? `goal is ${state.status}` : undefined
+    case "rebind":
+      // T345: the owner may move a live run's bound harness session (a session that never stops), but not mid-verification.
+      return isTerminal(state.status) ? `goal is ${state.status}; a finished run has no session to rebind` : state.status === "verifying" ? "goal is verifying; wait for its verdict before rebinding its session" : undefined
   }
 }
 

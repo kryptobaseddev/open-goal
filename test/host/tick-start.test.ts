@@ -38,6 +38,15 @@ afterAll(() => {
   for (const d of dirs) rmSync(d, { recursive: true, force: true })
 })
 
+/** T345: the harness session variables of the process running this test are not inherited by the goal under test (the
+ * tick-killed test clears the same three): run from inside Claude Code, CLAUDE_CODE_SESSION_ID would otherwise name a
+ * session the run is not bound to on its claim. */
+function envWithoutSession(extra: Record<string, string> = {}): Record<string, string> {
+  const env = { ...(process.env as Record<string, string>) }
+  for (const key of ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID"]) delete env[key]
+  return { ...env, ...extra }
+}
+
 /** A real project holding only a contract: no run record, as a goal waits before its start. */
 function project(goal: string, slug = SLUG) {
   const root = mkdtempSync(join(tmpdir(), "ocg-start-"))
@@ -51,7 +60,7 @@ function project(goal: string, slug = SLUG) {
       cwd: root,
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...(process.env as Record<string, string>), GIT_AUTHOR_NAME: "harness", GIT_AUTHOR_EMAIL: "h@test.invalid", GIT_COMMITTER_NAME: "harness", GIT_COMMITTER_EMAIL: "h@test.invalid" },
+      env: envWithoutSession({ GIT_AUTHOR_NAME: "harness", GIT_AUTHOR_EMAIL: "h@test.invalid", GIT_COMMITTER_NAME: "harness", GIT_COMMITTER_EMAIL: "h@test.invalid" }),
     })
   git("init", "-q", "-b", "main")
   git("add", ".")
@@ -70,7 +79,7 @@ function project(goal: string, slug = SLUG) {
 
 /** The bin as the dispatcher and an agent run it: this harness declared, the Stop JSON on stdin. */
 async function ocg(root: string, args: string[], stdin = "", extraEnv: Record<string, string> = {}) {
-  const proc = Bun.spawn([...runner, ...args], { cwd: root, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...(process.env as Record<string, string>), CLEO_HOOK_PROVIDER: "claude-code", ...extraEnv } })
+  const proc = Bun.spawn([...runner, ...args], { cwd: root, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: envWithoutSession({ CLEO_HOOK_PROVIDER: "claude-code", ...extraEnv }) })
   proc.stdin.write(stdin)
   await proc.stdin.end()
   const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])

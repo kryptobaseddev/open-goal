@@ -1,0 +1,228 @@
+import { afterAll, describe, expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { applyOwnerAction, type OwnerActionHost } from "../../src/engine/owner-actions"
+import { resolveOwnerTarget } from "../../src/engine/owner-target"
+import { ownerCan, type RunState } from "../../src/engine/state"
+import { Store } from "../../src/engine/store"
+import { directGoalCommand } from "../../src/server/intent"
+import { boundStatusOf } from "../../src/cli/goal-state"
+
+// T345 — session binding follow-ups from #167:
+//   * `ocg claim` with both CLAUDE_CODE_SESSION_ID and CODEX_THREAD_ID set resolves the session of the harness actually
+//     running (CLEO_HOOK_PROVIDER), or refuses as ambiguous with a named fix, and never replaces another run's claim;
+//   * a run started with a --session that never stops is not silently goal-less: `ocg status` and the ledger name the
+//     bound session and that no Stop from it has arrived, and the owner can rebind it with `ocg rebind`.
+
+const BIN = join(import.meta.dir, "..", "..", "cli", "ocg.ts")
+const BUN = Bun.which("bun")
+const STOP_A = JSON.stringify({ hook_event_name: "Stop", session_id: "ses_A" })
+const STOP_B = JSON.stringify({ hook_event_name: "Stop", session_id: "ses_B" })
+const STOP_C = JSON.stringify({ hook_event_name: "Stop", session_id: "ses_C" })
+
+const dirs: string[] = []
+afterAll(() => {
+  for (const d of dirs) rmSync(d, { recursive: true, force: true })
+})
+
+const goalText = (id: string) =>
+  `schema: goal/v1\nid: ${id}\ntitle: ${id} goal\nintent:\n  verbatim: "x"\noutcome: y\nnon_goals: [z]\ncriteria:\n  - id: C1\n    statement: s\n    check: {kind: file, path: "ok.txt"}\nplan:\n  - {id: S1, title: do it, proves: [C1]}\n`
+
+function project(slugs: string[]) {
+  const root = mkdtempSync(join(tmpdir(), "ocg-t345-"))
+  dirs.push(root)
+  writeFileSync(join(root, "README.md"), "# t345\n")
+  for (const id of slugs) {
+    mkdirSync(join(root, ".opencode", "goals", id), { recursive: true })
+    writeFileSync(join(root, ".opencode", "goals", id, "goal.yaml"), goalText(id))
+  }
+  const env = { ...(process.env as Record<string, string | undefined>) }
+  for (const key of ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "CLEO_GOAL_TICK_DEADLINE_MS", "CLEO_GOAL_TICK_TIMEOUT_MS"]) delete env[key]
+  env.CLEO_HOOK_PROVIDER = "claude-code"
+  env.GIT_AUTHOR_NAME = env.GIT_AUTHOR_NAME ?? "test"
+  env.GIT_AUTHOR_EMAIL = env.GIT_AUTHOR_EMAIL ?? "test@test.invalid"
+  env.GIT_COMMITTER_NAME = env.GIT_COMMITTER_NAME ?? "test"
+  env.GIT_COMMITTER_EMAIL = env.GIT_COMMITTER_EMAIL ?? "test@test.invalid"
+  for (const args of [["init", "-q", "-b", "main"], ["add", "."], ["commit", "-q", "-m", "chore: seed"]]) {
+    const r = spawnSync("git", args, { cwd: root, env, encoding: "utf8" })
+    if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`)
+  }
+  const run = (slug: string) => JSON.parse(readFileSync(join(root, ".opencode", "goals", slug, "run.json"), "utf8")) as RunState
+  const ledger = (slug: string) =>
+    readFileSync(join(root, ".opencode", "goals", slug, "ledger.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Record<string, unknown>)
+  const bin = (args: string[], over: Record<string, string> = {}, stdin?: string) => {
+    const r = spawnSync(BUN!, [BIN, ...args], { cwd: root, env: { ...env, ...over }, input: stdin, encoding: "utf8", timeout: 30_000 })
+    return { code: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" }
+  }
+  const start = (slug: string, session: string) => {
+    const r = spawnSync(BUN!, [BIN, "start", slug, "--session", session], { cwd: root, env, encoding: "utf8", timeout: 60_000 })
+    if (r.status !== 0) throw new Error(`ocg start ${slug}: ${r.stderr}${r.stdout}`)
+    return JSON.parse(r.stdout) as { ok: boolean; slug: string; sessionID: string; harness: string }
+  }
+  return { root, env, run, ledger, bin, start }
+}
+
+describe("ocg claim picks the harness actually running, never another run's session (T345 AC2)", () => {
+  test.skipIf(!BUN)("both CLAUDE_CODE_SESSION_ID and CODEX_THREAD_ID set: the declared Codex claim lands on its Codex run, the declared Claude claim on its Claude run, and an undeclared environment refuses with the fix", () => {
+    const f = project(["alpha", "beta"])
+    f.start("alpha", "ses_A")
+    f.start("beta", "ses_B")
+    const both = { CLAUDE_CODE_SESSION_ID: "ses_A", CODEX_THREAD_ID: "ses_B" }
+    // both set, no harness declared: refuse as ambiguous, name the variables and the fix, and write nothing
+    const ambiguous = f.bin(["claim", "--summary", "which?", "--evidence", "C1=ok"], { ...both, CLEO_HOOK_PROVIDER: "" })
+    expect(ambiguous.code).toBe(1)
+    expect(ambiguous.stderr).toContain("ambiguous harness session")
+    expect(ambiguous.stderr).toContain("CLAUDE_CODE_SESSION_ID")
+    expect(ambiguous.stderr).toContain("CODEX_THREAD_ID")
+    expect(ambiguous.stderr).toContain("--session <harness session id>")
+    expect(ambiguous.stderr).toContain("CLEO_HOOK_PROVIDER")
+    expect(f.run("alpha").claim).toBeUndefined()
+    expect(f.run("beta").claim).toBeUndefined()
+    // declared Codex (a Codex launched from a Claude Code shell): CODEX_THREAD_ID wins, beta is claimed, alpha untouched
+    const codex = f.bin(["claim", "--summary", "beta work", "--evidence", "C1=ok"], { ...both, CLEO_HOOK_PROVIDER: "codex" })
+    expect(codex.code).toBe(0)
+    expect(JSON.parse(codex.stdout)).toMatchObject({ ok: true, slug: "beta" })
+    expect(f.run("beta").claim?.summary).toBe("beta work")
+    expect(f.run("alpha").claim).toBeUndefined()
+    // declared Claude Code with both set: CLAUDE_CODE_SESSION_ID wins; alpha is claimed and beta's claim is not replaced
+    const claude = f.bin(["claim", "--summary", "alpha work", "--evidence", "C1=ok"], { ...both, CLEO_HOOK_PROVIDER: "claude-code" })
+    expect(claude.code).toBe(0)
+    expect(JSON.parse(claude.stdout)).toMatchObject({ ok: true, slug: "alpha" })
+    expect(f.run("alpha").claim?.summary).toBe("alpha work")
+    expect(f.run("beta").claim?.summary).toBe("beta work")
+    // explicit --session still wins over the environment
+    const explicit = f.bin(["claim", "--summary", "explicit beta", "--evidence", "C1=ok", "--session", "ses_B"], { ...both, CLEO_HOOK_PROVIDER: "claude-code" })
+    expect(explicit.code).toBe(0)
+    expect(JSON.parse(explicit.stdout)).toMatchObject({ ok: true, slug: "beta" })
+    expect(f.run("beta").claim?.summary).toBe("explicit beta")
+    expect(f.run("alpha").claim?.summary).toBe("alpha work")
+
+    // a claim under CLEO_HOOK_PROVIDER=kimi (no harness session of its own) must not land on the only live run when
+    // it is bound to another session; it refuses and names the fix
+    const k = project(["alpha"])
+    k.start("alpha", "ses_A")
+    const kimi = k.bin(["claim", "--summary", "kimi claim", "--evidence", "C1=ok"], { CLEO_HOOK_PROVIDER: "kimi" })
+    expect(kimi.code).toBe(1)
+    expect(kimi.stderr).toContain("CLEO_HOOK_PROVIDER=kimi")
+    expect(kimi.stderr).toContain("bound to another session (ses_A)")
+    expect(kimi.stderr).toContain("--session <harness session id>")
+    expect(k.run("alpha").claim).toBeUndefined()
+  }, 90_000)
+})
+
+describe("a bound run whose session never stops is visible in status and the ledger, and its owner can rebind it (T345 AC3)", () => {
+  test.skipIf(!BUN)("ocg start --session ses_A with no Stop from ses_A: status and ledger name the bound session and the unseen Stop; the owner's /goal rebind to ses_B lets its Stop drive it; status then counts the Stop", async () => {
+    const f = project(["alpha"])
+    expect(f.start("alpha", "ses_A")).toMatchObject({ ok: true, slug: "alpha", sessionID: "ses_A", harness: "claude" })
+    const started = f.ledger("alpha")
+    expect(started.find((e) => e.type === "start")).toMatchObject({ sessionID: "ses_A", boundSessionID: "ses_A", boundHarness: "claude" })
+
+    // ocg status (live and by slug) names the bound session and that no Stop from it has arrived
+    for (const args of [["status", "--json"], ["status", "--json", "alpha"]]) {
+      const s = f.bin(args)
+      expect(s.code, args.join(" ")).toBe(0)
+      const json = JSON.parse(s.stdout)
+      expect(json.bound).toMatchObject({ harness: "claude", sessionID: "ses_A", stops: 0, seen: false })
+      expect(json.bound.note).toBe("bound to harness session ses_A; no Stop from it has arrived")
+    }
+
+    // another session's Stop does not drive it (no goal), and the ledger records the unseen bound session once
+    const foreign = f.bin(["tick"], {}, STOP_B)
+    expect(foreign.code).toBe(0)
+    expect(foreign.stdout).toBe("")
+    expect(f.run("alpha").turn).toBe(0)
+    expect(f.run("alpha").bound).toMatchObject({ sessionID: "ses_A" })
+    const unseen = f.ledger("alpha").filter((e) => e.type === "bound-unseen")
+    expect(unseen).toHaveLength(1)
+    expect(unseen[0]).toMatchObject({ type: "bound-unseen", boundSessionID: "ses_A", boundAt: expect.any(Number), fromSessionID: "ses_B", turn: 0 })
+    expect(String(unseen[0]!.text)).toContain("bound to harness session ses_A")
+    expect(String(unseen[0]!.text)).toContain("no Stop from it has arrived")
+    // a Stop from another foreign session is not logged again: one bound-unseen line per binding
+    f.bin(["tick"], {}, STOP_C)
+    expect(f.ledger("alpha").filter((e) => e.type === "bound-unseen")).toHaveLength(1)
+
+    // the owner's typed command /goal rebind alpha ses_B resolves to this goal and the new session
+    expect(directGoalCommand("rebind alpha ses_B", ["alpha"])).toBe(true)
+    expect(directGoalCommand("rebind ses_B", ["alpha"])).toBe(false)
+    const target = resolveOwnerTarget({ action: "rebind", arg: "alpha ses_B", live: [f.run("alpha")], owned: new Set(), known: new Set(["alpha"]) })
+    expect(target).toMatchObject({ arg: "ses_B", state: { slug: "alpha" } })
+    if (!("state" in target)) throw new Error("owner target not resolved")
+    expect(ownerCan({ ...target.state, status: "verifying" }, "rebind")).toContain("wait for its verdict")
+    expect(ownerCan({ ...target.state, status: "complete" }, "rebind")).toContain("finished run")
+    // the owner action moves the binding and writes the rebound ledger line
+    const store = new Store(f.root)
+    const host = {
+      persist(state: RunState, options?: { announce?: Array<Record<string, unknown>> }) {
+        const w = store.writeRun(state)
+        if (w.written) for (const e of options?.announce ?? []) store.ledger(state.slug, e as any)
+        return w
+      },
+      async transcript() {},
+    } as unknown as OwnerActionHost
+    const state = store.readRun("alpha")!
+    const noSession = await applyOwnerAction(host, { sessionID: "ses_owner", action: "rebind", arg: "", state, contract: undefined })
+    expect(noSession.ok).toBe(false)
+    expect(noSession.message).toContain("Usage: /goal rebind <slug> <harness session id>")
+    const rebound = await applyOwnerAction(host, { sessionID: "ses_owner", action: "rebind", arg: target.arg, state, contract: undefined })
+    expect(rebound.ok).toBe(true)
+    expect(rebound.message).toContain("rebound to harness session ses_B (was ses_A)")
+    expect(f.run("alpha").bound).toMatchObject({ sessionID: "ses_B", harness: "claude" })
+    expect(f.ledger("alpha").findLast((e) => e.type === "rebound")).toMatchObject({ type: "rebound", fromSessionID: "ses_A", toSessionID: "ses_B", by: "owner", actorSessionID: "ses_owner", source: "owner-command" })
+    const afterRebind = JSON.parse(f.bin(["status", "--json", "alpha"]).stdout)
+    expect(afterRebind.bound).toMatchObject({ sessionID: "ses_B", stops: 0, seen: false })
+    expect(afterRebind.bound.note).toBe("bound to harness session ses_B; no Stop from it has arrived")
+
+    // now ses_B's Stop drives it; the turn is attributed to the bound session and status counts it
+    const driven = f.bin(["tick"], {}, STOP_B)
+    expect(driven.code).toBe(0)
+    expect(JSON.parse(driven.stdout.trim()).decision).toBe("block")
+    expect(f.run("alpha").turn).toBe(1)
+    expect(f.ledger("alpha").find((e) => e.type === "turn")).toMatchObject({ type: "turn", kind: "tick", boundSessionID: "ses_B" })
+    const seenStatus = JSON.parse(f.bin(["status", "--json", "alpha"]).stdout)
+    expect(seenStatus.bound).toMatchObject({ sessionID: "ses_B", stops: 1, seen: true })
+    expect(seenStatus.bound.note).toBe("bound to harness session ses_B; 1 Stop arrived")
+
+    // the old session's Stop is now no goal for it and leaves the run untouched
+    const stale = f.bin(["tick"], {}, STOP_A)
+    expect(stale.stdout).toBe("")
+    expect(f.run("alpha").turn).toBe(1)
+
+    // T345 review: rebind after turns: the new binding starts unseen (status counts only tagged turns since the rebind),
+    // and a foreign Stop writes a new bound-unseen line for the new binding; untagged pre-T345 turns never count.
+    const afterTurn = store.readRun("alpha")!
+    const again = await applyOwnerAction(host, { sessionID: "ses_owner", action: "rebind", arg: "ses_C", state: afterTurn, contract: undefined })
+    expect(again.ok).toBe(true)
+    const statusC = JSON.parse(f.bin(["status", "--json", "alpha"]).stdout)
+    expect(statusC.bound).toMatchObject({ sessionID: "ses_C", stops: 0, seen: false })
+    expect(statusC.bound.note).toBe("bound to harness session ses_C; no Stop from it has arrived")
+    f.bin(["tick"], {}, STOP_A)
+    const unseenAfter = f.ledger("alpha").filter((e) => e.type === "bound-unseen")
+    expect(unseenAfter).toHaveLength(2)
+    expect(unseenAfter[1]).toMatchObject({ boundSessionID: "ses_C", boundAt: expect.any(Number), fromSessionID: "ses_A" })
+    // only turns tagged with ses_C count; a pre-T345 untagged turn is not a Stop of the new binding
+    const untagged = [...(f.ledger("alpha") as unknown as Array<Record<string, unknown>>), { type: "turn", turn: 2, kind: "tick" }]
+    expect(boundStatusOf(f.run("alpha"), untagged as any)).toMatchObject({ sessionID: "ses_C", stops: 0, seen: false })
+  }, 90_000)
+
+  test("a refused stale write during rebind is reported and leaves the binding unchanged (T345 review)", async () => {
+    const f = project(["alpha"])
+    f.start("alpha", "ses_A")
+    const state = f.run("alpha")
+    const host = {
+      persist: () => ({ written: false, reason: "stale", mine: { revision: 1 }, disk: { revision: 2 } }),
+      transcript: async () => {},
+    } as unknown as OwnerActionHost
+    const refused = await applyOwnerAction(host, { sessionID: "ses_owner", action: "rebind", arg: "ses_B", state, contract: undefined })
+    expect(refused.ok).toBe(false)
+    expect(refused.message).toContain("Could not rebind")
+    expect(refused.message).toContain("generation 2 is on disk")
+    expect(refused.message).toContain("Nothing was changed")
+    expect(state.bound).toMatchObject({ sessionID: "ses_A" })
+  })
+})

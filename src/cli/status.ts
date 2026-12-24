@@ -9,9 +9,9 @@ import { aggregate, workstreamRows } from "../engine/workstreams"
 import { cleoReader, readRollup, rollupInput, type CleoReader, type CleoRollup, type CleoRollupTargets, type GoalCriterionRollup } from "../engine/cleo-rollup"
 import { Store } from "../engine/store"
 import { cleoRunner } from "./cleo-runner"
-import { goalState, type GoalStateJson } from "./goal-state"
+import { boundStatusOf, goalState, type BoundRunStatus, type GoalStateJson } from "./goal-state"
 
-export { GoalStateError, GOAL_STATE_SCHEMA, type GoalStateJson, type GoalHold } from "./goal-state"
+export { GoalStateError, GOAL_STATE_SCHEMA, type BoundRunStatus, type GoalStateJson, type GoalHold } from "./goal-state"
 export type { CleoReader, CleoTaskRecord, CleoEvidenceAtom, CleoSagaMember, CleoSagaCounts, CleoRollup } from "../engine/cleo-rollup"
 
 export const STATUS_SCHEMA_VERSION = 1
@@ -35,6 +35,8 @@ export type GoalStatusJson = {
   priority?: "low" | "medium" | "high"
   /** Which harness produced this run and what it can do; optional, so a run without it keeps schemaVersion 1. */
   harness?: HarnessIdentity
+  /** T345: optional and additive; present only for a run bound to a harness session. */
+  bound?: BoundRunStatus
   turn: number
   reason: string | null
   criteria: StatusCriterion[]
@@ -115,6 +117,16 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
   const states = Object.values(run.criteria).filter((c) => c && typeof c === "object")
   const budget = contract ? budgetUse(run, contract, now) : { ratio: 0, parts: [] }
   const workstreams = contract ? workstreamRows(contract, run.workstreams) : []
+  let bound: BoundRunStatus | undefined
+  if (run.bound) {
+    let events: ReturnType<Store["recent"]> = []
+    try {
+      events = store.recent(run.slug, 5000)
+    } catch {
+      events = []
+    }
+    bound = boundStatusOf(run, events)
+  }
   return {
     schemaVersion: STATUS_SCHEMA_VERSION,
     goal: run.slug,
@@ -123,6 +135,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     status: run.status,
     ...(run.priority ? { priority: run.priority } : {}),
     ...(run.harness ? { harness: run.harness } : {}),
+    ...(bound ? { bound } : {}),
     turn: run.turn,
     reason: run.reason ?? null,
     criteria,
