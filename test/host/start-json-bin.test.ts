@@ -73,7 +73,21 @@ describe.skipIf(!Bun.which("node"))("node dist/cli.js start --json (T266)", () =
     expect(started.stderr).toContain("ocg start: started driven")
     const status = await bin(p.root, ["status", "--json", "driven"])
     expect(status.code).toBe(0)
-    expect(one(status.stdout)).toEqual({ schema: "open-goal.status/v1", slug: "driven", state: "live", status: "running", runId: body.runId, lock: body.lock, harness: "unknown", turn: 0, lastTick: null, holds: [], updatedAt: expect.any(Number) })
+    expect(one(status.stdout)).toEqual({
+      schema: "open-goal.status/v1",
+      slug: "driven",
+      state: "live",
+      status: "running",
+      runId: body.runId,
+      lock: body.lock,
+      harness: "unknown",
+      turn: 0,
+      lastTick: null,
+      holds: [],
+      updatedAt: expect.any(Number),
+      // T345: a run started for a session is sealed to it; status names the bound session and that no Stop arrived yet.
+      bound: { harness: "unknown", sessionID: "ses_worker", at: expect.any(Number), stops: 0, seen: false, note: "bound to harness session ses_worker; no Stop from it has arrived" },
+    })
     // a second start is refused with its code, a non-zero exit, and no prose on stdout
     const again = await bin(p.root, ["start", "driven", "--session", "ses_other", "--json"], { CLEO_HOOK_PROVIDER: "claude-code" })
     expect(again.code).toBe(1)
