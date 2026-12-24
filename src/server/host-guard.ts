@@ -164,7 +164,7 @@ const hasBar = (text: string) => /\|/.test(text.replace(/\\.|'[^']*'|"(?:\\.|[^"
 const GROUP_KEYWORDS = /^(?:if|then|else|elif|fi|do|done|while|until|for|in|case|esac|function|time|coproc|repeat|select|exec|nohup|command|builtin|sudo|env|-p|[0-9]+|!|\{|\})$/
 
 /** Keywords before a command's name. "for" and "select" are not among them: their word list is judged as a write (round 4). */
-const NAME_KEYWORDS = /^(?:if|then|else|elif|fi|do|done|while|until|case|esac|function|coproc|repeat|[0-9]+|!|\{|\})$/
+export const NAME_KEYWORDS = /^(?:if|then|else|elif|fi|do|done|while|until|case|esac|function|coproc|repeat|[0-9]+|!|\{|\})$/
 /** The options of a prefix command that take the next word as their value. */
 const PREFIX_VALUES: Record<string, RegExp> = { sudo: /^-[ugCDhprTU]$/, env: /^-[uCS]$/, nice: /^-n$/, timeout: /^-[sk]$/, stdbuf: /^-[ioe]$/ }
 
