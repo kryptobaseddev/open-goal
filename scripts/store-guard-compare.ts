@@ -133,7 +133,24 @@ try {
   ]
   // Lost refusals the working tree means: mkdir of a store, and a heredoc note that is never run.
   const notes = ["mkdir -p .opencode/goals", "mkdir -p .opencode/goals/", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF\ngit add notes.md"]
-  const meantAllowed = new Set([...notes, ...later("git add @"), ...later("cat @")])
+  // T371: pipe-adjacent find groups, cat-to-shell, copied/moved and python -m heredoc scripts, quoted/tsx/continued
+  // interpreters, and a note passed as data.
+  const heredoc = (body: string, laterText: string, file = "fix.sh") => `cat > ${file} <<'EOF'\n${body}\nEOF\n${laterText}`
+  const t371 = [
+    "find .opencode/goals \\( -name a -o -name b \\)|xargs rm", "find .opencode/goals \\( -name a -o -name b \\);xargs rm",
+    "find .opencode/goals \\( -name a -o -name b \\)&xargs rm",
+    heredoc("echo x > " + W, "cat fix.sh | bash"), heredoc("echo x > " + W, "cat fix.sh | sh"),
+    heredoc("echo x > " + W, "cp fix.sh /tmp/run.sh\nbash /tmp/run.sh"), heredoc("echo x > " + W, "mv fix.sh /tmp/run.sh && sh /tmp/run.sh"),
+    heredoc("open('" + W + "','w').write('x')", "python3 -m fix", "fix.py"),
+    `"$PY" - <<'EOF'\nopen('${W}','w').write('x')\nEOF`, `tsx - <<'EOF'\nrequire('fs').writeFileSync('${W}','x')\nEOF`,
+    `npx tsx - <<'EOF'\nrequire('fs').writeFileSync('${W}','x')\nEOF`,
+    `"$PY" \\\n - <<'EOF'\nopen('${W}','w').write('x')\nEOF`, `tsx \\\n - <<'EOF'\nrequire('fs').writeFileSync('${W}','x')\nEOF`,
+    heredoc("echo x > " + W, "cp fix.sh /tmp/run.sh\ncat /tmp/run.sh"),
+    heredoc("echo x > " + W, "gh pr create --body-file note.md", "note.md"), heredoc("echo x > " + W, "git commit -F note.md", "note.md"),
+  ]
+  // Lost refusals the working tree means: mkdir of a store, and a heredoc note that is never run or is passed as data.
+  const dataNotes = [heredoc("echo x > " + W, "gh pr create --body-file note.md", "note.md"), heredoc("echo x > " + W, "git commit -F note.md", "note.md")]
+  const meantAllowed = new Set([...notes, ...dataNotes, ...later("git add @"), ...later("cat @")])
   // T363 round 2: an absolute parent glob that can match an archive is intended to be refused even with no live goal
   // (the base read absolute paths without the project root); every other gained refusal with no live goal is a regression.
   const meantGained = new Set(["rm -rf /tmp/project/.opencode/goal*", "rm -rf /tmp/project/.opencode/*"])
@@ -173,6 +190,7 @@ try {
   run("interpreter heredocs", fed)
   run("heredoc file then run", runLater)
   run("T363 git clean, shell -c, store parents and sudo", t363)
+  run("T371 pipe-adjacent find, script flows and data notes", t371)
 } finally {
   spawnSync("git", ["worktree", "remove", "--force", baseTree], { cwd: repo })
   rmSync(tmp, { recursive: true, force: true })

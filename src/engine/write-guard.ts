@@ -35,8 +35,8 @@ export function shellWriteTargets(input: string, goalsRel: readonly string[] = [
       // copied TO: as a source it is only read, and with -t the directory comes first (the host guard parses that for real)
       new RegExp(`\\bcp\\b(?![^|;&]*\\s-t[\\s=])[^|;&]*[^\\s'"]*${name}(?![\\w.-])['"]?\\s*(?:$|[|;&)#])`),
       new RegExp(`['"][^'"]*${name}['"]\\s*,\\s*['"][wa]`), // open('<path>', 'w')
-      new RegExp(`\\b(?:python3?|node|bun|deno|ruby|perl|php)\\b[\\s\\S]*(?:\\.write\\(|open\\([^)]*['"][wa]|writeFile|appendFile|createWriteStream|unlink|remove|rename|>>?)[\\s\\S]*${name}(?![\\w.-])`),
-      new RegExp(`\\b(?:python3?|node|bun|deno|ruby|perl|php)\\b[\\s\\S]*${name}(?![\\w.-])[\\s\\S]*?(?:\\.write\\(|open\\([^)]*['"][wa]|writeFile|appendFile|createWriteStream|unlink|remove|rename)`),
+      new RegExp(`\\b(?:python3?|node|bun|deno|ruby|perl|php|tsx|ts-node|ts-node-esm)\\b[\\s\\S]*(?:\\.write\\(|open\\([^)]*['"][wa]|writeFile|appendFile|createWriteStream|unlink|remove|rename|>>?)[\\s\\S]*${name}(?![\\w.-])`),
+      new RegExp(`\\b(?:python3?|node|bun|deno|ruby|perl|php|tsx|ts-node|ts-node-esm)\\b[\\s\\S]*${name}(?![\\w.-])[\\s\\S]*?(?:\\.write\\(|open\\([^)]*['"][wa]|writeFile|appendFile|createWriteStream|unlink|remove|rename)`),
     ]
     if (writeish.some((pattern) => pattern.test(command))) found.add(file)
   }
@@ -56,14 +56,14 @@ export function shellWriteTargets(input: string, goalsRel: readonly string[] = [
           ? new RegExp(`\\b(?:mv|install|rm|truncate|touch|chmod|chown|ln|dd)\\b[^|;&]*${escaped}|\\bcp\\b[^|;&]*\\s['"]?${escaped}['"]?\\s*(?:$|[|;&)#])`) // an archive: copied INTO only
           : new RegExp(`\\b(?:mv|cp|install|rm|truncate|touch|chmod|chown|ln|dd)\\b[^|;&]*${escaped}`), // move/remove/replace
         new RegExp(`[|>]\\s*['\"]?${escaped}`),
-        new RegExp(`\\b(?:python3?|node|bun|deno|ruby|perl|php)\\b[\s\S]*${escaped}[\s\S]*?(?:\\.write\\(|open\\([^)]*['\"][wa]|writeFile|appendFile|createWriteStream|>>?)`),
-        new RegExp(`\\b(?:python3?|node|bun|deno|ruby|perl|php)\\b[\s\S]*?(?:\\.write\\(|open\\([^)]*['\"][wa]|writeFile|appendFile|createWriteStream)[\s\S]*${escaped}`),
+        new RegExp(`\\b(?:python3?|node|bun|deno|ruby|perl|php|tsx|ts-node|ts-node-esm)\\b[\s\S]*${escaped}[\s\S]*?(?:\\.write\\(|open\\([^)]*['\"][wa]|writeFile|appendFile|createWriteStream|>>?)`),
+        new RegExp(`\\b(?:python3?|node|bun|deno|ruby|perl|php|tsx|ts-node|ts-node-esm)\\b[\s\S]*?(?:\\.write\\(|open\\([^)]*['\"][wa]|writeFile|appendFile|createWriteStream)[\s\S]*${escaped}`),
         // open('<path>', 'w') and friends put the write beside the path itself.
         // A bare open('<path>') is a READ; only a write call or an explicit
         // write mode counts (the sibling pattern below covers the mode).
         new RegExp(`(?:writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream|truncate)\\(\\s*['\"]${escaped}['\"]`),
         new RegExp(`['\"]${escaped}['\"]\\s*,\\s*['\"][wa]`),
-        new RegExp(`\\b(?:python3?|node|bun|deno|ruby|perl|php)\\b[\s\S]*?(?:writeFile|appendFile|createWriteStream|truncate|unlink|rename|copyFile)`),
+        new RegExp(`\\b(?:python3?|node|bun|deno|ruby|perl|php|tsx|ts-node|ts-node-esm)\\b[\s\S]*?(?:writeFile|appendFile|createWriteStream|truncate|unlink|rename|copyFile)`),
       ].some((pattern) => pattern.test(command))
       if (writeish) found.add(relative)
     }
@@ -93,22 +93,97 @@ const REDIRECTS = /^(?:>>|>\||>|&>|&>>|<>|>&)$/
 const NAME_VALUE = /^(?:export\s+|local\s+|readonly\s+|declare\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s
 
 /** The command without its comments and heredoc bodies (text, never run here); quotes and escapes are kept as written. With
- *  `keepRun`, a heredoc on a line that names an interpreter, a shell, eval, source or xargs keeps its body: that body runs. */
-const RUNNERS = String.raw`(?:[^\s;&|()<>'"]*/)?(?:python[\d.]*|node|bun|deno|ruby|perl|php|osascript|awk|gawk|sh|bash|zsh|dash|ksh|fish|eval|source|xargs)`
+ *  `keepRun`, a heredoc on a line that names an interpreter, a shell, eval, source or xargs, or a variable command such as
+ *  `"$PY" -`, keeps its body: that body runs. T371 adds tsx/ts-node and the variable command form. */
+const RUNNERS = String.raw`(?:[^\s;&|()<>'"]*/)?(?:python[\d.]*|node|bun|deno|ruby|perl|php|osascript|awk|gawk|sh|bash|zsh|dash|ksh|fish|eval|source|xargs|tsx|ts-node|ts-node-esm|jiti)`
 const RUNS_BODY = new RegExp(String.raw`(?:^|[\s;&|(])${RUNNERS}(?=[\s;&|)<]|$)`)
+const RUNS_VAR = /(?:^|[|;&]\s*)(?:(?:sudo|env|command|nohup|time|exec)\s+(?:-\S+\s+)*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)?(?:"\$(?:\{?[A-Za-z_][A-Za-z0-9_]*\}?)"|'\$(?:\{?[A-Za-z_][A-Za-z0-9_]*\}?)'|\$(?:\{?[A-Za-z_][A-Za-z0-9_]*\}?))(?=\s|$)/
+const runsBodyLine = (line: string) => RUNS_BODY.test(line) || RUNS_VAR.test(line)
 // The file a heredoc line writes its body to (`cat > fix.py <<EOF`, `tee fix.py <<EOF`), when the same command runs it later.
-const NOT_RUN = /^(?:git|cp|mv|rm|chmod|chown|touch|mkdir|ln|install|open|code|vim?|nano)$/
+const NOT_RUN = /^(?:git|gh|cp|mv|rm|chmod|chown|touch|mkdir|ln|install|open|code|vim?|nano)$/
+const splitSegments = (text: string): string[] => {
+  const out: string[] = []
+  let start = 0
+  let quote: string | undefined
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!
+    if (quote) {
+      if (c === "\\" && quote === '"') i++
+      else if (c === quote) quote = undefined
+      continue
+    }
+    if (c === "\\") { i++; continue }
+    if (c === "'" || c === '"') { quote = c; continue }
+    const next = text[i + 1]
+    const cut = (n: number) => { out.push(text.slice(start, i)); i += n - 1; start = i + 1 }
+    if (c === "\n" || c === ";") { cut(1); continue }
+    if (c === "&") {
+      if (next === "&") { cut(2); continue }
+      const prev = text[i - 1]
+      if (prev !== ">" && prev !== "<") cut(1)
+      continue
+    }
+    if (c === "|" && next === "|") cut(2)
+  }
+  out.push(text.slice(start))
+  return out.map((s) => s.trim()).filter(Boolean)
+}
+const splitPipe = (segment: string): string[] => {
+  const out: string[] = []
+  let start = 0
+  let quote: string | undefined
+  for (let i = 0; i < segment.length; i++) {
+    const c = segment[i]!
+    if (quote) {
+      if (c === "\\" && quote === '"') i++
+      else if (c === quote) quote = undefined
+      continue
+    }
+    if (c === "\\") { i++; continue }
+    if (c === "'" || c === '"') { quote = c; continue }
+    if (c === "|") {
+      out.push(segment.slice(start, i))
+      if (segment[i + 1] === "&") i++
+      start = i + 1
+    }
+  }
+  out.push(segment.slice(start))
+  return out.map((s) => s.trim()).filter(Boolean)
+}
 const runsLater = (line: string, rest: string) => {
   const m = /(?:>>?|\btee(?:\s+-a)?)\s*['"]?([^\s;&|<>()'"]+)/.exec(line)
-  const name = m?.[1]?.split("/").pop()
-  if (!name) return false
-  const at = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-  // Run unless every later command naming the file only reads, stages, copies or moves it (cat F, git add F).
-  for (const hit of rest.matchAll(new RegExp(String.raw`(?:^|[\s'"/<=])${at}(?![\w.-])`, "g"))) {
-    const start = Math.max(...[";", "&", "|", "\n", "("].map((s) => rest.lastIndexOf(s, hit.index))) + 1
-    const words = rest.slice(start, hit.index + hit[0].length).trim().split(/\s+/).filter((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w))
-    const head = (words[0] ?? "").replace(/^['"]|['"]$/g, "").split("/").pop() ?? ""
-    if (!READERS.test(head) && !NOT_RUN.test(head)) return true
+  const base = m?.[1]?.split("/").pop()
+  if (!base) return false
+  const names = new Set([base])
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  // A later command naming a heredoc file only runs it when it is not a reader or data consumer (cat F, git add F,
+  // git commit -F F, gh ... --body-file F). T371 follows pipelines (cat F | bash), copies/moves (cp F /tmp/run.sh then
+  // bash /tmp/run.sh) and python3 -m on a module written as F.py.
+  const mentions = (text: string, name: string) => {
+    if (new RegExp(String.raw`(?:^|[\s'"/<=])${esc(name)}(?![\w.-])`).test(text)) return true
+    if (name.endsWith(".py")) {
+      const stem = esc(name.slice(0, -3))
+      if (/\bpython[\d.]*\b/.test(text) && new RegExp(String.raw`-m\s+["']?(?:[A-Za-z0-9_]+\.)*${stem}(?![\w.-])`).test(text)) return true
+    }
+    return false
+  }
+  for (const segment of splitSegments(rest)) {
+    if (![...names].some((name) => mentions(segment, name))) continue
+    for (const stage of splitPipe(segment)) {
+      const words = stage.trim().split(/\s+/).map((w) => w.replace(/^['"]|['"]$/g, "")).filter(Boolean)
+      while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]!)) words.shift()
+      const head = (words[0] ?? "").split("/").pop() ?? ""
+      if (head === "cp" || head === "mv" || head === "install") {
+        const operands = words.slice(1).filter((w) => !w.startsWith("-"))
+        const dest = operands[operands.length - 1]
+        if (dest && operands.length > 1) {
+          const d = dest.replace(/\/+$/, "").split("/").pop()
+          if (d) names.add(d)
+        }
+        continue
+      }
+      if (!READERS.test(head) && !NOT_RUN.test(head)) return true
+    }
   }
   return false
 }
@@ -142,7 +217,7 @@ function withoutText(command: string, keepRun = false): string {
       while (from > 1 && command[from - 2] === "\\") from = command.lastIndexOf("\n", from - 2) + 1
       const to = command.indexOf("\n", i)
       const line = command.slice(from, to < 0 ? command.length : to)
-      if (keepRun && (RUNS_BODY.test(line) || runsLater(line, command.slice(to < 0 ? command.length : to)))) { out += command.slice(i, k); i = k - 1; continue }
+      if (keepRun && (runsBodyLine(line) || runsLater(line, command.slice(to < 0 ? command.length : to)))) { out += command.slice(i, k); i = k - 1; continue }
       heredocs.push(delimiter)
       out += `<< ${delimiter} `
       i = k - 1
@@ -243,7 +318,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     })
   const refuse = (text: string) => { for (const dir of named(text)) found.add(dir) }
   // find's grouping parentheses, escaped or quoted and standing as whole words, become words of their own (\x01 and \x02), never a subshell.
-  const text = withoutText(command).replace(/(^|\s)(?:\\\(|'\('|"\(")(?=\s|$)/gm, "$1\x01").replace(/(^|\s)(?:\\\)|'\)'|"\)")(?=\s|$)/gm, "$1\x02")
+  // T371: the closing paren may touch a following separator (\)|xargs rm, \); , \)&).
+  const text = withoutText(command).replace(/(^|\s)(?:\\\(|'\('|"\(")(?=\s|$|[;|&)<>])/gm, "$1\x01").replace(/(^|\s)(?:\\\)|'\)'|"\)")(?=\s|$|[;|&)<>])/gm, "$1\x02")
   let read = shellWords(text)
   if (!read) {
     // Never off for the whole command: read line by line, and refuse only a line that cannot be read and names a store.
@@ -904,8 +980,9 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   for (let i = 0; i < words.length; i++) {
     const w = words[i]!
     if (OPERATORS.has(w)) {
+      // T371: keep the producer's paths across a following xargs even when the separator touches the previous word
+      // (`find ... \)|xargs rm`, `\);&xargs rm`); another command's flush clears them when it is not find or ls.
       flush()
-      if (w !== "|") piped = []
       if (w === "(") saved.push([here, previous, ...stack])
       else if (w === ")" && saved.length) { const [h, p, ...s] = saved.pop()!; here = h!; previous = p!; stack.splice(0, stack.length, ...s) }
       continue

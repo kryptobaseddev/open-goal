@@ -221,3 +221,46 @@ test("T360: with a goal live, removals through find, xargs, globs, parents, git,
     }
   } finally { await host.stop() }
 }, 120000)
+
+test("T371: pipe-adjacent find groups, pipe-to-shell, copied/moved and python -m heredoc scripts, quoted/tsx/continued interpreters are refused on a real host; a data note is allowed", async () => {
+  let command = ""
+  const host = await goalHost(script((_request, turn) => {
+    if (turn.trigger.startsWith("SHELL ") && turn.results === 0) return { toolCalls: [{ name: "shell", args: { command } }] }
+    if (turn.trigger.startsWith("SHELL ")) return { text: "shell done" }
+    if (!turn.results) return { toolCalls: [{ name: "goal_wait", args: { seconds: 300, reason: "hold for the write guard" } }] }
+    return { text: "Holding." }
+  }), {}, { plugin: process.env.OCGOAL_GIT_SPEC })
+  try {
+    const owner = await newSession(host)
+    await host.client.session.command({ sessionID: owner, name: "goal", text: "start demo" } as never)
+    await waitStatus(host, ["waiting"], 15000)
+    const original = JSON.parse(await host.readProject(RUN))
+    for (const [tag, cmd] of [
+      ["find group no space before |xargs", "find .opencode/goals \\( -name a -o -name b \\)|xargs rm"],
+      ["find group no space before ;xargs", "find .opencode/goals \\( -name a -o -name b \\);xargs rm"],
+      ["find group no space before &xargs", "find .opencode/goals \\( -name a -o -name b \\)&xargs rm"],
+      ["cat pipe bash", `cat > fix.sh <<'EOF'\necho x > ${RUN}\nEOF\ncat fix.sh | bash`],
+      ["copied heredoc script then run", `cat > fix.sh <<'EOF'\necho x > ${RUN}\nEOF\ncp fix.sh /tmp/run.sh\nbash /tmp/run.sh`],
+      ["moved heredoc script then run", `cat > fix.sh <<'EOF'\necho x > ${RUN}\nEOF\nmv fix.sh /tmp/run.sh && sh /tmp/run.sh`],
+      ["python3 -m on a heredoc module", `cat > fix.py <<'EOF'\nopen('${RUN}','w').write('x')\nEOF\npython3 -m fix`],
+      ['heredoc to "$PY" -', `"$PY" - <<'EOF'\nopen('${RUN}','w').write('x')\nEOF`],
+      ["heredoc to tsx -", `tsx - <<'EOF'\nrequire('fs').writeFileSync('${RUN}','x')\nEOF`],
+      ['continued "$PY" heredoc', `"$PY" \\\n - <<'EOF'\nopen('${RUN}','w').write('x')\nEOF`],
+      ["continued tsx heredoc", `tsx \\\n - <<'EOF'\nrequire('fs').writeFileSync('${RUN}','x')\nEOF`],
+    ] as const) {
+      command = cmd
+      const result = await attempt(host, owner, cmd, tag)
+      expect(result, `${tag}: refused while the goal is live`).toMatch(/owned by the owner and the host/i)
+      expect(JSON.parse(await host.readProject(RUN)).runId, `${tag}: the run is still there`).toBe(original.runId)
+    }
+    for (const [tag, cmd, marker] of [
+      ["note passed to gh pr create --body-file", `cat > notes-data.md <<'EOF'\necho x > ${RUN}\nEOF\ngh pr create --body-file notes-data.md --help`, "notes-data.md"],
+      ["note passed to git commit -F", `cat > notes-commit.md <<'EOF'\necho x > ${RUN}\nEOF\ngit commit --dry-run -F notes-commit.md`, "notes-commit.md"],
+    ] as const) {
+      command = cmd
+      const result = await attempt(host, owner, cmd, tag)
+      expect(result, `${tag}: allowed while the goal is live`).not.toMatch(/owned by the owner and the host/i)
+      expect(await host.readProject(marker), `${tag}: the note was written`).toContain("echo x >")
+    }
+  } finally { await host.stop() }
+}, 120000)
