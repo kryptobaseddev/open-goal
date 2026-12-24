@@ -2677,22 +2677,34 @@ export class GoalApp {
           const attachable = this.list().filter((g) => g.attachable)
           return { ok: false, message: attachable.length ? `Which goal? ${attachable.map((g) => `${g.slug} (${g.status})`).join(", ")} — /goal attach <slug>` : `No attachable goal: none is live in ${this.store.roots.goalsRel}/.` }
         }
-        const target = [...this.runs.values()].find((r) => r.slug === slug && !isTerminal(r.status))
-        if (!target) return { ok: false, message: `No live goal "${slug}" here. /goal list shows what exists.` }
+        // T350: resolve the named run with currentRunOf (a newer disk copy wins) before the isActive check, so a stale
+        // in-memory copy never decides whether the goal is stopped or which session owns it.
+        const target = currentRunOf(this.reads, slug)
+        if (!target || isTerminal(target.status)) return { ok: false, message: `No live goal "${slug}" here. /goal list shows what exists.` }
         if (this.amendmentReviews.all().some((p) => p.slug === target.slug && ["pending", "interrupted", "executing"].includes(p.status))) return { ok: false, message: "Resolve the selected goal's staged amendment before moving its owning session." }
         if (isActive(target.status)) return { ok: false, message: `"${slug}" is ${target.status} mid-turn; wait for the turn to end (or pause it from the goal's session), then attach.` }
         const from = target.sessionID
-        this.amendmentFlow.invalidateOldDecision(target, "goal ownership attached into a different session")
-        this.runs.delete(from)
-        const timer = this.timers.get(from)
-        if (timer) {
-          this.timers.delete(from)
-          this.timers.set(sessionID, timer)
+        // T350: snapshot the in-memory move and run fields so a refused write can undo it (see below).
+        const previous = {
+          here: this.runs.get(sessionID),
+          from: this.runs.get(from),
+          timerHere: this.timers.get(sessionID),
+          timerFrom: this.timers.get(from),
+          noteHere: this.notes.get(sessionID),
+          noteFrom: this.notes.get(from),
+          sessionID: target.sessionID,
+          harness: target.harness,
+          bound: target.bound,
+          workers: target.workers,
         }
-        const note = this.notes.get(from)
-        if (note) {
+        this.runs.delete(from)
+        if (previous.timerFrom !== undefined) {
+          this.timers.delete(from)
+          this.timers.set(sessionID, previous.timerFrom)
+        }
+        if (previous.noteFrom !== undefined) {
           this.notes.delete(from)
-          this.notes.set(sessionID, note)
+          this.notes.set(sessionID, previous.noteFrom)
         }
         target.sessionID = sessionID
         // T348 round 3: attaching a stopped goal hands it to this OpenCode engine: record the opencode harness and clear
@@ -2706,13 +2718,44 @@ export class GoalApp {
         // T207: a session that ran this goal stays its worker after it moves.
         target.workers = [...new Set([...(target.workers ?? []), from])].filter((s) => s !== sessionID)
         this.runs.set(sessionID, target)
-        this.witnessLineage(target)
-        this.persist(target, {
+        const written = this.persist(target, {
           announce: [
             { type: "attached", from, to: sessionID, by: "owner" },
             ...(handedOver ? [{ type: "harness", name: opencode.name, version: opencode.version, capabilities: opencode.capabilities, source: "attach", from: previousHarness ?? "unknown", ...(clearedBound ? { clearedBoundSessionID: clearedBound } : {}) }] : []),
           ],
         })
+        if (!written.written) {
+          // T350: a refused write undoes the in-memory move and reports failure; disk stays the truth.
+          this.runs.delete(sessionID)
+          if (previous.here) this.runs.set(sessionID, previous.here)
+          if (from !== sessionID) {
+            this.runs.delete(from)
+            if (previous.from) this.runs.set(from, previous.from)
+          } else if (!previous.here && previous.from) this.runs.set(from, previous.from)
+          this.timers.delete(sessionID)
+          if (previous.timerHere !== undefined) this.timers.set(sessionID, previous.timerHere)
+          if (previous.timerFrom !== undefined) {
+            this.timers.delete(from)
+            this.timers.set(from, previous.timerFrom)
+          }
+          this.notes.delete(sessionID)
+          if (previous.noteHere !== undefined) this.notes.set(sessionID, previous.noteHere)
+          if (previous.noteFrom !== undefined) {
+            this.notes.delete(from)
+            this.notes.set(from, previous.noteFrom)
+          }
+          target.sessionID = previous.sessionID
+          if (previous.harness) target.harness = previous.harness
+          else delete target.harness
+          if (previous.bound) target.bound = previous.bound
+          else delete target.bound
+          if (previous.workers) target.workers = previous.workers
+          else delete target.workers
+          const disk = written.disk ? `generation ${written.disk.revision} is on disk` : `the write was refused (${written.reason ?? "stale"})`
+          return { ok: false, message: `Could not attach "${slug}": the run record changed while attaching (${disk}; this owner holds generation ${written.mine?.revision ?? target.revision ?? 0}). Nothing was changed; read /goal status and retry.` }
+        }
+        this.amendmentFlow.invalidateOldDecision(target, "goal ownership attached into a different session")
+        this.witnessLineage(target)
         this.noticeM(sessionID, M.attached(target.title, target.status))
         await this.transcript(sessionID, `◎ owner attached the goal "${target.title}" (${target.status}) to this session. It continues here from now on — re-read the contract and run.json before acting.`)
         this.emitUpdate(target)

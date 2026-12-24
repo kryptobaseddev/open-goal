@@ -286,6 +286,50 @@ describe("owner /goal rebind on a real host (T345)", () => {
     }
   }, 60000)
 
+  test("a typed /goal rebind <slug> <session> <harness> applies a valid Stop harness change on any goal and records it in the ledger (T350 round 2)", async () => {
+    const parsed = parseContract(STOP_GOAL, { slug: "demo" })
+    const state = initialRun(parsed.contract!, { sessionID: "ses_A", runId: "run_claude", lock: parsed.lock, now: 1000, harness: { name: "claude", version: null, capabilities: null } })
+    const host = await goalHost(noop, {
+      ".opencode/goals/demo/goal.yaml": STOP_GOAL,
+      ".opencode/goals/demo/run.json": JSON.stringify(state, null, 2),
+    })
+    try {
+      const owner = await newSession(host)
+      await host.client.session.command({ sessionID: owner, name: "goal", text: "rebind demo ses_B codex" } as any)
+      const rebound = (await until(async () => {
+        const r = (await run(host, "demo")) as { bound?: { sessionID?: string } }
+        return r.bound?.sessionID === "ses_B" ? r : undefined
+      }, 15000)) as { harness?: { name?: string; version?: string | null; capabilities?: string[] | null }; bound?: { harness?: string; sessionID?: string } }
+      expect(rebound.harness).toEqual({ name: "codex", version: null, capabilities: null })
+      expect(rebound.bound).toMatchObject({ harness: "codex", sessionID: "ses_B" })
+      const events = await ledger(host, "demo")
+      expect(events.findLast((e: any) => e.type === "rebound")).toMatchObject({ toSessionID: "ses_B", harness: "codex", fromHarness: "claude" })
+      expect(events.some((e: any) => e.type === "harness" && e.source === "rebind" && e.name === "codex" && e.from === "claude" && e.sessionID === "ses_B")).toBe(true)
+    } finally {
+      await host.stop()
+    }
+  }, 60000)
+
+  test("a typed /goal rebind <slug> <session> <invalid third word> changes nothing on the goal (T350 round 2)", async () => {
+    const parsed = parseContract(STOP_GOAL, { slug: "demo" })
+    const state = initialRun(parsed.contract!, { sessionID: "ses_A", runId: "run_claude", lock: parsed.lock, now: 1000, harness: { name: "claude", version: null, capabilities: null } })
+    const host = await goalHost(noop, {
+      ".opencode/goals/demo/goal.yaml": STOP_GOAL,
+      ".opencode/goals/demo/run.json": JSON.stringify(state, null, 2),
+    })
+    try {
+      const owner = await newSession(host)
+      const before = await run(host, "demo")
+      await host.client.session.command({ sessionID: owner, name: "goal", text: "rebind demo ses_D please" } as any)
+      await new Promise((r) => setTimeout(r, 600))
+      const after = await ledger(host, "demo").catch(() => [])
+      expect(after.some((e: any) => e.type === "rebound")).toBe(false)
+      expect((await run(host, "demo")) as unknown).toEqual(before)
+    } finally {
+      await host.stop()
+    }
+  }, 60000)
+
   test("/goal rebind refuses an OpenCode-driven goal and says the tick does not drive it (T348)", async () => {
     const parsed = parseContract(DEMO_GOAL, { slug: "demo" })
     const state = initialRun(parsed.contract!, { sessionID: "ses_open", runId: "run_open", lock: parsed.lock, now: 1000, harness: { name: "opencode", version: "2.0.22", capabilities: null } })

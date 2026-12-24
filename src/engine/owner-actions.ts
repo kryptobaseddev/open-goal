@@ -8,6 +8,7 @@ import { M, type EngineMessage } from "../server/messages"
 import { blobAt, fingerprint, matchesAny, resolveCommit } from "../util/git"
 import type { AmendmentRequest, AmendmentStore } from "./amendments"
 import { repoPath } from "./delegation"
+import { adapterFor, HARNESS_NAMES, type HarnessName } from "./harness"
 import type { ContractCache } from "./locked-contract"
 import type { Registry } from "./registry"
 import { ownerCan, setStatus, type OwnerAction, type PendingKind, type RunState } from "./state"
@@ -110,17 +111,24 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
       const stranded = legacyStrandedVerifying(state, host)
       const moved = stranded ? undefined : ownerCan(state, "resume")
       if (moved) return { ok: false, message: moved }
+      // T350 round 2: a refused write restores the run and reports the true outcome, never "Goal resumed".
+      const before = structuredClone(state)
       if (stranded) state.activity = undefined
-      // Clear the obsolete wakeup and leftover wait, or the busy turn's end resurrects it and the run loses its one continuation.
-      clearTimeout(host.timers.get(state.sessionID))
-      host.timers.delete(state.sessionID)
       state.wait = undefined
       state.counters = { noProgress: 0, failures: 0 }
       state.blocker = undefined
       state.wrapup = false
       setStatus(state, "running")
       state.fingerprint = resumeFingerprint
-      host.persist(state, { announce: [{ type: "resumed", by: "owner" }] })
+      const written = host.persist(state, { announce: [{ type: "resumed", by: "owner" }] })
+      if (!written.written) {
+        Object.assign(state, before)
+        const disk = written.disk ? `generation ${written.disk.revision} is on disk` : `the write was refused (${written.reason ?? "stale"})`
+        return { ok: false, message: `Could not resume "${state.slug}": the run record changed while resuming (${disk}; this owner holds generation ${written.mine?.revision ?? state.revision ?? 0}). Nothing was changed; read status and try again.` }
+      }
+      // Clear the obsolete wakeup and leftover wait, or the busy turn's end resurrects it and the run loses its one continuation.
+      clearTimeout(host.timers.get(state.sessionID))
+      host.timers.delete(state.sessionID)
       await host.transcript(state.sessionID, `◎ owner resumed the goal. Re-read the contract and the current repository state, then continue from the first unfinished step.`)
       // While a turn is still busy the end-of-turn continuation admits
       // exactly once; otherwise kick off now.
@@ -206,25 +214,59 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
       return { ok: true, message: `Blessed ${path} at ${commit.slice(0, 12)} for ${state.slug}. It is exempt while it matches that commit; any later edit is caught again. The contract and its protect list are unchanged.` }
     }
     case "rebind": {
-      // T345: move a live run's bound harness session (a session that never stops) to the one that will drive it. Only
-      // the binding changes; the ledger, claim, contract and progress stay.
-      const to = (arg ?? "").trim().split(/\s+/)[0] || ""
-      if (!to) return { ok: false, message: "Usage: /goal rebind <slug> <harness session id> — move a live run's bound harness session." }
-      // T348: an OpenCode-driven goal is never driven by Stop ticks; moving its bound harness session would do nothing.
-      if (state.harness?.name === "opencode")
-        return { ok: false, message: `Goal "${state.slug}" is driven by OpenCode, not by Stop ticks; rebinding its harness session would do nothing. Nothing changed.` }
-      const from = state.bound?.sessionID ?? null
-      const harness = state.bound?.harness ?? state.harness?.name ?? "unknown"
+      // T345: move a live run's bound harness session (a session that never stops) to the one that will drive it.
+      // T350 round 2: a third word naming a valid Stop harness applies the harness change on ANY goal (including an
+      // OpenCode-attached one), recording it in the ledger; any other third word is refused with nothing changed.
+      const parts = (arg ?? "").trim().split(/\s+/).filter(Boolean)
+      const to = parts[0] || ""
+      if (!to) return { ok: false, message: "Usage: /goal rebind <slug> <harness session id> [harness] — move a live run's bound harness session." }
+      const requested = parts[1]?.toLowerCase()
+      if (requested !== undefined && (requested === "opencode" || !HARNESS_NAMES.includes(requested as HarnessName)))
+        return { ok: false, message: `"${requested}" is not a Stop-tick harness (choose ${HARNESS_NAMES.filter((n) => n !== "opencode").join(", ")}). Nothing changed.` }
+      const previousHarness = state.harness
       const previousBound = state.bound
+      const from = state.bound?.sessionID ?? null
+      const currentName = state.harness?.name ?? state.bound?.harness ?? "unknown"
+      if (state.harness?.name === "opencode") {
+        if (!requested)
+          return { ok: false, message: `Goal "${state.slug}" is driven by OpenCode, not by Stop ticks; rebinding its harness session would do nothing. Name the Stop harness to hand it back: /goal rebind <slug> <harness session id> <harness>. Nothing changed.` }
+        const identity = adapterFor(requested as HarnessName).identity()
+        const priorHarnessName = previousHarness?.name ?? "opencode"
+        state.harness = identity
+        state.bound = { harness: requested, sessionID: to, at: Date.now() }
+        const written = host.persist(state, { announce: [
+          { type: "rebound", runId: state.runId, fromSessionID: from, toSessionID: to, harness: requested, fromHarness: priorHarnessName, by: "owner", actorSessionID: sessionID, source: "owner-command", turn: state.turn },
+          { type: "harness", name: identity.name, version: identity.version, capabilities: identity.capabilities, source: "rebind", from: priorHarnessName, sessionID: to, runId: state.runId },
+        ] })
+        if (!written.written) {
+          state.harness = previousHarness
+          state.bound = previousBound
+          const disk = written.disk ? `generation ${written.disk.revision} is on disk` : `the write was refused (${written.reason ?? "stale"})`
+          return { ok: false, message: `Could not hand "${state.slug}" back to ${requested}: the run record changed while rebinding (${disk}; this owner holds generation ${written.mine?.revision ?? state.revision ?? 0}). Nothing was changed; read status and try again.` }
+        }
+        await host.transcript(sessionID, `◎ owner handed the goal "${state.title}" back to the ${requested} Stop harness session ${to}; its Stops now drive the run.`)
+        return { ok: true, message: `Goal "${state.slug}" handed back to the ${requested} Stop harness session ${to} — its Stops now drive the run.` }
+      }
+      const changed = requested !== undefined && requested !== currentName
+      const identity = changed || requested !== undefined ? adapterFor((requested ?? currentName) as HarnessName).identity() : previousHarness
+      if (changed) state.harness = identity
+      const harness = requested ?? state.bound?.harness ?? state.harness?.name ?? "unknown"
       state.bound = { harness, sessionID: to, at: Date.now() }
-      const written = host.persist(state, { announce: [{ type: "rebound", runId: state.runId, fromSessionID: from, toSessionID: to, harness, by: "owner", actorSessionID: sessionID, source: "owner-command", turn: state.turn }] })
+      const events: LedgerInput[] = [
+        { type: "rebound", runId: state.runId, fromSessionID: from, toSessionID: to, harness, ...(changed ? { fromHarness: currentName } : {}), by: "owner", actorSessionID: sessionID, source: "owner-command", turn: state.turn },
+        ...(changed && identity
+          ? [{ type: "harness" as const, name: identity.name, version: identity.version, capabilities: identity.capabilities, source: "rebind", from: currentName, sessionID: to, runId: state.runId }]
+          : []),
+      ]
+      const written = host.persist(state, { announce: events })
       if (!written.written) {
+        state.harness = previousHarness
         state.bound = previousBound
         const disk = written.disk ? `generation ${written.disk.revision} is on disk` : `the write was refused (${written.reason ?? "stale"})`
         return { ok: false, message: `Could not rebind "${state.slug}": the run record changed while rebinding (${disk}; this owner holds generation ${written.mine?.revision ?? state.revision ?? 0}). Nothing was changed; read status and try again.` }
       }
-      await host.transcript(sessionID, `◎ owner rebound the goal "${state.title}" to harness session ${to}${from ? ` (was ${from})` : ""}; its Stops now drive the run.`)
-      return { ok: true, message: `Goal "${state.slug}" rebound to harness session ${to}${from ? ` (was ${from})` : ""} — its Stops now drive the run.` }
+      await host.transcript(sessionID, `◎ owner rebound the goal "${state.title}" to harness session ${to}${changed ? ` on ${harness}` : ""}${from ? ` (was ${from})` : ""}; its Stops now drive the run.`)
+      return { ok: true, message: `Goal "${state.slug}" rebound to harness session ${to}${changed ? ` on ${harness}` : ""}${from ? ` (was ${from})` : ""} — its Stops now drive the run.` }
     }
     case "archive": {
       // Demote, never delete: the folder moves to goals-archive/ intact and the registry still answers yes.
