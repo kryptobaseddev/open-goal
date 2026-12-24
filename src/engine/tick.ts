@@ -17,6 +17,7 @@ import { budgetUse, isTerminal, newestRun, noteLockSkew, setStatus, type RunStat
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
 import { type RecordInputs, recordTurn, unseenFingerprint } from "./tick-record"
 import { tickAdapter, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
+import { breakStale, claim, removeIfSame, startedAfter } from "./lineage-store"
 import { resolveStoreRoots } from "./store-root"
 import { announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "./store"
 import type { VerifyOutcome } from "../verify/pipeline"
@@ -212,6 +213,17 @@ export function verifyingTickGone(start: Record<string, unknown> | undefined, no
   return now - updatedAt > TICK_STALE_VERIFY_MS
 }
 
+/** T370 round 2: whether the tick that wrote this budget-stop run.json can no longer be finishing its ledger appends.
+ *  Reuses the T249/T212 pid liveness (verifyingTickGone): a live writer process skips recovery until it is gone (or
+ *  stale); our own pid from an earlier in-process tick is gone, as the lineage store's lock rule treats it. */
+function budgetStopWriterGone(live: RunState, now: number, pidOf: number): boolean {
+  const writer = live.writtenBy
+  if (!writer) return true
+  if (writer.pid === pidOf) return true
+  if (startedAfter(writer.pid, writer.startedAt)) return true
+  return verifyingTickGone({ pid: writer.pid }, now, live.writtenAt ?? live.updatedAt ?? 0, pidOf)
+}
+
 /**
  * T212: what to do when a stop signal arrives while this process is verifying a run: write the interruption, so the run
  * is not left `verifying` for want of a verdict. Set in the verify branch, called synchronously by the tick's signal
@@ -367,6 +379,96 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   }
   // T364: leave the budget stop intact until the owner resumes. Even capability checks can append ledger entries.
   if (live.status === "budget_limited") {
+    // T370: a crash after the budget-stop run write and before the checkpoint, budget_limited or summary ledger
+    // append leaves run.json budget_limited with one or more of those lines missing. The next Stop repairs exactly the
+    // missing lines once, in their original order, without recording a turn, scanning the worktree or spawning git.
+    // Round 3: recovery holds the lineage lock beside the run and re-reads the ledger inside it; two Stops after a
+    // crash (or a Stop paused between reading the ledger and checking the pid) therefore repair once, never twice.
+    if (deps.recentEvents) {
+      const readEvents = () => deps.recentEvents!(live.slug, 1000) ?? []
+      const missingOf = (events: Array<{ type: string; [key: string]: unknown }>) => {
+        const started = events.findLastIndex((e) => e.type === "start" && e.runId === live.runId)
+        const since = started === -1 ? events : events.slice(started + 1)
+        const hasCheckpoint = since.some((e) => e.type === "progress" && e.source === "host" && e.kind === "budget_limited" && e.runId === live.runId && Number(e.turn) === live.turn)
+        const hasBudgetLine = since.some((e) => e.type === "budget_limited")
+        const hasSummary = since.some((e) => e.type === "summary" && e.status === "budget_limited" && Number(e.turn) === live.turn)
+        return { hasCheckpoint, hasBudgetLine, hasSummary, missing: !hasCheckpoint || !hasBudgetLine || !hasSummary }
+      }
+      const first = missingOf(readEvents())
+      if (first.missing) {
+        const pidOf = deps.pid ?? process.pid
+        if (!budgetStopWriterGone(live, now, pidOf)) {
+          // T370 round 2: the tick that wrote run.json may still be in its CLEO probe and about to append the lines:
+          // skip recovery so two Stops cannot write a second summary.
+          log.push(`the tick that wrote run.json for ${live.slug} is still alive (pid ${live.writtenBy?.pid}); not repairing the budget-stop ledger lines here`)
+        } else {
+          // Resolve optional linkage before taking the lock (await outside it), config fallback only.
+          const cleo = await cleoFacts(deps.root, async () => ({ stdout: "", exit: 1 }), 1)
+          const dir = existsSync(join(storeRoots.goals, live.slug, "run.json")) ? join(storeRoots.goals, live.slug) : join(storeRoots.legacy.goals, live.slug)
+          const lockPath = join(dir, ".recovery.lock")
+          const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`
+          const until = Date.now() + 5_000
+          let lock: { path: string; raw: string } | undefined
+          for (;;) {
+            try {
+              lock = { path: lockPath, raw: claim(lockPath, token) }
+              break
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") break
+              breakStale(lockPath)
+              if (Date.now() >= until) break
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+            }
+          }
+          if (!lock) log.push(`could not acquire the budget-stop recovery lock for ${live.slug}; holding without repairing`)
+          else {
+            try {
+              // Re-read inside the lock after the writer is gone: another Stop may have repaired or the writer may have
+              // appended while this Stop was between its first read and the pid check.
+              const events = readEvents()
+              const current = missingOf(events)
+              if (current.missing) {
+                let read: { contract?: Contract; text: string } | undefined
+                try {
+                  read = deps.store.readContract(live.slug)
+                } catch (error) {
+                  log.push(`could not read the contract for ${live.slug} (${why(error)}); cannot recover the budget-stop ledger lines`)
+                }
+                if (read?.contract) {
+                  const checkpoint = budgetCheckpoint(read.contract, live)
+                  const ledgerEvents = [...events]
+                  if (!current.hasCheckpoint) {
+                    deps.store.ledger(live.slug, checkpoint)
+                    ledgerEvents.push(checkpoint)
+                    log.push(`recovered the missing host checkpoint line for ${live.slug} (turn ${live.turn})`)
+                  }
+                  if (!current.hasBudgetLine) {
+                    deps.store.ledger(live.slug, { type: "budget_limited" })
+                    ledgerEvents.push({ type: "budget_limited" })
+                    log.push(`recovered the missing budget_limited line for ${live.slug} (turn ${live.turn})`)
+                  }
+                  if (!current.hasSummary) {
+                    const summary = buildPostGoalSummary({
+                      contract: read.contract,
+                      state: live,
+                      checkpoint,
+                      ledgerEvents,
+                      cleo,
+                      scopeAudit: completionAudit(read.contract, live),
+                    })
+                    const file = deps.store.evidence(live.slug, live.runId, `summary-turn-${live.turn}-${Date.now()}`, summary)
+                    deps.store.ledger(live.slug, { type: "summary", turn: live.turn, status: live.status, headline: summary.headline, file })
+                    log.push(`recovered the missing budget-stop summary line for ${live.slug} (turn ${live.turn})`)
+                  }
+                }
+              }
+            } finally {
+              removeIfSame(lock.path, lock.raw, token)
+            }
+          }
+        }
+      }
+    }
     log.push(`goal ${live.slug} is budget_limited; holding without recording a turn`)
     return { stdout: HOLD, log, harness }
   }

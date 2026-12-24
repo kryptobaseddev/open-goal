@@ -46,7 +46,7 @@ export function budgetCheckpoint(contract: Contract, state: RunState) {
     : open[0] ? `Check the missing proof for ${open[0].id.length <= 64 ? open[0].id : "the first open criterion"} (${quote(open[0].statement)}).`
     : "Review the recorded proofs with the owner."
   return {
-    type: "progress", source: "host", kind: "budget_limited", runId: state.runId, turn: state.turn,
+    type: "progress", source: "host", kind: "budget_limited", runId: state.runId, turn: state.turn, done: false,
     note: `Budget reached. ${proven}/${criteria.length} criteria recorded as passing, ${open.length} still open.`,
     proven, total: criteria.length, open: ids, omitted: open.length - ids.length,
     next: `${review} Resuming requires owner authorization.`,
