@@ -280,6 +280,44 @@ describe("recoverRuns", () => {
     expect(host.pendingResumes).toHaveLength(1)
   })
 
+  test("a run driven by a Stop-tick harness is mirrored but never resumed or paused by the OpenCode engine (T348)", () => {
+    const { store, host, goal, runJson, ledger } = fixture()
+    const harness = { name: "claude" as const, version: null, capabilities: null }
+    runJson("alpha", JSON.stringify({ ...goal("alpha"), harness }))
+    recoverRuns(host)
+    expect(ledger("alpha")).toEqual([])
+    expect(host.pendingResumes).toEqual([])
+    expect(host.runs.get("ses_a")?.status).toBe("running")
+    expect(store.readRun("alpha")?.revision).toBe(0)
+    // even a diverged lock is not paused by this engine: the run belongs to its tick
+    const other = fixture()
+    other.runJson("alpha", JSON.stringify({ ...other.goal("alpha", { diskYaml: YAML("alpha").replace("pin the run reads", "changed") }), harness }))
+    const bytes = readFileSync(join(other.store.dir("alpha"), "run.json"), "utf8")
+    recoverRuns(other.host)
+    expect(other.ledger("alpha")).toEqual([])
+    expect(other.host.pendingResumes).toEqual([])
+    expect(readFileSync(join(other.store.dir("alpha"), "run.json"), "utf8")).toBe(bytes)
+    expect(other.host.runs.get("ses_a")?.status).toBe("running")
+  })
+
+  test("a harnessless run whose latest turn line is a tick's is treated as tick-driven; a later non-tick turn is OpenCode-driven (T348 round 3)", () => {
+    const { store, host, goal, runJson, ledger } = fixture()
+    runJson("alpha", JSON.stringify(goal("alpha")))
+    store.ledger("alpha", { type: "turn", kind: "tick", turn: 1 })
+    recoverRuns(host)
+    expect(ledger("alpha").filter((e) => e.type === "recovered")).toEqual([])
+    expect(host.pendingResumes).toEqual([])
+    expect(host.runs.get("ses_a")?.status).toBe("running")
+    expect(store.readRun("alpha")?.revision).toBe(0)
+    // a later non-tick turn means the OpenCode engine drove it: recovery resumes it as before
+    const other = fixture()
+    other.runJson("alpha", JSON.stringify(other.goal("alpha")))
+    other.store.ledger("alpha", { type: "turn", kind: "tick", turn: 1 })
+    other.store.ledger("alpha", { type: "turn", kind: "continue", turn: 2 })
+    recoverRuns(other.host)
+    expect(other.host.pendingResumes.map((s) => s.slug)).toEqual(["alpha"])
+  })
+
   test("a terminal run is mirrored without a decision or a write", () => {
     const { store, host, goal, runJson, ledger } = fixture()
     runJson("alpha", JSON.stringify(goal("alpha", { status: "complete" })))

@@ -210,6 +210,9 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
       // the binding changes; the ledger, claim, contract and progress stay.
       const to = (arg ?? "").trim().split(/\s+/)[0] || ""
       if (!to) return { ok: false, message: "Usage: /goal rebind <slug> <harness session id> — move a live run's bound harness session." }
+      // T348: an OpenCode-driven goal is never driven by Stop ticks; moving its bound harness session would do nothing.
+      if (state.harness?.name === "opencode")
+        return { ok: false, message: `Goal "${state.slug}" is driven by OpenCode, not by Stop ticks; rebinding its harness session would do nothing. Nothing changed.` }
       const from = state.bound?.sessionID ?? null
       const harness = state.bound?.harness ?? state.harness?.name ?? "unknown"
       const previousBound = state.bound

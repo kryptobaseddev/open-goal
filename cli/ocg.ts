@@ -421,11 +421,20 @@ if (sub === "claim") {
       console.error(`ocg claim: several live goals here (${states.map((state) => state.slug).sort().join(", ")}); pass --session <harness session id> to choose`)
       process.exit(1)
     }
-    // T345 review: Kimi exports no harness session id, so a claim under CLEO_HOOK_PROVIDER=kimi must never fall back to
-    // the only live run when that run is bound to another session; refuse it and name the fix.
-    if (declaredHarness === "kimi" && states.length === 1 && states[0]!.bound) {
+    // T345/T348 review: a declared harness whose own session variable is unset (Kimi always; Codex with only an inherited
+    // CLAUDE_CODE_SESSION_ID; Claude Code with only CODEX_THREAD_ID; or any other declared harness with a foreign session
+    // variable in the environment) must never fall back to the only live run when that run is bound to another session;
+    // refuse it and name the fix. With no session variable set at all the single-run fallback stays as main had it.
+    const foreignSessionEnv = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID"].some((key) => (process.env[key] ?? "").trim())
+    if (states.length === 1 && states[0]!.bound && (declaredHarness === "kimi" || (declaredHarness !== "unknown" && foreignSessionEnv))) {
       const bound = states[0]!
-      console.error(`ocg claim: CLEO_HOOK_PROVIDER=kimi names no harness session and the only live goal ${bound.slug} is bound to another session (${bound.bound!.sessionID}); pass --session <harness session id> to claim your run`)
+      const fix =
+        declaredHarness === "codex"
+          ? "set CODEX_THREAD_ID to this run's session or pass --session <harness session id>"
+          : declaredHarness === "claude"
+            ? "set CLAUDE_CODE_SESSION_ID to this run's session or pass --session <harness session id>"
+            : "pass --session <harness session id>"
+      console.error(`ocg claim: CLEO_HOOK_PROVIDER=${declaredHarness} names no harness session for this claim and the only live goal ${bound.slug} is bound to another session (${bound.bound!.sessionID}); ${fix} to claim your run`)
       process.exit(1)
     }
     live = newestRun(states)

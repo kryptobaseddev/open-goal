@@ -113,6 +113,25 @@ describe("ocg claim picks the harness actually running, never another run's sess
     expect(kimi.stderr).toContain("bound to another session (ses_A)")
     expect(kimi.stderr).toContain("--session <harness session id>")
     expect(k.run("alpha").claim).toBeUndefined()
+
+    // T348: a declared harness whose own session variable is unset must not claim the only live run bound to another
+    // session just because another harness's session variable is in the environment
+    const c = project(["alpha"])
+    c.start("alpha", "ses_A")
+    const codexOnlyClaude = c.bin(["claim", "--summary", "codex claim", "--evidence", "C1=ok"], { CLEO_HOOK_PROVIDER: "codex", CLAUDE_CODE_SESSION_ID: "ses_outer" })
+    expect(codexOnlyClaude.code).toBe(1)
+    expect(codexOnlyClaude.stderr).toContain("CLEO_HOOK_PROVIDER=codex")
+    expect(codexOnlyClaude.stderr).toContain("bound to another session (ses_A)")
+    expect(codexOnlyClaude.stderr).toContain("CODEX_THREAD_ID")
+    expect(codexOnlyClaude.stderr).toContain("--session <harness session id>")
+    expect(c.run("alpha").claim).toBeUndefined()
+    const claudeOnlyCodex = c.bin(["claim", "--summary", "claude claim", "--evidence", "C1=ok"], { CLEO_HOOK_PROVIDER: "claude-code", CODEX_THREAD_ID: "ses_outer" })
+    expect(claudeOnlyCodex.code).toBe(1)
+    expect(claudeOnlyCodex.stderr).toContain("CLEO_HOOK_PROVIDER=claude")
+    expect(claudeOnlyCodex.stderr).toContain("bound to another session (ses_A)")
+    expect(claudeOnlyCodex.stderr).toContain("CLAUDE_CODE_SESSION_ID")
+    expect(claudeOnlyCodex.stderr).toContain("--session <harness session id>")
+    expect(c.run("alpha").claim).toBeUndefined()
   }, 90_000)
 })
 
@@ -209,6 +228,24 @@ describe("a bound run whose session never stops is visible in status and the led
     const untagged = [...(f.ledger("alpha") as unknown as Array<Record<string, unknown>>), { type: "turn", turn: 2, kind: "tick" }]
     expect(boundStatusOf(f.run("alpha"), untagged as any)).toMatchObject({ sessionID: "ses_C", stops: 0, seen: false })
   }, 90_000)
+
+  test("rebind refuses an OpenCode-driven goal and changes nothing (T348)", async () => {
+    const f = project(["alpha"])
+    f.start("alpha", "ses_A")
+    const state = { ...f.run("alpha"), harness: { name: "opencode" as const, version: "2.0.22", capabilities: null } }
+    const host = {
+      persist: () => {
+        throw new Error("an OpenCode-driven goal must not be persisted by a rebind")
+      },
+      transcript: async () => {},
+    } as unknown as OwnerActionHost
+    const refused = await applyOwnerAction(host, { sessionID: "ses_owner", action: "rebind", arg: "ses_B", state, contract: undefined })
+    expect(refused.ok).toBe(false)
+    expect(refused.message).toContain("driven by OpenCode")
+    expect(refused.message).toContain("tick")
+    expect(refused.message).toContain("Nothing changed")
+    expect(state.bound).toMatchObject({ sessionID: "ses_A" })
+  })
 
   test("a refused stale write during rebind is reported and leaves the binding unchanged (T345 review)", async () => {
     const f = project(["alpha"])
