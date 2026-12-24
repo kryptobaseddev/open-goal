@@ -95,6 +95,24 @@ describe("a Stop-tick budget stop writes the budget_limited ledger line and summ
   })
 
   const prior = { turn: 69, at: 998_000, note: "STOP. Wait for QA.", next: "Check receipt 45 before deployment." }
+  test("an optional report during wrap-up becomes the worker source for the host checkpoint (T366)", async () => {
+    const { root, store, state } = project()
+    expect(store.writeRun(state).written).toBe(true)
+    const deps = { root, store, env, payload: STOP, fingerprint: () => undefined }
+    const wrap = await tick({ ...deps, now: 1_000_000 })
+    expect(JSON.parse(wrap.stdout).reason).toContain("ocg progress --summary")
+    const turn = readRun(store).turn
+    const command = spawnSync("node", [join(import.meta.dir, "../../dist/cli.js"), "progress", "--summary", prior.note, "--next", prior.next, "--session", "ses_A"], {
+      cwd: root, env: { ...env, HOME: root, PATH: process.env.PATH }, encoding: "utf8", timeout: 10_000,
+    })
+    expect(command.status, command.stderr).toBe(0)
+    expect(JSON.parse((await tick({ ...deps, now: 1_000_100 })).stdout)).toEqual({ final: false })
+    expect(readRun(store).status).toBe("budget_limited")
+    const events = store.all(SLUG).filter((e) => e.type === "progress")
+    expect(events).toHaveLength(2)
+    expect(events[1]).toMatchObject({ source: "host", turn: turn + 1, historical: { turn, note: prior.note, next: prior.next } })
+  }, 30_000)
+
   for (const progress of [undefined, prior]) test(`CLI budget checkpoint ${progress ? "with a historical STOP" : "without a progress call"} survives later Stops without another fingerprint (T364, T365)`, async () => {
     const { root, store, state, parsed } = project()
     state.turn = 103

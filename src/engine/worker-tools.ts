@@ -1,4 +1,4 @@
-// Worker tool bodies (goal_progress/claim/block/flag/wait) run after their guard; registration, schemas and guards stay in app.ts. No Bun, no OpenCode.
+// Worker tool bodies run after their guard. A Stop harness can also record a progress note through the CLI.
 import type { Contract } from "../contract/types"
 import { M, type EngineMessage } from "../server/messages"
 import { setStatus, type RunState } from "./state"
@@ -12,10 +12,12 @@ export type WorkerToolHost = {
   blockerRepeats: number
 }
 
-/** goal_progress on a run `modelCan(state, "progress")` allows. */
-export function recordProgress(host: WorkerToolHost, state: RunState, args: any) {
-  const contract = host.contractOf(state)
+type ProgressArgs = Pick<NonNullable<RunState["progress"]>, "note" | "next"> & { step?: string; step_done?: boolean }
+
+/** goal_progress and CLI notes on a run `modelCan(state, "progress")` allows. Only the tool has a contract for step changes. */
+export function recordProgress(host: Pick<WorkerToolHost, "persist"> & Partial<Pick<WorkerToolHost, "contractOf">>, state: RunState, args: ProgressArgs) {
   if (args.step) {
+    const contract = host.contractOf?.(state)
     const id = String(args.step).toUpperCase()
     if (!contract?.plan.some((s) => s.id === id)) throw new Error(`unknown plan step ${id}`)
     const before = state.steps[id]
@@ -30,7 +32,8 @@ export function recordProgress(host: WorkerToolHost, state: RunState, args: any)
   state.turnFacts.goalCalls += 1
   // A recorded progress note is host-visible work, so it counts as progress for the stall detector.
   state.turnFacts.progressRecorded = true
-  host.persist(state, { announce: [{ type: "progress", turn: state.turn, step: args.step, done: !!args.step_done, note: state.progress.note, next: state.progress.next }] })
+  const result = host.persist(state, { announce: [{ type: "progress", turn: state.turn, step: args.step, done: !!args.step_done, note: state.progress.note, next: state.progress.next }] })
+  if (!result.written) return { ok: false, recorded: false, status: state.status, slug: state.slug, runId: state.runId, message: `Progress not recorded: ${result.reason} run. Check the current goal status.` }
   return { ok: true, recorded: true, status: state.status, slug: state.slug, runId: state.runId, message: "Recorded. Plan progress does not approve completion criteria." }
 }
 

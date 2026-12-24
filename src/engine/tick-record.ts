@@ -1,5 +1,5 @@
 // Stop-time turn recording for a non-OpenCode harness, which cannot see the session: record only what a Stop observer can know.
-//   always        the turn increment; the repository fingerprint (a move counts as progress); a claim the run carries
+//   always        the turn increment; the repository fingerprint (a move counts as progress); a claim or progress note on the run
 //   from payload  tool calls and a progress call mined best-effort from the transcript the Stop payload points at;
 //                 OPTIONAL, its absence is never an error
 // Never invents a tool call, progress call or live-check transition; writes through OCG's own store, so records, ledger
@@ -158,6 +158,8 @@ const PROGRESS_TOOLS = /goal_progress|progress|goal-status/i
  */
 export async function recordTurn(state: RunState, _contract: Contract, inputs: RecordInputs): Promise<TurnRecord> {
   const couldNotSee: string[] = []
+  // CLI progress belongs to the turn ending now. A previous Stop's mined facts alone are never a new report.
+  const reported = state.progress?.turn === state.turn && state.turnFacts?.progressRecorded
   state.turn = (state.turn ?? 0) + 1
 
   // The fingerprint is the only progress the observer can measure itself.
@@ -226,10 +228,11 @@ export async function recordTurn(state: RunState, _contract: Contract, inputs: R
     }
   }
 
-  const progress = changed || progressCall
+  const progressRecorded = reported || progressCall
+  const progress = changed || progressRecorded
   state.counters.noProgress = progress ? 0 : (state.counters.noProgress ?? 0) + (unseen ? 0 : 1)
   state.pending = undefined
-  state.turnFacts = { tools: mined?.toolCalls ?? 0, goalCalls: progressCall ? 1 : 0, stepsChanged: false, progressRecorded: progressCall }
+  state.turnFacts = { tools: mined?.toolCalls ?? 0, goalCalls: progressRecorded ? 1 : 0, stepsChanged: false, progressRecorded }
   state.updatedAt = inputs.now ?? Date.now()
   state.activity = { kind: "turn", since: state.updatedAt, detail: "tick" }
   return { turn: state.turn, changed, progress, claimHonoured, ...(mined ? { mined } : {}), couldNotSee }

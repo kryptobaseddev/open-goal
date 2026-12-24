@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Optional progress reports for Stop hooks (T366).** Run `ocg progress --summary "what changed" --next "next action"` to save a report for the current session. It counts once at the next Stop. The automatic checkpoint still works if you skip the command.
+
 ### Fixed
 
 - **Automatic checkpoints when a Stop hook reaches its budget (T365).** The host records the open work and a next action in the ledger and summary even if the agent never edits a file. Prior worker reports keep their original turn. Repeated Stops leave the checkpoint intact.
