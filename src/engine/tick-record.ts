@@ -24,8 +24,9 @@ export type RecordInputs = {
   now?: number
 }
 
-/** A fingerprint, or (T346) one taken with some linked worktrees not read this turn: `partial`, and undefined when one was never read. */
-export type FingerprintReading = string | undefined | { fingerprint: string | undefined; partial: boolean }
+/** A fingerprint, or (T346) one taken with some linked worktrees not read this turn: `partial`, and undefined when one was never read;
+ *  `confirmed` when every worktree was read since the run's last progress, so no change is a stall turn as for a full reading. */
+export type FingerprintReading = string | undefined | { fingerprint: string | undefined; partial: boolean; confirmed?: boolean }
 
 /** T270: how many bytes each half of a cursor's content anchor covers. */
 const ANCHOR = 4096
@@ -160,15 +161,16 @@ export async function recordTurn(state: RunState, _contract: Contract, inputs: R
 
   // The fingerprint is the only progress the observer can measure itself.
   let changed = false
-  // T346: a turn whose fingerprint left linked worktrees unread and saw no change counts neither as progress nor as a stall.
+  // T346: a turn whose fingerprint left linked worktrees unread and saw no change counts neither as progress nor as a stall, unless every
+  // worktree was read since the last progress (a full rotation confirmed no change).
   let unseen = false
   try {
     const reading = await inputs.fingerprint(state)
-    const { fingerprint: fp, partial } = typeof reading === "object" ? reading : { fingerprint: reading, partial: false }
+    const { fingerprint: fp, partial, confirmed = false } = typeof reading === "object" ? reading : { fingerprint: reading, partial: false }
     changed = fp !== undefined && fp !== state.fingerprint
     // A worktree never read leaves the fingerprint unknown: the run keeps the last one, so its first read is compared with that.
     if (!(partial && fp === undefined)) state.fingerprint = fp
-    if (partial && !changed) {
+    if (partial && !changed && !confirmed) {
       unseen = true
       couldNotSee.push("the repository fingerprint in full (some linked worktrees were not read before the tick's budget ran out; this turn counts neither as progress nor as a stall)")
     }

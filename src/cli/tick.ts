@@ -78,22 +78,26 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
       fingerprint: async (run) => {
         const slot: ProbeSlot = { ...store.readProbe(run.slug, run.runId), fingerprint: run.fingerprint, turn: run.turn }
         const before = { probe: slot.probe, unsupported: slot.unsupported }
-        const trees = store.readTreeCache(run.slug, run.runId)
+        const kept = store.readTreeCache(run.slug, run.runId)
         let partial = false
         const fp = await measuredFingerprint(root, env, {
           probe: slot,
           deadlineAt: fingerprintBy,
           first: workspaceOf(store, run.slug, root),
           project: root,
-          cache: trees,
+          cache: kept.trees,
           onPartial: ({ cached, unread }) => {
             partial = true
             log(`ocg tick: ${cached.length + unread.length} linked worktree(s) not read before the fingerprint budget ran out (${cached.length} answered from their last read, ${unread.length} never read); the next tick reads them first`)
           },
         })
         store.keepProbe(run.slug, before, slot, run.runId)
-        store.keepTreeCache(run.slug, trees, run.runId)
-        return { fingerprint: fp, partial }
+        // T346: a move is progress, and dates it after this tick's reads; a partial reading confirms no change only when every worktree
+        // was read since then (a full rotation), so the turn counts as a stall as on main, one rotation later.
+        if (fp !== undefined && fp !== run.fingerprint) kept.progressAt = Date.now()
+        const confirmed = partial && fp !== undefined && Object.values(kept.trees).every((tree) => tree.at > kept.progressAt)
+        store.keepTreeCache(run.slug, kept, run.runId)
+        return { fingerprint: fp, partial, confirmed }
       },
       payload: stdinJson,
       // T212: the dispatcher's deadline, counted from origin when it states none.

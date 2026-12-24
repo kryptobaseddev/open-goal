@@ -339,6 +339,8 @@ async function worktreeDetail(cwd: string, concurrency: number, top: string | Pr
   const ranks = blocks.map((block) => rank(pathOf(block)))
   const order = blocks.map((_, i) => i).sort((a, b) => ranks[a]![0]! - ranks[b]![0]! || ranks[a]![1]! - ranks[b]![1]! || a - b)
   const signed: string[] = new Array(blocks.length)
+  // At least `concurrency` worktrees are read per call whatever the deadline, least recently read first, so a rotation always completes.
+  let started = 0
   await mapLimit(order, concurrency, async (i) => {
     const block = blocks[i]!
     const path = pathOf(block)
@@ -351,13 +353,14 @@ async function worktreeDetail(cwd: string, concurrency: number, top: string | Pr
       signed[i] = block
       return
     }
-    if (deadlineAt !== undefined && ranks[i]![0] !== 0 && Date.now() >= deadlineAt) {
+    if (deadlineAt !== undefined && ranks[i]![0] !== 0 && started >= concurrency && Date.now() >= deadlineAt) {
       const known = cache?.[path]
       if (known) cached.push(path)
       else unread.push(path)
       signed[i] = `${block}\n${known ? known.hash : "unread"}`
       return
     }
+    if (ranks[i]![0] !== 0) started++
     const detail = await treeDetail(path, path, env, track)
     trees?.push({ path, detail })
     if (cache) cache[path] = { hash: detail.hash, at: Date.now() }

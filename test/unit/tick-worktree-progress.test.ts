@@ -50,16 +50,18 @@ function goal(project: string, workspace?: string): Store {
 }
 
 /** One Stop tick; `tight`: a deadline that leaves no time for any worktree but the workspace. Answers the run after it. */
-async function tick(project: string, store: Store, tight = false) {
-  const deadline = tight ? { CLEO_GOAL_TICK_DEADLINE_MS: String(Date.now() + 1) } : {}
+async function tick(project: string, store: Store, tight = false, extra: Record<string, string> = {}) {
+  const deadline = { ...(tight ? { CLEO_GOAL_TICK_DEADLINE_MS: String(Date.now() + 1) } : {}), ...extra }
   const logs: string[] = []
   await runTick("{}", { projectRoot: project, env: { ...env, ...deadline }, log: (line) => logs.push(line) })
   const run = store.readRun("demo")!
   return { status: run.status, noProgress: run.counters.noProgress, fingerprint: run.fingerprint, logs }
 }
 
+const tickOnce = tick
+
 /** Four Stops, each after an uncommitted edit in `tree`: every one is progress, and the run is never paused as stalled. */
-async function editsAreProgress(project: string, store: Store, tree: string, tight = false) {
+async function editsAreProgress(project: string, store: Store, tree: string, tight = false, tick = tickOnce) {
   await tick(project, store)
   for (let i = 0; i < 4; i++) {
     writeFileSync(join(tree, "a.txt"), `edit ${i}\n`)
@@ -107,39 +109,79 @@ test("a workspace that is an in-project symlink to an external worktree", async 
   await editsAreProgress(project, store, external)
 })
 
-test("a budget that reads no other worktree still reads the workspace; unread turns are neither progress nor a stall", async () => {
+test("a spent budget still reads the workspace; unread turns count as a stall only after a full rotation", async () => {
   const project = repository()
-  const others = Array.from({ length: 12 }, (_, i) => join(project, ".worktrees", `w${i}`))
+  // More in-project worktrees than the 8 a spent budget still reads each tick.
+  const others = Array.from({ length: 20 }, (_, i) => join(project, ".worktrees", `w${i}`))
   for (const [i, tree] of others.entries()) git(project, "worktree", "add", "-q", "-b", `w${i}`, tree)
   git(project, "worktree", "add", "-q", "-b", "x", join(project, ".worktrees", "x"))
   const store = goal(project, ".worktrees/x")
-  // The workspace's edits are progress though every other worktree is answered from its last read.
-  await editsAreProgress(project, store, join(project, ".worktrees", "x"), true)
-  // No edit, others unread: neither progress nor a stall, and the fingerprint the run keeps does not move.
-  const before = await tick(project, store)
-  expect(before.noProgress).toBe(1)
+  // No stat probe (a GIT_* variable it cannot account for), as in a repository over its path bound: a probe hit stats every worktree,
+  // which is a full reading.
+  const noProbe = { GIT_CONFIG_NOSYSTEM: "1" }
+  const tick = (p: string, s: Store, tight = false) => tickOnce(p, s, tight, noProbe)
+  // The workspace's edits are progress though most other worktrees are answered from their last read.
+  await editsAreProgress(project, store, join(project, ".worktrees", "x"), true, tick)
+  // No edit, most others last read before that progress: neither progress nor a stall, and the kept fingerprint does not move.
+  const progressed = store.readRun("demo")!.fingerprint
   const unread = await tick(project, store, true)
-  expect(unread.noProgress).toBe(1)
-  expect(unread.fingerprint).toBe(before.fingerprint!)
+  expect(unread.noProgress).toBe(0)
+  expect(unread.fingerprint).toBe(progressed!)
   expect(unread.logs.join("\n")).toContain("not read before the fingerprint budget ran out")
-  // Unread then read, still no edit: no progress is made up (a stall turn).
-  expect((await tick(project, store)).noProgress).toBe(2)
-  // An edit in a worktree the budget leaves unread is progress once it is read.
+  // An edit in a worktree read late is progress once it is read, never a stall before.
   writeFileSync(join(others[3]!, "a.txt"), "edited\n")
-  expect((await tick(project, store, true)).noProgress).toBe(2)
-  expect((await tick(project, store)).noProgress).toBe(0)
+  expect((await tick(project, store, true)).noProgress).toBe(0)
+  const read = await tick(project, store)
+  expect(read.noProgress).toBe(0)
+  expect(read.fingerprint).not.toBe(progressed!)
+  // Unread turns after that progress are neither; a full read with no edit is a stall turn, not progress.
+  expect((await tick(project, store, true)).noProgress).toBe(0)
+  expect((await tick(project, store)).noProgress).toBe(1)
+  // Every worktree was read since the last progress: a partial turn with no change is a stall turn too.
+  const confirmed = await tick(project, store, true)
+  expect(confirmed.logs.join("\n")).toContain("not read before the fingerprint budget ran out")
+  expect(confirmed.noProgress).toBe(2)
 })
+
+test("with many worktrees and slow git, no edit reaches a stall pause within a bounded number of Stops", async () => {
+  const project = repository()
+  const trees = Array.from({ length: 24 }, (_, i) => join(scratch, "Worktrees.noindex", `r${n}`, `T${i}`))
+  for (const [i, tree] of trees.entries()) git(project, "worktree", "add", "-q", "-b", `t${i}`, tree)
+  const store = goal(project)
+  const run = store.readRun("demo")!
+  run.fingerprint = await measuredFingerprint(project, env)
+  store.writeRun(run)
+  // Each git call sleeps 0.3 s and a tick's budget (a quarter of a 2 s deadline) is spent before the listing returns: the 8 worktrees
+  // read whatever the budget each tick make a rotation of 3 ticks. Two ticks leave some never read, then three stall turns pause it.
+  const bin = join(scratch, `slow${n}`)
+  mkdirSync(bin)
+  writeFileSync(join(bin, "git"), `#!/bin/sh\nsleep 0.3\nexec '${Bun.which("git")}' "$@"\n`, { mode: 0o755 })
+  const slow = { ...env, PATH: `${bin}:${process.env.PATH}` }
+  const states: string[] = []
+  let partials = 0
+  for (let stop = 0; stop < 8 && !states.some((state) => state.startsWith("paused")); stop++) {
+    const logs: string[] = []
+    await runTick("{}", { projectRoot: project, env: { ...slow, CLEO_GOAL_TICK_DEADLINE_MS: String(Date.now() + 2000) }, log: (line) => logs.push(line) })
+    if (logs.some((line) => line.includes("not read before the fingerprint budget ran out"))) partials++
+    const now = store.readRun("demo")!
+    states.push(`${now.status}:${now.counters.noProgress}`)
+  }
+  expect(partials).toBeGreaterThan(0)
+  // Two ticks leave worktrees never read (unknown), then three stall turns: paused at the fifth Stop.
+  expect(states.join(" ")).toEndWith("paused:3")
+  expect(states.length).toBeLessThanOrEqual(6)
+}, 120000)
 
 test("a worktree never read leaves the fingerprint unknown; the cache answers one read before", async () => {
   const project = repository()
-  const tree = join(scratch, `never${n}`)
-  git(project, "worktree", "add", "-q", "-b", "o", tree)
+  // One more than the 8 a spent deadline still reads.
+  for (let i = 0; i < 9; i++) git(project, "worktree", "add", "-q", "-b", `o${i}`, join(scratch, `never${n}-${i}`))
   const partial: Array<{ cached: string[]; unread: string[] }> = []
   const cache: TreeCache = {}
   expect(await measuredFingerprint(project, env, { deadlineAt: 0, cache, onPartial: (p) => void partial.push(p) })).toBeUndefined()
   expect(partial[0]!.unread).toHaveLength(1)
   const full = await measuredFingerprint(project, env, { cache })
-  expect(Object.keys(cache)).toHaveLength(1)
+  expect(Object.keys(cache)).toHaveLength(9)
   expect(await measuredFingerprint(project, env, { deadlineAt: 0, cache, onPartial: (p) => void partial.push(p) })).toBe(full!)
-  expect(partial[1]!.cached).toHaveLength(1)
+  expect(partial[1]).toEqual({ cached: [expect.any(String)], unread: [] })
 })
