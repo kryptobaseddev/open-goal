@@ -33,7 +33,7 @@ export const renderHasGoalTools = (harness?: RenderHarness): boolean => harness?
 
 /** The exact commands a tick harness can run; every place the rendered text names one uses these, and the tests execute them against the built bin. */
 export const OCG_STATUS_COMMAND = "ocg status --json --summary"
-const OCG_PROGRESS_COMMAND = 'ocg progress --summary "<what changed>" --next "<next action>"'
+const OCG_PROGRESS_COMMAND = 'ocg progress --summary "<changes>" --next "<step>"'
 export const OCG_CLAIM_COMMAND = 'ocg claim --summary "<what changed>" --evidence C1="<note>"'
 
 /** T197: the system block's delegate line, or undefined when nothing is delegated. */
@@ -170,7 +170,9 @@ export function renderTailNote(state: RunState, contract: Contract, kind: TailKi
   out.push(`<goal_status turn="${state.turn}" run="${state.runId}">`)
   const header: Record<TailKind, string> = {
     kickoff: `Start the goal "${contract.title}". Read the contract above, inspect the current state of the repository, then begin with the first unfinished plan step. Take concrete actions now.`,
-    continue: "Continue the goal from its current state. Choose the next concrete action toward the outcome and take it with tools.",
+    continue: tools
+      ? "Continue the goal from its current state. Choose the next concrete action toward the outcome and take it with tools."
+      : `Continue the goal from its current state. Act now. You can run \`${OCG_PROGRESS_COMMAND}\`.`,
     verdict: tools
       ? "The host checked your completion claim and it did not pass. Fix what the verdict below names, then claim again with fresh evidence."
       : `The host checked your completion claim and it did not pass. Fix what the verdict below names, then run \`${OCG_CLAIM_COMMAND}\` again with fresh evidence.`,
@@ -183,7 +185,7 @@ export function renderTailNote(state: RunState, contract: Contract, kind: TailKi
     resume: "The owner resumed this goal. Re-read the contract and the current repository state, then continue from the first unfinished step.",
   }
   out.push(header[kind])
-  if (!tools && (kind === "continue" || kind === "wrapup")) out.push(`You can save the next action with \`${OCG_PROGRESS_COMMAND}\`.`)
+  if (!tools && kind === "wrapup") out.push(`You can save the next action with \`${OCG_PROGRESS_COMMAND}\`.`)
   out.push(`Budget: ${budget}`)
   if (use.ratio >= 0.8 && use.ratio < 1 && kind !== "wrapup")
     out.push(`Budget warning: ${pct(use.ratio, 1)} used. Finish the current step and move toward ${tools ? "a claim" : `a claim (\`${OCG_CLAIM_COMMAND}\`)`} or a clean handoff.`)

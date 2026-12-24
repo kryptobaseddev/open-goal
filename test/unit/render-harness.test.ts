@@ -26,7 +26,7 @@ const KINDS: TailKind[] = ["kickoff", "continue", "verdict", "recovery", "wrapup
 // `<goal_status>` is the tail note's XML tag, not a tool instruction; the OpenCode worker tool names are forbidden.
 const FORBIDDEN = /\bgoal_(?:progress|claim|block|flag|wait|manage|validate|verdict)\b/
 const OGC_STATUS_COMMAND = "ocg status --json --summary"
-const OGC_PROGRESS_COMMAND = 'ocg progress --summary "<what changed>" --next "<next action>"'
+const OGC_PROGRESS_COMMAND = 'ocg progress --summary "<changes>" --next "<step>"'
 const OGC_CLAIM_COMMAND = 'ocg claim --summary "<what changed>" --evidence C1="<note>"'
 
 const capsOf = (harness: string) => adapterFor(harness as Parameters<typeof adapterFor>[0]).capabilities
@@ -110,7 +110,7 @@ describe("rendered prompts are harness-aware (T356)", () => {
       }
       expect(commands).toContain(OGC_STATUS_COMMAND)
       expect(commands).toContain(OGC_PROGRESS_COMMAND)
-      expect(store.readRun(contract.id)?.progress).toMatchObject({ note: "<what changed>", next: "<next action>", turn: 1 })
+      expect(store.readRun(contract.id)?.progress).toMatchObject({ note: "<changes>", next: "<step>", turn: 1 })
       expect(commands).toContain(OGC_CLAIM_COMMAND)
     } finally {
       rmSync(root, { recursive: true, force: true })

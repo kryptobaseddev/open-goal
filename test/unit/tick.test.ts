@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { tick, type TickStore } from "../../src/engine/tick"
+import { tickAdapter } from "../../src/engine/harness"
 import { initialRun, type RunState } from "../../src/engine/state"
 import { parseContract } from "../../src/contract/parse"
 import { renderTailNote } from "../../src/contract/render"
@@ -94,8 +95,11 @@ describe("the ocg tick, recording the turn (v0.7.0)", () => {
   test("the reason is the SAME continuation the adapter would send", async () => {
     const state = run({ turn: 3 })
     const h = storeOf(state)
-    const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 2_000 })
-    expect(JSON.parse(result.stdout)).toEqual({ decision: "block", reason: renderTailNote(state, contract, "continue", 2_000) })
+    const harness = tickAdapter({})
+    const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 2_000, harness })
+    const reason = renderTailNote(state, contract, "continue", 2_000, ".opencode/goals", harness.capabilities)
+    expect(reason).toContain("ocg progress --summary")
+    expect(JSON.parse(result.stdout)).toEqual({ decision: "block", reason })
   })
 
   test("a CLAIM is verified, and a host-only pass COMPLETES the goal (nothing on stdout, the session may end)", async () => {
