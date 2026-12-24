@@ -5,6 +5,7 @@
 //   cleo-goal --version             the package version
 //   cleo-goal status --json         the live goal, schemaVersion 1 (CLEO's read contract)
 //   cleo-goal status --json --summary  the live goal in a few hundred bytes: status, turn, proven/total, active step, blocker
+//   cleo-goal active --session <id> --json  T355: {state, active, runId, budgetRatio, reason}; CLEO may skip the tick only on state "none"
 //   cleo-goal status --json <slug>  one goal, live, finished or missing (open-goal.status/v1, read-only)
 //   cleo-goal start <slug> --session <id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--parent <lead session id>] [--json]
 //                                   start a validated goal; --json prints one object, {ok, code, reason} on refusal
@@ -46,7 +47,7 @@ import pkg from "../package.json"
 import { InstallError, installProject, PACKAGE_NAME } from "../src/cli/install"
 import { cleoRunner } from "../src/cli/cleo-runner"
 import { assertOutsideStores, canonicalJson, exportGoals, verifyBundle } from "../src/cli/export"
-import { readStatus, statusRollupInput, statusSummary } from "../src/cli/status"
+import { activeGoalForSession, readStatus, statusRollupInput, statusSummary } from "../src/cli/status"
 import { cleoReader, cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
 import { tickAdapter } from "../src/engine/harness"
 import { announceAfterWrite, Store } from "../src/engine/store"
@@ -154,6 +155,8 @@ const root = (() => {
     const reason = `the working directory cannot be read (${why(error)}); run from an existing project directory`
     if (jsonOnce) answer(startRefusal("E_WORKSPACE", reason).body, 1)
     if (liveStatus) answer({ schemaVersion: 1, error: reason }, 1)
+    // T355: the probe never fails; a working directory it cannot read is "unknown", so CLEO runs the tick.
+    if (sub === "active") answer({ state: "unknown", active: false, runId: null, budgetRatio: null, reason }, 0)
     throw error
   }
 })()
@@ -164,7 +167,7 @@ const store = (() => {
     if (jsonOnce) answer(startRefusal("E_INTERNAL", why(error)).body, 1)
     if (liveStatus) answer({ schemaVersion: 1, error: why(error) }, 1)
     // T307: the tick never reads this store; runTick holds the session and says why, as the export does.
-    if (sub === "tick") return undefined as never
+    if (sub === "tick" || sub === "active") return undefined as never
     throw error
   }
 })()
@@ -173,6 +176,7 @@ const USAGE = [
   "usage: cleo-goal --version",
   "       cleo-goal status --json [<slug>]   (with a slug: that goal's open-goal.status/v1 state, read-only)",
   "       cleo-goal status --json --summary   (the live goal bounded: status, turn, proven/total, active step, blocker)",
+  "       cleo-goal active --session <harness session id> --json   (T355: is a live goal bound to that session; reads only run.json and that goal's goal.yaml)",
   "       cleo-goal rollup [--json]",
   "       cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]",
   "       cleo-goal export --json [--slug <slug>] [--out <file>]   (read-only bundle of every goal folder)",
@@ -210,11 +214,20 @@ if (sub === "--version" || sub === "-v" || sub === "version") {
 // T239: the goal/v1 contract runtime is @cleocode/core/goal when installed, else bundled.
 // T272 (owner decision D002): the Stop-hook tick and `status` are hot paths, so
 // they keep the bundled copy and never import @cleocode/core.
-if (sub !== "tick" && sub !== "status")
+if (sub !== "tick" && sub !== "status" && sub !== "active")
   await loadContractProvider().catch((error: unknown) => {
     if (jsonOnce) answer(startRefusal("E_INTERNAL", why(error)).body, 1)
     throw error
   })
+
+// T355: the cheap probe CLEO's Stop fast path runs before a tick; the same function @cleocode/goal/status exports. It never fails:
+// wherever the tick would hold the session, or anything fails, it answers state "unknown" (run the tick).
+if (sub === "active") {
+  const session = flag("--session")
+  if (!argv.includes("--json") || session === undefined) usage()
+  writeStdout(`${JSON.stringify(activeGoalForSession({ sessionId: session!, root }))}\n`)
+  process.exit(0)
+}
 
 if (sub === "status") {
   if (!argv.includes("--json")) usage()

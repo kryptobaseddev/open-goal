@@ -184,3 +184,16 @@ export type ReadStatusOptions = { slug?: string; env?: Readonly<Record<string, s
 export declare function readStatus(projectRoot: string, opts: ReadStatusOptions & { slug: string }): Promise<GoalStateJson>
 export declare function readStatus(projectRoot: string, opts?: ReadStatusOptions & { slug?: undefined }): Promise<GoalRuntimeStatus>
 export declare function readStatus(projectRoot: string, opts?: ReadStatusOptions): Promise<GoalRuntimeStatus | GoalStateJson>
+
+/**
+ * T355: CLEO's Stop fast path may skip the tick only on state "none" (the tick does nothing). "active": the tick selects a live run
+ * for this session and can read its contract; it may still hold it (a human criterion on a tick harness, a run verifying in another
+ * live tick). "unknown": the tick holds without a selected, readable run, holds a budget_limited run (T364), or may write; run the tick.
+ */
+export type ActiveGoal = { state: "active" | "none" | "unknown"; active: boolean; runId: string | null; budgetRatio: number | null; reason: string | null }
+export type ActiveGoalOptions = { sessionId: string; root?: string; now?: number }
+/**
+ * T355: what `ocg active --session <id> --json` prints. Resolves the run as the tick does, from run.json files and that one
+ * run's goal.yaml; no git, worktree scan or CLEO read. budgetRatio is taken before the tick counts this Stop. Never throws.
+ */
+export declare function activeGoalForSession(opts: ActiveGoalOptions): ActiveGoal
