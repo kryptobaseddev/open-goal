@@ -362,6 +362,11 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     } else log.push("no live goal here; nothing to tick")
     return { stdout: "", log, harness }
   }
+  // T364: leave the budget stop intact until the owner resumes. Even capability checks can append ledger entries.
+  if (live.status === "budget_limited") {
+    log.push(`goal ${live.slug} is budget_limited; holding without recording a turn`)
+    return { stdout: HOLD, log, harness }
+  }
   log.push(`harness ${identity.name}: ${identity.capabilities ? identity.capabilities.join(", ") : "capabilities not declared by the dispatcher"}`)
   let read: { contract?: Contract; text: string } | undefined
   try {

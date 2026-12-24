@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -92,6 +93,47 @@ describe("a Stop-tick budget stop writes the budget_limited ledger line and summ
     expect(summary.headline).toBe(opencode.headline)
     expect(findingsFromLedger(events as unknown as Array<Record<string, unknown>>)).toContainEqual({ kind: "budget_limited", text: "the run hit its budget", at: undefined })
   })
+
+  test("later Stops on a budget-limited run skip the fingerprint and preserve the CLI's budget receipts (T364)", async () => {
+    const { root, store, state, parsed } = project()
+    expect(store.writeRun(state).written).toBe(true)
+    store.ledger(SLUG, { type: "start", runId: state.runId, sessionID: state.sessionID, lock: parsed.lock })
+    const stop = () => {
+      const result = spawnSync("node", [join(import.meta.dir, "../../dist/cli.js"), "tick"], {
+        cwd: root,
+        env: { ...env, HOME: root, PATH: process.env.PATH },
+        input: STOP,
+        encoding: "utf8",
+        timeout: 10_000,
+      })
+      expect(result.status, result.stderr).toBe(0)
+      expect(result.stderr).not.toContain("ocg tick: failed")
+      return JSON.parse(result.stdout)
+    }
+    expect(stop()).toMatchObject({ decision: "block" })
+    expect(stop()).toEqual({ final: false })
+    expect(readRun(store)).toMatchObject({ status: "budget_limited", wrapup: true, turn: state.turn + 2 })
+    const events = store.all(SLUG)
+    expect(events.slice(-2).map((e) => e.type)).toEqual(["budget_limited", "summary"])
+    const file = events.at(-1)?.file
+    if (typeof file !== "string") throw new Error("Missing budget summary file")
+    const receipts = () => [join(store.dir(SLUG), "run.json"), join(store.dir(SLUG), "ledger.jsonl"), file].map((path) => readFileSync(path, "utf8"))
+    const before = receipts()
+    expect(stop()).toEqual({ final: false })
+    expect(receipts()).toEqual(before)
+
+    let scans = 0
+    const held = await tick({
+      root, store, env, payload: STOP,
+      fingerprint: () => {
+        scans++
+        return undefined
+      },
+    })
+    expect(JSON.parse(held.stdout)).toEqual({ final: false })
+    expect(scans).toBe(0)
+    expect(receipts()).toEqual(before)
+  }, 30_000)
 
   test("the tick budget-stop summary receives CLEO linkage like the engine, not 'no .cleo workspace' (T354 round 2)", async () => {
     const p = project()
