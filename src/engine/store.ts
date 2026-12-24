@@ -14,13 +14,13 @@ import { writeAtomic } from "../util/atomic"
 import { type ProbeSlot, type ProbeWait, parseProbe, type SavedProbe, serializeProbe } from "../util/git"
 import { ADR_DECISIONS_PATH } from "../contract/adr-guard"
 
-/** T342: the tick's stat probe, the one that last missed, and how long its rebuild waits, beside run.json. */
-const PROBE_FILES = ["probe.json", "probe.stale.json", "probe.wait.json"] as const
+/** T342: the tick's stat probe, the one that last missed, and the probe's state (a rebuild's wait, or unsupported for a run), beside run.json. */
+const PROBE_FILES = ["probe.json", "probe.stale.json", "probe.state.json"] as const
 
-function readWaitFile(path: string): ProbeWait | undefined {
+function readStateFile(path: string): (Partial<ProbeWait> & { unsupported?: string; run?: string }) | undefined {
   try {
-    const wait = JSON.parse(readFileSync(path, "utf8")) as ProbeWait
-    return Number.isInteger(wait?.until) && Number.isInteger(wait?.backoff) ? wait : undefined
+    const state = JSON.parse(readFileSync(path, "utf8")) as unknown
+    return state && typeof state === "object" ? state : undefined
   } catch {
     return undefined
   }
@@ -187,36 +187,46 @@ export class Store {
   }
 
   /** T342: the tick's stat probe, in sidecars beside run.json, so nothing that reads the run parses it: probe.json, or else the probe that
-   *  missed (probe.stale.json, whose hints the next measurements reuse) and how long its rebuild waits (probe.wait.json). Unreadable or
-   *  malformed is none. */
-  readProbe(slug: string): Pick<ProbeSlot, "probe" | "stale" | "wait"> {
+   *  missed (probe.stale.json, whose hints the next measurements reuse); probe.state.json holds how long its rebuild waits, or that the
+   *  repository is one the probe cannot stand in for, for the run `run`. Unreadable or malformed is none. */
+  readProbe(slug: string, run?: string): Pick<ProbeSlot, "probe" | "stale" | "wait" | "unsupported"> {
     const dir = this.locate(slug)
+    const state = readStateFile(join(dir, PROBE_FILES[2]))
+    if (state?.unsupported && state.run === run) return { unsupported: state.unsupported }
     const probe = readProbeFile(join(dir, PROBE_FILES[0]))
     if (probe) return { probe }
-    const wait = readWaitFile(join(dir, PROBE_FILES[2]))
+    const wait = Number.isInteger(state?.until) && Number.isInteger(state?.backoff) ? { backoff: state!.backoff!, until: state!.until! } : undefined
     return { wait, stale: readProbeFile(join(dir, PROBE_FILES[1])) }
   }
 
-  /** Keep what a measurement left in `slot`: its probe over probe.json; or else the probe `had` that missed moved to probe.stale.json,
-   *  with its wait. Each file is written to a temporary file renamed over it, not fsynced: a probe lost to a crash only means git runs. Never throws. */
-  keepProbe(slug: string, had: SavedProbe | undefined, slot: ProbeSlot): void {
+  /** Keep what a measurement left in `slot`, given what it was handed (`before`): its probe over probe.json; or else the probe that missed
+   *  moved to probe.stale.json, with its wait; or a repository newly found unsupported, recorded for `run` and its probes removed. Each file
+   *  is written to a temporary file renamed over it, not fsynced: a probe lost to a crash only means git runs. Never throws. */
+  keepProbe(slug: string, before: Pick<ProbeSlot, "probe" | "unsupported">, slot: ProbeSlot, run?: string): void {
     try {
       const dir = this.locate(slug)
-      const [current, stale, wait] = PROBE_FILES.map((name) => join(dir, name)) as [string, string, string]
+      const [current, stale, state] = PROBE_FILES.map((name) => join(dir, name)) as [string, string, string]
       const put = (path: string, text: string) => {
         const tmp = `${path}.${process.pid}.tmp`
         writeFileSync(tmp, text, { mode: 0o600 })
         renameSync(tmp, path)
       }
+      if (slot.unsupported) {
+        if (before.unsupported) return
+        put(state, JSON.stringify({ unsupported: slot.unsupported, run }))
+        rmSync(current, { force: true })
+        rmSync(stale, { force: true })
+        return
+      }
       if (slot.probe) {
         put(current, serializeProbe(slot.probe))
         rmSync(stale, { force: true })
-        rmSync(wait, { force: true })
+        rmSync(state, { force: true })
         return
       }
-      if (had && slot.stale === had) {
+      if (before.probe && slot.stale === before.probe) {
         renameSync(current, stale)
-        if (slot.wait) put(wait, JSON.stringify(slot.wait))
+        if (slot.wait) put(state, JSON.stringify(slot.wait))
       }
     } catch {
       // A probe that cannot be kept only means the next tick runs git.

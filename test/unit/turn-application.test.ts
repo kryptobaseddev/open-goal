@@ -120,10 +120,10 @@ describe("turn application (T224)", () => {
     const env = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" }
     writeFileSync(join(root, "big.txt"), "small\n")
     for (const args of [["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "init"]]) Bun.spawnSync(["git", ...args], { cwd: root, env, stdout: "pipe", stderr: "pipe" })
-    // T342: the fingerprint's listings print no file contents, so a git stub on PATH makes its diff-index print about 70 MB.
+    // T342: the fingerprint's listings print no file contents, so a git stub on PATH makes its diff print about 70 MB.
     const bin = join(root, ".git", "stub-bin")
     mkdirSync(bin)
-    writeFileSync(join(bin, "git"), `#!/bin/sh\ncase " $* " in *" diff-index "*) head -c 70000000 /dev/zero; exit 0 ;; esac\nexec '${Bun.which("git")}' "$@"\n`)
+    writeFileSync(join(bin, "git"), `#!/bin/sh\ncase " $* " in *" diff "*) head -c 70000000 /dev/zero; exit 0 ;; esac\nexec '${Bun.which("git")}' "$@"\n`)
     chmodSync(join(bin, "git"), 0o755)
     const state = initialRun(contract, { sessionID: "ses", runId: "r1", lock: "x".repeat(64) })
     setStatus(state, "running")
@@ -159,7 +159,7 @@ describe("turn application (T224)", () => {
     expect(state.fingerprint).toBe("fp-A")
     expect(state.counters.noProgress).toBe(DEFAULTS.stallTurns)
     expect(effects[0]).toMatchObject(["persist", "running", undefined, [{ type: "turn", changed: false, progress: false }]])
-    expect(JSON.stringify(effects)).toContain(`stalled: no change the host could see for ${DEFAULTS.stallTurns} turns (could not see the repository fingerprint (git diff-index printed more than 64 MiB in ${root}, so no change in it can be measured))`)
+    expect(JSON.stringify(effects)).toContain(`stalled: no change the host could see for ${DEFAULTS.stallTurns} turns (could not see the repository fingerprint (git diff printed more than 64 MiB in ${root}, so no change in it can be measured))`)
   }, 60000)
 
   // T297: a pass the internal decider gave a routine flag is final against live

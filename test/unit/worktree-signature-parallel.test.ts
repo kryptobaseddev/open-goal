@@ -54,7 +54,7 @@ test("the parallel worktree signature equals the sequential one on 7 linked work
 
 // T289: a git output over the 64 MiB cap used to be hashed as its first 64 MiB, which is not what the sync reader hashed (it cut
 // elsewhere) and moves with the cut: false progress on upgrade. Overflow is now unknown, which never counts. T342: no listing the
-// fingerprint reads prints file contents any more, so a git stub on PATH makes the linked worktree's diff-index print about 70 MB.
+// fingerprint reads prints file contents any more, so a git stub on PATH makes the linked worktree's diff print about 70 MB.
 test("a git output over 64 MiB makes the fingerprint unknown, never a hash of a prefix", async () => {
   const root = join(scratch, "big")
   git(scratch, "init", "-q", "-b", "main", root)
@@ -65,7 +65,7 @@ test("a git output over 64 MiB makes the fingerprint unknown, never a hash of a 
   git(root, "worktree", "add", "-q", "-b", "huge", tree)
   const bin = join(scratch, "bin")
   mkdirSync(bin)
-  writeFileSync(join(bin, "git"), `#!/bin/sh\ncase " $* " in *" diff-index "*) if [ -e '${join(scratch, "huge-on")}' ] && [ "$(basename "$(pwd)")" = huge ]; then head -c 70000000 /dev/zero; exit 0; fi ;; esac\nexec '${Bun.which("git")}' "$@"\n`)
+  writeFileSync(join(bin, "git"), `#!/bin/sh\ncase " $* " in *" diff "*) if [ -e '${join(scratch, "huge-on")}' ] && [ "$(basename "$(pwd)")" = huge ]; then head -c 70000000 /dev/zero; exit 0; fi ;; esac\nexec '${Bun.which("git")}' "$@"\n`)
   chmodSync(join(bin, "git"), 0o755)
   const path = process.env.PATH
   process.env.PATH = `${bin}:${path}`
@@ -73,9 +73,9 @@ test("a git output over 64 MiB makes the fingerprint unknown, never a hash of a 
     const clean = await fingerprint(root)
     expect(clean).toMatch(/^[0-9a-f]{20}$/)
     writeFileSync(join(scratch, "huge-on"), "")
-    expect(await fingerprint(tree)).toBeUndefined() // its own diff-index (treeState)
+    expect(await fingerprint(tree)).toBeUndefined() // its own diff (treeState)
     expect(await fingerprint(root)).toBeUndefined() // through the linked-worktree signature
-    expect(await gitDigest(root)).toContain("unknown: git diff-index printed more than 64 MiB")
+    expect(await gitDigest(root)).toContain("unknown: git diff printed more than 64 MiB")
     rmSync(join(scratch, "huge-on"))
     expect(await fingerprint(root)).toBe(clean)
   } finally {

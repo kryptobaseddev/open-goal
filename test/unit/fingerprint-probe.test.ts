@@ -35,7 +35,8 @@ const probed = async (cwd: string, slot = slots.get(cwd) ?? {}) => {
   return fp
 }
 /** Every other caller's: always git. */
-const truth = (cwd: string) => measuredFingerprint(cwd, base)
+/** An uncached measurement: a fresh slot runs every git call and, like the tick's, never writes the index where a probe could stand. */
+const truth = (cwd: string) => measuredFingerprint(cwd, base, { probe: {} })
 const spawns = () => (readFileSync(log, "utf8").match(/\n/g) ?? []).length
 const git = (cwd: string, ...args: string[]) => {
   const r = Bun.spawnSync([real, ...args], { cwd, env: base, stdout: "pipe", stderr: "pipe" })
@@ -324,14 +325,13 @@ test("staging an edit is not progress, and staging it then putting the file back
   expect(await truth(root)).toBe(clean!)
 })
 
-test("a measurement never refreshes the index, whatever diff.autoRefreshIndex says", async () => {
+test("a measurement that builds a probe never refreshes the index, whatever diff.autoRefreshIndex says", async () => {
   const root = await repo()
   git(root, "config", "diff.autoRefreshIndex", "true")
   const clean = await truth(root)
   // Only the stat moves: git must not write the index for it, or the probe would move with every measurement.
   utimesSync(join(root, "a.txt"), new Date(), new Date(Date.now() + 5000))
   const before = statSync(join(root, ".git", "index"), { bigint: true })
-  expect(await truth(root)).toBe(clean!)
   expect(await probed(root)).toBe(clean!)
   const after = statSync(join(root, ".git", "index"), { bigint: true })
   expect([after.ino, after.mtimeNs, after.size]).toEqual([before.ino, before.mtimeNs, before.size])
@@ -356,26 +356,138 @@ test("an unreadable tracked file is left to git, which still answers", async () 
   expect(await probed(root)).toBe((await truth(root))!)
 })
 
-test("a filter attribute, a carriage return and a mode change are left to git; a plain file beside them is derived", async () => {
+test("a carriage return and a mode change in a plain repository are left to git; a plain file beside them is derived", async () => {
   const root = await repo()
-  writeFileSync(join(root, ".gitattributes"), "*.up filter=up\n")
-  git(root, "config", "filter.up.clean", "tr a-z A-Z")
-  git(root, "config", "filter.up.smudge", "cat")
-  writeFileSync(join(root, "x.up"), "LOUD\n")
-  git(root, "add", "-A")
-  git(root, "commit", "-q", "-m", "attributes")
-  await settle()
-  await expectSeen(root, () => writeFileSync(join(root, "x.up"), "QUIET\n"))
-  await settle()
-  // Raw bytes that move while the clean form does not are no change to git, and so to the probe.
-  await expectSeen(root, () => writeFileSync(join(root, "x.up"), "quiet\n"), false)
-  await settle()
   await expectSeen(root, () => writeFileSync(join(root, "a.txt"), "plain\n"), true, true)
   await settle()
   await expectSeen(root, () => writeFileSync(join(root, "a.txt"), "crlf\r\n"))
   await settle()
   await expectSeen(root, () => chmodSync(join(root, "sub", "b.txt"), 0o755))
 })
+
+// T342 review repros: where git's blob may differ from the raw bytes (or its mode from the stat's) the probe is unsupported, and the
+// fingerprint moves with what git sees: writing the same content in another form, touch, git status and git add move nothing.
+const conversions: [string, (root: string) => void, (root: string) => void][] = [
+  ["core.autocrlf=input, saved as CRLF", (root) => git(root, "config", "core.autocrlf", "input"), (root) => writeFileSync(join(root, "a.txt"), "aaaa\r\n")],
+  ["core.autocrlf=true", (root) => git(root, "config", "core.autocrlf", "true"), () => {}],
+  ["eol=crlf", (root) => { writeFileSync(join(root, ".gitattributes"), "*.txt eol=crlf\n"); git(root, "add", ".gitattributes"); git(root, "commit", "-q", "-m", "eol") }, () => {}],
+  ["a clean filter", (root) => {
+    git(root, "config", "filter.up.clean", "tr a-z A-Z")
+    git(root, "config", "filter.up.smudge", "cat")
+    writeFileSync(join(root, ".gitattributes"), "*.txt filter=up\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "filter")
+  }, () => {}],
+  ["core.fileMode=false, +x", (root) => git(root, "config", "core.fileMode", "false"), (root) => chmodSync(join(root, "a.txt"), 0o755)],
+]
+for (const [name, setup, rewrite] of [...conversions, ["a sha256 repository", () => {}, () => {}] as (typeof conversions)[number]]) {
+  test(`${name}: the probe is unsupported, and staging, touch and git status move nothing`, async () => {
+    let root: string
+    if (name.startsWith("a sha256")) {
+      root = join(scratch, `sha${++n}`)
+      git(scratch, "init", "-q", "-b", "main", "--object-format=sha256", root)
+      writeFileSync(join(root, "a.txt"), "aaaa\n")
+      git(root, "add", "-A")
+      git(root, "commit", "-q", "-m", "init")
+    } else root = await repo()
+    setup(root)
+    await settle()
+    const slot: ProbeSlot = {}
+    const fp = await probed(root, slot)
+    expect(fp).toBe((await truth(root))!)
+    expect(slot.unsupported).toBeDefined()
+    expect(slot.probe).toBeUndefined()
+    const now = new Date()
+    const steps = [() => rewrite(root), () => utimesSync(join(root, "a.txt"), now, now), () => git(root, "status", "--porcelain"), () => git(root, "add", "-A")]
+    for (const step of steps) {
+      step()
+      await settle()
+      writeFileSync(log, "")
+      expect(await probed(root, slot)).toBe(fp!)
+      expect(await truth(root)).toBe(fp!)
+      // Unsupported: git alone, no listings and no walk.
+      expect(readFileSync(log, "utf8")).not.toMatch(/--stage|--ignored/)
+    }
+    writeFileSync(join(root, "a.txt"), "changed\n")
+    expect(await probed(root, slot)).not.toBe(fp!)
+  })
+}
+
+test("an attribute that converts nothing (-text, !eol, binary, a comment) keeps the probe", async () => {
+  const root = await repo()
+  writeFileSync(join(root, ".gitattributes"), "# no text conversion here, no eol either\nsub/** -text\n*.bin binary\n*.md !eol\n")
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "attributes")
+  await settle()
+  const slot: ProbeSlot = {}
+  await probed(root, slot)
+  expect(slot.unsupported).toBeUndefined()
+  await settle()
+  await probed(root, slot)
+  expect(slot.probe).toBeDefined()
+  writeFileSync(log, "")
+  expect(await probed(root, slot)).toBe((await truth(root))!)
+  writeFileSync(log, "")
+  expect(await probed(root, slot)).toBe(slot.fingerprint!)
+  expect(spawns()).toBe(0)
+})
+
+test("a tracked path replaced by a fifo is never opened: git measures it, and the call returns", async () => {
+  const root = await repo()
+  const slot: ProbeSlot = {}
+  await probed(root, slot)
+  await settle()
+  await probed(root, slot)
+  rmSync(join(root, "a.txt"))
+  expect(Bun.spawnSync(["mkfifo", join(root, "a.txt")]).exitCode).toBe(0)
+  await settle()
+  const fp = await probed(root, slot)
+  expect(fp).toBe((await truth(root))!)
+  await settle()
+  expect(await probed(root, slot)).toBe(fp!)
+}, 10000)
+
+test("a file replaced in the root of a nested untracked repository moves its entry, and the probe sees it", async () => {
+  const root = await repo()
+  const nest = join(root, "nest")
+  git(root, "init", "-q", nest)
+  writeFileSync(join(nest, "f.txt"), "one\n")
+  const slot: ProbeSlot = {}
+  await probed(root, slot)
+  await settle()
+  const before = await probed(root, slot)
+  await settle()
+  writeFileSync(log, "")
+  expect(await probed(root, slot)).toBe(before!)
+  expect(spawns()).toBe(0)
+  // An editor's atomic save: a temporary file renamed over the old one keeps the directory's names.
+  writeFileSync(join(nest, "f.txt.tmp"), "two, longer\n")
+  renameSync(join(nest, "f.txt.tmp"), join(nest, "f.txt"))
+  const after = await probed(root, slot)
+  expect(after).toBe((await truth(root))!)
+  expect(after).not.toBe(before!)
+})
+
+test("over PROBE_MAX_PATHS, or on a symbolic branch ref, the probe is unsupported and later calls run git alone", async () => {
+  const big = await repo()
+  for (let i = 0; i < 4100; i++) writeFileSync(join(big, `f${i}.txt`), `${i}\n`)
+  git(big, "add", "-A")
+  git(big, "commit", "-q", "-m", "many")
+  const alias = await repo()
+  git(alias, "symbolic-ref", "refs/heads/alias", "refs/heads/main")
+  git(alias, "symbolic-ref", "HEAD", "refs/heads/alias")
+  for (const [root, reason] of [[big, /paths/], [alias, /symbolic/]] as const) {
+    await settle()
+    const slot: ProbeSlot = {}
+    await probed(root, slot)
+    expect(slot.unsupported).toMatch(reason)
+    writeFileSync(log, "")
+    expect(await probed(root, slot)).toBe((await truth(root))!)
+    // The plain git path, as before T339: rev-parse, diff, ls-files, worktree list.
+    expect(readFileSync(log, "utf8").split("\n").filter(Boolean).length).toBe(4)
+    expect(readFileSync(log, "utf8")).not.toMatch(/--stage|--ignored/)
+  }
+}, 60000)
 
 test("a submodule is measured by git, with diff.autoRefreshIndex pinned, and never probed", async () => {
   const root = await repo()
@@ -391,11 +503,12 @@ test("a submodule is measured by git, with diff.autoRefreshIndex pinned, and nev
   writeFileSync(log, "")
   const fp = await probed(root)
   expect(fp).toBe((await truth(root))!)
-  expect(readFileSync(log, "utf8")).toContain("-c diff.autoRefreshIndex=false diff HEAD --no-color -- :(top)lib")
+  expect(readFileSync(log, "utf8")).toContain("-c diff.autoRefreshIndex=false diff HEAD --no-color --submodule=short --ignore-submodules=none -- :(top)lib")
+  expect(slots.get(root)?.unsupported).toBe("a submodule")
   await settle()
   writeFileSync(log, "")
   expect(await probed(root)).toBe(fp!)
-  expect(spawns()).toBeGreaterThan(0)
+  expect(readFileSync(log, "utf8")).not.toMatch(/--stage|--ignored/)
   writeFileSync(join(root, "lib", "l.txt"), "l\n")
   expect(await probed(root)).not.toBe(fp!)
 })

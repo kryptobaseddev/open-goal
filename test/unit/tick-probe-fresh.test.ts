@@ -120,3 +120,30 @@ test("a fresh tick process answers from the probe in probe.json: no git when unc
   expect(existsSync(join(store.archivedPath(SLUG), "run.json"))).toBe(true)
   expect(existsSync(join(store.archivedPath(SLUG), "probe.json"))).toBe(false)
 }, 60000)
+
+test("a repository the probe cannot stand in for is recorded for the run in probe.state.json: later ticks run the plain 4 git calls", async () => {
+  // A symbolic branch ref (HEAD -> alias -> main) is one; this runs after the archive above, in a new run.
+  git(root, "checkout", "-q", "main")
+  git(root, "symbolic-ref", "refs/heads/alias", "refs/heads/main")
+  git(root, "symbolic-ref", "HEAD", "refs/heads/alias")
+  mkdirSync(store.dir(SLUG), { recursive: true })
+  writeFileSync(store.contractPath(SLUG), CONTRACT)
+  const next: RunState = initialRun(parsed.contract!, { sessionID: "ses_fresh", runId: "r2", lock: parsed.lock, now: Date.now() })
+  next.turn = 1
+  store.writeRun(next)
+  store.ledger(SLUG, { type: "start", runId: next.runId })
+  await settle()
+  freshTick()
+  expect(JSON.parse(readFileSync(join(store.dir(SLUG), "probe.state.json"), "utf8"))).toEqual({ unsupported: "a symbolic branch ref", run: "r2" })
+  expect(probeFile()).toBeUndefined()
+  for (let i = 0; i < 2; i++) {
+    await settle()
+    const tick = freshTick()
+    expect(tick.git.length).toBe(4)
+    expect(tick.git.some((args) => /--stage|--ignored/.test(args))).toBe(false)
+    expect(runJson().fingerprint).toBe((await measuredFingerprint(root, base))!)
+  }
+  // The record is the run's: another run measures afresh.
+  expect(store.readProbe(SLUG, "r2")).toEqual({ unsupported: "a symbolic branch ref" })
+  expect(store.readProbe(SLUG, "r3").unsupported).toBeUndefined()
+}, 60000)
