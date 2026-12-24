@@ -137,32 +137,6 @@ function contentOf(abs: string): { line: string; cr: boolean } | undefined {
   }
 }
 
-/** T342: a submodule's checked-out commit read from its git directory (a detached HEAD, a loose ref or packed-refs); undefined when unsure. */
-function submoduleHead(dir: string): string | undefined {
-  try {
-    const dotGit = join(dir, ".git")
-    const kind = lstatSync(dotGit)
-    let gitDir = dotGit
-    if (kind.isFile()) {
-      const pointer = /^gitdir: (.+)$/m.exec(readFileSync(dotGit, "utf8"))
-      if (!pointer) return undefined
-      gitDir = resolve(dir, pointer[1]!.trim())
-    } else if (!kind.isDirectory()) return undefined
-    if (existsSync(join(gitDir, "commondir")) || existsSync(join(gitDir, "reftable"))) return undefined
-    const head = readFileSync(join(gitDir, "HEAD"), "utf8").trim()
-    if (/^[0-9a-f]{40,64}$/.test(head)) return head
-    const ref = /^ref: (refs\/\S+)$/.exec(head)?.[1]
-    if (!ref) return undefined
-    const loose = readOf(join(gitDir, ref))
-    if (loose === undefined) return undefined
-    if (loose !== "-") return /^[0-9a-f]{40,64}$/.test(loose.trim()) ? loose.trim() : undefined
-    const packed = readOf(join(gitDir, "packed-refs"))
-    return packed?.split("\n").find((line) => line.endsWith(` ${ref}`) && /^[0-9a-f]{40,64} /.test(line))?.split(" ")[0]
-  } catch {
-    return undefined
-  }
-}
-
 /** The hashed text of the changed paths: one sorted "path NUL line" line each. */
 const changedText = (changed: Iterable<[string, string]>) => [...changed].map(([path, line]) => `${path}\0${line}\n`).sort().join("")
 
@@ -191,64 +165,72 @@ function trackedPaths(out: string, listed: Map<string, string>): { paths: string
 }
 
 async function treeDetail(cwd: string, top: string | Promise<string>, env: GitEnv | undefined, track: boolean, ignoredKnown = false, known?: () => { paths: string[]; heads: string[] } | undefined): Promise<TreeDetail> {
+  const exclude = storePathspecs(cwd)
+  // T342: a repository with submodules is measured exactly as before T339 (one diff of HEAD and the work tree, which describes each
+  // submodule as git's own diff does, and the untracked listing), and never probed.
+  if (hasSubmodules(cwd, env)) return plainDetail(cwd, top, env, exclude)
   // T342: a measurement that builds or trusts a probe never writes the index (diff.autoRefreshIndex=false): a stat-only change is then
   // listed, and its raw bytes match HEAD's blob, which holds only where git converts nothing (a probe's repository). Any other
-  // measurement lets git refresh, as before T339 (by the user's diff.autoRefreshIndex, true when unset): git compares by content after
-  // its conversions and lists only real changes.
+  // measurement pins it on, as git's default was before T339: git compares by content after its conversions and lists only real changes.
   const refresh = !track
-  const exclude = storePathspecs(cwd)
   // T339: the tracked and ignored listings never fail the fingerprint; a listing it cannot read only means no probe.
   const listing = track && !known ? gitAsync(cwd, ["ls-files", "--stage", "-v", "-z", "--full-name", "--", ".", ...exclude], env).then((r) => (r.ok ? r.out : undefined), () => undefined) : undefined
   const ignored = track && !ignoredKnown ? ignoredListing(cwd, env) : undefined
   // T342: `git diff HEAD --raw` names the paths whose content differs from HEAD as git sees it, after its conversions: a path whose stat
   // alone moved (a touch, a git status, staging what is already there, a CRLF save under core.autocrlf=input) is compared by content and
-  // not listed (see `refresh`). ls-files names the untracked files. What a listed path holds is then its raw bytes. --no-renames, --no-relative
-  // and --ignore-submodules=none: no setting changes what it lists.
+  // not listed (see `refresh`). ls-files names the untracked files. What a listed path holds is then its raw bytes. --no-renames and
+  // --no-relative: no setting changes what it lists.
   const [raw, others] = await Promise.all([
-    gitAsync(cwd, [...(refresh ? [] : ["-c", "diff.autoRefreshIndex=false"]), "diff", "HEAD", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-relative", "--ignore-submodules=none", "--", ".", ...exclude], env),
+    gitAsync(cwd, ["-c", `diff.autoRefreshIndex=${refresh}`, "diff", "HEAD", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-relative", "--", ".", ...exclude], env),
     gitAsync(cwd, ["ls-files", "--others", "--exclude-standard", "-z", "--full-name", "--", ".", ...exclude], env),
   ])
   const root = await top
   const changed = new Map<string, string>()
   const listed = new Map<string, string>()
-  const submodules: string[] = []
-  let sawGitlink = false
   const parts = raw.out.split("\0")
   for (let i = 0; i + 1 < parts.length; i += 2) {
-    const [srcMode = "", dstMode, src = "", dst, status] = parts[i]!.slice(1).split(" ")
+    const [srcMode = "", dstMode, src = "", , status] = parts[i]!.slice(1).split(" ")
     const path = parts[i + 1]!
+    // A gitlink without .gitmodules that differs from HEAD: this measurement is the plain one, as before T339.
+    if (srcMode === "160000" || dstMode === "160000") return plainDetail(cwd, root, env, exclude)
     const head = status === "U" || /^0+$/.test(src) ? "" : `${srcMode} ${src}`
     listed.set(path, head)
-    if (srcMode === "160000" || dstMode === "160000") {
-      sawGitlink = true
-      // A submodule is its commit and whether it is dirty, as git's own diff describes it, without another git call: listed with HEAD's
-      // commit on both sides it is dirty; a moved one names no commit, which its git directory gives.
-      if (dstMode === "160000" && !/^0+$/.test(dst ?? "0")) changed.set(path, `S ${dst}${dst === src ? " dirty" : ""}`)
-      else if (dstMode !== "160000") changed.set(path, "S gone")
-      else {
-        const commit = submoduleHead(join(root, path))
-        if (commit) changed.set(path, `S ${commit}`)
-        else submodules.push(path)
-      }
-    } else {
-      // The mode is git's (core.fileMode decides whether an executable bit counts), the blob id the raw bytes'.
-      const read = contentOf(join(root, path))?.line
-      const line = read === undefined ? `unreadable ${statOf(join(root, path))?.line ?? ""}` : read !== "gone" && dstMode && !/^0+$/.test(dstMode) ? read.replace(/^\d+/, dstMode) : read
-      if (line !== head) changed.set(path, line)
-    }
-  }
-  // A moved submodule whose commit its git directory does not show plainly: git describes it, in one call for every such submodule.
-  if (submodules.length) {
-    const out = (await gitAsync(cwd, [...(refresh ? [] : ["-c", "diff.autoRefreshIndex=false"]), "diff", "HEAD", "--no-color", "--submodule=short", "--ignore-submodules=none", "--", ...submodules.map((path) => `:(top)${path}`)], env)).out
-    for (const path of submodules) changed.set(path, `S ${out}`)
+    // The mode is git's (core.fileMode decides whether an executable bit counts), the blob id the raw bytes'.
+    const read = contentOf(join(root, path))?.line
+    const line = read === undefined ? `unreadable ${statOf(join(root, path))?.line ?? ""}` : read !== "gone" && dstMode && !/^0+$/.test(dstMode) ? read.replace(/^\d+/, dstMode) : read
+    if (line !== head) changed.set(path, line)
   }
   const untracked = others.out.split("\0").filter(Boolean)
   const joined = untrackedContents(root, untracked)
   const hash = createHash("sha256").update(changedText(changed)).update(joined).digest("hex").slice(0, 20)
   const [out, ignoredDirs] = await Promise.all([listing, ignored])
   const tracked = known ? known() : out === undefined ? undefined : trackedPaths(out, listed)
-  const gitlink = sawGitlink || (out !== undefined && tracked === undefined)
+  const gitlink = out !== undefined && tracked === undefined
   return { hash, changed, contents: joined, untracked, tracked: tracked?.paths, heads: tracked?.heads, ignoredDirs, gitlink }
+}
+
+/** T342: the measurement before T339, for a repository with submodules: the diff of HEAD and the work tree (diff.autoRefreshIndex pinned
+ *  on, git's default) and the untracked entries. Never probed (`gitlink`). */
+async function plainDetail(cwd: string, top: string | Promise<string>, env: GitEnv | undefined, exclude: string[]): Promise<TreeDetail> {
+  const [diff, others] = await Promise.all([
+    gitAsync(cwd, ["-c", "diff.autoRefreshIndex=true", "diff", "HEAD", "--no-color", "--", ".", ...exclude], env),
+    gitAsync(cwd, ["ls-files", "--others", "--exclude-standard", "-z", "--full-name", "--", ".", ...exclude], env),
+  ])
+  const untracked = others.out.split("\0").filter(Boolean)
+  const joined = untrackedContents(await top, untracked)
+  const hash = createHash("sha256").update(`plain\0${diff.out}`).update(joined).digest("hex").slice(0, 20)
+  return { hash, changed: new Map(), contents: joined, untracked, gitlink: true }
+}
+
+/** Whether cwd's work tree has a .gitmodules at its top (found in process, by the first .git above cwd), or git is pointed elsewhere
+ *  (GIT_DIR, GIT_WORK_TREE), where that cannot be told: either way the plain measurement. */
+function hasSubmodules(cwd: string, env: GitEnv | undefined): boolean {
+  const vars = env ?? process.env
+  if (vars.GIT_DIR || vars.GIT_WORK_TREE) return true
+  for (let dir = resolve(cwd); ; dir = dirname(dir)) {
+    if (existsSync(join(dir, ".git"))) return existsSync(join(dir, ".gitmodules"))
+    if (dirname(dir) === dir) return false
+  }
 }
 
 /** The first 500 untracked entries as `path:size:mtime` (a nested repository's entry by its directory's own stat), as the fingerprint

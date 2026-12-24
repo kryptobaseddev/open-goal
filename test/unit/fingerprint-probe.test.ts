@@ -337,16 +337,22 @@ test("a measurement that builds a probe never refreshes the index, whatever diff
   expect([after.ino, after.mtimeNs, after.size]).toEqual([before.ino, before.mtimeNs, before.size])
 })
 
-test("any other measurement honours a diff.autoRefreshIndex the user set", async () => {
+test("a user's diff.autoRefreshIndex=false with core.autocrlf=true: a touch of a CRLF file, then git add, is no progress", async () => {
   const root = await repo()
   git(root, "config", "diff.autoRefreshIndex", "false")
-  utimesSync(join(root, "a.txt"), new Date(), new Date(Date.now() + 5000))
-  const before = statSync(join(root, ".git", "index"), { bigint: true })
-  writeFileSync(log, "")
-  await measuredFingerprint(root, env)
-  expect(readFileSync(log, "utf8")).not.toContain("autoRefreshIndex")
-  const after = statSync(join(root, ".git", "index"), { bigint: true })
-  expect([after.ino, after.mtimeNs, after.size]).toEqual([before.ino, before.mtimeNs, before.size])
+  git(root, "config", "core.autocrlf", "true")
+  writeFileSync(join(root, "a.txt"), "aaaa\r\n")
+  await settle()
+  const slot: ProbeSlot = {}
+  const first = await probed(root, slot)
+  expect(await measuredFingerprint(root, env)).toBe(first!)
+  const now = new Date()
+  for (const step of [() => utimesSync(join(root, "a.txt"), now, new Date(Date.now() + 3000)), () => git(root, "add", "a.txt")]) {
+    step()
+    await settle()
+    expect(await probed(root, slot)).toBe(first!)
+    expect(await measuredFingerprint(root, env)).toBe(first!)
+  }
 })
 
 test("an unreadable tracked file is left to git, which still answers", async () => {
@@ -537,9 +543,22 @@ test("a submodule is its commit and whether it is dirty, as git's diff describes
   git(join(root, "lib"), "commit", "-q", "--allow-empty", "-m", "two")
   const two = await tick()
   expect(two).not.toBe(one!)
-  // A packed ref is read too.
-  git(join(root, "lib"), "pack-refs", "--all")
-  expect(await tick()).toBe(two!)
+  // After a new commit, the first edit in it is progress (git's diff of it says -dirty), as before T339.
+  writeFileSync(join(root, "lib", "l.txt"), "edited\n")
+  const edited = await tick()
+  expect(edited).not.toBe(two!)
+  // An untracked file inside a submodule is no change to git's diff of it.
+  git(join(root, "lib"), "checkout", "-q", "--", ".")
+  const back = await tick()
+  writeFileSync(join(root, "lib", "untracked.txt"), "u\n")
+  expect(await tick()).toBe(back!)
+  // A submodule replaced by a file, then an edit of that file.
+  rmSync(join(root, "lib"), { recursive: true, force: true })
+  writeFileSync(join(root, "lib"), "a file\n")
+  const file = await tick()
+  expect(file).not.toBe(back!)
+  writeFileSync(join(root, "lib"), "another file\n")
+  expect(await tick()).not.toBe(file!)
 })
 
 // T342 review round 3: wherever git converts, however it is configured, a stat-only change (a touch, git status, git add of the same
