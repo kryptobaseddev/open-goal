@@ -549,10 +549,17 @@ or archived, `missing` when there is no run), `status` (the run's, `"draft"`
 for a `goal.yaml` with no run, else `null`), `runId`, `lock`, `harness` (the
 recorded name), `turn`, `lastTick` (`{at, turn}` of the newest Stop tick after
 this run's start, or `null`), `holds` (what keeps a live run from moving on its
-own: `blocker`, `wait`, `pending`; empty for a finished run) and `updatedAt`.
+own: `blocker`, `wait`, `pending`; empty for a finished run), `steps` (T368: the
+locked plan's `{id, title, status}` entries in contract order; `[]` when none),
+`progress` (T368: the last run.json progress note `{note, next?, at, turn}`, or
+`null`), and `updatedAt`. Both `steps` and `progress` are also on
+`status --json` without a slug, so the clipped tick reason's
+`cleo-goal status --json` restores an omitted Plan or Last progress.
 One additive field (T277) may be absent: `provenance`, present only when the
 run's start recorded one.
-`status --json` without a slug is unchanged (schemaVersion 1, the newest run).
+`status --json` without a slug keeps schemaVersion 1 and the newest-run rule,
+now with `steps` and `progress` as additive fields; `--summary` stays bounded
+and does not carry either.
 `test/host/start-json-bin.test.ts` runs both through `node dist/cli.js`.
 
 **Start provenance (T277, CLEO decision D001).** Leads and orchestrators start

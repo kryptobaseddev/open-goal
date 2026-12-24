@@ -2,6 +2,8 @@
 import { isTerminal, type RunState, type StartProvenance, type Status } from "../engine/state"
 import type { LedgerEvent, Store } from "../engine/store"
 import { SLUG_SHAPE } from "../engine/start"
+import { checkLockSettled, parseContract } from "../contract/provider"
+import type { Contract } from "../contract/types"
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 
@@ -37,6 +39,46 @@ export type GoalHold =
   | { kind: "blocker"; reason: string; count: number; needs: string | null }
   | { kind: "wait"; reason: string; until: number }
   | { kind: "pending"; reason: string; since: number }
+
+/** T368: one locked plan step, in contract order, with its run.json status. */
+export type GoalPlanStep = { id: string; title: string; status: "pending" | "active" | "done" }
+
+/** T368: the last progress note from run.json, with `next` absent when none was recorded. */
+export type GoalProgress = { note: string; next?: string; at: number; turn: number }
+
+/** T368: the plan steps from the locked contract with the run's recorded statuses; without a readable
+ *  locked contract the run's own step ids and statuses are reported with an empty title, never invented. */
+export function planStepsOf(contract: Contract | undefined, run: Pick<RunState, "steps">): GoalPlanStep[] {
+  if (contract?.plan.length) return contract.plan.map((step) => ({ id: step.id, title: step.title, status: run.steps?.[step.id] ?? "pending" }))
+  return Object.entries(run.steps ?? {}).map(([id, status]) => ({ id, title: "", status }))
+}
+
+/** T368: the last progress note recorded in run.json, or null when none was recorded. */
+export function progressOf(run: Pick<RunState, "progress">): GoalProgress | null {
+  const p = run.progress
+  if (!p) return null
+  return { note: p.note, ...(p.next !== undefined ? { next: p.next } : {}), at: p.at, turn: p.turn }
+}
+
+/** T368: the run's locked contract for a read-only status reply: the disk generation when its lock matches,
+ *  else the run's evidence snapshot (active or archived), else the disk contract as the prior status read did. */
+export function readLockedContract(store: Pick<Store, "readContract" | "locate" | "archivedPath">, run: Pick<RunState, "slug" | "runId" | "lock">, archived = false): Contract | undefined {
+  const disk = store.readContract(run.slug, archived ? { archived: true } : {})
+  if (disk?.contract && disk.lock === run.lock) return disk.contract
+  const dir = archived ? store.archivedPath(run.slug) : store.locate(run.slug)
+  for (const file of [`contract-${run.lock}.yaml`, "contract.yaml"]) {
+    const path = join(dir, "evidence", run.runId, file)
+    if (!existsSync(path)) continue
+    try {
+      const raw = readFileSync(path, "utf8")
+      const parsed = parseContract(raw, { slug: run.slug })
+      if (parsed.contract && checkLockSettled(raw, run.lock).ok) return parsed.contract
+    } catch {
+      // a torn or unreadable snapshot is skipped; the next fallback or the disk contract answers
+    }
+  }
+  return disk?.contract
+}
 
 /**
  * T345: a run bound to a harness session, as `ocg status` reports it: the bound session, how many Stops were recorded
@@ -126,6 +168,10 @@ export type GoalStateJson = {
   /** The newest Stop tick the ledger recorded for the run. */
   lastTick: { at: number; turn: number } | null
   holds: GoalHold[]
+  /** T368: the locked plan's steps (id, title, status) in contract order; empty when none or missing. */
+  steps: GoalPlanStep[]
+  /** T368: the last progress note and next action recorded in run.json; null when none. */
+  progress: GoalProgress | null
   updatedAt: number | null
   /** T277: additive and optional, the one key that may be absent: the start's provenance, only when the run recorded one. */
   provenance?: StartProvenance
@@ -172,9 +218,10 @@ export function goalState(store: Store, slug: string): GoalStateJson {
   const run = active ?? archived
   if (!run) {
     const draft = store.readContract(slug) !== undefined
-    return { schema: GOAL_STATE_SCHEMA, slug, state: "missing", status: draft ? "draft" : null, runId: null, lock: null, harness: null, turn: null, lastTick: null, holds: [], updatedAt: null }
+    return { schema: GOAL_STATE_SCHEMA, slug, state: "missing", status: draft ? "draft" : null, runId: null, lock: null, harness: null, turn: null, lastTick: null, holds: [], steps: [], progress: null, updatedAt: null }
   }
   const dir = active ? store.locate(slug) : store.archivedPath(slug)
+  const contract = readLockedContract(store, run, !active)
   // A tick's turn line names no run, so only lines after this run's own start count: a restart's ledger keeps its predecessor's.
   const ledger = ledgerOf(dir)
   const started = ledger.findLastIndex((e) => e.type === "start" && e.runId === run.runId)
@@ -197,6 +244,8 @@ export function goalState(store: Store, slug: string): GoalStateJson {
     turn: run.turn,
     lastTick: tick ? { at: tick.t, turn: Number(tick.turn) } : null,
     holds: holdsOf(run, finished),
+    steps: planStepsOf(contract, run),
+    progress: progressOf(run),
     updatedAt: run.updatedAt,
     ...(run.provenance ? { provenance: run.provenance } : {}),
     ...(run.bound ? { bound: boundStatusOf(run, ledger) } : {}),
