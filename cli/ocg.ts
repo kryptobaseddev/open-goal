@@ -419,7 +419,9 @@ if (sub === "claim" || sub === "progress") {
     const first = (...keys: string[]) => keys.map((key) => process.env[key]?.trim()).find(Boolean)
     if (declaredHarness === "claude") return { session: first("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID") }
     if (declaredHarness === "codex") return { session: first("CODEX_THREAD_ID") }
-    if (declaredHarness === "kimi") return {} // Kimi exports no session id; never borrow another harness's
+    // T372: Kimi Code injects KIMI_CODE_SESSION_ID into Bash tool child processes (kimi-code 2.10.1); read it for Kimi
+    // only, never borrow another harness's session id, and still treat it as absent when unset.
+    if (declaredHarness === "kimi") return { session: first("KIMI_CODE_SESSION_ID") }
     const named = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID"]
       .map((key) => ({ key, value: process.env[key]?.trim() ?? "" }))
       .filter((x) => x.value)
@@ -440,10 +442,10 @@ if (sub === "claim" || sub === "progress") {
       console.error(`ocg ${sub}: ${log.join("; ") || "could not read the run store"}; cannot tell which goal this ${request} is for`)
       process.exit(1)
     } else if (picked.ambiguous?.length) {
-      console.error(`ocg ${sub}: several live goals are unbound to a session (${picked.ambiguous.join(", ")}); cannot tell which one this ${request} is for`)
+      console.error(`ocg ${sub}: several live goals are unbound to a session (${picked.ambiguous.join(", ")}); cannot tell which one this ${request} is for; pass --session <harness session id> to choose`)
       process.exit(1)
     } else if (picked.elsewhere?.length) {
-      console.error(`ocg ${sub}: no live goal in this session; live goal(s) bound to another session: ${picked.elsewhere.join(", ")}`)
+      console.error(`ocg ${sub}: no live goal in this session; live goal(s) bound to another session: ${picked.elsewhere.join(", ")}; pass --session <harness session id> to choose`)
       process.exit(1)
     }
   }
