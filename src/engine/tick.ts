@@ -43,7 +43,7 @@ export type TickDeps = {
   root: string
   store: TickStore
   /** The repository fingerprint now (git), or undefined when it cannot be taken. */
-  fingerprint?: () => string | undefined | Promise<string | undefined>
+  fingerprint?: (state: RunState) => string | undefined | Promise<string | undefined>
   /** Run the claim verification. Absent means the tick cannot finish a goal. The budget (T212) bounds its host checks. */
   verify?: (state: RunState, contract: Contract, contractText: string, budget: TickBudget) => Promise<VerifyOutcome>
   /** The raw harness Stop payload, when the harness passed one. */

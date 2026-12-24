@@ -11,7 +11,7 @@ import { resetContractProvider } from "../contract/provider"
 import { Store } from "../engine/store"
 import { tick as engineTick, tickDeadlineAt } from "../engine/tick"
 import { readTranscriptFrom } from "../engine/tick-record"
-import { measuredFingerprint } from "../util/git"
+import { measuredFingerprint, type ProbeSlot } from "../util/git"
 import { why } from "../util/why"
 import { VERIFIER_CHILD_ENV } from "../verify/runner"
 import { tickVerification } from "./tick-verification"
@@ -58,8 +58,15 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
       root,
       store,
       env,
-      // T339: only the tick's advance check may answer from the stat probe.
-      fingerprint: () => measuredFingerprint(root, env, { probe: true }),
+      // T339: only the tick's advance check may answer from the stat probe; T342: it is kept in the run's probe.json, so a fresh
+      // process reads it, and only while the run's fingerprint is the one it was taken with.
+      fingerprint: async (run) => {
+        const slot: ProbeSlot = { ...store.readProbe(run.slug, run.runId), fingerprint: run.fingerprint, turn: run.turn }
+        const before = { probe: slot.probe, unsupported: slot.unsupported }
+        const fp = await measuredFingerprint(root, env, { probe: slot })
+        store.keepProbe(run.slug, before, slot, run.runId)
+        return fp
+      },
       payload: stdinJson,
       // T212: the dispatcher's deadline, counted from origin when it states none.
       deadlineAt: tickDeadlineAt(env, origin),
