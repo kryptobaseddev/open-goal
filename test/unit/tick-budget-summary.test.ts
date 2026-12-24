@@ -275,6 +275,7 @@ describe("a Stop-tick budget stop writes the budget_limited ledger line and summ
       p.store.ledger(SLUG, { type: "start", runId: "run1", sessionID: "ses_A", lock: p.parsed.lock })
       const now = Date.now()
       const deadlineAt = now + TICK_WRITE_MARGIN_MS + bound
+      const probes: Array<{ remainingMs: number; probeMs: number; reserveMs: number; spawned: boolean }> = []
       const result = await tick({
         root: p.root,
         store: p.store,
@@ -285,13 +286,21 @@ describe("a Stop-tick budget stop writes the budget_limited ledger line and summ
         now,
         deadlineAt,
         clock: () => Date.now(),
+        onBudgetProbe: (probe) => probes.push(probe),
       })
-      const remainingAtExit = deadlineAt - Date.now()
       expect(JSON.parse(result.stdout)).toEqual({ final: false })
       // the probe was skipped rather than spawned into runShell's 1 s floor
       expect(existsSync(marker), `${bound}ms bound must not spawn the probe`).toBe(false)
-      // the 2 s write reserve is intact at exit (small tolerance for the summary write itself)
-      expect(remainingAtExit, `${bound}ms bound leaves the write reserve`).toBeGreaterThanOrEqual(TICK_WRITE_MARGIN_MS - 200)
+      // T369: assert the reserve the tick itself measured at its probe decision, never a wall-clock window around
+      // the whole process: the probe budget never takes the write reserve (it is skipped below 1 s), and when the
+      // tick had at least the reserve left at decision it kept the full 2 s reserve after budgeting the probe.
+      expect(probes).toHaveLength(1)
+      const probe = probes[0]!
+      expect(probe.spawned, `${bound}ms bound skips the probe`).toBe(false)
+      expect(probe.probeMs, `${bound}ms probe budget below runShell's 1 s floor`).toBeLessThan(1_000)
+      expect(probe.probeMs).toBeLessThanOrEqual(bound)
+      expect(probe.reserveMs).toBeGreaterThanOrEqual(Math.min(probe.remainingMs, TICK_WRITE_MARGIN_MS))
+      if (probe.remainingMs >= TICK_WRITE_MARGIN_MS) expect(probe.reserveMs).toBe(TICK_WRITE_MARGIN_MS)
       const events = p.store.recent(SLUG, 100)
       const budgetAt = events.findIndex((e) => e.type === "budget_limited")
       const summaryAt = events.findIndex((e) => e.type === "summary")
