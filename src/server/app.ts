@@ -8,7 +8,7 @@ import type { TailKind } from "../contract/render"
 import type { Contract } from "../contract/types"
 import { decideThreshold, isHostCheck } from "../contract/types"
 import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageAction } from "../rpc"
-import { account, isActive, isTerminal, modelCan, noteLockSkew, opencodeDriven, ownerCan, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
+import { account, isActive, isTerminal, modelCan, noteLockSkew, opencodeDriven, ownerCan, resumeAfterBudgetAmend, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
 import { Store, announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "../engine/store"
 import { goalStatePaths, storePathKind } from "../engine/store-root"
 import { targetPaths } from "../engine/write-guard"
@@ -529,6 +529,9 @@ export class GoalApp {
     // Do not bypass an actual native form or a cross-session hold.
     const own = this.runs.get(sessionID)
     if (sub === "resume" && f.forms.size === 0 && own && !ownerCan(own, "resume")) return false
+    // T367 round 2: amend confirm applies a contract re-lock and may resume a budget hold, the same continuation work as
+    // resume: run it during the busy turn, where amendGoal's !busy check leaves the one admission to the turn's end.
+    if (sub === "amend" && /\bconfirm\b/.test(text) && f.forms.size === 0 && own && !ownerCan(own, "amend")) return false
     f.deferred.push(text)
     this.noticeM(sessionID, M.commandDeferred(sub, f.busy ? "turn" : "form"))
     return true
@@ -1544,12 +1547,20 @@ export class GoalApp {
     this.store.writeContractSnapshot(state.slug, state.runId, nextLock, read.text)
     // the in-memory contract cache must serve the amended contract from the next request on
     this.loaded.set(state.slug, { contract: next, lock: nextLock, text: read.text })
-    this.persist(state, { announce: [{ type: "amended", turn: state.turn, generation, oldLock, newLock: nextLock, summary, contractProvider: contractProvider() }] })
+    // T367: a confirmed budget amendment that lifts a budget/backstop hold resumes the run now; a later Stop or
+    // `/goal resume` drives it. An amendment that leaves the limit spent keeps the run held.
+    const resumes = resumeAfterBudgetAmend(state, next, at)
+    this.persist(state, { announce: [
+      { type: "amended", turn: state.turn, generation, oldLock, newLock: nextLock, summary, contractProvider: contractProvider() },
+      ...(resumes ? [{ type: "resumed", by: "owner amendment", lock: nextLock, turn: state.turn } as LedgerInput] : []),
+    ] })
     this.emitUpdate(state)
     this.amendmentFlow.invalidateOldDecision(state)
     this.noticeM(state.sessionID, M.amended(generation, summary))
-    await this.transcript(state.sessionID, `◎ owner amended the contract (generation ${generation}): ${summary}. Changed criteria reset to unknown and re-verify on the next claim; re-read the contract before acting.`)
-    return `Amended ${state.slug} (generation ${generation}): ${summary}. Changed criteria reset to unknown and re-verify on the next claim.`
+    await this.transcript(state.sessionID, `◎ owner amended the contract (generation ${generation}): ${summary}. Changed criteria reset to unknown and re-verify on the next claim; re-read the contract before acting.${resumes ? " The amended budget allows the run to continue." : ""}`)
+    // T367 round 2: the same busy check as /goal resume: while a turn is still busy its end admits once.
+    if (resumes && !this.factsOf(state.sessionID).busy) await this.admit(state, "resume")
+    return `Amended ${state.slug} (generation ${generation}): ${summary}. Changed criteria reset to unknown and re-verify on the next claim.${resumes ? " The amended budget allows the run to continue; the goal is running again." : ""}`
   }
 
   /** The accepted generation continues at once: clear the review pause and admit the continuation; a verifying run is left alone, a terminal one never revived. */

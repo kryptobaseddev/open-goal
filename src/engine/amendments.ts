@@ -52,6 +52,14 @@ function restoreCancelled(p: AmendmentRequest): AmendmentRequest | undefined {
   return structuredClone(p)
 }
 
+/** T367 round 2: why a staged amendment blocks an owner resume for `slug`, or undefined when none does; the same
+ *  wording `/goal resume` uses in ownerActionGuard, shared by `ocg resume`. */
+export function stagedAmendmentRefusal(reviews: readonly Pick<AmendmentRequest, "slug" | "status">[], slug: string): string | undefined {
+  if (reviews.some((p) => p.slug === slug && p.status === "executing")) return "An accepted amendment is committing. Reload to recover its recorded acceptance before managing this goal."
+  if (reviews.some((p) => p.slug === slug && (p.status === "pending" || p.status === "interrupted"))) return "This goal has an unresolved staged amendment. Resolve that exact review in Composer chat with goal_resolve_amendment before resuming or verifying; there is no sidebar Accept."
+  return undefined
+}
+
 export class AmendmentStore extends OwnerReviewStore<AmendmentRequest> {
   constructor(file: string, fallback: readonly string[] = []) { super(file, amendmentChoices, fallback) }
   protected override reviewChoices(request: AmendmentRequest) { return request.recovery ? recoveryChoices : amendmentChoices }

@@ -11,7 +11,7 @@ import { repoPath } from "./delegation"
 import { adapterFor, HARNESS_NAMES, type HarnessName } from "./harness"
 import type { ContractCache } from "./locked-contract"
 import type { Registry } from "./registry"
-import { ownerCan, setStatus, type OwnerAction, type PendingKind, type RunState } from "./state"
+import { budgetHoldRefusal, ownerCan, resumeRunState, setStatus, type OwnerAction, type PendingKind, type RunState } from "./state"
 import type { LedgerInput, RunWriteOutcome, Store } from "./store"
 import type { SessionFacts } from "./turn-application"
 
@@ -112,8 +112,9 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
     case "resume": {
       // Await the fingerprint before changing any field, so no reader sees a running state that is not persisted.
       const resumeFingerprint = await fingerprint(host.executionRoot(contract))
-      if (state.status === "budget_limited") return { ok: false, message: "The goal used its budget. Raise budget in goal.yaml and start a new run, or abort it." }
-      if (state.status === "backstop_limited") return { ok: false, message: "The goal stopped at the turn backstop because no budget was set. Set budget.turns in goal.yaml and amend it, or abort it." }
+      // T367: a budget/backstop hold is lifted only by the locked contract (a confirmed amendment raising the limit).
+      const heldRefusal = budgetHoldRefusal(state, contract)
+      if (heldRefusal) return { ok: false, message: heldRefusal }
       // Resume is idempotent: an already-running run journals no second receipt and is not admitted twice.
       if (state.status === "running" && !state.wait) return { ok: true, message: `Goal already running: ${state.title} (${state.slug}) — /goal status · /goal pause` }
       // The run may have moved (an abort, say) during the await, so ask the guard again; a resume never overwrites it.
@@ -124,11 +125,7 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
       // T350 round 2: a refused write restores the run and reports the true outcome, never "Goal resumed".
       const before = structuredClone(state)
       if (stranded) state.activity = undefined
-      state.wait = undefined
-      state.counters = { noProgress: 0, failures: 0 }
-      state.blocker = undefined
-      state.wrapup = false
-      setStatus(state, "running")
+      resumeRunState(state)
       state.fingerprint = resumeFingerprint
       const written = host.persist(state, { announce: [{ type: "resumed", by: "owner" }] })
       if (!written.written) {

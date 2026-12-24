@@ -13,7 +13,7 @@ import type { Contract } from "../contract/types"
 import { clipTailNote, renderTailNote } from "../contract/provider"
 import type { TailKind } from "../contract/render"
 import { capabilityReport, missingCapabilities, reportingAdapter } from "./capabilities"
-import { budgetUse, isTerminal, newestRun, noteLockSkew, setStatus, type RunState } from "./state"
+import { budgetUse, holdsStopReadOnly, isTerminal, newestRun, noteLockSkew, setStatus, type RunState } from "./state"
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
 import { type RecordInputs, recordTurn, unseenFingerprint } from "./tick-record"
 import { tickAdapter, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
@@ -367,7 +367,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
         const sinceStart = started === -1 ? events : events.slice(started + 1)
         const rebound = sinceStart.findLastIndex((e) => e.type === "rebound" && e.runId === run.runId)
         const since = rebound >= 0 ? sinceStart.slice(rebound + 1) : sinceStart
-        if (since.some((e) => e.type === "turn" && e.kind === "tick" && e.boundSessionID === run.bound!.sessionID)) continue
+        if (since.some((e) => (e.type === "turn" && e.kind === "tick" && e.boundSessionID === run.bound!.sessionID) || (e.type === "held" && e.runId === run.runId && e.boundSessionID === run.bound!.sessionID && e.boundAt === run.bound!.at))) continue
         const already = events.some((e) => e.type === "bound-unseen" && e.runId === run.runId && e.boundSessionID === run.bound!.sessionID && e.boundAt === run.bound!.at)
         if (already) continue
         const text = `goal ${run.slug} is bound to harness session ${run.bound.sessionID}, and no Stop from it has arrived; the Stop from ${session ?? "another session"} does not drive it`
@@ -378,6 +378,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     return { stdout: "", log, harness }
   }
   // T364: leave the budget stop intact until the owner resumes. Even capability checks can append ledger entries.
+  let budgetWriterAlive = false
   if (live.status === "budget_limited") {
     // T370: a crash after the budget-stop run write and before the checkpoint, budget_limited or summary ledger
     // append leaves run.json budget_limited with one or more of those lines missing. The next Stop repairs exactly the
@@ -400,6 +401,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
         if (!budgetStopWriterGone(live, now, pidOf)) {
           // T370 round 2: the tick that wrote run.json may still be in its CLEO probe and about to append the lines:
           // skip recovery so two Stops cannot write a second summary.
+          budgetWriterAlive = true
           log.push(`the tick that wrote run.json for ${live.slug} is still alive (pid ${live.writtenBy?.pid}); not repairing the budget-stop ledger lines here`)
         } else {
           // Resolve optional linkage before taking the lock (await outside it), config fallback only.
@@ -469,7 +471,30 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
         }
       }
     }
-    log.push(`goal ${live.slug} is budget_limited; holding without recording a turn`)
+  }
+  // T370 round 2: while the tick that wrote run.json may still append the budget-stop lines, this Stop writes nothing at all.
+  if (budgetWriterAlive) return { stdout: HOLD, log, harness }
+  // T364/T367: a held run (paused, budget_limited, backstop_limited) leaves the Stop read-only: no turn, no worktree
+  // scan, no git spawn. An unbound held run still binds to the first session that stops (as before #191), once; a held
+  // Stop from the bound session is recorded once per binding (a `held` line) when no turn or held line records it yet,
+  // so after a rebind another session's Stop never logs a false bound-unseen line. Repeated held Stops write nothing.
+  if (holdsStopReadOnly(live.status)) {
+    const boundSession = live.bound?.sessionID
+    if (session && !live.bound) {
+      live.bound = { harness: live.harness?.name ?? identity.name, sessionID: session, at: now }
+      const heldEvent: LedgerInput = { type: "held", runId: live.runId, boundSessionID: session, boundHarness: live.bound.harness, boundAt: live.bound.at, status: live.status, turn: live.turn, source: "tick" }
+      if (!write(live, [{ type: "bound", harness: live.bound.harness, sessionID: session, runId: live.runId, source: "tick" }, heldEvent])) return { stdout: HOLD, log, harness }
+      log.push(`goal ${live.slug} bound to harness session ${session}`)
+    } else if (session && boundSession === session && deps.recentEvents) {
+      const events = deps.recentEvents(live.slug, 1000) ?? []
+      const started = events.findLastIndex((e) => e.type === "start" && e.runId === live.runId)
+      const sinceStart = started === -1 ? events : events.slice(started + 1)
+      const rebound = sinceStart.findLastIndex((e) => e.type === "rebound" && e.runId === live.runId)
+      const since = rebound >= 0 ? sinceStart.slice(rebound + 1) : sinceStart
+      const seen = since.some((e) => (e.type === "turn" && e.kind === "tick" && e.boundSessionID === boundSession) || (e.type === "held" && e.runId === live.runId && e.boundSessionID === boundSession && e.boundAt === live.bound!.at))
+      if (!seen) deps.store.ledger(live.slug, { type: "held", runId: live.runId, boundSessionID: boundSession, boundHarness: live.bound!.harness, boundAt: live.bound!.at, status: live.status, turn: live.turn, source: "tick" })
+    }
+    log.push(`goal ${live.slug} is ${live.status}; holding without recording a turn`)
     return { stdout: HOLD, log, harness }
   }
   log.push(`harness ${identity.name}: ${identity.capabilities ? identity.capabilities.join(", ") : "capabilities not declared by the dispatcher"}`)

@@ -284,6 +284,45 @@ export const budgetUse = (state: RunState, contract: Contract, now = Date.now())
   return { active, parts, ratio }
 }
 
+/** T367: the stopped statuses whose Stops hold read-only (no turn, scan or git spawn). */
+export const STOP_HELD_STATUSES: readonly Status[] = ["paused", "budget_limited", "backstop_limited"]
+export const holdsStopReadOnly = (status: Status): boolean => STOP_HELD_STATUSES.includes(status)
+
+/** T367: why a budget_limited or backstop_limited run cannot resume under `contract`, or undefined when it can.
+ *  A held run may resume only after a confirmed amendment lifted the limit: the budget is no longer spent, or the
+ *  backstop's missing turn budget is now set above the run's turn count. Other statuses are not a budget hold. */
+export function budgetHoldRefusal(state: RunState, contract: Contract | undefined, now = Date.now()): string | undefined {
+  if (state.status === "budget_limited") {
+    if (contract && budgetUse(state, contract, now).ratio < 1) return undefined
+    return "The goal used its budget. Raise budget in goal.yaml and amend it, then resume, or abort it."
+  }
+  if (state.status === "backstop_limited") {
+    const turns = contract?.budget.turns
+    if (turns && state.turn < turns) return undefined
+    return "The goal stopped at the turn backstop because no budget was set. Set budget.turns in goal.yaml and amend it, then resume, or abort it."
+  }
+  return undefined
+}
+
+/** T367: the owner's resume transition on a stopped run (the engine and `ocg resume` share it). The caller has checked
+ *  the guards; the fingerprint, persistence and continuation admission stay with the caller. */
+export function resumeRunState(state: RunState, now = Date.now()): RunState {
+  state.wait = undefined
+  state.counters = { noProgress: 0, failures: 0 }
+  state.blocker = undefined
+  state.wrapup = false
+  return setStatus(state, "running", undefined, now)
+}
+
+/** T367: a confirmed amendment on a budget/backstop-held run resumes it when the amended contract lifts the
+ *  limit; otherwise the run stays held. Returns whether it resumed. */
+export function resumeAfterBudgetAmend(state: RunState, amended: Contract, now = Date.now()): boolean {
+  if (state.status !== "budget_limited" && state.status !== "backstop_limited") return false
+  if (budgetHoldRefusal(state, amended, now) !== undefined) return false
+  resumeRunState(state, now)
+  return true
+}
+
 /** T276: a lock only the other provider reproduces is accepted; journal the skew once per run. */
 export function noteLockSkew(run: RunState, skew: LockSkew | undefined, store: { ledger(slug: string, event: LedgerInput): unknown }, source: "tick" | "engine"): void {
   if (!skew || run.lockSkew === skew.core) return
