@@ -16,7 +16,9 @@ export function targetPaths(tool: string, input: any, goalsRel: readonly string[
  * in-place edit, mv/cp/rm, truncating fd, inline interpreter). `goalsRel` names every store covered, active and legacy. `archives`
  * (T247), among them, are guarded for writes alone: a cp out of one is a read, so only a cp into it counts.
  */
-export function shellWriteTargets(command: string, goalsRel: readonly string[] = [LEGACY_GOALS_REL], engineFiles: readonly string[] = [], cwd = "", archives: readonly string[] = []): string[] {
+export function shellWriteTargets(input: string, goalsRel: readonly string[] = [LEGACY_GOALS_REL], engineFiles: readonly string[] = [], cwd = "", archives: readonly string[] = []): string[] {
+  // T360: comments and a note's heredoc body are text, not commands; a body fed to an interpreter or a shell is still read.
+  const command = withoutText(input, true)
   const found = new Set<string>()
   // Engine-only files outside the project (lineage store): matched by name wherever the command puts it, write-shaped uses only; returned as real path.
   for (const file of new Set(engineFiles)) {
@@ -64,19 +66,47 @@ export function shellWriteTargets(command: string, goalsRel: readonly string[] =
       if (writeish) found.add(relative)
     }
   }
-  for (const path of resolvedWriteTargets(command, goalsRel, cwd)) found.add(path)
+  for (const path of resolvedWriteTargets(input, goalsRel, cwd, archives)) found.add(path)
   return [...found]
 }
 
 /** T247: the commands whose operands are written (dd only through of=; cp, install and rsync only through the destination or -t). */
-const WRITERS = /^(?:mv|cp|install|rsync|rm|rmdir|mkdir|truncate|touch|chmod|chown|ln|dd|shred|unlink|tee)$/
+const WRITERS = /^(?:mv|cp|install|rsync|rm|rmdir|truncate|touch|chmod|chown|ln|dd|shred|unlink|tee)$/
+/** T360: the commands that also reach a store through a parent of it (rm -rf .opencode, find . -delete): removes, moves, recursive modes. */
+const REMOVERS = /^(?:rm|rmdir|mv|shred|unlink)$/
+/** What find -exec or xargs may run on store paths and only read. */
+const READERS = /^(?:cat|head|tail|less|more|stat|wc|file|grep|egrep|fgrep|rg|ls|du|realpath|readlink|basename|dirname|test|\[|echo|printf|diff|cmp|shasum|sha256sum|md5|md5sum|jq|true|false)$/
+/** One glob path part of * and ? as a pattern for a name; a class or anything unreadable matches any name (fails closed). */
+const globPart = (part: string) => {
+  if (/[[\]{}]/.test(part)) return /^/
+  try { return new RegExp(`^${part.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`) } catch { return /^/ }
+}
 const PREFIX_WORDS = new Set(["sudo", "env", "command", "nohup", "exec", "time", "builtin", "nice", "stdbuf", "timeout"])
 const OPERATORS = new Set([";", "&&", "||", "|", "&", "(", ")", ";;"])
 const REDIRECTS = /^(?:>>|>\||>|&>|&>>|<>|>&)$/
 const NAME_VALUE = /^(?:export\s+|local\s+|readonly\s+|declare\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s
 
-/** The command without its comments and heredoc bodies (text, never run here); quotes and escapes are kept as written. */
-function withoutText(command: string): string {
+/** The command without its comments and heredoc bodies (text, never run here); quotes and escapes are kept as written. With
+ *  `keepRun`, a heredoc on a line that names an interpreter, a shell, eval, source or xargs keeps its body: that body runs. */
+const RUNNERS = String.raw`(?:[^\s;&|()<>'"]*/)?(?:python[\d.]*|node|bun|deno|ruby|perl|php|osascript|awk|gawk|sh|bash|zsh|dash|ksh|fish|eval|source|xargs)`
+const RUNS_BODY = new RegExp(String.raw`(?:^|[\s;&|(])${RUNNERS}(?=[\s;&|)<]|$)`)
+// The file a heredoc line writes its body to (`cat > fix.py <<EOF`, `tee fix.py <<EOF`), when the same command runs it later.
+const NOT_RUN = /^(?:git|cp|mv|rm|chmod|chown|touch|mkdir|ln|install|open|code|vim?|nano)$/
+const runsLater = (line: string, rest: string) => {
+  const m = /(?:>>?|\btee(?:\s+-a)?)\s*['"]?([^\s;&|<>()'"]+)/.exec(line)
+  const name = m?.[1]?.split("/").pop()
+  if (!name) return false
+  const at = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  // Run unless every later command naming the file only reads, stages, copies or moves it (cat F, git add F).
+  for (const hit of rest.matchAll(new RegExp(String.raw`(?:^|[\s'"/<=])${at}(?![\w.-])`, "g"))) {
+    const start = Math.max(...[";", "&", "|", "\n", "("].map((s) => rest.lastIndexOf(s, hit.index))) + 1
+    const words = rest.slice(start, hit.index + hit[0].length).trim().split(/\s+/).filter((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w))
+    const head = (words[0] ?? "").replace(/^['"]|['"]$/g, "").split("/").pop() ?? ""
+    if (!READERS.test(head) && !NOT_RUN.test(head)) return true
+  }
+  return false
+}
+function withoutText(command: string, keepRun = false): string {
   let out = ""
   const heredocs: string[] = []
   for (let i = 0; i < command.length; i++) {
@@ -101,6 +131,12 @@ function withoutText(command: string): string {
       let k = j
       while (k < command.length && !/[\s;&|<>()]/.test(command[k]!)) { const q = command[k]; if (q === "'" || q === '"') { const end = command.indexOf(q, k + 1); k = end < 0 ? command.length : end + 1 } else k++ }
       const delimiter = command.slice(j, k).replace(/['"\\]/g, "")
+      let from = command.lastIndexOf("\n", i) + 1
+      // A backslash-continued line counts as one line, so a heredoc on the next line still sees python3 before it.
+      while (from > 1 && command[from - 2] === "\\") from = command.lastIndexOf("\n", from - 2) + 1
+      const to = command.indexOf("\n", i)
+      const line = command.slice(from, to < 0 ? command.length : to)
+      if (keepRun && (RUNS_BODY.test(line) || runsLater(line, command.slice(to < 0 ? command.length : to)))) { out += command.slice(i, k); i = k - 1; continue }
       heredocs.push(delimiter)
       out += `<< ${delimiter} `
       i = k - 1
@@ -135,12 +171,15 @@ function withoutText(command: string): string {
  * Limits (an accident guard, not a sandbox): symlinks are not followed, inline interpreters and eval are left to the pattern pass
  * above, and an unresolvable target that never spells the store (a variable from the environment) passes.
  */
-function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd: string): string[] {
+function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd: string, archives: readonly string[] = []): string[] {
   const found = new Set<string>()
   // The stores a spelling names, each as a whole path part (.opencode/goals is not .opencode/goals-archive); an unresolved target is answered with those alone.
   const named = (text: string) => goalsRel.filter((dir) => new RegExp(`(?:^|[^\\w.-])${dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w.-])`).test(text))
   const refuse = (text: string) => { for (const dir of named(text)) found.add(dir) }
-  const text = withoutText(command)
+  // A path read without its trailing slash (.opencode/ is .opencode).
+  const tidy = (p: string) => normalize(p).replace(/(.)\/+$/, "$1")
+  // find's grouping parentheses, escaped or quoted and standing as whole words, become words of their own (\x01 and \x02), never a subshell.
+  const text = withoutText(command).replace(/(^|\s)(?:\\\(|'\('|"\(")(?=\s|$)/gm, "$1\x01").replace(/(^|\s)(?:\\\)|'\)'|"\)")(?=\s|$)/gm, "$1\x02")
   let read = shellWords(text)
   if (!read) {
     // Never off for the whole command: read line by line, and refuse only a line that cannot be read and names a store.
@@ -193,9 +232,30 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     return v.value === undefined && (/\bmktemp\b/.test(v.raw) || family.test(v.raw))
   }
   const absolute = (p: string) => p.startsWith("/") || p.startsWith("~")
-  const write = (word: string) => {
+  // Where a resolved path stands to a store: "in" it (the store itself, inside it, or a glob that can match it), "above" it (a
+  // parent, the project root included, or a glob that can match one), or undefined. Absolute paths and ../ count only as "in".
+  const relation = (path: string, dir: string): "in" | "above" | undefined => {
+    if (path === dir || path.startsWith(`${dir}/`) || path.includes(`/${dir}/`) || path.endsWith(`/${dir}`)) return "in"
+    if (path.startsWith("/") || path.startsWith("~") || path === ".." || path.startsWith("../")) return undefined
+    if (path === ".") return "above"
+    const p = path.split("/")
+    const d = dir.split("/")
+    // A glob part matches a dot name only when it starts with a dot, as the shell's default.
+    for (let i = 0; i < Math.min(p.length, d.length); i++) if (!(/[*?[]/.test(p[i]!) ? globPart(p[i]!).test(d[i]!) && (p[i]!.startsWith(".") || !d[i]!.startsWith(".")) : p[i] === d[i])) return undefined
+    return p.length >= d.length ? "in" : "above"
+  }
+  // `reach`: 0 the path alone; 1 a parent of a live store too (find, xargs, git, chmod -R); 2 the project root as well (rm, mv).
+  // A parent answers a live store only: an archive is guarded for writes into it, not for a parent's removal.
+  const write = (word: string, reach: 0 | 1 | 2 = 0) => {
     if (!word || word === "-" || /^&?[0-9]+$/.test(word) || /^\/dev\//.test(word)) return
     if (temporary(word)) return
+    // T360: a whole operand that is a variable this command never set may name anything below the cwd, the cwd itself included.
+    const whole = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(word)
+    if (whole && vars.get(whole[1]!)?.value === undefined) {
+      if (here.base === undefined) { if (!here.outside) refuse(here.spell); return }
+      for (const dir of goalsRel) if (relation(tidy(here.base), dir) === "in") found.add(tidy(here.base))
+      return
+    }
     const { value, raw } = expand(word)
     if (value === undefined || (here.base === undefined && !absolute(value))) {
       const text = value ?? raw
@@ -205,8 +265,12 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       refuse(led ? text : here.base !== undefined ? join(here.base, text) : `${here.spell}/${text}`)
       return
     }
-    const path = absolute(value) ? normalize(value) : normalize(join(here.base!, value))
-    for (const dir of goalsRel) if (path === dir || path.startsWith(`${dir}/`) || path.includes(`/${dir}/`) || path.endsWith(`/${dir}`)) found.add(path)
+    const path = absolute(value) ? tidy(value) : tidy(join(here.base!, value))
+    for (const dir of goalsRel) {
+      const at = relation(path, dir)
+      if (at === "in") found.add(/[*?[]/.test(path) && !path.startsWith(`${dir}/`) ? dir : path)
+      else if (at === "above" && reach && !archives.includes(dir) && (reach === 2 || tidy(path) !== ".")) found.add(dir)
+    }
   }
   // A cd the guard cannot resolve leaves the known cwd: from there a relative write is judged by its spelling and the cd's.
   const enter = (dir: string | undefined): Dir => {
@@ -214,14 +278,17 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (temporary(dir)) return { base: undefined, spell: dir, outside: true }
     const { value, raw } = expand(dir)
     const text = value ?? raw
-    if (value?.startsWith("/")) return { base: normalize(value), spell: value }
+    if (value?.startsWith("/")) return { base: tidy(value), spell: value }
     if (value === undefined || value.startsWith("~") || here.base === undefined) {
       if (/^[$`/~]/.test(text)) return { base: undefined, spell: text }
       if (here.outside) return { base: undefined, spell: text, outside: true }
       return { base: undefined, spell: here.base !== undefined ? join(here.base, text) : `${here.spell}/${text}` }
     }
-    return { base: normalize(join(here.base, value)), spell: normalize(join(here.base, value)) }
+    return { base: tidy(join(here.base, value)), spell: tidy(join(here.base, value)) }
   }
+  // The paths the last command of a pipe works on, fed to an xargs after it.
+  let piped: string[] = []
+  const findStarts = (args: string[]) => { const starts: string[] = []; for (const a of args) { if (/^[-(!\x01]/.test(a)) break; starts.push(a) } return starts.length ? starts : ["."] }
   let cmd: string[] = []
   const flush = () => {
     let w = cmd
@@ -232,9 +299,17 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (/^(?:export|local|readonly|declare)$/.test(w[0] ?? "")) { w.shift(); while (w.length && NAME_VALUE.test(w[0]!)) assignments.push(w.shift()!) }
     // Only an assignment standing alone sets a shell variable; one before a command is that command's environment.
     if (!w.length) for (const a of assignments) { const [, name, text] = NAME_VALUE.exec(a)!; const { value, raw } = expand(text!); vars.set(name!, { value, raw }) }
-    while (w.length && PREFIX_WORDS.has(w[0]!)) { w = w.slice(1); while (w.length && (w[0]!.startsWith("-") || NAME_VALUE.test(w[0]!) || /^[0-9]+[smhd]?$/.test(w[0]!))) w = w.slice(1) }
+    // Prefixes and keywords in any order (time { …; }, sudo if …).
+    for (let again = true; again; ) {
+      again = false
+      while (w.length && PREFIX_WORDS.has(w[0]!)) { again = true; w = w.slice(1); while (w.length && (w[0]!.startsWith("-") || NAME_VALUE.test(w[0]!) || /^[0-9]+[smhd]?$/.test(w[0]!))) w = w.slice(1) }
+      while (w.length && NAME_KEYWORDS.test(w[0]!)) { again = true; w = w.slice(1) }
+    }
     const name = (w[0] ?? "").split("/").pop() ?? ""
     const args = w.slice(1)
+    const fed = piped
+    // Only find and ls are read as path producers; another command's words are not paths.
+    piped = name === "find" ? findStarts(args) : name === "ls" ? (args.filter((a) => !a.startsWith("-")).length ? args.filter((a) => !a.startsWith("-")) : ["."]) : []
     if (name === "cd" || name === "pushd") {
       const dir = args.find((a) => a === "-" || !a.startsWith("-"))
       const next = dir === "-" ? previous : enter(dir)
@@ -244,8 +319,30 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       return
     }
     if (name === "popd") { previous = here; here = stack.pop() ?? { base: undefined, spell: "popd" }; return }
+    // T360: find -delete, or -exec of anything but a reader, removes what it finds: each start path, and a parent of a store.
+    if (name === "find") {
+      const runs = args.some((a, i) => a === "-delete" || (/^-(?:exec|execdir|ok|okdir)$/.test(a) && !READERS.test((args[i + 1] ?? "").split("/").pop()!)))
+      if (runs) for (const start of findStarts(args)) write(start, 1)
+      return
+    }
+    // xargs runs its command on what the pipe feeds it: find's start paths or ls's directories (other producers: a limit).
+    if (name === "xargs") {
+      let k = 0
+      while (k < args.length && args[k]!.startsWith("-")) k += /^-[nIPdLsEa]$/.test(args[k]!) ? 2 : 1
+      const inner = (args[k] ?? "").split("/").pop() ?? ""
+      if (inner && !READERS.test(inner)) for (const p of fed) write(p, 1)
+      return
+    }
+    // git checkout, restore, rm and mv of a store path (or a parent) rewrite or remove it.
+    if (name === "git") {
+      let k = 0
+      while (k < args.length && args[k]!.startsWith("-")) k += /^-[Cc]$/.test(args[k]!) ? 2 : 1
+      if (/^(?:checkout|restore|rm|mv)$/.test(args[k] ?? "")) for (const p of args.slice(k + 1)) if (!p.startsWith("-")) write(p, 1)
+      return
+    }
     const operands = args.filter((a) => !a.startsWith("-"))
-    if (name === "sed" || name === "gsed" || name === "perl") { if (args.some((a) => /^-[A-Za-z]*i/.test(a) || a.startsWith("--in-place"))) operands.forEach(write); return }
+    const reach = REMOVERS.test(name) ? 2 : /^(?:chmod|chown)$/.test(name) && args.some((a) => /^-[A-Za-z]*R/.test(a)) ? 1 : 0
+    if (name === "sed" || name === "gsed" || name === "perl") { if (args.some((a) => /^-[A-Za-z]*i/.test(a) || a.startsWith("--in-place"))) for (const p of operands) write(p); return }
     if (!WRITERS.test(name)) return
     if (name === "dd") { for (const a of args) if (a.startsWith("of=")) write(a.slice(3)); return }
     // -t DIR (also -tDIR, -vt DIR, --target-directory=DIR) names the destination of cp, mv, install and ln (rsync's -t keeps times).
@@ -257,7 +354,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       else if (a.startsWith("--target-directory=")) { write(a.slice("--target-directory=".length)); target = true }
     }
     if (name === "cp" || name === "install" || name === "rsync") { if (!target && operands.length > 1) write(operands[operands.length - 1]!); return }
-    operands.forEach(write)
+    for (const p of operands) write(p, reach)
   }
   // A ( ) subshell's cd ends with it.
   const saved: Dir[][] = []
@@ -265,6 +362,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     const w = words[i]!
     if (OPERATORS.has(w)) {
       flush()
+      if (w !== "|") piped = []
       if (w === "(") saved.push([here, previous, ...stack])
       else if (w === ")" && saved.length) { const [h, p, ...s] = saved.pop()!; here = h!; previous = p!; stack.splice(0, stack.length, ...s) }
       continue

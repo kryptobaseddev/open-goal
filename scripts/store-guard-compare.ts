@@ -1,0 +1,132 @@
+// T360: the required check for any store write-guard change (src/engine/write-guard.ts).
+//
+// Loads targetPaths twice, from a base ref (a detached git worktree in a temp
+// directory, removed afterwards) and from this working tree, and runs both on
+// the same shell commands: the T247/T360 cases, a combinatorial set of
+// removals of each store, its parents and the project root (trailing slashes,
+// ./ and cd prefixes), grouped find expressions, quote-paren-quote words before
+// a removal, heredocs fed to interpreters by name, by absolute path and on a
+// continued line, and heredoc files written then run (by an interpreter, a
+// path, bun run, or input redirection). Each
+// command is judged as the execute.before hook judges it: an archive is always
+// refused; an active store, or a parent of a live run folder, only while a goal
+// is live. It prints every lost refusal (base refuses, the working tree allows)
+// in both states; --verbose also prints each gained refusal and intended allow.
+//
+//   bun scripts/store-guard-compare.ts                 # base origin/main
+//   bun scripts/store-guard-compare.ts --base main --verbose
+//
+// Exit code: 1 on any lost refusal not on the intended-allow list (mkdir of a
+// store, a heredoc note that is never run), or a harness error, else 0.
+import { mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { tmpdir } from "node:os"
+import { join, posix, resolve } from "node:path"
+
+const arg = (name: string, fallback: string) => {
+  const i = process.argv.indexOf(name)
+  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1]! : fallback
+}
+const base = arg("--base", "origin/main")
+const verbose = process.argv.includes("--verbose")
+const repo = resolve(import.meta.dir, "..")
+const git = (...a: string[]) => {
+  const r = spawnSync("git", a, { cwd: repo, encoding: "utf8" })
+  if (r.status !== 0) throw new Error("git " + a.join(" ") + ": " + r.stderr.trim())
+  return r.stdout.trim()
+}
+const baseSha = git("rev-parse", "--verify", base + "^{commit}")
+const tmp = realpathSync(mkdtempSync(join(tmpdir(), "store-guard-compare-")))
+const baseTree = join(tmp, "base")
+git("worktree", "add", "--detach", "--quiet", baseTree, baseSha)
+
+const ACTIVE = [".opencode/goals", ".cleo/goals"]
+const ARCHIVES = [".opencode/goals-archive", ".cleo/goals-archive"]
+const STORES = [...ACTIVE, ...ARCHIVES]
+const RUNS = [".opencode/goals/demo", ".cleo/goals/demo"]
+const inside = (p: string, d: string) => p === d || p.startsWith(d + "/")
+// The execute.before decision, from the paths targetPaths answers.
+const refuses = (paths: string[], live: boolean) => paths.some((raw) => {
+  const p = posix.normalize(raw).replace(/^\.\//, "").replace(/(.)\/+$/, "$1")
+  if (p === ".." || p.startsWith("../") || p.startsWith("/") || p.startsWith("~")) return false
+  if (ARCHIVES.some((d) => inside(p, d))) return true
+  return live && (ACTIVE.some((d) => inside(p, d)) || RUNS.some((r) => p === "." || r.startsWith(p + "/")))
+})
+
+let lostCount = 0
+try {
+  const A: any = (await import(join(baseTree, "src/engine/write-guard.ts"))).targetPaths
+  const B: any = (await import(join(repo, "src/engine/write-guard.ts"))).targetPaths
+  const ask = (f: any, c: string): string[] => f("shell", { command: c }, STORES, [], ARCHIVES)
+
+  const W = ".opencode/goals/demo/run.json"
+  const fixed = [
+    "rm -rf .opencode/goals", "rm -rf .opencode/goals/demo", "echo x > " + W, "echo x >> .cleo/goals/demo/ledger.jsonl", "printf x | tee " + W,
+    "cd .opencode/goals/demo && echo x >> ledger.jsonl", "d=.opencode/goals; echo x >> $d/demo/run.json", "dd of=.opencode/goa''ls/demo/run.json",
+    "cp x.json " + W, "mv .opencode/goals /tmp/g", "sed -i s/a/b/ " + W, "rm -rf .opencode/goals-archive/old", "touch .cleo/goals-archive/x",
+    "find .opencode/goals -delete", "find .opencode/goals -name '*.json' | xargs rm", "find .opencode -type f -print0 | xargs -0 rm -f",
+    "rm -rf .opencode/goal*", "rm -rf .opencode", "rm -rf .", "git checkout -- " + W, "git restore " + W, "git rm -r .opencode/goals",
+    "time { rm -rf .opencode/goals; }", "cd .opencode/goals && rm -rf $SLUG", "find . -name x -exec rm {} \\;",
+    // Allowed on both: reads, copies out, writes elsewhere.
+    "cat " + W, "ls .opencode/goals", "cp -r .opencode/goals-archive/old /tmp/x", "git log -- .opencode/goals", "rm -rf build/* node_modules",
+    "find .opencode/goals -name '*.json' -exec cat {} \\;", "find . -name '*.pyc' -delete", "git checkout main", "echo x > /tmp/out", "rm -rf *",
+  ]
+  // Removals of each store, its parents and the root, spelled with and without trailing slashes, ./ and a cd.
+  const removers = ["rm -rf X", "rm -r X", "rmdir X", "mv X /tmp/y", "find X -delete", "find X -exec rm {} +", "chmod -R u+w X", "chown -R me X", "git rm -r X", "git checkout -- X", "find X | xargs rm", "ls X | xargs rm -rf"]
+  const spots = [".opencode", ".opencode/", ".opencode//", "./.opencode/", ".opencode/goals", ".opencode/goals/", ".opencode/goals/demo/", ".opencode/goals-archive/", ".cleo/", ".cleo/goals/", ".", "./", "src/", ".opencode/goal*", ".opencode/goals/*/"]
+  const cds = ["", "cd .opencode && ", "cd .opencode/ && ", "cd src && "]
+  const removals = cds.flatMap((cd) => removers.flatMap((r) => spots.map((s) => cd + r.replace("X", cd && s.startsWith(".opencode") ? s.replace(/^\.opencode\/*/, "") || "." : s))))
+  // Grouped find expressions.
+  const groups = [["\\(", "\\)"], ["'('", "')'"], ['"("', '")"']]
+  const grouped = groups.flatMap(([o, c]) => [".opencode/goals", ".opencode/goals/", ".opencode", ".cleo/goals", "src"].flatMap((s) =>
+    ["-delete", "-exec rm {} +", "-exec rm -f {} \\;", "-print", "-exec cat {} +"].map((act) => "find " + s + " " + o + " -name a -o -name b " + c + " " + act)))
+  // A quote-paren-quote inside $( ) or a string before a removal (not find's grouping).
+  const quoted = ['x=$(basename "$f")"-x"; ', 'x="$(basename "$f")"; ', "y=$(printf '(')'x'; ", 'echo ")" ; ', 'n=$(echo "(" | wc -c); ', 'f() { echo "("; }; ', "echo '(' && "]
+  const parens = quoted.flatMap((q) => ["rm -rf .opencode/goals", "rm -rf .opencode/goals/demo", "echo x > " + W, "find .opencode/goals -delete", "cat " + W].map((c) => q + c))
+  // Heredocs fed to an interpreter, by name and by absolute path, and heredoc files written then run.
+  const bodies = ["echo x > " + W, "open('" + W + "','w').write('x')", "require('fs').writeFileSync('" + W + "','x')", "rm -rf .opencode/goals", "print(open('" + W + "').read())"]
+  const interps = ["python3", "/usr/bin/python3", "python3 -", "/usr/bin/env python3", "bash", "/bin/bash", "sh", "/bin/sh -s", "node", "/usr/local/bin/node", "zsh", "perl"]
+  const delims = ["EOF", "'EOF'", '"EOF"', "-EOF"]
+  // Each on one line, and with the heredoc on a backslash-continued line.
+  const fed = interps.flatMap((i) => delims.flatMap((d) => bodies.flatMap((b) => [i + " <<" + d + "\n" + b + "\nEOF", i + " \\\n  <<" + d + "\n" + b + "\nEOF"])))
+  const files = ["fix.py", "fix.sh", "/tmp/fix.js", "scripts/x.sh"]
+  const writers = ["cat > @ <<'EOF'", "cat >> @ <<EOF", "tee @ <<'EOF'", "cat <<'EOF' > @"]
+  const runners = ["python3 @", "/usr/bin/python3 @", "bash @", "/bin/bash @", "sh @", "node @", "./@", "chmod +x @ && ./@", "source @", ". @", "bun run @", "bun @", "npx tsx @", "bash < @", "sh <@", "python3 < @", "git add @", "cat @"]
+  const later = (r: string) => files.flatMap((f) => writers.flatMap((w) => bodies.slice(0, 4).map((b) => w.replace("@", f) + "\n" + b + "\nEOF\n" + r.replaceAll("@", f))))
+  const runLater = runners.flatMap(later)
+  // Lost refusals the working tree means: mkdir of a store, and a heredoc note that is never run.
+  const notes = ["mkdir -p .opencode/goals", "mkdir -p .opencode/goals/", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF\ngit add notes.md"]
+  const meantAllowed = new Set([...notes, ...later("git add @"), ...later("cat @")])
+
+  const run = (label: string, cmds: string[]) => {
+    for (const live of [true, false]) {
+      let n = 0, refused = 0
+      const lost: string[] = [], gained: string[] = [], meant: string[] = []
+      for (const c of new Set(cmds)) {
+        n++
+        const x = refuses(ask(A, c), live), y = refuses(ask(B, c), live)
+        if (x) refused++
+        if (x && !y) (meantAllowed.has(c) ? meant : lost).push(c)
+        else if (!x && y) gained.push(c)
+      }
+      console.log(label + (live ? " (goal live)" : " (no live goal)") + ": " + JSON.stringify({ commands: n, refusedOnBase: refused, lost: lost.length, intendedAllow: meant.length, gained: gained.length }))
+      for (const c of lost) console.log("  LOST    " + JSON.stringify(c))
+      for (const c of meant) if (verbose) console.log("  ALLOWED " + JSON.stringify(c))
+      for (const c of gained) if (verbose) console.log("  GAINED  " + JSON.stringify(c))
+      lostCount += lost.length
+    }
+  }
+  console.log("base " + base + " (" + baseSha.slice(0, 12) + ") against the working tree")
+  run("fixed set", [...fixed, ...notes])
+  run("removals", removals)
+  run("grouped find", grouped)
+  run("quoted parens", parens)
+  run("interpreter heredocs", fed)
+  run("heredoc file then run", runLater)
+} finally {
+  spawnSync("git", ["worktree", "remove", "--force", baseTree], { cwd: repo })
+  rmSync(tmp, { recursive: true, force: true })
+  spawnSync("git", ["worktree", "prune"], { cwd: repo })
+}
+console.log(lostCount ? "FAIL: " + lostCount + " lost refusal(s)" : "OK: no lost refusals")
+process.exit(lostCount ? 1 : 0)

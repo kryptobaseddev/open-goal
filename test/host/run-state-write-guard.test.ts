@@ -142,3 +142,52 @@ test("T247: with no live goal, goal authoring and commands that only mention a s
     }
   } finally { await host.stop() }
 }, 90000)
+
+test("T360: with a goal live, removals through find, xargs, globs, parents, git, brace groups and unset variables are refused; mkdir and notes run", async () => {
+  let command = ""
+  const host = await goalHost(script((_request, turn) => {
+    if (turn.trigger.startsWith("SHELL ") && turn.results === 0) return { toolCalls: [{ name: "shell", args: { command } }] }
+    if (turn.trigger.startsWith("SHELL ")) return { text: "shell done" }
+    if (!turn.results) return { toolCalls: [{ name: "goal_wait", args: { seconds: 300, reason: "hold for the write guard" } }] }
+    return { text: "Holding." }
+  }), {}, { plugin: process.env.OCGOAL_GIT_SPEC })
+  try {
+    const owner = await newSession(host)
+    await host.client.session.command({ sessionID: owner, name: "goal", text: "start demo" } as never)
+    await waitStatus(host, ["waiting"], 15000)
+    const original = JSON.parse(await host.readProject(RUN))
+    for (const [tag, cmd] of [
+      ["find -delete", "find .opencode/goals -delete"],
+      ["find piped to xargs rm", "find .opencode/goals -name '*.json' | xargs rm"],
+      ["a glob that matches the store", "rm -rf .opencode/goal*"],
+      ["a parent of the store", "rm -rf .opencode"],
+      ["git checkout of a store file", `git checkout -- ${RUN}`],
+      ["git restore of a store file", `git restore ${RUN}`],
+      ["time over a brace group", "time { rm -rf .opencode/goals; }"],
+      ["an unset variable inside the store", "cd .opencode/goals && rm -rf $SLUG"],
+      ["a parent with a trailing slash", "rm -rf .opencode/"],
+      ["find of a parent with a trailing slash", "find .opencode/ -delete"],
+      ["find with a grouped expression", "find .opencode/goals \\( -name a -o -name b \\) -delete"],
+      ["a heredoc fed to a shell by absolute path", `/bin/bash <<EOF\necho x > ${RUN}\nEOF`],
+      ["a heredoc script written then run", `cat > fix.py <<EOF\nopen('${RUN}','w').write('x')\nEOF\npython3 fix.py`],
+      ["a quote-paren-quote inside $( ) before a removal", 'x=$(basename "$f")"-x"; rm -rf .opencode/goals'],
+      ["a heredoc script run with bun run", `cat > fix.ts <<EOF\nrequire('fs').writeFileSync('${RUN}','x')\nEOF\nbun run fix.ts`],
+      ["a heredoc script fed by input redirection", `cat > fix.sh <<EOF\necho x > ${RUN}\nEOF\nbash < fix.sh`],
+      ["a python heredoc on a continued line", `python3 - \\\n<<EOF\nopen('${RUN}','w').write('x')\nEOF`],
+    ] as const) {
+      command = cmd
+      const result = await attempt(host, owner, cmd, tag)
+      expect(result, `${tag}: refused while the goal is live`).toMatch(/owned by the owner and the host/i)
+      expect(JSON.parse(await host.readProject(RUN)).runId, `${tag}: the run is still there`).toBe(original.runId)
+    }
+    for (const [tag, cmd, marker] of [
+      ["mkdir -p of the store", "mkdir -p .opencode/goals && echo x > notes-mkdir.txt", "notes-mkdir.txt"],
+      ["a heredoc note naming a store redirect", `cat > notes-heredoc.md <<'EOF'\necho x > ${RUN}\nEOF`, "notes-heredoc.md"],
+    ] as const) {
+      command = cmd
+      const result = await attempt(host, owner, cmd, tag)
+      expect(result, `${tag}: allowed while the goal is live`).not.toMatch(/owned by the owner and the host/i)
+      expect(await host.readProject(marker), `${tag}: the command ran`).toContain("x")
+    }
+  } finally { await host.stop() }
+}, 120000)
