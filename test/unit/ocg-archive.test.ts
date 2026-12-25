@@ -166,6 +166,19 @@ test("T396: a held engine's late ledger line and evidence land in the archive, n
   expect(readFileSync(join(store.archivedPath("demo"), "ledger.jsonl"), "utf8")).toContain('"type":"late"')
 })
 
+test("T396: a goal an earlier version archived without aborting is aborted in the archive with --abort", () => {
+  const { root, store, registry } = project()
+  seed(store, "demo", "needs_review")
+  store.archive("demo")
+  const refused = archive(root, registry, ["demo"])
+  expect(refused.code).toBe(1)
+  expect(String(refused.body.reason)).toContain("--abort")
+  const r = archive(root, registry, ["demo", "--abort"])
+  expect(r.body).toMatchObject({ ok: true, already: true, from: "aborted" })
+  expect(store.readRun("demo", { archived: true })!.status).toBe("aborted")
+  expect(readFileSync(join(store.archivedPath("demo"), "ledger.jsonl"), "utf8")).toContain('"type":"aborted"')
+})
+
 test("T396: an unknown goal is refused", () => {
   const { root, registry } = project()
   expect(archive(root, registry, ["nope"]).code).toBe(1)

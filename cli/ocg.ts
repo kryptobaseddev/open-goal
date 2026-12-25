@@ -47,6 +47,7 @@
 // dispatcher owns Stop, and a second entry would tick twice.
 import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync, writeSync } from "node:fs"
 import { basename, join } from "node:path"
+import { writeAtomic } from "../src/util/atomic"
 import pkg from "../package.json"
 import { InstallError, installProject, PACKAGE_NAME } from "../src/cli/install"
 import { cleoRunner } from "../src/cli/cleo-runner"
@@ -660,7 +661,15 @@ if (sub === "archive") {
   const state = store.readRun(slug)
   if (!state) {
     if (archivedRun) {
-      // A repeat completes what a crash may have left out: the receipts and the registry entry.
+      // A repeat completes what a crash may have left out: the receipts and the registry entry. An archived run left
+      // non-terminal (archived by an earlier version without an abort) is aborted in place with --abort.
+      if (!isTerminal(archivedRun.status)) {
+        if (!abort) refuseArchive(`goal "${slug}" is archived but still ${archivedRun.status}; finish it with: cleo-goal archive ${slug} --abort`)
+        const from = archivedRun.status
+        setStatus(archivedRun, "aborted", "aborted by the owner after archiving")
+        writeAtomic(join(store.archivedPath(slug), "run.json"), `${JSON.stringify(archivedRun, null, 2)}\n`)
+        store.ledger(slug, { type: "aborted", reason: "owner", runId: archivedRun.runId, from, ...actor }, { archived: true })
+      }
       if (archivedRun.status === "aborted" && !archivedLedgerHas("aborted", archivedRun.runId)) store.ledger(slug, { type: "aborted", reason: "owner", runId: archivedRun.runId, recovered: true, ...actor }, { archived: true })
       if (!archivedLedgerHas("archived", archivedRun.runId)) store.ledger(slug, { type: "archived", from: archivedRun.status, runId: archivedRun.runId, recovered: true, ...actor }, { archived: true })
       registryUpdate(archivedRun)
