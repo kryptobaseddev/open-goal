@@ -2307,7 +2307,41 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     return { text, bodies }
   }
-  const shellPre = preprocessShellDefs(withoutText(command))
+  // T388 re-review (b): backtick substitutions are argument lists too; normalize them to $(...) outside single quotes.
+  const convertBackticks = (text: string): string => {
+    let out = ""
+    let i = 0
+    let single = false
+    let double = false
+    while (i < text.length) {
+      const c = text[i]!
+      if (single) {
+        out += c
+        if (c === "'") single = false
+        i++
+        continue
+      }
+      if (c === "\\") {
+        out += text.slice(i, i + 2)
+        i += 2
+        continue
+      }
+      if (c === "'" && !double) { single = true; out += c; i++; continue }
+      if (c === '"') { double = !double; out += c; i++; continue }
+      if (c === "`") {
+        const r = readBacktick(text, i)
+        if (text[r.end] === "`") {
+          out += `$(${r.content})`
+          i = r.end + 1
+          continue
+        }
+      }
+      out += c
+      i++
+    }
+    return out
+  }
+  const shellPre = preprocessShellDefs(convertBackticks(withoutText(command)))
   // find's grouping parentheses, escaped or quoted and standing as whole words, become words of their own (\x01 and \x02), never a subshell.
   // T371: the closing paren may touch a following separator (\)|xargs rm, \); , \)&).
   const baseText = shellPre.text
@@ -2492,6 +2526,11 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   const write = (word: string, reach: 0 | 1 | 2 = 0, baseDir: Dir = here, skipArchives = false, ancestorRemoval = false) => {
     if (!word || word === "-" || /^&?[0-9]+$/.test(word) || /^\/dev\//.test(word)) return
     if (temporary(word)) return
+    // T388 re-review (b): an argument list produced by an unbounded command substitution/backtick feeding a write is unseen.
+    if (/\$\(|`/.test(word)) {
+      const subs = substitutionContentsOfWord(word)
+      if (subs.some(substitutionContentCouldNameStore)) { addLiveFailClosed(); return }
+    }
     const braces = braceExpand(word)
     if (braces.length > 1) { for (const alt of braces) write(alt, reach, baseDir, skipArchives, ancestorRemoval); return }
     // T360: a whole operand that is a variable this command never set may name anything below the cwd, the cwd itself included.
@@ -2611,6 +2650,44 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     return false
   }
+  const gitPathspecWildRegex = (pattern: string): RegExp | undefined => {
+    let re = "^"
+    for (let i = 0; i < pattern.length; i++) {
+      const ch = pattern[i]!
+      if (ch === "*") {
+        while (pattern[i + 1] === "*") i++
+        re += ".*"
+      } else if (ch === "?") re += "."
+      else if (ch === "[") {
+        const end = pattern.indexOf("]", i + 1)
+        if (end > i) {
+          re += `[${pattern.slice(i + 1, end).replace(/^!/, "^")}]`
+          i = end
+        } else re += "\\["
+      } else re += ch.replace(/[.+^${}()|\\]/g, "\\$&")
+    }
+    try { return new RegExp(`${re}$`) } catch { return undefined }
+  }
+  // A git pathspec is outside the stores only when plain path components start outside them, or a wildcard pattern
+  // cannot match any known store path/file shape (e.g. `*.tmp`; `*` and `*.json` still reach the store).
+  const gitPathspecOutsideStore = (ps: string): boolean => {
+    const p = ps.replace(/^\.\//, "")
+    if (!p || p === "." || p === ".." || p.startsWith("../") || p.startsWith("/") || p.startsWith("~") || p.startsWith(":") || p.startsWith("^") || p.startsWith("!")) return false
+    const first = p.split("/")[0]!
+    if (first === ".opencode" || first === ".cleo") return false
+    if (/[*?\[]/.test(p)) {
+      const re = gitPathspecWildRegex(p)
+      if (!re) return false
+      const dirs = [...new Set(goalsRel.map((d) => tidy(d)))]
+      if (!dirs.length) return false
+      for (const dir of dirs) {
+        const candidates = [dir, `${dir}/x`, ...findStoreFiles.map((f) => `${dir}/${f}`), `./${dir}`, `./${dir}/x`]
+        if (candidates.some((cand) => re.test(cand))) return false
+      }
+      return true
+    }
+    return true
+  }
   const gitLsFilesCouldNameStore = (args: string[]): boolean => {
     const at = args.indexOf("ls-files")
     if (at < 0) return false
@@ -2627,22 +2704,9 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       pathspecs.push(a)
     }
     if (!pathspecs.length) return true
-    const outsideStore = (ps: string): boolean => {
-      const p = ps.replace(/^\.\//, "")
-      if (!p || p === "." || p === ".." || p.startsWith("../") || p.startsWith("/") || p.startsWith("~") || p.startsWith(":")) return false
-      const first = p.split("/")[0]!
-      if (first === ".opencode" || first === ".cleo" || /[*?\[]/.test(first)) return false
-      return true
-    }
-    return !pathspecs.every(outsideStore)
+    return !pathspecs.every(gitPathspecOutsideStore)
   }
-  const outsideStorePath = (ps: string): boolean => {
-    const p = ps.replace(/^\.\//, "")
-    if (!p || p === "." || p === ".." || p.startsWith("../") || p.startsWith("/") || p.startsWith("~") || p.startsWith(":") || p.startsWith("^")) return false
-    const first = p.split("/")[0]!
-    if (first === ".opencode" || first === ".cleo" || /[*?\[]/.test(first)) return false
-    return true
-  }
+  const outsideStorePath = (ps: string): boolean => gitPathspecOutsideStore(ps)
   const grepBRE = (p: string): string => p.replace(/\\([()|+?])/g, "$1")
   const grepAnchoredNonStore = (p: string): boolean => {
     if (!p.startsWith("^")) return false
@@ -2658,25 +2722,27 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     return true
   }
-  const grepExcludesStores = (patterns: readonly string[], icase: boolean, dotPaths = false): boolean => {
-    if (!patterns.length) return false
+  const grepExcludesStores = (patterns: readonly string[], icase: boolean, extended: boolean, fixed = false): boolean => {
+    if (!patterns.length || !extended || fixed) return false
     let res: RegExp[]
-    try { res = patterns.map((p) => new RegExp(grepBRE(p), icase ? "i" : "")) } catch { return false }
+    try { res = patterns.map((p) => new RegExp(p, icase ? "i" : "")) } catch { return false }
     const dirs = [...new Set(goalsRel.map((d) => tidy(d)))]
     if (!dirs.length) return false
     for (const dir of dirs) {
-      // Typical relative path spellings; a ./ output stage (find .) also emits ./-prefixed paths.
-      const candidates = [dir, `${dir}/x`, `${dir}/demo/run.json`, ...(dotPaths ? [`./${dir}`, `./${dir}/x`] : [])]
+      // Both plain and ./-prefixed spellings must be excluded: grep -r . emits ./.opencode/..., git status does not.
+      const candidates = [dir, `${dir}/x`, `${dir}/demo/run.json`, `./${dir}`, `./${dir}/x`, `./${dir}/demo/run.json`]
       if (!candidates.every((cand) => res.some((re) => re.test(cand)))) return false
     }
     return true
   }
-  const grepStageInfo = (args: string[]): { patterns: string[]; patternUnknown: boolean; invert: boolean; listOnly: boolean; files: string[]; recursiveNoPaths: boolean } => {
+  const grepStageInfo = (args: string[], impliedExtended = false, impliedFixed = false): { patterns: string[]; patternUnknown: boolean; invert: boolean; listOnly: boolean; files: string[]; recursiveNoPaths: boolean; extended: boolean; fixed: boolean } => {
     const patterns: string[] = []
     let patternUnknown = false
     let patternSpecified = false
     let invert = false
     let listOnly = false
+    let extended = impliedExtended
+    let fixed = impliedFixed
     const files: string[] = []
     let afterDash = false
     let i = 0
@@ -2698,10 +2764,17 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         }
         if (a.startsWith("--") && a.includes("=")) { i++; continue }
         if (takeValueOpts.has(a)) { i += 2; continue }
-        if (!a.startsWith("--") && a.length > 1 && /[v]/.test(a.slice(1))) invert = true
-        if (!a.startsWith("--") && /[lL]/.test(a.slice(1))) listOnly = true
+        if (!a.startsWith("--") && a.length > 1) {
+          const flags = a.slice(1)
+          if (/v/.test(flags)) invert = true
+          if (/[lL]/.test(flags)) listOnly = true
+          if (/[EP]/.test(flags)) extended = true
+          if (/F/.test(flags)) fixed = true
+        }
         if (a === "--invert-match") invert = true
         if (a === "--files-with-matches" || a === "--files-without-match") listOnly = true
+        if (a === "--extended-regexp" || a === "--perl-regexp") extended = true
+        if (a === "--fixed-strings") fixed = true
         i++
         continue
       }
@@ -2709,15 +2782,16 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       files.push(a)
       i++
     }
-    return { patterns, patternUnknown, invert, listOnly, files, recursiveNoPaths: files.length === 0 }
+    return { patterns, patternUnknown, invert, listOnly, files, recursiveNoPaths: files.length === 0, extended, fixed }
   }
-  const rgStageInfo = (args: string[]): { patterns: string[]; patternUnknown: boolean; invert: boolean; listOnly: boolean; files: string[]; filesOnly: boolean } => {
+  const rgStageInfo = (args: string[]): { patterns: string[]; patternUnknown: boolean; invert: boolean; listOnly: boolean; files: string[]; filesOnly: boolean; fixed: boolean } => {
     const patterns: string[] = []
     let patternUnknown = false
     let patternSpecified = false
     let invert = false
     let listOnly = false
     let filesOnly = false
+    let fixed = false
     const files: string[] = []
     const valueOpts = new Set(["-e", "-f", "-g", "-t", "-T", "-m", "-A", "-B", "-C", "-M", "-d", "-D", "-E", "-j", "--regexp", "--file", "--glob", "--iglob", "--type", "--type-not", "--max-count", "--context", "--max-columns", "--max-depth", "--threads", "--encoding"])
     let i = 0
@@ -2735,8 +2809,10 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         if (a.startsWith("--") && a.includes("=")) { i++; continue }
         if (!a.startsWith("--") && /[lL]/.test(a.slice(1))) listOnly = true
         if (!a.startsWith("--") && /v/.test(a.slice(1))) invert = true
+        if (!a.startsWith("--") && /F/.test(a.slice(1))) fixed = true
         if (a === "--files-with-matches" || a === "--files-without-match") listOnly = true
         if (a === "--invert-match") invert = true
+        if (a === "--fixed-strings") fixed = true
         i++
         continue
       }
@@ -2744,7 +2820,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       files.push(a)
       i++
     }
-    return { patterns, patternUnknown, invert, listOnly: listOnly || filesOnly, files, filesOnly }
+    return { patterns, patternUnknown, invert, listOnly: listOnly || filesOnly, files, filesOnly, fixed }
   }
   const gitStageCouldNameStore = (args: string[]): boolean => {
     if (gitLsFilesCouldNameStore(args)) return true
@@ -2774,18 +2850,9 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     // Other git commands may print a path (rev-parse --show-toplevel, diff --no-index, etc.).
     return true
   }
-  const inputFileOutsideProject = (raw: string): boolean => {
-    const ex = expand(raw)
-    const value = ex.value ?? raw
-    if (!value) return false
-    if (safeProducedFiles.has(raw) || safeProducedFiles.has(value)) return true
-    if (value === "/dev/null") return true
-    if (!value.startsWith("/")) return false
-    if (!rootAbs) return true
-    const p = canonicalAbs(value)
-    return !(p === rootAbs || p.startsWith(`${rootAbs}/`))
-  }
   const filterStage = (name: string): boolean => /^(?:tr|cut|sort|uniq|head|tail|nl|rev|fold|column|tac|base64|xxd|od|strings|awk|gawk|sed|perl|jq|paste|comm|join|wc|cat)$/.test(name)
+  // Transforms can turn even bounded text into arbitrary paths; any transform upstream of xargs is untrusted (review).
+  const transformStage = (name: string): boolean => /^(?:tr|base64|rev|printf)$/.test(name)
   const stageCouldNameStore = (stages: readonly PipeStage[], directStdin?: string): boolean => {
     if (directStdin !== undefined) {
       if (directStdin === "/dev/null") return false
@@ -2796,21 +2863,19 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (!stages.length) return true
     let possible = false
     let started = false
-    // Whether an upstream stage emits ./-prefixed paths (find .), which some anchored exclude filters do not cover.
-    let dotPaths = false
     for (const s of stages) {
       if (s.stdin !== undefined) {
+        // Only /dev/null and a safely produced list are proven inputs; any other redirect/file can contain arbitrary paths.
         if (s.stdin === "/dev/null" || safeProducedFiles.has(s.stdin)) possible = false
-        else possible = !inputFileOutsideProject(s.stdin)
+        else possible = true
         started = true
-        dotPaths = false
       }
       const n = s.name
       const args = s.args
       if (n === "echo" || n === "printf") {
+        if (n === "printf") { possible = true; started = true; continue }
         const vals = args.filter((a) => !a.startsWith("-"))
         possible = vals.some((a) => pathCanNameStore(a) || /[$`]/.test(a))
-        dotPaths = vals.some((a) => a.startsWith("./"))
         started = true
         continue
       }
@@ -2824,47 +2889,45 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
           filterSafe = findFilterExcludesStore(expr, m.nameHitsStore, m.pathHitsStore, m.regexHitsStore)
         } catch {}
         possible = starts.some(pathCanNameStore) && !filterSafe
-        dotPaths = starts.some((p) => p === "." || p === "./" || p.startsWith("./"))
         started = true
         continue
       }
       if (n === "ls") {
         const operands = args.filter((a) => !a.startsWith("-"))
         possible = (operands.length ? operands : ["."]).some(pathCanNameStore)
-        dotPaths = false
         started = true
         continue
       }
       if (n === "git") {
         possible = gitStageCouldNameStore(args)
-        dotPaths = false
         started = true
         continue
       }
       if (n === "grep" || n === "egrep" || n === "fgrep") {
-        const info = grepStageInfo(args)
-        const anchored = !info.invert && info.patterns.length > 0 && !info.patternUnknown && info.patterns.every(grepAnchoredNonStore)
-        if (anchored) { possible = false; dotPaths = false }
-        else if (info.invert && !info.patternUnknown && grepExcludesStores(info.patterns, false, dotPaths)) { possible = false; dotPaths = false }
-        else if (info.listOnly && info.files.length > 0 && info.files.every((f) => !pathCanNameStore(f))) { possible = false; dotPaths = false }
+        const info = grepStageInfo(args, n === "egrep", n === "fgrep")
+        const anchored = !info.fixed && !info.invert && info.patterns.length > 0 && !info.patternUnknown && info.patterns.every(grepAnchoredNonStore)
+        if (anchored) possible = false
+        else if (info.invert && !info.patternUnknown && grepExcludesStores(info.patterns, false, info.extended, info.fixed)) possible = false
+        else if (info.listOnly && info.files.length > 0 && info.files.every((f) => !pathCanNameStore(f))) possible = false
         else if (info.files.length > 0) possible = true
         else if (!started) possible = true
       } else if (n === "rg") {
         const info = rgStageInfo(args)
-        const anchored = !info.invert && info.patterns.length > 0 && !info.patternUnknown && info.patterns.every(grepAnchoredNonStore)
+        const anchored = !info.fixed && !info.invert && info.patterns.length > 0 && !info.patternUnknown && info.patterns.every(grepAnchoredNonStore)
         const paths = info.files.length ? info.files : ["."]
-        if (anchored) { possible = false; dotPaths = false }
-        else if (info.filesOnly && info.files.length > 0 && info.files.every((f) => !pathCanNameStore(f))) { possible = false; dotPaths = false }
-        else if (info.invert && !info.patternUnknown && grepExcludesStores(info.patterns, false, dotPaths)) { possible = false; dotPaths = false }
-        else if (info.listOnly && info.files.length > 0 && info.files.every((f) => !pathCanNameStore(f))) { possible = false; dotPaths = false }
+        if (anchored) possible = false
+        else if (info.filesOnly && info.files.length > 0 && info.files.every((f) => !pathCanNameStore(f))) possible = false
+        else if (info.invert && !info.patternUnknown && grepExcludesStores(info.patterns, false, true, info.fixed)) possible = false
+        else if (info.listOnly && info.files.length > 0 && info.files.every((f) => !pathCanNameStore(f))) possible = false
         else if (info.files.length > 0) possible = true
         else if (!started || paths.some(pathCanNameStore)) possible = true
       } else if (n === "fd" || n === "fdfind") {
         const pos = args.filter((a) => !a.startsWith("-"))
         const paths = pos.length > 1 ? pos.slice(1) : ["."]
         if (pos.length > 0 || !started) possible = paths.some(pathCanNameStore)
-        dotPaths = false
         if (!started) started = true
+      } else if (transformStage(n)) {
+        possible = true
       } else if (filterStage(n)) {
         if (s.stdin === undefined && !started) possible = true
         // A filter fed by a safe upstream stays safe; a file operand on sed/awk/perl reads content, so remain conservative.
@@ -2876,13 +2939,114 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       }
       if (s.text.includes(".opencode") || s.text.includes(".cleo")) {
         const filterSafeHere =
-          (n === "grep" || n === "egrep" || n === "fgrep") && (() => { const info = grepStageInfo(args); return info.patterns.length > 0 && !info.patternUnknown && ((!info.invert && info.patterns.every(grepAnchoredNonStore)) || (info.invert && grepExcludesStores(info.patterns, false, dotPaths))) })()
+          (n === "grep" || n === "egrep" || n === "fgrep") && (() => { const info = grepStageInfo(args, n === "egrep", n === "fgrep"); return info.patterns.length > 0 && !info.patternUnknown && ((!info.fixed && !info.invert && info.patterns.every(grepAnchoredNonStore)) || (info.invert && grepExcludesStores(info.patterns, false, info.extended, info.fixed))) })()
         if (!filterSafeHere) possible = true
       }
       started = true
     }
     return possible
   }
+  // T388 re-review (b): analyze a command substitution's output as a pipeline (last command, pipes, redirects).
+  const stagesOfSubstitution = (content: string): PipeStage[] | undefined => {
+    const words = shellWords(content)
+    if (!words) return undefined
+    const commands: string[][] = [[]]
+    for (const w of words) {
+      if (w === ";" || w === "&&" || w === "||" || w === "&") { commands.push([]); continue }
+      commands[commands.length - 1]!.push(w)
+    }
+    const last = [...commands].reverse().find((c) => c.length > 0)
+    if (!last) return []
+    const chunks: string[][] = [[]]
+    for (const w of last) {
+      if (w === "|") { chunks.push([]); continue }
+      chunks[chunks.length - 1]!.push(w)
+    }
+    const stages: PipeStage[] = []
+    for (const chunk of chunks) {
+      let stdin: string | undefined
+      const clean: string[] = []
+      for (let i = 0; i < chunk.length; i++) {
+        const t = chunk[i]!
+        if (t === "<") { if (chunk[i + 1] !== undefined) { stdin = chunk[i + 1]; i++ } continue }
+        if (/^\d?(?:>>?|>\||&>|&>>|<>|>&|<&)$/.test(t)) { if (chunk[i + 1] !== undefined) i++; continue }
+        if (t === "<<" || t === "<<<") continue
+        clean.push(t)
+      }
+      if (!clean.length) {
+        stages.push({ name: "", args: [], text: chunk.join(" "), ...(stdin !== undefined ? { stdin } : {}) })
+        continue
+      }
+      let idx = 0
+      while (idx < clean.length && (NAME_VALUE.test(clean[idx]!) || /^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/.test(clean[idx]!))) idx++
+      while (idx < clean.length && PREFIX_WORDS.has(clean[idx]!)) {
+        const prefix = clean[idx++]!
+        const argOpts = prefixArgOptions(prefix)
+        while (idx < clean.length) {
+          const t = clean[idx]!
+          if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) || /^\d+(?:\.\d+)?[smhd]?$/.test(t)) { idx++; continue }
+          if (t.startsWith("-") && t !== "-") { idx++; if (!t.includes("=") && argOpts.has(t) && idx < clean.length) idx++; continue }
+          break
+        }
+      }
+      const head = clean[idx] ?? ""
+      stages.push({ name: head.split("/").pop() ?? "", args: clean.slice(idx + 1), text: chunk.join(" "), ...(stdin !== undefined ? { stdin } : {}) })
+    }
+    return stages
+  }
+  const substitutionContentCouldNameStore = (content: string): boolean => {
+    const trimmed = content.trim()
+    if (!trimmed) return false
+    // $(< file): direct file read into the substitution's output.
+    if (trimmed.startsWith("<")) {
+      const rest = trimmed.slice(1).trim()
+      const path = (shellWords(rest) ?? [rest])[0] ?? ""
+      if (!path) return true
+      if (path === "/dev/null" || safeProducedFiles.has(path)) return false
+      const ex = expand(path).value ?? path
+      if (ex === "/dev/null" || safeProducedFiles.has(ex)) return false
+      return true
+    }
+    const stages = stagesOfSubstitution(content)
+    if (!stages || !stages.length) return true
+    return stageCouldNameStore(stages)
+  }
+  const substitutionContentsOfWord = (word: string): string[] => {
+    const out: string[] = []
+    let i = 0
+    while (i < word.length) {
+      const ch = word[i]!
+      if (ch === "\\") { i += 2; continue }
+      if (ch === "$" && word[i + 1] === "(") {
+        if (word[i + 2] === "(") {
+          const r = readCommandSub(word, i + 1)
+          i = r.end + 1
+          continue
+        }
+        const r = readCommandSub(word, i + 1)
+        if (word[r.end] === ")") { out.push(r.content); i = r.end + 1; continue }
+        out.push(word.slice(i + 2))
+        break
+      }
+      if (ch === "`") {
+        const r = readBacktick(word, i)
+        if (word[r.end] === "`") { out.push(r.content); i = r.end + 1; continue }
+      }
+      i++
+    }
+    return out
+  }
+  const substitutionArgumentUnsafe = (words: readonly string[]): boolean => words.some((w) => {
+    if (!/\$\(|`/.test(w)) return false
+    return substitutionContentsOfWord(w).some(substitutionContentCouldNameStore)
+  })
+  const commandMutates = (inner: string, rest: readonly string[]): boolean => Boolean(inner) && (
+    WRITERS.test(inner) ||
+    ((inner === "sed" || inner === "gsed" || inner === "perl") && rest.some((a) => /^-[A-Za-z]*i/.test(a) || a.startsWith("--in-place"))) ||
+    SHELLS.test(inner) ||
+    /^(?:python[\d.]*|node|bun|deno|ruby|perl|php|osascript|awk|gawk|tsx|ts-node|ts-node-esm|jiti)$/.test(inner) ||
+    (inner === "git" && rest.some((a) => /^(?:rm|mv|checkout|restore|clean|stash|update-index)$/.test(a)))
+  )
   let findMatchers: ReturnType<typeof findStoreMatchers> | undefined
   const findMatchersFor = () => (findMatchers ??= findStoreMatchers(goalsRel, archives))
   const liveStores = () => goalsRel.filter((dir) => !archives.includes(dir)).map((dir) => tidy(dir))
@@ -3465,8 +3629,10 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         for (const v of values) {
           const ex = expand(v)
           const raw = ex.value ?? v
+          const subs = /\$\(|`/.test(v) ? substitutionContentsOfWord(v) : []
+          const subSafe = subs.length > 0 && !subs.some(substitutionContentCouldNameStore)
           const storeText = goalsRel.some((d) => raw.includes(d)) || /(?:^|[^\w.-])(?:\.opencode|\.cleo)(?:\/|$)/.test(raw)
-          if (ex.value === undefined) unseen = true
+          if (ex.value === undefined && !subSafe) unseen = true
           if (chosen === undefined || storeText) { chosen = raw; chosenValue = ex.value; chosenStore = storeText }
         }
         if (chosen !== undefined) {
@@ -3695,14 +3861,13 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       const rest = args.slice(k + 1)
       const haveInput = fed.length > 0 || cmdHereStrings.length > 0
       const feed = fed.length ? fed : cmdHereStrings.map((h) => expand(h).value ?? h)
-      const xargsMutates = Boolean(inner) && (
-        WRITERS.test(inner) ||
-        ((inner === "sed" || inner === "gsed" || inner === "perl") && rest.some((a) => /^-[A-Za-z]*i/.test(a) || a.startsWith("--in-place"))) ||
-        SHELLS.test(inner) ||
-        /^(?:python[\d.]*|node|bun|deno|ruby|perl|php|osascript|awk|gawk|tsx|ts-node|ts-node-esm|jiti)$/.test(inner) ||
-        (inner === "git" && rest.some((a) => /^(?:rm|mv|checkout|restore|clean|stash|update-index)$/.test(a)))
-      )
+      const xargsMutates = commandMutates(inner, rest)
       if (inner && !READERS.test(inner)) {
+        // T388 re-review (d): a transform (tr/base64/rev/printf) feeding a mutating xargs is never trusted.
+        if (xargsMutates && incomingFeed.some((s) => transformStage(s.name))) {
+          addLiveFailClosed()
+          return
+        }
         if (!haveInput && xargsMutates && feedCouldNameStore(incomingFeed, cmdStdin)) {
           // With -I, substitute a store path for the placeholder: allow when it only feeds reads or a destination outside the root.
           let safeDestination = false
@@ -3728,6 +3893,116 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         const cmdWords = [innerRaw, ...replaced]
         if (!replace && sample) cmdWords.push(sample)
         recurseText(cmdWords.map(shellQuoteWord).join(" "), env)
+      }
+      return
+    }
+    // T388 re-review (c): GNU parallel runs its command over pipeline input, ::: inline args or :::: / -a input files like xargs.
+    if (name === "parallel") {
+      let i = 0
+      let replace: string | undefined
+      const inputFiles: string[] = []
+      const valueOpts = new Set(["-j", "--jobs", "-n", "--max-args", "-L", "--max-lines", "--colsep", "-C", "--sshlogin", "-S", "--sshloginfile", "--delay", "--joblog", "--results", "--tagstring", "-P", "--max-procs", "--timeout", "--retries", "--load"])
+      while (i < args.length) {
+        const a = args[i]!
+        if (a === ":::" || a === "::::") break
+        if (a === "--") { i++; break }
+        if (a === "-I" || a === "--replace") { replace = args[i + 1]; i += 2; continue }
+        if (a.startsWith("-I") && a.length > 2) { replace = a.slice(2); i++; continue }
+        if (a.startsWith("--replace=")) { replace = a.slice("--replace=".length); i++; continue }
+        if (a === "-a" || a === "--arg-file") { if (args[i + 1] !== undefined) inputFiles.push(args[i + 1]!); i += 2; continue }
+        if (a.startsWith("--arg-file=")) { inputFiles.push(a.slice("--arg-file=".length)); i++; continue }
+        if (a.startsWith("-") && a !== "-") {
+          if (!a.includes("=") && valueOpts.has(a)) { i += 2; continue }
+          i++
+          continue
+        }
+        break
+      }
+      const cmdWords: string[] = []
+      const inlineArgs: string[] = []
+      for (; i < args.length; i++) {
+        const a = args[i]!
+        if (a === ":::") { inlineArgs.push(...args.slice(i + 1)); break }
+        if (a === "::::") { inputFiles.push(...args.slice(i + 1)); break }
+        if (a === "-a" || a === "--arg-file") { if (args[i + 1] !== undefined) inputFiles.push(args[i + 1]!); i++; continue }
+        if (a.startsWith("--arg-file=")) { inputFiles.push(a.slice("--arg-file=".length)); continue }
+        if (a === "-I" || a === "--replace") { replace = args[i + 1]; i++; continue }
+        if (a.startsWith("-I") && a.length > 2) { replace = a.slice(2); continue }
+        if (a.startsWith("--replace=")) { replace = a.slice("--replace=".length); continue }
+        cmdWords.push(a)
+      }
+      const innerRaw = cmdWords[0] ?? ""
+      const inner = innerRaw.split("/").pop() ?? ""
+      const rest = cmdWords.slice(1)
+      const mutates = commandMutates(inner, rest)
+      if (inner && !READERS.test(inner)) {
+        if (incomingFeed.length && mutates && feedCouldNameStore(incomingFeed, cmdStdin)) {
+          let safeDestination = false
+          if (replace && rest.some((a) => a.includes(replace))) {
+            const sentinel = liveGoalDirs()[0] ?? ".opencode/goals"
+            const trialCommand = [innerRaw, ...rest.map((a) => a.split(replace).join(sentinel))].map(shellQuoteWord).join(" ")
+            const trial = resolvedWriteTargets(trialCommand, goalsRel, currentCwdText(), archives, depth + 1, rootAbs ?? projectRoot, env, t380Mode)
+            if (!trial.length) safeDestination = true
+          }
+          if (!safeDestination) { addLiveFailClosed(); return }
+        }
+        if (inputFiles.length && mutates) {
+          for (const f of inputFiles) {
+            const ex = expand(f).value ?? f
+            if (f === "/dev/null" || safeProducedFiles.has(f) || safeProducedFiles.has(ex)) continue
+            addLiveFailClosed()
+            return
+          }
+        }
+        if (inlineArgs.length) {
+          for (const arg of inlineArgs) {
+            if (substitutionContentsOfWord(arg).some(substitutionContentCouldNameStore)) { addLiveFailClosed(); return }
+            if (mutates) {
+              const words = replace && rest.some((a) => a.includes(replace))
+                ? [innerRaw, ...rest.map((a) => (a.includes(replace) ? a.split(replace).join(arg) : a))]
+                : [...cmdWords, arg]
+              recurseText(words.map(shellQuoteWord).join(" "), env)
+            }
+          }
+        } else if (rest.length || mutates) {
+          recurseText(cmdWords.map(shellQuoteWord).join(" "), env)
+        }
+      }
+      return
+    }
+    // T388 re-review (c): fd -x / -X runs its command over found paths (default search path is .).
+    if (name === "fd" || name === "fdfind") {
+      let i = 0
+      let innerWords: string[] | undefined
+      const positionals: string[] = []
+      const valueOpts = new Set(["-t", "--type", "-e", "--extension", "-E", "--exclude", "-d", "--max-depth", "--min-depth", "--exact-depth", "-S", "--size", "--changed-within", "--changed-before", "-o", "--owner", "--mode", "-c", "--color", "-j", "--threads", "--max-results", "--max-buffer-time", "--max-buffer-size", "-K", "--batch-size"])
+      while (i < args.length) {
+        const a = args[i]!
+        if (a === "--") { positionals.push(...args.slice(i + 1)); break }
+        if (a === "-x" || a === "--exec" || a === "-X" || a === "--exec-batch") { innerWords = args.slice(i + 1); break }
+        if (a.startsWith("-") && !a.startsWith("--") && a.length > 2 && /[xX]/.test(a.slice(1))) {
+          const at = a.slice(1).search(/[xX]/)
+          const attached = a.slice(at + 2)
+          innerWords = [...(attached ? [attached] : []), ...args.slice(i + 1)]
+          break
+        }
+        if (a.startsWith("-") && a !== "-") {
+          if (valueOpts.has(a)) { i += 2; continue }
+          i++
+          continue
+        }
+        positionals.push(a)
+        i++
+      }
+      if (innerWords && innerWords.length) {
+        const innerRaw = innerWords[0]!
+        const inner = innerRaw.split("/").pop() ?? ""
+        const rest = innerWords.slice(1)
+        if (inner && !READERS.test(inner)) {
+          const paths = positionals.length > 1 ? positionals.slice(1) : ["."]
+          if (commandMutates(inner, rest) && paths.some(pathCanNameStore)) { addLiveFailClosed(); return }
+          recurseText(innerWords.map(shellQuoteWord).join(" "), env)
+        }
       }
       return
     }
@@ -3773,6 +4048,9 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
             const ex = expand(h)
             recurseWithSubs(ex.value ?? h, env)
           }
+        } else if (incomingFeed.length) {
+          // T388 re-review (d): a shell reading a pipeline is executing unseen script text; fail closed.
+          addLiveFailClosed()
         } else if (cmdStdin !== undefined && cmdStdin !== "/dev/null") {
           // bash < file / cat file | bash: read a static script file when known, otherwise fail closed.
           if (/^(?:-$|\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0)$/.test(cmdStdin)) addLiveFailClosed()
