@@ -145,6 +145,11 @@ try {
     "git clean -fdx -- ':(exclude,attr:foo)'", "git clean -fdx -- ':/!src'", "git stash push -u -- ':/^src'",
     "git clean -fdx -- '::'", "git clean -fdx -- '*.yaml'", "git clean -fdx -- '*goal.yaml'", "git clean -fdx -- '**/goal.yaml'",
     "rm -rf ${PWD}/{.opencode,dist}",
+    // T375 round 3: :!/ and :^/ are top+exclude; top-dot exclusions cover nothing; find .. -type f -delete from .opencode.
+    "cd .opencode && git clean -fdx -- ':!/goals'", "cd .opencode && git stash push -u -- ':!/goals'",
+    "cd .opencode && git clean -fdx -- ':^/goals'", "git clean -fdx -- ':/!.'", "git clean -fdx -- ':!/.',",
+    "git clean -fdx -- ':(top,exclude).'",
+    "git clean -fdx -- ':(top,exclude)./.opencode'", "cd .opencode && find .. -type f -delete", "find .. -type f -delete",
   ]
   // Lost refusals the working tree means: mkdir of a store, and a heredoc note that is never run.
   const notes = ["mkdir -p .opencode/goals", "mkdir -p .opencode/goals/", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF\ngit add notes.md"]

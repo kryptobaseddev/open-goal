@@ -556,6 +556,34 @@ test("T375 round 2: wildcard exclusions spare the store only when they also cove
   expect(ask("chmod -R u+w ..")).toEqual([])
 })
 
+test("T375 round 3: :!/ and :^/ are top+exclude, top-dot exclusions cover nothing, and find .. -type f -delete is refused from a subfolder", () => {
+  const base = scratchDir()
+  const project = join(base, "project")
+  mkdirSync(join(project, ".opencode", "goals", "demo"), { recursive: true })
+  mkdirSync(join(project, ".git"), { recursive: true })
+  mkdirSync(join(project, "src"))
+  const fromRoot = (command: string) => shellWriteTargets(command, R3_STORE, [], "", [], project)
+  const fromOpencode = (command: string) => shellWriteTargets(command, R3_STORE, [], ".opencode", [], project)
+  for (const spec of [":!/goals", ":^/goals", ":/!goals", ":(top,exclude)goals"]) {
+    for (const ask of [fromRoot, fromOpencode]) {
+      expect(ask(`git clean -fdx -- '${spec}'`), spec).toContain(".opencode/goals")
+      expect(ask(`git stash push -u -- '${spec}'`), spec).toContain(".opencode/goals")
+    }
+  }
+  for (const spec of [":/!.", ":!/.", ":(top,exclude).", ":(top,exclude)./.opencode"]) {
+    for (const ask of [fromRoot, fromOpencode]) {
+      expect(ask(`git clean -fdx -- '${spec}'`), spec).toContain(".opencode/goals")
+      expect(ask(`git stash push -u -- '${spec}'`), spec).toContain(".opencode/goals")
+    }
+  }
+  // -type does not narrow find .. away from the store; a named filter (find .. -name '*.pyc') keeps the filter allowance.
+  expect(fromOpencode("find .. -type f -delete")).toContain(".opencode/goals")
+  expect(fromOpencode("find .. -delete")).toContain(".opencode/goals")
+  expect(fromRoot("find .. -type f -delete")).toContain(".opencode/goals")
+  expect(fromRoot("find .. -name '*.pyc' -delete")).toEqual([])
+  expect(fromOpencode("find .. -name '*.pyc' -delete")).toEqual([])
+})
+
 test("T363: sudo options (sudo -u root, -n, --user=root) are skipped like a plain sudo prefix", () => {
   for (const command of [
     "sudo -u root rm -rf .opencode/goals",

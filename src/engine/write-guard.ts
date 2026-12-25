@@ -540,7 +540,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       const d = storeRel[i]!
       const at = relation(p, dir)
       if (at === "in") found.add(p === d || p.startsWith(`${d}/`) ? p : dir)
-      else if (at === "above" && reach && !archives.includes(dir) && (reach === 2 || p !== ".")) found.add(dir)
+      else if (at === "above" && reach && !archives.includes(dir) && (reach === 2 || p !== "." || ancestorRemoval)) found.add(dir)
     }
   }
   // A cd (or git -C) from `from`: an absolute or relative directory, following the same variables and substitutions.
@@ -625,6 +625,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       }
     }
     if (raw.startsWith(":/!") || raw.startsWith(":/^")) return { raw, pattern: raw.slice(3), exclude: true, top: true, magic: true, ...plain }
+    if (raw.startsWith(":!/") || raw.startsWith(":^/")) return { raw, pattern: raw.slice(3), exclude: true, top: true, magic: true, ...plain }
     if (raw.startsWith(":/")) return { raw, pattern: raw.slice(2), exclude: false, top: true, magic: true, ...plain }
     if (raw.startsWith(":!") || raw.startsWith(":^")) return { raw, pattern: raw.slice(2), exclude: true, top: false, magic: true, ...plain }
     return { raw, pattern: raw, exclude: false, top: false, magic: false, ...plain }
@@ -712,6 +713,9 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   // the store; a pattern matching only some files (or an attr magic without a path) does not spare the store.
   const pathspecSparesStore = (ps: GitPathspec, gitHere: Dir, dir: string): boolean => {
     if (!rootAbs || ps.attr) return false
+    // T375 round 3: with top magic, "." and "./..." exclude nothing in git (they do not cover the store).
+    const trimmed = ps.pattern.trim()
+    if (ps.top && (trimmed === "." || trimmed.startsWith("./"))) return false
     const base = pathspecBase(ps, gitHere)
     if (!base) return false
     const storeAbs = join(rootAbs, dir)
@@ -824,7 +828,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       const runs = args.some((a, i) => a === "-delete" || (/^-(?:exec|execdir|ok|okdir)$/.test(a) && !READERS.test((args[i + 1] ?? "").split("/").pop()!)))
       // T375 round 2: a filtered find above the project (find .. -name '*.pyc' -delete) keeps main's filter allowance;
       // an unfiltered find .. -delete removes the project and its store.
-      const filtered = args.some((a) => /^-(?:name|iname|path|ipath|regex|iregex|type|empty|newer|mtime|size|user|group|perm)$/.test(a))
+      const filtered = args.some((a) => /^-(?:name|iname|path|ipath|regex|iregex|empty|newer|mtime|size|user|group|perm)$/.test(a))
       if (runs) for (const start of findStarts(args)) write(start, 1, here, false, !filtered)
       return
     }
