@@ -190,7 +190,7 @@ These reach 100x against 0.13.1:
 - A fresh import plus `tick()`, and the probe path, when another session holds the goal or the run is held.
 
 These do not:
-- The warm no-goal case, at 98.6x here (1.22 ms against 0.13.1's 120.25 ms, which read no git either); it has been 70x to 136x across runs. On a settled store, where Stops come seconds apart as in real use, the warm no-goal tick takes about 0.25 to 0.32 ms (T389, `scripts/bench-no-goal-tick.ts`), about 400x; this bench rewrites every `run.json` right before its warm samples, so it measures fresh files.
+- The warm no-goal case, at 98.6x here (1.22 ms against 0.13.1's 120.25 ms, which read no git either); it has been 70x to 136x across runs. On a settled store, where Stops come seconds apart as in real use, the warm no-goal tick takes a median of about 0.26 to 0.28 ms (T389, `scripts/bench-no-goal-tick.ts`), about 400x; this bench rewrites every `run.json` right before its warm samples, so it measures fresh files.
 - Any spawned process. The bin takes 119.61 to 145.54 ms even on Stops that read no git, mostly Node's own startup, so it tops out at 22.5x here. Most of that is the `node` binary, not the bin (T385, below).
 - CLEO 2026.12.19's hook. It starts `cleo`, then a second Node process for `cleo-goal tick`, and runs ask-enforce after an empty tick. That puts it at 278.96 to 465.66 ms, at most 9.7x. The open-goal tick is the spawned-bin column inside that time.
 - A fresh probe hit, at 71.1x (40.98 ms). Importing the bundle and writing the turn cost most of that.

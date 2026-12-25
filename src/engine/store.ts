@@ -320,7 +320,7 @@ export class Store {
   /** Lineage a disk record carries: what the engine witnessed for its run, never the record's own lines (an unguarded worker may write them); unset: as written. */
   lineageOf?: (run: RunState) => Lineage | undefined
 
-  readRun(slug: string, options: { archived?: boolean } = {}): RunState | undefined {
+  readRun(slug: string, options: { archived?: boolean; fresh?: boolean } = {}): RunState | undefined {
     const raw = this.readRunRaw(slug, options)
     if (!raw || raw.duplicates.length) return undefined
     const run = parseRunText(raw.text)
@@ -380,7 +380,7 @@ export class Store {
     // One more read just before the rename closes all but the final instant: a
     // valid newer generation that landed between the check above and this write
     // still wins. `state` is left exactly as it was until the rename succeeds.
-    const again = this.readRun(slug)
+    const again = this.readRun(slug, { fresh: true })
     if (again && !options.replace && (again.runId !== state.runId || (again.revision ?? 0) > (state.revision ?? 0))) {
       try { unlinkSync(tmp) } catch { /* already gone */ }
       return this.refuseStale(state, mine, runGeneration(again), again.runId !== state.runId ? "superseded" : "stale")
