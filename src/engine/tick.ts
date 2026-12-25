@@ -627,7 +627,17 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   // renamed by a later tick. The identity comes from the same adapter that
   // produced the continuation, so the seam owns both.
   const recorded: LedgerInput[] = []
-  if (!live.harness) {
+  // T397: a goal started through a command before any hook ran records `unknown`; the first Stop whose hook
+  // declares a real harness (CLEO_HOOK_PROVIDER or AGY's ANTIGRAVITY_CONVERSATION_ID) names that producer. A run
+  // already carrying a real producer is never renamed by a later tick.
+  const unknownProducer = !live.harness || live.harness.name === "unknown"
+  if (unknownProducer && identity.name !== "unknown") {
+    const previous = live.harness?.name
+    live.harness = identity
+    if (live.bound && live.bound.harness === "unknown") live.bound = { ...live.bound, harness: identity.name }
+    recorded.push({ type: "harness", name: identity.name, version: identity.version, capabilities: identity.capabilities, source: "tick", ...(previous ? { previous } : {}) })
+    log.push(`recorded harness ${identity.name} from the Stop hook`)
+  } else if (!live.harness) {
     live.harness = identity
     recorded.push({ type: "harness", name: identity.name, version: identity.version, capabilities: identity.capabilities, source: "tick" })
     log.push(`recorded harness ${identity.name}${identity.name === "unknown" ? " (no CLEO_HOOK_PROVIDER declared)" : ""}`)

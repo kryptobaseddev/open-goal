@@ -182,6 +182,19 @@ describe("the harness capability matrix (C5)", () => {
     }
   })
 
+  test("T397: a run started without a hook producer is named by the first Stop hook that declares one", async () => {
+    const state: RunState = {
+      ...liveRun(),
+      harness: { name: "unknown", version: null, capabilities: null },
+      bound: { harness: "unknown", sessionID: "ses_x", at: 1 },
+    }
+    const h = storeOf(state)
+    await tick({ root: project(), store: h.store, harness: tickAdapter({ [CLEO_HOOK_PROVIDER]: "claude-code" }) })
+    expect(h.runs.get(SLUG)!.harness).toEqual({ name: "claude", version: null, capabilities: null })
+    expect(h.runs.get(SLUG)!.bound).toMatchObject({ harness: "claude", sessionID: "ses_x" })
+    expect(h.events.find((e) => e.type === "harness")).toMatchObject({ name: "claude", version: null, capabilities: null, source: "tick", previous: "unknown" })
+  })
+
   test("a verify that supplies no verifier port still fails a verifier criterion closed instead of pretending to verify (T147)", async () => {
     // T210: through the tick's own wiring, Claude Code and Codex now run the verifier (test/unit/tick-verifier.test.ts).
     // This is the other kind of caller: a verify that hands verifyClaim no verifier port at all. The pipeline must then fail
