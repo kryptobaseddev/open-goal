@@ -677,22 +677,48 @@ test("a miss measures with git alone and names HEAD from the probe's git directo
   }
 })
 
-test("T349: a worktree whose index mtime moved since its last read is read before older untouched worktrees", async () => {
+test("T349/T379 round 2: a moved worktree is read ahead of rotation while half the read budget stays reserved for oldest-first rotation", async () => {
   const root = await repo()
   const trees = Array.from({ length: 12 }, (_, i) => join(scratch, `moved-${n}-${i}`))
-  for (const [i, tree] of trees.entries()) git(root, "worktree", "add", "-q", "-b", `m${i}`, tree)
+  for (const [i, tree] of trees.entries()) {
+    git(root, "worktree", "add", "-q", "-b", `m${i}`, tree)
+    // An untracked file keeps each tree on the per-tree git path so the tiny deadline splits the first 8 reads from the rest.
+    writeFileSync(join(tree, "dirty.txt"), "x\n")
+  }
   const linked = trees.map((tree) => realpathSync(tree))
   const cache: TreeCache = {}
   await measuredFingerprint(root, env, { cache })
   // All caches are dated "now + 5s" so every untouched tree's signals look old; only the touched tree's index moves past it.
   const future = Date.now() + 5000
   for (const tree of linked) cache[tree]!.at = future
-  const touched = linked[3]!
+  // The touched tree is last in listing order, outside the first 8 of strict rotation; moved priority must bring it into the first 8.
+  const touched = linked[11]!
   const gitDir = git(touched, "rev-parse", "--absolute-git-dir")
   utimesSync(join(gitDir, "index"), new Date(future + 5000), new Date(future + 5000))
-  await measuredFingerprint(root, env, { cache, deadlineAt: 0 })
+  await measuredFingerprint(root, env, { cache, deadlineAt: Date.now() + 1 })
   expect(cache[touched]!.at).not.toBe(future)
   expect(cache[touched]!.at).toBeLessThanOrEqual(Date.now())
+})
+
+test("T349/T379 round 2: constantly moving signals do not starve the least-recently-read rotation", async () => {
+  const root = await repo()
+  const trees = Array.from({ length: 16 }, (_, i) => join(scratch, `starve-${n}-${i}`))
+  for (const [i, tree] of trees.entries()) git(root, "worktree", "add", "-q", "-b", `s${i}`, tree)
+  const linked = trees.map((tree) => realpathSync(tree))
+  const cache: TreeCache = {}
+  await measuredFingerprint(root, env, { cache })
+  const touched = linked[15]!
+  writeFileSync(join(touched, "a.txt"), "edited in place\n")
+  let seen = 0
+  for (let turn = 1; turn <= 4 && !seen; turn++) {
+    for (let i = 0; i < 8; i++) {
+      const gitDir = git(linked[i]!, "rev-parse", "--absolute-git-dir")
+      utimesSync(join(gitDir, "index"), new Date(), new Date(Date.now() + 3600e3))
+    }
+    await measuredFingerprint(root, env, { cache, deadlineAt: 0, onReading: (r) => { if (r.moved.includes(touched)) seen = turn } })
+  }
+  expect(seen).toBeGreaterThan(0)
+  expect(seen).toBeLessThanOrEqual(2)
 })
 
 test("a probe that misses before it is used delays the next rebuild 1, 2, 4, then 8 turns", async () => {
