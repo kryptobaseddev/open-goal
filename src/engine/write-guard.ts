@@ -2586,7 +2586,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   const write = (word: string, reach: 0 | 1 | 2 = 0, baseDir: Dir = here, skipArchives = false, ancestorRemoval = false) => {
     if (!word || word === "-" || /^&?[0-9]+$/.test(word) || /^\/dev\//.test(word)) return
     if (temporary(word)) return
-    if (/[$`*?[{\x01\x02\x05\x06]/.test(word) && wordOutsideProject(word, baseDir)) return
+    // Outside-project targets are safe, but keep literal store-named paths (.opencode/.cleo) fail-closed rather than letting an outside cwd hide a store-looking write.
+    if (/[$`*?[{\x01\x02\x05\x06]/.test(word) && !/(?:^|[^\w.-])\.(?:opencode|cleo)(?:\/|$)/.test(word) && wordOutsideProject(word, baseDir)) return
     // T388 re-review (b): an argument list produced by an unbounded command substitution/backtick feeding a write is unseen.
     if (/\$\(|`/.test(word)) {
       const subs = substitutionContentsOfWord(word)
