@@ -4,13 +4,20 @@ import { spawn, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { type BigIntStats, closeSync, constants, type Dirent, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
-import { CANONICAL_ARCHIVE_REL, CANONICAL_GOALS_REL, LEGACY_ARCHIVE_REL, LEGACY_GOALS_REL, goalStatePaths, resolveStoreRoots } from "../engine/store-root"
+import { CANONICAL_ARCHIVE_REL, CANONICAL_GOALS_REL, LEGACY_ARCHIVE_REL, LEGACY_GOALS_REL, STORE_CONFIG_REL, goalStatePaths, resolveStoreRoots } from "../engine/store-root"
 
 /** The legacy goal-state exclude, still used by `changedSince` so a protect/diff check keeps reporting edits made through the legacy path. */
 const LEGACY_GOAL_STATE = ":(exclude).opencode/goals"
 
 /** The resolved goal-state paths (active, archive, legacy) as project-relative POSIX paths; a config the resolver rejects falls back to the built-in roots. */
 export function storeExcludePaths(cwd: string): string[] {
+  // T381: with no .cleo/goal-store.json entry at all (lstat finds none, so existsSync would not either) resolveStoreRoots answers the
+  // built-in roots whatever else is on disk; answering them here spares its realpath, once per linked worktree per measurement.
+  try {
+    if (!lstatSync(join(cwd, STORE_CONFIG_REL), { throwIfNoEntry: false })) return [...new Set([CANONICAL_GOALS_REL, CANONICAL_ARCHIVE_REL, LEGACY_GOALS_REL, LEGACY_ARCHIVE_REL])]
+  } catch {
+    // resolveStoreRoots decides.
+  }
   try {
     return goalStatePaths(resolveStoreRoots(cwd))
   } catch {
@@ -164,6 +171,38 @@ function trackedPaths(out: string, listed: Map<string, string>): { paths: string
   return { paths, heads }
 }
 
+// T381: the process memo (see "T381: what one process keeps" below).
+/** A memo bounded by the total weight of its entries (an entry's weight: how many paths, names or index entries it holds), the
+ *  oldest dropped first, so a repository with very many files keeps only part of itself and is otherwise measured as before. */
+class Kept<K, V> {
+  private readonly map = new Map<K, { value: V; weight: number }>()
+  private total = 0
+  constructor(private readonly max: number) {}
+  get(key: K): V | undefined {
+    return this.map.get(key)?.value
+  }
+  has(key: K): boolean {
+    return this.map.has(key)
+  }
+  set(key: K, value: V, weight = 1): void {
+    const old = this.map.get(key)
+    if (old) {
+      this.map.delete(key)
+      this.total -= old.weight
+    }
+    if (weight > this.max) return
+    this.map.set(key, { value, weight })
+    this.total += weight
+    for (const [oldest, entry] of this.map) {
+      if (this.total <= this.max) break
+      this.map.delete(oldest)
+      this.total -= entry.weight
+    }
+  }
+}
+/** How much each memo keeps: about 10 MB at most for the index, HEAD-tree and directory memos each. */
+const MEMO_WEIGHT = 65_536
+
 // T379: a fast clean-tree check for linked worktrees. Reading every linked worktree with four git processes each is the whole cost of
 // a probe-miss tick with many worktrees; a clean worktree has no changed tracked path and no untracked file (hash sha256("")), so
 // proving that from the worktree list's HEAD, the worktree's index and its files avoids those processes. Any doubt (dirty, staged,
@@ -262,44 +301,98 @@ async function headTreeEntries(cwd: string, sha: string, env: GitEnv | undefined
   return out
 }
 
-/** T379: a linked worktree proven clean from its index and files; undefined when anything is dirty, untracked, unusual, or unreadable. */
-function fastCleanTree(top: string, head: Map<string, HeadEntry>, excludes: readonly string[]): TreeDetail | undefined {
+/** T381: what ls-tree listed for a commit (immutable: a commit names its tree by id), and per commit and set of store excludes, its
+ *  tracked entries in git's path order with their HEAD lines and directories; bounded in weight, as a commit's listing can be large. */
+const headTreeMemo = new Kept<string, Map<string, HeadEntry>>(MEMO_WEIGHT)
+type HeadShape = { paths: string[]; entries: HeadEntry[]; heads: string[]; dirs: Set<string>; tracked: Set<string> }
+const headShapeMemo = new Kept<string, HeadShape | undefined>(MEMO_WEIGHT)
+function headShape(sha: string, head: Map<string, HeadEntry>, excludes: readonly string[]): HeadShape | undefined {
+  const id = `${sha}\0${excludes.join("\0")}`
+  if (headShapeMemo.has(id) && headTreeMemo.get(sha) === head) return headShapeMemo.get(id)
+  const excluded = (path: string) => excludes.some((root) => path === root || path.startsWith(`${root}/`))
+  let shape: HeadShape | undefined
+  if (excluded(".gitmodules") || !head.has(".gitmodules")) {
+    const paths = [...head.keys()].filter((path) => !excluded(path)).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
+    const entries = paths.map((path) => head.get(path)!)
+    const heads = entries.map((h) => (/\.git(?:attributes|ignore)$/.test(h.path) ? "" : `${h.mode.toString(8)} ${h.sha}`))
+    const dirs = new Set<string>()
+    for (const path of paths) for (let dir = dirname(path); dir !== "." && dir !== ""; dir = dirname(dir)) dirs.add(dir)
+    shape = { paths, entries, heads, dirs, tracked: new Set(paths) }
+  }
+  headShapeMemo.set(id, shape, (shape?.paths.length ?? 0) + 1)
+  return shape
+}
+
+/** T381: per linked worktree, its index's entries in HEAD's path order, kept by the index's stat line (git rewrites an index by
+ *  renaming a new file over it, and any write moves its ctime), the commit and the excludes: whether the index matches HEAD entry for
+ *  entry is then known without reading the index again. The work tree's files are still lstat'd every call. */
+const indexMemo = new Kept<string, { id: string; entries: IndexEntry[] | undefined }>(MEMO_WEIGHT)
+function indexAgainstHead(indexPath: string, indexStat: Stat, sha: string, shape: HeadShape, excludes: readonly string[], pass: Pass): IndexEntry[] | undefined {
+  const id = `${indexStat.line}\0${sha}\0${excludes.join("\0")}`
+  const kept = indexMemo.get(indexPath)
+  if (kept?.id === id) return kept.entries
+  const buf = readFileSync(indexPath)
+  // The bytes are the ones the stat line names only when the index did not move while it was read.
+  if (statOf(indexPath)?.line !== indexStat.line) return undefined
+  const index = parseGitIndex(buf)
+  let entries: IndexEntry[] | undefined
+  if (index) {
+    const excluded = (path: string) => excludes.some((root) => path === root || path.startsWith(`${root}/`))
+    let size = 0
+    let ok = true
+    for (const path of index.keys()) {
+      if (excluded(path)) continue
+      if (path === ".gitmodules") ok = false
+      size++
+    }
+    if (ok && size === shape.paths.length) {
+      entries = []
+      for (const h of shape.entries) {
+        const ix = index.get(h.path)
+        if (!ix || ix.mode !== h.mode || ix.sha !== h.sha) {
+          entries = undefined
+          break
+        }
+        entries.push(ix)
+      }
+    }
+  }
+  if (settled(indexStat, pass)) indexMemo.set(indexPath, { id, entries }, (entries?.length ?? 0) + 1)
+  return entries
+}
+
+/** T379: a linked worktree proven clean from its index and files; undefined when anything is dirty, untracked, unusual, or unreadable.
+ *  T381: through the process memo (see the T381 rule above): the .git file's text, HEAD's tracked entries, the index's match with them
+ *  and each directory's names are reused while their stat lines read the same, so an untouched worktree costs an lstat of its .git,
+ *  its index, every tracked file and every directory. Every tracked file is still lstat'd and compared with its index entry's stat
+ *  data each call (a content edit moves no directory), and the racy-index rule, the mode, size, symlink target and identity checks of
+ *  T379 all still apply. A directory's names are read again whenever its stat moved: a file added, removed or renamed in it moves its
+ *  mtime and ctime; an unchanged stat whose names were read while it was racy was never kept. */
+function fastCleanTree(top: string, sha: string, head: Map<string, HeadEntry>, excludes: readonly string[], pass: Pass): TreeDetail | undefined {
   try {
     const dot = join(top, ".git")
-    const dotStat = lstatSync(dot)
-    if (!dotStat.isFile()) return undefined
-    const pointer = /^gitdir: (.+)$/m.exec(readFileSync(dot, "utf8"))
+    const dotStat = cachedStat(dot, pass.cache)
+    if (!dotStat?.raw?.isFile()) return undefined
+    const text = readKept(dot, pass)
+    const pointer = text && text !== "-" ? /^gitdir: (.+)$/m.exec(text) : undefined
     if (!pointer) return undefined
     const gitDir = resolve(top, pointer[1]!.trim())
     const indexPath = join(gitDir, "index")
-    const indexBuf = readFileSync(indexPath)
-    const indexMtime = statSync(indexPath, { bigint: true }).mtimeNs
-    const index = parseGitIndex(indexBuf)
-    if (!index) return undefined
-    const excluded = (path: string) => excludes.some((root) => path === root || path.startsWith(`${root}/`))
-    const headEntries = new Map<string, HeadEntry>()
-    for (const [path, entry] of head) {
-      if (excluded(path)) continue
-      if (path === ".gitmodules") return undefined
-      headEntries.set(path, entry)
-    }
-    const indexEntries = new Map<string, IndexEntry>()
-    for (const [path, entry] of index) {
-      if (excluded(path)) continue
-      if (path === ".gitmodules") return undefined
-      indexEntries.set(path, entry)
-    }
-    if (headEntries.size !== indexEntries.size) return undefined
-    const paths = [...headEntries.keys()].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
-    const tracked = new Set(paths)
-    const dirs = new Set<string>()
-    const heads: string[] = []
-    for (const path of paths) {
-      const h = headEntries.get(path)!
-      const ix = indexEntries.get(path)
-      if (!ix || ix.mode !== h.mode || ix.sha !== h.sha) return undefined
+    const indexStat = cachedStat(indexPath, pass.cache)
+    if (!indexStat?.raw?.isFile()) return undefined
+    const indexMtime = indexStat.raw.mtimeNs
+    const shape = headShape(sha, head, excludes)
+    if (!shape) return undefined
+    const entries = indexAgainstHead(indexPath, indexStat, sha, shape, excludes, pass)
+    if (!entries) return undefined
+    const { paths, heads, dirs, tracked } = shape
+    for (let i = 0; i < paths.length; i++) {
+      const path = paths[i]!
+      const h = shape.entries[i]!
+      const ix = entries[i]!
       const abs = join(top, path)
-      const s = lstatSync(abs, { bigint: true })
+      const s = cachedStat(abs, pass.cache)?.raw
+      if (!s) return undefined
       const link = s.isSymbolicLink()
       if (h.mode === 0o120000 ? !link : !s.isFile()) return undefined
       if (h.mode !== 0o120000 && (Number(s.mode & 0o111n) ? 0o100755 : 0o100644) !== h.mode) return undefined
@@ -319,11 +412,12 @@ function fastCleanTree(top: string, head: Map<string, HeadEntry>, excludes: read
       if (ctimeSec !== ix.ctimeSec || ctimeNsec !== ix.ctimeNsec) return undefined
       if (Number(s.dev & 0xffffffffn) !== ix.dev || Number(s.ino & 0xffffffffn) !== ix.ino) return undefined
       if (Number(s.uid & 0xffffffffn) !== ix.uid || Number(s.gid & 0xffffffffn) !== ix.gid) return undefined
-      heads.push(/\.git(?:attributes|ignore)$/.test(path) ? "" : `${h.mode.toString(8)} ${h.sha}`)
-      for (let dir = dirname(path); dir !== "." && dir !== ""; dir = dirname(dir)) dirs.add(dir)
     }
+    const excluded = (path: string) => excludes.some((root) => path === root || path.startsWith(`${root}/`))
     const walk = (rel: string): boolean => {
-      for (const entry of readdirSync(rel ? join(top, rel) : top, { withFileTypes: true })) {
+      const listed = namesOf(rel ? join(top, rel) : top, pass)
+      if (!listed?.entries) return false
+      for (const entry of listed.entries) {
         if (rel === "" && entry.name === ".git") continue
         const child = rel ? `${rel}/${entry.name}` : entry.name
         if (excluded(child)) continue
@@ -336,7 +430,7 @@ function fastCleanTree(top: string, head: Map<string, HeadEntry>, excludes: read
       return true
     }
     if (!walk("")) return undefined
-    return { hash: CLEAN_TREE_HASH, changed: new Map(), contents: "", untracked: [], tracked: paths, heads, ignoredDirs: [] }
+    return { hash: CLEAN_TREE_HASH, changed: new Map(), contents: "", untracked: [], tracked: [...paths], heads: [...heads], ignoredDirs: [] }
   } catch {
     return undefined
   }
@@ -481,6 +575,13 @@ const realOrSelf = (path: string) => {
   }
 }
 
+/** T381: the key a git output is kept under: what it is, the probe key (cwd and the environment git resolves the repository, config
+ *  and binary from) and cwd's real path; undefined (keep nothing) where there is no probe key (a GIT_DIR or the like). */
+function memoId(kind: string, cwd: string, env: GitEnv | undefined): string | undefined {
+  const key = probeKey(cwd, env)
+  return key === undefined ? undefined : `${kind}\0${key}\0${realOrSelf(cwd)}`
+}
+
 // T346: every linked worktree's state is read, as since T116, so uncommitted work in any of them (a CLEO lead's workers in their own
 // worktrees outside the project) is progress. Reading them is the whole cost of a tick in a repository with many: on a clone of cleocode
 // with 169 worktrees one pass is 15 to 27 s on this machine whatever the parallelism (the kernel's stat of 2.6 million entries; a stat
@@ -490,8 +591,17 @@ const realOrSelf = (path: string) => {
 // its last read. The caller is told (`onReading`) which were not read and which read moved since their last read: a move is progress
 // whatever else was unread; otherwise such a turn counts neither as progress nor as a stall. One never read leaves the fingerprint
 // undefined, so a first read never looks like progress.
-async function worktreeDetail(cwd: string, concurrency: number, top: string | Promise<string | undefined> | undefined, env: GitEnv | undefined, track: boolean, options: WorktreeOptions = {}): Promise<WorktreeDetail> {
-  const listing = gitAsync(cwd, ["worktree", "list", "--porcelain"], env)
+async function worktreeDetail(cwd: string, concurrency: number, top: string | Promise<string | undefined> | undefined, env: GitEnv | undefined, track: boolean, options: WorktreeOptions = {}, pass: Pass = newPass()): Promise<WorktreeDetail> {
+  // T381: the listing git gave, while every path it rests on reads the same (`listingInputs`); else git lists, and that is kept.
+  const listId = memoId("worktree-list", cwd, env)
+  const keptList = keptOutput(listId, pass)
+  const listing =
+    keptList !== undefined
+      ? Promise.resolve({ ok: true, out: keptList, code: 0 })
+      : gitAsync(cwd, ["worktree", "list", "--porcelain"], env).then((r) => {
+          if (r.ok) keepOutput(listId, listingInputs(cwd, env, pass), r.out, pass)
+          return r
+        })
   // A listing that overflows while `top` is awaited is still raised below, by the await of `listing`, never as an unhandled rejection.
   listing.catch(() => {})
   const known = await top
@@ -505,12 +615,22 @@ async function worktreeDetail(cwd: string, concurrency: number, top: string | Pr
   const { cache, deadlineAt } = options
   const pathOf = (block: string) => block.split("\n").map((line) => line.trim()).find((line) => line.startsWith("worktree "))?.slice("worktree ".length)
   const headOf = (block: string) => block.split("\n").map((line) => line.trim()).find((line) => line.startsWith("HEAD "))?.slice("HEAD ".length)
-  // T379: one ls-tree per unique HEAD commit (all linked worktrees on the same commit share one process), started lazily.
+  // T379: one ls-tree per unique HEAD commit (all linked worktrees on the same commit share one process), started lazily. T381: and
+  // one per process: a commit's tree is named by its id, so what ls-tree lists for it never changes (`headTreeMemo`).
   const headTrees = new Map<string, Promise<Map<string, HeadEntry> | undefined>>()
   const headTree = (sha: string) => {
     let pending = headTrees.get(sha)
     if (!pending) {
-      pending = headTreeEntries(cwd, sha, env).catch(() => undefined)
+      const kept = headTreeMemo.get(sha)
+      pending = kept
+        ? Promise.resolve(kept)
+        : headTreeEntries(cwd, sha, env).then(
+            (entries) => {
+              if (entries) headTreeMemo.set(sha, entries, entries.size + 1)
+              return entries
+            },
+            () => undefined,
+          )
       headTrees.set(sha, pending)
     }
     return pending
@@ -549,7 +669,8 @@ async function worktreeDetail(cwd: string, concurrency: number, top: string | Pr
   // least-recently-read rotation is always the baseline. A spent deadline (deadlineAt already passed) uses strict rotation,
   // so every tree is read within main's bound; before that, half the read slots are reserved for strict rotation and the other
   // half prioritize moved cheap signals (so moved trees cannot starve the rotation).
-  const protectedFirst = (path: string | undefined) => path === undefined || first.has(realOrSelf(path))
+  // T381: no realpath when nothing is read first.
+  const protectedFirst = (path: string | undefined) => path === undefined || (first.size > 0 && first.has(realOrSelf(path)))
   const atOf = (path: string | undefined) => (path === undefined ? 0 : cache?.[path]?.at ?? 0)
   const baselineRank = (path: string | undefined): [number, number] => [deadlineAt === undefined ? 0 : protectedFirst(path) ? 0 : 1, atOf(path)]
   const priorityRank = (path: string | undefined): [number, number] => {
@@ -557,12 +678,11 @@ async function worktreeDetail(cwd: string, concurrency: number, top: string | Pr
     const at = atOf(path)
     return [at > 0 && movedSince(path!, at) ? 1 : 2, at]
   }
-  const sortBy = (rankOf: (path: string | undefined) => [number, number]) =>
-    blocks.map((_, i) => i).sort((a, b) => {
-      const ra = rankOf(pathOf(blocks[a]!))
-      const rb = rankOf(pathOf(blocks[b]!))
-      return ra[0] - rb[0] || ra[1] - rb[1] || a - b
-    })
+  // T381: each block's rank is taken once, not once per comparison (a realpath or a movedSince read each time).
+  const sortBy = (rankOf: (path: string | undefined) => [number, number]) => {
+    const ranks = blocks.map((block) => rankOf(pathOf(block)))
+    return blocks.map((_, i) => i).sort((a, b) => ranks[a]![0] - ranks[b]![0] || ranks[a]![1] - ranks[b]![1] || a - b)
+  }
   const strictOrder = sortBy(baselineRank)
   let order = strictOrder
   if (deadlineAt !== undefined && Date.now() < deadlineAt) {
@@ -612,7 +732,7 @@ async function worktreeDetail(cwd: string, concurrency: number, top: string | Pr
     if (!protectedFirst(path)) started++
     const headSha = headOf(block)
     const head = headSha ? await headTree(headSha) : undefined
-    const detail = (head ? fastCleanTree(path, head, storeExcludePaths(path)) : undefined) ?? (await treeDetail(path, path, env, track))
+    const detail = (head ? fastCleanTree(path, headSha!, head, storeExcludePaths(path), pass) : undefined) ?? (await treeDetail(path, path, env, track))
     trees?.push({ path, detail })
     if (cache) {
       if (cache[path] && cache[path].hash !== detail.hash) moved.push(path)
@@ -732,7 +852,7 @@ function probeKey(cwd: string, env: GitEnv | undefined): string | undefined {
 }
 
 /** One path read for the probe: its line, its newest timestamp (ns) and whether that is a whole second; a directory's entries too. */
-type Stat = { line: string; newest: bigint; whole: boolean; entries?: Dirent[] }
+type Stat = { line: string; newest: bigint; whole: boolean; entries?: Dirent[]; raw?: BigIntStats }
 
 /** One path's probe line ("-" when absent; see `dirLine` for a directory, whose names are not read again when `known`, a line read
  *  earlier, has its stat line); undefined when it cannot be read, which is doubt. */
@@ -740,12 +860,12 @@ function statOf(path: string, known?: string): Stat | undefined {
   try {
     const first = lstatSync(path, { bigint: true })
     const line = statLine(first)
-    if (!first.isDirectory()) return { line, ...stamps(first) }
-    if (known?.startsWith(`${line}/`)) return { line: known, ...stamps(first) }
+    if (!first.isDirectory()) return { line, ...stamps(first), raw: first }
+    if (known?.startsWith(`${line}/`)) return { line: known, ...stamps(first), raw: first }
     // The names are read before the stat their line carries, so a name added in between moves that stat (racy, or read again next time).
     const entries = readdirSync(path, { withFileTypes: true })
     const s = lstatSync(path, { bigint: true })
-    return { line: dirLine(statLine(s), entries), ...stamps(s), entries }
+    return { line: dirLine(statLine(s), entries), ...stamps(s), entries, raw: s }
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     return code === "ENOENT" || code === "ENOTDIR" ? { line: "-", newest: 0n, whole: false } : undefined
@@ -782,8 +902,165 @@ function cachedStat(path: string, cache: ReadCache, known?: string): Stat | unde
   return s
 }
 
+// T381: what one process keeps between its calls (CLEO's Stop dispatcher imports the tick and calls it once per Stop), so a measurement
+// that must read every linked worktree again (the probe missed, or none was kept) costs a few stats per untouched worktree instead of
+// git processes, file reads and directory listings. One rule makes every entry sound: an entry is reused only while every path it rests
+// on has the stat line it had (inode, mode, size and mtime and ctime in nanoseconds: the probe's `statLine`, a directory's with the
+// hash of its names), and was kept only when each of those stats was older than the racy window of the call that read it
+// (`racyLimit`: PROBE_RACY_MS, or PROBE_RACY_COARSE_MS on a filesystem with whole-second times). Any later write to such a path sets
+// its ctime to a time past that window, so an unchanged line means unchanged bytes (or names), the rule the probe has stood on since
+// T339 and git's index on since its racy-git fix. A git output kept this way is also bounded as the probe is (PROBE_MAX_AGE_MS,
+// PROBE_MAX_HITS), since it may rest on a file git read that is not named here (a config include target, a system file). Each memo is
+// bounded in weight (`Kept`); a process that calls once keeps nothing it uses again.
+/** One call's reads (`cache`) and when it started (the racy window's origin). */
+type Pass = { cache: ReadCache; started: number }
+const newPass = (): Pass => ({ cache: new Map(), started: Date.now() })
+/** Whether a stat may be kept: older than the racy window of the call that read it. An absent path ("-") always may. */
+const settled = (s: Stat, pass: Pass) => s.newest < racyLimit(pass.started, s.whole)
+/** Whether a stat line is a regular file's (the mode is its second field). */
+const isRegularLine = (line: string) => (Number(line.split(":")[1]) & 0o170000) === 0o100000
+
+const textMemo = new Kept<string, { line: string; text: string }>(4096)
+/** `readOf` through the memo: a regular file's text is read again only when its stat line moved since a settled read. */
+function readKept(path: string, pass: Pass): string | undefined {
+  const s = cachedStat(path, pass.cache)
+  if (!s) return undefined
+  if (s.line === "-") return "-"
+  const kept = textMemo.get(path)
+  if (kept?.line === s.line) return kept.text
+  const text = readOf(path)
+  if (text === undefined || text === "-") return text
+  // The text is kept with the stat taken before it was read, and only when a stat after the read is the same: bytes and line agree.
+  if (isRegularLine(s.line) && settled(s, pass) && statOf(path)?.line === s.line) textMemo.set(path, { line: s.line, text })
+  return text
+}
+
+const dirMemo = new Kept<string, { line: string; entries: Dirent[] }>(MEMO_WEIGHT)
+/** A directory's stat with its entries, the names read again only when its stat line moved since a settled read of them: an entry
+ *  added, removed or renamed in a directory moves its mtime and ctime (what `statOf` already trusts when it is given a known line). A
+ *  file's content edit does not move them, which is why no caller takes an unchanged directory as proof about the files in it. */
+function namesOf(dir: string, pass: Pass): Stat | undefined {
+  const kept = dirMemo.get(dir)
+  let s = cachedStat(dir, pass.cache, kept?.line)
+  if (s && !s.entries && s.line.includes("/") && kept?.line === s.line) {
+    s = { ...s, entries: kept.entries }
+    pass.cache.set(dir, s)
+  } else if (s && !s.entries && s.line.includes("/")) {
+    s = statOf(dir)
+    if (s) pass.cache.set(dir, s)
+  }
+  if (s?.entries && kept?.line !== s.line && settled(s, pass)) dirMemo.set(dir, { line: s.line, entries: s.entries }, s.entries.length + 1)
+  return s
+}
+
+/** A git output kept by the stat lines of the paths it was read from; see the T381 rule above. */
+type KeptOutput = { paths: string[]; lines: string[]; out: string; at: number; hits: number }
+const outputMemo = new Kept<string, KeptOutput>(MEMO_WEIGHT)
+/** The output kept under `id` while every path it rests on reads the same; undefined (run git) otherwise. Each path after the first
+ *  few is named by the contents of the ones before it (`listingInputs`, `headInputs`), so when those read the same the same paths
+ *  are named: stat'ing the kept list is the whole check. */
+function keptOutput(id: string | undefined, pass: Pass): string | undefined {
+  const kept = id === undefined ? undefined : outputMemo.get(id)
+  if (!kept || !(Date.now() - kept.at < PROBE_MAX_AGE_MS) || !(kept.hits < PROBE_MAX_HITS)) return undefined
+  for (let i = 0; i < kept.paths.length; i++) if (cachedStat(kept.paths[i]!, pass.cache, kept.lines[i])?.line !== kept.lines[i]) return undefined
+  kept.hits++
+  return kept.out
+}
+/** Keeps a git output that succeeded when every path it rests on is settled; `started` precedes the git process, so a path git read
+ *  while it changed is racy and keeps nothing. */
+function keepOutput(id: string | undefined, paths: string[] | undefined, out: string, pass: Pass): void {
+  if (id === undefined || !paths) return
+  const lines: string[] = []
+  for (const path of paths) {
+    const s = cachedStat(path, pass.cache)
+    if (!s || !settled(s, pass)) return
+    lines.push(s.line)
+  }
+  outputMemo.set(id, { paths, lines, out, at: Date.now(), hits: 0 }, paths.length + 1)
+}
+
+/** A work tree's .git, git directory and common directory, read through the memo; undefined when cwd holds no .git (git would search
+ *  above it, which these paths do not cover) or anything is unusual. */
+function gitDirsOf(cwd: string, pass: Pass): { dot: string; gitDir: string; commonDir: string; paths: string[] } | undefined {
+  const dot = join(cwd, ".git")
+  const s = cachedStat(dot, pass.cache)
+  if (!s?.raw) return undefined
+  let gitDir = dot
+  if (s.raw.isFile()) {
+    const text = readKept(dot, pass)
+    const pointer = text && text !== "-" ? /^gitdir: (.+)$/m.exec(text) : undefined
+    if (!pointer) return undefined
+    gitDir = resolve(cwd, pointer[1]!.trim())
+  } else if (!s.raw.isDirectory()) return undefined
+  const commonText = readKept(join(gitDir, "commondir"), pass)
+  if (commonText === undefined) return undefined
+  const commonDir = commonText === "-" ? gitDir : resolve(gitDir, commonText.trim())
+  return { dot, gitDir, commonDir, paths: [dot, join(gitDir, "commondir")] }
+}
+
+/** The user config files git reads by default (absent ones too, so creating one moves the line). */
+function userConfigs(env: GitEnv | undefined): string[] {
+  const vars = env ?? process.env
+  const xdg = vars.XDG_CONFIG_HOME || (vars.HOME ? join(vars.HOME, ".config") : undefined)
+  return [...(vars.HOME ? [join(vars.HOME, ".gitconfig")] : []), ...(xdg ? [join(xdg, "git", "config")] : [])]
+}
+
+/** The paths a HEAD in `gitDir` resolves through: HEAD, and the loose branch ref it names (else packed-refs, always listed); undefined
+ *  for a HEAD that is neither a branch of refs/heads nor a commit, or a branch ref that is itself symbolic. */
+function headPaths(gitDir: string, commonDir: string, pass: Pass): string[] | undefined {
+  const head = readKept(join(gitDir, "HEAD"), pass)
+  if (head === undefined || head === "-") return undefined
+  const ref = /^ref: (refs\/heads\/\S+)\s*$/.exec(head)?.[1]
+  if (!ref) return /^[0-9a-f]{40,64}\s*$/.test(head) ? [join(gitDir, "HEAD")] : undefined
+  const target = readKept(join(commonDir, ref), pass)
+  if (target === undefined || target.startsWith("ref:")) return undefined
+  return [join(gitDir, "HEAD"), join(commonDir, ref)]
+}
+
+/** What decides `rev-parse --is-inside-work-tree --show-toplevel HEAD` in cwd: its .git (cwd must hold one), the git directories,
+ *  HEAD and its ref, packed-refs, the repository, worktree and user configs (core.worktree, core.bare), and no reftable. */
+function headInputs(cwd: string, env: GitEnv | undefined, pass: Pass): string[] | undefined {
+  const dirs = gitDirsOf(cwd, pass)
+  if (!dirs) return undefined
+  const head = headPaths(dirs.gitDir, dirs.commonDir, pass)
+  if (!head) return undefined
+  const { gitDir, commonDir } = dirs
+  return [...dirs.paths, ...head, join(commonDir, "packed-refs"), join(commonDir, "reftable"), join(commonDir, "config"), join(gitDir, "config.worktree"), ...userConfigs(env)]
+}
+
+/** What decides `worktree list --porcelain` in cwd: `headInputs` for the main worktree (its HEAD in the common directory), the
+ *  worktrees directory (its names: which worktrees exist), and for each its gitdir file, HEAD and ref, locked file (its reason), and
+ *  the .git its gitdir names (whether it is prunable); undefined for a relative gitdir (git resolves it through symlinks) or any doubt. */
+function listingInputs(cwd: string, env: GitEnv | undefined, pass: Pass): string[] | undefined {
+  const dirs = gitDirsOf(cwd, pass)
+  if (!dirs) return undefined
+  const { commonDir } = dirs
+  const main = headPaths(commonDir, commonDir, pass)
+  if (!main) return undefined
+  const paths = [...dirs.paths, ...main, join(commonDir, "packed-refs"), join(commonDir, "reftable"), join(commonDir, "config"), join(commonDir, "config.worktree"), ...userConfigs(env)]
+  const root = join(commonDir, "worktrees")
+  paths.push(root)
+  const listed = namesOf(root, pass)
+  if (!listed) return undefined
+  for (const entry of listed.entries ?? []) {
+    const dir = join(root, entry.name)
+    paths.push(join(dir, "gitdir"), join(dir, "locked"))
+    if (!entry.isDirectory()) continue
+    const gitdir = readKept(join(dir, "gitdir"), pass)
+    if (gitdir === undefined) return undefined
+    if (gitdir === "-") continue
+    const target = gitdir.trim()
+    if (!isAbsolute(target)) return undefined
+    const head = headPaths(dir, commonDir, pass)
+    if (!head) return undefined
+    paths.push(target, ...head)
+  }
+  return paths
+}
+
 /** The probe paths read now (or earlier in this call); undefined when any cannot be read. */
-function readProbe(stats: string[], reads: string[], cache: ReadCache): ProbeRead | undefined {
+function readProbe(stats: string[], reads: string[], pass: Pass): ProbeRead | undefined {
+  const { cache } = pass
   const read: ProbeRead = { lines: [], newest: [], texts: [], whole: false }
   for (const path of stats) {
     const s = cachedStat(path, cache)
@@ -793,7 +1070,8 @@ function readProbe(stats: string[], reads: string[], cache: ReadCache): ProbeRea
     read.whole ||= s.whole
   }
   for (const path of reads) {
-    const text = readOf(path)
+    // T381: through the process memo (see the T381 rule): the text the path's stat line names.
+    const text = readKept(path, pass)
     if (text === undefined) return undefined
     read.texts.push(text)
   }
@@ -847,29 +1125,37 @@ function ignoredHint(last: SavedProbe | undefined, top: string, detail: TreeDeta
 /** Adds one worktree's git files and tree to the probe; undefined when it cannot be probed. `cwd` is the directory git listed from. The
  *  walk's reads go into `cache`; answers the git and common directories and every attributes file in or above the tree. Without git's
  *  ignored directories it walks by `hint`, and answers "unknown" at a directory the hint does not know. */
-function probeTree(top: string, cwd: string, detail: TreeDetail, stats: Set<string>, reads: Set<string>, cache: ReadCache, hint?: IgnoredHint): { gitDir: string; commonDir: string } | Unsupported | "unknown" | undefined {
+function probeTree(top: string, cwd: string, detail: TreeDetail, stats: Set<string>, reads: Set<string>, pass: Pass, hint?: IgnoredHint): { gitDir: string; commonDir: string } | Unsupported | "unknown" | undefined {
+  const { cache } = pass
   if (detail.gitlink) return { unsupported: "a submodule" }
   if (!detail.tracked || !(detail.ignoredDirs ?? hint)) return undefined
   if (detail.tracked.length + detail.untracked.length > PROBE_MAX_PATHS) return TOO_MANY
   // Git prints real paths (the root, and status paths under it); the walk compares against them, so it starts from cwd's real path.
   const scope = realpathSync(cwd)
   const dotGit = join(top, ".git")
-  const kind = lstatSync(dotGit)
+  // T381: the .git, commondir, HEAD and ref texts through the process memo (see the T381 rule): read again when their stat moved.
+  const kind = cachedStat(dotGit, cache)?.raw
+  if (!kind) return undefined
   let gitDir = dotGit
   if (kind.isFile()) {
-    const pointer = /^gitdir: (.+)$/m.exec(readFileSync(dotGit, "utf8"))
+    const text = readKept(dotGit, pass)
+    if (text === undefined || text === "-") return undefined
+    const pointer = /^gitdir: (.+)$/m.exec(text)
     if (!pointer) return { unsupported: "a .git file without a gitdir" }
     gitDir = resolve(top, pointer[1]!.trim())
     stats.add(dotGit)
   } else if (!kind.isDirectory()) return { unsupported: "a .git that is neither a file nor a directory" }
-  const commonText = readOf(join(gitDir, "commondir"))
+  const commonText = readKept(join(gitDir, "commondir"), pass)
   if (commonText === undefined) return undefined
   const commonDir = commonText === "-" ? gitDir : resolve(gitDir, commonText.trim())
-  if (existsSync(join(commonDir, "reftable"))) return { unsupported: "a reftable repository" }
-  const head = readFileSync(join(gitDir, "HEAD"), "utf8")
+  const reftable = cachedStat(join(commonDir, "reftable"), cache)
+  if (!reftable) return undefined
+  if (reftable.line !== "-") return { unsupported: "a reftable repository" }
+  const head = readKept(join(gitDir, "HEAD"), pass)
+  if (head === undefined || head === "-") return undefined
   const ref = /^ref: (refs\/heads\/\S+)\s*$/.exec(head)?.[1]
   if (ref) {
-    const target = readOf(join(commonDir, ref))
+    const target = readKept(join(commonDir, ref), pass)
     if (target === undefined) return undefined
     if (target.startsWith("ref:")) return { unsupported: "a symbolic branch ref" }
     reads.add(join(commonDir, ref))
@@ -1029,7 +1315,7 @@ const CONVERTING_ATTRIBUTES = ["text", "eol", "crlf", "filter", "ident", "workin
 const gitFalse = (value: string | undefined) => value !== undefined && /^(false|no|off|0|)$/i.test(value.trim())
 
 /** T342: git's effective config in `dir` and the files it read; `Unsupported` for a setting under which git may convert blobs. */
-type ConfigFacts = { files: string[]; worktreeConfig: boolean }
+type ConfigFacts = { files: string[]; worktreeConfig: boolean; attrTree: boolean }
 async function configFacts(dir: string, env: GitEnv | undefined): Promise<ConfigFacts | Unsupported> {
   const config = await gitAsync(dir, ["config", "--list", "-z", "--show-origin", "--show-scope"], env)
   if (!config.ok) return { unsupported: "a config or attributes git could not list" }
@@ -1058,7 +1344,7 @@ async function configFacts(dir: string, env: GitEnv | undefined): Promise<Config
     const value = values.get(key)
     if (value) files.add(resolve(dir, value.replace(/^~(?=\/)/, (env ?? process.env).HOME ?? "~")))
   }
-  return { files: [...files], worktreeConfig: values.has("extensions.worktreeconfig") && !gitFalse(values.get("extensions.worktreeconfig")) }
+  return { files: [...files], worktreeConfig: values.has("extensions.worktreeconfig") && !gitFalse(values.get("extensions.worktreeconfig")), attrTree: values.has("attr.tree") }
 }
 
 /** T342: whether any tracked path has an attribute under which git's blob may differ from its raw bytes. */
@@ -1073,9 +1359,7 @@ async function attrsOk(dir: string, tracked: string[], env: GitEnv | undefined):
 
 /** T379: whether git converts anything in any worktree of the probe, asked once for configs and attributes shared by all the
  *  worktrees (a repository with no per-worktree attributes or config.worktree) instead of two git processes per worktree. */
-async function conversionAnswers(top: string, self: TreeDetail, trees: { path: string; detail: TreeDetail }[], env: GitEnv | undefined): Promise<{ files: string[] }[] | Unsupported> {
-  const root = await configFacts(top, env)
-  if (isUnsupported(root)) return root
+async function conversionAnswers(top: string, self: TreeDetail, trees: { path: string; detail: TreeDetail }[], env: GitEnv | undefined, pass: Pass): Promise<{ files: string[] }[] | Unsupported> {
   // Any .gitattributes file in a worktree, even an ignored one, can change its conversion rules.
   const treeHasAttrs = (path: string, detail: TreeDetail) => {
     const dirs = new Set<string>([path])
@@ -1083,13 +1367,30 @@ async function conversionAnswers(top: string, self: TreeDetail, trees: { path: s
     return [...dirs].some((dir) => existsSync(join(dir, ".gitattributes")))
   }
   const perTreeAttrs = treeHasAttrs(top, self) || trees.some(({ path, detail }) => treeHasAttrs(path, detail))
-  if (!perTreeAttrs) {
-    // No worktree has its own .gitattributes: the shared/global attributes rules decide every path, so one check-attr over all paths.
-    const union = new Set<string>()
+  // No worktree has its own .gitattributes: the shared/global attributes rules decide every path, so one check-attr over all paths.
+  const union = perTreeAttrs ? undefined : new Set<string>()
+  // T381: that answer is kept for these paths (see the T381 rule) while the config files git read and every attributes file it may
+  // read read the same: the repository's info/attributes, the user's default attributes file and the configs git named (which hold
+  // core.attributesFile and the system attributes beside the system config); never with attr.tree, which reads attributes from a tree.
+  let id: string | undefined
+  if (union) {
     for (const path of self.tracked ?? []) union.add(path)
     for (const { detail } of trees) for (const path of detail.tracked ?? []) union.add(path)
+    const base = memoId("conversion", top, env)
+    id = base && `${base}\0${createHash("sha256").update([...union].sort().join("\0")).digest("hex")}`
+    const kept = keptOutput(id, pass)
+    if (kept !== undefined) return [{ files: JSON.parse(kept) as string[] }]
+  }
+  const root = await configFacts(top, env)
+  if (isUnsupported(root)) return root
+  if (union) {
     const bad = await attrsOk(top, [...union], env)
     if (bad) return bad
+    const dirs = root.attrTree ? undefined : gitDirsOf(top, pass)
+    const vars = env ?? process.env
+    const xdg = vars.XDG_CONFIG_HOME || (vars.HOME ? join(vars.HOME, ".config") : undefined)
+    const inputs = dirs && [...dirs.paths, ...root.files, ...userConfigs(env), ...(xdg ? [join(xdg, "git", "attributes")] : []), join(dirs.commonDir, "info", "attributes"), join(dirs.commonDir, "config"), join(dirs.gitDir, "config.worktree")]
+    keepOutput(id, inputs, JSON.stringify(root.files), pass)
     return [{ files: root.files }]
   }
   // Per-worktree attributes can differ: check every worktree against its own attributes files (never shared).
@@ -1102,39 +1403,62 @@ async function conversionAnswers(top: string, self: TreeDetail, trees: { path: s
   return [{ files: root.files }]
 }
 
+/** T381: the linked worktrees' probe paths and reads, walked into sets of their own; `stop` holds what takeProbe answers when one cannot
+ *  be probed (undefined: not now). Every read goes through the call's cache, so walking them before cwd's own tree changes nothing. */
+type LinkedProbe = { stats: Set<string>; reads: Set<string>; stop?: { value: Unsupported | undefined } }
+function linkedProbe(trees: { path: string; detail: TreeDetail }[], pass: Pass): LinkedProbe {
+  const out: LinkedProbe = { stats: new Set(), reads: new Set() }
+  try {
+    for (const { path, detail } of trees) {
+      const other = probeTree(path, path, detail, out.stats, out.reads, pass)
+      if (!other || other === "unknown" || isUnsupported(other)) {
+        out.stop = { value: other === "unknown" ? undefined : other }
+        break
+      }
+    }
+  } catch {
+    out.stop = { value: undefined }
+  }
+  return out
+}
+
 /** A measured fingerprint's probe, kept when every path in it is older than the git calls (minus the racy window), or is a derivable
  *  tracked file of cwd's tree (kept unread); `Unsupported` for a repository it cannot stand in for (a setting or attribute under which
  *  git's blob may differ from the raw bytes, a submodule, a reftable or symbolic ref, a bare worktree, too many paths); undefined when it
  *  cannot be taken now. */
-async function takeProbe(key: string, fp: string, started: number, cwd: string, top: string, head: string, self: TreeDetail, worktrees: WorktreeDetail, env: GitEnv | undefined, cache: ReadCache, last: SavedProbe | undefined): Promise<SavedProbe | Unsupported | undefined> {
+async function takeProbe(key: string, fp: string, started: number, cwd: string, top: string, head: string, self: TreeDetail, worktrees: WorktreeDetail, env: GitEnv | undefined, pass: Pass, last: SavedProbe | undefined, early?: LinkedProbe): Promise<SavedProbe | Unsupported | undefined> {
+  const { cache } = pass
   try {
     if (!worktrees.trees) return { unsupported: "a worktree list without a path" }
     if (self.gitlink || worktrees.trees.some((tree) => tree.detail.gitlink)) return { unsupported: "a submodule" }
     if (!self.tracked || !self.heads || worktrees.trees.some((tree) => !tree.detail.tracked)) return { unsupported: "a tracked listing git could not give" }
     // T342/T379 round 2: git answers whether it converts, before any probe walk (so an unreadable directory does not skip it); shared
     // only when config and attributes are identical across the worktrees and no conversion applies.
-    const answers = await conversionAnswers(top, self, worktrees.trees, env)
+    const answers = await conversionAnswers(top, self, worktrees.trees, env, pass)
     if (isUnsupported(answers)) return answers
     const stats = new Set<string>()
     const reads = new Set<string>()
     for (const rel of self.tracked) stats.add(join(top, rel))
     const own = stats.size
     const hint = self.ignoredDirs ? undefined : ignoredHint(last, top, self, cache)
-    let mine = probeTree(top, cwd, self, stats, reads, cache, hint)
+    let mine = probeTree(top, cwd, self, stats, reads, pass, hint)
     if (mine === "unknown" || (!mine && !self.ignoredDirs)) {
       // The hint did not cover the tree: git lists its ignored directories, and the walk starts again.
       self.ignoredDirs = await ignoredListing(cwd, env)
       stats.clear()
       reads.clear()
       for (const rel of self.tracked) stats.add(join(top, rel))
-      mine = probeTree(top, cwd, self, stats, reads, cache)
+      mine = probeTree(top, cwd, self, stats, reads, pass)
     }
     if (!mine || mine === "unknown" || isUnsupported(mine)) return mine === "unknown" ? undefined : mine
     const ignored = self.ignoredDirs ?? [...hint!.ignored].map((path) => path.slice(top.length + 1))
-    for (const { path, detail } of worktrees.trees) {
-      const other = probeTree(path, path, detail, stats, reads, cache)
-      if (!other || other === "unknown" || isUnsupported(other)) return other === "unknown" ? undefined : other
-    }
+    // The linked worktrees' paths come after cwd's own, in the order a walk of them added them (`linkedProbe`, often walked already
+    // while git measured cwd's tree); a path both name keeps its first place.
+    const linked = early ?? linkedProbe(worktrees.trees, pass)
+    if (linked.stop) return linked.stop.value
+    for (const path of linked.stats) stats.add(path)
+    for (const path of linked.reads) reads.add(path)
+    if (stats.size > PROBE_MAX_PATHS) return TOO_MANY
     const vars = env ?? process.env
     const config = vars.XDG_CONFIG_HOME || (vars.HOME ? join(vars.HOME, ".config") : undefined)
     // Every config file git read, and the user and system ignore and attributes files, so an edit to any of them misses the probe.
@@ -1144,7 +1468,7 @@ async function takeProbe(key: string, fp: string, started: number, cwd: string, 
     if (config) for (const name of ["config", "ignore", "attributes"]) stats.add(join(config, "git", name))
     const heads = self.heads
     const paths = [...stats]
-    const read = readProbe(paths, [...reads], cache)
+    const read = readProbe(paths, [...reads], pass)
     if (!read) return undefined
     const limit = racyLimit(started, read.whole)
     for (let i = 0; i < paths.length; i++) {
@@ -1285,6 +1609,7 @@ export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { 
   const key = slot ? probeKey(cwd, env) : undefined
   const started = Date.now()
   const cache: ReadCache = new Map()
+  const pass: Pass = { cache, started }
   // T342: a repository the probe cannot stand in for is measured with git alone: no probe, no listings, no walk.
   let track = key !== undefined && !slot?.unsupported
   if (slot?.probe && track) {
@@ -1308,7 +1633,17 @@ export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { 
   // outside a work tree their answers are dropped, as before, and a rejection is never raised.
   // T342: a probe (or the one that missed) whose work tree has not moved answers what HEAD is without the rev-parse (see `knownHead`).
   const head = key !== undefined && hints?.key === key ? knownHead(hints, cache) : undefined
-  const probe = head !== undefined ? Promise.resolve({ head, top: hints!.top as string | undefined }) : gitAsync(cwd, ["rev-parse", "--is-inside-work-tree", "--show-toplevel", "HEAD"], env).then(({ out }) => {
+  // T381: else what rev-parse printed, while what decides it reads the same (`headInputs`, see the T381 rule).
+  const revParse = () => {
+    const revId = memoId("rev-parse", cwd, env)
+    const kept = keptOutput(revId, pass)
+    if (kept !== undefined) return Promise.resolve({ ok: true, out: kept, code: 0 })
+    return gitAsync(cwd, ["rev-parse", "--is-inside-work-tree", "--show-toplevel", "HEAD"], env).then((r) => {
+      if (r.ok) keepOutput(revId, headInputs(cwd, env, pass), r.out, pass)
+      return r
+    })
+  }
+  const probe = head !== undefined ? Promise.resolve({ head, top: hints!.top as string | undefined }) : revParse().then(({ out }) => {
     const lines = out.split("\n")
     if (lines[0]?.trim() !== "true") return undefined
     lines.pop()
@@ -1323,7 +1658,7 @@ export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { 
   const tree = treeDetail(cwd, probe.then((p) => p?.top ?? cwd, () => cwd), env, track, Array.isArray(last?.ignored), last && listingKnown(last, cache) ? () => listingOf(last) : undefined)
   tree.catch(() => {})
   // Outside a work tree the listing is given cwd as its root, so it asks git nothing more; both are settled before the call returns.
-  const worktrees = worktreeDetail(cwd, 8, probe.then((p) => (p ? p.top : cwd)), env, track, options)
+  const worktrees = worktreeDetail(cwd, 8, probe.then((p) => (p ? p.top : cwd)), env, track, options, pass)
   worktrees.catch(() => {})
   // T342: while git runs, the last probe is parsed whole and its paths are read for the next one; most of them are in it again.
   let usable = last !== undefined
@@ -1343,6 +1678,9 @@ export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { 
     await Promise.allSettled([tree, worktrees])
     return undefined
   }
+  // T381: a probe will be taken from a full reading: the linked worktrees are walked for it as soon as they are read, while git may
+  // still be measuring cwd's own tree.
+  const early = slot && track && key !== undefined ? worktrees.then((w) => (w.trees && !w.cached.length && !w.unread.length ? linkedProbe(w.trees, pass) : undefined), () => undefined) : undefined
   const [headOut, treeOut, worktreesOut] = await Promise.all([repo.head ?? gitAsync(cwd, ["rev-parse", "HEAD"], env).then((r) => r.out), tree, worktrees])
   // T346: a worktree with no answer leaves the fingerprint unknown; one answered from the cache keeps no probe (the next call reads it).
   const partial = worktreesOut.cached.length + worktreesOut.unread.length > 0
@@ -1365,7 +1703,7 @@ export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { 
   if (worktreesOut.unread.length) return undefined
   const fp = fingerprintOf(headOut, treeOut.hash, worktreesOut.text)
   if (slot && track && key !== undefined && repo.top !== undefined && !partial) {
-    const saved = await takeProbe(key, fp, started, cwd, repo.top, headOut, treeOut, worktreesOut, env, cache, usable ? last : undefined)
+    const saved = await takeProbe(key, fp, started, cwd, repo.top, headOut, treeOut, worktreesOut, env, pass, usable ? last : undefined, await early)
     if (isUnsupported(saved)) {
       slot.unsupported = saved.unsupported
       delete slot.probe
