@@ -103,7 +103,10 @@ function parseRunText(text: string): RunState | undefined {
 const contractParses = new Map<string, { text: string; adr: string | undefined; result: ParseResult; warnings: string[] }>()
 
 /** The duplicated keys last found in each run.json text in this process, reused only for the very same text. */
-const runScans = new Map<string, { text: string; duplicates: string[] }>()
+/** T389: per path, the last run.json bytes and their duplicate keys, with the stat line they were read under (set only once the
+ *  file's ctime is older than RUN_SETTLED_NS, so a same-size rewrite inside one timestamp tick can never match). */
+const runScans = new Map<string, { text: string; duplicates: string[]; line?: string }>()
+const RUN_SETTLED_NS = 2_000_000_000n
 
 /** A file's text, or undefined when it cannot be read. */
 function readText(path: string): string | undefined {
@@ -286,12 +289,29 @@ export class Store {
   /** The raw bytes plus any duplicated object keys, since JSON.parse silently keeps the last duplicate of a hand merge. */
   readRunRaw(slug: string, options: { archived?: boolean } = {}): { text: string; duplicates: string[] } | undefined {
     const path = join(options.archived ? this.archivedPath(slug) : this.locate(slug), "run.json")
-    if (!existsSync(path)) return undefined
-    const text = readFileSync(path, "utf8")
+    // T389: a settled run.json whose stat line (device, inode, size, mtime and ctime in ns) reads as it did when its bytes were
+    // last read is not read again; any write moves ctime, so the next read sees it.
+    let line: string | undefined
+    let settledAt = false
+    try {
+      const st = statSync(path, { bigint: true })
+      if (st.isFile()) {
+        line = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`
+        settledAt = BigInt(Date.now()) * 1_000_000n - st.ctimeNs > RUN_SETTLED_NS
+      }
+    } catch {
+      return undefined
+    }
     const scanned = runScans.get(path)
-    if (scanned?.text === text) return { text, duplicates: [...scanned.duplicates] }
+    if (line !== undefined && scanned?.line === line) return { text: scanned.text, duplicates: [...scanned.duplicates] }
+    const text = readFileSync(path, "utf8")
+    const kept = settledAt ? line : undefined
+    if (scanned?.text === text) {
+      scanned.line = kept
+      return { text, duplicates: [...scanned.duplicates] }
+    }
     const duplicates = duplicateJsonKeys(text)
-    runScans.set(path, { text, duplicates: [...duplicates] })
+    runScans.set(path, { text, duplicates: [...duplicates], line: kept })
     return { text, duplicates }
   }
 
