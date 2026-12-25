@@ -633,6 +633,10 @@ if (sub === "archive") {
   const picked = harnessSessionFromEnv(tickAdapter(process.env).identity().name)
   if (picked.ambiguous) refuseArchive(`ambiguous harness session: ${picked.ambiguous} are all set and CLEO_HOOK_PROVIDER names no harness; set CLEO_HOOK_PROVIDER to the harness running this archive`)
   const callers = [picked.session, process.env.OPENCODE_SESSION_ID?.trim()].filter((s): s is string => Boolean(s))
+  // The own-session guard reads every session variable a harness may export, not only the declared harness's.
+  const anySession = ["OPENCODE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID"]
+    .map((key) => process.env[key]?.trim())
+    .filter((s): s is string => Boolean(s))
   const actor = { by: callers.length ? "owner-cli" : "unknown", ...(callers.length ? { actorSessionID: callers[0] } : {}), source: "ocg-archive" }
   const archivedRun = store.readRun(slug, { archived: true })
   const registryUpdate = (run: RunState) => {
@@ -670,7 +674,7 @@ if (sub === "archive") {
         writeAtomic(join(store.archivedPath(slug), "run.json"), `${JSON.stringify(archivedRun, null, 2)}\n`)
         store.ledger(slug, { type: "aborted", reason: "owner", runId: archivedRun.runId, from, ...actor }, { archived: true })
       }
-      if (archivedRun.status === "aborted" && !archivedLedgerHas("aborted", archivedRun.runId)) store.ledger(slug, { type: "aborted", reason: "owner", runId: archivedRun.runId, recovered: true, ...actor }, { archived: true })
+      if (archivedRun.status === "aborted" && !archivedLedgerHas("aborted", archivedRun.runId)) store.ledger(slug, { type: "aborted", reason: archivedRun.reason ?? "owner", runId: archivedRun.runId, recovered: true, by: "unknown", source: "ocg-archive" }, { archived: true })
       if (!archivedLedgerHas("archived", archivedRun.runId)) store.ledger(slug, { type: "archived", from: archivedRun.status, runId: archivedRun.runId, recovered: true, ...actor }, { archived: true })
       registryUpdate(archivedRun)
       writeStdout(`${JSON.stringify({ ok: true, slug, already: true, from: archivedRun.status, runId: archivedRun.runId })}\n`)
@@ -682,7 +686,7 @@ if (sub === "archive") {
   if (["running", "waiting", "verifying"].includes(run.status))
     refuseArchive(`goal "${slug}" is ${run.status}; pause it first (/goal pause in its session, or let the run stop) so nothing is writing it`)
   const own = [run.sessionID, run.bound?.sessionID].filter(Boolean)
-  if (callers.some((caller) => own.includes(caller))) refuseArchive(`this shell is goal "${slug}"'s own session; a goal's worker cannot archive its goal, its owner or lead does`)
+  if (anySession.some((caller) => own.includes(caller))) refuseArchive(`this shell is goal "${slug}"'s own session; a goal's worker cannot archive its goal, its owner or lead does`)
   const children = store.slugs().flatMap((other) => {
     if (other === slug) return []
     try {
@@ -711,12 +715,15 @@ if (sub === "archive") {
   if (archivedRun || existsSync(store.archivedPath(slug))) refuseArchive(`an archived goal "${slug}" (another run) already exists in goals-archive; nothing was changed`)
   const from = run.status
   if (!isTerminal(run.status)) {
-    setStatus(run, "aborted", "aborted by the owner before archiving")
+    setStatus(run, "aborted", `aborted by the owner before archiving (was ${from})`)
     const written = store.writeRun(run)
     if (!written.written) refuseArchive(`the run record changed while aborting (${written.reason}); nothing was archived; read status and try again`)
     store.ledger(slug, { type: "aborted", reason: "owner", runId: run.runId, ...actor, from, turn: run.turn })
   }
   store.archive(slug)
+  // A kill between an earlier call's abort write and its receipt left this run aborted with no receipt: complete it
+  // (the pre-abort status is in the run's reason).
+  if (run.status === "aborted" && !archivedLedgerHas("aborted", run.runId)) store.ledger(slug, { type: "aborted", reason: run.reason ?? "owner", runId: run.runId, recovered: true, by: "unknown", source: "ocg-archive" }, { archived: true })
   store.ledger(slug, { type: "archived", from: run.status, runId: run.runId, ...actor }, { archived: true })
   registryUpdate(run)
   console.error(`ocg archive: archived ${slug} (${from === run.status ? `was ${from}` : `was ${from}, aborted`}); history is intact in the archive`)

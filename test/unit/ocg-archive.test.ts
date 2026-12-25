@@ -179,6 +179,26 @@ test("T396: a goal an earlier version archived without aborting is aborted in th
   expect(readFileSync(join(store.archivedPath("demo"), "ledger.jsonl"), "utf8")).toContain('"type":"aborted"')
 })
 
+test("T396: a kill between the abort write and its receipt is completed by the repeat, with the pre-abort status", () => {
+  const { root, store, registry } = project()
+  const run = seed(store, "demo", "needs_review")
+  // The first call wrote the aborted run and died before its receipt.
+  store.writeRun({ ...run, status: "aborted", reason: "aborted by the owner before archiving (was needs_review)" })
+  expect(archive(root, registry, ["demo"]).code).toBe(0)
+  const ledger = readFileSync(join(store.archivedPath("demo"), "ledger.jsonl"), "utf8")
+  expect(ledger).toContain('"type":"aborted"')
+  expect(ledger).toContain("was needs_review")
+  expect(ledger).toContain('"recovered":true')
+})
+
+test("T396: the own-session guard reads every harness session variable, whatever harness is declared", () => {
+  const { root, store, registry } = project()
+  seed(store, "demo", "needs_review")
+  const r = archive(root, registry, ["demo", "--abort"], { CLEO_HOOK_PROVIDER: "claude-code", CODEX_THREAD_ID: "s-demo" })
+  expect(r.code).toBe(1)
+  expect(store.readRun("demo")!.status).toBe("needs_review")
+})
+
 test("T396: an unknown goal is refused", () => {
   const { root, registry } = project()
   expect(archive(root, registry, ["nope"]).code).toBe(1)
