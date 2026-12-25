@@ -2,12 +2,16 @@
 // spawned bin. One git repository with WORKTREES linked worktrees holds a GOALS-goal store; each case puts the store in
 // one state, and before every timed run every goal folder is put back to that state: its goal.yaml, run.json and ledger.jsonl
 // and nothing else. No stat probe or tree cache is kept from an earlier Stop (T339, T342, T346), so a Stop that records a turn
-// reads git across every worktree, as one does whenever the probe misses; a probe hit is not measured here. Median of RUNS
-// runs per path, after one untimed warm-up. Cases, all for a Stop from session ses_bench:
+// reads git across every worktree, as one does whenever the probe misses. The probe-hit case (active-probed) is the one
+// exception: each path primes the probe with one Stop of its own, in the same process kind and environment it is timed in (the
+// probe key hashes cwd, PATH, HOME and the git variables), and the bench fails unless every sample of that case answered from
+// it. Every sample's answer and the target run's status and turn afterwards are checked against the case, for every path of
+// this build and for CLEO; 0.13.1's answers are only recorded. Median of RUNS runs per path, after one untimed warm-up.
+// Cases, all for a Stop from session ses_bench:
 //   no-goal        every goal is finished
 //   other-session  the live goals are bound to other sessions (whose own Stops have arrived)
 //   active-turn    the newest live goal is bound to this session; nothing changed: a turn is recorded (git reads every tree)
-//   active-probed  the same Stop, with the stat probe the previous Stop kept (T339, T342) restored: answered without git
+//   active-probed  the same Stop, with the stat probe a priming Stop kept (T339, T342) restored: answered without git
 //   budget-held    that goal is budget_limited with its budget-stop lines written: the tick holds read-only
 //   would-pause    that goal has two no-progress turns; this Stop pauses it as stalled
 // Paths:
@@ -20,7 +24,8 @@
 //   cleo           the installed CLEO CLI's Stop hook end to end: `cleo hook stop --provider claude-code` (--cleo <bin>,
 //                  default the cleo on PATH), with this build's dist/cli.js first on PATH as cleo-goal, run with a temp
 //                  HOME and CLEO_HOME so it reads and writes nothing of the machine's own CLEO state
-//   0.13.1 bin     the same Stop through @cleocode/goal@0.13.1's bin, installed with npm into a temp dir (or --baseline-dir)
+//   0.13.1 bin     the same Stop through @cleocode/goal@0.13.1's bin, installed with npm into a temp dir (or --baseline-dir),
+//                  with npm's user config set to /dev/null and an empty cache in that dir, so no ~/.npmrc (or token) is read
 // Speedup is the 0.13.1 bin median over the path's median.
 // --store opencode (default) pins the store to .opencode/goals with .cleo/goal-store.json: CLEO 2026.12.19's Stop dispatcher
 // ticks only a directory with .opencode/goals (hasGoalWorkspace). --store cleo keeps the canonical .cleo/goals.
@@ -80,7 +85,9 @@ function baselineBin(dir: string): { bin?: string; reason?: string } {
   if (given && existsSync(at(given))) return { bin: at(given) }
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, "package.json"), "{}\n")
-  const r = spawnSync("npm", ["install", "--no-audit", "--no-fund", "--ignore-scripts", "--no-save", `@cleocode/goal@${BASELINE}`], { cwd: dir, encoding: "utf8" })
+  // A public package: no user config (so no ~/.npmrc token) and a cache of its own.
+  const npmEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^npm_config_/i.test(k))), npm_config_userconfig: "/dev/null", npm_config_cache: join(dir, "npm-cache") }
+  const r = spawnSync("npm", ["install", "--no-audit", "--no-fund", "--ignore-scripts", "--no-save", `@cleocode/goal@${BASELINE}`], { cwd: dir, env: npmEnv, encoding: "utf8" })
   if (r.status !== 0 || !existsSync(at(dir))) return { reason: `npm install @cleocode/goal@${BASELINE} failed (${r.status ?? r.error?.message}): ${(r.stderr ?? "").trim().split("\n").at(-1)}` }
   return { bin: at(dir) }
 }
@@ -207,7 +214,39 @@ try {
       return { ms: performance.now() - t, out }
     },
   }
-  const available = (path: Path) => (path === "probe" ? probeExport : path === "baseline" ? base.bin !== undefined : path === "cleo" ? cleoBin !== undefined : true)
+  // CLEO 2026.12.19 runs no tick on a canonical .cleo/goals store, so with --store cleo there is nothing of the tick to time through it.
+  const cleoOn = cleoBin !== undefined && STORE === "opencode"
+  const available = (path: Path) => (path === "probe" ? probeExport : path === "baseline" ? base.bin !== undefined : path === "cleo" ? cleoOn : true)
+  /** What this Stop must answer and leave on the target run, for every path of this build. */
+  const EXPECT: Record<Case, { out: string; status: string; turn: number }> = {
+    "no-goal": { out: "empty", status: "complete", turn: 2 },
+    "other-session": { out: "empty", status: "running", turn: 2 },
+    "active-turn": { out: "block", status: "running", turn: 3 },
+    "active-probed": { out: "block", status: "running", turn: 3 },
+    "budget-held": { out: "hold", status: "budget_limited", turn: 2 },
+    "would-pause": { out: "hold", status: "paused", turn: 3 },
+  }
+  const targetDir = () => store.dir(slugs[target]!)
+  /** Throws unless this sample answered and left the run as the case requires; CLEO turns a hold or an empty tick into no output. */
+  const check = (name: Case, path: Path, out: string) => {
+    const want = EXPECT[name]
+    const answer = kind(out)
+    const wantAnswer = path === "cleo" && want.out !== "block" ? "empty" : want.out
+    if (answer !== wantAnswer) throw new Error(`${name}/${path}: answered ${answer} (${JSON.stringify(out.slice(0, 200))}), expected ${wantAnswer}`)
+    const run = store.readRun(slugs[target]!)
+    if (run?.status !== want.status || run.turn !== want.turn) throw new Error(`${name}/${path}: left the run ${run?.status} at turn ${run?.turn}, expected ${want.status} at turn ${want.turn}`)
+    if (name === "active-probed") {
+      // The priming Stop left the probe with no hits; a sample that answered from it leaves exactly one.
+      let hits: unknown
+      try {
+        const text = readFileSync(join(targetDir(), "probe.json"), "utf8")
+        hits = (JSON.parse(text.slice(0, text.indexOf("\n") === -1 ? undefined : text.indexOf("\n"))) as { hits?: number }).hits
+      } catch {
+        hits = undefined
+      }
+      if (hits !== 1) throw new Error(`active-probed/${path}: the sample did not answer from the primed probe (probe.json hits ${String(hits)}; files ${readdirSync(targetDir()).join(",")})`)
+    }
+  }
 
   type Row = { medianMs: Record<Path, number | null>; speedup: Record<Path, number | null>; output: Record<Path, string | null>; probe: string | null; cleoAgrees: boolean | null }
   const results = {} as Record<Case, Row>
@@ -219,31 +258,30 @@ try {
         row.output[path] = null
         continue
       }
-      if (name === "active-probed") {
-        // One Stop through the bin keeps the probe it built; every run of this path starts from those bytes (hits 0, inside its
-        // age). The probe is keyed on the environment git reads, so the CLEO path primes with CLEO's environment.
+      if (name === "active-probed" && path !== "baseline") {
+        // One Stop of this very path keeps the probe it built, in the process and environment the samples run in (a node shim may
+        // rewrite PATH, which the probe key hashes); every sample starts from those bytes (no hits yet, inside its 10 minutes).
+        probed = {}
         reset("active-turn")
-        node([join(ROOT, "dist", "cli.js"), "tick"], STOP, "node", path === "cleo" ? cleoEnv : env)
-        const dir = store.dir(slugs[target]!)
-        probed = Object.fromEntries(readdirSync(dir).filter((n) => n.startsWith("probe")).map((n) => [n, readFileSync(join(dir, n), "utf8")]))
-        if (!probed["probe.json"]) throw new Error("active-probed: the priming Stop kept no probe.json")
+        await sample[path]()
+        probed = Object.fromEntries(readdirSync(targetDir()).filter((n) => n.startsWith("probe")).map((n) => [n, readFileSync(join(targetDir(), n), "utf8")]))
+        if (!probed["probe.json"]) throw new Error(`active-probed/${path}: the priming Stop kept no probe.json`)
       }
+      const answers = new Set<string>()
       const ms: number[] = []
       for (let i = 0; i <= RUNS; i++) {
         reset(name)
         const s = await sample[path]()
-        row.output[path] = kind(s.out)
+        if (path === "baseline") answers.add(kind(s.out))
+        else check(name, path, s.out)
+        row.output[path] = path === "baseline" ? [...answers].join("/") : kind(s.out)
         if (s.probe) row.probe = s.probe
         if (i) ms.push(s.ms) // the first run is the warm-up
       }
       row.medianMs[path] = +median(ms).toFixed(2)
     }
-    // The current build's paths must agree on what this Stop does (the probe's skip prints what the tick prints).
-    const seen = new Set((["bin", "fresh", "warm", "probe"] as Path[]).map((p) => row.output[p]).filter((o) => o !== null))
-    if (seen.size !== 1) throw new Error(`${name}: the paths disagree on the tick output: ${JSON.stringify(row.output)}`)
-    // CLEO answers a tick's block with the same block and turns a hold or an empty tick into no output (then ask-enforce, here
-    // with nothing to enforce). A disagreement means CLEO did not run the tick this Stop needed.
-    if (row.output.cleo !== null) row.cleoAgrees = row.output.cleo === (row.output.bin === "block" ? "block" : "empty")
+    // Every sample of every path of this build, and of CLEO, passed check(); CLEO therefore agrees wherever it ran.
+    if (row.output.cleo !== null) row.cleoAgrees = true
     for (const path of PATHS) {
       const b = row.medianMs.baseline
       const m = row.medianMs[path]
@@ -260,7 +298,7 @@ try {
     node: spawnSync("node", ["--version"], { encoding: "utf8" }).stdout.trim(),
     baseline: { version: BASELINE, available: base.bin !== undefined, ...(base.reason ? { reason: base.reason } : {}) },
     store: STORE === "opencode" ? ".opencode/goals" : ".cleo/goals",
-    cleo: { available: cleoBin !== undefined, bin: cleoBin ?? null, version: cleoVersion },
+    cleo: { available: cleoOn, bin: cleoBin ?? null, version: cleoVersion, ...(cleoBin && !cleoOn ? { reason: "CLEO 2026.12.19 runs no tick on a .cleo/goals store (--store cleo)" } : {}) },
     probe: { available: probeExport, statusJs: STATUS_JS, ...(probeExport ? {} : { reason: "this dist/status.js has no activeGoalForSession export (T355 not merged)" }) },
     cases: results,
   }
@@ -274,11 +312,11 @@ try {
     console.log(`${GOALS} goals, ${WORKTREES} linked worktrees, median of ${RUNS} runs, node ${result.node}; speedup against @cleocode/goal@${BASELINE}'s bin`)
     if (!base.bin) console.log(`  baseline n/a: ${base.reason}`)
     if (!probeExport) console.log(`  probe n/a: ${result.probe.reason}`)
-    console.log(`  store ${result.store}; cleo ${cleoBin ? `${cleoBin} ${cleoVersion}` : "n/a: no cleo on PATH"}`)
+    console.log(`  store ${result.store}; cleo ${cleoOn ? `${cleoBin} ${cleoVersion}` : `n/a: ${result.cleo.reason ?? "no cleo on PATH"}`}; warm tick() runs in this bench's bun process`)
     console.log(`  ${"case".padEnd(14)}${["spawned bin", "fresh import+tick()", "warm tick()", "probe (+tick)", "cleo hook stop", `${BASELINE} bin`].map((h) => h.padStart(22)).join("")}  output`)
     for (const name of CASES) {
       const row = results[name]
-      console.log(`  ${name.padEnd(14)}${PATHS.map((p) => cell(row, p)).join("")}  ${row.output.bin}${row.probe ? `, probe ${row.probe}` : ""}${row.cleoAgrees === false ? `, cleo: ${row.output.cleo} (did not run the tick)` : ""}${row.output.baseline && row.output.baseline !== row.output.bin ? `, ${BASELINE}: ${row.output.baseline}` : ""}`)
+      console.log(`  ${name.padEnd(14)}${PATHS.map((p) => cell(row, p)).join("")}  ${row.output.bin}${row.probe ? `, probe ${row.probe}` : ""}${row.output.baseline && row.output.baseline !== row.output.bin ? `, ${BASELINE}: ${row.output.baseline}` : ""}`)
     }
   }
 } finally {
