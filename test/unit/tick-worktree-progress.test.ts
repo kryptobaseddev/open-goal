@@ -130,7 +130,8 @@ function inProject(count: number) {
 /** The tree the last tick read last: the one the next rotation reads last. */
 const lastRead = (store: Store) => {
   const { trees } = store.readTreeCache("demo", "r1")
-  return Object.entries(trees).sort((a, b) => b[1].at - a[1].at).map(([path]) => path).find((path) => path.includes("/w") || path.includes("/T"))!
+  // T383: match the worktree directory name, not a substring of the temp path (macOS tmpdir contains "/T/").
+  return Object.entries(trees).sort((a, b) => b[1].at - a[1].at).map(([path]) => path).find((path) => /^(?:w|T)\d+$/.test(path.split("/").pop() ?? ""))!
 }
 
 test("an edit in the bound workspace is progress while other worktrees are still never read", async () => {

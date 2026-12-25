@@ -249,7 +249,8 @@ test("onTurnEnd never answers from a cached probe: it counts no-progress from gi
       verify: async () => {},
     } as LoopHost
     await onTurnEnd(host, state)
-    expect(readFileSync(log, "utf8")).toContain("rev-parse --is-inside-work-tree --show-toplevel HEAD")
+    // T381: git measures the tree (its rev-parse and worktree listing may come from the process memo, which no probe slot reads).
+    expect(readFileSync(log, "utf8")).toContain("diff HEAD --raw")
     expect(state.fingerprint).toBe(fp!)
     expect(state.counters.noProgress).toBe(1)
   } finally {
@@ -501,8 +502,11 @@ test("over PROBE_MAX_PATHS, or on a symbolic branch ref, the probe is unsupporte
     expect(slot.unsupported).toMatch(reason)
     writeFileSync(log, "")
     expect(await probed(root, slot)).toBe((await truth(root))!)
-    // The plain git path, as before T339: rev-parse, diff, ls-files, worktree list.
-    expect(readFileSync(log, "utf8").split("\n").filter(Boolean).length).toBe(4)
+    // The plain git path, as before T339: rev-parse, diff, ls-files, worktree list (T381: rev-parse and the listing may come from
+    // the process memo).
+    const calls = readFileSync(log, "utf8").split("\n").filter(Boolean)
+    expect(calls.length).toBeLessThanOrEqual(4)
+    expect(calls.filter((args) => /\bdiff HEAD\b|ls-files --others/.test(args))).toHaveLength(2)
     expect(readFileSync(log, "utf8")).not.toMatch(/--stage|--ignored/)
   }
 }, 60000)

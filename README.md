@@ -163,7 +163,7 @@ The first `Criteria: ` line is always marks only, so CLEO's goalContinuation mar
 
 #### Stop cost (T374)
 
-`bun run build:all && bun scripts/bench-cleo-stop.ts` times one Stop from a Claude Code session on a git repository with 170 linked worktrees and a 20-goal store (Node 26.12.1, Apple silicon, median of 20 runs, a machine loaded by other builds). Each case starts from the same run records with no stat probe kept. The exception is `active-probed`: each path first primes the probe (T339, T342) with one Stop of its own, in the same kind of process and environment it is timed in, and the bench fails unless every timed sample answered from that probe.
+`bun run build:all && bun scripts/bench-cleo-stop.ts` times one Stop from a Claude Code session on a git repository with 170 linked worktrees and a 20-goal store (Node 26.12.1, Apple silicon, median of 20 runs, a machine loaded by other builds; measured at T381 on the merged head with T379 and T383). Each case starts from the same run records with no stat probe kept. The exception is `active-probed`: each path first primes the probe (T339, T342) with one Stop of its own, in the same kind of process and environment it is timed in, and the bench fails unless every timed sample answered from that probe.
 
 The paths are:
 - the spawned `node dist/cli.js tick`
@@ -176,27 +176,57 @@ The baseline is `@cleocode/goal@0.13.1`'s bin, installed from npm with no user c
 
 | case | spawned bin | fresh import + `tick()` | warm `tick()` (Bun) | probe (+ tick) | CLEO `hook stop` | 0.13.1 bin |
 |---|---|---|---|---|---|---|
-| no goal | 110.3 ms (1.1x) | 14.2 ms (8.6x) | 1.0 ms (118x) | 12.7 ms (9.6x) | 333.1 ms (0.4x) | 121.5 ms |
-| another session's goal | 121.5 ms (25.5x) | 15.2 ms (204.4x) | 1.4 ms (2211.4x) | 23.2 ms (133.4x) | 315.0 ms (9.8x) | 3095.9 ms |
-| active goal turn, probe misses | 1833.4 ms (1.5x) | 1620.3 ms (1.7x) | 1049.5 ms (2.6x) | 1813.9 ms (1.5x) | 2332.4 ms (1.2x) | 2755.5 ms |
-| active goal turn, probe hit | 136.1 ms (21.9x) | 34.8 ms (85.5x) | 10.0 ms (296.6x) | 46.8 ms (63.6x) | 267.9 ms (11.1x) | 2977.8 ms |
-| held `budget_limited` run | 123.8 ms (26x) | 14.0 ms (229.4x) | 0.9 ms (3389.9x) | 21.6 ms (148.9x) | 248.2 ms (13x) | 3220.4 ms |
-| would-pause Stop | 2104.6 ms (1.6x) | 1622.3 ms (2x) | 854.9 ms (3.8x) | 2914.3 ms (1.1x) | 2056.8 ms (1.6x) | 3289.9 ms |
+| no goal | 124.99 ms (1x) | 16.08 ms (7.5x) | 1.22 ms (98.6x) | 13.43 ms (9x) | 349.03 ms (0.3x) | 120.25 ms |
+| another session's goal | 122.16 ms (20.9x) | 15.28 ms (167x) | 1.19 ms (2144.2x) | 21.28 ms (119.9x) | 353.79 ms (7.2x) | 2551.56 ms |
+| active goal turn, probe misses | 280.12 ms (10.5x) | 172.3 ms (17x) | 23.74 ms (123.7x) | 188.27 ms (15.6x) | 465.66 ms (6.3x) | 2935.55 ms |
+| active goal turn, probe hit | 145.54 ms (20x) | 40.98 ms (71.1x) | 9.69 ms (300.8x) | 52.07 ms (56x) | 299.05 ms (9.7x) | 2915.1 ms |
+| held `budget_limited` run | 119.61 ms (22.5x) | 15.77 ms (170.4x) | 1.12 ms (2399.6x) | 23.27 ms (115.5x) | 278.96 ms (9.6x) | 2687.55 ms |
+| would-pause Stop | 276.38 ms (9.2x) | 168.95 ms (15x) | 22.06 ms (115.2x) | 177.95 ms (14.3x) | 396.34 ms (6.4x) | 2541.95 ms |
 
-The bench checked every sample of every path of this build, and of CLEO: its answer (a continuation, a hold or nothing) and the goal's status and turn afterwards. All matched the case. 0.13.1's answers are only recorded.
+Measured on 7ff5090 (median of 20, a loaded machine). The bench checked every sample of every path of this build, and of CLEO: its answer (a continuation, a hold or nothing) and the goal's status and turn afterwards. All matched the case. 0.13.1's answers are only recorded.
 
 These reach 100x against 0.13.1:
-- The warm in-process `tick()` in four cases: no goal, another session's goal, a probe hit and a held run.
+- The warm in-process `tick()` in every case but no goal, including a turn whose probe misses (git reads all 170 worktrees) and a would-pause Stop. Those two Stops are 23.74 and 22.06 ms warm (T381, down from about 1 s before T379 and 85 to 195 ms after it): the process keeps what git and the files said while the stat lines and real paths they rest on read the same, taken before git runs, so an untouched worktree costs a few stats and a realpath (see `src/util/git.ts`, "T381: what one process keeps").
 - A fresh import plus `tick()`, and the probe path, when another session holds the goal or the run is held.
 
 These do not:
-- Any spawned process. Node's own startup is about 110 to 120 ms, so the bin tops out near 26x, and only when 0.13.1 was slow.
-- CLEO 2026.12.19's hook. It starts `cleo`, then a second Node process for `cleo-goal tick`, and runs ask-enforce after an empty tick. That puts it at 245 to 335 ms with no git, at most 13x. The open-goal tick is the spawned-bin column inside that time.
-- The no-goal case outside a warm process. 0.13.1 already did no git there, so both pay mostly Node startup.
-- A fresh probe hit, at 85.5x. Importing the bundle and writing the turn cost about 35 ms.
-- A Stop that records a turn while the probe misses, and a would-pause Stop. Both read git across all 170 worktrees, about 0.9 to 2.9 s in any process. The probe answers the next Stops on an unchanged tree without git (the probe-hit row), for up to 20 calls or 10 minutes.
+- The warm no-goal case, at 98.6x here (1.22 ms against 0.13.1's 120.25 ms, which read no git either); it has been 70x to 136x across runs.
+- Any spawned process. The bin takes 119.61 to 145.54 ms even on Stops that read no git, mostly Node's own startup, so it tops out at 22.5x here. Most of that is the `node` binary, not the bin (T385, below).
+- CLEO 2026.12.19's hook. It starts `cleo`, then a second Node process for `cleo-goal tick`, and runs ask-enforce after an empty tick. That puts it at 278.96 to 465.66 ms, at most 9.7x. The open-goal tick is the spawned-bin column inside that time.
+- A fresh probe hit, at 71.1x (40.98 ms). Importing the bundle and writing the turn cost most of that.
+- A Stop that reads git in a fresh process (probe miss, would-pause): 168.95 to 172.3 ms with a fresh import (15x to 17x), 276.38 to 280.12 ms spawned (9.2x to 10.5x). A fresh process keeps nothing between Stops, so it lists the worktrees with git and reads every index again; the floor of the warm case is the four git processes that measure the main work tree itself (most of its warm time on this loaded machine), which no memo stands in for.
+
+Limit: a path renamed and renamed back while one git process runs (A to B to A) reads the same before and after, so a listing taken mid-rename can be kept; it is bounded by the memo's 20 uses or 10 minutes.
 
 Note that 0.13.1 ticked another session's goal as its own: it returned a continuation where this build stays silent, so part of that speedup is the fix.
+
+##### Spawned bin startup and the compile cache (T385)
+
+`dist/cli.js` is a 1 KB launcher. It turns on Node's on-disk V8 compile cache (`module.enableCompileCache`, Node 22.1 and later) and then imports the CLI bundle, `dist/cli-main.js`, so later runs load the compiled bundle from the cache instead of compiling 515 KB of JavaScript. The cache can only cover code compiled after it is turned on, which is why the CLI is a second file.
+
+- **Where.** `$XDG_CACHE_HOME/cleo-goal` when that variable is an absolute path, else `~/Library/Caches/cleo-goal` on macOS or `~/.cache/cleo-goal` elsewhere, else `<os.tmpdir()>/cleo-goal` when there is no home directory. Node adds a per-version, per-user folder below it.
+- **Never in the project.** The cache is skipped when that dir would be inside the working directory, for example with `HOME` set to the project.
+- **Failures change nothing.** A Node without the API, a missing or read-only dir or `EACCES` leaves the bin running uncached. It prints nothing and gives the same answer. `NODE_DISABLE_COMPILE_CACHE=1` turns the cache off. The setting is not passed to child processes, such as a goal's checks.
+
+`test/unit/bin-compile-cache.test.ts` checks that the tick's stdout, stderr, exit code and project files are identical with the cache cold, warm, disabled, read-only, under a read-only parent and with a relative `XDG_CACHE_HOME`.
+
+`bun scripts/bench-bin-startup.ts` measures the cut. On each node binary it finds, it interleaves spawns of three things: an empty script, the previous bin (`dist/cli.js` and its siblings at `--old-ref`, by default the fixed pre-T385 commit `1e71c865b2c1`, so the script keeps working after the merge) and this build's bin. Each bin runs `tick` with a Stop JSON on stdin, in a project with no goal store. The binaries are the `PATH` node, `/opt/homebrew/bin/node`, an official build of the same version from mise or nvm, and any `--node <path>`. A bin's own cost is its median minus the empty script's median on the same binary. The script fails unless both bins give identical stdout, stderr and exit code, and unless every binary's cut is at least `--threshold` percent (default 20).
+
+This run used the default 41 rotating rounds, Node 26.12.1, Apple silicon and a loaded machine. The previous bin came from `1e71c86` (`1e71c865b2c1`), the last main commit before T385:
+
+| `node` | empty script | old bin | new bin | own cost, old → new | cut |
+|---|---|---|---|---|---|
+| `PATH` node (mise shim → Homebrew, the Stop bench's `node`) | 103.1 ms | 119.6 ms | 114.0 ms | 16.5 → 10.8 ms | 34.3% |
+| Homebrew `/opt/homebrew/bin/node` | 88.8 ms | 104.2 ms | 99.7 ms | 15.4 → 10.9 ms | 29.3% |
+| official build (mise install) | 26.9 ms | 43.4 ms | 38.5 ms | 16.5 → 11.6 ms | 29.5% |
+
+The bench is load-sensitive, because it compares differences of a few milliseconds between spawns of about 25 to 125 ms. Across the runs so far, here and in review, typical cuts were about 25 to 55%. One run on a heavily loaded machine gave 15.6% on Homebrew and printed FAIL; a rerun on a quieter machine is the check. The spawn order rotates each round, and the default is 41 rounds.
+
+The node binary itself dominates the spawned cost, not the bin. Homebrew's Node links about 100 shared libraries and spends about 90 ms before running any JavaScript (`node --version` alone), and the mise shim adds about 13 ms. The official build runs an empty script in about 27 ms, so the same tick spawns in about 38 ms instead of about 100 to 115 ms. A dispatcher that wants a fast spawned tick should point at an official Node build, or call `@cleocode/goal/tick` in-process.
+
+We measured two other options and did not ship them:
+- **A smaller tick-only entry.** With the cache on, importing only `dist/tick.js` (395 KB) took the same time as the whole CLI.
+- **`node --snapshot-blob`.** It needs a flag on the `node` command line, and a `#!/usr/bin/env node` bin cannot pass one portably.
 
 CLEO 2026.12.19 runs the tick only in a directory with `.opencode/goals` (`hasGoalWorkspace`). The bench therefore pins this store there through `.cleo/goal-store.json`. `--store cleo` keeps the canonical `.cleo/goals`, where the CLEO path is n/a. `--quick` (4 goals, 4 worktrees, 3 runs) is what `test/unit/bench-cleo-stop.test.ts` runs in CI.
 
@@ -298,7 +328,11 @@ Use the object form in your OpenCode config to change defaults:
 { "plugins": [{ "package": "github:kryptobaseddev/open-goal#v0.5.0", "options": { "stallTurns": 4, "cooldownMs": 3000 } }] }
 ```
 
-`backstopTurns` (200, only when the contract has no turn budget) · `cooldownMs` (1500) · `stallTurns` (3) · `recoveryAt` (2) · `blockerRepeats` (3) · `maxPromptFailures` (3) · `verifierAgent` ("goal-verifier") · `verifierTimeoutMs` (240000) · `liveChecks` (true) · `launchApprovalMs` (600000).
+`backstopTurns` (200, only when the contract has no turn budget) · `cooldownMs` (1500) · `stallTurns` (3) · `recoveryAt` (2) · `blockerRepeats` (3) · `maxPromptFailures` (3) · `verifierAgent` ("goal-verifier") · `verifierTimeoutMs` (240000) · `liveChecks` (true) · `launchApprovalMs` (600000) · `reviewGraceMs` (86400000, 24 h; 0 turns it off).
+
+`reviewGraceMs` is how long a `needs_review` goal waits for the owner. When it runs out, the engine shows the same pending decision once more, as the native form or the owner dialog (a flagged goal with no decision gets its review notice again). It never raises a new decision. Then it saves the run (so nothing only memory held, such as the token baseline, is lost) and drops its timers and in-memory copy; a refused save keeps the hold. `run.json`, the ledger and the decision record stay on disk, so an approve, reject or resume afterwards, or a restart, reads the run back from disk and acts as before. The ledger records a `review-grace` line, written before the decision is shown, and a `review-released` line. A restart that finds the grace already run out counts its own startup presentation (a fresh ask, or the form still open) as that presentation, so one start shows the decision at most once. A released goal is still live: the write guard, owner acts, the owner-acts form, attach, launches, `goal_progress`, session deletion, usage accounting and delegated-commit journaling read it from disk as they read it from memory. A turn in its session (the grace's own question prompt, owner chat) holds it in memory again, and the end of that turn releases it again without showing anything. The grace leaves alone a run that a Stop-tick harness took over, and a decision that another live server issued.
+
+Limit: this frees only the plugin's own objects (timers, the run copy, the cached contract), which are small. The memory of an idle OpenCode session belongs to the OpenCode process. The plugin API has no way to idle or unload one session: `session.compact` compacts the conversation context, and nothing shows it frees process memory, so the engine does not call it. Freeing that memory takes an OpenCode change, or stopping the idle standalone process from outside.
 
 ## Development
 

@@ -155,6 +155,34 @@ test("T379 round 3: a relative core.attributesFile present only in a linked work
   expect(slot.unsupported ?? (slot.probe ? "" : "unsupported")).toContain("text")
 })
 
+test("T383: attr.tree=HEAD makes .gitattributes per-worktree and a line-ending-only rewrite is never progress", async () => {
+  const root = join(scratch, "conv-attrtree")
+  git(scratch, "init", "-q", "-b", "main", root)
+  writeFileSync(join(root, "a.txt"), "aaaa\n")
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "init")
+  const tree = join(scratch, "conv-attrtree-wt")
+  git(root, "worktree", "add", "-q", "-b", "attrtree", tree)
+  writeFileSync(join(tree, ".gitattributes"), "*.txt text\n")
+  git(tree, "add", ".gitattributes")
+  git(tree, "commit", "-qm", "attrs")
+  git(tree, "rm", "-q", "--cached", ".gitattributes")
+  rmSync(join(tree, ".gitattributes"))
+  git(root, "config", "attr.tree", "HEAD")
+  const slot: ProbeSlot = {}
+  const first = await measuredFingerprint(root, undefined, { probe: slot })
+  expect(slot.unsupported ?? (slot.probe ? "" : "unsupported")).toContain("text")
+  let fp = first
+  slot.fingerprint = fp
+  for (let i = 1; i <= 6; i++) {
+    writeFileSync(join(tree, "a.txt"), "aaaa" + (i % 2 ? "\r\n" : "\n"))
+    await Bun.sleep(120)
+    fp = await measuredFingerprint(root, undefined, { probe: slot, cache: {}, deadlineAt: Date.now() + 1e6 })
+    slot.fingerprint = fp
+    expect(fp).toBe(first)
+  }
+})
+
 test("T379 round 2: a racy same-size edit at the index mtime falls back to git and is seen", async () => {
   const root = join(scratch, "racy")
   git(scratch, "init", "-q", "-b", "main", root)
