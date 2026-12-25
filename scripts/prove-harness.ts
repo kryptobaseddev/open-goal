@@ -340,13 +340,43 @@ const setupProject = async (name: HarnessName, root: string, scratchRoot: string
         const target = join(home, dir)
         if (!existsSync(target) && existsSync(join(homedir(), ".kimi-code", dir))) symlinkSync(join(homedir(), ".kimi-code", dir), target)
       }
-      const wrapperJs = join(binDir, "kimi-hook.mjs")
-      const wrapperSh = join(binDir, "kimi-hook.sh")
-      const original = "cleo hook stop --provider kimi"
-      writeFileSync(wrapperJs, hookWrapperSource("kimi", original, observationFile, false, undefined, true))
-      writeFileSync(wrapperSh, `#!/bin/sh\nexec ${JSON.stringify(nodeBinary())} ${JSON.stringify(wrapperJs)}\n`, { mode: 0o755 })
+      // Kimi's `-p` mode exits before a slow Stop hook child finishes (observed live: a 300ms tick is killed with it).
+      // This hook reads the real payload/env and spawns CLEO's Stop hook in a new session, so the tick completes after
+      // Kimi exits; the proof waits for the tick's recorded verdict before inspecting/archiving the store.
+      const cleoPath = String(runSync("which", [CLEO], process.cwd(), cleanEnv(), undefined, 5000).stdout ?? "").trim().split("\n")[0] || CLEO
+      const pyHook = join(binDir, "kimi-hook")
+      const pySource = `#!/usr/bin/python3
+import json, os, subprocess, sys
+OBS = ${JSON.stringify(observationFile)}
+STDIN_FILE = ${JSON.stringify(join(scratchRoot, "kimi-hook-stdin.json"))}
+CLEO = ${JSON.stringify(cleoPath)}
+raw = sys.stdin.buffer.read()
+try:
+    payload = json.loads(raw.decode("utf-8") or "{}")
+except Exception:
+    payload = {}
+cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) and payload.get("cwd") else os.getcwd()
+rel = os.path.relpath(os.getcwd(), cwd)
+env = {k: "<redacted>" for k in sorted(os.environ)}
+obs = {
+    "provider": "kimi",
+    "hookCwd": "." if rel == "." else rel,
+    "env": env,
+    "envKeys": list(env.keys()),
+    "stdinKeys": sorted(payload.keys()),
+    "decision": "handed-to-detached-tick",
+    "stdoutBytes": 0,
+}
+with open(OBS, "a", encoding="utf-8") as f:
+    f.write(json.dumps(obs) + "\\n")
+with open(STDIN_FILE, "wb") as f:
+    f.write(raw)
+with open(STDIN_FILE, "rb") as stdin_file:
+    subprocess.Popen([CLEO, "hook", "stop", "--provider", "kimi"], stdin=stdin_file, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+`
+      writeFileSync(pyHook, pySource, { mode: 0o755 })
       const cfg = readFileSync(join(home, "config.toml"), "utf8")
-      writeFileSync(join(home, "config.toml"), cfg.replace(`command = "cleo hook stop --provider kimi"`, `command = ${JSON.stringify(wrapperSh)}`))
+      writeFileSync(join(home, "config.toml"), cfg.replace(`command = "cleo hook stop --provider kimi"`, `command = ${JSON.stringify(pyHook)}`))
     }
     if (name === "claude") {
       const settings = join(root, ".claude", "settings.local.json")

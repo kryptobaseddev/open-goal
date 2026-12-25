@@ -133,7 +133,7 @@ const checkProof = (path: string): string[] => {
         if (!vals.length || vals.some((v) => v !== "<redacted>")) errors.push("hook observation env values are not all redacted")
         if (!Array.isArray(o.stdinKeys) || !o.stdinKeys.length) errors.push("hook observation has no stdin keys")
       }
-      const provider = harness === "agy" ? "antigravity" : harness
+      const provider = harness === "agy" ? "antigravity" : harness === "claude" ? "claude-code" : harness
       if (!observations.every((o) => o.provider === provider)) errors.push(`hook observation provider mismatch (expected ${provider})`)
       if (proof.ok && harness === "agy") {
         if (observations.length < 2) errors.push("AGY needs two live hook invocations (one per turn)")
