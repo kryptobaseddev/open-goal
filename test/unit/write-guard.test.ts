@@ -1039,3 +1039,32 @@ test("T384: a store path held in a variable or reached by cd is refused inside c
     ["cd elsewhere", "cd src && echo $(rm -rf build)"],
   ] as const) expect(live(command), tag).toEqual([])
 })
+
+test("T382 round 6: complex heredoc bodies parse substitutions, heredocs inside $() are checked, quoted message apostrophes pass", () => {
+  const live = (command: string) => t360(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  for (const [tag, command] of [
+    ["complex body rm -rf . beside ${V}", "cat > note.md <<EOF\n${V}\n$(rm -rf .)\nEOF"],
+    ["complex body rm -rf .open* beside ${V}", "cat > note.md <<EOF\n${V}\n$(rm -rf .open*)\nEOF"],
+    ["complex body find . -delete beside ${V}", "cat > note.md <<EOF\n${V}\n$(find . -delete)\nEOF"],
+    ["complex body harmless read in heredoc is fail-closed", "cat > note.md <<EOF\n${V}\n$(cat " + RUN + ")\nEOF"],
+    ["complex body note inside unquoted $(): rm -rf .", "x=$(cat > note.md <<EOF\n${V}\n$(rm -rf .)\nEOF\n)"],
+    ["note heredoc inside unquoted $() with store substitution", "x=$(cat > note.md <<EOF\n$(echo x > " + RUN + ")\nEOF\n)"],
+    ["heredoc inside unquoted $() with store substitution", "x=$(cat <<EOF\n$(echo x > " + RUN + ")\nEOF\n)"],
+    ["variable store path in heredoc substitution", "F=" + RUN + "\ncat > note.md <<EOF\n$(echo x > $F)\nEOF"],
+    ["variable store path same line before heredoc", "D=.opencode/goals; cat > note.md <<EOF $(rm -rf $D) EOF"],
+    ["quoted variable store path in heredoc substitution", 'D=.opencode/goals\ncat > note.md <<EOF\n$(rm -rf "$D")\nEOF'],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  for (const [tag, command] of [
+    ["read beside ${V} without a heredoc stays allowed", "echo ${V} $(cat " + RUN + ")"],
+    ["complex harmless body without store stays allowed", "cat > note.md <<EOF\n$(echo ${x:-y})\nEOF"],
+    ["note heredoc inside unquoted $() whose body is data", "x=$(cat > note.md <<EOF\necho x > " + RUN + "\nEOF\n)"],
+    ["commit message with apostrophe naming .opencode/goals", 'git commit -m "$(cat <<\'EOF\'\nfix: don\'t write .opencode/goals\nEOF\n)"'],
+    ["commit message with apostrophe naming .cleo/goals", 'git commit -m "$(cat <<\'EOF\'\nfix: don\'t write .cleo/goals\nEOF\n)"'],
+    ["commit message with unquoted delimiter and apostrophe", 'git commit -m "$(cat <<EOF\nfix: don\'t write .opencode/goals\nEOF\n)"'],
+    ["gh pr body with apostrophe naming .opencode/goals", 'gh pr create --body "$(cat <<\'EOF\'\nIt\'s about .opencode/goals\nEOF\n)"'],
+    ["gh pr body with apostrophe naming .cleo/goals", 'gh pr create --body "$(cat <<\'EOF\'\nIt\'s about .cleo/goals\nEOF\n)"'],
+    ["unquoted note body with apostrophe", "cat > note.md <<EOF\nit's about " + RUN + "\nEOF"],
+    ["unquoted note body with apostrophe inside $()", "x=$(cat > note.md <<EOF\nit's about " + RUN + "\nEOF\n)"],
+    ["quoted note body with apostrophe inside $()", "x=$(cat > note.md <<'EOF'\nit's about " + RUN + "\nEOF\n)"],
+  ] as const) expect(t360(command), tag).toEqual([])
+})

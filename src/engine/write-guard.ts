@@ -19,19 +19,24 @@ export function targetPaths(tool: string, input: any, goalsRel: readonly string[
  * (T247), among them, are guarded for writes alone: a cp out of one is a read, so only a cp into it counts.
  */
 export function shellWriteTargets(input: string, goalsRel: readonly string[] = [LEGACY_GOALS_REL], engineFiles: readonly string[] = [], cwd = "", archives: readonly string[] = [], projectRoot = "", depth = 0, inherited?: ReadonlyMap<string, ShellVar>): string[] {
-  // T380 round 3: a whole safe find expression (safe predicates and read-only -exec readers) is the only allowance.
-  if (findAllowanceCommand(input, goalsRel, archives)) return []
-  // T360: comments and a note's heredoc body are text, not commands; a body fed to an interpreter or a shell is still read.
-  // T376 round 5: read targets with bodies kept by main's rule only and by main || T376, and union them so the T376 rule
-  // can never hide a later write main sees.
-  const bodiesAreData = ac2NoteShape(input)
-  const commands = bodiesAreData ? [withoutText(input, false)] : [withoutText(input, true, true), withoutText(input, true, false)]
   const found = new Set<string>()
   // T382/T384: $(...) and backtick substitutions (shell code and unquoted heredoc bodies) run as commands with the variables
-  // and cwd at that point; check each recursively (quoted heredoc bodies are literal).
-  if (depth < 4) for (const event of commandSubstitutionEvents(input, goalsRel, archives, cwd, inherited)) {
-    for (const path of shellWriteTargets(event.content, goalsRel, engineFiles, event.cwd, archives, projectRoot, depth + 1, event.vars)) found.add(path)
-  }
+  // and cwd at that point; check each recursively (quoted heredoc bodies are literal). The same command/cwd/variables is
+  // read once, so a heredoc with thousands of $(date) costs one substitution parse; a 256-level floor bounds nesting.
+  const seen = new Set<string>()
+  const scan = (text: string, atCwd: string, vars: ReadonlyMap<string, ShellVar> | undefined, level: number): void => {
+    const varKey = vars ? [...vars].map(([name, v]) => `${name}=${v.value ?? ""}\x01${v.raw}`).sort().join("\x02") : ""
+    const key = `${atCwd}\x00${varKey}\x00${text}`
+    if (seen.has(key)) return
+    seen.add(key)
+    // T380 round 3: a whole safe find expression (safe predicates and read-only -exec readers) is the only allowance.
+    if (findAllowanceCommand(text, goalsRel, archives)) return
+    // T360: comments and a note's heredoc body are text, not commands; a body fed to an interpreter or a shell is still read.
+    // T376 round 5: read targets with bodies kept by main's rule only and by main || T376, and union them so the T376 rule
+    // can never hide a later write main sees.
+    const bodiesAreData = ac2NoteShape(text)
+    const commands = bodiesAreData ? [withoutText(text, false)] : [withoutText(text, true, true), withoutText(text, true, false)]
+    if (level < 256) for (const event of commandSubstitutionEvents(text, goalsRel, archives, atCwd, vars)) scan(event.content, event.cwd, event.vars, level + 1)
   for (const command of new Set(commands)) {
   // Engine-only files outside the project (lineage store): matched by name wherever the command puts it, write-shaped uses only; returned as real path.
   for (const file of new Set(engineFiles)) {
@@ -82,8 +87,10 @@ export function shellWriteTargets(input: string, goalsRel: readonly string[] = [
   }
   // T380 round 3: main's decision runs through the unmodified main parser; the enhanced parse is a separate pass whose
   // findings are unioned with it, so new parsing can only add refusals (the safe-find allowance returned above).
-  for (const path of resolvedWriteTargets(input, goalsRel, cwd, archives, 0, projectRoot, inherited)) found.add(path)
-  for (const path of resolvedWriteTargets(input, goalsRel, cwd, archives, 0, projectRoot, inherited, true)) found.add(path)
+  for (const path of resolvedWriteTargets(text, goalsRel, atCwd, archives, 0, projectRoot, vars)) found.add(path)
+  for (const path of resolvedWriteTargets(text, goalsRel, atCwd, archives, 0, projectRoot, vars, true)) found.add(path)
+  }
+  scan(input, cwd, inherited, depth)
   return [...found]
 }
 
@@ -643,6 +650,7 @@ const t376RunsLater = (line: string, rest: string) => {
 const runsBodyLine = (line: string): boolean => mainRunsBodyLine(line) || t376RunsBodyLine(line)
 const runsLater = (line: string, rest: string): boolean => mainRunsLater(line, rest) || t376RunsLater(line, rest)
 const ac2NoteShape = (command: string): boolean => {
+  if (!command.includes("<<")) return false
   const lines = command.replace(/\r\n/g, "\n").split("\n")
   const endOf = (from: number, tag: string): number => {
     for (let i = from; i < lines.length; i++) if (lines[i]!.replace(/^\t+/, "") === tag) return i
@@ -681,6 +689,8 @@ const ac2NoteShape = (command: string): boolean => {
   ].some((re) => re.test(later))
 }
 function withoutText(command: string, keepRun = false, mainOnly = false): string {
+  // Nothing to strip or copy when there is no comment and no heredoc.
+  if (!command.includes("#") && !command.includes("<<")) return command
   let out = ""
   const heredocs: string[] = []
   for (let i = 0; i < command.length; i++) {
@@ -770,6 +780,7 @@ const findStoreMatchers = (goalsRel: readonly string[], archives: readonly strin
  *  Known limits (documented, not fixed): NODE_OPTIONS='--require x.js' before the find and `-exec ./node --check` are not
  *  distinguished from a plain node --check. */
 const findAllowanceCommand = (command: string, goalsRel: readonly string[], archives: readonly string[]): boolean => {
+  if (!command.includes("find")) return false
   const { nameHitsStore, pathHitsStore } = findStoreMatchers(goalsRel, archives)
   const untrimmed = withoutText(command)
   // T380 round 4: substitutions in the command are executed by the shell; never take the allowance, let main decide.
@@ -850,6 +861,24 @@ const readCommandSub = (text: string, open: number): { content: string; end: num
     else if (w === "in" && caseStates.at(-1) === "expectIn") caseStates[caseStates.length - 1] = "pattern"
     else if (w === "esac" && caseStates.length) caseStates.pop()
   }
+  // T382 round 6: a heredoc body inside $(...) is data or nested code, never quote/depth syntax of the outer
+  // substitution: the delimiter's apostrophes and the body's parens must not move the closing ')'. Bodies start after
+  // the next newline and are consumed in the order their << words appeared.
+  const pending: { delim: string; stripTabs: boolean }[] = []
+  const consumeBodies = (from: number): number => {
+    let at = from
+    for (const h of pending.splice(0)) {
+      for (;;) {
+        const nl = text.indexOf("\n", at)
+        const line = text.slice(at, nl < 0 ? text.length : nl)
+        const compared = h.stripTabs ? line.replace(/^\t+/, "") : line
+        if (compared === h.delim) { at = nl < 0 ? text.length : nl + 1; break }
+        if (nl < 0) { at = text.length; break }
+        at = nl + 1
+      }
+    }
+    return at
+  }
   while (j < text.length) {
     const ch = text[j]!
     if (single) { if (ch === "'") single = false; j++; continue }
@@ -863,6 +892,44 @@ const readCommandSub = (text: string, open: number): { content: string; end: num
       continue
     }
     if (ch === "\\") { j += 2; continue }
+    if ((ch === "$" && text.startsWith("$((", j)) || (ch === "(" && text.startsWith("((", j))) {
+      let d = 0
+      let k = ch === "$" ? j + 1 : j
+      for (; k < text.length; k++) {
+        if (text[k] === "(") d++
+        else if (text[k] === ")" && --d === 0) { k++; break }
+      }
+      j = k
+      continue
+    }
+    if (ch === "$" && text[j + 1] === "[") {
+      const end = text.indexOf("]", j + 2)
+      j = end < 0 ? text.length : end + 1
+      continue
+    }
+    if (ch === "<" && text.startsWith("<<", j) && text[j + 2] !== "<" && text[j - 1] !== "<") {
+      let k = j + 2
+      let stripTabs = false
+      if (text[k] === "-") { stripTabs = true; k++ }
+      while (text[k] === " " || text[k] === "\t") k++
+      let raw = ""
+      while (k < text.length && !/[\s;&|<>()]/.test(text[k]!)) {
+        const q = text[k]!
+        if (q === "'" || q === '"') { const end = text.indexOf(q, k + 1); if (end < 0) { raw += text.slice(k); k = text.length; break } raw += text.slice(k, end + 1); k = end + 1 }
+        else if (q === "\\" && k + 1 < text.length) { raw += text.slice(k, k + 2); k += 2 }
+        else { raw += q; k++ }
+      }
+      const delim = raw.replace(/['"\\]/g, "")
+      if (delim) pending.push({ delim, stripTabs })
+      j = k
+      continue
+    }
+    if (ch === "\n") {
+      j++
+      if (pending.length) j = consumeBodies(j)
+      flush()
+      continue
+    }
     if (ch === "$" && text[j + 1] === "'") {
       flush()
       j += 2
@@ -930,13 +997,13 @@ const extractSubstitutions = (text: string, bodyText: boolean): string[] => {
     } else if (c === "\\") { i += 2; continue }
     if (c === "$" && src[i + 1] === "(") {
       const r = readCommandSub(src, i + 1)
-      out.push(r.content, ...extractSubstitutions(r.content, false))
+      out.push(r.content)
       i = r.end + 1
       continue
     }
     if (c === "`") {
       const r = readBacktick(src, i)
-      out.push(r.content, ...extractSubstitutions(r.content, false))
+      out.push(r.content)
       i = r.end + 1
       continue
     }
@@ -1182,9 +1249,16 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
         }
         if (!h.quoted) {
           const bodyText = body.join("\n")
-          const complex = /\$'|\$\{/.test(bodyText) || /(?:\$\((?!\()|`)[\s\S]*<</.test(bodyText)
+          // T382 round 6: a linear nested-heredoc check (the old /[\s\S]*<</ regex backtracked on a 3,000-line body).
+          let subAt = -1
+          for (let k = 0; k < bodyText.length; k++) {
+            if (bodyText[k] === "`" || (bodyText[k] === "$" && bodyText[k + 1] === "(" && bodyText[k + 2] !== "(")) { subAt = k; break }
+          }
+          const complex = /\$'|\$\{/.test(bodyText) || (subAt >= 0 && bodyText.indexOf("<<", subAt) >= 0)
+          // T382 round 6: parse the body's substitutions in every case; failing closed on a mentioned store only adds
+          // refusals, it never skips the parsed substitutions (rm -rf . / .open* / find . -delete beside ${V}).
+          eventsFromBody(bodyText, h)
           if (complex) forceRefuse(bodyText, h.cwd, h.vars)
-          else eventsFromBody(bodyText, h)
         }
       }
       pending = []
@@ -1242,10 +1316,16 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   // project root for older callers. A path outside it never reaches a store, and a relative path is resolved against it.
   const rootAbs = projectRoot.startsWith("/") ? canonicalAbs(projectRoot) : cwd.startsWith("/") ? canonicalAbs(cwd) : undefined
   const initialBase = cwd ? (cwd.startsWith("/") ? canonicalAbs(cwd) : rootAbs ? tidy(join(rootAbs, cwd)) : tidy(cwd)) : (rootAbs ?? "")
-  const homeAbs = (() => {
-    const home = process.env.HOME || homedir()
-    return home && home.startsWith("/") ? canonicalAbs(home) : undefined
-  })()
+  const homeRaw = process.env.HOME || homedir()
+  let homeAbs: string | undefined
+  let homeResolved = false
+  const getHomeAbs = (): string | undefined => {
+    if (!homeResolved) {
+      homeResolved = true
+      homeAbs = homeRaw && homeRaw.startsWith("/") ? canonicalAbs(homeRaw) : undefined
+    }
+    return homeAbs
+  }
   // T363 round 3: the nearest enclosing git repository root (a .git dir or worktree file), for git operations outside the
   // project root that still span the project (project in a repo subfolder, or another path of the same repo).
   const repoRootOf = (dir: string): string | undefined => {
@@ -1324,9 +1404,10 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   // --show-toplevel) and $(dirname <static path>). Unresolvable spellings stay dynamic and are judged by their whole text.
   const substituteKnown = (word: string): string => {
     let pre = word
-    if (homeAbs) {
-      pre = pre.replace(/^~(?=\/|$)/, homeAbs)
-      pre = pre.replace(/\$\{HOME\}|\$HOME(?![A-Za-z0-9_])/g, (m) => (vars.has("HOME") ? m : homeAbs))
+    const home = word.includes("~") || word.includes("$HOME") || word.includes("${HOME}") ? getHomeAbs() : undefined
+    if (home) {
+      pre = pre.replace(/^~(?=\/|$)/, home)
+      pre = pre.replace(/\$\{HOME\}|\$HOME(?![A-Za-z0-9_])/g, (m) => (vars.has("HOME") ? m : home))
     }
     if (here.base !== undefined && here.base.startsWith("/")) {
       pre = pre.replace(/\$\{PWD\}|\$PWD(?![A-Za-z0-9_])/g, (m) => (vars.has("PWD") ? m : here.base!))
@@ -1336,11 +1417,15 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     pre = pre.replace(/\$\(\s*dirname\s+([^()]+?)\s*\)/g, (match, rawArg: string) => {
       let arg = rawArg.trim()
       if ((arg.startsWith("'") && arg.endsWith("'")) || (arg.startsWith('"') && arg.endsWith('"'))) arg = arg.slice(1, -1)
-      if (homeAbs) arg = arg.replace(/^~(?=\/|$)/, homeAbs)
+      const home = getHomeAbs()
+      if (home) arg = arg.replace(/^~(?=\/|$)/, home)
       arg = arg.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, a, b) => {
         const name = a ?? b
         if (name === "PWD" && !vars.has("PWD") && here.base?.startsWith("/")) return here.base
-        if (name === "HOME" && !vars.has("HOME") && homeAbs) return homeAbs
+        if (name === "HOME" && !vars.has("HOME")) {
+          const home = getHomeAbs()
+          if (home) return home
+        }
         const v = vars.get(name)
         return v?.value ?? v?.raw ?? m
       })
@@ -1450,7 +1535,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     // (reach 0: cp file "$PWD/") only writes the directory, not the store.
     // T375: $HOME resolves like ~ through substituteKnown below, not as an unset whole variable.
     const whole = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(word)
-    const knownHome = whole?.[1] === "HOME" && Boolean(homeAbs) && !vars.has("HOME")
+    const knownHome = whole?.[1] === "HOME" && !vars.has("HOME") && Boolean(getHomeAbs())
     if (whole && !knownHome && vars.get(whole[1]!)?.value === undefined) {
       if (baseDir.base === undefined) { if (!baseDir.outside) refuse(baseDir.spell); return }
       const mapped = mapTarget(baseDir.base, { base: "", spell: "" })
@@ -1535,7 +1620,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   let piped: string[] = []
   let pipedNarrowed = false
   const findStarts = (args: string[]) => { const starts: string[] = []; for (const a of args) { if (/^[-(!\x01]/.test(a)) break; starts.push(a) } return starts.length ? starts : ["."] }
-  const { nameHitsStore: findNameHitsStore, pathHitsStore: findPathHitsStore, regexHitsStore: findRegexHitsStore } = findStoreMatchers(goalsRel, archives)
+  let findMatchers: ReturnType<typeof findStoreMatchers> | undefined
+  const findMatchersFor = () => (findMatchers ??= findStoreMatchers(goalsRel, archives))
   const liveStores = () => goalsRel.filter((dir) => !archives.includes(dir)).map((dir) => tidy(dir))
   // A store that does not exist under a real project root cannot be reached (a deleted historical root has none).
   const existingLiveStores = () => liveStores().filter((dir) => !rootAbs || existsSync(join(rootAbs, dir)))
@@ -1826,6 +1912,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       const firstPred = args.findIndex((a) => /^[-(!\x01]/.test(a))
       const starts = findStarts(args)
       const expr = firstPred < 0 ? [] : args.slice(firstPred)
+      const { nameHitsStore: findNameHitsStore, pathHitsStore: findPathHitsStore, regexHitsStore: findRegexHitsStore } = findMatchersFor()
       const safeAllowance = findExpressionSafe(expr, findNameHitsStore, findPathHitsStore)
       const filterSafety = findFilterExcludesStore(expr, findNameHitsStore, findPathHitsStore, findRegexHitsStore)
       piped = starts

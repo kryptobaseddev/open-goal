@@ -555,6 +555,23 @@ try {
     "gh pr edit 1 --body 'mentions " + W + "\nand more'",
     "cat > note.md <<EOF\n$(echo ${x:-y}) .cleo/skills\nEOF",
     "cat > note.md <<EOF\n$(echo ${x:-y}) .opencode/notes.txt\nEOF",
+    // T382 round 6: complex bodies still parse substitutions; heredocs inside $() are checked; quoted messages with apostrophes pass.
+    "cat > note.md <<EOF\n${V}\n$(rm -rf .)\nEOF",
+    "cat > note.md <<EOF\n${V}\n$(rm -rf .open*)\nEOF",
+    "cat > note.md <<EOF\n${V}\n$(find . -delete)\nEOF",
+    "cat > note.md <<EOF\n${V}\n$(cat " + W + ")\nEOF",
+    "echo ${V} $(cat " + W + ")",
+    "cat > note.md <<EOF\n$(echo ${x:-y})\nEOF",
+    "x=$(cat > note.md <<EOF\n${V}\n$(rm -rf .)\nEOF\n)",
+    "x=$(cat > note.md <<EOF\n$(echo x > " + W + ")\nEOF\n)",
+    "x=$(cat <<EOF\n$(echo x > " + W + ")\nEOF\n)",
+    "x=$(cat > note.md <<EOF\necho x > " + W + "\nEOF\n)",
+    'git commit -m "$(cat <<\'EOF\'\nfix: don\'t write .opencode/goals\nEOF\n)"',
+    'git commit -m "$(cat <<\'EOF\'\nIt\'s about .cleo/goals\nEOF\n)"',
+    'gh pr create --body "$(cat <<\'EOF\'\nIt\'s about .opencode/goals\nEOF\n)"',
+    "cat > note.md <<EOF\nit's about " + W + "\nEOF",
+    "x=$(cat > note.md <<EOF\nit's about " + W + "\nEOF\n)",
+    "x=$(cat > note.md <<'EOF'\nit's about " + W + "\nEOF\n)",
   ]
   // T384: store path in a variable or reached by cd inside a command substitution, outside and inside heredoc bodies.
   const t384 = [
@@ -576,6 +593,10 @@ try {
     "D='.opencode/goals'; echo $(rm -rf $D)",
     "D=.opencode/goals; echo $(echo $D)",
     "cd src && echo $(rm -rf build)",
+    "F=" + W + "\ncat > note.md <<EOF\n$(echo x > $F)\nEOF",
+    "F=" + W + "\ncat > note.md <<EOF\n$(echo x > $F)\nEOF\ncp note.md .",
+    'D=.opencode/goals; cat > note.md <<EOF $(rm -rf $D) EOF',
+    'D=.opencode/goals\ncat > note.md <<EOF\n$(rm -rf "$D")\nEOF',
   ]
   // T376 round 3: the reviewer's 712-command generated hunt repro set (scripts/hunt-guard-forms.ts), every command main
   // refuses and the first T376 head allowed.
