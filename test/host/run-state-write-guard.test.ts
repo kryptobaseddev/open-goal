@@ -80,6 +80,10 @@ test("a shell write into a live goal folder is refused and names the supported t
       ["clean star pathspec", 'git clean -fdx "*"'],
       ["stash whole tree pathspec", "git stash -u -- :/"],
       ["bash -c with an outer variable", 'D=.opencode; bash -c "rm -rf $D"'],
+      ["clean exclude-only pathspec", "git clean -fdx -- ':!src'"],
+      ["stash exclude-only pathspec", "git stash push -u -- ':!src'"],
+      ["clean quoted glob pathspec", "git clean -fdx './*'"],
+      ["project path glob", `rm -rf '${host.project}'*`],
     ] as const) {
       command = cmd
       const result = await attempt(host, owner, cmd, tag)

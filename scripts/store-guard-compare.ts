@@ -18,7 +18,7 @@
 //
 // Exit code: 1 on any lost refusal not on the intended-allow list (mkdir of a
 // store, a heredoc note that is never run), or a harness error, else 0.
-import { mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import { join, posix, resolve } from "node:path"
@@ -58,7 +58,13 @@ let gainedCount = 0
 try {
   const A: any = (await import(join(baseTree, "src/engine/write-guard.ts"))).targetPaths
   const B: any = (await import(join(repo, "src/engine/write-guard.ts"))).targetPaths
-  const ask = (f: any, c: string): string[] => f("shell", { command: c }, STORES, [], ARCHIVES, "/tmp/project")
+  // A real project root (with a git dir and both store folders) so existence filters and git pathspecs are exercised.
+  const projectRoot = join(tmp, "project")
+  mkdirSync(join(projectRoot, ".git"), { recursive: true })
+  mkdirSync(join(projectRoot, ".opencode", "goals"), { recursive: true })
+  mkdirSync(join(projectRoot, ".cleo", "goals"), { recursive: true })
+  const rewrite = (c: string) => c.replaceAll("/tmp/project", projectRoot)
+  const ask = (f: any, c: string): string[] => f("shell", { command: rewrite(c) }, STORES, [], ARCHIVES, projectRoot)
 
   const W = ".opencode/goals/demo/run.json"
   const fixed = [
@@ -120,13 +126,17 @@ try {
     "git clean -fdx -e .opencode", "git clean -fdx --exclude=.opencode", "git clean -fdx -e node_modules",
     "cd \"$(mktemp -d)\" && git init -q . && git clean -fdx", "cd ~/other && git stash -u", "cd $HOME/other && git clean -fdx",
     "D=.opencode; bash -c \"rm -rf $D\"", "D=.opencode; sh -c \"echo x > $D/goals/demo/run.json\"",
+    // T363 round 4: exclude-only pathspecs, git-glob pathspecs, remover globs and mv-into-parent allows.
+    "git clean -fdx -- ':!src'", "git stash push -u -- ':!src'", "git clean -fdx -- ':!.opencode'", "git stash push -u -- ':!.opencode'",
+    "git clean -fdx './*'", "git clean -fdx :/*", "git clean -fdx :/.opencode", "git clean -fdx '**'",
+    "rm -rf /tmp/project*", "rm -rf /tmp/project/..*", "rm -rf /tmp/project/.opencode/*", "mv file ..", "mv dist ../",
   ]
   // Lost refusals the working tree means: mkdir of a store, and a heredoc note that is never run.
   const notes = ["mkdir -p .opencode/goals", "mkdir -p .opencode/goals/", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF\ngit add notes.md"]
   const meantAllowed = new Set([...notes, ...later("git add @"), ...later("cat @")])
   // T363 round 2: an absolute parent glob that can match an archive is intended to be refused even with no live goal
   // (the base read absolute paths without the project root); every other gained refusal with no live goal is a regression.
-  const meantGained = new Set(["rm -rf /tmp/project/.opencode/goal*"])
+  const meantGained = new Set(["rm -rf /tmp/project/.opencode/goal*", "rm -rf /tmp/project/.opencode/*"])
 
   const run = (label: string, cmds: string[]) => {
     for (const live of [true, false]) {

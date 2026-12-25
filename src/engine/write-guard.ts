@@ -1,7 +1,7 @@
 // The run-state write guard's pure path readers: which goal-folder paths a tool call writes.
 import { existsSync, realpathSync } from "node:fs"
 import { homedir } from "node:os"
-import { basename, dirname, join, normalize } from "node:path"
+import { basename, dirname, isAbsolute, join, normalize, relative } from "node:path"
 import { NAME_KEYWORDS, shellWords } from "../server/host-guard"
 import { LEGACY_GOALS_REL } from "./store-root"
 
@@ -405,6 +405,17 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       }
       return
     }
+    // T363 round 4: a shell glob remover target matched against the root, its ancestors and the stores.
+    if (reach > 0 && /[*?[]/.test(value!)) {
+      const patternAbs = value!.startsWith("/")
+        ? canonicalAbs(value!)
+        : baseDir.base?.startsWith("/")
+          ? canonicalAbs(join(baseDir.base === "" ? "." : baseDir.base, value!))
+          : undefined
+      if (patternAbs && shellGlobHitsProject(patternAbs)) {
+        for (const dir of existingLiveStores()) found.add(dir)
+      }
+    }
     const mapped = mapTarget(value!, baseDir)
     if (mapped.ancestor) {
       if (reach === 2) for (const dir of existingLiveStores()) found.add(dir)
@@ -476,7 +487,122 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     return false
   }
-  const isWholeTreePathspec = (p: string) => p === ":/" || p === "*" || /^:\(top(?:,[^)]*)?\)(?:\.|\*)?$/.test(p) || p === ":(top)"
+  // T363 round 4: git pathspecs (magic, glob or exclude-only) matched against the store, its ancestors, the root and
+  // its ancestors. In git pathspecs * crosses /, unlike shell globs; `:/` and :(...top) anchor at the repo top.
+  type GitPathspec = { raw: string; pattern: string; exclude: boolean; top: boolean; magic: boolean }
+  const parseGitPathspec = (raw: string): GitPathspec => {
+    if (raw.startsWith(":(")) {
+      const close = raw.indexOf(")")
+      if (close > 0) {
+        const magics = raw.slice(2, close).split(",")
+        return { raw, pattern: raw.slice(close + 1), exclude: magics.includes("exclude"), top: magics.includes("top"), magic: true }
+      }
+    }
+    if (raw.startsWith(":/")) return { raw, pattern: raw.slice(2), exclude: false, top: true, magic: true }
+    if (raw.startsWith(":!") || raw.startsWith(":^")) return { raw, pattern: raw.slice(2), exclude: true, top: false, magic: true }
+    return { raw, pattern: raw, exclude: false, top: false, magic: false }
+  }
+  const gitGlobRegex = (pattern: string): RegExp | undefined => {
+    let re = "^"
+    for (let i = 0; i < pattern.length; i++) {
+      const ch = pattern[i]!
+      if (ch === "*") {
+        while (pattern[i + 1] === "*") i++
+        re += ".*"
+      } else if (ch === "?") re += "."
+      else if (ch === "[") {
+        const end = pattern.indexOf("]", i + 1)
+        if (end > i) {
+          const cls = pattern.slice(i + 1, end).replace(/^!/, "^")
+          re += `[${cls}]`
+          i = end
+        } else re += "\\["
+      } else re += ch.replace(/[.+^${}()|\\]/g, "\\$&")
+    }
+    try {
+      return new RegExp(`${re}$`)
+    } catch {
+      return undefined // an unreadable class fails closed
+    }
+  }
+  const gitPatternMatches = (pattern: string, candidate: string): boolean => {
+    const p = pattern.trim().replace(/^\.\//, "").replace(/^\/+/, "").replace(/\/+$/, "")
+    const c = candidate.replace(/^\.\//, "").replace(/\/+$/, "")
+    if (p === "") return true
+    if (p === ".") return c === "."
+    if (/[*?[]/.test(p)) {
+      const re = gitGlobRegex(p)
+      return re ? re.test(c) : true
+    }
+    if (c === p) return true
+    if (!p.includes("/")) return c.split("/").includes(p)
+    return c.startsWith(`${p}/`)
+  }
+  const dirAbsOf = (dir: Dir): string | undefined => {
+    if (dir.outside || dir.base === undefined) return undefined
+    if (dir.base.startsWith("/")) return canonicalAbs(dir.base)
+    if (!rootAbs) return undefined
+    return canonicalAbs(join(rootAbs, dir.base === "" ? "." : dir.base))
+  }
+  const pathspecBase = (ps: GitPathspec, gitHere: Dir): string | undefined => {
+    const hereAbs = dirAbsOf(gitHere)
+    if (!hereAbs) return undefined
+    if (!ps.top) return hereAbs
+    const repo = repoRootOf(hereAbs)
+    if (repo) return repo
+    return rootAbs && (hereAbs === rootAbs || hereAbs.startsWith(`${rootAbs}/`)) ? rootAbs : undefined
+  }
+  const pathspecCandidates = (base: string, storeAbs: string): string[] => {
+    const out: string[] = []
+    const rel = relative(base, storeAbs).split("\\").join("/")
+    if (rel === "" || rel === ".") {
+      out.push(".", "x", "x.json")
+    } else if (!rel.startsWith("..") && !isAbsolute(rel)) {
+      out.push(".")
+      const parts = rel.split("/")
+      for (let i = 1; i <= parts.length; i++) out.push(parts.slice(0, i).join("/"))
+      out.push(`${rel}/x`, `${rel}/x.json`)
+    } else if (base.startsWith(`${storeAbs}/`)) {
+      out.push(".", "x", "x.json")
+    }
+    return out
+  }
+  const pathspecMatchesStore = (ps: GitPathspec, gitHere: Dir, dir: string): boolean => {
+    if (!rootAbs) return false
+    const base = pathspecBase(ps, gitHere)
+    if (!base) return false
+    const storeAbs = join(rootAbs, dir)
+    const candidates = pathspecCandidates(base, storeAbs)
+    return candidates.some((candidate) => gitPatternMatches(ps.pattern, candidate))
+  }
+  const isPlainPathspec = (ps: GitPathspec) => !ps.magic && ps.pattern !== "." && !/[*?[]/.test(ps.pattern)
+  // A shell remover glob (* does not cross /, and does not match a leading dot) tested against the project root, its
+  // ancestors and each live store with its ancestors: rm -rf <root>* / <parent>/* / cd .. && rm -rf * all reach it.
+  const shellGlobMatchesAbs = (pattern: string, candidate: string): boolean => {
+    const p = tidy(pattern).split("/").filter(Boolean)
+    const c = tidy(candidate).split("/").filter(Boolean)
+    if (p.length !== c.length) return false
+    return p.every((seg, i) => partMatches(seg, c[i]!))
+  }
+  const shellGlobHitsProject = (patternAbs: string): boolean => {
+    if (!rootAbs) return false
+    const targets: string[] = []
+    let cur = rootAbs
+    for (;;) {
+      targets.push(cur)
+      if (cur === "/") break
+      const parent = dirname(cur)
+      if (parent === cur) break
+      cur = parent
+    }
+    for (const dir of existingLiveStores()) {
+      const storeAbs = join(rootAbs, dir)
+      targets.push(storeAbs)
+      const parts = dir.split("/").filter(Boolean)
+      for (let i = 1; i < parts.length; i++) targets.push(join(rootAbs, ...parts.slice(0, i)))
+    }
+    return targets.some((target) => shellGlobMatchesAbs(patternAbs, target))
+  }
   let cmd: string[] = []
   const flush = () => {
     let w = cmd
@@ -614,28 +740,48 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
           paths.push(a)
         }
         if (force && !dry && !gitHere.outside) {
-          // A store spared by -e (or one that does not exist under a real project root) is not a target.
+          const specs = paths.map(parseGitPathspec)
+          const positives = specs.filter((ps) => !ps.exclude)
+          const negatives = specs.filter((ps) => ps.exclude)
+          const excludedStore = (dir: string) => sparedByExcludes(dir, excludes) || negatives.some((ps) => pathspecMatchesStore(ps, gitHere, dir))
+          // A store spared by -e or an excluding pathspec (or absent under a real root) is not a target.
           const cleanStores = () => {
-            for (const dir of existingLiveStores()) if (!sparedByExcludes(dir, excludes)) found.add(dir)
+            for (const dir of existingLiveStores()) if (!excludedStore(dir)) found.add(dir)
           }
           // From one directory below: the stores that directory reaches (the store itself/inside, or a parent of one).
           const cleanFrom = (rel: string) => {
             if (rel === "." || rel === "") { cleanStores(); return }
             for (const dir of existingLiveStores()) {
-              if (sparedByExcludes(dir, excludes)) continue
+              if (excludedStore(dir)) continue
               const at = relation(rel, dir)
               if (at === "in") found.add(rel === dir || rel.startsWith(`${dir}/`) ? rel : dir)
               else if (at === "above") found.add(dir)
             }
           }
-          if (paths.some(isWholeTreePathspec)) {
-            // :/ , :(top) or a bare * names the whole repository: it reaches the project stores when this git cwd is in
-            // the project or the same repository (the repo root above a project subfolder included).
+          const filterExcluded = (before: Set<string>) => {
+            for (const path of [...found]) {
+              if (before.has(path)) continue
+              if (existingLiveStores().some((dir) => excludedStore(dir) && (path === dir || path.startsWith(`${dir}/`)))) found.delete(path)
+            }
+          }
+          if (specs.length && positives.length === 0) {
+            // Exclude-only pathspecs mean the whole tree minus the exclusions; it reaches the stores unless an
+            // exclusion covers them.
             if (stashCoversProject(gitHere)) cleanStores()
             return
           }
-          if (paths.length) {
-            for (const op of paths) write(op, 2, gitHere, true)
+          if (positives.length) {
+            for (const ps of positives) {
+              if (isPlainPathspec(ps)) {
+                const before = new Set(found)
+                write(ps.pattern, 2, gitHere, true)
+                filterExcluded(before)
+              } else {
+                for (const dir of existingLiveStores()) {
+                  if (!excludedStore(dir) && pathspecMatchesStore(ps, gitHere, dir)) found.add(dir)
+                }
+              }
+            }
             return
           }
           const base = gitHere.base
@@ -682,11 +828,34 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         }
         action ??= "push"
         if ((action === "push" || action === "save") && untracked && !gitHere.outside) {
-          if (action === "push" && positionals.length) {
-            if (positionals.some(isWholeTreePathspec)) {
-              if (stashCoversProject(gitHere)) for (const dir of existingLiveStores()) found.add(dir)
-            } else for (const p of positionals) write(p, 2, gitHere, true)
-          } else if (stashCoversProject(gitHere)) for (const dir of existingLiveStores()) found.add(dir)
+          const specs = action === "push" ? positionals.map(parseGitPathspec) : []
+          const positives = specs.filter((ps) => !ps.exclude)
+          const negatives = specs.filter((ps) => ps.exclude)
+          const excludedStore = (dir: string) => negatives.some((ps) => pathspecMatchesStore(ps, gitHere, dir))
+          const addStores = () => {
+            for (const dir of existingLiveStores()) if (!excludedStore(dir)) found.add(dir)
+          }
+          if (action === "push" && specs.length) {
+            if (!positives.length) {
+              // Exclude-only pathspecs: the whole tree minus the exclusions.
+              if (stashCoversProject(gitHere)) addStores()
+            } else {
+              for (const ps of positives) {
+                if (isPlainPathspec(ps)) {
+                  const before = new Set(found)
+                  write(ps.pattern, 2, gitHere, true)
+                  for (const path of [...found]) {
+                    if (before.has(path)) continue
+                    if (existingLiveStores().some((dir) => excludedStore(dir) && (path === dir || path.startsWith(`${dir}/`)))) found.delete(path)
+                  }
+                } else {
+                  for (const dir of existingLiveStores()) {
+                    if (!excludedStore(dir) && pathspecMatchesStore(ps, gitHere, dir)) found.add(dir)
+                  }
+                }
+              }
+            }
+          } else if (stashCoversProject(gitHere)) addStores()
         }
         return
       }
@@ -709,11 +878,23 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (name === "dd") { for (const a of args) if (a.startsWith("of=")) write(a.slice(3)); return }
     // -t DIR (also -tDIR, -vt DIR, --target-directory=DIR) names the destination of cp, mv, install and ln (rsync's -t keeps times).
     let target = false
+    const destinations: string[] = []
     if (/^(?:cp|mv|install|ln)$/.test(name)) for (let i = 0; i < args.length; i++) {
       const a = args[i]!
-      if (/^-[A-Za-z]*t$/.test(a) && args[i + 1] !== undefined) { write(args[i + 1]!); target = true }
-      else if (/^-t./.test(a)) { write(a.slice(2)); target = true }
-      else if (a.startsWith("--target-directory=")) { write(a.slice("--target-directory=".length)); target = true }
+      if (/^-[A-Za-z]*t$/.test(a) && args[i + 1] !== undefined) { destinations.push(args[i + 1]!); write(args[i + 1]!); target = true }
+      else if (/^-t./.test(a)) { destinations.push(a.slice(2)); write(a.slice(2)); target = true }
+      else if (a.startsWith("--target-directory=")) { const dest = a.slice("--target-directory=".length); destinations.push(dest); write(dest); target = true }
+    }
+    if (name === "mv") {
+      // T363 round 4: a move removes its sources but only writes into its destination directory; `mv file ..` and
+      // `mv dist ../` move into the parent and do not touch the store.
+      if (target) {
+        for (const p of operands) if (!destinations.includes(p)) write(p, 2)
+      } else {
+        for (const p of operands.slice(0, -1)) write(p, 2)
+        if (operands.length) write(operands[operands.length - 1]!, 0)
+      }
+      return
     }
     if (name === "cp" || name === "install" || name === "rsync") { if (!target && operands.length > 1) write(operands[operands.length - 1]!); return }
     for (const p of operands) write(p, reach)

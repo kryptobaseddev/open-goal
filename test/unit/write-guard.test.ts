@@ -420,6 +420,47 @@ test("T363 round 3: git clean -e spares the store; ~, $HOME, mktemp and known ba
   expect(ask('D=.opencode; sh -c "echo x > $D/goals/demo/run.json"')).toContain(".opencode/goals/demo/run.json")
 })
 
+test("T363 round 4: exclude-only pathspecs, git-glob pathspecs and remover globs reach the store unless excluded", () => {
+  const base = scratchDir()
+  const project = join(base, "project")
+  mkdirSync(join(project, ".opencode", "goals"), { recursive: true })
+  mkdirSync(join(project, ".git"), { recursive: true })
+  mkdirSync(join(project, "src"))
+  const ask = (command: string) => shellWriteTargets(command, R3_STORE, [], "", [], project)
+  for (const command of [
+    "git clean -fdx -- ':!src'",
+    "git stash push -u -- ':!src'",
+    "git clean -fdx -- ':^src'",
+    "git clean -fdx -- ':(exclude)src'",
+    "git clean -fdx './*'",
+    "git clean -fdx :/*",
+    "git clean -fdx :/.opencode",
+    "git clean -fdx '**'",
+    "git stash push -u -- ':!src'",
+    `rm -rf '${project}'*`,
+    `rm -rf '${base}'/*`,
+    `cd '${base}' && rm -rf *`,
+    "cd .. && rm -rf *",
+    `rm -rf '${project}'/.opencode/*`,
+  ])
+    expect(ask(command), command).toContain(".opencode/goals")
+  for (const command of [
+    "git clean -fdx -- ':!.opencode'",
+    "git stash push -u -- ':!.opencode'",
+    "git clean -fdx -- ':(exclude).opencode'",
+    "git clean -fdx -- ':!*'",
+    "git clean -fdx src",
+    "rm -rf *",
+    "rm -rf src/*",
+  ])
+    expect(ask(command), command).toEqual([])
+  // A move into the parent directory writes only there and never touches the store.
+  expect(ask("mv file ..")).toEqual([])
+  expect(ask("mv dist ../")).toEqual([])
+  expect(ask("mv dist ../other")).toEqual([])
+  expect(ask("mv .opencode/goals /tmp/x")).toContain(".opencode/goals")
+})
+
 test("T363: sudo options (sudo -u root, -n, --user=root) are skipped like a plain sudo prefix", () => {
   for (const command of [
     "sudo -u root rm -rf .opencode/goals",
