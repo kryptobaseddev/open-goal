@@ -90,13 +90,13 @@ export function readLockedContract(store: Pick<Store, "readContract" | "locate" 
       snapshotError ??= `locked contract snapshot ${file} could not be read (${error instanceof Error ? error.message : String(error)})`
     }
   }
-  if (disk?.contract && disk.lock !== run.lock) return { reason: "goal.yaml changed since the run's contract was locked and no locked contract snapshot was found; steps are unavailable" }
-  if (readError) return { reason: `goal.yaml could not be read (${readError}); steps are unavailable` }
+  if (disk?.contract && disk.lock !== run.lock) return { reason: "goal.yaml changed since the run's contract was locked and no locked contract snapshot was found; the locked plan and criteria are unavailable" }
+  if (readError) return { reason: `goal.yaml could not be read (${readError}); the locked plan and criteria are unavailable` }
   if (disk && !disk.contract) {
     const detail = disk.issues.slice(0, 3).map((issue) => issue.message).filter(Boolean).join("; ")
-    return { reason: `goal.yaml could not be parsed${detail ? ` (${detail})` : ""}; steps are unavailable` }
+    return { reason: `goal.yaml could not be parsed${detail ? ` (${detail})` : ""}; the locked plan and criteria are unavailable` }
   }
-  return { reason: snapshotError ? `${snapshotError}; steps are unavailable` : "no goal.yaml or locked contract snapshot was found; steps are unavailable" }
+  return { reason: snapshotError ? `${snapshotError}; the locked plan and criteria are unavailable` : "no goal.yaml or locked contract snapshot was found; the locked plan and criteria are unavailable" }
 }
 
 /**

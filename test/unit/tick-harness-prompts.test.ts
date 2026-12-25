@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
@@ -98,6 +98,95 @@ describe("a live tick sends a tick harness only harness-aware prompts (T356 roun
     expect(reason).not.toContain("goal_progress")
   })
 
+  test("a diverged goal.yaml renders the locked snapshot plan, never the unlocked file (T373)", async () => {
+    const p = project(NO_BUDGET, (parsed) => {
+      const s = initialRun(parsed.contract!, { sessionID: "ses_A", runId: "run1", lock: parsed.lock, now: 999_000, harness: CLAUDE })
+      s.turn = 1
+      return s
+    })
+    p.store.writeContractSnapshot(SLUG, p.state.runId, p.state.lock, NO_BUDGET)
+    const unlocked = NO_BUDGET.replace(
+      "  - {id: S1, title: Write proof.txt, proves: [C1]}",
+      "  - {id: S1, title: Write proof.txt, proves: [C1]}\n  - {id: S2, title: Unlocked plan step, proves: []}",
+    )
+    writeFileSync(p.store.contractPath(SLUG), unlocked)
+    const result = await tick({ ...p.deps, now: 10_000 })
+    const reason = String((JSON.parse(result.stdout) as { reason?: string }).reason)
+    expect(result.stdout).toContain('"decision":"block"')
+    expect(reason).toContain("Plan: S1 active")
+    expect(reason).not.toContain("S2")
+    expect(reason).not.toContain("Unlocked plan step")
+  })
+
+  test("a diverged goal.yaml with no snapshot holds with an integrity reason and runs no check or write (T373 round 2)", async () => {
+    const p = project(NO_BUDGET, (parsed) => {
+      const s = initialRun(parsed.contract!, { sessionID: "ses_A", runId: "run1", lock: parsed.lock, now: 999_000, harness: CLAUDE })
+      s.turn = 4
+      s.claim = { at: 1, turn: 4, summary: "wrote proof", evidence: { C1: "exists" } }
+      return s
+    })
+    const unlocked = NO_BUDGET.replace(
+      "  - {id: S1, title: Write proof.txt, proves: [C1]}",
+      "  - {id: S1, title: Write proof.txt, proves: [C1]}\n  - {id: S2, title: Unlocked plan step, proves: []}",
+    )
+    writeFileSync(p.store.contractPath(SLUG), unlocked)
+    const runPath = join(p.store.dir(SLUG), "run.json")
+    const ledgerPath = join(p.store.dir(SLUG), "ledger.jsonl")
+    const runBefore = readFileSync(runPath, "utf8")
+    const ledgerBefore = readFileSync(ledgerPath, "utf8")
+    let checks = 0
+    const result = await tick({
+      ...p.deps,
+      now: 10_000,
+      verify: async () => {
+        checks++
+        throw new Error("the edited contract must never be verified")
+      },
+    })
+    expect(JSON.parse(result.stdout)).toEqual({ final: false })
+    const log = result.log.join("\n")
+    expect(log).toContain("INTEGRITY")
+    expect(log).toContain("Restore goal.yaml")
+    expect(log).toContain("amend it and confirm")
+    expect(checks).toBe(0)
+    expect(readFileSync(runPath, "utf8")).toBe(runBefore)
+    expect(readFileSync(ledgerPath, "utf8")).toBe(ledgerBefore)
+  })
+
+  test("with a locked snapshot, verification uses the snapshot contract but still reports the edited goal.yaml as INTEGRITY (T373 round 2)", async () => {
+    const p = project(NO_BUDGET, (parsed) => {
+      const s = initialRun(parsed.contract!, { sessionID: "ses_A", runId: "run1", lock: parsed.lock, now: 999_000, harness: CLAUDE })
+      s.turn = 4
+      s.claim = { at: 1, turn: 4, summary: "wrote proof", evidence: { C1: "exists" } }
+      return s
+    })
+    p.store.writeContractSnapshot(SLUG, p.state.runId, p.state.lock, NO_BUDGET)
+    const unlocked = NO_BUDGET.replace(
+      "  - {id: S1, title: Write proof.txt, proves: [C1]}",
+      "  - {id: S1, title: Write proof.txt, proves: [C1]}\n  - {id: S2, title: Unlocked plan step, proves: []}",
+    )
+    writeFileSync(p.store.contractPath(SLUG), unlocked)
+    let planIds: string[] = []
+    let integrity = false
+    const result = await tick({
+      ...p.deps,
+      now: 10_000,
+      verify: async (run, contract, text) => {
+        planIds = contract.plan.map((step) => step.id)
+        const outcome = await verifyClaim(contract, run, { root: p.root, contractText: text })
+        integrity = outcome.lines.some((line) => line.startsWith("INTEGRITY: goal.yaml changed since the run started"))
+        return outcome
+      },
+    })
+    expect(planIds).toEqual(["S1"])
+    expect(integrity).toBe(true)
+    const reason = String((JSON.parse(result.stdout) as { reason?: string }).reason)
+    expect(reason).toContain("INTEGRITY: goal.yaml changed since the run started")
+    expect(reason).not.toContain("S2")
+    const saved = JSON.parse(readFileSync(join(p.store.dir(SLUG), "run.json"), "utf8"))
+    expect(saved.verdict.lines.some((line: string) => line.startsWith("INTEGRITY: goal.yaml changed since the run started"))).toBe(true)
+  })
+
   test("verification feedback through the tick names the claim command that runs and says re-locking a changed contract needs OpenCode", async () => {
     const original = NO_BUDGET
     const changed = NO_BUDGET.replace("title: tick prompt demo", "title: tick prompt demo (edited)")
@@ -107,7 +196,9 @@ describe("a live tick sends a tick harness only harness-aware prompts (T356 roun
       s.claim = { at: 1, turn: 4, summary: "proof.txt written", evidence: { C1: "proof.txt exists" } }
       return s
     })
-    // the contract is edited after the run started, so the lock no longer matches
+    // the contract is edited after the run started, so the lock no longer matches; the recorded snapshot still supplies
+    // the locked contract while verification reports the edit as INTEGRITY (T373)
+    p.store.writeContractSnapshot(SLUG, p.state.runId, p.state.lock, original)
     writeFileSync(p.store.contractPath(SLUG), changed)
     const result = await tick({
       ...p.deps,

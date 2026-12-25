@@ -20,7 +20,9 @@ import { readStatus } from "../../src/cli/status"
 const SLUG = "demo"
 const RUN = "run-1"
 const GOAL = `schema: goal/v1\nid: ${SLUG}\ntitle: demo goal\nintent:\n  verbatim: "x"\noutcome: y\nnon_goals: [z]\ncriteria:\n  - id: C1\n    statement: s\n    check: {kind: file, path: "proof.txt"}\nplan:\n  - {id: S1, title: do it, proves: [C1]}\n`
-const contract = parseContract(GOAL, { slug: SLUG }).contract!
+const parsedGoal = parseContract(GOAL, { slug: SLUG })
+const contract = parsedGoal.contract!
+const GOAL_LOCK = parsedGoal.lock
 const CLAUDE = { name: "claude" as const, version: null, capabilities: null }
 const STOP_A = JSON.stringify({ hook_event_name: "Stop", session_id: "ses_A" })
 const claudeEnv = { CLEO_HOOK_PROVIDER: "claude-code" }
@@ -39,9 +41,9 @@ function project(): { root: string; store: Store; dir: string } {
   return { root, store: new Store(root), dir }
 }
 
-function verifyingRun(store: Store, now = 1): RunState {
+function verifyingRun(store: Store, now = 1, lock = GOAL_LOCK): RunState {
   const state = {
-    ...initialRun(contract, { sessionID: "ses_A", runId: RUN, lock: "a".repeat(64), now, harness: CLAUDE }),
+    ...initialRun(contract, { sessionID: "ses_A", runId: RUN, lock, now, harness: CLAUDE }),
     turn: 3,
   }
   setStatus(state, "verifying", "owner requested verification", now)
@@ -143,7 +145,7 @@ describe("tick recovery is bound to the tick-recorded run revision matching run.
   test("the tick records the verifying run's revision in verify-start, equal to run.json's", async () => {
     const p = project()
     const state = {
-      ...initialRun(contract, { sessionID: "ses_A", runId: RUN, lock: "a".repeat(64), now: 1, harness: CLAUDE }),
+      ...initialRun(contract, { sessionID: "ses_A", runId: RUN, lock: GOAL_LOCK, now: 1, harness: CLAUDE }),
       turn: 3,
       claim: { at: 2, turn: 3, summary: "did it", evidence: { C1: "ran" } },
     }

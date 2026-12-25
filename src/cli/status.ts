@@ -44,6 +44,8 @@ export type GoalStatusJson = {
   turn: number
   reason: string | null
   criteria: StatusCriterion[]
+  /** T373: why `criteria` carries no text; absent when the locked contract was read. */
+  criteriaReason?: string
   proven: number
   total: number
   /** T368: the locked plan's steps (id, title, status) in contract order; [] when none; null when no locked contract
@@ -90,8 +92,8 @@ export function selectRun(store: Store): RunState | undefined {
 }
 
 /** The run and its locked contract, read once per call and shared by the rollup input and the reply. `contract` keeps
- *  the prior status read's fallback for criteria/budget; `stepsContract` is strict: the locked contract only, never an
- *  unlocked changed goal.yaml, with `stepsReason` when unavailable. */
+ *  the prior status read's fallback for budget; `stepsContract` is strict: the locked contract only, never an unlocked
+ *  changed goal.yaml, with `stepsReason` when unavailable (T373 also uses it for criteria text). */
 export type StatusView = { run: RunState; contract: Contract | undefined; stepsContract: Contract | undefined; stepsReason?: string } | undefined
 
 export function statusView(store: Store): StatusView {
@@ -113,9 +115,10 @@ export function statusView(store: Store): StatusView {
 export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: CleoRollup } = {}, view: StatusView = statusView(store)): GoalStatusJson {
   if (!view) return NONE
   const { run, contract } = view
-  const steps = planStepsOf(view.stepsContract, run)
-  const declared = contract
-    ? [...contract.criteria.map((c) => ({ c, invariant: false })), ...contract.invariants.map((c) => ({ c, invariant: true }))]
+  const lockedContract = view.stepsContract
+  const steps = planStepsOf(lockedContract, run)
+  const declared = lockedContract
+    ? [...lockedContract.criteria.map((c) => ({ c, invariant: false })), ...lockedContract.invariants.map((c) => ({ c, invariant: true }))]
     : []
   const criteria: StatusCriterion[] = declared.map(({ c, invariant }) => {
     const state = run.criteria[c.id]
@@ -157,6 +160,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     turn: run.turn,
     reason: run.reason ?? null,
     criteria,
+    ...(lockedContract ? {} : { criteriaReason: view.stepsReason ?? "the locked contract is unavailable" }),
     proven: states.filter((c) => c.status === "pass").length,
     total: states.length,
     steps,
@@ -196,7 +200,8 @@ const cap = (text: string) => (text.length > SUMMARY_TEXT_CAP ? `${text.slice(0,
 export function statusSummary(store: Store, now = Date.now(), view: StatusView = statusView(store)): GoalStatusSummary {
   const full = goalStatus(store, now, {}, view)
   const active = view ? Object.entries(view.run.steps ?? {}).find(([, step]) => step === "active")?.[0] : undefined
-  const title = active === undefined ? undefined : (view?.contract?.plan.find((step) => step.id === active)?.title ?? "")
+  // T373: the summary renders the locked plan (snapshot), never a diverged unlocked goal.yaml.
+  const title = active === undefined ? undefined : (view?.stepsContract?.plan.find((step) => step.id === active)?.title ?? "")
   return {
     schemaVersion: STATUS_SCHEMA_VERSION,
     summary: true,

@@ -4,7 +4,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { identity, InstallError, installProject } from "../../src/cli/install"
-import { goalStatus } from "../../src/cli/status"
+import { goalStatus, statusSummary } from "../../src/cli/status"
 import { parseContract } from "../../src/contract/parse"
 import { initialRun } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
@@ -25,6 +25,36 @@ describe("cleo-goal status --json", () => {
   test("no goal: status none with every field present", () => {
     const status = goalStatus(new Store(project("empty")))
     expect(status).toMatchObject({ schemaVersion: 1, goal: null, runId: null, status: "none", criteria: [], proven: 0, total: 0, verdict: null, blocker: null })
+  })
+
+  test("status --summary active step title comes from the locked snapshot when goal.yaml diverged, never the unlocked plan (T373)", () => {
+    const root = project("diverged-summary")
+    const store = new Store(root)
+    mkdirSync(store.dir("demo"), { recursive: true })
+    const locked = `${CONTRACT}plan:\n  - {id: S1, title: "Locked plan step", proves: [C1]}\n`
+    writeFileSync(store.contractPath("demo"), locked)
+    const parsed = parseContract(locked, { slug: "demo" })
+    const run = initialRun(parsed.contract!, { sessionID: "ses_x", runId: "r1", lock: parsed.lock, now: 1000 })
+    run.steps = { S1: "active" }
+    store.writeRun(run)
+    store.writeContractSnapshot("demo", "r1", parsed.lock, locked)
+    const unlocked = locked.replace("Locked plan step", "Unlocked plan step")
+    writeFileSync(store.contractPath("demo"), unlocked)
+    const summary = statusSummary(store, 2000)
+    expect(summary.activeStep).toEqual({ id: "S1", title: "Locked plan step" })
+    expect(JSON.stringify(summary)).not.toContain("Unlocked plan step")
+    // Without a snapshot, the unlocked plan still never answers.
+    const bare = project("diverged-missing")
+    const store2 = new Store(bare)
+    mkdirSync(store2.dir("demo"), { recursive: true })
+    writeFileSync(store2.contractPath("demo"), locked)
+    const parsed2 = parseContract(locked, { slug: "demo" })
+    const run2 = initialRun(parsed2.contract!, { sessionID: "ses_x", runId: "r1", lock: parsed2.lock, now: 1000 })
+    run2.steps = { S1: "active" }
+    store2.writeRun(run2)
+    writeFileSync(store2.contractPath("demo"), unlocked)
+    expect(statusSummary(store2, 2000).activeStep).toEqual({ id: "S1", title: "" })
+    expect(JSON.stringify(statusSummary(store2, 2000))).not.toContain("Unlocked plan step")
   })
 
   test("a live run reports its criteria, budget and progress from the locked contract", () => {

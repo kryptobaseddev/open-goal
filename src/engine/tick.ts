@@ -10,7 +10,7 @@
 import { existsSync } from "node:fs"
 import { join } from "node:path"
 import type { Contract } from "../contract/types"
-import { clipTailNote, renderTailNote } from "../contract/provider"
+import { checkLockSettled, clipTailNote, parseContract, renderTailNote } from "../contract/provider"
 import type { TailKind } from "../contract/render"
 import { capabilityReport, missingCapabilities, reportingAdapter } from "./capabilities"
 import { budgetUse, holdsStopReadOnly, isTerminal, newestRun, noteLockSkew, setStatus, type RunState } from "./state"
@@ -48,7 +48,9 @@ export type TickStore = {
   readRun: (slug: string) => RunState | undefined
   /** T172: a refusal (newer on-disk generation) is reported, never swallowed. */
   writeRun: (state: RunState, options?: { skipUnchanged?: boolean }) => RunWriteOutcome | void
-  readContract: (slug: string) => { contract?: Contract; text: string } | undefined
+  readContract: (slug: string) => { contract?: Contract; text: string; lock?: string } | undefined
+  /** T373: the exact bytes of a run's locked contract snapshot, when the store has one. */
+  lockedText?: (slug: string, runId: string, lock: string) => string
   ledger: (slug: string, event: Record<string, unknown> & { type: string }) => void
   evidence: (slug: string, runId: string, name: string, data: unknown) => string
 }
@@ -377,6 +379,40 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     } else log.push("no live goal here; nothing to tick")
     return { stdout: "", log, harness }
   }
+  // T373: when goal.yaml diverged from the run's lock, use the exact locked snapshot (contract.yaml /
+  // contract-<lock>.yaml) for the plan, tail note and verification, never the unlocked file. With a snapshot the
+  // verification still receives the edited disk text so its lock check reports an INTEGRITY line. Without a snapshot a
+  // diverged goal.yaml holds the tick with an integrity reason instead of rendering or verifying from the edited file.
+  const readTickContract = (): { contract?: Contract; text: string; lock?: string; editedText?: string; integrity?: string } | undefined => {
+    let disk: { contract?: Contract; text: string; lock?: string } | undefined
+    let diskError: unknown
+    try {
+      disk = deps.store.readContract(live.slug)
+    } catch (error) {
+      diskError = error
+    }
+    if (disk?.contract && (disk.lock === undefined || disk.lock === live.lock)) return disk
+    const diverged = Boolean(disk?.contract)
+    try {
+      const text = deps.store.lockedText?.(live.slug, live.runId, live.lock)
+      if (text) {
+        const parsed = parseContract(text, { slug: live.slug })
+        if (parsed.contract && checkLockSettled(text, live.lock).ok) {
+          return { contract: parsed.contract, text, ...(diverged ? { editedText: disk!.text } : {}) }
+        }
+      }
+    } catch {
+      // a torn or missing snapshot; a diverged disk goal.yaml is not a substitute
+    }
+    if (diverged) {
+      return {
+        text: disk!.text,
+        integrity: "goal.yaml changed since the run started and no locked contract snapshot exists; holding without verifying. Restore goal.yaml to the locked contract, or amend it and confirm with /goal amend confirm.",
+      }
+    }
+    if (diskError) throw diskError
+    return disk
+  }
   // T364: leave the budget stop intact until the owner resumes. Even capability checks can append ledger entries.
   let budgetWriterAlive = false
   if (live.status === "budget_limited") {
@@ -432,7 +468,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
               if (current.missing) {
                 let read: { contract?: Contract; text: string } | undefined
                 try {
-                  read = deps.store.readContract(live.slug)
+                  read = readTickContract()
                 } catch (error) {
                   log.push(`could not read the contract for ${live.slug} (${why(error)}); cannot recover the budget-stop ledger lines`)
                 }
@@ -498,45 +534,6 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     return { stdout: HOLD, log, harness }
   }
   log.push(`harness ${identity.name}: ${identity.capabilities ? identity.capabilities.join(", ") : "capabilities not declared by the dispatcher"}`)
-  let read: { contract?: Contract; text: string } | undefined
-  try {
-    read = deps.store.readContract(live.slug)
-  } catch (error) {
-    log.push(`could not read the contract for ${live.slug} (${why(error)}); holding`)
-    return { stdout: HOLD, log, harness }
-  }
-  if (!read?.contract) {
-    log.push(`goal ${live.slug} has no readable contract; holding`)
-    return { stdout: HOLD, log, harness }
-  }
-  const contract = read.contract
-
-  // ── 0. SAY what this harness cannot give the goal: every unmet need, each said once per run, lock and capability, as a
-  // structured report with the harness's name (T210). Keyed on the declared capability, never a harness name. What follows
-  // depends on the need. An approval the worker cannot forge, unmet, holds the session here: a goal started where it could
-  // run and continued by a Stop here cannot meet a human criterion honestly. A verifier unmet does not hold: the goal goes
-  // on, and at verification the criterion's detail is this report (tickVerification hands it to verifyClaim). A continuation
-  // unmet keeps its own refusal further down.
-  // Review of #164: when the dispatcher declared nothing recognizable and the run records its own producer (Hermes and
-  // Antigravity have no dispatcher value), the reports name that recorded harness, which is the one the owner can act on.
-  const unmet = missingCapabilities(adapter, contract)
-  const reporting = reportingAdapter(adapter, live.harness)
-  // A Stop arrives many times for a held run; each reason is said once per run and lock.
-  const said = (capability: string) => deps.recentEvents?.(live.slug, 1000).some((e) => e.type === "capability-unsupported" && e.runId === live.runId && e.lock === live.lock && e.capability === capability)
-  for (const need of unmet) {
-    const report = capabilityReport(reporting, need)
-    if (!said(report.capability))
-      deps.store.ledger(live.slug, { type: "capability-unsupported", runId: live.runId, lock: live.lock, harness: report.harness, harnessVersion: report.harnessVersion, capability: report.capability, neededBy: report.neededBy, remedy: report.remedy, text: report.text, source: "tick" })
-    // The owner's approval is logged with the hold below; the log says every other need here.
-    if (need.capability !== "humanApproval") log.push(`goal ${live.slug}: ${report.text}`)
-  }
-  const unapproved = unmet.find((need) => need.capability === "humanApproval")
-  if (unapproved) {
-    // Nothing is recorded, the run is left as it was, and the session is held.
-    log.push(`goal ${live.slug}: not driven from ${identity.name} - ${capabilityReport(reporting, unapproved).text}`)
-    return { stdout: HOLD, log, harness }
-  }
-
   // A run left `verifying` by a tick that died before its verdict goes back to `running`, with a verdict saying what
   // happened, once no tick could still be verifying; the claim was consumed, so the agent claims again. Only when the run's
   // last `verify-start` was written by a tick AND carries the run revision that tick recorded, matching run.json: an
@@ -576,6 +573,49 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   // tick that is verifying owns the run until its verdict lands (or its death is detected above).
   if (live.status === "verifying") {
     log.push(`goal ${live.slug} is verifying in another tick; holding without recording a turn`)
+    return { stdout: HOLD, log, harness }
+  }
+
+  let read: { contract?: Contract; text: string; lock?: string; editedText?: string; integrity?: string } | undefined
+  try {
+    read = readTickContract()
+  } catch (error) {
+    log.push(`could not read the contract for ${live.slug} (${why(error)}); holding`)
+    return { stdout: HOLD, log, harness }
+  }
+  if (read?.integrity) {
+    log.push(`goal ${live.slug}: INTEGRITY: ${read.integrity}`)
+    return { stdout: HOLD, log, harness }
+  }
+  if (!read?.contract) {
+    log.push(`goal ${live.slug} has no readable contract; holding`)
+    return { stdout: HOLD, log, harness }
+  }
+  const contract = read.contract
+
+  // ── 0. SAY what this harness cannot give the goal: every unmet need, each said once per run, lock and capability, as a
+  // structured report with the harness's name (T210). Keyed on the declared capability, never a harness name. What follows
+  // depends on the need. An approval the worker cannot forge, unmet, holds the session here: a goal started where it could
+  // run and continued by a Stop here cannot meet a human criterion honestly. A verifier unmet does not hold: the goal goes
+  // on, and at verification the criterion's detail is this report (tickVerification hands it to verifyClaim). A continuation
+  // unmet keeps its own refusal further down.
+  // Review of #164: when the dispatcher declared nothing recognizable and the run records its own producer (Hermes and
+  // Antigravity have no dispatcher value), the reports name that recorded harness, which is the one the owner can act on.
+  const unmet = missingCapabilities(adapter, contract)
+  const reporting = reportingAdapter(adapter, live.harness)
+  // A Stop arrives many times for a held run; each reason is said once per run and lock.
+  const said = (capability: string) => deps.recentEvents?.(live.slug, 1000).some((e) => e.type === "capability-unsupported" && e.runId === live.runId && e.lock === live.lock && e.capability === capability)
+  for (const need of unmet) {
+    const report = capabilityReport(reporting, need)
+    if (!said(report.capability))
+      deps.store.ledger(live.slug, { type: "capability-unsupported", runId: live.runId, lock: live.lock, harness: report.harness, harnessVersion: report.harnessVersion, capability: report.capability, neededBy: report.neededBy, remedy: report.remedy, text: report.text, source: "tick" })
+    // The owner's approval is logged with the hold below; the log says every other need here.
+    if (need.capability !== "humanApproval") log.push(`goal ${live.slug}: ${report.text}`)
+  }
+  const unapproved = unmet.find((need) => need.capability === "humanApproval")
+  if (unapproved) {
+    // Nothing is recorded, the run is left as it was, and the session is held.
+    log.push(`goal ${live.slug}: not driven from ${identity.name} - ${capabilityReport(reporting, unapproved).text}`)
     return { stdout: HOLD, log, harness }
   }
 
@@ -677,7 +717,8 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       let outcome: VerifyOutcome
       try {
         // T212: the checks get only the time this tick has left, so a slow one fails by name instead of being cut off with the tick.
-        outcome = await deps.verify(live, contract, read.text, tickBudget(deadlineAt, clock, deadlineMs))
+        // T373: with the locked snapshot contract, pass the diverged disk text so the lock check still reports INTEGRITY.
+        outcome = await deps.verify(live, contract, read.editedText ?? read.text, tickBudget(deadlineAt, clock, deadlineMs))
       } finally {
         interrupting = undefined
       }
