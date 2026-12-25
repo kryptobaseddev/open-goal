@@ -589,12 +589,22 @@ export class GoalApp {
   }
 
   /** Hold released runs in memory again (one session's, or all): an owner act, a launch, a session event or a worker tool acts on the disk copy as it did on memory. */
-  private rehold(sessionID?: string) {
-    for (const sid of sessionID === undefined ? [...this.released.keys()] : [sessionID]) {
-      const disk = this.releasedRun(sid)
-      this.released.delete(sid)
-      if (disk && !this.runs.has(sid)) { this.runs.set(sid, disk); this.reheld.add(sid) }
-    }
+  private rehold(sessionID: string, arm = false) {
+    const disk = this.releasedRun(sessionID)
+    this.released.delete(sessionID)
+    if (!disk || this.runs.has(sessionID)) return
+    this.runs.set(sessionID, disk)
+    // A session event's turn re-arms it at its end; a start re-arms it now, so it is released again if it still waits.
+    if (arm) this.armReviewGrace(disk)
+    else this.reheld.add(sessionID)
+  }
+
+  /** An owner act resolved this released run from disk and holds it again: its record goes and its grace re-arms. No other released run is touched. */
+  private unrelease(state: RunState) {
+    if (this.released.get(state.sessionID)?.runId !== state.runId) return
+    this.released.delete(state.sessionID)
+    const held = this.runs.get(state.sessionID)
+    if (held?.runId === state.runId) this.armReviewGrace(held)
   }
 
   /** At the end of a turn in a session whose released run was held again, the grace releases it again once that turn is done (it re-presents nothing). */
@@ -1012,10 +1022,9 @@ export class GoalApp {
   private async prepareLaunch(sessionID: string, slug: string, fresh: boolean) {
     const loaded = this.load(slug)
     if ("error" in loaded) throw new Error(loaded.error)
-    this.rehold()
-    const here = this.runs.get(sessionID)
+    const here = this.runs.get(sessionID) ?? this.releasedRun(sessionID)
     if (!fresh && here && !isTerminal(here.status)) throw new Error(`This session owns ${here.slug}; choose a fresh session rather than replacing a live goal.`)
-    if ([...this.runs.values()].some((s) => s.slug === slug && !isTerminal(s.status))) throw new Error(`Goal ${slug} is already live; manage it instead of launching again.`)
+    if (this.heldRuns().some((s) => s.slug === slug && !isTerminal(s.status))) throw new Error(`Goal ${slug} is already live; manage it instead of launching again.`)
     if (this.launches.all().some((p) => p.status === "executing" && (p.slug === slug || p.sessionID === sessionID))) throw new Error("A launch admission is already starting; inspect its receipt before preparing another review.")
     const { contract, lock } = loaded
     // Inventory and intent/outcome triage run before a new goal is staged: a duplicate is refused, naming the existing target.
@@ -1176,9 +1185,8 @@ export class GoalApp {
       if (reviewed.issuerPID !== process.pid && processAlive(reviewed.issuerPID)) throw new Error("Another live server owns the displayed launch review; nothing started.")
       if ([...this.launches.all(), ...this.decisions.all(), ...this.amendmentReviews.all()].some((p) => p.ownerMessageID === source.id))
         throw new Error("That actual owner message was already consumed; no launch replayed.")
-      this.rehold()
-      if ([...this.runs.values()].some((state) => state.slug === slug && !isTerminal(state.status))) throw new Error("That goal is already live; no new run or approval was created.")
-      const here = this.runs.get(sessionID)
+      if (this.heldRuns().some((state) => state.slug === slug && !isTerminal(state.status))) throw new Error("That goal is already live; no new run or approval was created.")
+      const here = this.runs.get(sessionID) ?? this.releasedRun(sessionID)
       if (here && !isTerminal(here.status)) throw new Error("This session owns a live goal; manage it or choose an exact native fresh-session review. No chat launch or replacement was inferred.")
       // A native form holds no turn and stays open, so only it is set aside here (any other pending form still refuses); it is cancelled once the owner message is bound.
       const reviewForm = reviewed.formID && this.nativeReviewForms.has(reviewed.formID) ? reviewed.formID : undefined
@@ -1598,7 +1606,9 @@ export class GoalApp {
    *  which already holds it (the queue is not reentrant). */
   private async startGoalLocked(sessionID: string, slug: string, source: "command" | "tool", options: StartOptions = {}): Promise<string> {
     // Admission is shared with the runtime's bin (src/engine/start.ts): same checks, same order, row written before anything announces it.
-    this.rehold()
+    // T195: admission sees this session's released run and the named goal's, held again; other released runs stay released.
+    this.rehold(sessionID, true)
+    for (const [sid, released] of [...this.released]) if (released.slug === slug) this.rehold(sid, true)
     const ports: StartPorts = { root: this.root, runs: this.runs, store: this.store, cache: this.loaded, launches: () => this.launches.all(), witness: (state) => this.witnessLineage(state), hostRecord: (state, exec) => void writeStartRecord(this.attr, state, exec) }
     const admitted = await admitStart(ports, {
       slug,
@@ -2380,8 +2390,6 @@ export class GoalApp {
 
   async ownerAct(sessionID: string, action: "pause" | "resume" | "abort" | "verify" | "approve" | "reject" | "amend" | "archive" | "attach" | "start" | "start-next" | "decompose" | "revert" | "rebase" | "bless" | "rebind" | "migrate", arg?: string, via: "form" | "dialog" = "dialog", decisionId?: string, source: "command" | "rpc" | "form" = "rpc"): Promise<{ ok: boolean; message: string }> {
     return this.serial(async () => {
-      // T195: an owner act sees released runs as it saw them in memory.
-      this.rehold()
       const pending = this.pendingDecisions.get(sessionID)
       const request = this.decisions.get(decisionId ?? pending?.id ?? "")
       if (decisionId && (!request || request.sessionID !== sessionID)) return { ok: false, message: "Unknown decision or wrong owner session; nothing executed." }
@@ -2398,7 +2406,7 @@ export class GoalApp {
         // ...and to the baseline they were offered on: a bless or rebase offered
         // before the baseline moved must not move it again (or back).
         const baseMoved = STATUS_FREE_KINDS.has(request.kind) && typeof request.extra.base === "string"
-          && [...this.runs.values()].find((s) => s.runId === target.runId)?.base.commit !== request.extra.base
+          && this.heldRuns().find((s) => s.runId === target.runId)?.base.commit !== request.extra.base
         if (current.lock !== target.lock || current.runId !== target.runId || current.sessionID !== target.sessionID || statusMoved || baseMoved) {
           this.decisions.close(request.id, { status: "failed", result: "Decision target changed since review; inspect and request a new decision." }, "failed", "Decision target changed since review; nothing executed.")
           this.withdrawDecisionForm(request, { any: true })
@@ -2806,7 +2814,7 @@ export class GoalApp {
       }
       // "Decompose with CLEO" lands the decomposition prompt in this session; the next turn files follow-ups as CLEO tasks.
       if (action === "decompose") {
-        const state0 = this.runs.get(sessionID)
+        const state0 = this.runs.get(sessionID) ?? this.releasedRun(sessionID)
         const slug = state0?.slug ?? (arg ?? "").trim()
         const cleo = await cleoFacts(this.root, defaultRunner)
         if (!cleo) return { ok: false, message: "No .cleo workspace in this project — install CLEO first, then Decompose works as an act." }
@@ -2836,7 +2844,7 @@ export class GoalApp {
       }
       // Attach pulls a live goal into this session; the run keeps its ledger, evidence and progress, only the owning session moves.
       if (action === "attach") {
-        const currentHere = this.runs.get(sessionID)
+        const currentHere = this.runs.get(sessionID) ?? this.releasedRun(sessionID)
         if (currentHere && !isTerminal(currentHere.status)) return { ok: false, message: `This session already has goal "${currentHere.slug}" (${currentHere.status}). Abort it first with /goal abort.` }
         const slug = selected?.slug ?? (arg ?? "").trim().split(/\s+/)[0]
         if (!slug) {
@@ -2966,13 +2974,17 @@ export class GoalApp {
         return { ok: false, message: `Session ${state.sessionID} already owns a different live goal; nothing executed.` }
       if (!state) {
         // With no goal here, infer the target before asking: the named goal, else the unique staked goal needing the owner, else the unique live goal.
-        const live = [...this.runs.values()].filter((r) => !isTerminal(r.status))
+        const live = this.heldRuns().filter((r) => !isTerminal(r.status))
         const target = resolveOwnerTarget({ action, arg, live, owned: this.ownedSlugs(sessionID, live), known: new Set([...this.store.slugs(), ...this.store.archivedSlugs()]) })
         if ("state" in target) { state = target.state; arg = target.arg }
         else if (target.refusal === "not-live") return { ok: false, message: `No live goal "${target.slug}". Live goal(s): ${live.map((r) => r.slug).join(", ") || "none"}.` }
         else if (!live.length) return { ok: false, message: "No goal in this session. Start one with /goal start <slug> or write one with /goal new <what you want>." }
         else return { ok: false, message: ownerTargetRefusal(action, target.owned, target.waiting, live.length) }
       }
+      // T195: the run this act resolved is held again if it was released (its grace re-arms); no other released run is touched.
+      if (!isTerminal(state.status) && !adopt(this.runs, state) && this.runs.get(state.sessionID)?.runId !== state.runId)
+        return { ok: false, message: `Session ${state.sessionID} already owns a different live goal; nothing executed.` }
+      this.unrelease(state)
       const refused = await ownerActionGuard(this.ownerActionHost, { sessionID, action, arg, state })
       if (refused) return refused
       const contract = this.contractOf(state)

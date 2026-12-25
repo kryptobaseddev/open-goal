@@ -339,6 +339,38 @@ test("a restart past the grace with the form still open announces the decision o
   await b.stop()
 })
 
+test("an owner act, a launch or a start on another goal leaves a released run released", async () => {
+  const { app } = await reviewWaiting()
+  app.admit = async () => {}
+  await release(app)
+  // A second goal, paused in another session, and a third goal not started yet.
+  for (const slug of ["other", "third"]) {
+    mkdirSync(app.store.locate(slug), { recursive: true })
+    writeFileSync(join(app.store.locate(slug), "goal.yaml"), GOAL.replace("id: demo", `id: ${slug}`).replace("title: demo goal", `title: ${slug} goal`))
+  }
+  const read = app.store.readContract("other")
+  const other = initialRun(read.contract, { sessionID: "ses_c", runId: "run_o", lock: read.lock, harness: OPENCODE_ADAPTER.identity() })
+  setStatus(other, "paused", "paused by you")
+  app.store.writeRun(other)
+  const stillReleased = () => {
+    expect(app.runs.has("ses_a")).toBe(false)
+    expect(app.released.get("ses_a")).toEqual({ slug: "demo", runId: "run_a" })
+    expect(app.reheld.has("ses_a")).toBe(false)
+    expect(app.timers.has(KEY)).toBe(false)
+  }
+  expect((await app.ownerAct("ses_b", "resume", "other")).message).toContain("other")
+  stillReleased()
+  await app.prepareLaunch("ses_b", "third", false).catch(() => {})
+  stillReleased()
+  await app.startGoal("ses_d", "third", "command").catch(() => {})
+  stillReleased()
+  // The released run itself is still found from disk, and an act on it holds it again.
+  const approved = await app.ownerAct("ses_x", "approve", "C1 demo")
+  expect(approved).toMatchObject({ ok: true, message: expect.stringContaining("demo") })
+  expect(app.released.has("ses_a")).toBe(false)
+  await app.stop()
+})
+
 for (const action of ["approve", "reject"] as const) {
   test(`an owner ${action} after the release acts exactly as before it`, async () => {
     const outcomes = []
