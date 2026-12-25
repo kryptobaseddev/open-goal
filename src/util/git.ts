@@ -1029,7 +1029,7 @@ const CONVERTING_ATTRIBUTES = ["text", "eol", "crlf", "filter", "ident", "workin
 const gitFalse = (value: string | undefined) => value !== undefined && /^(false|no|off|0|)$/i.test(value.trim())
 
 /** T342: git's effective config in `dir` and the files it read; `Unsupported` for a setting under which git may convert blobs. */
-type ConfigFacts = { files: string[]; worktreeConfig: boolean }
+type ConfigFacts = { files: string[]; worktreeConfig: boolean; relativeAttrs?: string }
 async function configFacts(dir: string, env: GitEnv | undefined): Promise<ConfigFacts | Unsupported> {
   const config = await gitAsync(dir, ["config", "--list", "-z", "--show-origin", "--show-scope"], env)
   if (!config.ok) return { unsupported: "a config or attributes git could not list" }
@@ -1054,11 +1054,16 @@ async function configFacts(dir: string, env: GitEnv | undefined): Promise<Config
   if ([...values.keys()].some((key) => key === "include.path" || key.startsWith("includeif.") || (key === "extensions.worktreeconfig" && !gitFalse(values.get(key))))) {
     return { unsupported: "a config with includes or per-worktree config" }
   }
+  let relativeAttrs: string | undefined
   for (const key of ["core.attributesfile", "core.excludesfile"]) {
     const value = values.get(key)
-    if (value) files.add(resolve(dir, value.replace(/^~(?=\/)/, (env ?? process.env).HOME ?? "~")))
+    if (!value) continue
+    const expanded = value.replace(/^~(?=\/)/, (env ?? process.env).HOME ?? "~")
+    files.add(resolve(dir, expanded))
+    // T379 round 3: a relative core.attributesFile is resolved in each worktree, not only in the main tree.
+    if (key === "core.attributesfile" && !expanded.startsWith("/") && !expanded.startsWith("~")) relativeAttrs = expanded
   }
-  return { files: [...files], worktreeConfig: values.has("extensions.worktreeconfig") && !gitFalse(values.get("extensions.worktreeconfig")) }
+  return { files: [...files], worktreeConfig: values.has("extensions.worktreeconfig") && !gitFalse(values.get("extensions.worktreeconfig")), ...(relativeAttrs ? { relativeAttrs } : {}) }
 }
 
 /** T342: whether any tracked path has an attribute under which git's blob may differ from its raw bytes. */
@@ -1076,13 +1081,15 @@ async function attrsOk(dir: string, tracked: string[], env: GitEnv | undefined):
 async function conversionAnswers(top: string, self: TreeDetail, trees: { path: string; detail: TreeDetail }[], env: GitEnv | undefined): Promise<{ files: string[] }[] | Unsupported> {
   const root = await configFacts(top, env)
   if (isUnsupported(root)) return root
-  // Any .gitattributes file in a worktree, even an ignored one, can change its conversion rules.
+  // Any .gitattributes file in a worktree, even an ignored one or one deleted from disk but still in the index, can
+  // change its conversion rules; a relative core.attributesFile is also per-worktree.
   const treeHasAttrs = (path: string, detail: TreeDetail) => {
+    if ((detail.tracked ?? []).some((rel) => basename(rel) === ".gitattributes")) return true
     const dirs = new Set<string>([path])
     for (const rel of detail.tracked ?? []) for (let d = dirname(rel); d !== "." && d !== ""; d = dirname(d)) dirs.add(join(path, d))
     return [...dirs].some((dir) => existsSync(join(dir, ".gitattributes")))
   }
-  const perTreeAttrs = treeHasAttrs(top, self) || trees.some(({ path, detail }) => treeHasAttrs(path, detail))
+  const perTreeAttrs = Boolean(root.relativeAttrs) || treeHasAttrs(top, self) || trees.some(({ path, detail }) => treeHasAttrs(path, detail))
   if (!perTreeAttrs) {
     // No worktree has its own .gitattributes: the shared/global attributes rules decide every path, so one check-attr over all paths.
     const union = new Set<string>()
@@ -1093,13 +1100,15 @@ async function conversionAnswers(top: string, self: TreeDetail, trees: { path: s
     return [{ files: root.files }]
   }
   // Per-worktree attributes can differ: check every worktree against its own attributes files (never shared).
+  const files = new Set(root.files)
+  if (root.relativeAttrs) for (const { path } of trees) files.add(resolve(path, root.relativeAttrs))
   const bad = await attrsOk(top, self.tracked ?? [], env)
   if (bad) return bad
   for (const { path, detail } of trees) {
     const other = await attrsOk(path, detail.tracked ?? [], env)
     if (other) return other
   }
-  return [{ files: root.files }]
+  return [{ files: [...files] }]
 }
 
 /** A measured fingerprint's probe, kept when every path in it is older than the git calls (minus the racy window), or is a derivable
