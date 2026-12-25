@@ -88,6 +88,11 @@ export type CleoRollup = {
 export declare const STATUS_SCHEMA_VERSION = 1
 export type StatusCriterion = { id: string; statement: string; status: CriterionStatus; essential: boolean; invariant: boolean; by: string | null; detail: string | null }
 
+/** T368: one locked plan step, in contract order, with its run.json status. */
+export type GoalPlanStep = { id: string; title: string; status: "pending" | "active" | "done" }
+/** T368: the last progress note from run.json, with `next` absent when none was recorded. */
+export type GoalProgress = { note: string; next?: string; at: number; turn: number }
+
 /** T345: a run bound to a harness session: the bound session, how many Stops came from it (0 = none arrived), and a note. */
 export type BoundRunStatus = {
   harness: string
@@ -123,6 +128,9 @@ export type GoalStatusJson = {
   criteria: StatusCriterion[]
   proven: number
   total: number
+  steps: GoalPlanStep[] | null
+  stepsReason?: string
+  progress: GoalProgress | null
   cleo?: CleoRollup
   workstreams?: Array<{ id: string; title: string; task: string; worker: string; done_when: string; status: string; reason?: string; at?: number }>
   workstreamsProven?: { total: number; accepted: number; rejected: number; pending: number; proven: boolean }
@@ -151,6 +159,9 @@ export type GoalStateJson = {
   turn: number | null
   lastTick: { at: number; turn: number } | null
   holds: GoalHold[]
+  steps: GoalPlanStep[] | null
+  stepsReason?: string
+  progress: GoalProgress | null
   updatedAt: number | null
   provenance?: StartProvenance
   bound?: BoundRunStatus

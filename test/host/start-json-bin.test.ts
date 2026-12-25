@@ -88,6 +88,8 @@ describe.skipIf(!Bun.which("node"))("node dist/cli.js start --json (T266)", () =
       turn: 0,
       lastTick: null,
       holds: [],
+      steps: [],
+      progress: null,
       updatedAt: expect.any(Number),
       // T345: a run started for a session is sealed to it; status names the bound session and that no Stop arrived yet.
       bound: { harness: "unknown", sessionID: "ses_worker", at: expect.any(Number), stops: 0, seen: false, note: "bound to harness session ses_worker; no Stop from it has arrived" },

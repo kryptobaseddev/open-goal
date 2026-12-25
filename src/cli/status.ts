@@ -1,7 +1,6 @@
 // `cleo-goal status --json`: the read contract CLEO parses (schemaVersion 1).
 // CLEO never reads run.json directly; this is the only shape it relies on, so
 // a field change here is a schemaVersion bump.
-import { parseContract } from "../contract/provider"
 import type { Contract } from "../contract/types"
 import { budgetUse, newestRun, type CriterionStatus, type RunState, type Status } from "../engine/state"
 import type { HarnessIdentity } from "../engine/harness-identity"
@@ -9,9 +8,9 @@ import { aggregate, workstreamRows } from "../engine/workstreams"
 import { cleoReader, readRollup, rollupInput, type CleoReader, type CleoRollup, type CleoRollupTargets, type GoalCriterionRollup } from "../engine/cleo-rollup"
 import { Store } from "../engine/store"
 import { cleoRunner } from "./cleo-runner"
-import { boundStatusOf, goalState, strandedVerification, type BoundRunStatus, type GoalStateJson, type StrandedVerification } from "./goal-state"
+import { boundStatusOf, goalState, planStepsOf, progressOf, readLockedContract, strandedVerification, type BoundRunStatus, type GoalPlanStep, type GoalProgress, type GoalStateJson, type StrandedVerification } from "./goal-state"
 
-export { GoalStateError, GOAL_STATE_SCHEMA, type BoundRunStatus, type GoalStateJson, type GoalHold, type StrandedVerification } from "./goal-state"
+export { GoalStateError, GOAL_STATE_SCHEMA, type BoundRunStatus, type GoalPlanStep, type GoalProgress, type GoalStateJson, type GoalHold, type StrandedVerification } from "./goal-state"
 export type { CleoReader, CleoTaskRecord, CleoEvidenceAtom, CleoSagaMember, CleoSagaCounts, CleoRollup } from "../engine/cleo-rollup"
 
 export const STATUS_SCHEMA_VERSION = 1
@@ -44,6 +43,13 @@ export type GoalStatusJson = {
   criteria: StatusCriterion[]
   proven: number
   total: number
+  /** T368: the locked plan's steps (id, title, status) in contract order; [] when none; null when no locked contract
+   *  could be read, with `stepsReason` saying why. */
+  steps: GoalPlanStep[] | null
+  /** T368: why `steps` is null; absent when steps is an array. */
+  stepsReason?: string
+  /** T368: the last progress note and next action recorded in run.json; null when none. */
+  progress: GoalProgress | null
   /** The read-only CLEO evidence rollup; present only when the contract has a `cleo:` block and CLEO answered. */
   cleo?: CleoRollup
   /** Declared workstreams; a run without workstreams omits the field. */
@@ -66,6 +72,8 @@ const NONE: GoalStatusJson = {
   criteria: [],
   proven: 0,
   total: 0,
+  steps: [],
+  progress: null,
   budget: { ratio: 0, parts: [] },
   verdict: null,
   blocker: null,
@@ -78,29 +86,31 @@ export function selectRun(store: Store): RunState | undefined {
   return newestRun(runs) ?? newestRun(runs, false)
 }
 
-/** The contract generation the run locked (the disk copy may have moved on). */
-function lockedContract(store: Store, run: RunState): Contract | undefined {
-  const disk = store.readContract(run.slug)
-  if (disk?.contract && disk.lock === run.lock) return disk.contract
-  try {
-    return parseContract(store.lockedText(run.slug, run.runId, run.lock), { slug: run.slug }).contract ?? disk?.contract
-  } catch {
-    return disk?.contract
-  }
-}
-
-/** The run and its locked contract, read once per call and shared by the rollup input and the reply. */
-export type StatusView = { run: RunState; contract: Contract | undefined } | undefined
+/** The run and its locked contract, read once per call and shared by the rollup input and the reply. `contract` keeps
+ *  the prior status read's fallback for criteria/budget; `stepsContract` is strict: the locked contract only, never an
+ *  unlocked changed goal.yaml, with `stepsReason` when unavailable. */
+export type StatusView = { run: RunState; contract: Contract | undefined; stepsContract: Contract | undefined; stepsReason?: string } | undefined
 
 export function statusView(store: Store): StatusView {
   const run = selectRun(store)
-  return run ? { run, contract: lockedContract(store, run) } : undefined
+  if (!run) return undefined
+  const locked = readLockedContract(store, run)
+  let contract = locked.contract
+  if (!contract) {
+    try {
+      contract = store.readContract(run.slug)?.contract
+    } catch {
+      contract = undefined
+    }
+  }
+  return { run, contract, stepsContract: locked.contract, stepsReason: locked.reason }
 }
 
 /** Build the status reply for the project the store belongs to. */
 export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: CleoRollup } = {}, view: StatusView = statusView(store)): GoalStatusJson {
   if (!view) return NONE
   const { run, contract } = view
+  const steps = planStepsOf(view.stepsContract, run)
   const declared = contract
     ? [...contract.criteria.map((c) => ({ c, invariant: false })), ...contract.invariants.map((c) => ({ c, invariant: true }))]
     : []
@@ -146,6 +156,9 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     criteria,
     proven: states.filter((c) => c.status === "pass").length,
     total: states.length,
+    steps,
+    ...(steps === null ? { stepsReason: view.stepsReason ?? "the locked contract is unavailable" } : {}),
+    progress: progressOf(run),
     ...(extras.cleo ? { cleo: extras.cleo } : {}),
     ...(workstreams.length ? { workstreams, workstreamsProven: aggregate(Object.values(run.workstreams ?? {})) } : {}),
     budget: { ratio: budget.ratio, parts: budget.parts.map((p) => ({ name: p.name, used: p.used, limit: p.limit })) },
