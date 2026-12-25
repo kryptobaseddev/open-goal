@@ -1403,3 +1403,31 @@ test("T388 re-review: BRE grep filters, $(...) argument lists, parallel/fd exec,
     ["grep scoped to src to xargs", "grep -rl foo src | xargs rm"],
   ] as const) expect(t360(command), tag).toEqual([])
 })
+
+test("T388 classification: outside-project targets, scoped git status and filter scripts narrow false positives", () => {
+  const root = scratchDir()
+  mkdirSync(join(root, ".opencode", "goals"), { recursive: true })
+  mkdirSync(join(root, ".cleo", "goals"), { recursive: true })
+  mkdirSync(join(root, "src"), { recursive: true })
+  const run = (command: string) => targetPaths("shell", { command }, T360_ALL, [], T360_ARCHIVES, root)
+  for (const [tag, command] of [
+    ["temp log with loop variable", 'SP=/private/tmp/scratch; for id in $(gh api x); do gh api y > $SP/log-$id.txt; done'],
+    ["temp path with basename substitution", 'for f in src/a.ts src/b.ts; do node $f > /private/tmp/out/$(basename $f).log; done'],
+    ["home tilde target with substitution", 'T=~/.local/share/out; echo hi > $T/$(echo x | cut -d" " -f1).txt'],
+    ["git status non-store pathspec substitution", 'git checkout -- $(git status --short dist | awk \'{print $2}\' | grep -v "^dist/mcp.js$")'],
+    ["awk non-store filter then xargs", 'git status --short dist | awk \'{print $2}\' | grep -v "^dist/mcp.js$" | xargs rm'],
+    ["git merge-base substitution", "echo $(git merge-base origin/main HEAD)"],
+    ["eval static loop variable", 'for g in "lint.mjs --check"; do eval "node scripts/$g"; done'],
+    ["sed multiple -e scripts", "sed -i '' -e 's/a/b/' -e 's/c/d/' src/file.ts"],
+    ["function body arguments only", 'f(){ rm -rf "$1"; }; cd /tmp && f /tmp/out'],
+    ["case statement watch loop", 'for x in a; do case "$x" in a) echo .opencode/goals;; esac; done'],
+    ["xargs after separate echo", 'echo "DUP $f"; xargs pnpm biome check < /tmp/list'],
+    ["xargs read-only find", "ls . | xargs -I{} find {} -name x"],
+    ["xargs tee stderr scoped grep", 'grep -rl x src | tee /dev/stderr | xargs sed -i "s/a/b/"'],
+  ] as const) expect(run(command), tag).toEqual([])
+  // A dynamic file name under a known non-store project subdirectory is allowed; at the root or under a store it still fails closed.
+  const live = (command: string) => run(command).some((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  expect(run('for j in $(gh api jobs); do echo x > src/log-$j.txt; done')).toEqual([])
+  for (const command of ['for j in $(gh api jobs); do echo x > log-$j.txt; done', 'for j in $(gh api jobs); do echo x > .opencode/$j.txt; done'])
+    expect(live(command), command).toBe(true)
+})

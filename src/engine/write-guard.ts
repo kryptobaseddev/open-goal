@@ -1768,7 +1768,7 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
               break
             }
           }
-          while (t.length && NAME_VALUE.test(t[0]!)) {
+          while (t.length && (NAME_VALUE.test(t[0]!) || /^[^=\s]+=[\s\S]*$/.test(t[0]!))) {
             const a = t.shift()!
             prefixAssignments.push(a)
             applyAssignment(a)
@@ -2489,6 +2489,66 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (base.startsWith("/")) return mapAbs(canonicalAbs(join(base, rawValue)))
     return { path: tidy(join(base === "" ? "." : base, rawValue)) }
   }
+  // T388 re-review narrowing: a write path whose known leading directory is already outside the project root (a temp/log
+  // path, another worktree, a home archive) cannot reach this project's goal stores by accident. Dynamic tails are judged
+  // only when the static prefix stays inside the project; unknown roots still fail closed.
+  const dirOutsideProject = (baseDir: Dir): boolean => {
+    if (!rootAbs) return false
+    if (baseDir.outside) return true
+    const base = baseDir.base
+    if (!base || !base.startsWith("/")) return false
+    const abs = canonicalAbs(base)
+    if (abs === rootAbs || abs.startsWith(`${rootAbs}/`)) return false
+    if (abs === "/" || rootAbs.startsWith(`${abs}/`)) return false
+    return true
+  }
+  const wordOutsideProject = (word: string, baseDir: Dir = here): boolean => {
+    if (!rootAbs) return false
+    const expanded = expand(word).raw
+    // An unknown whole variable has an empty raw spelling; keep the word so its dynamic lead is seen.
+    let raw = expanded && expanded.trim() ? expanded : word
+    if (raw.startsWith("~")) {
+      const home = getHomeAbs()
+      if (home) raw = home + raw.slice(1)
+    }
+    const dyn = raw.search(/[$`*?[{\x01\x02\x05\x06]/)
+    if (dyn === 0) return dirOutsideProject(baseDir)
+    const prefix = dyn > 0 ? raw.slice(0, dyn) : raw
+    if (!prefix) return false
+    const slash = prefix.lastIndexOf("/")
+    const dirPart = slash < 0 ? "." : prefix.slice(0, slash) || "/"
+    let abs: string | undefined
+    if (dirPart.startsWith("/")) abs = canonicalAbs(dirPart)
+    else if (baseDir.outside) return true
+    else if (baseDir.base?.startsWith("/")) abs = canonicalAbs(join(baseDir.base, dirPart))
+    else return false
+    if (!abs) return false
+    if (abs === rootAbs || abs.startsWith(`${rootAbs}/`)) return false
+    if (abs === "/" || rootAbs.startsWith(`${abs}/`)) return false
+    return true
+  }
+  // A dynamic file name under a known project subdirectory that is not a goal-store ancestor (e.g. `.capture/log-$id.log`)
+  // cannot land in `.opencode/goals` or `.cleo/goals` by accident; only paths at the root or under a store stay fail-closed.
+  const wordInNonStoreSubdir = (word: string, baseDir: Dir = here): boolean => {
+    if (!rootAbs) return false
+    const expanded = expand(word).raw
+    const raw = expanded && expanded.trim() ? expanded : word
+    const dyn = raw.search(/[$`*?[{\x01\x02\x05\x06]/)
+    if (dyn <= 0) return false
+    const prefix = raw.slice(0, dyn)
+    if (!prefix || prefix.endsWith("/") || /(?:^|\/)\.\.(?:\/|$)/.test(prefix)) return false
+    const slash = prefix.lastIndexOf("/")
+    const dirPart = slash < 0 ? "." : prefix.slice(0, slash) || "/"
+    if (dirPart === "." || dirPart === "") return false
+    let abs: string | undefined
+    if (dirPart.startsWith("/")) abs = canonicalAbs(dirPart)
+    else if (baseDir.base?.startsWith("/")) abs = canonicalAbs(join(baseDir.base, dirPart))
+    if (!abs) return false
+    const rel = abs === rootAbs ? "" : abs.startsWith(`${rootAbs}/`) ? abs.slice(rootAbs.length + 1) : undefined
+    if (!rel) return false
+    const first = rel.split("/")[0]!
+    return first !== ".opencode" && first !== ".cleo"
+  }
   // `reach`: 0 the path alone; 1 a parent of a live store too (find, xargs, git, chmod -R); 2 the project root as well (rm, mv).
   // A parent answers a live store only: an archive is guarded for writes into it, not for a parent's removal.
   // `baseDir` resolves relative operands (git -C moves git's cwd); `skipArchives` keeps archives out of git clean and stash.
@@ -2526,6 +2586,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   const write = (word: string, reach: 0 | 1 | 2 = 0, baseDir: Dir = here, skipArchives = false, ancestorRemoval = false) => {
     if (!word || word === "-" || /^&?[0-9]+$/.test(word) || /^\/dev\//.test(word)) return
     if (temporary(word)) return
+    if (/[$`*?[{\x01\x02\x05\x06]/.test(word) && wordOutsideProject(word, baseDir)) return
     // T388 re-review (b): an argument list produced by an unbounded command substitution/backtick feeding a write is unseen.
     if (/\$\(|`/.test(word)) {
       const subs = substitutionContentsOfWord(word)
@@ -2571,7 +2632,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         })
       // T388 review: a write target built from an unseen read/set/readarray/array value (even with a suffix like $a[0] or $D/x) fails closed.
       if (value === undefined && unknownVar) {
-        addLiveFailClosed()
+        if (!wordInNonStoreSubdir(word, baseDir)) addLiveFailClosed()
         return
       }
       const spelling = value ?? raw
@@ -2834,6 +2895,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     const sub = args[i]
     if (!sub) return false
+    // merge-base prints only commit object names, never file paths.
+    if (sub === "merge-base") return false
     const rest = args.slice(i + 1)
     const dash = rest.indexOf("--")
     const after = dash >= 0 ? rest.slice(dash + 1) : []
@@ -2845,6 +2908,23 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       }
       // `git ls-files src` / `git grep x src` without --: treat a trailing non-option path conservatively unless sub is ls-files.
       if (sub === "ls-files") return gitLsFilesCouldNameStore(args)
+      // `git status --short dist`: git status's only positional arguments are pathspecs; a non-store pathspec cannot emit store paths.
+      if (sub === "status") {
+        const positionals: string[] = []
+        for (let k = 0; k < rest.length; k++) {
+          const a = rest[k]!
+          if (a === "--") break
+          if (a.startsWith("-")) {
+            if (["-u", "--untracked-files", "--ignored", "--column"].includes(a)) {
+              const next = rest[k + 1]
+              if (next !== undefined && /^(?:no|normal|all|traditional|dirty|untracked|matching|always|never|auto)$/.test(next)) k++
+            }
+            continue
+          }
+          positionals.push(a)
+        }
+        if (positionals.length && positionals.every(outsideStorePath)) return false
+      }
       return true
     }
     // Other git commands may print a path (rev-parse --show-toplevel, diff --no-index, etc.).
@@ -2928,10 +3008,56 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         if (!started) started = true
       } else if (transformStage(n)) {
         possible = true
+      } else if (n === "tee") {
+        // tee copies its stdin to stdout and files; it does not create new paths for xargs. (Its destinations are writes.)
       } else if (filterStage(n)) {
         if (s.stdin === undefined && !started) possible = true
         // A filter fed by a safe upstream stays safe; a file operand on sed/awk/perl reads content, so remain conservative.
-        if (s.stdin === undefined && /^(?:sed|awk|gawk|perl)$/.test(n) && args.some((a) => !a.startsWith("-"))) possible = true
+        // The script argument itself is not an input file: awk/sed/perl scripts are followed by optional file operands.
+        if (s.stdin === undefined && /^(?:sed|awk|gawk|perl)$/.test(n)) {
+          let ai = 0
+          let scriptSeen = false
+          let fileInput = false
+          let awkBraces = 0
+          while (ai < args.length) {
+            const a = args[ai]!
+            if (awkBraces > 0) {
+              awkBraces += (a.match(/\{/g)?.length ?? 0) - (a.match(/\}/g)?.length ?? 0)
+              ai++
+              continue
+            }
+            if (a === "--") {
+              if (scriptSeen && ai + 1 < args.length) fileInput = true
+              break
+            }
+            if (a === "-v" || a === "--assign" || a === "-e" || a === "-E" || a === "-f" || a === "--expression" || a === "--file") {
+              if (a === "-e" || a === "-E" || a === "-f" || a === "--expression" || a === "--file") scriptSeen = true
+              ai += 2
+              continue
+            }
+            if (a === "") { ai++; continue }
+            if (a.startsWith("-") && a !== "-") {
+              if (a.startsWith("--expression=") || a.startsWith("--file=")) scriptSeen = true
+              else if (!a.startsWith("--") && /[eEf]/.test(a.slice(1))) {
+                const at = a.slice(1).search(/[eEf]/)
+                scriptSeen = true
+                if (!a.slice(1).slice(at + 1)) ai++
+              }
+              ai++
+              continue
+            }
+            if (!scriptSeen) {
+              scriptSeen = true
+              // Outer word tokenisation may lose the single quotes around an awk program; track its braces as script text.
+              if ((n === "awk" || n === "gawk") && a.includes("{")) awkBraces = (a.match(/\{/g)?.length ?? 0) - (a.match(/\}/g)?.length ?? 0)
+              ai++
+              continue
+            }
+            fileInput = true
+            break
+          }
+          if (fileInput) possible = true
+        }
       } else if (n === "gh" || n === "node" || n === "bun" || n === "python3" || n === "python" || n === "npm" || n === "pnpm" || n === "yarn") {
         possible = true
       } else {
@@ -2994,6 +3120,17 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     return stages
   }
+  // A command substitution whose output can never contain a slash cannot name a store path; its only possible store-shaped
+  // output is the bare top-level store directory name, which is not a write into the goal folder (and T400 covers abuse).
+  const substitutionOutputNoSlash = (stages: readonly PipeStage[]): boolean => {
+    if (stages.length !== 1) return false
+    const s = stages[0]!
+    if (s.stdin !== undefined) return false
+    const args = s.args.filter((a) => !a.startsWith("-"))
+    if (s.name === "basename" || s.name === "seq") return true
+    if (s.name === "date") return args.every((a) => !a.startsWith("+") || (!a.includes("/") && !/%[DxXc]/.test(a)))
+    return false
+  }
   const substitutionContentCouldNameStore = (content: string): boolean => {
     const trimmed = content.trim()
     if (!trimmed) return false
@@ -3009,6 +3146,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     const stages = stagesOfSubstitution(content)
     if (!stages || !stages.length) return true
+    if (substitutionOutputNoSlash(stages)) return false
     return stageCouldNameStore(stages)
   }
   const substitutionContentsOfWord = (word: string): string[] => {
@@ -3304,8 +3442,9 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (depth + extra > 8) return
     for (const ev of commandSubstitutionEvents(text, goalsRel, archives, currentCwdText(), childVars)) recurseText(ev.content, ev.vars, extra)
   }
-  // A defined shell function/alias body is checked even if the definition is the only thing in the command.
-  for (const body of shellPre.bodies) recurseWithSubs(body, vars, 2)
+  // A defined shell function that names a store is checked even if it is never called; bodies that only operate on
+  // arguments or variables are checked when called (inlined above) with the call's cwd and variables.
+  for (const body of shellPre.bodies) if (/\.(?:opencode|cleo)(?:\/|$)/.test(body) || goalsRel.some((d) => body.includes(d))) recurseWithSubs(body, vars, 2)
   const assignmentParts = (a: string): { name: string; index?: string; append: boolean; rawValue: string } | undefined => {
     const m = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]*)\])?(\+?=)([\s\S]*)$/.exec(a)
     if (!m) return undefined
@@ -3463,6 +3602,12 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     cmdOutputs = []
     const flushText = [...w, ...(cmdStdin !== undefined ? ["<", cmdStdin] : []), ...cmdHereStrings, ...outputs.flatMap((o) => [">", o])].join(" ")
     const incomingFeed = prevOp === "|" ? pipeStages : []
+    // `case WORD in PATTERN) ... ;; esac`: the header and pattern words are shell syntax, not a command; the body commands
+    // arrive as their own segments after `)`.
+    if (w[0] === "case" || (NAME_KEYWORDS.test(w[0] ?? "") && w[1] === "case")) {
+      pipeStages = [...incomingFeed, { name: "", args: [], text: flushText, ...(cmdStdin !== undefined ? { stdin: cmdStdin } : {}) }]
+      return
+    }
     const assignments: string[] = []
     let aliasDepth = 0
     let name = ""
@@ -3544,7 +3689,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
                   break
                 }
               }
-              while (w.length && NAME_VALUE.test(w[0]!)) assignments.push(w.shift()!)
+              while (w.length && (NAME_VALUE.test(w[0]!) || /^[^=\s]+=[\s\S]*$/.test(w[0]!))) assignments.push(w.shift()!)
               if (envMore) continue
             }
             continue
@@ -3660,8 +3805,21 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       let dynamicEval = false
       for (const a of args) {
         const e = expand(a)
-        if (e.value === undefined && /[$`]/.test(a)) { dynamicEval = true; break }
-        pieces.push(e.value ?? e.raw)
+        if (e.value !== undefined) { pieces.push(e.value); continue }
+        if (!/[$`]/.test(a)) { pieces.push(e.raw); continue }
+        // T388 re-review narrowing: a static loop/assigned variable has a known spelling (value left undefined only because
+        // a loop may iterate); substitute its raw spelling. Command substitutions, unset and unknown variables stay unseen.
+        if (/`|\$\(/.test(a)) { dynamicEval = true; break }
+        let ok = true
+        const expanded = a.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*|\d+)\}|\$([A-Za-z_][A-Za-z0-9_]*|\d+)/g, (m, x, y) => {
+          const v = vars.get(x ?? y)
+          if (!v || v.unknown) { ok = false; return m }
+          if (v.value !== undefined) return v.value
+          if (/`|\$\(/.test(v.raw)) { ok = false; return m }
+          return v.raw
+        })
+        if (!ok || /\$|`/.test(expanded)) { dynamicEval = true; break }
+        pieces.push(expanded)
       }
       // T388 review: eval "$(cat f)" / eval "$UNSEEN" can run any command; fail closed on unresolved eval text.
       if (dynamicEval) addLiveFailClosed()
@@ -3780,8 +3938,9 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       vars.set(args[1], val === undefined ? { value: undefined, raw: args.slice(2).join(" "), unknown: true } : { value: val, raw: args.slice(2).join(" ") })
       return
     }
-    const fed = piped
-    const fedNarrowed = pipedNarrowed
+    // xargs only reads a previous command's output when that command is actually piped into it.
+    const fed = prevOp === "|" ? piped : []
+    const fedNarrowed = prevOp === "|" ? pipedNarrowed : false
     // Path producers for xargs: find, ls, and echo/printf's static arguments (printf -v writes a variable, not stdout).
     piped = name === "find" ? findStarts(args) : name === "ls" ? (args.filter((a) => !a.startsWith("-")).length ? args.filter((a) => !a.startsWith("-")) : ["."]) : name === "echo" ? args.filter((a) => !a.startsWith("-")) : name === "printf" ? args.filter((a) => !a.startsWith("-")) : []
     piped = piped.map((p) => { const ex = expand(p); return ex.value ?? p })
@@ -3883,7 +4042,9 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
           }
         }
         if (haveInput) {
-          for (const p of feed) {
+          // A read-only find (-maxdepth/-name/-newermt, no -delete/-exec/-fprint) does not write the paths xargs feeds it.
+          const findSafe = inner === "find" && !rest.some((a) => /^-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)\b/.test(a))
+          if (!findSafe) for (const p of feed) {
             if (t380Mode && fedNarrowed && REMOVERS.test(inner)) continue
             write(p, 1, here, false, t380Mode ? !fedNarrowed : false)
           }
@@ -4259,11 +4420,36 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     const operands = args.filter((a) => !a.startsWith("-"))
     const reach = REMOVERS.test(name) ? 2 : /^(?:chmod|chown)$/.test(name) && args.some((a) => /^-[A-Za-z]*R/.test(a)) ? 1 : 0
     if (name === "sed" || name === "gsed" || name === "perl") {
-      if (args.some((a) => /^-[A-Za-z]*i/.test(a) || a.startsWith("--in-place"))) {
-        // The first operand of sed is its script, not a file; -i with a backup suffix may add an empty operand.
-        const files = name === "perl" ? operands : operands.filter((a) => a !== "").slice(1)
-        for (const p of files) write(p)
+      // Resolve the script arguments (-e/-f, or the first positional operand for sed) before treating the rest as files.
+      let inPlace = false
+      let explicitScript = false
+      let positionalSeen = false
+      const files: string[] = []
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i]!
+        if (a === "--") { files.push(...args.slice(i + 1).filter((p) => p !== "")); break }
+        if (a === "") continue
+        if (a.startsWith("--")) {
+          if (a.startsWith("--in-place")) inPlace = true
+          if (a === "--expression" || a === "--file") { explicitScript = true; i++ }
+          else if (a.startsWith("--expression=") || a.startsWith("--file=")) explicitScript = true
+          continue
+        }
+        if (a.startsWith("-") && a !== "-") {
+          const flags = a.slice(1)
+          if (flags.includes("i")) inPlace = true
+          const ef = flags.search(/[ef]/)
+          if (ef >= 0) {
+            explicitScript = true
+            if (!flags.slice(ef + 1)) i++
+          }
+          continue
+        }
+        if (name !== "perl" && !explicitScript && !positionalSeen) { positionalSeen = true; continue }
+        positionalSeen = true
+        files.push(a)
       }
+      if (inPlace) for (const p of files) write(p)
       return
     }
     if (!WRITERS.test(name)) return
@@ -4288,7 +4474,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       }
       return
     }
-    if (name === "cp" || name === "install" || name === "rsync") { if (!target && operands.length > 1) write(operands[operands.length - 1]!); return }
+    // cp/install/rsync read their sources and write only the destination; ln creates the destination link and only reads its source.
+    if (name === "cp" || name === "install" || name === "rsync" || name === "ln") { if (!target && operands.length > 1) write(operands[operands.length - 1]!); return }
     for (const p of operands) write(p, reach)
   }
   // A ( ) subshell's cd ends with it.
