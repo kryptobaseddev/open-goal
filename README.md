@@ -163,7 +163,7 @@ The first `Criteria: ` line is always marks only, so CLEO's goalContinuation mar
 
 #### Stop cost (T374)
 
-`bun run build:all && bun scripts/bench-cleo-stop.ts` times one Stop from a Claude Code session on a git repository with 170 linked worktrees and a 20-goal store (Node 26.12.1, Apple silicon, median of 20 runs, a machine loaded by other builds; measured at T381 on top of T379). Each case starts from the same run records with no stat probe kept. The exception is `active-probed`: each path first primes the probe (T339, T342) with one Stop of its own, in the same kind of process and environment it is timed in, and the bench fails unless every timed sample answered from that probe.
+`bun run build:all && bun scripts/bench-cleo-stop.ts` times one Stop from a Claude Code session on a git repository with 170 linked worktrees and a 20-goal store (Node 26.12.1, Apple silicon, median of 20 runs, a machine loaded by other builds; measured at T381 on the merged head with T379 and T383). Each case starts from the same run records with no stat probe kept. The exception is `active-probed`: each path first primes the probe (T339, T342) with one Stop of its own, in the same kind of process and environment it is timed in, and the bench fails unless every timed sample answered from that probe.
 
 The paths are:
 - the spawned `node dist/cli.js tick`
@@ -176,21 +176,20 @@ The baseline is `@cleocode/goal@0.13.1`'s bin, installed from npm with no user c
 
 | case | spawned bin | fresh import + `tick()` | warm `tick()` (Bun) | probe (+ tick) | CLEO `hook stop` | 0.13.1 bin |
 |---|---|---|---|---|---|---|
-| no goal | 138.3 ms (1x) | 18.3 ms (7.5x) | 1.9 ms (70.3x) | 15.4 ms (8.8x) | 418.9 ms (0.3x) | 136.4 ms |
-| another session's goal | 149.8 ms (25.5x) | 19.7 ms (193.9x) | 2.0 ms (1866.2x) | 28.6 ms (133.6x) | 457.5 ms (8.4x) | 3825.7 ms |
-| active goal turn, probe misses | 280.3 ms (11.2x) | 142.2 ms (22.1x) | 16.3 ms (193.7x) | 170.8 ms (18.4x) | 418.5 ms (7.5x) | 3147.0 ms |
-| active goal turn, probe hit | 162.9 ms (23.4x) | 48.6 ms (78.5x) | 12.4 ms (307.8x) | 65.5 ms (58.3x) | 327.2 ms (11.7x) | 3817.2 ms |
-| held `budget_limited` run | 138.7 ms (21.7x) | 17.9 ms (167.7x) | 1.1 ms (2735.6x) | 25.7 ms (117.2x) | 302.6 ms (9.9x) | 3009.1 ms |
-| would-pause Stop | 294.2 ms (11x) | 160.7 ms (20.2x) | 17.9 ms (181.3x) | 177.1 ms (18.3x) | 446.9 ms (7.3x) | 3248.3 ms |
+| no goal | 155.9 ms (1x) | 17.6 ms (8.6x) | 1.1 ms (136.2x) | 14.8 ms (10.2x) | 439.8 ms (0.3x) | 151.2 ms |
+| another session's goal | 157.9 ms (20.6x) | 20.6 ms (157.8x) | 2.1 ms (1531.3x) | 32.2 ms (100.8x) | 463.3 ms (7x) | 3246.3 ms |
+| active goal turn, probe misses | 260.3 ms (11.9x) | 142.9 ms (21.6x) | 18.5 ms (167.5x) | 202.1 ms (15.3x) | 454.9 ms (6.8x) | 3092.1 ms |
+| active goal turn, probe hit | 159.3 ms (17x) | 46.1 ms (58.8x) | 10.7 ms (254.3x) | 53.2 ms (50.9x) | 324.9 ms (8.3x) | 2708.7 ms |
+| held `budget_limited` run | 123.7 ms (22.1x) | 16.5 ms (165.3x) | 1.1 ms (2553.4x) | 22.4 ms (122x) | 264.6 ms (10.3x) | 2732.1 ms |
+| would-pause Stop | 257.9 ms (9.3x) | 135.3 ms (17.7x) | 16.7 ms (143x) | 145.9 ms (16.4x) | 390.0 ms (6.1x) | 2389.6 ms |
 
 The bench checked every sample of every path of this build, and of CLEO: its answer (a continuation, a hold or nothing) and the goal's status and turn afterwards. All matched the case. 0.13.1's answers are only recorded.
 
 These reach 100x against 0.13.1:
-- The warm in-process `tick()` in five cases: another session's goal, a turn whose probe misses (git reads all 170 worktrees), a probe hit, a held run and a would-pause Stop. The two Stops that read git are 16 to 18 ms warm (T381, down from about 1 s before T379 and 85 to 195 ms after it): the process keeps what git and the files said while the stat lines they rest on read the same, so an untouched worktree costs a few stats (see `src/util/git.ts`, "T381: what one process keeps").
-- A fresh import plus `tick()`, and the probe path, when another session holds the goal or the run is held.
+- The warm in-process `tick()` in every case, including a turn whose probe misses (git reads all 170 worktrees) and a would-pause Stop. Those two Stops are 16 to 19 ms warm (T381, down from about 1 s before T379 and 85 to 195 ms after it): the process keeps what git and the files said while the stat lines they rest on read the same, so an untouched worktree costs a few stats (see `src/util/git.ts`, "T381: what one process keeps").
+- A fresh import plus `tick()`, and the probe path, when another session holds the goal or the run is held. The warm no-goal case is near the line (1.0 to 1.9 ms against 0.13.1's 120 to 150 ms; 136x here, 70x in an earlier run).
 
 These do not:
-- The warm no-goal case, at 70x in this run (1.0 to 1.9 ms against 0.13.1's 120 to 136 ms, which did no git there either).
 - Any spawned process. Node's own startup is about 110 to 140 ms, so the bin tops out near 26x, and only when 0.13.1 was slow.
 - CLEO 2026.12.19's hook. It starts `cleo`, then a second Node process for `cleo-goal tick`, and runs ask-enforce after an empty tick. That puts it at 300 to 460 ms, at most 12x. The open-goal tick is the spawned-bin column inside that time.
 - A fresh probe hit, at 78x. Importing the bundle and writing the turn cost about 35 to 50 ms.

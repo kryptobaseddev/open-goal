@@ -1315,7 +1315,7 @@ const CONVERTING_ATTRIBUTES = ["text", "eol", "crlf", "filter", "ident", "workin
 const gitFalse = (value: string | undefined) => value !== undefined && /^(false|no|off|0|)$/i.test(value.trim())
 
 /** T342: git's effective config in `dir` and the files it read; `Unsupported` for a setting under which git may convert blobs. */
-type ConfigFacts = { files: string[]; worktreeConfig: boolean; relativeAttrs?: string; attrTree: boolean }
+type ConfigFacts = { files: string[]; worktreeConfig: boolean; relativeAttrs?: string; attrTree?: boolean }
 async function configFacts(dir: string, env: GitEnv | undefined): Promise<ConfigFacts | Unsupported> {
   const config = await gitAsync(dir, ["config", "--list", "-z", "--show-origin", "--show-scope"], env)
   if (!config.ok) return { unsupported: "a config or attributes git could not list" }
@@ -1349,7 +1349,13 @@ async function configFacts(dir: string, env: GitEnv | undefined): Promise<Config
     // T379 round 3: a relative core.attributesFile is resolved in each worktree, not only in the main tree.
     if (key === "core.attributesfile" && !expanded.startsWith("/") && !expanded.startsWith("~")) relativeAttrs = expanded
   }
-  return { files: [...files], worktreeConfig: values.has("extensions.worktreeconfig") && !gitFalse(values.get("extensions.worktreeconfig")), attrTree: values.has("attr.tree"), ...(relativeAttrs ? { relativeAttrs } : {}) }
+  return {
+    files: [...files],
+    worktreeConfig: values.has("extensions.worktreeconfig") && !gitFalse(values.get("extensions.worktreeconfig")),
+    ...(relativeAttrs ? { relativeAttrs } : {}),
+    // T383: attr.tree names a tree per worktree (e.g. HEAD), so its attributes cannot be shared.
+    ...(values.has("attr.tree") ? { attrTree: true } : {}),
+  }
 }
 
 /** T342: whether any tracked path has an attribute under which git's blob may differ from its raw bytes. */
@@ -1391,7 +1397,7 @@ async function conversionAnswers(top: string, self: TreeDetail, trees: { path: s
   }
   const root = await configFacts(top, env)
   if (isUnsupported(root)) return root
-  const perTreeAttrs = Boolean(root.relativeAttrs) || treeAttrs
+  const perTreeAttrs = Boolean(root.relativeAttrs || root.attrTree) || treeAttrs
   if (!perTreeAttrs) {
     // No worktree has its own .gitattributes: the shared/global attributes rules decide every path, so one check-attr over all paths.
     const union = new Set<string>()
@@ -1399,22 +1405,24 @@ async function conversionAnswers(top: string, self: TreeDetail, trees: { path: s
     for (const { detail } of trees) for (const path of detail.tracked ?? []) union.add(path)
     const bad = await attrsOk(top, [...union], env)
     if (bad) return bad
-    const dirs = root.attrTree ? undefined : gitDirsOf(top, pass)
+    const dirs = gitDirsOf(top, pass)
     const vars = env ?? process.env
     const xdg = vars.XDG_CONFIG_HOME || (vars.HOME ? join(vars.HOME, ".config") : undefined)
     const inputs = dirs && [...dirs.paths, ...root.files, ...userConfigs(env), ...(xdg ? [join(xdg, "git", "attributes")] : []), join(dirs.commonDir, "info", "attributes"), join(dirs.commonDir, "config"), join(dirs.gitDir, "config.worktree")]
     keepOutput(id, inputs, JSON.stringify(root.files), pass)
     return [{ files: root.files }]
   }
-  // Per-worktree attributes can differ: check every worktree against its own attributes files (never shared).
+  // Per-worktree attributes can differ: check every worktree against its own attributes files (never shared), in parallel
+  // as main did (T383: sequential check-attr calls cost the probe build on many worktrees).
   const files = new Set(root.files)
   if (root.relativeAttrs) for (const { path } of trees) files.add(resolve(path, root.relativeAttrs))
-  const bad = await attrsOk(top, self.tracked ?? [], env)
+  const checks = await Promise.all([
+    attrsOk(top, self.tracked ?? [], env),
+    ...trees.map(({ path, detail }) => attrsOk(path, detail.tracked ?? [], env)),
+  ])
+  let bad: Unsupported | undefined
+  for (const result of checks) if (result) { bad = result; break }
   if (bad) return bad
-  for (const { path, detail } of trees) {
-    const other = await attrsOk(path, detail.tracked ?? [], env)
-    if (other) return other
-  }
   return [{ files: [...files] }]
 }
 
