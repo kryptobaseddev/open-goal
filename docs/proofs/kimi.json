@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-25T20:52:58.413Z",
+  "ok": false,
+  "harness": "kimi",
+  "harnessVersion": "2.11.0",
+  "recordedHarness": null,
+  "openGoalCommit": "1b3a186924053f6e1b43e012b88d3967d070b362",
+  "slug": "t003",
+  "runId": null,
+  "lock": null,
+  "sessionID": null,
+  "goal": {
+    "status": null,
+    "verdict": null,
+    "criteria": null
+  },
+  "ledger": [
+    {
+      "t": 1798231978369,
+      "type": "kickoff-triage",
+      "surface": "start:command",
+      "decision": "new",
+      "mode": "new",
+      "sessionID": "session_70018e00-0269-4dd5-a446-c52302f5dc78"
+    },
+    {
+      "t": 1798231978370,
+      "type": "capability-unsupported",
+      "lock": "1f2ba2716e81b92ed4f64b762afd8cdabc925694bd84cf9ffe8b7605d94386ed",
+      "harness": "kimi",
+      "capability": "continuation",
+      "neededBy": [
+        "every goal"
+      ],
+      "remedy": "Run it on a harness that keeps an agent working turn after turn."
+    }
+  ],
+  "cleo": {
+    "saga": "T001",
+    "epic": "T002",
+    "task": "T003",
+    "taskStatus": "pending",
+    "verification": null,
+    "close": null,
+    "install": {
+      "harness": "kimi",
+      "bin": "/private/var/folders/9f/83wg9xhx7hg_6vfc0dks52f00000gn/T/ocg-prove-kimi-mMzB0x/bin/cleo-goal",
+      "delivery": {
+        "provider": "kimi",
+        "target": "/private/var/folders/9f/83wg9xhx7hg_6vfc0dks52f00000gn/T/ocg-prove-kimi-mMzB0x/project/.cleo-kimi/config.toml",
+        "status": "installed"
+      },
+      "launch": "env KIMI_CODE_HOME=/private/var/folders/9f/83wg9xhx7hg_6vfc0dks52f00000gn/T/ocg-prove-kimi-mMzB0x/project/.cleo-kimi kimi"
+    }
+  },
+  "harnessRun": {
+    "command": "kimi --output-format stream-json -p (session created)",
+    "exitCode": 0,
+    "sessionID": "session_70018e00-0269-4dd5-a446-c52302f5dc78",
+    "started": false
+  },
+  "artifacts": {
+    "proof": null,
+    "proofSha256": null
+  },
+  "blockers": [
+    {
+      "stage": "start",
+      "code": "E_CAPABILITY",
+      "message": "Kimi Code cannot run this goal: every goal needs a way to keep the agent working after a turn ends, which this harness does not provide here. Run it on a harness that keeps an agent working turn after turn."
+    }
+  ]
+}
