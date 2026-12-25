@@ -4,7 +4,8 @@
 // nvm, plus any --node <path>. Own cost is a bin's median minus the empty script's median on the same binary; the cut is
 // how much of the previous bin's own cost the new one saves. Every answer (stdout, stderr, exit) of the two bins must match.
 // Exits 1 when any binary's cut is below --threshold percent (default 20).
-// The previous bin is dist/cli.js at --old-ref (default origin/main), with dist/cli-main.js when that ref has one.
+// The previous bin is dist/cli.js at --old-ref, with dist/cli-main.js when that ref has one. The default is BASELINE, a fixed
+// pre-T385 commit, so the comparison still means something after T385 is merged.
 //   bun run build:cli && bun scripts/bench-bin-startup.ts [--runs N] [--threshold PCT] [--old-ref REF] [--node PATH ...] [--json]
 import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
@@ -16,7 +17,9 @@ const argv = process.argv.slice(2)
 const flag = (name: string) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined)
 const RUNS = Number(flag("--runs") ?? 25)
 const THRESHOLD = Number(flag("--threshold") ?? 20)
-const OLD_REF = flag("--old-ref") ?? "origin/main"
+/** The merge base of T385: the last main commit before it (Merge pull request #211, T383), whose dist/cli.js is the full bundle. */
+const BASELINE = "1e71c865b2c1120ac641d6200ca85b07e53a1f84"
+const OLD_REF = flag("--old-ref") ?? BASELINE
 if (!(RUNS >= 1) || !Number.isFinite(THRESHOLD)) throw new Error("--runs is a positive number and --threshold a number")
 
 const git = (...args: string[]) => spawnSync("git", args, { cwd: ROOT, encoding: "utf8", maxBuffer: 64 << 20 })

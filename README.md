@@ -208,9 +208,9 @@ Note that 0.13.1 ticked another session's goal as its own: it returned a continu
 
 `test/unit/bin-compile-cache.test.ts` checks that the tick's stdout, stderr, exit code and project files are identical with the cache cold, warm, disabled, read-only, under a read-only parent and with a relative `XDG_CACHE_HOME`.
 
-`bun scripts/bench-bin-startup.ts` measures the cut. On each node binary it finds, it interleaves spawns of three things: an empty script, the previous bin (`dist/cli.js` and its siblings at `--old-ref`, default `origin/main`) and this build's bin. Each bin runs `tick` with a Stop JSON on stdin, in a project with no goal store. The binaries are the `PATH` node, `/opt/homebrew/bin/node`, an official build of the same version from mise or nvm, and any `--node <path>`. A bin's own cost is its median minus the empty script's median on the same binary. The script fails unless both bins give identical stdout, stderr and exit code, and unless every binary's cut is at least `--threshold` percent (default 20).
+`bun scripts/bench-bin-startup.ts` measures the cut. On each node binary it finds, it interleaves spawns of three things: an empty script, the previous bin (`dist/cli.js` and its siblings at `--old-ref`, by default the fixed pre-T385 commit `1e71c865b2c1`, so the script keeps working after the merge) and this build's bin. Each bin runs `tick` with a Stop JSON on stdin, in a project with no goal store. The binaries are the `PATH` node, `/opt/homebrew/bin/node`, an official build of the same version from mise or nvm, and any `--node <path>`. A bin's own cost is its median minus the empty script's median on the same binary. The script fails unless both bins give identical stdout, stderr and exit code, and unless every binary's cut is at least `--threshold` percent (default 20).
 
-This run used 25 rounds, Node 26.12.1, Apple silicon and a loaded machine, with the previous bin from `origin/main`:
+This run used 25 rounds, Node 26.12.1, Apple silicon and a loaded machine, with the previous bin from `1e71c865b2c1`:
 
 | `node` | empty script | old bin | new bin | own cost, old → new | cut |
 |---|---|---|---|---|---|
