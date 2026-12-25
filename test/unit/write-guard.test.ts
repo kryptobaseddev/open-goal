@@ -637,8 +637,11 @@ test("T380: find -exec read-only checkers pass at the root; -delete/rm and store
     "find . -type f -exec cat {} \\; -delete",
     "find . -type f -exec file -C {} \\;",
     "find . -exec rm {} \\; -name '*.pyc'",
+    "eval echo a \\; rm -rf .opencode/goals",
+    "watch ls \\; rm -rf .opencode/goals",
   ])
     expect(ask(command), command).toContain(".opencode/goals")
+  expect(ask("eval echo a \\; echo x > .opencode/goals/demo/run.json").some((p) => p.startsWith(".opencode/goals"))).toBe(true)
   // Filters that can match store files (glob classes, */ prefixes, case-insensitive, negation) or do not narrow away stay refused.
   for (const command of [
     "find .. -name run.json -delete",
@@ -671,9 +674,15 @@ test("T380: find -exec read-only checkers pass at the root; -delete/rm and store
     "git clean -fdx -- ':(glob)**/goals/**'",
     "git clean -fdx -- ':!**/.*'",
     "git clean -fdx -- ':(exclude,glob)**/.*'",
+    "git clean -fdx -- ':(exclude,glob)**/.**'",
+    "git clean -fdx -- ':(exclude,glob)**/**/goals**'",
+    "git stash push -u -- ':(exclude,glob)**/.**'",
+    "git stash push -u -- ':(exclude,glob)**/**/goals**'",
   ])
     expect(fromOpencode(command), command).toContain(".opencode/goals")
   expect(ask("git clean -fdx -- ':!**/.*'")).toContain(".opencode/goals")
+  for (const command of ["git clean -fdx -- ':(exclude,glob)**/.**'", "git stash push -u -- ':(exclude,glob)**/**/goals**'"])
+    expect(ask(command), command).toContain(".opencode/goals")
 })
 
 test("T363: sudo options (sudo -u root, -n, --user=root) are skipped like a plain sudo prefix", () => {

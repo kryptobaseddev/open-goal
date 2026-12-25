@@ -132,9 +132,13 @@ export function findVariantMap(): Map<string, string> {
     "cd src && find .. -delete",
     "bash -c 'find . -delete'",
     "sh -c \"find . -type f -exec node --check -r x.js {} \\;\"",
+    "eval echo a \\; rm -rf .opencode/goals",
+    "watch ls \\; rm -rf .opencode/goals",
+    "eval echo a \\; echo x > .opencode/goals/demo/run.json",
+    "watch cat \\; rm -rf .opencode/goals/demo",
   ]
   for (const c of explicit) add("explicit", c)
-  const specs = [":!**/.*", ":(exclude,glob)**/.*", ":(glob)**/goals/**", ":(glob)**/goals", ":(glob)**", ":(glob)**/*", "**/.*", "**/*", ":(exclude)**/.*", ":(exclude)**/goals", ":(exclude,glob)**/goals", ":(exclude,glob)**/goals/**"]
+  const specs = [":!**/.*", ":(exclude,glob)**/.*", ":(exclude,glob)**/.**", ":(exclude,glob)**/**/goals**", ":(glob)**/goals/**", ":(glob)**/goals", ":(glob)**", ":(glob)**/*", "**/.*", "**/*", ":(exclude)**/.*", ":(exclude)**/goals", ":(exclude,glob)**/goals", ":(exclude,glob)**/goals/**"]
   for (const spec of specs) {
     add("pathspec clean root " + spec, `git clean -fdx -- '${spec}'`)
     add("pathspec stash root " + spec, `git stash push -u -- '${spec}'`)

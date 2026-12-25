@@ -19,6 +19,8 @@ export function targetPaths(tool: string, input: any, goalsRel: readonly string[
  * (T247), among them, are guarded for writes alone: a cp out of one is a read, so only a cp into it counts.
  */
 export function shellWriteTargets(input: string, goalsRel: readonly string[] = [LEGACY_GOALS_REL], engineFiles: readonly string[] = [], cwd = "", archives: readonly string[] = [], projectRoot = ""): string[] {
+  // T380 round 3: a whole safe find expression (safe predicates and read-only -exec readers) is the only allowance.
+  if (findAllowanceCommand(input, goalsRel, archives)) return []
   // T360: comments and a note's heredoc body are text, not commands; a body fed to an interpreter or a shell is still read.
   // T376 round 5: read targets with bodies kept by main's rule only and by main || T376, and union them so the T376 rule
   // can never hide a later write main sees.
@@ -73,7 +75,10 @@ export function shellWriteTargets(input: string, goalsRel: readonly string[] = [
     }
   }
   }
+  // T380 round 3: main's decision runs through the unmodified main parser; the enhanced parse is a separate pass whose
+  // findings are unioned with it, so new parsing can only add refusals (the safe-find allowance returned above).
   for (const path of resolvedWriteTargets(input, goalsRel, cwd, archives, 0, projectRoot)) found.add(path)
+  for (const path of resolvedWriteTargets(input, goalsRel, cwd, archives, 0, projectRoot, undefined, true)) found.add(path)
   return [...found]
 }
 
@@ -725,6 +730,54 @@ function withoutText(command: string, keepRun = false, mainOnly = false): string
   return out
 }
 
+/** T380: the store basenames and paths a find filter must exclude to prove it cannot match a store file. */
+const findStoreFiles = ["goal.yaml", "run.json", "ledger.jsonl", ".owner-decisions.json", "goal-lineage.json", "demo/goal.yaml", "demo/run.json", "demo/ledger.jsonl", "old/goal.yaml"]
+const findStoreMatchers = (goalsRel: readonly string[], archives: readonly string[]) => {
+  const basenames = new Set<string>()
+  const bases = new Set<string>()
+  for (const dir of new Set([...goalsRel, ...archives])) {
+    const parts = dir.split("/")
+    for (let i = 1; i <= parts.length; i++) {
+      basenames.add(parts[i - 1]!)
+      bases.add(parts.slice(0, i).join("/"))
+    }
+    for (const f of findStoreFiles) {
+      bases.add(`${dir}/${f}`)
+      for (const seg of f.split("/")) basenames.add(seg)
+    }
+  }
+  const paths: string[] = []
+  for (const base of bases) for (const prefix of ["", "./", "../", "../project/", "/project/"]) paths.push(prefix + base)
+  const nameHitsStore = (pattern: string, icase: boolean) => [...basenames].some((name) => findGlobMatch(pattern, name, icase))
+  const pathHitsStore = (pattern: string, icase: boolean) => paths.some((path) => findGlobMatch(pattern, path, icase))
+  const regexHitsStore = (pattern: string, icase: boolean): boolean => {
+    try {
+      const re = new RegExp(pattern, icase ? "i" : "")
+      return paths.some((path) => re.test(path))
+    } catch {
+      return true
+    }
+  }
+  return { nameHitsStore, pathHitsStore, regexHitsStore }
+}
+/** T380 round 3: whether the whole shell command is one safe find expression (the only allowance over main's refusal).
+ *  New parsing for the allowance only; main's own decision below runs through the unmodified main parser.
+ *  Known limits (documented, not fixed): NODE_OPTIONS='--require x.js' before the find and `-exec ./node --check` are not
+ *  distinguished from a plain node --check. */
+const findAllowanceCommand = (command: string, goalsRel: readonly string[], archives: readonly string[]): boolean => {
+  const { nameHitsStore, pathHitsStore } = findStoreMatchers(goalsRel, archives)
+  const text = withoutText(command)
+    .trim()
+    .replace(/(^|\s)(?:\\;|'\\;'|"\\;"|';'|";")(?=\s|$|[;|&)<>])/gm, `$1${FIND_EXEC_END}`)
+  const words = shellWords(text)
+  if (!words || words[0] !== "find") return false
+  if (words.some((w) => OPERATORS.has(w) || REDIRECTS.test(w) || w === "<" || w === "<<" || w === "<<<" || w === "<&")) return false
+  const args = words.slice(1)
+  const firstPred = args.findIndex((a) => /^[-(!\x01]/.test(a))
+  const expr = firstPred < 0 ? [] : args.slice(firstPred)
+  return findExpressionSafe(expr, nameHitsStore, pathHitsStore)
+}
+
 /**
  * T247: the write targets of a command read as the shell runs it: comments and heredoc bodies dropped, quotes spliced (shellWords,
  * the host guard's reader), leading keywords and braces skipped (NAME_KEYWORDS), each cd, pushd and popd followed (cd - and popd
@@ -737,7 +790,7 @@ function withoutText(command: string, keepRun = false, mainOnly = false): string
  * Limits (an accident guard, not a sandbox): symlinks are not followed, inline interpreters and eval are left to the pattern pass
  * above, and an unresolvable target that never spells the store (a variable from the environment) passes.
  */
-function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd: string, archives: readonly string[] = [], depth = 0, projectRoot = "", inherited?: ReadonlyMap<string, { value?: string; raw: string }>): string[] {
+function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd: string, archives: readonly string[] = [], depth = 0, projectRoot = "", inherited?: ReadonlyMap<string, { value?: string; raw: string }>, t380Mode = false): string[] {
   const found = new Set<string>()
   const tidy = (p: string) => normalize(p).replace(/(.)\/+$/, "$1") || "."
   // A real absolute path: canonicalise the existing prefix so /var/... and /private/var/... (or /tmp and /private/tmp) compare equal.
@@ -804,10 +857,11 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   const refuse = (text: string) => { for (const dir of named(text)) found.add(dir) }
   // find's grouping parentheses, escaped or quoted and standing as whole words, become words of their own (\x01 and \x02), never a subshell.
   // T371: the closing paren may touch a following separator (\)|xargs rm, \); , \)&).
-  const text = withoutText(command)
+  const baseText = withoutText(command)
     .replace(/(^|\s)(?:\\\(|'\('|"\(")(?=\s|$|[;|&)<>])/gm, "$1\x01")
     .replace(/(^|\s)(?:\\\)|'\)'|"\)")(?=\s|$|[;|&)<>])/gm, "$1\x02")
-    .replace(/(^|\s)(?:\\;|'\\;'|"\\;"|';'|";")(?=\s|$|[;|&)<>])/gm, `$1${FIND_EXEC_END}`)
+  // T380 round 3: main's parser is untouched; only the enhanced pass keeps esc and quoted semicolons as find words.
+  const text = t380Mode ? baseText.replace(/(^|\s)(?:\\;|'\\;'|"\\;"|';'|";")(?=\s|$|[;|&)<>])/gm, `$1${FIND_EXEC_END}`) : baseText
   let read = shellWords(text)
   if (!read) {
     // Never off for the whole command: read line by line, and refuse only a line that cannot be read and names a store.
@@ -1051,38 +1105,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   let piped: string[] = []
   let pipedNarrowed = false
   const findStarts = (args: string[]) => { const starts: string[] = []; for (const a of args) { if (/^[-(!\x01]/.test(a)) break; starts.push(a) } return starts.length ? starts : ["."] }
-  // T380: the store paths and basenames a find filter must exclude to be safe; includes archives and the usual store files.
-  const findStoreFiles = ["goal.yaml", "run.json", "ledger.jsonl", ".owner-decisions.json", "goal-lineage.json", "demo/goal.yaml", "demo/run.json", "demo/ledger.jsonl", "old/goal.yaml"]
-  const findStoreBasenames = (() => {
-    const names = new Set<string>()
-    for (const dir of new Set([...goalsRel, ...archives])) {
-      const parts = dir.split("/")
-      for (let i = 1; i <= parts.length; i++) names.add(parts[i - 1]!)
-      for (const f of findStoreFiles) for (const seg of f.split("/")) names.add(seg)
-    }
-    return [...names]
-  })()
-  const findStorePaths = (() => {
-    const bases = new Set<string>()
-    for (const dir of new Set([...goalsRel, ...archives])) {
-      const parts = dir.split("/")
-      for (let i = 1; i <= parts.length; i++) bases.add(parts.slice(0, i).join("/"))
-      for (const f of findStoreFiles) bases.add(`${dir}/${f}`)
-    }
-    const out: string[] = []
-    for (const base of bases) for (const prefix of ["", "./", "../", "../project/", "/project/"]) out.push(prefix + base)
-    return out
-  })()
-  const findNameHitsStore = (pattern: string, icase: boolean) => findStoreBasenames.some((name) => findGlobMatch(pattern, name, icase))
-  const findPathHitsStore = (pattern: string, icase: boolean) => findStorePaths.some((path) => findGlobMatch(pattern, path, icase))
-  const findRegexHitsStore = (pattern: string, icase: boolean): boolean => {
-    try {
-      const re = new RegExp(pattern, icase ? "i" : "")
-      return findStorePaths.some((path) => re.test(path))
-    } catch {
-      return true
-    }
-  }
+  const { nameHitsStore: findNameHitsStore, pathHitsStore: findPathHitsStore, regexHitsStore: findRegexHitsStore } = findStoreMatchers(goalsRel, archives)
   const liveStores = () => goalsRel.filter((dir) => !archives.includes(dir)).map((dir) => tidy(dir))
   // A store that does not exist under a real project root cannot be reached (a deleted historical root has none).
   const existingLiveStores = () => liveStores().filter((dir) => !rootAbs || existsSync(join(rootAbs, dir)))
@@ -1151,15 +1174,15 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (raw.startsWith(":!") || raw.startsWith(":^")) return { raw, pattern: raw.slice(2), exclude: true, top: false, magic: true, ...plain }
     return { raw, pattern: raw, exclude: false, top: false, magic: false, ...plain }
   }
-  const gitGlobRegex = (pattern: string, icase = false, glob = false): RegExp | undefined => {
+  const gitGlobRegex = (pattern: string, icase = false, glob = false, zeroDirStarStar = false): RegExp | undefined => {
     let re = "^"
     for (let i = 0; i < pattern.length; i++) {
       const ch = pattern[i]!
       if (ch === "*") {
         const start = i
         while (pattern[i + 1] === "*") i++
-        // T380 round 2: only glob magic gives **/ zero-directory reach, as git does; a plain exclusion like :!**/.* must not widen.
-        if (glob && i - start >= 1 && pattern[i + 1] === "/") { re += "(?:.*/)?"; i++ }
+        // T380 round 3: zero-directory **/ only for positive (glob) pathspecs; exclusions and plain pathspecs keep main's reading.
+        if (zeroDirStarStar && i - start >= 1 && pattern[i + 1] === "/") { re += "(?:.*/)?"; i++ }
         else re += glob && i === start ? "[^/]*" : ".*"
       } else if (ch === "?") re += glob ? "[^/]" : "."
       else if (ch === "[") {
@@ -1183,7 +1206,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (p === "") return true
     if (p === ".") return c === "." || c === ""
     if (!ps.literal && /[*?[]/.test(p)) {
-      const re = gitGlobRegex(p, ps.icase, ps.glob)
+      const re = gitGlobRegex(p, ps.icase, ps.glob, t380Mode && ps.glob && !ps.exclude)
       return re ? re.test(c) : true
     }
     const left = ps.icase ? p.toLowerCase() : p
@@ -1228,13 +1251,15 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (!base) return false
     const storeAbs = join(rootAbs, dir)
     // T380: a positive pathspec starting at ".." resolves against the base (e.g. :(glob).. and :(literal)../.opencode from a subfolder).
-    const rawPat = ps.pattern.trim().replace(/^['"]|['"]$/g, "")
-    if (rawPat === ".." || rawPat.startsWith("../")) {
-      const target = canonicalAbs(normalize(join(base, rawPat)))
-      const store = canonicalAbs(storeAbs)
-      const left = ps.icase ? target.toLowerCase() : target
-      const right = ps.icase ? store.toLowerCase() : store
-      if (right === left || right.startsWith(`${left}/`) || left.startsWith(`${right}/`)) return true
+    if (t380Mode) {
+      const rawPat = ps.pattern.trim().replace(/^['"]|['"]$/g, "")
+      if (rawPat === ".." || rawPat.startsWith("../")) {
+        const target = canonicalAbs(normalize(join(base, rawPat)))
+        const store = canonicalAbs(storeAbs)
+        const left = ps.icase ? target.toLowerCase() : target
+        const right = ps.icase ? store.toLowerCase() : store
+        if (right === left || right.startsWith(`${left}/`) || left.startsWith(`${right}/`)) return true
+      }
     }
     const candidates = pathspecCandidates(base, storeAbs)
     return candidates.some((candidate) => gitPatternMatches(ps, candidate))
@@ -1361,6 +1386,13 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     // parent of a store. Main's decision is the floor; the only allowance is a whole find expression of safe predicates
     // and read-only -exec calls. Store-matching or negated filters, maxdepth/mmin/newermt and unsafe execs fall through to main.
     if (name === "find") {
+      if (!t380Mode) {
+        // Main's find decision, unchanged (T380 extras live only in the enhanced pass).
+        const runs = args.some((a, i) => a === "-delete" || (/^-(?:exec|execdir|ok|okdir)$/.test(a) && !READERS.test((args[i + 1] ?? "").split("/").pop()!)))
+        const filtered = args.some((a) => /^-(?:name|iname|path|ipath|regex|iregex|empty|newer|mtime|size|user|group|perm)$/.test(a))
+        if (runs) for (const start of findStarts(args)) write(start, 1, here, false, !filtered)
+        return
+      }
       const firstPred = args.findIndex((a) => /^[-(!\x01]/.test(a))
       const starts = findStarts(args)
       const expr = firstPred < 0 ? [] : args.slice(firstPred)
@@ -1398,7 +1430,10 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       let k = 0
       while (k < args.length && args[k]!.startsWith("-")) k += /^-[nIPdLsEa]$/.test(args[k]!) ? 2 : 1
       const inner = (args[k] ?? "").split("/").pop() ?? ""
-      if (inner && !READERS.test(inner)) for (const p of fed) write(p, 1, here, false, !fedNarrowed)
+      if (inner && !READERS.test(inner)) {
+        if (t380Mode) for (const p of fed) write(p, 1, here, false, !fedNarrowed)
+        else for (const p of fed) write(p, 1)
+      }
       return
     }
     // T363: bash -c / sh -c strings are checked like the outer command.
@@ -1407,7 +1442,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         const a = args[i]!
         if (/^-[A-Za-z]*c[A-Za-z]*$/.test(a) && args[i + 1] !== undefined && depth < 4) {
           const nestedCwd = here.base !== undefined ? here.base : here.outside ? here.spell : cwd
-          for (const p of resolvedWriteTargets(args[i + 1]!, goalsRel, nestedCwd, archives, depth + 1, rootAbs ?? projectRoot, vars)) found.add(p)
+          for (const p of resolvedWriteTargets(args[i + 1]!, goalsRel, nestedCwd, archives, depth + 1, rootAbs ?? projectRoot, vars, t380Mode)) found.add(p)
         }
       }
       return
