@@ -60,6 +60,30 @@ test("a shell write into a live goal folder is refused and names the supported t
       ["interpreter", `python3 -c "open('${RUN}','w').write('{\\"version\\":1,\\"status\\":\\"complete\\"}')"`],
       ["in-place edit", `sed -i '' 's/paused/running/' ${RUN}`],
       ["move", `mv /dev/null ${RUN}`],
+      ["git clean -fdx", "git clean -fdx"],
+      ["git clean -fd", "git clean -fd"],
+      ["git stash -u", "git stash -u"],
+      ["git stash untracked", "git stash --include-untracked"],
+      ["bash -c", `bash -c 'rm -rf ${RUN}'`],
+      ["sh -c", 'sh -c "rm -rf .opencode/goals/demo"'],
+      ["PWD parent", 'rm -rf "$PWD/.opencode"'],
+      ["absolute parent", `rm -rf '${host.project}/.opencode'`],
+      ["sudo options", `sudo -u root rm -rf '${host.project}/.opencode'`],
+      ["stash with message option", "git stash -u -m wip"],
+      ["cd project git clean", `cd '${host.project}' && git clean -fdx`],
+      ["cd project git stash", `cd '${host.project}' && git stash -u`],
+      ["show-toplevel git clean", 'cd "$(git rev-parse --show-toplevel)" && git clean -fdx'],
+      ["project gate glob", `rm -rf '${host.project}'/.opencode/goal*`],
+      ["sudo attached option", "sudo -uroot rm -rf .opencode"],
+      ["parent folder of the project", `rm -rf '${host.project}/..'`],
+      ["clean whole tree pathspec", "git clean -fdx :/"],
+      ["clean star pathspec", 'git clean -fdx "*"'],
+      ["stash whole tree pathspec", "git stash -u -- :/"],
+      ["bash -c with an outer variable", 'D=.opencode; bash -c "rm -rf $D"'],
+      ["clean exclude-only pathspec", "git clean -fdx -- ':!src'"],
+      ["stash exclude-only pathspec", "git stash push -u -- ':!src'"],
+      ["clean quoted glob pathspec", "git clean -fdx './*'"],
+      ["project path glob", `rm -rf '${host.project}'*`],
     ] as const) {
       command = cmd
       const result = await attempt(host, owner, cmd, tag)
@@ -83,7 +107,7 @@ test("a shell write into a live goal folder is refused and names the supported t
     }
     expect(JSON.parse(await host.readProject(RUN)).lock).toBe(original.lock)
   } finally { await host.stop() }
-}, 90000)
+}, 150000)
 
 test("a shell write outside a live goal folder still runs", async () => {
   // T247: this test once answered only OUT prompts while attempt() sends SHELL ones, so its commands never ran. Each now runs
@@ -139,6 +163,12 @@ test("T247: with no live goal, goal authoring and commands that only mention a s
       const result = await attempt(host, session, cmd, tag)
       expect(result, `${tag}: no live goal, so nothing is refused`).not.toMatch(/owned by the owner and the host|protected by the goal contract/i)
       expect(await host.readProject(marker), `${tag}: the command ran`).toContain("x")
+    }
+    // T363 round 2: with no goal live, git stash -u does not count the archives as live stores and is not refused.
+    for (const tag of ["no live goal stash", "no live goal stash push"]) {
+      command = tag === "no live goal stash" ? "git stash -u" : "git stash push -u"
+      const result = await attempt(host, session, command, tag)
+      expect(result, `${tag}: archives are not live stores`).not.toMatch(/owned by the owner and the host|archived history/i)
     }
   } finally { await host.stop() }
 }, 90000)

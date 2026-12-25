@@ -3506,7 +3506,7 @@ export class GoalApp {
           throw new Error("Goal mode defers questions to the owner during a run. Make the most reasonable reversible choice and note it as an assumption in goal_progress, or call goal_block if this truly needs the owner.")
         // The goal folder and protected paths (the host record and mirror live outside the worktree; HostGuard below).
         // T247: shell writes cover the archives too, as storePathKind does for edit, write and patch.
-        const paths = targetPaths(event.tool, event.input, goalStatePaths(this.store.roots), [this.lineage.path], [this.store.roots.archiveRel, this.store.roots.legacy.archiveRel])
+        const paths = targetPaths(event.tool, event.input, goalStatePaths(this.store.roots), [this.lineage.path], [this.store.roots.archiveRel, this.store.roots.legacy.archiveRel], this.rootReal)
         for (const p of paths) {
           // T214: the lineage store is outside the project and written only by the engine.
           if (this.lineage.covers(p.startsWith("~") ? p : isAbsolute(p) ? p : resolve(this.root, p)))

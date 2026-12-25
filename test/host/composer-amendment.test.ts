@@ -225,7 +225,12 @@ test("an outstanding resume review cannot hide explicit amendment acceptance; ge
     await host.client.session.wait({ sessionID } as any)
     expect((await run(host, "chat-amend")).lock).toBe(lock)
     await host.client.session.prompt({ sessionID, text: "I approve the ammendment" } as any)
-    await until(async () => (await run(host, "chat-amend")).lock === request.nextLock, 15000)
+    // The lock commits before the accepted amendment resumes the run; wait for the resumed status too (T363 round 4:
+    // this was a flake when only the lock was awaited).
+    await until(async () => {
+      const state = await run(host, "chat-amend")
+      return state.lock === request.nextLock && ["running", "waiting"].includes(state.status)
+    }, 15000)
     expect(["running", "waiting"]).toContain((await run(host, "chat-amend")).status)
     expect((await ledger(host, "chat-amend")).filter((e) => e.type === "amended")).toHaveLength(1)
     expect((await ledger(host, "chat-amend")).filter((e) => e.type === "resumed")).toHaveLength(1)
