@@ -101,7 +101,7 @@ const RESOLVED_WRITES = [
   ["arithmetic command", "(( y = 1 << 2 )); echo x >> .opencode/goals/demo/ledger.jsonl", [LEDGER]],
   ["apostrophe in a comment", "# don't stop\ncd .opencode/goals/demo && echo x >> ledger.jsonl", [LEDGER]],
   ["apostrophe in a heredoc body", "cat > /tmp/n <<EOF\nit's a note\nEOF\ncd .opencode/goals/demo && echo x >> ledger.jsonl", [LEDGER]],
-  ["a line that cannot be read", "echo it's\ncd .opencode/goals/demo && echo x >> ledger.jsonl", [LEDGER]],
+  ["a line that cannot be read", "echo it's\ncd .opencode/goals/demo && echo x >> ledger.jsonl", [".opencode/goals", LEDGER]],
 ] as const
 
 const UNRESOLVED_WRITES = [
@@ -984,5 +984,27 @@ test("T382 round 2: substitutions tokenize quotes, comments, case arms, missing 
     ["quoted body after arithmetic shift", `echo $((1<<4))\n${heredoc("'EOF'", `$(echo x > ${RUN})`)}`],
     ["quoted body with missing EOF", `cat > note.md <<'EOF'\n$(echo x > ${RUN})`],
     ["harmless command substitution", heredoc("EOF", "$(echo hi)")],
+  ] as const) expect(live(command), tag).toEqual([])
+})
+
+test("T382 round 3: backslash parity, complex bodies fail closed, quote rules and obsolete arithmetic", () => {
+  const live = (command: string) => t360(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  const heredoc = (delimiter: string, body: string, later = "") => `cat > note.md <<${delimiter}\n${body}\nEOF${later ? "\n" + later : ""}`
+  for (const [tag, command] of [
+    ["odd backslash continuation joins", heredoc("EOF", `$\\\n(echo x > ${RUN})`)],
+    ["ansi-c quote inside substitution", heredoc("EOF", `$(echo $'it\\'s'; echo x > ${RUN})`)],
+    ["brace expansion with paren inside", "cat > note.md <<EOF\n$(echo \"${x:-)}\"; echo x > " + RUN + ")\nEOF"],
+    ["brace expansion at body level", "cat > note.md <<EOF\n${x:-$(echo x > " + RUN + ")}\nEOF"],
+    ["inner heredoc with paren in text", "cat > note.md <<EOF\n$(cat <<INNER\n)\nINNER\necho x > " + RUN + ")\nEOF"],
+    ["complex body with variable assigned a store path", "D=.opencode/goals; cat > note.md <<EOF\n${x:-$D}\nEOF"],
+    ["ansi-c quote earlier line", `echo $'it\\'s'\n${heredoc("EOF", `$(echo x > ${RUN})`)}`],
+    ["nested double quotes earlier line", `echo "$(echo "it's")"\n${heredoc("EOF", `$(echo x > ${RUN})`)}`],
+    ["ambiguous quote at line end fails closed", `echo "unterminated\n${heredoc("EOF", `$(echo x > ${RUN})`)}`],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  for (const [tag, command] of [
+    ["even backslash continuation does not join", heredoc("EOF", `$\\\\\n(echo x > ${RUN})`)],
+    ["complex harmless body without store", heredoc("EOF", "$(echo $'hi')")],
+    ["brace harmless body without store", heredoc("EOF", "$(echo ${x:-y})")],
+    ["obsolete arithmetic before quoted note", `echo $[1<<4]\n${heredoc("'EOF'", `$(echo x > ${RUN})`)}`],
   ] as const) expect(live(command), tag).toEqual([])
 })

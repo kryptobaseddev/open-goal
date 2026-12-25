@@ -28,7 +28,7 @@ export function shellWriteTargets(input: string, goalsRel: readonly string[] = [
   const commands = bodiesAreData ? [withoutText(input, false)] : [withoutText(input, true, true), withoutText(input, true, false)]
   const found = new Set<string>()
   // T382: an unquoted heredoc body runs its $(...) and backtick substitutions; check each as a command (quoted delimiters are literal).
-  if (depth < 4) for (const sub of unquotedHeredocSubstitutions(input)) for (const path of shellWriteTargets(sub, goalsRel, engineFiles, cwd, archives, projectRoot, depth + 1)) found.add(path)
+  if (depth < 4) for (const sub of unquotedHeredocSubstitutions(input, goalsRel, archives)) for (const path of shellWriteTargets(sub, goalsRel, engineFiles, cwd, archives, projectRoot, depth + 1)) found.add(path)
   for (const command of new Set(commands)) {
   // Engine-only files outside the project (lineage store): matched by name wherever the command puts it, write-shaped uses only; returned as real path.
   for (const file of new Set(engineFiles)) {
@@ -795,6 +795,42 @@ const readBacktick = (text: string, start: number): { content: string; end: numb
   }
   return { content, end: text.length }
 }
+/** T382 round 3: skip a ${...} parameter expansion (brace depth, quotes and escapes) so a ')' inside it is not the close. */
+const skipBrace = (text: string, open: number): number => {
+  let depth = 0
+  let single = false
+  let double = false
+  for (let j = open; j < text.length; j++) {
+    const ch = text[j]!
+    if (single) { if (ch === "'") single = false; continue }
+    if (double) {
+      if (ch === "\\") { j++; continue }
+      if (ch === '"') double = false
+      continue
+    }
+    if (ch === "\\") { j++; continue }
+    if (ch === "'") { single = true; continue }
+    if (ch === '"') { double = true; continue }
+    if (ch === "{") depth++
+    else if (ch === "}" && --depth === 0) return j + 1
+  }
+  return text.length
+}
+/** T382 round 3: remove a backslash-newline continuation only when its backslash is unescaped (odd trailing run). */
+const removeLineContinuations = (text: string): string => {
+  let out = ""
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== "\\") { out += text[i]; continue }
+    let j = i
+    while (j < text.length && text[j] === "\\") j++
+    const run = j - i
+    if (run % 2 === 1 && text[j] === "\n") { out += "\\".repeat(run - 1); i = j; continue }
+    if (run % 2 === 1 && text[j] === "\r" && text[j + 1] === "\n") { out += "\\".repeat(run - 1); i = j + 1; continue }
+    out += "\\".repeat(run)
+    i = j - 1
+  }
+  return out
+}
 /** T382: read a $(...) substitution from its opening paren, tokenizing quotes, comments, nested substitutions and case arms. */
 const readCommandSub = (text: string, open: number): { content: string; end: number } => {
   let j = open + 1
@@ -818,11 +854,19 @@ const readCommandSub = (text: string, open: number): { content: string; end: num
       if (ch === "\\") { j += 2; continue }
       if (ch === '"') { double = false; j++; continue }
       if (ch === "$" && text[j + 1] === "(") { const nested = readCommandSub(text, j + 1); j = nested.end + 1; continue }
+      if (ch === "$" && text[j + 1] === "{") { j = skipBrace(text, j + 1); continue }
       if (ch === "`") { const bt = readBacktick(text, j); j = bt.end + 1; continue }
       j++
       continue
     }
     if (ch === "\\") { j += 2; continue }
+    if (ch === "$" && text[j + 1] === "'") {
+      flush()
+      j += 2
+      while (j < text.length) { if (text[j] === "\\") { j += 2; continue } if (text[j] === "'") { j++; break } j++ }
+      continue
+    }
+    if (ch === "$" && text[j + 1] === "{") { flush(); j = skipBrace(text, j + 1); continue }
     if (ch === "'") { flush(); single = true; j++; continue }
     if (ch === '"') { flush(); double = true; j++; continue }
     if (/[\w./-]/.test(ch)) { word += ch; j++; continue }
@@ -863,7 +907,7 @@ const readCommandSub = (text: string, open: number): { content: string; end: num
 /** T382: command substitutions in an unquoted heredoc body (bodyText) or shell code; backslash-newline is removed first. */
 const extractSubstitutions = (text: string, bodyText: boolean): string[] => {
   const out: string[] = []
-  const src = text.replace(/\\\r?\n/g, "")
+  const src = removeLineContinuations(text)
   let i = 0
   let single = false
   let double = false
@@ -897,18 +941,110 @@ const extractSubstitutions = (text: string, bodyText: boolean): string[] => {
   }
   return out
 }
-/** T382: substitutions run by heredocs with an unquoted delimiter (a quoted delimiter writes its body literally). */
-const unquotedHeredocSubstitutions = (command: string): string[] => {
+/** T382 round 3: substitutions in unquoted heredoc bodies. Complex bodies ($', ${, or a nested << in a substitution) that
+ *  mention a store path (or a static variable assigned one) fail closed; ambiguous quotes at a line end do the same.
+ *  Known limits shared with main: rm -rf inside <(...), escaped nested backticks, and echo "$(...)" outside a heredoc. */
+const unquotedHeredocSubstitutions = (command: string, goalsRel: readonly string[], archives: readonly string[]): string[] => {
   const subs: string[] = []
+  const stores = [...new Set([...goalsRel, ...archives])]
+  const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const storeIn = (text: string): string[] => {
+    const out: string[] = []
+    for (const dir of stores) {
+      const parent = dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : ""
+      const hit = (p: string) => new RegExp(`(?:^|[^\\w.-])${escRe(p)}(?:[^\\w.-]|$)`).test(text)
+      // A parent match means a live store's folder; archives are only matched by their own path (no-live safety).
+      if (hit(dir) || (!archives.includes(dir) && parent && hit(parent))) out.push(dir)
+    }
+    return out
+  }
+  const varStores = new Map<string, string[]>()
+  for (const m of command.matchAll(/(?:^|[;\n&|]\s*)(?:export\s+|local\s+|readonly\s+|declare\s+)?([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|[^\s;&|()<>]+)/g)) {
+    const value = m[2]!.replace(/^(['"])([\s\S]*)\1$/, "$2")
+    const hits = storeIn(value)
+    if (hits.length) varStores.set(m[1]!, hits)
+  }
+  const matchedStores = (text: string): string[] => {
+    const hits = new Set(storeIn(text))
+    for (const [name, dirs] of varStores) {
+      if (text.includes("$" + name) || text.includes("${" + name)) for (const dir of dirs) hits.add(dir)
+    }
+    return [...hits]
+  }
+  const forceRefuse = (text: string) => {
+    for (const dir of matchedStores(text)) subs.push(`rm -rf ${dir}`)
+  }
+  const scanQuoted = (start: number, kind: "single" | "double" | "ansi"): { end: number; ambiguous: boolean } => {
+    let j = kind === "ansi" ? start + 2 : start + 1
+    if (kind === "single") {
+      const end = command.indexOf("'", j)
+      if (end < 0) return { end: command.length, ambiguous: true }
+      return { end: end + 1, ambiguous: command.slice(start, end).includes("\n") }
+    }
+    while (j < command.length) {
+      const ch = command[j]!
+      if (kind === "ansi") {
+        if (ch === "\\") { j += 2; continue }
+        if (ch === "'") return { end: j + 1, ambiguous: command.slice(start, j).includes("\n") }
+        j++
+        continue
+      }
+      if (ch === "\\") { j += 2; continue }
+      if (ch === '"') return { end: j + 1, ambiguous: command.slice(start, j).includes("\n") }
+      if (ch === "$" && command[j + 1] === "(") {
+        const r = readCommandSub(command, j + 1)
+        if (command[r.end] !== ")") return { end: command.length, ambiguous: true }
+        j = r.end + 1
+        continue
+      }
+      if (ch === "$" && command[j + 1] === "{") {
+        const end = skipBrace(command, j + 1)
+        if (end >= command.length && command[end - 1] !== "}") return { end: command.length, ambiguous: true }
+        j = end
+        continue
+      }
+      if (ch === "`") {
+        const r = readBacktick(command, j)
+        if (command[r.end] !== "`") return { end: command.length, ambiguous: true }
+        j = r.end + 1
+        continue
+      }
+      j++
+    }
+    return { end: command.length, ambiguous: true }
+  }
   let i = 0
   let pending: { delim: string; quoted: boolean; stripTabs: boolean }[] = []
   while (i < command.length) {
     const c = command[i]!
     if (c === "\\") { i += 2; continue }
-    if (c === "'") { const end = command.indexOf("'", i + 1); i = end < 0 ? command.length : end + 1; continue }
-    if (c === '"') { let j = i + 1; for (; j < command.length && command[j] !== '"'; j++) if (command[j] === "\\") j++; i = Math.min(command.length, j + 1); continue }
+    if (c === "$" && command[i + 1] === "'") {
+      const q = scanQuoted(i, "ansi")
+      if (q.ambiguous) forceRefuse(command.slice(i))
+      i = q.end
+      continue
+    }
+    if (c === "'") {
+      const q = scanQuoted(i, "single")
+      if (q.ambiguous) forceRefuse(command.slice(i))
+      i = q.end
+      continue
+    }
+    if (c === '"') {
+      const q = scanQuoted(i, "double")
+      if (q.ambiguous) forceRefuse(command.slice(i))
+      i = q.end
+      continue
+    }
+    if (c === "$" && command[i + 1] === "{") {
+      const end = skipBrace(command, i + 1)
+      if (end >= command.length && command[end - 1] !== "}") forceRefuse(command.slice(i))
+      else if (command.slice(i, end).includes("\n")) forceRefuse(command.slice(i))
+      i = end
+      continue
+    }
     if (c === "#" && (i === 0 || /[\s;&|()]/.test(command[i - 1]!))) { const end = command.indexOf("\n", i); i = end < 0 ? command.length : end; continue }
-    // T382 round 2: arithmetic ((...)) / $((...)) shifts are never heredocs.
+    // T382 round 2/3: arithmetic ((...)) / $((...)) and obsolete $[...] shifts are never heredocs.
     if ((c === "$" && command.startsWith("$((", i)) || (c === "(" && command.startsWith("((", i))) {
       let depth = 0
       let j = c === "$" ? i + 1 : i
@@ -917,6 +1053,23 @@ const unquotedHeredocSubstitutions = (command: string): string[] => {
         else if (command[j] === ")" && --depth === 0) { j++; break }
       }
       i = j
+      continue
+    }
+    if (c === "$" && command[i + 1] === "[") {
+      const end = command.indexOf("]", i + 2)
+      i = end < 0 ? command.length : end + 1
+      continue
+    }
+    if (c === "$" && command[i + 1] === "(") {
+      const r = readCommandSub(command, i + 1)
+      if (command[r.end] !== ")") forceRefuse(command.slice(i))
+      i = r.end + 1
+      continue
+    }
+    if (c === "`") {
+      const r = readBacktick(command, i)
+      if (command[r.end] !== "`") forceRefuse(command.slice(i))
+      i = r.end + 1
       continue
     }
     // T382 round 2: <<< is a here-string, never a heredoc (also do not match the last two of three '<').
@@ -956,7 +1109,12 @@ const unquotedHeredocSubstitutions = (command: string): string[] => {
           body.push(line)
           i = nl + 1
         }
-        if (!h.quoted) subs.push(...extractSubstitutions(body.join("\n"), true))
+        if (!h.quoted) {
+          const bodyText = body.join("\n")
+          const complex = /\$'|\$\{/.test(bodyText) || /(?:\$\((?!\()|`)[\s\S]*<</.test(bodyText)
+          if (complex) forceRefuse(bodyText)
+          else subs.push(...extractSubstitutions(bodyText, true))
+        }
       }
       pending = []
       continue
