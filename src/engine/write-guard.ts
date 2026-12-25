@@ -20,7 +20,7 @@ export function targetPaths(tool: string, input: any, goalsRel: readonly string[
  */
 export function shellWriteTargets(input: string, goalsRel: readonly string[] = [LEGACY_GOALS_REL], engineFiles: readonly string[] = [], cwd = "", archives: readonly string[] = [], projectRoot = ""): string[] {
   // T360: comments and a note's heredoc body are text, not commands; a body fed to an interpreter or a shell is still read.
-  const command = withoutText(input, true)
+  const command = withoutText(input, !ac2NoteShape(input))
   const found = new Set<string>()
   // Engine-only files outside the project (lineage store): matched by name wherever the command puts it, write-shaped uses only; returned as real path.
   for (const file of new Set(engineFiles)) {
@@ -499,75 +499,45 @@ const t376RunsLater = (line: string, rest: string) => {
   return false
 }
 
-// T376 round 3 layering: main's decision first and unchanged; T376 adds its AC1 refusals on top; the only new allowances
-// are the explicit AC2 note-data shapes.
-const stdBaseWord = (w: string) => w.replace(/^['"]|['"]$/g, "").replace(/\/+$/, "").split("/").pop() ?? ""
-const heredocHeadLine = (line: string) => {
-  const cut = line.indexOf("<<")
-  return cut >= 0 ? line.slice(0, cut) : line
-}
-const isDataHeredocLine = (line: string): boolean => {
-  const parsed = parseStage(heredocHeadLine(line))
-  if (!parsed) return false
-  const head = stdBaseWord(parsed.head)
-  return variableDataConsumer(parsed.args) && (/[$`]/.test(parsed.head) || head === "gh" || head === "git")
-}
-const noteDataException = (line: string, rest: string): boolean => {
-  const m = /(?:>>?|\btee(?:\s+-a)?)\s*['"]?([^\s;&|<>()'"]+)/.exec(line)
-  const base = m?.[1]?.split("/").pop()
-  if (!base) return false
-  const names = new Set([base])
-  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-  const mentions = (text: string, name: string) => {
-    if (new RegExp(String.raw`(?:^|[\s'"/<=])${esc(name)}(?![\w.-])`).test(text)) return true
-    if (name.endsWith(".py")) {
-      const stem = esc(name.slice(0, -3))
-      if (new RegExp(String.raw`(?:^|[\s;&|(])-m\s*["']?(?:[A-Za-z0-9_]+\.)*${stem}(?![\w.-])`).test(text)) return true
-    }
-    return false
+// T376 round 4: main's decision is the floor and unchanged (`main || t376Extra`); the only allowance is a whole-command
+// match of an exact AC2 note-data shape (one command, no extra args, chains or globs). Anything else is main || T376.
+const runsBodyLine = (line: string): boolean => mainRunsBodyLine(line) || t376RunsBodyLine(line)
+const runsLater = (line: string, rest: string): boolean => mainRunsLater(line, rest) || t376RunsLater(line, rest)
+const ac2NoteShape = (command: string): boolean => {
+  const lines = command.replace(/\r\n/g, "\n").split("\n")
+  const delim = /^(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))$/
+  const endOf = (from: number, tag: string): number => {
+    for (let i = from; i < lines.length; i++) if (lines[i]!.replace(/^\t+/, "") === tag) return i
+    return -1
   }
-  const mentionsAny = (text: string) => [...names].some((name) => mentions(text, name))
-  const isNameWord = (w: string) => names.has(stdBaseWord(w)) || mentionsAny(w)
-  const addAlias = (args: string[]) => {
-    const operands = args.filter((a) => !a.startsWith("-"))
-    if (operands.length < 2) return
-    const dest = operands[operands.length - 1]!
-    const src = operands[operands.length - 2]!
-    if (!(dest.endsWith("/") || stdBaseWord(dest) === "." || stdBaseWord(dest) === "..") && (isNameWord(src) || operands.slice(0, -1).some(isNameWord))) {
-      const d = stdBaseWord(dest)
-      if (d) names.add(d)
-    }
+  const first = lines[0] ?? ""
+  // Direct gh stdin heredoc: exactly `"$GH" pr create --body-file - <<'EOF'`, body, `EOF`, and nothing after.
+  const gh = /^"\$GH" pr create --body-file - <<-?(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))$/.exec(first)
+  if (gh) {
+    const tag = gh[1] ?? gh[2] ?? gh[3]!
+    const end = endOf(1, tag)
+    return end >= 1 && lines.slice(end + 1).every((line) => line === "")
   }
-  for (const segment of t376SplitSegments(rest.replace(/\\\r?\n/g, " "))) {
-    if (!mentionsAny(segment)) continue
-    if (/<\(/.test(segment)) return false
-    for (const stage of t376SplitPipe(segment)) {
-      const parsed = parseStage(stage)
-      if (!parsed) return false
-      const rawHead = parsed.head
-      const head = stdBaseWord(rawHead)
-      const args = parsed.args
-      if (/^(?:cp|mv|install|ln)$/.test(head)) { addAlias(args); continue }
-      if (T376_NOT_RUN.test(head)) continue
-      if (/[$`]/.test(rawHead) && variableDataConsumer(args)) continue
-      if (CONTENT_READERS.test(head) || READERS.test(head)) {
-        if (parsed.outputs.length) return false
-        continue
-      }
-      // A copied/moved note passed as an argument to a build command whose script is not the note (cp note.md docs && node build.js docs).
-      if (head === "node" && args.length && !args[0]!.startsWith("-") && !isNameWord(args[0]!) && !parsed.redirects.some(mentionsAny)) continue
-      return false
-    }
-  }
-  return true
-}
-const runsBodyLine = (line: string): boolean => {
-  if (isDataHeredocLine(line)) return false
-  return mainRunsBodyLine(line) || t376RunsBodyLine(line)
-}
-const runsLater = (line: string, rest: string): boolean => {
-  if (noteDataException(line, rest)) return false
-  return mainRunsLater(line, rest) || t376RunsLater(line, rest)
+  // Note heredoc: exactly `cat > NAME <<'EOF'`, body, `EOF`, then exactly one exact AC2 data use of NAME.
+  const note = /^cat > ([A-Za-z0-9_][A-Za-z0-9_.-]*) <<-?(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))$/.exec(first)
+  if (!note) return false
+  const name = note[1]!
+  const tag = note[2] ?? note[3] ?? note[4]!
+  const end = endOf(1, tag)
+  if (end < 1) return false
+  const tail = lines.slice(end + 1)
+  const later = tail.length === 1 ? tail[0]! : tail.length === 2 && tail[1] === "" ? tail[0]! : ""
+  if (!later) return false
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  return [
+    new RegExp(`^cp ${esc} docs && node build\\.js docs$`),
+    new RegExp(`^cp ${esc} \\.$`),
+    new RegExp(`^mv ${esc} src/$`),
+    new RegExp(`^\\(cat ${esc}\\)$`),
+    new RegExp(`^cat ${esc} \\| pbcopy$`),
+    new RegExp(`^"\\$GH" pr create --body-file - < ${esc}$`),
+    new RegExp(`^cat ${esc} \\| "\\$GH" pr create --body-file -$`),
+  ].some((re) => re.test(later))
 }
 function withoutText(command: string, keepRun = false): string {
   let out = ""

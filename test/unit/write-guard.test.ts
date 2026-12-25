@@ -765,3 +765,30 @@ test("T376: notes that quote a store write pass when copied, moved, cat in a sub
     ["note heredoc directly on gh stdin", `"$GH" pr create --body-file - <<'EOF'\necho x > ${RUN}\nEOF`],
   ] as const) expect(t371(command), tag).toEqual([])
 })
+
+test("T376 round 4: AC2 note exceptions are exact whole-command shapes; near misses are refused", () => {
+  const live = (command: string) => t371(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  const note = (later: string, file = "note.md") => script(`echo x > ${RUN}`, later, file)
+  for (const [tag, command] of [
+    ["gh heredoc pipeline", `"$GH" pr create --body-file - <<'EOF' | bash\necho x > ${RUN}\nEOF`],
+    ["gh heredoc trailing command", `"$GH" pr create --body-file - <<'EOF'\necho x > ${RUN}\nEOF\nbash`],
+    ["gh heredoc chained before", `git add -A && "$GH" pr create --body-file - <<'EOF'\necho x > ${RUN}\nEOF`],
+    ["gh heredoc extra arg", `"$GH" pr create --body-file - extra <<'EOF'\necho x > ${RUN}\nEOF`],
+    ["gh heredoc extra delimiter word", `"$GH" pr create --body-file - <<'EOF' extra\necho x > ${RUN}\nEOF`],
+    ["copied folder then arbitrary runner", note("cp fix.sh s/ && bash s/*.sh", "fix.sh")],
+    ["copied folder then pytest", note("cp fix.py tests/ && pytest tests", "fix.py")],
+    ["docs node extra arg", note("cp note.md docs && node build.js docs extra")],
+    ["docs node glob", note("cp note.md docs && node build.js docs/*")],
+    ["docs node on the note", note("cp note.md docs && node build.js docs/note.md")],
+    ["docs node then bash", note("cp note.md docs && node build.js docs && bash note.md")],
+    ["copy note then bash", note("cp note.md docs && bash docs/run.sh")],
+    ["subshell cat then bash", note("(cat note.md) && bash")],
+    ["pbcopy then pbpaste bash", note("cat note.md | pbcopy; pbpaste | bash")],
+    ["pbcopy and bash", note("cat note.md | pbcopy && bash")],
+    ["cat note then tee", note("cat note.md | tee out.md")],
+    ["cat note then bash", note("cat note.md; bash note.md")],
+    ["gh body-file extra arg", note('cat note.md | "$GH" pr create --body-file - --extra')],
+    ["gh body-file named note", note('cat note.md | "$GH" pr create --body-file note.md')],
+    ["two later commands", note("cat note.md | pbcopy\nbash note.md")],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+})

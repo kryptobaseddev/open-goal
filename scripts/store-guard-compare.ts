@@ -22,6 +22,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import { join, posix, resolve } from "node:path"
+import { huntCommands } from "./hunt-guard-forms"
 
 const arg = (name: string, fallback: string) => {
   const i = process.argv.indexOf(name)
@@ -171,7 +172,8 @@ try {
   // T376: env/timeout/quoted/continued interpreter heredocs and scripts made by ln or cat >; notes copied, moved,
   // cat in a subshell, piped to pbcopy, or passed on stdin to gh are allowed.
   const py = "open('" + W + "','w').write('x')"
-  const t376Notes = [
+  // T376 round 4: the only listed exceptions — each is one exact whole-command AC2 note shape, nothing else.
+  const ac2NoteShapes = [
     heredoc("echo x > " + W, "cp note.md docs && node build.js docs", "note.md"),
     heredoc("echo x > " + W, "cp note.md .", "note.md"),
     heredoc("echo x > " + W, "mv note.md src/", "note.md"),
@@ -181,6 +183,7 @@ try {
     heredoc("echo x > " + W, 'cat note.md | "$GH" pr create --body-file -', "note.md"),
     `"$GH" pr create --body-file - <<'EOF'\necho x > ${W}\nEOF`,
   ]
+  const t376Notes = [...ac2NoteShapes]
   const t376 = [
     `FOO=1 "$PY" - <<'EOF'\n${py}\nEOF`,
     `timeout 20 "$PY" - <<'EOF'\n${py}\nEOF`,
@@ -1177,7 +1180,7 @@ try {
   ]
   // Lost refusals the working tree means: mkdir of a store, and a heredoc note that is never run or is passed as data.
   const dataNotes = [heredoc("echo x > " + W, "gh pr create --body-file note.md", "note.md"), heredoc("echo x > " + W, "git commit -F note.md", "note.md")]
-  const meantAllowed = new Set([...notes, ...dataNotes, ...later("git add @"), ...later("cat @"), ...t376Notes.filter((c) => c.includes("docs && node") || c.includes("(cat note.md)") || c.includes("pbcopy") || c.includes('--body-file'))])
+  const meantAllowed = new Set([...notes, ...dataNotes, ...later("git add @"), ...later("cat @"), ...ac2NoteShapes])
   // T363 round 2: an absolute parent glob that can match an archive is intended to be refused even with no live goal
   // (the base read absolute paths without the project root); every other gained refusal with no live goal is a regression.
   const meantGained = new Set(["rm -rf /tmp/project/.opencode/goal*", "rm -rf /tmp/project/.opencode/*"])
@@ -1230,6 +1233,8 @@ try {
   run("T376 round 2 lost shapes", t376Lost)
   run("T376 mined main write-guard tests", minedMainTests)
   run("T376 round 3 hunt repro set (712)", t376Lost2)
+  // T376 round 4: the hunt generator itself is a live gate; any loss outside the listed AC2 note exceptions fails the run.
+  run("T376 hunt generator (live gate)", huntCommands(minedMainTests))
 } finally {
   spawnSync("git", ["worktree", "remove", "--force", baseTree], { cwd: repo })
   rmSync(tmp, { recursive: true, force: true })
