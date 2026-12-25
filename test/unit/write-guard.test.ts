@@ -461,6 +461,129 @@ test("T363 round 4: exclude-only pathspecs, git-glob pathspecs and remover globs
   expect(ask("mv .opencode/goals /tmp/x")).toContain(".opencode/goals")
 })
 
+test("T375: an exclusion spares the store only when it covers the whole store folder; $HOME, braces and find .. -delete reach it", () => {
+  const base = scratchDir()
+  const project = join(base, "project")
+  mkdirSync(join(project, ".opencode", "goals"), { recursive: true })
+  mkdirSync(join(project, ".git"), { recursive: true })
+  mkdirSync(join(project, "src"))
+  const ask = (command: string) => shellWriteTargets(command, R3_STORE, [], "", [], project)
+  for (const command of [
+    "git clean -fdx -- ':!*.json'",
+    "git stash push -u -- ':!*.json'",
+    "git clean -fdx -- ':!goals'",
+    "git stash push -u -- ':!goals'",
+    "git clean -fdx -- ':(exclude)goals'",
+    "git clean -fdx -- '*.jsonl'",
+    "git stash push -u -- '*.jsonl'",
+    "git clean -fdx -- '**/run.json'",
+    "git stash push -u -- '**/run.json'",
+    "git clean -fdx -- '*/demo/*'",
+    "git stash push -u -- '*/demo/*'",
+    "git clean -fdx :",
+    "git stash push -u -- :",
+    "git clean -fdx -- ':(icase).OPENCODE'",
+    "git stash push -u -- ':(icase).OPENCODE'",
+  ])
+    expect(ask(command), command).toContain(".opencode/goals")
+  for (const command of [
+    "git clean -fdx -- ':!.opencode/goals'",
+    "git stash push -u -- ':!.opencode/goals'",
+    "git clean -fdx -- ':(exclude).opencode/goals'",
+    "git clean -fdx -- ':!.opencode'",
+    "git stash push -u -- ':!.opencode'",
+    "git clean -fdx -- ':(top,exclude).opencode/goals'",
+  ])
+    expect(ask(command), command).toEqual([])
+  // A removal of HOME or of a brace group naming the store folder reaches the store; another brace group does not.
+  const previous = process.env.HOME
+  process.env.HOME = base
+  try {
+    expect(ask('rm -rf "$HOME"'), '"$HOME"').toContain(".opencode/goals")
+    expect(ask("rm -rf ~"), "~").toContain(".opencode/goals")
+  } finally {
+    if (previous === undefined) delete process.env.HOME
+    else process.env.HOME = previous
+  }
+  expect(ask("rm -rf {.opencode,dist}")).toContain(".opencode/goals")
+  expect(ask("rm -rf {dist,build}")).toEqual([])
+  // find .. -delete starts above the project root and deletes the project, store included.
+  expect(ask("find .. -delete")).toContain(".opencode/goals")
+  expect(ask("find src -delete")).toEqual([])
+})
+
+test("T375 round 2: wildcard exclusions spare the store only when they also cover every file below it; :/! and :: are git magic", () => {
+  const base = scratchDir()
+  const project = join(base, "project")
+  mkdirSync(join(project, ".opencode", "goals", "demo"), { recursive: true })
+  mkdirSync(join(project, ".git"), { recursive: true })
+  mkdirSync(join(project, "src"))
+  const ask = (command: string) => shellWriteTargets(command, R3_STORE, [], "", [], project)
+  const wildcardExcludes = [
+    ":!*goals", ":!*/goals", ":!**/goals", ":!.opencode/goal?", ":!.opencode/goal[s]",
+    ":!*.opencode", ":!.opencod?", ":!?opencode",
+    ":(exclude,glob)*", ":(exclude,glob)**/goals", ":(exclude,attr:foo)",
+  ]
+  for (const spec of wildcardExcludes) {
+    for (const command of [`git clean -fdx -- '${spec}'`, `git stash push -u -- '${spec}'`])
+      expect(ask(command), command).toContain(".opencode/goals")
+  }
+  for (const spec of [":/!src", ":/^src", "::"]) {
+    for (const command of [`git clean -fdx -- '${spec}'`, `git stash push -u -- '${spec}'`])
+      expect(ask(command), command).toContain(".opencode/goals")
+  }
+  for (const spec of ["*.yaml", "*goal.yaml", "**/goal.yaml"]) {
+    expect(ask(`git clean -fdx -- '${spec}'`), spec).toContain(".opencode/goals")
+    expect(ask(`git stash push -u -- '${spec}'`), spec).toContain(".opencode/goals")
+  }
+  // Exclusions that really cover the whole store folder and its files still spare it.
+  for (const command of [
+    "git clean -fdx -- ':!.opencode/goals'",
+    "git clean -fdx -- ':(exclude,literal).opencode/goals'",
+    "git clean -fdx -- ':!.opencode/goal*'",
+    "git clean -fdx -- ':!**'",
+  ])
+    expect(ask(command), command).toEqual([])
+  // Brace expansion after a parameter expansion (${PWD}/{...}) still resolves the store parent.
+  expect(ask("rm -rf ${PWD}/{.opencode,dist}")).toContain(".opencode/goals")
+  expect(ask("rm -rf {.opencode,dist}")).toContain(".opencode/goals")
+  expect(ask("rm -rf {dist,build}")).toEqual([])
+  // Ancestor reach 1 stays limited to unfiltered find -delete; checkouts, chmod and filtered find keep main's pass.
+  expect(ask("find .. -delete")).toContain(".opencode/goals")
+  expect(ask("find .. -name '*.pyc' -delete")).toEqual([])
+  expect(ask("git checkout -- ..")).toEqual([])
+  expect(ask("git restore ..")).toEqual([])
+  expect(ask("chmod -R u+w ..")).toEqual([])
+})
+
+test("T375 round 3: :!/ and :^/ are top+exclude, top-dot exclusions cover nothing, and find .. -type f -delete is refused from a subfolder", () => {
+  const base = scratchDir()
+  const project = join(base, "project")
+  mkdirSync(join(project, ".opencode", "goals", "demo"), { recursive: true })
+  mkdirSync(join(project, ".git"), { recursive: true })
+  mkdirSync(join(project, "src"))
+  const fromRoot = (command: string) => shellWriteTargets(command, R3_STORE, [], "", [], project)
+  const fromOpencode = (command: string) => shellWriteTargets(command, R3_STORE, [], ".opencode", [], project)
+  for (const spec of [":!/goals", ":^/goals", ":/!goals", ":(top,exclude)goals"]) {
+    for (const ask of [fromRoot, fromOpencode]) {
+      expect(ask(`git clean -fdx -- '${spec}'`), spec).toContain(".opencode/goals")
+      expect(ask(`git stash push -u -- '${spec}'`), spec).toContain(".opencode/goals")
+    }
+  }
+  for (const spec of [":/!.", ":!/.", ":(top,exclude).", ":(top,exclude)./.opencode"]) {
+    for (const ask of [fromRoot, fromOpencode]) {
+      expect(ask(`git clean -fdx -- '${spec}'`), spec).toContain(".opencode/goals")
+      expect(ask(`git stash push -u -- '${spec}'`), spec).toContain(".opencode/goals")
+    }
+  }
+  // -type does not narrow find .. away from the store; a named filter (find .. -name '*.pyc') keeps the filter allowance.
+  expect(fromOpencode("find .. -type f -delete")).toContain(".opencode/goals")
+  expect(fromOpencode("find .. -delete")).toContain(".opencode/goals")
+  expect(fromRoot("find .. -type f -delete")).toContain(".opencode/goals")
+  expect(fromRoot("find .. -name '*.pyc' -delete")).toEqual([])
+  expect(fromOpencode("find .. -name '*.pyc' -delete")).toEqual([])
+})
+
 test("T363: sudo options (sudo -u root, -n, --user=root) are skipped like a plain sudo prefix", () => {
   for (const command of [
     "sudo -u root rm -rf .opencode/goals",
