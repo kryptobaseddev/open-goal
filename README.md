@@ -190,13 +190,41 @@ These reach 100x against 0.13.1:
 - A fresh import plus `tick()`, and the probe path, when another session holds the goal or the run is held.
 
 These do not:
-- Any spawned process. Node's own startup is about 110 to 120 ms, so the bin tops out near 26x, and only when 0.13.1 was slow.
+- Any spawned process. Node's own startup is about 110 to 120 ms here, so the bin tops out near 26x, and only when 0.13.1 was slow. Most of that is the `node` binary, not the bin (T385, below).
 - CLEO 2026.12.19's hook. It starts `cleo`, then a second Node process for `cleo-goal tick`, and runs ask-enforce after an empty tick. That puts it at 245 to 335 ms with no git, at most 13x. The open-goal tick is the spawned-bin column inside that time.
 - The no-goal case outside a warm process. 0.13.1 already did no git there, so both pay mostly Node startup.
 - A fresh probe hit, at 85.5x. Importing the bundle and writing the turn cost about 35 ms.
 - A Stop that records a turn while the probe misses, and a would-pause Stop. Both read git across all 170 worktrees, about 0.9 to 2.9 s in any process. The probe answers the next Stops on an unchanged tree without git (the probe-hit row), for up to 20 calls or 10 minutes.
 
 Note that 0.13.1 ticked another session's goal as its own: it returned a continuation where this build stays silent, so part of that speedup is the fix.
+
+##### Spawned bin startup and the compile cache (T385)
+
+`dist/cli.js` is a 1 KB launcher. It turns on Node's on-disk V8 compile cache (`module.enableCompileCache`, Node 22.1 and later) and then imports the CLI bundle, `dist/cli-main.js`, so later runs load the compiled bundle from the cache instead of compiling 515 KB of JavaScript. The cache can only cover code compiled after it is turned on, which is why the CLI is a second file.
+
+- **Where.** `$XDG_CACHE_HOME/cleo-goal` when that variable is an absolute path, else `~/Library/Caches/cleo-goal` on macOS or `~/.cache/cleo-goal` elsewhere, else `<os.tmpdir()>/cleo-goal` when there is no home directory. Node adds a per-version, per-user folder below it.
+- **Never in the project.** The cache is skipped when that dir would be inside the working directory, for example with `HOME` set to the project.
+- **Failures change nothing.** A Node without the API, a missing or read-only dir or `EACCES` leaves the bin running uncached. It prints nothing and gives the same answer. `NODE_DISABLE_COMPILE_CACHE=1` turns the cache off. The setting is not passed to child processes, such as a goal's checks.
+
+`test/unit/bin-compile-cache.test.ts` checks that the tick's stdout, stderr, exit code and project files are identical with the cache cold, warm, disabled, read-only, under a read-only parent and with a relative `XDG_CACHE_HOME`.
+
+`bun scripts/bench-bin-startup.ts` measures the cut. On each node binary it finds, it interleaves spawns of three things: an empty script, the previous bin (`dist/cli.js` and its siblings at `--old-ref`, by default the fixed pre-T385 commit `1e71c865b2c1`, so the script keeps working after the merge) and this build's bin. Each bin runs `tick` with a Stop JSON on stdin, in a project with no goal store. The binaries are the `PATH` node, `/opt/homebrew/bin/node`, an official build of the same version from mise or nvm, and any `--node <path>`. A bin's own cost is its median minus the empty script's median on the same binary. The script fails unless both bins give identical stdout, stderr and exit code, and unless every binary's cut is at least `--threshold` percent (default 20).
+
+This run used the default 41 rotating rounds, Node 26.12.1, Apple silicon and a loaded machine. The previous bin came from `1e71c86` (`1e71c865b2c1`), the last main commit before T385:
+
+| `node` | empty script | old bin | new bin | own cost, old → new | cut |
+|---|---|---|---|---|---|
+| `PATH` node (mise shim → Homebrew, the Stop bench's `node`) | 103.1 ms | 119.6 ms | 114.0 ms | 16.5 → 10.8 ms | 34.3% |
+| Homebrew `/opt/homebrew/bin/node` | 88.8 ms | 104.2 ms | 99.7 ms | 15.4 → 10.9 ms | 29.3% |
+| official build (mise install) | 26.9 ms | 43.4 ms | 38.5 ms | 16.5 → 11.6 ms | 29.5% |
+
+The bench is load-sensitive, because it compares differences of a few milliseconds between spawns of about 25 to 125 ms. Across the runs so far, here and in review, typical cuts were about 25 to 55%. One run on a heavily loaded machine gave 15.6% on Homebrew and printed FAIL; a rerun on a quieter machine is the check. The spawn order rotates each round, and the default is 41 rounds.
+
+The node binary itself dominates the spawned cost, not the bin. Homebrew's Node links about 100 shared libraries and spends about 90 ms before running any JavaScript (`node --version` alone), and the mise shim adds about 13 ms. The official build runs an empty script in about 27 ms, so the same tick spawns in about 38 ms instead of about 100 to 115 ms. A dispatcher that wants a fast spawned tick should point at an official Node build, or call `@cleocode/goal/tick` in-process.
+
+We measured two other options and did not ship them:
+- **A smaller tick-only entry.** With the cache on, importing only `dist/tick.js` (395 KB) took the same time as the whole CLI.
+- **`node --snapshot-blob`.** It needs a flag on the `node` command line, and a `#!/usr/bin/env node` bin cannot pass one portably.
 
 CLEO 2026.12.19 runs the tick only in a directory with `.opencode/goals` (`hasGoalWorkspace`). The bench therefore pins this store there through `.cleo/goal-store.json`. `--store cleo` keeps the canonical `.cleo/goals`, where the CLEO path is n/a. `--quick` (4 goals, 4 worktrees, 3 runs) is what `test/unit/bench-cleo-stop.test.ts` runs in CI.
 
