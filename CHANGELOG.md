@@ -4,7 +4,7 @@
 
 ### Added
 
-- **`cleo-goal archive <slug>` archives a stopped goal from any harness (T396).** Claude Code, Codex, Kimi and AGY sessions had no way to retire a goal that waits for the owner (needs_review, paused, held or finished); only OpenCode's `/goal archive` did. The bin moves the folder into `goals-archive` intact, writes an `archived` ledger receipt and marks the registry entry archived, and refuses a `running` or `verifying` run.
+- **`cleo-goal archive <slug> [--abort]` archives a goal from any harness (T396).** Only OpenCode's `/goal archive` could retire a goal, so a Claude Code, Codex, Kimi or AGY session could not clean up one waiting on the owner. The bin uses the same state machine: a finished goal archives; a stopped one (needs_review, paused, blocked, held) archives only with `--abort`, which aborts it first as one audited transition (an `aborted` then an `archived` receipt). A running, waiting or verifying run is refused, as are the goal's own worker session, a goal with live child goals and a slug whose archive already exists; a repeat is a no-op. `writeRun` now refuses to write an archived run back into the live store, so an engine still holding it cannot resurrect the folder.
 
 ### Fixed
 - **The live-goal write guard carries static shell variables and `cd` context into command substitutions, refusing `D=.opencode/goals; echo $(rm -rf $D)` and `cd .opencode && echo $(rm -rf goals)`, inside and outside unquoted heredoc bodies (T384).**

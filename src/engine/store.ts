@@ -65,8 +65,8 @@ export type RunWriteOutcome =
       written: false
       /** True the first time this process refuses this (writer, disk) pair. */
       journalled: boolean
-      /** `stale`: same run, disk generation ahead. `superseded`: another run owns the row. */
-      reason: "stale" | "superseded"
+      /** `stale`: same run, disk generation ahead. `superseded`: another run owns the row. `archived`: this run was archived (T396). */
+      reason: "stale" | "superseded" | "archived"
       mine: RunGeneration
       disk: RunGeneration
     }
@@ -331,6 +331,16 @@ export class Store {
     const raw = this.readRunRaw(slug)
     const disk = raw && !raw.duplicates.length ? parseRunText(raw.text) : undefined
     const mine = runGeneration(state)
+    // T396: an archived run is never written back into the live store (an engine still holding it in memory would
+    // resurrect the folder). Checked only when no live run.json exists, so the hot path pays nothing.
+    if (!raw && !options.replace) {
+      const archivedRaw = this.readRunRaw(slug, { archived: true })
+      const archived = archivedRaw && !archivedRaw.duplicates.length ? parseRunText(archivedRaw.text) : undefined
+      if (archived?.runId === state.runId) {
+        this.logLine(`open-goal: refused a run.json write for "${slug}" (run ${state.runId}): the run was archived; the archive was left untouched.`)
+        return { written: false, journalled: false, reason: "archived", mine, disk: runGeneration(archived) }
+      }
+    }
     if (disk && !options.replace) {
       if (disk.runId !== state.runId) return this.refuseStale(state, mine, runGeneration(disk), "superseded")
       if ((disk.revision ?? 0) > (state.revision ?? 0)) return this.refuseStale(state, mine, runGeneration(disk), "stale")

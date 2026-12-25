@@ -11,48 +11,107 @@ const BIN = join(import.meta.dir, "../../cli/ocg.ts")
 const CONTRACT = (slug: string) =>
   `schema: goal/v1\nid: ${slug}\ntitle: Goal ${slug}\nintent:\n  verbatim: "x"\noutcome: y\nnon_goals: [z]\ncriteria:\n  - id: C1\n    statement: the file exists\n    check: {kind: file, path: f}\nbudget: {turns: 100}\n`
 
-function project(status: RunState["status"]) {
-  const root = mkdtempSync(join(tmpdir(), "ocg-archive-"))
-  const store = new Store(root)
-  mkdirSync(store.dir("demo"), { recursive: true })
-  writeFileSync(store.contractPath("demo"), CONTRACT("demo"))
-  const parsed = parseContract(CONTRACT("demo"), { slug: "demo" })
-  const run = initialRun(parsed.contract!, { sessionID: "s1", runId: "r1", lock: parsed.lock, now: 1000 })
-  run.status = status
+function seed(store: Store, slug: string, status: RunState["status"], extra: Partial<RunState> = {}): RunState {
+  mkdirSync(store.dir(slug), { recursive: true })
+  writeFileSync(store.contractPath(slug), CONTRACT(slug))
+  const parsed = parseContract(CONTRACT(slug), { slug })
+  const run = initialRun(parsed.contract!, { sessionID: `s-${slug}`, runId: `r-${slug}`, lock: parsed.lock, now: 1000 })
+  Object.assign(run, { status, ...extra })
   store.writeRun(run)
-  return { root, store, registry: join(root, "registry.json") }
+  return run
 }
-const archive = (root: string, registry: string, slug = "demo") =>
-  spawnSync("bun", [BIN, "archive", slug], { cwd: root, encoding: "utf8", env: { ...process.env, OCGOAL_REGISTRY: registry } })
+function project() {
+  const root = mkdtempSync(join(tmpdir(), "ocg-archive-"))
+  return { root, store: new Store(root), registry: join(root, "registry.json") }
+}
+// No harness session variable of the test runner reaches the bin unless a test sets one.
+const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(CLEO_|CLAUDE|CODEX_|KIMI_|OCGOAL_)/.test(k)))
+const archive = (root: string, registry: string, args: string[], env: Record<string, string> = {}) => {
+  const r = spawnSync("bun", [BIN, "archive", ...args], { cwd: root, encoding: "utf8", env: { ...clean, OCGOAL_REGISTRY: registry, ...env } })
+  return { code: r.status, body: JSON.parse(r.stdout || "{}") as Record<string, unknown>, stderr: r.stderr }
+}
 
-test("T396: cleo-goal archive moves a stopped goal into the archive with its ledger, receipt and registry entry", () => {
-  const { root, store, registry } = project("needs_review")
-  const before = store.dir("demo")
-  const r = archive(root, registry)
-  expect(r.status).toBe(0)
-  expect(JSON.parse(r.stdout)).toMatchObject({ ok: true, slug: "demo", from: "needs_review", runId: "r1" })
-  expect(existsSync(before)).toBe(false)
-  const archived = store.locate("demo", { archived: true })
-  expect(existsSync(join(archived, "run.json"))).toBe(true)
+test("T396: a finished goal archives with its ledger, an archived receipt and the registry entry; a repeat is a no-op", () => {
+  const { root, store, registry } = project()
+  seed(store, "demo", "complete")
+  const r = archive(root, registry, ["demo"])
+  expect(r.code).toBe(0)
+  expect(r.body).toMatchObject({ ok: true, slug: "demo", from: "complete", runId: "r-demo" })
+  expect(existsSync(store.dir("demo"))).toBe(false)
+  const archived = store.archivedPath("demo")
   expect(readFileSync(join(archived, "ledger.jsonl"), "utf8")).toContain('"type":"archived"')
-  const entries = Object.values(JSON.parse(readFileSync(registry, "utf8")).projects) as Array<{ goals: Record<string, { archived?: boolean }> }>
-  expect(entries[0]!.goals.demo!.archived).toBe(true)
-  expect(new Store(root).slugs()).not.toContain("demo")
+  const projects = Object.values(JSON.parse(readFileSync(registry, "utf8")).projects) as Array<{ goals: Record<string, { archived?: boolean; status: string }> }>
+  expect(projects[0]!.goals.demo).toMatchObject({ archived: true, status: "complete" })
+  expect(archive(root, registry, ["demo"]).body).toMatchObject({ ok: true, already: true })
 })
 
-for (const status of ["running", "verifying"] as const)
-  test(`T396: cleo-goal archive refuses a ${status} run and changes nothing`, () => {
-    const { root, store, registry } = project(status)
-    const r = archive(root, registry)
-    expect(r.status).toBe(1)
-    expect(JSON.parse(r.stdout)).toMatchObject({ ok: false, slug: "demo" })
+for (const status of ["needs_review", "paused", "blocked", "budget_limited"] as const)
+  test(`T396: a ${status} goal is refused without --abort, and with it is aborted then archived as one audited transition`, () => {
+    const { root, store, registry } = project()
+    seed(store, "demo", status)
+    const refused = archive(root, registry, ["demo"])
+    expect(refused.code).toBe(1)
+    expect(String(refused.body.reason)).toContain("--abort")
     expect(existsSync(join(store.dir("demo"), "run.json"))).toBe(true)
+    const r = archive(root, registry, ["demo", "--abort"])
+    expect(r.code).toBe(0)
+    expect(r.body).toMatchObject({ ok: true, from: status, status: "aborted" })
+    const ledger = readFileSync(join(store.archivedPath("demo"), "ledger.jsonl"), "utf8")
+    expect(ledger).toContain('"type":"aborted"')
+    expect(ledger).toContain('"type":"archived"')
+    expect(store.readRun("demo", { archived: true })!.status).toBe("aborted")
+  })
+
+for (const status of ["running", "waiting", "verifying"] as const)
+  test(`T396: a ${status} goal is refused even with --abort, and nothing changes`, () => {
+    const { root, store, registry } = project()
+    seed(store, "demo", status)
+    const r = archive(root, registry, ["demo", "--abort"])
+    expect(r.code).toBe(1)
+    expect(store.readRun("demo")!.status).toBe(status)
     expect(existsSync(registry)).toBe(false)
   })
 
-test("T396: cleo-goal archive refuses an unknown goal", () => {
-  const { root, registry } = project("complete")
-  const r = archive(root, registry, "nope")
-  expect(r.status).toBe(1)
-  expect(JSON.parse(r.stdout).ok).toBe(false)
+test("T396: the goal's own worker session cannot archive it", () => {
+  const { root, store, registry } = project()
+  seed(store, "demo", "needs_review")
+  const r = archive(root, registry, ["demo", "--abort"], { CLEO_HOOK_PROVIDER: "claude", CLAUDE_CODE_SESSION_ID: "s-demo" })
+  expect(r.code).toBe(1)
+  expect(String(r.body.reason)).toContain("own session")
+  expect(store.readRun("demo")!.status).toBe("needs_review")
+})
+
+test("T396: a goal with a live child goal is refused", () => {
+  const { root, store, registry } = project()
+  seed(store, "lead", "complete")
+  seed(store, "child", "running", { parentSessionID: "s-lead" })
+  const r = archive(root, registry, ["lead"])
+  expect(r.code).toBe(1)
+  expect(String(r.body.reason)).toContain("child")
+})
+
+test("T396: an existing archive of the same slug is refused before anything is written", () => {
+  const { root, store, registry } = project()
+  seed(store, "demo", "complete")
+  mkdirSync(store.archivedPath("demo"), { recursive: true })
+  const r = archive(root, registry, ["demo"])
+  expect(r.code).toBe(1)
+  expect(existsSync(join(store.dir("demo"), "run.json"))).toBe(true)
+  const ledger = join(store.dir("demo"), "ledger.jsonl")
+  expect(existsSync(ledger) ? readFileSync(ledger, "utf8") : "").not.toContain('"type":"archived"')
+  expect(existsSync(registry)).toBe(false)
+})
+
+test("T396: an engine still holding an archived run cannot write it back into the live store", () => {
+  const { root, store, registry } = project()
+  const held = seed(store, "demo", "needs_review")
+  expect(archive(root, registry, ["demo", "--abort"]).code).toBe(0)
+  const outcome = new Store(root).writeRun({ ...held, status: "running" })
+  expect(outcome).toMatchObject({ written: false, reason: "archived" })
+  expect(existsSync(join(store.dir("demo"), "run.json"))).toBe(false)
+})
+
+test("T396: an unknown goal is refused", () => {
+  const { root, registry } = project()
+  expect(archive(root, registry, ["nope"]).code).toBe(1)
 })

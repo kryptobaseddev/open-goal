@@ -45,7 +45,7 @@
 //
 // We deliberately do NOT install our own Stop hook in any harness: CLEO's
 // dispatcher owns Stop, and a second entry would tick twice.
-import { readFileSync, realpathSync, writeFileSync, writeSync } from "node:fs"
+import { existsSync, readFileSync, realpathSync, writeFileSync, writeSync } from "node:fs"
 import pkg from "../package.json"
 import { InstallError, installProject, PACKAGE_NAME } from "../src/cli/install"
 import { cleoRunner } from "../src/cli/cleo-runner"
@@ -55,7 +55,7 @@ import { cleoReader, cleoRollupReport, readRollup } from "../src/engine/cleo-rol
 import { tickAdapter } from "../src/engine/harness"
 import { announceAfterWrite, Store } from "../src/engine/store"
 import { Registry } from "../src/engine/registry"
-import { budgetHoldRefusal, isTerminal, modelCan, newestRun, opencodeDriven, ownerCan, resumeRunState, type RunState } from "../src/engine/state"
+import { budgetHoldRefusal, isTerminal, modelCan, newestRun, opencodeDriven, ownerCan, resumeRunState, setStatus, type RunState } from "../src/engine/state"
 import { lockedContract } from "../src/engine/locked-contract"
 import { AmendmentStore, stagedAmendmentRefusal } from "../src/engine/amendments"
 import { ownerStatePath, ownerStateReadPaths } from "../src/engine/owner-state"
@@ -191,7 +191,7 @@ const USAGE = [
   "       cleo-goal claim --summary <text> [--evidence C1=<note> ...] [--session <harness session id>]",
   `       ${PROGRESS_USAGE}`,
   "       cleo-goal resume <slug>   (lift a budget/backstop hold whose confirmed amendment raised the limit; the next Stop drives it; other stops and OpenCode runs use /goal resume)",
-  "       cleo-goal archive <slug>   (T396: move a goal that is not running or verifying into goals-archive, history intact; refuses a moving run)",
+  "       cleo-goal archive <slug> [--abort]   (T396: move a finished goal into goals-archive, history intact; --abort first aborts a stopped one; refuses a moving run, the goal's own worker and a goal with live children)",
   "       cleo-goal pending --json   (every kind:human criterion a live run still waits for, with the question to route; read-only)",
   "       cleo-goal approve <slug> --criterion <C-id> --run <runId> --lock <lock> --decision <cleo decision id>   (settle a kind:human criterion through a proven CLEO decision; reject takes the same flags)",
   "                env OCGOAL_DECIDER_AGENTS=<id,id,…> — the CLEO agent ids whose stored decisions may settle a routine human",
@@ -405,6 +405,23 @@ if (sub === "start") {
   answer(json ? startSuccess(slug, started.state.runId, harness, started.lock, provenance) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock, ...(provenance ? { provenance } : {}) }, 0)
 }
 
+/** T212/T345/T372/T373: the harness session the calling shell runs in, read for the declared harness only (shared by claim, progress and archive). */
+function harnessSessionFromEnv(declaredHarness: string): { session?: string; ambiguous?: string } {
+  const first = (...keys: string[]) => keys.map((key) => process.env[key]?.trim()).find(Boolean)
+  if (declaredHarness === "claude") return { session: first("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID") }
+  if (declaredHarness === "codex") return { session: first("CODEX_THREAD_ID") }
+  // T372: Kimi Code injects KIMI_CODE_SESSION_ID into Bash tool child processes (kimi-code 2.10.1); read it for Kimi
+  // only, never borrow another harness's session id, and still treat it as absent when unset.
+  if (declaredHarness === "kimi") return { session: first("KIMI_CODE_SESSION_ID") }
+  const named = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID"]
+    .map((key) => ({ key, value: process.env[key]?.trim() ?? "" }))
+    .filter((x) => x.value)
+  // T373: a Kimi shell that inherited a Claude or Codex session variable is never resolved by blind precedence.
+  if (named.some((x) => x.key === "KIMI_CODE_SESSION_ID") && named.length > 1) return { ambiguous: named.map((x) => x.key).join(", ") }
+  if (new Set(named.map((x) => x.value)).size > 1) return { ambiguous: named.map((x) => x.key).join(", ") }
+  return { session: named[0]?.value }
+}
+
 if (sub === "claim" || sub === "progress") {
   const summary = flag("--summary") ?? ""
   if (sub === "progress") {
@@ -433,21 +450,7 @@ if (sub === "claim" || sub === "progress") {
   // session, a single live run may be claimed and several are refused rather than guessed.
   const explicit = flag("--session")?.trim() || undefined
   const declaredHarness = tickAdapter(process.env).identity().name
-  const envPick = ((): { session?: string; ambiguous?: string } => {
-    const first = (...keys: string[]) => keys.map((key) => process.env[key]?.trim()).find(Boolean)
-    if (declaredHarness === "claude") return { session: first("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID") }
-    if (declaredHarness === "codex") return { session: first("CODEX_THREAD_ID") }
-    // T372: Kimi Code injects KIMI_CODE_SESSION_ID into Bash tool child processes (kimi-code 2.10.1); read it for Kimi
-    // only, never borrow another harness's session id, and still treat it as absent when unset.
-    if (declaredHarness === "kimi") return { session: first("KIMI_CODE_SESSION_ID") }
-    const named = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID"]
-      .map((key) => ({ key, value: process.env[key]?.trim() ?? "" }))
-      .filter((x) => x.value)
-    // T373: a Kimi shell that inherited a Claude or Codex session variable is never resolved by blind precedence.
-    if (named.some((x) => x.key === "KIMI_CODE_SESSION_ID") && named.length > 1) return { ambiguous: named.map((x) => x.key).join(", ") }
-    if (new Set(named.map((x) => x.value)).size > 1) return { ambiguous: named.map((x) => x.key).join(", ") }
-    return { session: named[0]?.value }
-  })()
+  const envPick = harnessSessionFromEnv(declaredHarness)
   if (!explicit && envPick.ambiguous) {
     console.error(`ocg ${sub}: ambiguous harness session: ${envPick.ambiguous} are all set and CLEO_HOOK_PROVIDER names no harness; pass --session <harness session id> or set CLEO_HOOK_PROVIDER to the harness running this ${request}`)
     process.exit(1)
@@ -605,13 +608,16 @@ if (sub === "resume") {
   process.exit(0)
 }
 
-// T396: the owner's archive from any harness (OpenCode's /goal archive does the same in its session). Demote, never
-// delete: the folder moves into goals-archive with its ledger and evidence, and the registry still answers yes. A run
-// that is running or verifying is refused: an engine or tick may be writing it.
+// T396: the owner's archive from any harness, through the same state machine as OpenCode's /goal archive: a terminal
+// run archives; a stopped one (paused, needs_review, blocked, held) archives only with --abort, which aborts it first as
+// one audited transition. A moving run (running, waiting, verifying) is refused. Demote, never delete: the folder moves
+// into goals-archive with its ledger and evidence, and the registry still answers yes. A goal's own worker session cannot
+// archive it, nor can a goal with live child goals be archived. writeRun refuses to write an archived run back.
 if (sub === "archive") {
   const slug = positionals((a) => !a.startsWith("-"))[0]
+  const abort = argv.includes("--abort")
   if (!slug) {
-    console.error("usage: cleo-goal archive <slug>")
+    console.error("usage: cleo-goal archive <slug> [--abort]")
     process.exit(2)
   }
   const refuseArchive = (reason: string): never => {
@@ -621,33 +627,56 @@ if (sub === "archive") {
   }
   if (!SLUG_SHAPE.test(slug)) refuseArchive(`"${slug}" is not a goal id`)
   const state = store.readRun(slug)
-  const hasContract = (() => {
-    try {
-      return Boolean(store.readContract(slug))
-    } catch {
-      return false
+  if (!state) {
+    const archived = store.readRun(slug, { archived: true })
+    if (archived) {
+      writeStdout(`${JSON.stringify({ ok: true, slug, already: true, from: archived.status, runId: archived.runId })}\n`)
+      process.exit(0)
     }
-  })()
-  if (!state && !hasContract) refuseArchive(`no goal "${slug}" here`)
-  if (state && (state.status === "running" || state.status === "verifying"))
-    refuseArchive(`goal "${slug}" is ${state.status}; pause it first (/goal pause in its session, or let the run stop) so nothing is writing it`)
-  const finalStatus = state?.status ?? "draft"
-  store.ledger(slug, { type: "archived", from: finalStatus, by: "owner", source: "ocg-archive" })
+    refuseArchive(`no goal run "${slug}" here`)
+  }
+  const run = state!
+  if (["running", "waiting", "verifying"].includes(run.status))
+    refuseArchive(`goal "${slug}" is ${run.status}; pause it first (/goal pause in its session, or let the run stop) so nothing is writing it`)
+  if (!isTerminal(run.status) && !abort) refuseArchive(`goal "${slug}" is ${run.status}; abort it before archiving: cleo-goal archive ${slug} --abort`)
+  const caller = harnessSessionFromEnv(tickAdapter(process.env).identity().name).session
+  const own = [run.sessionID, run.bound?.sessionID].filter(Boolean)
+  if (caller && own.includes(caller)) refuseArchive(`this shell is goal "${slug}"'s own session (${caller}); a goal's worker cannot archive its goal, its owner or lead does`)
+  const children = store.slugs().flatMap((other) => {
+    if (other === slug) return []
+    try {
+      const child = store.readRun(other)
+      return child && !isTerminal(child.status) && child.parentSessionID && own.includes(child.parentSessionID) ? [other] : []
+    } catch {
+      return []
+    }
+  })
+  if (children.length) refuseArchive(`goal "${slug}" has live child goals (${children.join(", ")}); finish or archive them first`)
+  if (existsSync(store.archivedPath(slug))) refuseArchive(`an archived goal "${slug}" already exists in goals-archive; nothing was changed`)
+  const actor = { by: "owner-cli", ...(caller ? { actorSessionID: caller } : {}), source: "ocg-archive" }
+  const from = run.status
+  if (!isTerminal(run.status)) {
+    setStatus(run, "aborted", "aborted by the owner before archiving")
+    const written = store.writeRun(run)
+    if (!written.written) refuseArchive(`the run record changed while aborting (${written.reason}); nothing was archived; read status and try again`)
+    store.ledger(slug, { type: "aborted", reason: "owner", ...actor, from, turn: run.turn })
+  }
+  store.archive(slug)
+  store.ledger(slug, { type: "archived", from: run.status, ...actor }, { archived: true })
   try {
     new Registry().update(realpathSync(root), slug, {
-      title: state?.title ?? slug,
-      status: finalStatus,
-      ...(state?.runId ? { runId: state.runId } : {}),
-      ...(state?.lock ? { lock: state.lock } : {}),
+      title: run.title,
+      status: run.status,
+      runId: run.runId,
+      ...(run.lock ? { lock: run.lock } : {}),
       archived: true,
       updatedAt: Date.now(),
     })
   } catch (error) {
     console.error(`ocg archive: the machine-level registry was not updated (${why(error)}); it is a derived index and rebuilds`)
   }
-  store.archive(slug)
-  console.error(`ocg archive: archived ${slug} (was ${finalStatus}); history is intact in the archive`)
-  writeStdout(`${JSON.stringify({ ok: true, slug, from: finalStatus, ...(state?.runId ? { runId: state.runId } : {}) })}\n`)
+  console.error(`ocg archive: archived ${slug} (${from === run.status ? `was ${from}` : `was ${from}, aborted`}); history is intact in the archive`)
+  writeStdout(`${JSON.stringify({ ok: true, slug, from, status: run.status, runId: run.runId })}\n`)
   process.exit(0)
 }
 
