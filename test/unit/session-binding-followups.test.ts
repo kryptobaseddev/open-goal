@@ -41,7 +41,7 @@ function project(slugs: string[], entry: "source" | "built" = "source") {
     writeFileSync(join(root, ".opencode", "goals", id, "goal.yaml"), goalText(id))
   }
   const env = { ...(process.env as Record<string, string | undefined>) }
-  for (const key of ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "CLEO_GOAL_TICK_DEADLINE_MS", "CLEO_GOAL_TICK_TIMEOUT_MS"]) delete env[key]
+  for (const key of ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID", "CLEO_GOAL_TICK_DEADLINE_MS", "CLEO_GOAL_TICK_TIMEOUT_MS"]) delete env[key]
   env.CLEO_HOOK_PROVIDER = "claude-code"
   env.GIT_AUTHOR_NAME = env.GIT_AUTHOR_NAME ?? "test"
   env.GIT_AUTHOR_EMAIL = env.GIT_AUTHOR_EMAIL ?? "test@test.invalid"
@@ -62,8 +62,8 @@ function project(slugs: string[], entry: "source" | "built" = "source") {
     const r = spawnSync(runner, [cli, ...args], { cwd: root, env: { ...env, ...over }, input: stdin, encoding: "utf8", timeout: 30_000 })
     return { code: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" }
   }
-  const start = (slug: string, session: string) => {
-    const r = spawnSync(runner, [cli, "start", slug, "--session", session], { cwd: root, env, encoding: "utf8", timeout: 60_000 })
+  const start = (slug: string, session: string, over: Record<string, string> = {}) => {
+    const r = spawnSync(runner, [cli, "start", slug, "--session", session], { cwd: root, env: { ...env, ...over }, encoding: "utf8", timeout: 60_000 })
     if (r.status !== 0) throw new Error(`ocg start ${slug}: ${r.stderr}${r.stdout}`)
     return JSON.parse(r.stdout) as { ok: boolean; slug: string; sessionID: string; harness: string }
   }
@@ -215,6 +215,102 @@ describe("cleo-goal progress on the built CLI (T366)", () => {
     }
     expect(f.ledger("alpha").filter((e) => e.type === "progress")).toHaveLength(1)
   }, 60_000)
+})
+
+describe("ocg progress while verifying and on held goals (T372 AC1)", () => {
+  test("stays refused while verifying with the README reason and leaves run.json and the ledger byte-identical; needs_review records without reviving; held goals stay refused and unchanged", () => {
+    const f = project(["alpha"], "built")
+    f.start("alpha", "ses_A")
+    const readme = readFileSync(join(import.meta.dir, "..", "..", "README.md"), "utf8")
+    expect(readme).toContain("stays refused while a goal is `verifying`")
+    expect(readme).toContain("bumps its revision")
+    expect(readme).toContain("verdict write would be refused as stale")
+    expect(readme).toContain("losing the verdict in flight")
+    const store = new Store(f.root)
+    const bytes = () => [readFileSync(join(f.root, ".opencode", "goals", "alpha", "run.json"), "utf8"), f.ledger("alpha")]
+
+    // Verifying: the verifying tick owns the verdict; a separate CLI write would bump the revision and lose it.
+    expect(store.writeRun({ ...f.run("alpha"), status: "verifying", verifyTick: { token: "tick-token", at: Date.now(), pid: process.pid, deadlineAt: Date.now() + 60_000 } }).written).toBe(true)
+    const verifying = bytes()
+    const refused = f.bin(["progress", "--summary", "during verification", "--session", "ses_A"])
+    expect(refused.code).toBe(1)
+    expect(refused.stderr).toContain("verifying")
+    expect(bytes()).toEqual(verifying)
+    expect(f.run("alpha").claim).toBeUndefined()
+
+    // Held goals are refused and not revived; a needs_review goal records a note exactly as goal_progress does and stays needs_review.
+    for (const status of ["paused", "blocked", "budget_limited", "backstop_limited"] as const) {
+      expect(store.writeRun({ ...f.run("alpha"), status }).written).toBe(true)
+      const held = bytes()
+      const refusedHeld = f.bin(["progress", "--summary", "resume it", "--session", "ses_A"])
+      expect(refusedHeld.code, status).toBe(1)
+      expect(refusedHeld.stderr).toContain(status)
+      expect(bytes(), status).toEqual(held)
+    }
+    expect(store.writeRun({ ...f.run("alpha"), status: "needs_review", reason: "C1 flagged" }).written).toBe(true)
+    const note = f.bin(["progress", "--summary", "still flagged, reviewed files", "--next", "owner answer", "--session", "ses_A"])
+    expect(note.code, note.stderr).toBe(0)
+    const saved = f.run("alpha")
+    expect(saved.status).toBe("needs_review")
+    expect(saved.progress).toMatchObject({ note: "still flagged, reviewed files", next: "owner answer" })
+    expect(saved.claim).toBeUndefined()
+    expect(f.ledger("alpha").at(-1)).toMatchObject({ type: "progress", note: "still flagged, reviewed files" })
+  }, 60_000)
+})
+
+describe("ocg claim and progress under CLEO_HOOK_PROVIDER=kimi resolve KIMI_CODE_SESSION_ID (T372 AC2)", () => {
+  test("a bare progress and claim land on the run bound to the Kimi Bash session; ambiguous ownership is refused naming --session and writes nothing", () => {
+    const f = project(["alpha"], "built")
+    // CLEO starts the goal for the session; the run is then driven on Kimi (Kimi cannot start a goal needing continuation itself).
+    f.start("alpha", "ses_A")
+    const store = new Store(f.root)
+    const started = f.run("alpha")
+    expect(store.writeRun({ ...started, harness: { name: "kimi", version: null, capabilities: ["transcript"] }, bound: { harness: "kimi", sessionID: "ses_A", at: started.bound?.at ?? Date.now() } }).written).toBe(true)
+    expect(f.run("alpha").bound).toMatchObject({ harness: "kimi", sessionID: "ses_A" })
+
+    const progress = f.bin(["progress", "--summary", "Kimi report", "--next", "Kimi next"], { CLEO_HOOK_PROVIDER: "kimi", KIMI_CODE_SESSION_ID: "ses_A" })
+    expect(progress.code, progress.stderr).toBe(0)
+    expect(JSON.parse(progress.stdout)).toMatchObject({ ok: true, slug: "alpha" })
+    expect(f.run("alpha").progress).toMatchObject({ note: "Kimi report", next: "Kimi next" })
+    expect(f.run("alpha").claim).toBeUndefined()
+    expect(f.ledger("alpha").at(-1)).toMatchObject({ type: "progress", note: "Kimi report" })
+
+    const claim = f.bin(["claim", "--summary", "Kimi claim", "--evidence", "C1=ok"], { CLEO_HOOK_PROVIDER: "kimi", KIMI_CODE_SESSION_ID: "ses_A" })
+    expect(claim.code, claim.stderr).toBe(0)
+    expect(JSON.parse(claim.stdout)).toMatchObject({ ok: true, slug: "alpha" })
+    expect(f.run("alpha").claim?.summary).toBe("Kimi claim")
+
+    // Without the Kimi env session the bare command still refuses a run bound elsewhere and names --session.
+    const noEnv = f.bin(["progress", "--summary", "no session"], { CLEO_HOOK_PROVIDER: "kimi" })
+    expect(noEnv.code).toBe(1)
+    expect(noEnv.stderr).toContain("CLEO_HOOK_PROVIDER=kimi")
+    expect(noEnv.stderr).toContain("--session <harness session id>")
+
+    // Ambiguous ownership across two live goals: no Kimi env session, and a Kimi env session that names no live goal.
+    const g = project(["alpha", "beta"], "built")
+    g.start("alpha", "ses_A")
+    g.start("beta", "ses_B")
+    const snapshot = () => ["alpha", "beta"].map((slug) => [g.run(slug), g.ledger(slug)])
+    const before = snapshot()
+    const several = g.bin(["progress", "--summary", "which one"], { CLEO_HOOK_PROVIDER: "kimi" })
+    expect(several.code).toBe(1)
+    expect(several.stderr).toContain("several live goals here (alpha, beta)")
+    expect(several.stderr).toContain("--session <harness session id>")
+    const foreign = g.bin(["progress", "--summary", "which one"], { CLEO_HOOK_PROVIDER: "kimi", KIMI_CODE_SESSION_ID: "ses_C" })
+    expect(foreign.code).toBe(1)
+    expect(foreign.stderr).toContain("bound to another session")
+    expect(foreign.stderr).toContain("--session <harness session id>")
+    const ambiguousClaim = g.bin(["claim", "--summary", "which one", "--evidence", "C1=ok"], { CLEO_HOOK_PROVIDER: "kimi" })
+    expect(ambiguousClaim.code).toBe(1)
+    expect(ambiguousClaim.stderr).toContain("--session <harness session id>")
+    expect(snapshot()).toEqual(before)
+
+    // The Kimi session variable picks only its own run.
+    const chosen = g.bin(["progress", "--summary", "beta only"], { CLEO_HOOK_PROVIDER: "kimi", KIMI_CODE_SESSION_ID: "ses_B" })
+    expect(chosen.code, chosen.stderr).toBe(0)
+    expect(g.run("beta").progress).toMatchObject({ note: "beta only" })
+    expect(g.run("alpha").progress).toBeUndefined()
+  }, 90_000)
 })
 
 describe("a bound run whose session never stops is visible in status and the ledger, and its owner can rebind it (T345 AC3)", () => {

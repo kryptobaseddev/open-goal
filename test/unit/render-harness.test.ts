@@ -78,6 +78,47 @@ describe("rendered prompts are harness-aware (T356)", () => {
     expect(tickTexts[0]!.system).not.toBe(renderSystemBlock(contract, lock, ".opencode/goals"))
   })
 
+  test("the Kimi prompt's commands run under CLEO_HOOK_PROVIDER=kimi with KIMI_CODE_SESSION_ID; without it the progress command refuses naming --session (T372 AC2)", () => {
+    const caps = capsOf("kimi")
+    const rendered = [renderSystemBlock(contract, lock, ".opencode/goals", caps), renderTailNote(state, contract, "continue", 2_000, ".opencode/goals", caps)].join("\n")
+    const commands = [...new Set([...rendered.matchAll(/`(ocg [^`]+)`/g)].map((m) => m[1]!))]
+    expect(commands).toContain(OGC_PROGRESS_COMMAND)
+    expect(commands).toContain(OGC_CLAIM_COMMAND)
+
+    const root = mkdtempSync(join(tmpdir(), "ocg-t372-kimi-"))
+    try {
+      const store = new Store(root)
+      mkdirSync(store.dir(contract.id), { recursive: true })
+      writeFileSync(store.contractPath(contract.id), text)
+      const live = initialRun(contract, { sessionID: "ses_kimi", runId: "run_1", lock, now: 1_000, harness: { name: "kimi", version: null, capabilities: ["transcript"] } })
+      live.turn = 1
+      expect(store.writeRun(live).written).toBe(true)
+      store.ledger(contract.id, { type: "start", runId: "run_1", sessionID: "ses_kimi", lock })
+      const bin = join(import.meta.dir, "..", "..", "dist", "cli.js")
+      const node = Bun.which("node") ?? process.execPath
+      const env = { ...process.env, CLEO_HOOK_PROVIDER: "kimi", KIMI_CODE_SESSION_ID: "ses_kimi" } as Record<string, string>
+      delete env.CLAUDE_CODE_SESSION_ID
+      delete env.CLAUDE_SESSION_ID
+      delete env.CODEX_THREAD_ID
+      for (const command of commands) {
+        expect(command.startsWith("ocg "), command).toBe(true)
+        const run = spawnSync("/bin/sh", ["-c", `"${node}" "${bin}" ${command.slice(4)}`], { cwd: root, env, encoding: "utf8", timeout: 30_000 })
+        expect(run.stderr, command).not.toContain("usage:")
+        expect(run.status, `${command}\n${run.stderr}`).toBe(0)
+      }
+      expect(store.readRun(contract.id)?.progress).toMatchObject({ note: "<changes>", next: "<step>", turn: 1 })
+      expect(store.readRun(contract.id)?.claim?.summary).toBe("<what changed>")
+      // Without Kimi's session env the bare progress command refuses a bound run and names --session.
+      const noEnv = { ...env } as Record<string, string>
+      delete noEnv.KIMI_CODE_SESSION_ID
+      const refused = spawnSync("/bin/sh", ["-c", `"${node}" "${bin}" ${OGC_PROGRESS_COMMAND.slice(4)}`], { cwd: root, env: noEnv, encoding: "utf8", timeout: 30_000 })
+      expect(refused.status).toBe(1)
+      expect(refused.stderr).toContain("--session <harness session id>")
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test("every command the tick-harness render names runs against the built bin, not just a substring check (T356 round 2)", () => {
     const caps = capsOf("claude")
     const rendered = [
