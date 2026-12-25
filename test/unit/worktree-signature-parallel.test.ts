@@ -52,6 +52,32 @@ test("the parallel worktree signature equals the sequential one on 7 linked work
   expect(await fingerprint(root)).toBe(await fingerprint(root))
 })
 
+test("T379: a clean linked worktree is fast-pathed, and unstaged, staged and untracked changes still move the fingerprint", async () => {
+  const root = join(scratch, "fast")
+  git(scratch, "init", "-q", "-b", "main", root)
+  writeFileSync(join(root, "README.md"), "# root\n")
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "init")
+  const tree = join(scratch, "fast-wt")
+  git(root, "worktree", "add", "-q", "-b", "fast-wt", tree)
+  const clean = await fingerprint(root)
+  expect(clean).toMatch(/^[0-9a-f]{20}$/)
+  // Unstaged edit.
+  writeFileSync(join(tree, "README.md"), "# edited\n")
+  const edited = await fingerprint(root)
+  expect(edited).not.toBe(clean)
+  // Staged new file: the index differs from HEAD, so the clean fast path must not stand in.
+  writeFileSync(join(tree, "staged.txt"), "s\n")
+  expect(await fingerprint(root)).not.toBe(clean)
+  git(tree, "add", "staged.txt")
+  expect(await fingerprint(root)).not.toBe(clean)
+  // Back to clean: the fingerprint returns to the same value; an untracked file moves it again.
+  git(tree, "reset", "-q", "--hard", "HEAD")
+  expect(await fingerprint(root)).toBe(clean)
+  writeFileSync(join(tree, "new.txt"), "new\n")
+  expect(await fingerprint(root)).not.toBe(clean)
+})
+
 // T289: a git output over the 64 MiB cap used to be hashed as its first 64 MiB, which is not what the sync reader hashed (it cut
 // elsewhere) and moves with the cut: false progress on upgrade. Overflow is now unknown, which never counts. T342: no listing the
 // fingerprint reads prints file contents any more, so a git stub on PATH makes the linked worktree's diff print about 70 MB.
@@ -72,11 +98,14 @@ test("a git output over 64 MiB makes the fingerprint unknown, never a hash of a 
   try {
     const clean = await fingerprint(root)
     expect(clean).toMatch(/^[0-9a-f]{20}$/)
+    // T379: a clean linked tree is proven from its index and files without git diff, so make the tree dirty to exercise diff overflow.
+    writeFileSync(join(tree, "big.txt"), "dirty\n")
     writeFileSync(join(scratch, "huge-on"), "")
     expect(await fingerprint(tree)).toBeUndefined() // its own diff (treeState)
     expect(await fingerprint(root)).toBeUndefined() // through the linked-worktree signature
     expect(await gitDigest(root)).toContain("unknown: git diff printed more than 64 MiB")
     rmSync(join(scratch, "huge-on"))
+    writeFileSync(join(tree, "big.txt"), "small\n")
     expect(await fingerprint(root)).toBe(clean)
   } finally {
     process.env.PATH = path

@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Fixed
+- **The Stop tick reads many worktrees without per-tree git processes: a linked worktree proven clean from its index and files uses the constant clean-hash, one `ls-tree` is shared per unique HEAD, and config/conversion checks are shared across worktrees where they share them (T379).** On the T374 bench fixture (20 goals, 170 worktrees), the warm active-turn probe-miss and would-pause ticks are ~140 ms and ~123 ms (median of 5, down from ~910 ms and ~855 ms), with the same progress, stall and pause decisions and the T339/T342/T346 rotation guarantees; the README now documents `status --json` budget `null` with `budgetReason` and that `activeGoalForSession` reads the locked contract snapshot.
 - **With a diverged goal.yaml, `status --json` budget comes from the recorded locked snapshot, never the edited file, and is `null` with an additive `budgetReason` without a snapshot; `ocg active` also computes `budgetRatio` from the locked contract (matching lock or snapshot) and answers `unknown` with a reason when none is readable (T377 AC1, AC2).**
 
 ## 0.14.6 — 2026-12-25
