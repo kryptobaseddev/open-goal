@@ -652,6 +652,10 @@ test("T380: find -exec read-only checkers pass at the root; -delete/rm and store
     'find . -exec grep "$(echo x > .opencode/goals/demo/run.json)" {} +',
     'find . -exec grep "`echo x > .opencode/goals/demo/run.json`" {} +',
     "find . -name <(touch .opencode/goals/demo/run.json)",
+    'find . -name "${ touch .opencode/goals/demo/run.json; }"',
+    'find . -exec grep "${ touch .opencode/goals/demo/run.json; }" {} +',
+    'find . -name "${| touch .opencode/goals/demo/run.json; }"',
+    'find . -exec grep "${| touch .opencode/goals/demo/run.json; }" {} +',
   ])
     expect(ask(command).some((p) => p.startsWith(".opencode/goals")), command).toBe(true)
   // Filters that can match store files (glob classes, */ prefixes, case-insensitive, negation) or do not narrow away stay refused.

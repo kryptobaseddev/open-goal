@@ -768,9 +768,11 @@ const findStoreMatchers = (goalsRel: readonly string[], archives: readonly strin
  *  distinguished from a plain node --check. */
 const findAllowanceCommand = (command: string, goalsRel: readonly string[], archives: readonly string[]): boolean => {
   const { nameHitsStore, pathHitsStore } = findStoreMatchers(goalsRel, archives)
-  const raw = withoutText(command).trim()
+  const untrimmed = withoutText(command)
   // T380 round 4: substitutions in the command are executed by the shell; never take the allowance, let main decide.
-  if (/\$\(|`|<\(|>\(/.test(raw)) return false
+  // #210 follow-up: backslash-newline continuations and bash 5.3 ${ cmd; } / ${| cmd; } substitutions also run code.
+  if (/\\\r?\n|\$\{[ \t\r\n|]/.test(untrimmed) || /\$\(|`|<\(|>\(/.test(untrimmed)) return false
+  const raw = untrimmed.trim()
   const text = raw
     .replace(/(^|\s)(?:\\;|'\\;'|"\\;"|';'|";")(?=\s|$|[;|&)<>])/gm, `$1${FIND_EXEC_END}`)
   const words = shellWords(text)
