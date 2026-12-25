@@ -287,7 +287,7 @@ export class Store {
   }
 
   /** The raw bytes plus any duplicated object keys, since JSON.parse silently keeps the last duplicate of a hand merge. */
-  readRunRaw(slug: string, options: { archived?: boolean } = {}): { text: string; duplicates: string[] } | undefined {
+  readRunRaw(slug: string, options: { archived?: boolean; fresh?: boolean } = {}): { text: string; duplicates: string[] } | undefined {
     const path = join(options.archived ? this.archivedPath(slug) : this.locate(slug), "run.json")
     // T389: a settled run.json whose stat line (device, inode, size, mtime and ctime in ns) reads as it did when its bytes were
     // last read is not read again; any write moves ctime, so the next read sees it.
@@ -297,13 +297,15 @@ export class Store {
       const st = statSync(path, { bigint: true })
       if (st.isFile()) {
         line = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`
-        settledAt = BigInt(Date.now()) * 1_000_000n - st.ctimeNs > RUN_SETTLED_NS
+        // A filesystem whose ctime only mirrors mtime (FAT, exFAT) cannot show a write that put mtime back, so such a file is
+        // never kept; on APFS, ext4 and the like, the atomic rename every run write ends with moves ctime past mtime.
+        settledAt = !options.fresh && st.ctimeNs !== st.mtimeNs && BigInt(Date.now()) * 1_000_000n - st.ctimeNs > RUN_SETTLED_NS
       }
     } catch {
       return undefined
     }
     const scanned = runScans.get(path)
-    if (line !== undefined && scanned?.line === line) return { text: scanned.text, duplicates: [...scanned.duplicates] }
+    if (!options.fresh && line !== undefined && scanned?.line === line) return { text: scanned.text, duplicates: [...scanned.duplicates] }
     const text = readFileSync(path, "utf8")
     const kept = settledAt ? line : undefined
     if (scanned?.text === text) {
@@ -348,7 +350,8 @@ export class Store {
       const last = this.lastRunWrite.get(path)
       if (last && last.state === JSON.stringify(state) && readText(path) === last.bytes) return { written: true, revision: state.revision ?? 0 }
     }
-    const raw = this.readRunRaw(slug)
+    // The stale-write guard always reads the bytes on disk, never the memo (a network filesystem's attribute cache can hide another host's write).
+    const raw = this.readRunRaw(slug, { fresh: true })
     const disk = raw && !raw.duplicates.length ? parseRunText(raw.text) : undefined
     const mine = runGeneration(state)
     if (disk && !options.replace) {

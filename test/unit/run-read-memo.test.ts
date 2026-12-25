@@ -55,3 +55,31 @@ test("T389: a removed run.json reads as absent", async () => {
   rmSync(path)
   expect(store.readRunRaw("demo")).toBeUndefined()
 })
+
+test("T389: a file whose ctime equals its mtime (as FAT reports) is never answered from the memo", async () => {
+  const { store, path } = seeded()
+  // An in-place write leaves ctime == mtime on APFS too, which is how FAT reports every file.
+  writeFileSync(path, store.readRunRaw("demo")!.text)
+  await settle()
+  const st = statSync(path, { bigint: true })
+  expect(st.ctimeNs).toBe(st.mtimeNs)
+  const first = store.readRunRaw("demo")!.text
+  const swapped = first.replace(/("turn":\s*)0\b/, "$17")
+  writeFileSync(path, swapped)
+  utimesSync(path, st.atime, st.mtime)
+  expect(store.readRun("demo")!.turn).toBe(7)
+})
+
+test("T389: writeRun's stale-write guard reads disk, not the memo", async () => {
+  const { store, path } = seeded()
+  await settle()
+  const mine = store.readRun("demo")!
+  // Another writer bumps the revision in place and restores mtime.
+  const before = statSync(path)
+  const text = store.readRunRaw("demo")!.text
+  const bumped = text.replace(/("revision":\s*)(\d+)/, (_m, k, n) => `${k}${Number(n) + 5}`)
+  writeFileSync(path, bumped)
+  utimesSync(path, before.atime, before.mtime)
+  const outcome = store.writeRun({ ...mine, turn: mine.turn + 1 })
+  expect(outcome.written).toBe(false)
+})
