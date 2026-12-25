@@ -61,7 +61,7 @@ import { runTick } from "../src/cli/tick"
 // T210 (review of #164 round 2): the bin alone ties the verifier rounds it starts to its own stop signals.
 import { endRoundsOnSignal } from "../src/verify/runner"
 // T212: and before it ends, a stop signal writes the interrupted verification of the run this bin was checking.
-import { interruptVerifyingTick, liveRun } from "../src/engine/tick"
+import { interruptVerifyingTick, liveRun, verifyingTickGone } from "../src/engine/tick"
 import { killRunningShells } from "../src/util/shell"
 import { executeStoreMigration, planStoreMigration } from "../src/engine/store-migration"
 import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
@@ -501,11 +501,23 @@ if (sub === "claim" || sub === "progress") {
     console.error(sub === "claim" ? "no live goal here; nothing to claim" : "ocg progress: no live Stop goal here; no progress recorded")
     process.exit(1)
   }
-  // T373: a separate CLI write during verification would invalidate the verifying tick's revision, so claim and progress
-  // both refuse while the host is verifying; claim must not overwrite the run and lose the verdict in flight.
+  // T373: a separate CLI write during verification would invalidate a live verifying tick's revision, so claim refuses
+  // while that tick is alive (T249/T370 pid/deadline liveness). A dead tick's verifying run keeps T249 recovery and the
+  // claim is written as before.
   if (sub === "claim" && live.status === "verifying") {
-    console.error("ocg claim: the goal is verifying; wait for its verdict")
-    process.exit(1)
+    const marker = live.verifyTick
+    const lastVerifyStart = store.recent(live.slug, 500).findLast((e) => e.type === "verify-start")
+    let tickStart: Record<string, unknown> | undefined
+    if (marker) {
+      const line = lastVerifyStart?.by === "tick" && typeof lastVerifyStart.token === "string" && lastVerifyStart.token === marker.token ? lastVerifyStart : undefined
+      tickStart = { ...(marker.pid !== undefined ? { pid: marker.pid } : {}), ...(marker.deadlineAt !== undefined ? { deadlineAt: marker.deadlineAt } : {}), ...(line ?? {}) }
+    } else if (lastVerifyStart?.by === "tick" && typeof lastVerifyStart.revision === "number" && lastVerifyStart.revision === live.revision) {
+      tickStart = lastVerifyStart as Record<string, unknown>
+    }
+    if (tickStart && !verifyingTickGone(tickStart, Date.now(), live.updatedAt ?? 0, process.pid)) {
+      console.error("ocg claim: the goal is verifying; wait for its verdict")
+      process.exit(1)
+    }
   }
   if (sub === "progress") {
     // A separate CLI write during verification would invalidate the verifying tick's revision.

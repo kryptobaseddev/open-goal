@@ -170,14 +170,16 @@ describe("cleo-goal progress on the built CLI (T366)", () => {
 
     const store = new Store(f.root)
     for (const status of ["budget_limited", "verifying"] as const) {
-      expect(store.writeRun({ ...f.run("alpha"), status }).written).toBe(true)
+      const now = Date.now()
+      const next = { ...f.run("alpha"), status, ...(status === "verifying" ? { verifyTick: { token: "tok-live", at: now, pid: process.pid, deadlineAt: now + 60_000 } } : {}) }
+      expect(store.writeRun(next).written).toBe(true)
       const held = snapshot()
       const refused = f.bin(["progress", "--summary", "Resume it", "--session", "ses_A"])
       expect(refused.code).toBe(1)
       expect(refused.stderr).toContain(status)
       expect(snapshot()).toEqual(held)
       if (status === "verifying") {
-        // T373: claim is refused with the same verifying reason and leaves the verdict in flight untouched.
+        // T373: claim is refused while a live verifying tick exists, with the same reason, leaving the verdict in flight untouched.
         const refusedClaim = f.bin(["claim", "--summary", "late claim", "--evidence", "C1=ok", "--session", "ses_A"])
         expect(refusedClaim.code).toBe(1)
         expect(refusedClaim.stderr).toContain("the goal is verifying; wait for its verdict")
