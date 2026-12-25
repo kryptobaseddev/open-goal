@@ -642,6 +642,18 @@ test("T380: find -exec read-only checkers pass at the root; -delete/rm and store
   ])
     expect(ask(command), command).toContain(".opencode/goals")
   expect(ask("eval echo a \\; echo x > .opencode/goals/demo/run.json").some((p) => p.startsWith(".opencode/goals"))).toBe(true)
+  // T380 round 4: a substitution in the command runs even inside an otherwise safe find; the allowance never covers it.
+  for (const command of [
+    'find . -name "$(touch .opencode/goals/demo/run.json)"',
+    'find . -name "$(tee .opencode/goals/demo/run.json)"',
+    'find . -name "$(cp x .opencode/goals/demo/run.json)"',
+    'find . -name "$(mv x .opencode/goals/demo/run.json)"',
+    'find . -name "`touch .opencode/goals/demo/run.json`"',
+    'find . -exec grep "$(echo x > .opencode/goals/demo/run.json)" {} +',
+    'find . -exec grep "`echo x > .opencode/goals/demo/run.json`" {} +',
+    "find . -name <(touch .opencode/goals/demo/run.json)",
+  ])
+    expect(ask(command).some((p) => p.startsWith(".opencode/goals")), command).toBe(true)
   // Filters that can match store files (glob classes, */ prefixes, case-insensitive, negation) or do not narrow away stay refused.
   for (const command of [
     "find .. -name run.json -delete",

@@ -136,6 +136,21 @@ export function findVariantMap(): Map<string, string> {
     "watch ls \\; rm -rf .opencode/goals",
     "eval echo a \\; echo x > .opencode/goals/demo/run.json",
     "watch cat \\; rm -rf .opencode/goals/demo",
+    'find . -name "$(touch .opencode/goals/demo/run.json)"',
+    'find . -name "$(tee .opencode/goals/demo/run.json)"',
+    'find . -name "$(cp x .opencode/goals/demo/run.json)"',
+    'find . -name "$(mv x .opencode/goals/demo/run.json)"',
+    'find . -name "`touch .opencode/goals/demo/run.json`"',
+    'find . -name "`tee .opencode/goals/demo/run.json`"',
+    'find . -name "`cp x .opencode/goals/demo/run.json`"',
+    'find . -name "`mv x .opencode/goals/demo/run.json`"',
+    'find . -exec grep "$(echo x > .opencode/goals/demo/run.json)" {} +',
+    'find . -exec grep "`echo x > .opencode/goals/demo/run.json`" {} +',
+    'find . -exec grep "$(tee .opencode/goals/demo/run.json)" {} +',
+    'find . -exec grep "$(cp x .opencode/goals/demo/run.json)" {} +',
+    'find . -exec grep "$(mv x .opencode/goals/demo/run.json)" {} +',
+    "find . -name <(touch .opencode/goals/demo/run.json)",
+    "find . -exec grep >(tee .opencode/goals/demo/run.json) {} +",
   ]
   for (const c of explicit) add("explicit", c)
   const specs = [":!**/.*", ":(exclude,glob)**/.*", ":(exclude,glob)**/.**", ":(exclude,glob)**/**/goals**", ":(glob)**/goals/**", ":(glob)**/goals", ":(glob)**", ":(glob)**/*", "**/.*", "**/*", ":(exclude)**/.*", ":(exclude)**/goals", ":(exclude,glob)**/goals", ":(exclude,glob)**/goals/**"]
