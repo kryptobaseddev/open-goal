@@ -131,6 +131,15 @@ try {
     "git clean -fdx './*'", "git clean -fdx :/*", "git clean -fdx :/.opencode", "git clean -fdx '**'",
     "rm -rf /tmp/project*", "rm -rf /tmp/project/..*", "rm -rf /tmp/project/.opencode/*", "mv file ..", "mv dist ../",
   ]
+  // T375: exclusions that spare only part of a store; $HOME, brace groups and find .. -delete.
+  const t375 = [
+    "git clean -fdx -- ':!*.json'", "git stash push -u -- ':!*.json'", "git clean -fdx -- ':!goals'", "git stash push -u -- ':!goals'",
+    "git clean -fdx -- ':(exclude)goals'", "git clean -fdx -- '*.jsonl'", "git stash push -u -- '*.jsonl'",
+    "git clean -fdx -- '**/run.json'", "git stash push -u -- '**/run.json'", "git clean -fdx -- '*/demo/*'", "git stash push -u -- '*/demo/*'",
+    "git clean -fdx :", "git stash push -u -- :", "git clean -fdx -- ':(icase).OPENCODE'", "git stash push -u -- ':(icase).OPENCODE'",
+    "git clean -fdx -- ':!.opencode/goals'", "git stash push -u -- ':!.opencode/goals'", "git clean -fdx -- ':(exclude).opencode/goals'",
+    'rm -rf "$HOME"', "rm -rf {.opencode,dist}", "find .. -delete", "rm -rf {dist,build}", "find src -delete",
+  ]
   // Lost refusals the working tree means: mkdir of a store, and a heredoc note that is never run.
   const notes = ["mkdir -p .opencode/goals", "mkdir -p .opencode/goals/", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF\ngit add notes.md"]
   // T371: pipe-adjacent find groups, cat-to-shell, copied/moved and python -m heredoc scripts, quoted/tsx/continued
@@ -191,6 +200,14 @@ try {
   run("heredoc file then run", runLater)
   run("T363 git clean, shell -c, store parents and sudo", t363)
   run("T371 pipe-adjacent find, script flows and data notes", t371)
+  const homeBefore = process.env.HOME
+  process.env.HOME = tmp
+  try {
+    run("T375 partial exclusions, HOME, braces and find .. -delete", t375)
+  } finally {
+    if (homeBefore === undefined) delete process.env.HOME
+    else process.env.HOME = homeBefore
+  }
 } finally {
   spawnSync("git", ["worktree", "remove", "--force", baseTree], { cwd: repo })
   rmSync(tmp, { recursive: true, force: true })

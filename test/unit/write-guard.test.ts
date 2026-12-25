@@ -461,6 +461,57 @@ test("T363 round 4: exclude-only pathspecs, git-glob pathspecs and remover globs
   expect(ask("mv .opencode/goals /tmp/x")).toContain(".opencode/goals")
 })
 
+test("T375: an exclusion spares the store only when it covers the whole store folder; $HOME, braces and find .. -delete reach it", () => {
+  const base = scratchDir()
+  const project = join(base, "project")
+  mkdirSync(join(project, ".opencode", "goals"), { recursive: true })
+  mkdirSync(join(project, ".git"), { recursive: true })
+  mkdirSync(join(project, "src"))
+  const ask = (command: string) => shellWriteTargets(command, R3_STORE, [], "", [], project)
+  for (const command of [
+    "git clean -fdx -- ':!*.json'",
+    "git stash push -u -- ':!*.json'",
+    "git clean -fdx -- ':!goals'",
+    "git stash push -u -- ':!goals'",
+    "git clean -fdx -- ':(exclude)goals'",
+    "git clean -fdx -- '*.jsonl'",
+    "git stash push -u -- '*.jsonl'",
+    "git clean -fdx -- '**/run.json'",
+    "git stash push -u -- '**/run.json'",
+    "git clean -fdx -- '*/demo/*'",
+    "git stash push -u -- '*/demo/*'",
+    "git clean -fdx :",
+    "git stash push -u -- :",
+    "git clean -fdx -- ':(icase).OPENCODE'",
+    "git stash push -u -- ':(icase).OPENCODE'",
+  ])
+    expect(ask(command), command).toContain(".opencode/goals")
+  for (const command of [
+    "git clean -fdx -- ':!.opencode/goals'",
+    "git stash push -u -- ':!.opencode/goals'",
+    "git clean -fdx -- ':(exclude).opencode/goals'",
+    "git clean -fdx -- ':!.opencode'",
+    "git stash push -u -- ':!.opencode'",
+    "git clean -fdx -- ':(top,exclude).opencode/goals'",
+  ])
+    expect(ask(command), command).toEqual([])
+  // A removal of HOME or of a brace group naming the store folder reaches the store; another brace group does not.
+  const previous = process.env.HOME
+  process.env.HOME = base
+  try {
+    expect(ask('rm -rf "$HOME"'), '"$HOME"').toContain(".opencode/goals")
+    expect(ask("rm -rf ~"), "~").toContain(".opencode/goals")
+  } finally {
+    if (previous === undefined) delete process.env.HOME
+    else process.env.HOME = previous
+  }
+  expect(ask("rm -rf {.opencode,dist}")).toContain(".opencode/goals")
+  expect(ask("rm -rf {dist,build}")).toEqual([])
+  // find .. -delete starts above the project root and deletes the project, store included.
+  expect(ask("find .. -delete")).toContain(".opencode/goals")
+  expect(ask("find src -delete")).toEqual([])
+})
+
 test("T363: sudo options (sudo -u root, -n, --user=root) are skipped like a plain sudo prefix", () => {
   for (const command of [
     "sudo -u root rm -rf .opencode/goals",
