@@ -77,8 +77,9 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
     const root = projectRoot
     const store = new Store(root, undefined, { log, contract: { projectRoot: root, onWarning: (message) => log(`ocg tick: goal.yaml warning: ${message}`) } })
     const deadlineAt = tickDeadlineAt(env, origin)
-    // T346: linked worktree reads stop starting a quarter of the way to the deadline, leaving the rest to the checks (the workspace is always
-    // read); three quarters on a turn that could pause the run as stalled, so that pause rests on a full reading wherever one fits.
+    // T346/T349: linked worktree reads stop starting an eighth of the way to the deadline on a normal turn (well under a quarter,
+    // leaving the rest to the checks; the workspace is always read), and three quarters on a turn that could pause the run as
+    // stalled, so that pause rests on a full reading wherever one fits.
     const readsBy = (share: number) => worktreeReadDeadline(Date.now(), deadlineAt, share)
     const result = await engineTick({
       root,
@@ -94,7 +95,7 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
         const lastBeforeStall = (run.counters.noProgress ?? 0) >= TICK_LIMITS.stallTurns - 1 && !run.claim
         const fp = await measuredFingerprint(root, env, {
           probe: slot,
-          deadlineAt: readsBy(lastBeforeStall ? 3 / 4 : 1 / 4),
+          deadlineAt: readsBy(lastBeforeStall ? 3 / 4 : 1 / 8),
           first: workspaceOf(store, run.slug, root),
           cache: kept.trees,
           onReading: (read) => {

@@ -1,8 +1,8 @@
 import { afterAll, expect, test } from "bun:test"
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { fingerprint, gitDigest, worktreeSignature } from "../../src/util/git"
+import { fingerprint, gitDigest, measuredFingerprint, type ProbeSlot, worktreeSignature } from "../../src/util/git"
 
 // T268: worktreeSignature reads the linked worktrees in parallel (8 at a time)
 // instead of one after another. The joined signature, and so the fingerprint,
@@ -52,6 +52,128 @@ test("the parallel worktree signature equals the sequential one on 7 linked work
   expect(await fingerprint(root)).toBe(await fingerprint(root))
 })
 
+test("T379: a clean linked worktree is fast-pathed, and unstaged, staged and untracked changes still move the fingerprint", async () => {
+  const root = join(scratch, "fast")
+  git(scratch, "init", "-q", "-b", "main", root)
+  writeFileSync(join(root, "README.md"), "# root\n")
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "init")
+  const tree = join(scratch, "fast-wt")
+  git(root, "worktree", "add", "-q", "-b", "fast-wt", tree)
+  const clean = await fingerprint(root)
+  expect(clean).toMatch(/^[0-9a-f]{20}$/)
+  // Unstaged edit.
+  writeFileSync(join(tree, "README.md"), "# edited\n")
+  const edited = await fingerprint(root)
+  expect(edited).not.toBe(clean)
+  // Staged new file: the index differs from HEAD, so the clean fast path must not stand in.
+  writeFileSync(join(tree, "staged.txt"), "s\n")
+  expect(await fingerprint(root)).not.toBe(clean)
+  git(tree, "add", "staged.txt")
+  expect(await fingerprint(root)).not.toBe(clean)
+  // Back to clean: the fingerprint returns to the same value; an untracked file moves it again.
+  git(tree, "reset", "-q", "--hard", "HEAD")
+  expect(await fingerprint(root)).toBe(clean)
+  writeFileSync(join(tree, "new.txt"), "new\n")
+  expect(await fingerprint(root)).not.toBe(clean)
+  // A commit in the linked worktree moves its HEAD and the fingerprint.
+  const withNew = await fingerprint(root)
+  git(tree, "add", "new.txt")
+  git(tree, "commit", "-qm", "linked work")
+  expect(await fingerprint(root)).not.toBe(withNew)
+})
+
+test("T379 round 2: a tracked symlink in a linked worktree is checked by its target, and retargeting moves the fingerprint", async () => {
+  const root = join(scratch, "sym")
+  git(scratch, "init", "-q", "-b", "main", root)
+  writeFileSync(join(root, "a.txt"), "a\n")
+  writeFileSync(join(root, "b.txt"), "b\n")
+  symlinkSync("b.txt", join(root, "link"))
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "init")
+  const tree = join(scratch, "sym-wt")
+  git(root, "worktree", "add", "-q", "-b", "sym-wt", tree)
+  const clean = await fingerprint(root)
+  expect(clean).toMatch(/^[0-9a-f]{20}$/)
+  // Retargeting with the same target length: git compares the link blob and the fingerprint must move.
+  const link = join(tree, "link")
+  rmSync(link)
+  symlinkSync("a.txt", link)
+  expect(await fingerprint(root)).not.toBe(clean)
+})
+
+test("T379 round 2: an ignored .gitattributes in a linked worktree disables the probe (conversion is never shared across it)", async () => {
+  const root = join(scratch, "conv-wt")
+  git(scratch, "init", "-q", "-b", "main", root)
+  writeFileSync(join(root, "a.txt"), "aaaa\n")
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "init")
+  const tree = join(scratch, "conv-linked")
+  git(root, "worktree", "add", "-q", "-b", "wt", tree)
+  mkdirSync(join(root, ".git", "info"), { recursive: true })
+  writeFileSync(join(root, ".git", "info", "exclude"), ".gitattributes\n")
+  writeFileSync(join(tree, ".gitattributes"), "*.txt text\n")
+  const slot: ProbeSlot = {}
+  await measuredFingerprint(root, undefined, { probe: slot })
+  // The probe either declares the conversion unsupported or is not built; it must never trust raw bytes with text conversion on.
+  expect(slot.unsupported ?? (slot.probe ? "" : "unsupported")).toContain("text")
+})
+
+test("T379 round 3: a committed .gitattributes deleted from a linked worktree still disables the shared probe", async () => {
+  const root = join(scratch, "conv-index")
+  git(scratch, "init", "-q", "-b", "main", root)
+  writeFileSync(join(root, "a.txt"), "aaaa\n")
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "init")
+  const tree = join(scratch, "conv-index-wt")
+  git(root, "worktree", "add", "-q", "-b", "conv-index-wt", tree)
+  writeFileSync(join(tree, ".gitattributes"), "*.txt text\n")
+  git(tree, "add", ".gitattributes")
+  git(tree, "commit", "-qm", "attrs")
+  rmSync(join(tree, ".gitattributes"))
+  const slot: ProbeSlot = {}
+  await measuredFingerprint(root, undefined, { probe: slot })
+  // Git still reads the committed .gitattributes from the index; the probe must not share raw bytes for that tree.
+  expect(slot.unsupported ?? (slot.probe ? "" : "unsupported")).toContain("text")
+})
+
+test("T379 round 3: a relative core.attributesFile present only in a linked worktree disables the shared probe", async () => {
+  const root = join(scratch, "conv-rel")
+  git(scratch, "init", "-q", "-b", "main", root)
+  writeFileSync(join(root, "a.txt"), "aaaa\n")
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "init")
+  const tree = join(scratch, "conv-rel-wt")
+  git(root, "worktree", "add", "-q", "-b", "conv-rel-wt", tree)
+  mkdirSync(join(root, ".git", "info"), { recursive: true })
+  writeFileSync(join(root, ".git", "info", "exclude"), "my.attrs\n")
+  git(root, "config", "core.attributesFile", "my.attrs")
+  writeFileSync(join(tree, "my.attrs"), "*.txt text\n")
+  const slot: ProbeSlot = {}
+  await measuredFingerprint(root, undefined, { probe: slot })
+  // Git resolves the relative attributes file in each worktree; this linked one converts, so the probe cannot be shared.
+  expect(slot.unsupported ?? (slot.probe ? "" : "unsupported")).toContain("text")
+})
+
+test("T379 round 2: a racy same-size edit at the index mtime falls back to git and is seen", async () => {
+  const root = join(scratch, "racy")
+  git(scratch, "init", "-q", "-b", "main", root)
+  writeFileSync(join(root, "README.md"), "# root\n")
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "init")
+  const tree = join(scratch, "racy-wt")
+  git(root, "worktree", "add", "-q", "-b", "racy-wt", tree)
+  const clean = await fingerprint(root)
+  const gitDir = git(tree, "rev-parse", "--absolute-git-dir")
+  const indexPath = join(gitDir, "index")
+  const indexSecond = Math.floor(statSync(indexPath).mtimeMs / 1000) * 1000
+  // Same size (7 bytes), mtime at the index's own second: git's racy-index rule requires content comparison, never the fast path.
+  writeFileSync(join(tree, "README.md"), "# edit\n")
+  utimesSync(join(tree, "README.md"), new Date(indexSecond), new Date(indexSecond))
+  utimesSync(indexPath, new Date(indexSecond), new Date(indexSecond))
+  expect(await fingerprint(root)).not.toBe(clean)
+})
+
 // T289: a git output over the 64 MiB cap used to be hashed as its first 64 MiB, which is not what the sync reader hashed (it cut
 // elsewhere) and moves with the cut: false progress on upgrade. Overflow is now unknown, which never counts. T342: no listing the
 // fingerprint reads prints file contents any more, so a git stub on PATH makes the linked worktree's diff print about 70 MB.
@@ -72,11 +194,14 @@ test("a git output over 64 MiB makes the fingerprint unknown, never a hash of a 
   try {
     const clean = await fingerprint(root)
     expect(clean).toMatch(/^[0-9a-f]{20}$/)
+    // T379: a clean linked tree is proven from its index and files without git diff, so make the tree dirty to exercise diff overflow.
+    writeFileSync(join(tree, "big.txt"), "dirty\n")
     writeFileSync(join(scratch, "huge-on"), "")
     expect(await fingerprint(tree)).toBeUndefined() // its own diff (treeState)
     expect(await fingerprint(root)).toBeUndefined() // through the linked-worktree signature
     expect(await gitDigest(root)).toContain("unknown: git diff printed more than 64 MiB")
     rmSync(join(scratch, "huge-on"))
+    writeFileSync(join(tree, "big.txt"), "small\n")
     expect(await fingerprint(root)).toBe(clean)
   } finally {
     process.env.PATH = path

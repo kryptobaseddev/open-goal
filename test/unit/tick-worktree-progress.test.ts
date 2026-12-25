@@ -115,7 +115,11 @@ test("a workspace that is an in-project symlink to an external worktree", async 
 function inProject(count: number) {
   const project = repository()
   const others = Array.from({ length: count }, (_, i) => join(project, ".worktrees", `w${i}`))
-  for (const [i, tree] of others.entries()) git(project, "worktree", "add", "-q", "-b", `w${i}`, tree)
+  for (const [i, tree] of others.entries()) {
+    git(project, "worktree", "add", "-q", "-b", `w${i}`, tree)
+    // T379: an untracked file keeps each tree on the per-tree git path, so the tight deadline still splits the rotation.
+    writeFileSync(join(tree, "dirty.txt"), "x\n")
+  }
   const workspace = join(project, ".worktrees", "x")
   git(project, "worktree", "add", "-q", "-b", "x", workspace)
   const store = goal(project, ".worktrees/x")
@@ -170,7 +174,11 @@ test("more in-project worktrees than one budget and no full tick: an edit anywhe
 test("40 external worktrees, slow git and a 1.2 s deadline: a worker who edits after a confirmed rotation is never paused", async () => {
   const project = repository()
   const trees = Array.from({ length: 40 }, (_, i) => join(scratch, "Worktrees.noindex", `r${n}`, `T${i}`))
-  for (const [i, tree] of trees.entries()) git(project, "worktree", "add", "-q", "-b", `t${i}`, tree)
+  // T379: an untracked file keeps each tree on the per-tree git path, so slow git still spends the read budget.
+  for (const [i, tree] of trees.entries()) {
+    git(project, "worktree", "add", "-q", "-b", `t${i}`, tree)
+    writeFileSync(join(tree, "dirty.txt"), "x\n")
+  }
   const store = goal(project)
   const run = store.readRun("demo")!
   run.fingerprint = await measuredFingerprint(project, env)
@@ -209,7 +217,11 @@ test("a kept read or rotation dated after now counts as never read", () => {
 test("with many worktrees and slow git, no edit reaches a stall pause within a bounded number of Stops", async () => {
   const project = repository()
   const trees = Array.from({ length: 24 }, (_, i) => join(scratch, "Worktrees.noindex", `r${n}`, `T${i}`))
-  for (const [i, tree] of trees.entries()) git(project, "worktree", "add", "-q", "-b", `t${i}`, tree)
+  // T379: an untracked file keeps each tree on the per-tree git path, so slow git still spends the read budget.
+  for (const [i, tree] of trees.entries()) {
+    git(project, "worktree", "add", "-q", "-b", `t${i}`, tree)
+    writeFileSync(join(tree, "dirty.txt"), "x\n")
+  }
   const store = goal(project)
   const run = store.readRun("demo")!
   run.fingerprint = await measuredFingerprint(project, env)
@@ -301,7 +313,11 @@ test("with core.autocrlf, rewriting a file to the same normalized content is nev
 test("the Stop that could pause a run as stalled reads to three quarters of its deadline, so the pause rests on a full reading", async () => {
   const project = repository()
   const trees = Array.from({ length: 32 }, (_, i) => join(scratch, "Worktrees.noindex", `r${n}`, `T${i}`))
-  for (const [i, tree] of trees.entries()) git(project, "worktree", "add", "-q", "-b", `t${i}`, tree)
+  // T379: an untracked file keeps each tree on the per-tree git path, so slow git still spends the read budget.
+  for (const [i, tree] of trees.entries()) {
+    git(project, "worktree", "add", "-q", "-b", `t${i}`, tree)
+    writeFileSync(join(tree, "dirty.txt"), "x\n")
+  }
   const bin = join(scratch, `slow${n}`)
   mkdirSync(bin)
   writeFileSync(join(bin, "git"), `#!/bin/sh\nsleep 0.3\nexec '${Bun.which("git")}' "$@"\n`, { mode: 0o755 })

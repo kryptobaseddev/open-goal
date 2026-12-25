@@ -1,12 +1,12 @@
 import { afterAll, expect, test } from "bun:test"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
 import { initialRun, setStatus } from "../../src/engine/state"
 import { onTurnEnd, type LoopHost, type SessionFacts } from "../../src/engine/turn-application"
 import { DEFAULTS } from "../../src/server/app"
-import { measuredFingerprint, type ProbeSlot } from "../../src/util/git"
+import { measuredFingerprint, type ProbeSlot, type TreeCache } from "../../src/util/git"
 
 // T339: measuredFingerprint with `probe` (the tick's advance check, which passes the run) returns the last fingerprint without spawning
 // git when a stat probe of the paths that decide it reads the same; T342: when only tracked files of its own tree moved, it derives the
@@ -675,6 +675,50 @@ test("a miss measures with git alone and names HEAD from the probe's git directo
     await probed(root, slot)
     expect(slot.probe?.fp).toBe(slot.fingerprint!)
   }
+})
+
+test("T349/T379 round 2: a moved worktree is read ahead of rotation while half the read budget stays reserved for oldest-first rotation", async () => {
+  const root = await repo()
+  const trees = Array.from({ length: 12 }, (_, i) => join(scratch, `moved-${n}-${i}`))
+  for (const [i, tree] of trees.entries()) {
+    git(root, "worktree", "add", "-q", "-b", `m${i}`, tree)
+    // An untracked file keeps each tree on the per-tree git path so the tiny deadline splits the first 8 reads from the rest.
+    writeFileSync(join(tree, "dirty.txt"), "x\n")
+  }
+  const linked = trees.map((tree) => realpathSync(tree))
+  const cache: TreeCache = {}
+  await measuredFingerprint(root, env, { cache })
+  // All caches are dated "now + 5s" so every untouched tree's signals look old; only the touched tree's index moves past it.
+  const future = Date.now() + 5000
+  for (const tree of linked) cache[tree]!.at = future
+  // The touched tree is last in listing order, outside the first 8 of strict rotation; moved priority must bring it into the first 8.
+  const touched = linked[11]!
+  const gitDir = git(touched, "rev-parse", "--absolute-git-dir")
+  utimesSync(join(gitDir, "index"), new Date(future + 5000), new Date(future + 5000))
+  await measuredFingerprint(root, env, { cache, deadlineAt: Date.now() + 1 })
+  expect(cache[touched]!.at).not.toBe(future)
+  expect(cache[touched]!.at).toBeLessThanOrEqual(Date.now())
+})
+
+test("T349/T379 round 2: constantly moving signals do not starve the least-recently-read rotation", async () => {
+  const root = await repo()
+  const trees = Array.from({ length: 16 }, (_, i) => join(scratch, `starve-${n}-${i}`))
+  for (const [i, tree] of trees.entries()) git(root, "worktree", "add", "-q", "-b", `s${i}`, tree)
+  const linked = trees.map((tree) => realpathSync(tree))
+  const cache: TreeCache = {}
+  await measuredFingerprint(root, env, { cache })
+  const touched = linked[15]!
+  writeFileSync(join(touched, "a.txt"), "edited in place\n")
+  let seen = 0
+  for (let turn = 1; turn <= 4 && !seen; turn++) {
+    for (let i = 0; i < 8; i++) {
+      const gitDir = git(linked[i]!, "rev-parse", "--absolute-git-dir")
+      utimesSync(join(gitDir, "index"), new Date(), new Date(Date.now() + 3600e3))
+    }
+    await measuredFingerprint(root, env, { cache, deadlineAt: 0, onReading: (r) => { if (r.moved.includes(touched)) seen = turn } })
+  }
+  expect(seen).toBeGreaterThan(0)
+  expect(seen).toBeLessThanOrEqual(2)
 })
 
 test("a probe that misses before it is used delays the next rebuild 1, 2, 4, then 8 turns", async () => {

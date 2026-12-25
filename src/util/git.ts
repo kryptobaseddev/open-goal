@@ -164,6 +164,184 @@ function trackedPaths(out: string, listed: Map<string, string>): { paths: string
   return { paths, heads }
 }
 
+// T379: a fast clean-tree check for linked worktrees. Reading every linked worktree with four git processes each is the whole cost of
+// a probe-miss tick with many worktrees; a clean worktree has no changed tracked path and no untracked file (hash sha256("")), so
+// proving that from the worktree list's HEAD, the worktree's index and its files avoids those processes. Any doubt (dirty, staged,
+// untracked, ignored, submodule, symlink, unusual index) falls back to treeDetail's git measurement.
+const CLEAN_TREE_HASH = createHash("sha256").update("").digest("hex").slice(0, 20)
+type IndexEntry = {
+  path: string
+  mode: number
+  sha: string
+  ctimeSec: number
+  ctimeNsec: number
+  mtimeSec: number
+  mtimeNsec: number
+  dev: number
+  ino: number
+  uid: number
+  gid: number
+  size: number
+}
+
+/** Reads a v2/v3 git index's entries; undefined for v4, split/sparse/fsmonitor indices, extended flags or any layout doubt. */
+function parseGitIndex(buf: Buffer): Map<string, IndexEntry> | undefined {
+  if (buf.length < 32 || buf.toString("ascii", 0, 4) !== "DIRC") return undefined
+  const version = buf.readUInt32BE(4)
+  if (version !== 2 && version !== 3) return undefined
+  const count = buf.readUInt32BE(8)
+  let at = 12
+  const entries = new Map<string, IndexEntry>()
+  for (let n = 0; n < count; n++) {
+    if (at + 62 > buf.length - 20) return undefined
+    const flags = buf.readUInt16BE(at + 60)
+    if (flags & 0x8000 || flags & 0x4000) return undefined // assume-valid or extended flags (intent-to-add, skip-worktree)
+    if (((flags >> 12) & 3) !== 0) return undefined // unmerged stage
+    const nameLen = flags & 0x0fff
+    const start = at + 62
+    let end: number
+    if (nameLen < 0x0fff) {
+      end = start + nameLen
+      if (end >= buf.length || buf[end] !== 0) return undefined
+    } else {
+      end = buf.indexOf(0, start)
+      if (end < 0) return undefined
+    }
+    const path = buf.toString("utf8", start, end)
+    const entry: IndexEntry = {
+      path,
+      ctimeSec: buf.readUInt32BE(at),
+      ctimeNsec: buf.readUInt32BE(at + 4),
+      mtimeSec: buf.readUInt32BE(at + 8),
+      mtimeNsec: buf.readUInt32BE(at + 12),
+      dev: buf.readUInt32BE(at + 16),
+      ino: buf.readUInt32BE(at + 20),
+      mode: buf.readUInt32BE(at + 24),
+      uid: buf.readUInt32BE(at + 28),
+      gid: buf.readUInt32BE(at + 32),
+      size: buf.readUInt32BE(at + 36),
+      sha: buf.toString("hex", at + 40, at + 60),
+    }
+    if (entries.has(path)) return undefined
+    entries.set(path, entry)
+    const len = end - start
+    at += (62 + len + 8) & ~7
+    if (at > buf.length - 20) return undefined
+  }
+  while (at < buf.length - 20) {
+    if (at + 8 > buf.length - 20) return undefined
+    const sig = buf.toString("ascii", at, at + 4)
+    const size = buf.readUInt32BE(at + 4)
+    if (sig === "link" || sig === "sdir" || sig === "FSMN") return undefined
+    at += 8 + size
+    if (at > buf.length - 20) return undefined
+  }
+  if (at !== buf.length - 20) return undefined
+  return entries
+}
+
+type HeadEntry = { path: string; mode: number; sha: string }
+
+/** One HEAD commit's tracked file entries via ls-tree; undefined (fall back to git per tree) for non-blob entries, symlinks, or errors. */
+async function headTreeEntries(cwd: string, sha: string, env: GitEnv | undefined): Promise<Map<string, HeadEntry> | undefined> {
+  if (!/^[0-9a-f]{40,64}$/.test(sha)) return undefined
+  const r = await gitAsync(cwd, ["ls-tree", "-r", "-z", "--full-tree", sha], env)
+  if (!r.ok) return undefined
+  const out = new Map<string, HeadEntry>()
+  for (const rec of r.out.split("\0")) {
+    if (!rec) continue
+    const tab = rec.indexOf("\t")
+    if (tab < 0) return undefined
+    const [mode, type, blob] = rec.slice(0, tab).split(" ")
+    if (!mode || !type || !blob || type !== "blob") return undefined
+    if (mode !== "100644" && mode !== "100755" && mode !== "120000") return undefined
+    const path = rec.slice(tab + 1)
+    if (!path || out.has(path)) return undefined
+    out.set(path, { path, mode: parseInt(mode, 8), sha: blob })
+  }
+  return out
+}
+
+/** T379: a linked worktree proven clean from its index and files; undefined when anything is dirty, untracked, unusual, or unreadable. */
+function fastCleanTree(top: string, head: Map<string, HeadEntry>, excludes: readonly string[]): TreeDetail | undefined {
+  try {
+    const dot = join(top, ".git")
+    const dotStat = lstatSync(dot)
+    if (!dotStat.isFile()) return undefined
+    const pointer = /^gitdir: (.+)$/m.exec(readFileSync(dot, "utf8"))
+    if (!pointer) return undefined
+    const gitDir = resolve(top, pointer[1]!.trim())
+    const indexPath = join(gitDir, "index")
+    const indexBuf = readFileSync(indexPath)
+    const indexMtime = statSync(indexPath, { bigint: true }).mtimeNs
+    const index = parseGitIndex(indexBuf)
+    if (!index) return undefined
+    const excluded = (path: string) => excludes.some((root) => path === root || path.startsWith(`${root}/`))
+    const headEntries = new Map<string, HeadEntry>()
+    for (const [path, entry] of head) {
+      if (excluded(path)) continue
+      if (path === ".gitmodules") return undefined
+      headEntries.set(path, entry)
+    }
+    const indexEntries = new Map<string, IndexEntry>()
+    for (const [path, entry] of index) {
+      if (excluded(path)) continue
+      if (path === ".gitmodules") return undefined
+      indexEntries.set(path, entry)
+    }
+    if (headEntries.size !== indexEntries.size) return undefined
+    const paths = [...headEntries.keys()].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
+    const tracked = new Set(paths)
+    const dirs = new Set<string>()
+    const heads: string[] = []
+    for (const path of paths) {
+      const h = headEntries.get(path)!
+      const ix = indexEntries.get(path)
+      if (!ix || ix.mode !== h.mode || ix.sha !== h.sha) return undefined
+      const abs = join(top, path)
+      const s = lstatSync(abs, { bigint: true })
+      const link = s.isSymbolicLink()
+      if (h.mode === 0o120000 ? !link : !s.isFile()) return undefined
+      if (h.mode !== 0o120000 && (Number(s.mode & 0o111n) ? 0o100755 : 0o100644) !== h.mode) return undefined
+      if (link) {
+        const target = readlinkSync(abs, { encoding: "buffer" })
+        const blob = createHash("sha1").update(`blob ${target.length}\0`).update(target).digest("hex")
+        if (blob !== ix.sha) return undefined
+      }
+      if (s.size !== BigInt(ix.size)) return undefined
+      // T379 round 2: git's racy-index rule: an entry whose mtime is at or after the index's own mtime cannot be proven clean.
+      if (s.mtimeNs >= indexMtime) return undefined
+      const mtimeSec = Number(s.mtimeNs / 1_000_000_000n)
+      const mtimeNsec = Number(s.mtimeNs % 1_000_000_000n)
+      if (mtimeSec !== ix.mtimeSec || mtimeNsec !== ix.mtimeNsec) return undefined
+      const ctimeSec = Number(s.ctimeNs / 1_000_000_000n)
+      const ctimeNsec = Number(s.ctimeNs % 1_000_000_000n)
+      if (ctimeSec !== ix.ctimeSec || ctimeNsec !== ix.ctimeNsec) return undefined
+      if (Number(s.dev & 0xffffffffn) !== ix.dev || Number(s.ino & 0xffffffffn) !== ix.ino) return undefined
+      if (Number(s.uid & 0xffffffffn) !== ix.uid || Number(s.gid & 0xffffffffn) !== ix.gid) return undefined
+      heads.push(/\.git(?:attributes|ignore)$/.test(path) ? "" : `${h.mode.toString(8)} ${h.sha}`)
+      for (let dir = dirname(path); dir !== "." && dir !== ""; dir = dirname(dir)) dirs.add(dir)
+    }
+    const walk = (rel: string): boolean => {
+      for (const entry of readdirSync(rel ? join(top, rel) : top, { withFileTypes: true })) {
+        if (rel === "" && entry.name === ".git") continue
+        const child = rel ? `${rel}/${entry.name}` : entry.name
+        if (excluded(child)) continue
+        if (entry.isDirectory()) {
+          if (!dirs.has(child) || !walk(child)) return false
+        } else if (entry.isFile() || entry.isSymbolicLink()) {
+          if (!tracked.has(child)) return false
+        } else return false
+      }
+      return true
+    }
+    if (!walk("")) return undefined
+    return { hash: CLEAN_TREE_HASH, changed: new Map(), contents: "", untracked: [], tracked: paths, heads, ignoredDirs: [] }
+  } catch {
+    return undefined
+  }
+}
+
 async function treeDetail(cwd: string, top: string | Promise<string>, env: GitEnv | undefined, track: boolean, ignoredKnown = false, known?: () => { paths: string[]; heads: string[] } | undefined): Promise<TreeDetail> {
   const exclude = storePathspecs(cwd)
   // T342: a repository with submodules is measured exactly as before T339 (one diff of HEAD and the work tree, which describes each
@@ -326,15 +504,89 @@ async function worktreeDetail(cwd: string, concurrency: number, top: string | Pr
   const moved: string[] = []
   const { cache, deadlineAt } = options
   const pathOf = (block: string) => block.split("\n").map((line) => line.trim()).find((line) => line.startsWith("worktree "))?.slice("worktree ".length)
-  const first = new Set(options.first ?? [])
-  // The order reads are started in; the text keeps git's listing order.
-  const rank = (path: string | undefined) => {
-    if (path === undefined || deadlineAt === undefined) return [0, 0]
-    if (first.has(realOrSelf(path))) return [0, 0]
-    return [1, cache?.[path]?.at ?? 0]
+  const headOf = (block: string) => block.split("\n").map((line) => line.trim()).find((line) => line.startsWith("HEAD "))?.slice("HEAD ".length)
+  // T379: one ls-tree per unique HEAD commit (all linked worktrees on the same commit share one process), started lazily.
+  const headTrees = new Map<string, Promise<Map<string, HeadEntry> | undefined>>()
+  const headTree = (sha: string) => {
+    let pending = headTrees.get(sha)
+    if (!pending) {
+      pending = headTreeEntries(cwd, sha, env).catch(() => undefined)
+      headTrees.set(sha, pending)
+    }
+    return pending
   }
-  const ranks = blocks.map((block) => rank(pathOf(block)))
-  const order = blocks.map((_, i) => i).sort((a, b) => ranks[a]![0]! - ranks[b]![0]! || ranks[a]![1]! - ranks[b]![1]! || a - b)
+  const first = new Set(options.first ?? [])
+  // T349: whether a worktree's cheap signals (HEAD and its ref, index, top directory, packed-refs) moved since its last read.
+  const movedSince = (path: string, at: number): boolean => {
+    if (!at) return false
+    try {
+      const dot = join(path, ".git")
+      const dotStat = lstatSync(dot)
+      let gitDir = dot
+      if (dotStat.isFile()) {
+        const pointer = /^gitdir: (.+)$/m.exec(readFileSync(dot, "utf8"))
+        if (!pointer) return false
+        gitDir = resolve(path, pointer[1]!.trim())
+      } else if (!dotStat.isDirectory()) return false
+      const commonText = readOf(join(gitDir, "commondir"))
+      const commonDir = commonText === undefined ? gitDir : commonText === "-" ? gitDir : resolve(gitDir, commonText.trim())
+      const signals = [dot, path, join(gitDir, "HEAD"), join(gitDir, "index"), join(commonDir, "packed-refs")]
+      const head = readOf(join(gitDir, "HEAD"))
+      const ref = head && /^ref: (refs\/heads\/\S+)\s*$/.exec(head)?.[1]
+      if (ref) signals.push(join(commonDir, ref))
+      return signals.some((file) => {
+        try {
+          return statSync(file).mtimeMs > at
+        } catch {
+          return false
+        }
+      })
+    } catch {
+      return false
+    }
+  }
+  // The order reads are started in; the text keeps git's listing order. T346/T349 round 2: the workspace stays first; the
+  // least-recently-read rotation is always the baseline. A spent deadline (deadlineAt already passed) uses strict rotation,
+  // so every tree is read within main's bound; before that, half the read slots are reserved for strict rotation and the other
+  // half prioritize moved cheap signals (so moved trees cannot starve the rotation).
+  const protectedFirst = (path: string | undefined) => path === undefined || first.has(realOrSelf(path))
+  const atOf = (path: string | undefined) => (path === undefined ? 0 : cache?.[path]?.at ?? 0)
+  const baselineRank = (path: string | undefined): [number, number] => [deadlineAt === undefined ? 0 : protectedFirst(path) ? 0 : 1, atOf(path)]
+  const priorityRank = (path: string | undefined): [number, number] => {
+    if (deadlineAt === undefined || protectedFirst(path)) return [0, 0]
+    const at = atOf(path)
+    return [at > 0 && movedSince(path!, at) ? 1 : 2, at]
+  }
+  const sortBy = (rankOf: (path: string | undefined) => [number, number]) =>
+    blocks.map((_, i) => i).sort((a, b) => {
+      const ra = rankOf(pathOf(blocks[a]!))
+      const rb = rankOf(pathOf(blocks[b]!))
+      return ra[0] - rb[0] || ra[1] - rb[1] || a - b
+    })
+  const strictOrder = sortBy(baselineRank)
+  let order = strictOrder
+  if (deadlineAt !== undefined && Date.now() < deadlineAt) {
+    const priorityOrder = sortBy(priorityRank)
+    const out: number[] = []
+    const seen = new Set<number>()
+    let mi = 0
+    let si = 0
+    while (out.length < blocks.length) {
+      while (mi < priorityOrder.length && seen.has(priorityOrder[mi]!)) mi++
+      if (mi < priorityOrder.length) {
+        const idx = priorityOrder[mi++]!
+        seen.add(idx)
+        out.push(idx)
+      }
+      while (si < strictOrder.length && seen.has(strictOrder[si]!)) si++
+      if (si < strictOrder.length) {
+        const idx = strictOrder[si++]!
+        seen.add(idx)
+        out.push(idx)
+      }
+    }
+    order = out
+  }
   const signed: string[] = new Array(blocks.length)
   // At least `concurrency` worktrees are read per call whatever the deadline, least recently read first, so a rotation always completes.
   let started = 0
@@ -350,15 +602,17 @@ async function worktreeDetail(cwd: string, concurrency: number, top: string | Pr
       signed[i] = block
       return
     }
-    if (deadlineAt !== undefined && ranks[i]![0] !== 0 && started >= concurrency && Date.now() >= deadlineAt) {
+    if (deadlineAt !== undefined && !protectedFirst(path) && started >= concurrency && Date.now() >= deadlineAt) {
       const known = cache?.[path]
       if (known) cached.push(path)
       else unread.push(path)
       signed[i] = `${block}\n${known ? known.hash : "unread"}`
       return
     }
-    if (ranks[i]![0] !== 0) started++
-    const detail = await treeDetail(path, path, env, track)
+    if (!protectedFirst(path)) started++
+    const headSha = headOf(block)
+    const head = headSha ? await headTree(headSha) : undefined
+    const detail = (head ? fastCleanTree(path, head, storeExcludePaths(path)) : undefined) ?? (await treeDetail(path, path, env, track))
     trees?.push({ path, detail })
     if (cache) {
       if (cache[path] && cache[path].hash !== detail.hash) moved.push(path)
@@ -774,15 +1028,11 @@ const CONVERTING_ATTRIBUTES = ["text", "eol", "crlf", "filter", "ident", "workin
 /** Settings git reads as false. */
 const gitFalse = (value: string | undefined) => value !== undefined && /^(false|no|off|0|)$/i.test(value.trim())
 
-/** T342: whether git converts anything in the worktree at `dir` (its top level), asked of git itself: the effective config (system,
- *  global, includes and config.worktree, in any form a file writes it) and the attributes of each tracked path, read as git reads them
- *  when it hashes a file (the worktree's attributes files, then the index's). Answers the config files git read, or `Unsupported`. */
-async function conversionIn(dir: string, tracked: string[], env: GitEnv | undefined): Promise<{ files: string[] } | Unsupported> {
-  const [config, attrs] = await Promise.all([
-    gitAsync(dir, ["config", "--list", "-z", "--show-origin", "--show-scope"], env),
-    tracked.length ? gitAsync(dir, ["check-attr", "-z", "--stdin", ...CONVERTING_ATTRIBUTES], env, tracked.map((path) => `${path}\0`).join("")) : Promise.resolve({ ok: true, out: "" }),
-  ])
-  if (!config.ok || !attrs.ok) return { unsupported: "a config or attributes git could not list" }
+/** T342: git's effective config in `dir` and the files it read; `Unsupported` for a setting under which git may convert blobs. */
+type ConfigFacts = { files: string[]; worktreeConfig: boolean; relativeAttrs?: string }
+async function configFacts(dir: string, env: GitEnv | undefined): Promise<ConfigFacts | Unsupported> {
+  const config = await gitAsync(dir, ["config", "--list", "-z", "--show-origin", "--show-scope"], env)
+  if (!config.ok) return { unsupported: "a config or attributes git could not list" }
   const values = new Map<string, string | undefined>()
   const files = new Set<string>()
   const fields = config.out.split("\0")
@@ -800,13 +1050,65 @@ async function conversionIn(dir: string, tracked: string[], env: GitEnv | undefi
   if (gitFalse(values.get("core.symlinks"))) return { unsupported: "core.symlinks=false" }
   const format = values.get("extensions.objectformat")
   if (format !== undefined && format.trim().toLowerCase() !== "sha1") return { unsupported: `an object format of ${format}` }
+  // T379 round 2: includes (includeIf onbranch/gitdir) and per-worktree config can differ per worktree; fall back to git.
+  if ([...values.keys()].some((key) => key === "include.path" || key.startsWith("includeif.") || (key === "extensions.worktreeconfig" && !gitFalse(values.get(key))))) {
+    return { unsupported: "a config with includes or per-worktree config" }
+  }
+  let relativeAttrs: string | undefined
   for (const key of ["core.attributesfile", "core.excludesfile"]) {
     const value = values.get(key)
-    if (value) files.add(resolve(dir, value.replace(/^~(?=\/)/, (env ?? process.env).HOME ?? "~")))
+    if (!value) continue
+    const expanded = value.replace(/^~(?=\/)/, (env ?? process.env).HOME ?? "~")
+    files.add(resolve(dir, expanded))
+    // T379 round 3: a relative core.attributesFile is resolved in each worktree, not only in the main tree.
+    if (key === "core.attributesfile" && !expanded.startsWith("/") && !expanded.startsWith("~")) relativeAttrs = expanded
   }
+  return { files: [...files], worktreeConfig: values.has("extensions.worktreeconfig") && !gitFalse(values.get("extensions.worktreeconfig")), ...(relativeAttrs ? { relativeAttrs } : {}) }
+}
+
+/** T342: whether any tracked path has an attribute under which git's blob may differ from its raw bytes. */
+async function attrsOk(dir: string, tracked: string[], env: GitEnv | undefined): Promise<Unsupported | undefined> {
+  if (!tracked.length) return undefined
+  const attrs = await gitAsync(dir, ["check-attr", "-z", "--stdin", ...CONVERTING_ATTRIBUTES], env, tracked.map((path) => `${path}\0`).join(""))
+  if (!attrs.ok) return { unsupported: "a config or attributes git could not list" }
   const out = attrs.out.split("\0")
   for (let i = 0; i + 2 < out.length; i += 3) if (out[i + 2] !== "unspecified" && out[i + 2] !== "unset") return { unsupported: `the ${out[i + 1]} attribute on ${out[i]}` }
-  return { files: [...files] }
+  return undefined
+}
+
+/** T379: whether git converts anything in any worktree of the probe, asked once for configs and attributes shared by all the
+ *  worktrees (a repository with no per-worktree attributes or config.worktree) instead of two git processes per worktree. */
+async function conversionAnswers(top: string, self: TreeDetail, trees: { path: string; detail: TreeDetail }[], env: GitEnv | undefined): Promise<{ files: string[] }[] | Unsupported> {
+  const root = await configFacts(top, env)
+  if (isUnsupported(root)) return root
+  // Any .gitattributes file in a worktree, even an ignored one or one deleted from disk but still in the index, can
+  // change its conversion rules; a relative core.attributesFile is also per-worktree.
+  const treeHasAttrs = (path: string, detail: TreeDetail) => {
+    if ((detail.tracked ?? []).some((rel) => basename(rel) === ".gitattributes")) return true
+    const dirs = new Set<string>([path])
+    for (const rel of detail.tracked ?? []) for (let d = dirname(rel); d !== "." && d !== ""; d = dirname(d)) dirs.add(join(path, d))
+    return [...dirs].some((dir) => existsSync(join(dir, ".gitattributes")))
+  }
+  const perTreeAttrs = Boolean(root.relativeAttrs) || treeHasAttrs(top, self) || trees.some(({ path, detail }) => treeHasAttrs(path, detail))
+  if (!perTreeAttrs) {
+    // No worktree has its own .gitattributes: the shared/global attributes rules decide every path, so one check-attr over all paths.
+    const union = new Set<string>()
+    for (const path of self.tracked ?? []) union.add(path)
+    for (const { detail } of trees) for (const path of detail.tracked ?? []) union.add(path)
+    const bad = await attrsOk(top, [...union], env)
+    if (bad) return bad
+    return [{ files: root.files }]
+  }
+  // Per-worktree attributes can differ: check every worktree against its own attributes files (never shared).
+  const files = new Set(root.files)
+  if (root.relativeAttrs) for (const { path } of trees) files.add(resolve(path, root.relativeAttrs))
+  const bad = await attrsOk(top, self.tracked ?? [], env)
+  if (bad) return bad
+  for (const { path, detail } of trees) {
+    const other = await attrsOk(path, detail.tracked ?? [], env)
+    if (other) return other
+  }
+  return [{ files: [...files] }]
 }
 
 /** A measured fingerprint's probe, kept when every path in it is older than the git calls (minus the racy window), or is a derivable
@@ -818,11 +1120,10 @@ async function takeProbe(key: string, fp: string, started: number, cwd: string, 
     if (!worktrees.trees) return { unsupported: "a worktree list without a path" }
     if (self.gitlink || worktrees.trees.some((tree) => tree.detail.gitlink)) return { unsupported: "a submodule" }
     if (!self.tracked || !self.heads || worktrees.trees.some((tree) => !tree.detail.tracked)) return { unsupported: "a tracked listing git could not give" }
-    // First, before any other reason to take no probe: git answers whether it converts, in each worktree from its own top level. This
-    // measurement did not let git refresh, so where git converts it measures again (see `measuredFingerprint`).
-    const answers = await Promise.all([conversionIn(top, self.tracked, env), ...worktrees.trees.map((tree) => conversionIn(tree.path, tree.detail.tracked!, env))])
-    const converting = answers.find(isUnsupported)
-    if (converting) return converting
+    // T342/T379 round 2: git answers whether it converts, before any probe walk (so an unreadable directory does not skip it); shared
+    // only when config and attributes are identical across the worktrees and no conversion applies.
+    const answers = await conversionAnswers(top, self, worktrees.trees, env)
+    if (isUnsupported(answers)) return answers
     const stats = new Set<string>()
     const reads = new Set<string>()
     for (const rel of self.tracked) stats.add(join(top, rel))
