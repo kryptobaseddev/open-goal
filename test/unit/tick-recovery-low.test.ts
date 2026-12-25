@@ -41,7 +41,7 @@ function project(): { root: string; store: Store; dir: string } {
   return { root, store: new Store(root), dir }
 }
 
-function verifyingRun(store: Store, now = 1, lock = "a".repeat(64)): RunState {
+function verifyingRun(store: Store, now = 1, lock = GOAL_LOCK): RunState {
   const state = {
     ...initialRun(contract, { sessionID: "ses_A", runId: RUN, lock, now, harness: CLAUDE }),
     turn: 3,
@@ -118,7 +118,7 @@ describe("tick recovery is bound to the tick-recorded run revision matching run.
   test("a forged tick verify-start (no revision, or a stale revision) does not reset a verifying run; a matching tick revision does", async () => {
     for (const forged of [{ pid: process.pid, deadlineAt: 1 }, { revision: 0, pid: process.pid, deadlineAt: 1 }]) {
       const p = project()
-      const state = verifyingRun(p.store, 1, GOAL_LOCK)
+      const state = verifyingRun(p.store)
       expect(state.revision).toBe(1)
       p.store.ledger(SLUG, { type: "verify-start", source: "owner", turn: 3, by: "engine" })
       // a forged ledger line that looks like a dead tick's verification, without the current run revision
@@ -133,7 +133,7 @@ describe("tick recovery is bound to the tick-recorded run revision matching run.
 
     // the genuine case: the tick line carries the run revision run.json holds, so the dead tick's run is recovered
     const p = project()
-    const state = verifyingRun(p.store, 1, GOAL_LOCK)
+    const state = verifyingRun(p.store)
     p.store.ledger(SLUG, { type: "verify-start", source: "claim", turn: 3, by: "tick", revision: state.revision, pid: process.pid, deadlineAt: 1 })
     const result = await tick({ root: p.root, store: p.store, recentEvents: (slug, n) => p.store.recent(slug, n), env: claudeEnv, payload: STOP_A, fingerprint: () => "fp", now: 1_000_000 })
     expect(JSON.parse(result.stdout).decision).toBe("block")

@@ -501,9 +501,9 @@ if (sub === "claim" || sub === "progress") {
     console.error(sub === "claim" ? "no live goal here; nothing to claim" : "ocg progress: no live Stop goal here; no progress recorded")
     process.exit(1)
   }
-  // T373: a separate CLI write during verification would invalidate a live verifying tick's revision, so claim refuses
-  // while that tick is alive (T249/T370 pid/deadline liveness). A dead tick's verifying run keeps T249 recovery and the
-  // claim is written as before.
+  // T373 round 3: a separate CLI write during verification would invalidate a live verifying tick's revision, so claim
+  // refuses while verifying unless the verifier is provably gone: only a tick marker whose pid/deadline is gone (the
+  // T249/T212 recovery case). An engine verifier, or an unproven verifying run, has no gone tick marker and is refused.
   if (sub === "claim" && live.status === "verifying") {
     const marker = live.verifyTick
     const lastVerifyStart = store.recent(live.slug, 500).findLast((e) => e.type === "verify-start")
@@ -514,7 +514,8 @@ if (sub === "claim" || sub === "progress") {
     } else if (lastVerifyStart?.by === "tick" && typeof lastVerifyStart.revision === "number" && lastVerifyStart.revision === live.revision) {
       tickStart = lastVerifyStart as Record<string, unknown>
     }
-    if (tickStart && !verifyingTickGone(tickStart, Date.now(), live.updatedAt ?? 0, process.pid)) {
+    const verifierGone = tickStart !== undefined && verifyingTickGone(tickStart, Date.now(), live.updatedAt ?? 0, process.pid)
+    if (!verifierGone) {
       console.error("ocg claim: the goal is verifying; wait for its verdict")
       process.exit(1)
     }

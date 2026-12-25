@@ -189,6 +189,37 @@ describe("cleo-goal progress on the built CLI (T366)", () => {
     }
   }, 60_000)
 
+  test("claim refuses an engine verifying run or an unproven verifying run, and allows only a tick marker that is provably gone (T373 round 3)", () => {
+    const f = project(["alpha"], "built")
+    f.start("alpha", "ses_A")
+    const store = new Store(f.root)
+    const snapshot = () => [f.run("alpha"), f.ledger("alpha")]
+    // Engine verification: verify-start by "engine", no tick marker.
+    const now = Date.now()
+    expect(store.writeRun({ ...f.run("alpha"), status: "verifying", verifyTick: undefined }).written).toBe(true)
+    store.ledger("alpha", { type: "verify-start", source: "owner", turn: 0, by: "engine" })
+    const engineHeld = snapshot()
+    const engineClaim = f.bin(["claim", "--summary", "late claim", "--evidence", "C1=ok", "--session", "ses_A"])
+    expect(engineClaim.code).toBe(1)
+    expect(engineClaim.stderr).toContain("the goal is verifying; wait for its verdict")
+    expect(snapshot()).toEqual(engineHeld)
+    expect(f.run("alpha").claim).toBeUndefined()
+
+    // Unproven verifying: no marker and no verify-start at all.
+    expect(store.writeRun({ ...f.run("alpha"), status: "verifying", verifyTick: undefined }).written).toBe(true)
+    const bareHeld = snapshot()
+    const bareClaim = f.bin(["claim", "--summary", "late claim", "--evidence", "C1=ok", "--session", "ses_A"])
+    expect(bareClaim.code).toBe(1)
+    expect(bareClaim.stderr).toContain("the goal is verifying; wait for its verdict")
+    expect(snapshot()).toEqual(bareHeld)
+
+    // A dead tick marker is the T249 recovery case: its claim is allowed.
+    expect(store.writeRun({ ...f.run("alpha"), status: "verifying", verifyTick: { token: "tok-dead", at: now, pid: 2_147_483_647, deadlineAt: now + 60_000 } }).written).toBe(true)
+    const deadClaim = f.bin(["claim", "--summary", "claimed after the kill", "--evidence", "C1=ok", "--session", "ses_A"])
+    expect(deadClaim.code, deadClaim.stderr).toBe(0)
+    expect(f.run("alpha").claim?.summary).toBe("claimed after the kill")
+  }, 60_000)
+
   test("under an unset CLEO_HOOK_PROVIDER, KIMI_CODE_SESSION_ID beside an inherited Claude or Codex id is refused as ambiguous naming --session (T373)", () => {
     const f = project(["alpha", "beta"], "built")
     f.start("alpha", "ses_A")

@@ -137,6 +137,26 @@ describe("status carries plan steps and the last progress note (T368)", () => {
     expect(goalStatus(q.store).steps).toEqual([{ id: "S1", title: "recorded locked step", status: "active" }])
   })
 
+  test("T373 round 3: diverged criteria text comes from the locked snapshot, never the edited file; without a snapshot it is omitted with a reason", () => {
+    const p = project("diverged-criteria", [{ id: "S1", title: "locked step" }])
+    writeFileSync(p.store.contractPath(SLUG), goalText([{ id: "S1", title: "locked step" }]).replace("statement: the file exists", "statement: unlocked criterion text"))
+    const without = goalStatus(p.store)
+    expect(without.criteria).toEqual([])
+    expect(without.criteriaReason).toMatch(/changed since the run's contract was locked/)
+    expect(JSON.stringify(without)).not.toContain("unlocked criterion text")
+
+    const q = project("snapshot-criteria", [{ id: "S1", title: "locked step" }])
+    const lockedText = goalText([{ id: "S1", title: "locked step" }])
+    q.store.writeContractSnapshot(SLUG, q.run.runId, q.run.lock, lockedText)
+    writeFileSync(q.store.contractPath(SLUG), lockedText.replace("statement: the file exists", "statement: later unlocked criterion text"))
+    const withSnapshot = goalStatus(q.store)
+    expect(withSnapshot.criteria).toEqual([
+      { id: "C1", statement: "the file exists", status: "unknown", essential: true, invariant: false, by: null, detail: null },
+    ])
+    expect(withSnapshot.criteriaReason).toBeUndefined()
+    expect(JSON.stringify(withSnapshot)).not.toContain("later unlocked criterion text")
+  })
+
   test("progress without a next action keeps next absent; missing steps and no progress are empty and null", () => {
     const p = project("nonext", [{ id: "S1", title: "only step" }], (run) => {
       run.steps = { S1: "pending" }
