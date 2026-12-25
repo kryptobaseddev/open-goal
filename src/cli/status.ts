@@ -1,12 +1,15 @@
 // `cleo-goal status --json`: the read contract CLEO parses (schemaVersion 1).
 // CLEO never reads run.json directly; this is the only shape it relies on, so
 // a field change here is a schemaVersion bump.
+import { existsSync } from "node:fs"
 import type { Contract } from "../contract/types"
 import { budgetUse, newestRun, type CriterionStatus, type RunState, type Status } from "../engine/state"
 import type { HarnessIdentity } from "../engine/harness-identity"
 import { aggregate, workstreamRows } from "../engine/workstreams"
 import { cleoReader, readRollup, rollupInput, type CleoReader, type CleoRollup, type CleoRollupTargets, type GoalCriterionRollup } from "../engine/cleo-rollup"
 import { Store } from "../engine/store"
+import { liveRun } from "../engine/tick"
+import { why } from "../util/why"
 import { cleoRunner } from "./cleo-runner"
 import { boundStatusOf, goalState, planStepsOf, progressOf, readLockedContract, strandedVerification, type BoundRunStatus, type GoalPlanStep, type GoalProgress, type GoalStateJson, type StrandedVerification } from "./goal-state"
 
@@ -214,6 +217,58 @@ export function statusSummary(store: Store, now = Date.now(), view: StatusView =
 /** T171 — the read-only inputs the CLI passes to `readRollup`, from the locked contract and run state; no CLEO call happens here. */
 export function statusRollupInput(store: Store, view: StatusView = statusView(store)): { targets: CleoRollupTargets; goal: GoalCriterionRollup[] } | undefined {
   return view ? rollupInput(view.contract, view.run) : undefined
+}
+
+/** T355: what `ocg active --session <id> --json` prints, for CLEO's Stop fast path. Only `state: "none"` means the tick would do nothing. */
+export type ActiveGoal = {
+  /** active: the tick selects runId and can read its contract; it may still hold it (a human criterion on a tick harness, a run verifying in another live tick).
+   *  none: the tick would do nothing for this session, the only state that lets CLEO skip it. unknown: the tick holds without a selected, readable run, or may write; run it. */
+  state: "active" | "none" | "unknown"
+  /** True only for state "active". */
+  active: boolean
+  runId: string | null
+  /** budgetUse's ratio (the largest of wall, turn, token and cost) for the run as on disk, before the tick counts this Stop; null unless active. */
+  budgetRatio: number | null
+  /** Why the state is not "active"; null when it is. */
+  reason: string | null
+}
+
+export type ActiveGoalOptions = { sessionId: string; root?: string; now?: number }
+
+/**
+ * T355: the cheap probe CLEO's Stop fast path calls before a tick. It resolves the run exactly as the tick does (liveRun: the run bound
+ * to the session, then an unbound run recorded for it, then a single unbound run) from the run.json files alone, then reads only that
+ * run's goal.yaml for its budget, as the tick does. No git, worktree scan, ledger or CLEO read. A blank sessionId is a Stop naming no
+ * session (the newest-run rule). Never throws: every case where the tick holds without a selected, readable run, may write, or anything fails, is "unknown".
+ */
+export function activeGoalForSession({ sessionId, root = process.cwd(), now = Date.now() }: ActiveGoalOptions): ActiveGoal {
+  const answer = (state: "none" | "unknown", reason: string, runId: string | null = null): ActiveGoal => ({ state, active: false, runId, budgetRatio: null, reason })
+  try {
+    // The tick holds when the store configuration cannot be resolved (resolveStoreRoots throws in the constructor).
+    const store = new Store(root, undefined, { log: () => {}, contract: { projectRoot: root, onWarning: () => {} } })
+    if (!existsSync(store.roots.goals) && !existsSync(store.roots.legacy.goals)) return answer("none", "no .cleo/goals or .opencode/goals directory")
+    const log: string[] = []
+    const { live, unreadable, ambiguous, elsewhere } = liveRun(store, log, String(sessionId ?? "").trim() || undefined)
+    if (!live) {
+      if (unreadable) return answer("unknown", log.join("; ") || "a run record could not be read; the tick holds")
+      if (ambiguous?.length) return answer("unknown", `several live goals are unbound to a session (${ambiguous.join(", ")}); the tick holds`)
+      // T345: the tick may write a bound-unseen ledger line for a run bound elsewhere; deciding that needs the ledger, so the tick decides.
+      if (elsewhere?.length) return answer("unknown", `no live goal in this session; live goal(s) bound to another session: ${elsewhere.join(", ")}; the tick may record that their session has not stopped`)
+      return answer("none", "no live goal for this session")
+    }
+    // T364 (CLEO #191): a Stop on a budget-limited run returns the tick's hold before any contract read; CLEO must keep that hold.
+    if (live.status === "budget_limited") return answer("unknown", `goal ${live.slug} is budget_limited; the tick holds the session until the owner resumes it`, live.runId)
+    let contract: Contract | undefined
+    try {
+      contract = store.readContract(live.slug)?.contract
+    } catch {
+      contract = undefined
+    }
+    if (!contract) return answer("unknown", `goal ${live.slug} has no readable contract; the tick holds`, live.runId)
+    return { state: "active", active: true, runId: live.runId, budgetRatio: budgetUse(live, contract, now).ratio, reason: null }
+  } catch (error) {
+    return answer("unknown", `the goal store cannot be read (${why(error)})`)
+  }
 }
 
 /** T290: the schemaVersion 1 object `ocg status --json` prints (no slug), as CLEO names it. */
