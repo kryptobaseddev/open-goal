@@ -1,4 +1,5 @@
-// T385: the spawned bin's own startup cost, before and after, on every node binary found. Each round spawns, interleaved, an
+// T385: the spawned bin's own startup cost, before and after, on every node binary found. Each round spawns, interleaved in a
+// rotating order, an
 // empty script, the previous bin and this build's bin (`<bin> tick` with a Stop JSON on stdin, in a project with no goal
 // store) on each node binary: the PATH node, /opt/homebrew/bin/node, and an official build of the same version from mise or
 // nvm, plus any --node <path>. Own cost is a bin's median minus the empty script's median on the same binary; the cut is
@@ -15,7 +16,7 @@ import { join } from "node:path"
 const ROOT = join(import.meta.dir, "..")
 const argv = process.argv.slice(2)
 const flag = (name: string) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined)
-const RUNS = Number(flag("--runs") ?? 25)
+const RUNS = Number(flag("--runs") ?? 41)
 const THRESHOLD = Number(flag("--threshold") ?? 20)
 /** The merge base of T385: the last main commit before it (Merge pull request #211, T383), whose dist/cli.js is the full bundle. */
 const BASELINE = "1e71c865b2c1120ac641d6200ca85b07e53a1f84"
@@ -82,12 +83,15 @@ try {
   const STOP = JSON.stringify({ hook_event_name: "Stop", session_id: "ses_bench" })
   const targets = { empty: [empty], old: [join(oldDist, "cli.js"), "tick"], new: [newBin, "tick"] } as const
   type Target = keyof typeof targets
+  const ORDERS: Target[][] = [["empty", "old", "new"], ["old", "new", "empty"], ["new", "empty", "old"]]
 
   const rows = nodes().map(({ label, bin }) => {
     const ms: Record<Target, number[]> = { empty: [], old: [], new: [] }
     const answers: Record<"old" | "new", Set<string>> = { old: new Set(), new: new Set() }
     for (let round = 0; round <= RUNS; round++)
-      for (const target of Object.keys(targets) as Target[]) {
+      // The order rotates each round (empty, old, new / old, new, empty / new, empty, old), so no target always runs
+      // right after another one: a slow spawn would otherwise slow down the same target every round.
+      for (const target of ORDERS[round % ORDERS.length]!) {
         const t = performance.now()
         const r = spawnSync(bin, [...targets[target]], { cwd: project, env, input: STOP, encoding: "utf8" })
         const elapsed = performance.now() - t

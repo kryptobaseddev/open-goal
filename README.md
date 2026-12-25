@@ -218,7 +218,7 @@ This run used 25 rounds, Node 26.12.1, Apple silicon and a loaded machine, with 
 | Homebrew `/opt/homebrew/bin/node` | 87.2 ms | 104.4 ms | 98.5 ms | 17.2 → 11.3 ms | 34.5% |
 | official build (mise install) | 26.8 ms | 44.5 ms | 38.1 ms | 17.7 → 11.3 ms | 36.3% |
 
-A separate 25-round interleaved review run measured cuts of 28.1% (mise shim), 40.8% (Homebrew) and 23.6% (official). The cut varies with machine load, and every run cleared 20%.
+The bench is load-sensitive, because it compares differences of a few milliseconds between spawns of about 25 to 125 ms. Across the runs so far, here and in review, typical cuts were about 25 to 55%. One run on a heavily loaded machine gave 15.6% on Homebrew and printed FAIL; a rerun on a quieter machine is the check. The spawn order rotates each round, and the default is 41 rounds.
 
 The node binary itself dominates the spawned cost, not the bin. Homebrew's Node links about 100 shared libraries and spends about 90 ms before running any JavaScript (`node --version` alone), and the mise shim adds about 13 ms. The official build runs an empty script in about 27 ms, so the same tick spawns in about 38 ms instead of about 100 to 115 ms. A dispatcher that wants a fast spawned tick should point at an official Node build, or call `@cleocode/goal/tick` in-process.
 
