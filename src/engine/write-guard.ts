@@ -24,8 +24,18 @@ export function shellWriteTargets(input: string, goalsRel: readonly string[] = [
   // and cwd at that point; check each recursively (quoted heredoc bodies are literal). The same command/cwd/variables is
   // read once, so a heredoc with thousands of $(date) costs one substitution parse; a 256-level floor bounds nesting.
   const seen = new Set<string>()
+  const varIds = new WeakMap<object, number>()
+  let nextVarId = 0
   const scan = (text: string, atCwd: string, vars: ReadonlyMap<string, ShellVar> | undefined, level: number): void => {
-    const varKey = vars ? [...vars].map(([name, v]) => `${name}=${v.value ?? ""}\x01${v.raw}`).sort().join("\x02") : ""
+    let varKey = ""
+    if (vars) {
+      if (vars instanceof VarEnv) varKey = String(vars.id)
+      else {
+        let id = varIds.get(vars)
+        if (id === undefined) varIds.set(vars, (id = ++nextVarId))
+        varKey = `m${id}`
+      }
+    }
     const key = `${atCwd}\x00${varKey}\x00${text}`
     if (seen.has(key)) return
     seen.add(key)
@@ -1012,7 +1022,67 @@ const extractSubstitutions = (text: string, bodyText: boolean): string[] => {
   return out
 }
 type ShellVar = { value?: string; raw: string }
-type SubEvent = { content: string; cwd: string; vars: Map<string, ShellVar> }
+type SubEvent = { content: string; cwd: string; vars: ReadonlyMap<string, ShellVar> }
+/** T382 round 7: persistent shell-variable snapshot (one binding node per assignment). Copying a Map per substitution
+ *  made N assignments and N substitutions quadratic; a persisted node gives O(1) assignment and O(1) snapshot, and a
+ *  lookup only walks the recent bindings. */
+let varSeq = 0
+class VarEnv implements ReadonlyMap<string, ShellVar> {
+  readonly id = ++varSeq
+  constructor(private readonly prev: ReadonlyMap<string, ShellVar> | undefined, private readonly bound?: readonly [string, ShellVar]) {}
+  static from(inherited?: ReadonlyMap<string, ShellVar>): VarEnv {
+    return inherited instanceof VarEnv ? inherited : new VarEnv(inherited)
+  }
+  get(name: string): ShellVar | undefined {
+    for (let cur: ReadonlyMap<string, ShellVar> | undefined = this; cur !== undefined; ) {
+      if (cur instanceof VarEnv) {
+        if (cur.bound && cur.bound[0] === name) return cur.bound[1]
+        cur = cur.prev
+      } else return cur.get(name)
+    }
+    return undefined
+  }
+  has(name: string): boolean { return this.get(name) !== undefined }
+  set(name: string, value: ShellVar): VarEnv { return new VarEnv(this, [name, value]) }
+  get size(): number { let n = 0; const seen = new Set<string>(); for (let cur: ReadonlyMap<string, ShellVar> | undefined = this; cur !== undefined; ) { if (cur instanceof VarEnv) { if (cur.bound && !seen.has(cur.bound[0])) { seen.add(cur.bound[0]); n++ } cur = cur.prev } else { for (const [k] of cur) if (!seen.has(k)) { seen.add(k); n++ } cur = undefined } } return n }
+  private materialize(): Map<string, ShellVar> {
+    const out = new Map<string, ShellVar>()
+    for (let cur: ReadonlyMap<string, ShellVar> | undefined = this; cur !== undefined; ) {
+      if (cur instanceof VarEnv) {
+        if (cur.bound && !out.has(cur.bound[0])) out.set(cur.bound[0], cur.bound[1])
+        cur = cur.prev
+      } else {
+        for (const [k, v] of cur) if (!out.has(k)) out.set(k, v)
+        cur = undefined
+      }
+    }
+    return out
+  }
+  entries(): MapIterator<[string, ShellVar]> { return this.materialize().entries() }
+  keys(): MapIterator<string> { return this.materialize().keys() }
+  values(): MapIterator<ShellVar> { return this.materialize().values() }
+  forEach(callbackfn: (value: ShellVar, key: string, map: ReadonlyMap<string, ShellVar>) => void, thisArg?: unknown): void { this.materialize().forEach((v, k) => callbackfn.call(thisArg, v, k, this)) }
+  [Symbol.iterator](): MapIterator<[string, ShellVar]> { return this.entries() }
+}
+/** A local shellassignment layer over an inherited snapshot (no per-call copy of the inherited variables). */
+class VarOverlay implements ReadonlyMap<string, ShellVar> {
+  private readonly local = new Map<string, ShellVar>()
+  constructor(private readonly inherited: ReadonlyMap<string, ShellVar> | undefined) {}
+  get(name: string): ShellVar | undefined { return this.local.has(name) ? this.local.get(name) : this.inherited?.get(name) }
+  has(name: string): boolean { return this.local.has(name) || (this.inherited?.has(name) ?? false) }
+  set(name: string, value: ShellVar): this { this.local.set(name, value); return this }
+  get size(): number { return this.local.size + (this.inherited ? [...this.inherited].filter(([k]) => !this.local.has(k)).length : 0) }
+  private materialize(): Map<string, ShellVar> {
+    const out = new Map(this.inherited ?? [])
+    for (const [k, v] of this.local) out.set(k, v)
+    return out
+  }
+  entries(): MapIterator<[string, ShellVar]> { return this.materialize().entries() }
+  keys(): MapIterator<string> { return this.materialize().keys() }
+  values(): MapIterator<ShellVar> { return this.materialize().values() }
+  forEach(callbackfn: (value: ShellVar, key: string, map: ReadonlyMap<string, ShellVar>) => void, thisArg?: unknown): void { this.materialize().forEach((v, k) => callbackfn.call(thisArg, v, k, this)) }
+  [Symbol.iterator](): MapIterator<[string, ShellVar]> { return this.entries() }
+}
 /** T382/T384: command substitutions in shell code and in unquoted heredoc bodies, with the shell variables and cwd at
  *  that point (a static assignment before it, or a cd before it, carries into the substitution). */
 const commandSubstitutionEvents = (command: string, goalsRel: readonly string[], archives: readonly string[], initialCwd: string, inherited?: ReadonlyMap<string, ShellVar>): SubEvent[] => {
@@ -1020,16 +1090,17 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
   const mayRun = command.includes("$(") || command.includes("`") || command.includes("<<") || (command.includes("$") && /\\\r?\n/.test(command))
   if (!mayRun && !stores.some((dir) => command.includes(dir))) return []
   const events: SubEvent[] = []
-  const vars = new Map<string, ShellVar>(inherited ? [...inherited] : [])
+  let vars = VarEnv.from(inherited)
   let cwd = initialCwd
   let i = 0
-  let pending: { delim: string; quoted: boolean; stripTabs: boolean; cwd: string; vars: Map<string, ShellVar> }[] = []
+  let pending: { delim: string; quoted: boolean; stripTabs: boolean; cwd: string; vars: ReadonlyMap<string, ShellVar> }[] = []
   let tokens: string[] = []
   let token = ""
   let tokenStarted = false
   const pushToken = () => { if (tokenStarted) { tokens.push(token); token = ""; tokenStarted = false } }
-  const snapshot = () => new Map(vars)
-  const addSub = (content: string) => { events.push({ content, cwd, vars: snapshot() }) }
+  const addSub = (content: string) => { events.push({ content, cwd, vars }) }
+  // T382 round 7: ${...}, $((...)), ((...)), $[...] and array subscripts run $(...) and backticks inside them.
+  const addEmbedded = (text: string) => { for (const content of extractSubstitutions(text, true)) addSub(content) }
   const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
   const storeIn = (text: string, _ctxCwd: string): string[] => {
     const out: string[] = []
@@ -1040,15 +1111,15 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
     }
     return out
   }
-  const matchedStores = (text: string, ctxCwd: string, ctxVars: Map<string, ShellVar>): string[] => {
+  const matchedStores = (text: string, ctxCwd: string, ctxVars: ReadonlyMap<string, ShellVar>): string[] => {
     const hits = new Set(storeIn(text, ctxCwd))
     for (const [name, v] of ctxVars) {
       if (v.value && (text.includes("$" + name) || text.includes("${" + name))) for (const dir of storeIn(v.value, ctxCwd)) hits.add(dir)
     }
     return [...hits]
   }
-  const forceRefuse = (text: string, ctxCwd = cwd, ctxVars = snapshot()) => {
-    for (const dir of matchedStores(text, ctxCwd, ctxVars)) events.push({ content: `rm -rf ${dir}`, cwd: ctxCwd, vars: new Map(ctxVars) })
+  const forceRefuse = (text: string, ctxCwd: string = cwd, ctxVars: ReadonlyMap<string, ShellVar> = vars) => {
+    for (const dir of matchedStores(text, ctxCwd, ctxVars)) events.push({ content: `rm -rf ${dir}`, cwd: ctxCwd, vars: ctxVars })
   }
   const scanQuoted = (start: number, kind: "single" | "double" | "ansi"): { end: number; ambiguous: boolean } => {
     let j = kind === "ansi" ? start + 2 : start + 1
@@ -1067,6 +1138,30 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
       }
       if (ch === "\\") { j += 2; continue }
       if (ch === '"') return { end: j + 1, ambiguous: false }
+      if (ch === "$" && command[j + 1] === "(" && command[j + 2] === "(") {
+        let depth = 0
+        let k = j + 1
+        let closed = false
+        for (; k < command.length; k++) {
+          if (command[k] === "(") depth++
+          else if (command[k] === ")" && --depth === 0) { k++; closed = true; break }
+        }
+        addEmbedded(command.slice(j + 3, closed ? k - 2 : k))
+        j = k
+        continue
+      }
+      if (ch === "$" && command[j + 1] === "[") {
+        let depth = 0
+        let k = j + 1
+        let closed = false
+        for (; k < command.length; k++) {
+          if (command[k] === "[") depth++
+          else if (command[k] === "]" && --depth === 0) { k++; closed = true; break }
+        }
+        addEmbedded(command.slice(j + 2, closed ? k - 1 : k))
+        j = k
+        continue
+      }
       if (ch === "$" && command[j + 1] === "(") {
         const r = readCommandSub(command, j + 1)
         if (command[r.end] !== ")") return { end: command.length, ambiguous: true }
@@ -1077,6 +1172,7 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
       if (ch === "$" && command[j + 1] === "{") {
         const end = skipBrace(command, j + 1)
         if (end >= command.length && command[end - 1] !== "}") return { end: command.length, ambiguous: true }
+        addEmbedded(command.slice(j + 2, command[end - 1] === "}" ? end - 1 : end))
         j = end
         continue
       }
@@ -1116,7 +1212,7 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
     if (!t.length) {
       for (const a of assignments) {
         const [, name, rawVal] = NAME_VALUE.exec(a)!
-        vars.set(name!, { value: expandSimple(rawVal!), raw: rawVal! })
+        vars = vars.set(name!, { value: expandSimple(rawVal!), raw: rawVal! })
       }
       return
     }
@@ -1129,8 +1225,8 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
       }
     }
   }
-  const eventsFromBody = (body: string, ctx: { cwd: string; vars: Map<string, ShellVar> }) => {
-    for (const content of extractSubstitutions(body, true)) events.push({ content, cwd: ctx.cwd, vars: new Map(ctx.vars) })
+  const eventsFromBody = (body: string, ctx: { cwd: string; vars: ReadonlyMap<string, ShellVar> }) => {
+    for (const content of extractSubstitutions(body, true)) events.push({ content, cwd: ctx.cwd, vars: ctx.vars })
   }
   const readHeredoc = (at: number) => {
     let j = at + 2
@@ -1150,7 +1246,7 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
       else { raw += ch; k++ }
     }
     const delim = raw.replace(/['"\\]/g, "")
-    if (delim) pending.push({ delim, quoted: /['"\\]/.test(raw), stripTabs, cwd, vars: snapshot() })
+    if (delim) pending.push({ delim, quoted: /['"\\]/.test(raw), stripTabs, cwd, vars })
     i = k
   }
   while (i < command.length) {
@@ -1190,6 +1286,7 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
     if (c === "$" && command[i + 1] === "{") {
       const end = skipBrace(command, i + 1)
       if (end >= command.length && command[end - 1] !== "}") forceRefuse(command.slice(i))
+      addEmbedded(command.slice(i + 2, command[end - 1] === "}" ? end - 1 : end))
       token += "\x05"
       tokenStarted = true
       i = end
@@ -1199,16 +1296,26 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
     if ((c === "$" && command.startsWith("$((", i)) || (c === "(" && command.startsWith("((", i))) {
       let depth = 0
       let j = c === "$" ? i + 1 : i
+      let closed = false
       for (; j < command.length; j++) {
         if (command[j] === "(") depth++
-        else if (command[j] === ")" && --depth === 0) { j++; break }
+        else if (command[j] === ")" && --depth === 0) { j++; closed = true; break }
       }
+      const start = c === "$" ? i + 3 : i + 2
+      addEmbedded(command.slice(start, closed ? j - 2 : j))
       i = j
       continue
     }
     if (c === "$" && command[i + 1] === "[") {
-      const end = command.indexOf("]", i + 2)
-      i = end < 0 ? command.length : end + 1
+      let depth = 0
+      let j = i + 1
+      for (; j < command.length; j++) {
+        if (command[j] === "[") depth++
+        else if (command[j] === "]" && --depth === 0) { j++; break }
+      }
+      const closed = j <= command.length && command[j - 1] === "]"
+      addEmbedded(command.slice(i + 2, closed ? j - 1 : j))
+      i = j
       continue
     }
     if (c === "$" && command[i + 1] === "(") {
@@ -1392,7 +1499,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     words.push(`${read[i]}(${read.slice(i + 2, j).join(" ")})`)
     i = j
   }
-  const vars = new Map<string, { value?: string; raw: string }>(inherited ? [...inherited] : [])
+  const vars = new VarOverlay(inherited)
   // The shell's cwd: base when known; else `spell`, the spelling it was reached by, or `outside` for a temporary directory.
   type Dir = { base: string | undefined; spell: string; outside?: boolean }
   let here: Dir = initialBase === "" ? { base: "", spell: "" } : { base: initialBase, spell: initialBase }

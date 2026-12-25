@@ -572,6 +572,24 @@ try {
     "cat > note.md <<EOF\nit's about " + W + "\nEOF",
     "x=$(cat > note.md <<EOF\nit's about " + W + "\nEOF\n)",
     "x=$(cat > note.md <<'EOF'\nit's about " + W + "\nEOF\n)",
+    // T382 round 7: substitutions inside ${...}, arithmetic, $[...] and array subscripts.
+    "echo ${X:-$(rm -rf .opencode/goals)}",
+    "cd .opencode && echo ${X:-$(rm -rf goals)}",
+    "echo $(( $(rm -rf .opencode/goals; echo 1) ))",
+    "echo ${X:-`rm -rf .opencode/goals`}",
+    "echo $[ $(rm -rf .opencode/goals; echo 1) ]",
+    "a=(1); echo ${a[$(rm -rf .opencode/goals; echo 0)]}",
+    'echo "${X:-$(rm -rf .opencode/goals)}"',
+    'echo "$(( $(rm -rf .opencode/goals; echo 1) ))"',
+    'echo "$[ $(rm -rf .opencode/goals; echo 1) ]"',
+    'echo "${a[$(rm -rf .opencode/goals; echo 0)]}"',
+    "X=1; echo ${X:+$(rm -rf .opencode/goals)}",
+    "echo ${X:=$(rm -rf .opencode/goals)}",
+    "X=1; echo ${X:?$(rm -rf .opencode/goals)}",
+    "a[$(rm -rf .opencode/goals; echo 0)]=1",
+    'echo "${X:-hello}"',
+    "echo $(( 1 + 2 ))",
+    "a=(1); echo ${a[0]}",
   ]
   // T384: store path in a variable or reached by cd inside a command substitution, outside and inside heredoc bodies.
   const t384 = [

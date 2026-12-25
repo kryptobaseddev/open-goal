@@ -1068,3 +1068,30 @@ test("T382 round 6: complex heredoc bodies parse substitutions, heredocs inside 
     ["quoted note body with apostrophe inside $()", "x=$(cat > note.md <<'EOF'\nit's about " + RUN + "\nEOF\n)"],
   ] as const) expect(t360(command), tag).toEqual([])
 })
+
+test("T382 round 7: substitutions inside ${...}, arithmetic, $[...] and array subscripts are refused", () => {
+  const live = (command: string) => t360(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  for (const [tag, command] of [
+    ["brace default expansion", "echo ${X:-$(rm -rf .opencode/goals)}"],
+    ["brace default expansion after cd", "cd .opencode && echo ${X:-$(rm -rf goals)}"],
+    ["arithmetic substitution", "echo $(( $(rm -rf .opencode/goals; echo 1) ))"],
+    ["brace default backtick", "echo ${X:-`rm -rf .opencode/goals`}"],
+    ["obsolete arithmetic substitution", "echo $[ $(rm -rf .opencode/goals; echo 1) ]"],
+    ["array subscript substitution", "a=(1); echo ${a[$(rm -rf .opencode/goals; echo 0)]}"],
+    ["double-quoted brace default", 'echo "${X:-$(rm -rf .opencode/goals)}"'],
+    ["double-quoted arithmetic", 'echo "$(( $(rm -rf .opencode/goals; echo 1) ))"'],
+    ["double-quoted obsolete arithmetic", 'echo "$[ $(rm -rf .opencode/goals; echo 1) ]"'],
+    ["double-quoted array subscript", 'echo "${a[$(rm -rf .opencode/goals; echo 0)]}"'],
+    ["brace alternate expansion", "X=1; echo ${X:+$(rm -rf .opencode/goals)}"],
+    ["brace assignment expansion", "echo ${X:=$(rm -rf .opencode/goals)}"],
+    ["brace error expansion", "X=1; echo ${X:?$(rm -rf .opencode/goals)}"],
+    ["array assignment subscript", "a[$(rm -rf .opencode/goals; echo 0)]=1"],
+    ["heredoc body brace expansion with cd", "cd .opencode\ncat > n.md <<EOF\n${X:-$(rm -rf goals)}\nEOF"],
+    ["substitution inside command substitution brace", "x=$(echo ${X:-$(rm -rf .opencode/goals)})"],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  for (const [tag, command] of [
+    ["harmless brace default", 'echo "${X:-hello}"'],
+    ["harmless arithmetic", "echo $(( 1 + 2 ))"],
+    ["harmless array subscript", "a=(1); echo ${a[0]}"],
+  ] as const) expect(t360(command), tag).toEqual([])
+})
