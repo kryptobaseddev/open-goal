@@ -131,6 +131,26 @@ try {
     "git clean -fdx './*'", "git clean -fdx :/*", "git clean -fdx :/.opencode", "git clean -fdx '**'",
     "rm -rf /tmp/project*", "rm -rf /tmp/project/..*", "rm -rf /tmp/project/.opencode/*", "mv file ..", "mv dist ../",
   ]
+  // T375: exclusions that spare only part of a store; $HOME, brace groups and find .. -delete.
+  const t375 = [
+    "git clean -fdx -- ':!*.json'", "git stash push -u -- ':!*.json'", "git clean -fdx -- ':!goals'", "git stash push -u -- ':!goals'",
+    "git clean -fdx -- ':(exclude)goals'", "git clean -fdx -- '*.jsonl'", "git stash push -u -- '*.jsonl'",
+    "git clean -fdx -- '**/run.json'", "git stash push -u -- '**/run.json'", "git clean -fdx -- '*/demo/*'", "git stash push -u -- '*/demo/*'",
+    "git clean -fdx :", "git stash push -u -- :", "git clean -fdx -- ':(icase).OPENCODE'", "git stash push -u -- ':(icase).OPENCODE'",
+    "git clean -fdx -- ':!.opencode/goals'", "git stash push -u -- ':!.opencode/goals'", "git clean -fdx -- ':(exclude).opencode/goals'",
+    'rm -rf "$HOME"', "rm -rf {.opencode,dist}", "find .. -delete", "rm -rf {dist,build}", "find src -delete",
+    // T375 round 2: wildcard exclusions only spare when they cover files below the store; :/! and :: magic; goal.yaml globs.
+    "git clean -fdx -- ':!*goals'", "git stash push -u -- ':!*goals'", "git clean -fdx -- ':!**/goals'",
+    "git clean -fdx -- ':!.opencode/goal?'", "git clean -fdx -- ':!*.opencode'", "git clean -fdx -- ':(exclude,glob)*'",
+    "git clean -fdx -- ':(exclude,attr:foo)'", "git clean -fdx -- ':/!src'", "git stash push -u -- ':/^src'",
+    "git clean -fdx -- '::'", "git clean -fdx -- '*.yaml'", "git clean -fdx -- '*goal.yaml'", "git clean -fdx -- '**/goal.yaml'",
+    "rm -rf ${PWD}/{.opencode,dist}",
+    // T375 round 3: :!/ and :^/ are top+exclude; top-dot exclusions cover nothing; find .. -type f -delete from .opencode.
+    "cd .opencode && git clean -fdx -- ':!/goals'", "cd .opencode && git stash push -u -- ':!/goals'",
+    "cd .opencode && git clean -fdx -- ':^/goals'", "git clean -fdx -- ':/!.'", "git clean -fdx -- ':!/.',",
+    "git clean -fdx -- ':(top,exclude).'",
+    "git clean -fdx -- ':(top,exclude)./.opencode'", "cd .opencode && find .. -type f -delete", "find .. -type f -delete",
+  ]
   // Lost refusals the working tree means: mkdir of a store, and a heredoc note that is never run.
   const notes = ["mkdir -p .opencode/goals", "mkdir -p .opencode/goals/", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF\ngit add notes.md"]
   // T371: pipe-adjacent find groups, cat-to-shell, copied/moved and python -m heredoc scripts, quoted/tsx/continued
@@ -191,6 +211,14 @@ try {
   run("heredoc file then run", runLater)
   run("T363 git clean, shell -c, store parents and sudo", t363)
   run("T371 pipe-adjacent find, script flows and data notes", t371)
+  const homeBefore = process.env.HOME
+  process.env.HOME = tmp
+  try {
+    run("T375 partial exclusions, HOME, braces and find .. -delete", t375)
+  } finally {
+    if (homeBefore === undefined) delete process.env.HOME
+    else process.env.HOME = homeBefore
+  }
 } finally {
   spawnSync("git", ["worktree", "remove", "--force", baseTree], { cwd: repo })
   rmSync(tmp, { recursive: true, force: true })

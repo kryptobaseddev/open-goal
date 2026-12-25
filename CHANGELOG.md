@@ -4,6 +4,7 @@
 
 ### Fixed
 - **With a diverged goal.yaml, `status --json` budget comes from the recorded locked snapshot, never the edited file, and is `null` with an additive `budgetReason` without a snapshot; `ocg active` also computes `budgetRatio` from the locked contract (matching lock or snapshot) and answers `unknown` with a reason when none is readable (T377 AC1, AC2).**
+- **The live-goal write guard spares a store only when a git exclusion covers the whole store folder from the repository top, and refuses `rm -rf "$HOME"`/`~`, brace groups such as `{.opencode,dist}` and `find .. -delete` (T375).** Exclusion pathspecs and globs that match only store contents or another level (`:!*.json`, `:!goals`, `:(exclude)goals`, `*.jsonl`, `**/run.json`, `*/demo/*`, `:(icase).OPENCODE`) and a lone `:` no longer spare the store or are refused; magic flags `icase`, `literal`, `top` and `glob` are parsed, so an exclusion of `.opencode/goals` or `.opencode` still spares it; a wildcard exclusion spares only when it also covers every file below the store (`:!*goals`, `:!**/goals`, `:!.opencode/goal?`, `:!*.opencode`, `:(exclude,glob)*`, `:(exclude,attr:foo)` no longer spare), `:/!`, `:/^` and `::` are parsed as git magic, positive `*.yaml`/`*goal.yaml`/`**/goal.yaml` reach goal.yaml, and brace expansion handles `${PWD}/{.opencode,dist}`; `:!/` and `:^/` are top+exclude too, top-dot exclusions (`:/!.`, `:!/.`, `:(top,exclude).`) cover nothing, and unfiltered/`-type` `find .. -delete` is refused from a subfolder.
 
 ## 0.14.6 — 2026-12-25
 
