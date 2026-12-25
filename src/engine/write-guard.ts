@@ -20,8 +20,12 @@ export function targetPaths(tool: string, input: any, goalsRel: readonly string[
  */
 export function shellWriteTargets(input: string, goalsRel: readonly string[] = [LEGACY_GOALS_REL], engineFiles: readonly string[] = [], cwd = "", archives: readonly string[] = [], projectRoot = ""): string[] {
   // T360: comments and a note's heredoc body are text, not commands; a body fed to an interpreter or a shell is still read.
-  const command = withoutText(input, true)
+  // T376 round 5: read targets with bodies kept by main's rule only and by main || T376, and union them so the T376 rule
+  // can never hide a later write main sees.
+  const bodiesAreData = ac2NoteShape(input)
+  const commands = bodiesAreData ? [withoutText(input, false)] : [withoutText(input, true, true), withoutText(input, true, false)]
   const found = new Set<string>()
+  for (const command of new Set(commands)) {
   // Engine-only files outside the project (lineage store): matched by name wherever the command puts it, write-shaped uses only; returned as real path.
   for (const file of new Set(engineFiles)) {
     const name = basename(file).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
@@ -68,6 +72,7 @@ export function shellWriteTargets(input: string, goalsRel: readonly string[] = [
       if (writeish) found.add(relative)
     }
   }
+  }
   for (const path of resolvedWriteTargets(input, goalsRel, cwd, archives, 0, projectRoot)) found.add(path)
   return [...found]
 }
@@ -98,10 +103,10 @@ const NAME_VALUE = /^(?:export\s+|local\s+|readonly\s+|declare\s+)?([A-Za-z_][A-
 const RUNNERS = String.raw`(?:[^\s;&|()<>'"]*/)?(?:python[\d.]*|node|bun|deno|ruby|perl|php|osascript|awk|gawk|sh|bash|zsh|dash|ksh|fish|eval|source|xargs|tsx|ts-node|ts-node-esm|jiti)`
 const RUNS_BODY = new RegExp(String.raw`(?:^|[\s;&|(])${RUNNERS}(?=[\s;&|)<]|$)`)
 const RUNS_VAR = /(?:^|[|;&]\s*)(?:(?:sudo|env|command|nohup|time|exec)\s+(?:-\S+\s+)*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)?(?:"\$(?:\{?[A-Za-z_][A-Za-z0-9_]*\}?)"|'\$(?:\{?[A-Za-z_][A-Za-z0-9_]*\}?)'|\$(?:\{?[A-Za-z_][A-Za-z0-9_]*\}?))(?=\s|$)/
-const runsBodyLine = (line: string) => RUNS_BODY.test(line) || RUNS_VAR.test(line)
+const mainRunsBodyLine = (line: string) => RUNS_BODY.test(line) || RUNS_VAR.test(line)
 // The file a heredoc line writes its body to (`cat > fix.py <<EOF`, `tee fix.py <<EOF`), when the same command runs it later.
-const NOT_RUN = /^(?:git|gh|cp|mv|rm|chmod|chown|touch|mkdir|ln|install|open|code|vim?|nano)$/
-const splitSegments = (text: string): string[] => {
+const MAIN_NOT_RUN = /^(?:git|gh|cp|mv|rm|chmod|chown|touch|mkdir|ln|install|open|code|vim?|nano)$/
+const mainSplitSegments = (text: string): string[] => {
   const out: string[] = []
   let start = 0
   let quote: string | undefined
@@ -128,7 +133,7 @@ const splitSegments = (text: string): string[] => {
   out.push(text.slice(start))
   return out.map((s) => s.trim()).filter(Boolean)
 }
-const splitPipe = (segment: string): string[] => {
+const mainSplitPipe = (segment: string): string[] => {
   const out: string[] = []
   let start = 0
   let quote: string | undefined
@@ -150,7 +155,7 @@ const splitPipe = (segment: string): string[] => {
   out.push(segment.slice(start))
   return out.map((s) => s.trim()).filter(Boolean)
 }
-const runsLater = (line: string, rest: string) => {
+const mainRunsLater = (line: string, rest: string) => {
   const m = /(?:>>?|\btee(?:\s+-a)?)\s*['"]?([^\s;&|<>()'"]+)/.exec(line)
   const base = m?.[1]?.split("/").pop()
   if (!base) return false
@@ -167,9 +172,9 @@ const runsLater = (line: string, rest: string) => {
     }
     return false
   }
-  for (const segment of splitSegments(rest)) {
+  for (const segment of mainSplitSegments(rest)) {
     if (![...names].some((name) => mentions(segment, name))) continue
-    for (const stage of splitPipe(segment)) {
+    for (const stage of mainSplitPipe(segment)) {
       const words = stage.trim().split(/\s+/).map((w) => w.replace(/^['"]|['"]$/g, "")).filter(Boolean)
       while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]!)) words.shift()
       const head = (words[0] ?? "").split("/").pop() ?? ""
@@ -182,12 +187,366 @@ const runsLater = (line: string, rest: string) => {
         }
         continue
       }
-      if (!READERS.test(head) && !NOT_RUN.test(head)) return true
+      if (!READERS.test(head) && !MAIN_NOT_RUN.test(head)) return true
     }
   }
   return false
 }
-function withoutText(command: string, keepRun = false): string {
+
+/** The command without its comments and heredoc bodies (text, never run here); quotes and escapes are kept as written. With
+ *  `keepRun`, a heredoc on a line that names an interpreter, a shell, eval, source or xargs, or a variable command such as
+ *  `"$PY" -`, keeps its body: that body runs. T371 adds tsx/ts-node and the variable command form. T376 parses command
+ *  words (env/timeout prefixes, quoted and variable-path interpreters) and only treats a later command as running a
+ *  heredoc script when it actually executes it. */
+const RUNNER_BASE = new RegExp(String.raw`^(?:python[\d.]*|node|bun|deno|ruby|perl|php|osascript|awk|gawk|sh|bash|zsh|dash|ksh|fish|eval|source|xargs|tsx|ts-node|ts-node-esm|jiti)$`)
+const prefixArgOptions = (prefix: string): Set<string> => {
+  if (prefix === "sudo") return SUDO_ARG_OPTIONS
+  if (prefix === "env") return new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"])
+  if (prefix === "timeout") return new Set(["-s", "--signal", "-k", "--kill-after"])
+  if (prefix === "nice") return new Set(["-n", "--adjustment"])
+  if (prefix === "stdbuf") return new Set(["-i", "-o", "-e"])
+  if (prefix === "time") return new Set(["-f", "--format", "-o", "--output"])
+  return new Set()
+}
+const runnableName = (word: string) => RUNNER_BASE.test(word.replace(/^['"]|['"]$/g, "").split("/").pop() ?? "")
+const WRAPPERS = /^(?:npx|bunx|pnpm|yarn|npm|uv|uvx)$/
+// The file a heredoc line writes its body to (`cat > fix.py <<EOF`, `tee fix.py <<EOF`), when the same command runs it later.
+const T376_NOT_RUN = /^(?:git|gh|cp|mv|rm|chmod|chown|touch|mkdir|ln|install|open|code|vim?|nano|pbcopy|pbpaste|xclip|xsel|wl-copy|cd|pushd|popd)$/
+const CONTENT_READERS = /^(?:cat|head|tail|less|more|grep|egrep|fgrep|rg|cut|sort|uniq|tr|base64|xxd|od|strings|nl|rev|fold|column|tac|jq)$/
+type ParsedStage = { head: string; args: string[]; redirects: string[]; outputs: string[]; all: string[] }
+const parseTokens = (raw: string[]): ParsedStage | undefined => {
+  const tokens: string[] = []
+  const redirects: string[] = []
+  const outputs: string[] = []
+  for (let i = 0; i < raw.length; i++) {
+    const t = raw[i]!
+    if (t === "<" || /^\d?<$/.test(t)) {
+      if (raw[i + 1] !== undefined) redirects.push(raw[i + 1]!)
+      i++
+      continue
+    }
+    if (/^(?:\d?(?:>>?|>\||&>|&>>|<>))$/.test(t)) {
+      if (raw[i + 1] !== undefined) outputs.push(raw[i + 1]!)
+      i++
+      continue
+    }
+    if (t === "(" || t === ")" || OPERATORS.has(t)) continue
+    tokens.push(t)
+  }
+  let i = 0
+  for (;;) {
+    while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]!)) i++
+    const p = tokens[i]
+    if (!p) break
+    const pBase = p.replace(/^['"]|['"]$/g, "").split("/").pop() ?? p
+    if (!PREFIX_WORDS.has(pBase)) break
+    i++
+    const argOptions = prefixArgOptions(pBase)
+    while (i < tokens.length) {
+      const t = tokens[i]!
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) || /^\d+(?:\.\d+)?[smhd]?$/.test(t)) { i++; continue }
+      if (t.startsWith("-") && t !== "-") {
+        i++
+        if (!t.includes("=") && argOptions.has(t) && i < tokens.length) i++
+        continue
+      }
+      break
+    }
+  }
+  if (i >= tokens.length) return undefined
+  return { head: tokens[i]!, args: tokens.slice(i + 1), redirects, outputs, all: tokens }
+}
+const parseStage = (stage: string): ParsedStage | undefined => {
+  const words = shellWords(stage)
+  if (!words) {
+    const simple = stage.trim().split(/\s+/).map((w) => w.replace(/^['"]|['"]$/g, "")).filter(Boolean)
+    return simple.length ? { head: simple[0]!, args: simple.slice(1), redirects: [], outputs: [], all: simple } : undefined
+  }
+  return parseTokens(words)
+}
+const variableDataConsumer = (args: string[]) =>
+  args.some((a) => /^(?:--body-file(?:=.*)?|--message(?:=.*)?|--file(?:=.*)?|-F)$/.test(a)) ||
+  new Set(["pr", "commit", "add", "push", "issue", "release", "api", "comment", "edit", "create"]).has(args[0] ?? "")
+const t376RunsBodyLine = (line: string) => {
+  // T376 round 2: main's broad scan stays first: a runner named anywhere on the heredoc line (after |, in a keyword,
+  // wrapper, prefix or redirect) runs the body.
+  if (RUNS_BODY.test(line)) return true
+  const cut = line.indexOf("<<")
+  const words = shellWords(cut >= 0 ? line.slice(0, cut) : line)
+  if (!words) return RUNS_BODY.test(line) || RUNS_VAR.test(line)
+  const stages: string[][] = []
+  let cur: string[] = []
+  for (const w of words) {
+    if (OPERATORS.has(w)) { if (cur.length) stages.push(cur); cur = [] }
+    else cur.push(w)
+  }
+  if (cur.length) stages.push(cur)
+  for (const stage of stages) {
+    const parsed = parseTokens(stage)
+    if (!parsed) continue
+    if (runnableName(parsed.head)) return true
+    if (/[$`]/.test(parsed.head)) {
+      if (variableDataConsumer(parsed.args)) continue
+      return true
+    }
+    if (WRAPPERS.test(parsed.head.replace(/^['"]|['"]$/g, "").split("/").pop() ?? "") && parsed.args.some((a) => runnableName(a))) return true
+  }
+  return false
+}
+const t376SplitSegments = (text: string): string[] => {
+  const out: string[] = []
+  let start = 0
+  let quote: string | undefined
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!
+    if (quote) {
+      if (c === "\\" && quote === '"') i++
+      else if (c === quote) quote = undefined
+      continue
+    }
+    if (c === "\\") { i++; continue }
+    if (c === "'" || c === '"') { quote = c; continue }
+    const next = text[i + 1]
+    const cut = (n: number) => { out.push(text.slice(start, i)); i += n - 1; start = i + 1 }
+    if (c === "\n" || c === ";") {
+      if (c === "\n" && /[|&]$/.test(text.slice(start, i).trimEnd())) continue
+      cut(1)
+      continue
+    }
+    if (c === "&") {
+      if (next === "&") { cut(2); continue }
+      const prev = text[i - 1]
+      if (prev !== ">" && prev !== "<") cut(1)
+      continue
+    }
+    if (c === "|" && next === "|") cut(2)
+  }
+  out.push(text.slice(start))
+  return out.map((s) => s.trim()).filter(Boolean)
+}
+const t376SplitPipe = (segment: string): string[] => {
+  const out: string[] = []
+  let start = 0
+  let quote: string | undefined
+  for (let i = 0; i < segment.length; i++) {
+    const c = segment[i]!
+    if (quote) {
+      if (c === "\\" && quote === '"') i++
+      else if (c === quote) quote = undefined
+      continue
+    }
+    if (c === "\\") { i++; continue }
+    if (c === "'" || c === '"') { quote = c; continue }
+    if (c === "|") {
+      out.push(segment.slice(start, i))
+      if (segment[i + 1] === "&") i++
+      start = i + 1
+    }
+  }
+  out.push(segment.slice(start))
+  return out.map((s) => s.trim()).filter(Boolean)
+}
+const t376RunsLater = (line: string, rest: string) => {
+  const m = /(?:>>?|\btee(?:\s+-a)?)\s*['"]?([^\s;&|<>()'"]+)/.exec(line)
+  const base = m?.[1]?.split("/").pop()
+  if (!base) return false
+  const names = new Set([base])
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const baseWord = (w: string) => w.replace(/^['"]|['"]$/g, "").replace(/\/+$/, "").split("/").pop() ?? ""
+  const mentions = (text: string, name: string) => {
+    if (new RegExp(String.raw`(?:^|[\s'"/<=])${esc(name)}(?![\w.-])`).test(text)) return true
+    if (name.endsWith(".py")) {
+      const stem = esc(name.slice(0, -3))
+      if (new RegExp(String.raw`(?:^|[\s;&|(])-m\s*["']?(?:[A-Za-z0-9_]+\.)*${stem}(?![\w.-])`).test(text)) return true
+    }
+    return false
+  }
+  const mentionsAny = (text: string) => [...names].some((name) => mentions(text, name))
+  const isNameWord = (w: string) => names.has(baseWord(w)) || mentionsAny(w)
+  const moduleMatches = (args: string[]) => {
+    for (const name of names) {
+      if (!name.endsWith(".py")) continue
+      const stem = name.slice(0, -3)
+      const ok = (mod: string) => mod.replace(/^['"]|['"]$/g, "").split(".").pop() === stem
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i]!
+        if (a === "-m" && args[i + 1] !== undefined) { if (ok(args[i + 1]!)) return true }
+        else if (a.startsWith("-m") && a.length > 2 && ok(a.slice(2))) return true
+      }
+    }
+    return false
+  }
+  const addAlias = (args: string[]) => {
+    const operands = args.filter((a) => !a.startsWith("-"))
+    if (operands.length < 2) return
+    const dest = operands[operands.length - 1]!
+    const src = operands[operands.length - 2]!
+    if (!(dest.endsWith("/") || baseWord(dest) === "." || baseWord(dest) === "..") && (isNameWord(src) || operands.slice(0, -1).some(isNameWord))) {
+      const d = baseWord(dest)
+      if (d) names.add(d)
+    }
+  }
+  const addOutputs = (outputs: string[]) => {
+    for (const dest of outputs) {
+      if (dest.endsWith("/") || baseWord(dest) === "." || baseWord(dest) === "..") continue
+      const d = baseWord(dest)
+      if (d) names.add(d)
+    }
+  }
+  const optionExecutes = (args: string[]): boolean => {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!
+      if (/^(?:-c|-e|-p|-r|--eval|--print|--require|--import|--loader|-f|--file)$/.test(a)) {
+        const value = args[i + 1]
+        if (value !== undefined && mentionsAny(value)) return true
+      }
+      if (/^(?:--import|--require|--loader|-r|-f|--file)=/.test(a) && mentionsAny(a.slice(a.indexOf("=") + 1))) return true
+    }
+    return false
+  }
+  const VALUE_OPTIONS = new Set(["-c", "-e", "-p", "-r", "--eval", "--print", "--require", "--import", "--loader", "-W", "-X", "--env-file", "--conditions", "-o", "-O", "-m", "-f", "--file", "--config", "--input-type"])
+  const shellRunner = (runner: string) => /^(?:sh|bash|zsh|dash|ksh|fish)$/.test(runner)
+  const positional = (args: string[], runner: string) => {
+    let stdinForced = false
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!
+      if (a === "-") return { stdin: true, script: undefined as string | undefined }
+      if (a.startsWith("-") && a.length > 1) {
+        if (shellRunner(runner) && /^-[A-Za-z]*s[A-Za-z]*$/.test(a)) stdinForced = true
+        if (VALUE_OPTIONS.has(a)) i++
+        else if (/^--(?:env-file|conditions|import|loader|require)=/.test(a)) { /* value included */ }
+        continue
+      }
+      if (stdinForced) return { stdin: true, script: undefined as string | undefined }
+      return { stdin: false, script: a as string | undefined }
+    }
+    return { stdin: true, script: undefined as string | undefined }
+  }
+  for (const segment of t376SplitSegments(rest.replace(/\\\r?\n/g, " "))) {
+    if (!mentionsAny(segment)) continue
+    if (/<\(/.test(segment)) return true
+    let pipeHasName = false
+    for (const stage of t376SplitPipe(segment)) {
+      const parsed = parseStage(stage)
+      if (!parsed) return true
+      const rawHead = parsed.head
+      const head = baseWord(rawHead)
+      const args = parsed.args
+      const stageText = [rawHead, ...args, ...parsed.redirects, ...parsed.outputs].join(" ")
+      const mentionsHere = mentionsAny(stageText)
+      const inputFromName = parsed.redirects.some(mentionsAny) || pipeHasName
+      const dataCommand = T376_NOT_RUN.test(head) || /[$`]/.test(rawHead) && variableDataConsumer(args)
+      if (/^(?:cp|mv|install|ln)$/.test(head)) { addAlias(args); pipeHasName = false; continue }
+      if (dataCommand) { pipeHasName = false; continue }
+      if (head === "xargs") {
+        if (inputFromName) {
+          let k = 0
+          while (k < args.length && args[k]!.startsWith("-")) k += /^(?:-I|-n|-L|-P|-d|-E|-s|-a)$/.test(args[k]!) ? 2 : 1
+          const inner = baseWord(args[k] ?? "")
+          if (inner && !READERS.test(inner) && !T376_NOT_RUN.test(inner)) return true
+        }
+        pipeHasName = false
+        continue
+      }
+      if (CONTENT_READERS.test(head)) {
+        if (mentionsHere && parsed.outputs.length) addOutputs(parsed.outputs)
+        pipeHasName = mentionsHere || pipeHasName
+        continue
+      }
+      if (READERS.test(head)) {
+        if (mentionsHere && parsed.outputs.length) addOutputs(parsed.outputs)
+        pipeHasName = mentionsHere || pipeHasName
+        continue
+      }
+      if (isNameWord(rawHead)) return true
+      let runner = head
+      let scriptArgs = args
+      if (WRAPPERS.test(head) && args.length) {
+        let k = 0
+        while (k < args.length) {
+          const a = args[k]!
+          if ((a === "-p" || a === "--package") && k + 1 < args.length) { k += 2; continue }
+          if (a.startsWith("-")) { k++; continue }
+          break
+        }
+        if (k < args.length) {
+          runner = baseWord(args[k]!)
+          scriptArgs = args.slice(k + 1)
+        }
+      } else if ((head === "bun" || head === "npm" || head === "pnpm" || head === "yarn") && args.length) {
+        const k = args.findIndex((t) => !t.startsWith("-"))
+        if (k >= 0 && (args[k] === "run" || args[k] === "run-script" || args[k] === "test")) scriptArgs = args.slice(k + 1)
+        else if (k >= 0 && (args[k] === "x" || args[k] === "exec")) {
+          const restArgs = args.slice(k + 1)
+          const p = restArgs.findIndex((t) => !t.startsWith("-"))
+          if (p >= 0) { runner = baseWord(restArgs[p]!); scriptArgs = restArgs.slice(p + 1) }
+        }
+      } else if (head === "deno" && (args[0] === "run" || args[0] === "test")) {
+        scriptArgs = args.slice(1)
+      } else if ((head === "tsx" || head === "ts-node" || head === "ts-node-esm") && args[0] === "watch") {
+        scriptArgs = args.slice(1)
+      }
+      const variable = /[$`]/.test(rawHead) || /[$`]/.test(runner)
+      if (variable && variableDataConsumer(scriptArgs)) { pipeHasName = false; continue }
+      if (!variable && !runnableName(runner) && runner !== ".") {
+        // Any other command in a segment naming the script stays conservative, as in main.
+        return true
+      }
+      if (optionExecutes(scriptArgs)) return true
+      if (moduleMatches(scriptArgs)) return true
+      if (scriptArgs.includes("-m") && scriptArgs.some(isNameWord)) return true
+      const pos = positional(scriptArgs, runner)
+      if (pos.script !== undefined && isNameWord(pos.script)) return true
+      if (pos.stdin && inputFromName) return true
+      pipeHasName = false
+    }
+  }
+  return false
+}
+
+// T376 round 4: main's decision is the floor and unchanged (`main || t376Extra`); the only allowance is a whole-command
+// match of an exact AC2 note-data shape (one command, no extra args, chains or globs). Anything else is main || T376.
+const runsBodyLine = (line: string): boolean => mainRunsBodyLine(line) || t376RunsBodyLine(line)
+const runsLater = (line: string, rest: string): boolean => mainRunsLater(line, rest) || t376RunsLater(line, rest)
+const ac2NoteShape = (command: string): boolean => {
+  const lines = command.replace(/\r\n/g, "\n").split("\n")
+  const endOf = (from: number, tag: string): number => {
+    for (let i = from; i < lines.length; i++) if (lines[i]!.replace(/^\t+/, "") === tag) return i
+    return -1
+  }
+  const first = lines[0] ?? ""
+  // T376 round 5: only quoted delimiters (an unquoted body would run $(...) and backticks), and only .md/.txt note names
+  // (a note named build.js would be the script run by the docs shape).
+  const quoted = "<<-?(?:'([A-Za-z_][A-Za-z0-9_]*)'|\"([A-Za-z_][A-Za-z0-9_]*)\")$"
+  // Direct gh stdin heredoc: exactly `"$GH" pr create --body-file - <<'EOF'`, body, `EOF`, and nothing after.
+  const gh = new RegExp(`^"\\$GH" pr create --body-file - ${quoted}`).exec(first)
+  if (gh) {
+    const tag = gh[1] ?? gh[2]!
+    const end = endOf(1, tag)
+    return end >= 1 && lines.slice(end + 1).every((line) => line === "")
+  }
+  // Note heredoc: exactly `cat > NAME.md <<'EOF'`, body, `EOF`, then exactly one exact AC2 data use of NAME.
+  const note = new RegExp(`^cat > ([A-Za-z0-9_][A-Za-z0-9_.-]*\\.(?:md|txt)) ${quoted}`).exec(first)
+  if (!note) return false
+  const name = note[1]!
+  const tag = note[2] ?? note[3]!
+  const end = endOf(1, tag)
+  if (end < 1) return false
+  const tail = lines.slice(end + 1)
+  const later = tail.length === 1 ? tail[0]! : tail.length === 2 && tail[1] === "" ? tail[0]! : ""
+  if (!later) return false
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  return [
+    new RegExp(`^cp ${esc} docs && node build\\.js docs$`),
+    new RegExp(`^cp ${esc} \\.$`),
+    new RegExp(`^mv ${esc} src/$`),
+    new RegExp(`^\\(cat ${esc}\\)$`),
+    new RegExp(`^cat ${esc} \\| pbcopy$`),
+    new RegExp(`^"\\$GH" pr create --body-file - < ${esc}$`),
+    new RegExp(`^cat ${esc} \\| "\\$GH" pr create --body-file -$`),
+  ].some((re) => re.test(later))
+}
+function withoutText(command: string, keepRun = false, mainOnly = false): string {
   let out = ""
   const heredocs: string[] = []
   for (let i = 0; i < command.length; i++) {
@@ -217,7 +576,9 @@ function withoutText(command: string, keepRun = false): string {
       while (from > 1 && command[from - 2] === "\\") from = command.lastIndexOf("\n", from - 2) + 1
       const to = command.indexOf("\n", i)
       const line = command.slice(from, to < 0 ? command.length : to)
-      if (keepRun && (runsBodyLine(line) || runsLater(line, command.slice(to < 0 ? command.length : to)))) { out += command.slice(i, k); i = k - 1; continue }
+      const rest = command.slice(to < 0 ? command.length : to)
+      const bodyRuns = mainOnly ? mainRunsBodyLine(line) || mainRunsLater(line, rest) : runsBodyLine(line) || runsLater(line, rest)
+      if (keepRun && bodyRuns) { out += command.slice(i, k); i = k - 1; continue }
       heredocs.push(delimiter)
       out += `<< ${delimiter} `
       i = k - 1

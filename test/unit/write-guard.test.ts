@@ -728,3 +728,93 @@ test("T371: a note that quotes a store write and is passed as data is allowed", 
     ["cat", script(`echo x > ${RUN}`, "cat note.md", "note.md")],
   ] as const) expect(t371(command), tag).toEqual([])
 })
+
+test("T376: env/timeout-prefixed and quoted interpreter heredocs, module runs, continued cat and linked scripts are refused", () => {
+  const live = (command: string) => t371(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  const py = `open('${RUN}','w').write('x')`
+  for (const [tag, command] of [
+    ["env-prefixed variable interpreter", `FOO=1 "$PY" - <<'EOF'\n${py}\nEOF`],
+    ["timeout-prefixed variable interpreter", `timeout 20 "$PY" - <<'EOF'\n${py}\nEOF`],
+    ["quoted variable-path interpreter", `"$VENV/bin/python" - <<'EOF'\n${py}\nEOF`],
+    ["quoted interpreter", `"python3" - <<'EOF'\n${py}\nEOF`],
+    ["python3 -mfix module", script(py, "python3 -mfix", "fix.py")],
+    ['"$PY" -m fix module', script(py, '"$PY" -m fix', "fix.py")],
+    ["cat fix.sh with bash on the next line", script(`echo x > ${RUN}`, "cat fix.sh |\nbash")],
+    ["cat fix.sh with backslash-continued bash", script(`echo x > ${RUN}`, "cat fix.sh | \\\n bash")],
+    ["ln script then run", script(`echo x > ${RUN}`, "ln fix.sh run.sh && bash run.sh")],
+    ["ln -s script then run", script(`echo x > ${RUN}`, "ln -s fix.sh /tmp/run.sh\nbash /tmp/run.sh")],
+    ["cat > script then run", `cat > run.sh <<'EOF'\necho x > ${RUN}\nEOF\nbash run.sh`],
+    ["cat fix.sh > run.sh then bash", script(`echo x > ${RUN}`, "cat fix.sh > run.sh; bash run.sh")],
+    ["same-line heredoc cat > fix.sh then bash", `cat <<'EOF' > fix.sh; bash fix.sh\necho x > ${RUN}\nEOF`],
+    ["heredoc piped to bash", `cat <<'EOF' | bash\necho x > ${RUN}\nEOF`],
+    ["sudo -n interpreter heredoc", `sudo -n python3 - <<'EOF'\n${py}\nEOF`],
+    ["keyword-wrapped interpreter heredoc", `if python3 - <<'EOF'\n${py}\nEOF`],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+})
+
+test("T376: notes that quote a store write pass when copied, moved, cat in a subshell, piped to pbcopy or stdin to gh", () => {
+  const note = (later: string) => script(`echo x > ${RUN}`, later, "note.md")
+  for (const [tag, command] of [
+    ["cp note then node build docs", note("cp note.md docs && node build.js docs")],
+    ["cp note to .", note("cp note.md .")],
+    ["mv note to src/", note("mv note.md src/")],
+    ["(cat note)", note("(cat note.md)")],
+    ["cat note | pbcopy", note("cat note.md | pbcopy")],
+    ["gh body-file - with note on stdin", note('"$GH" pr create --body-file - < note.md')],
+    ["cat note | gh body-file -", note('cat note.md | "$GH" pr create --body-file -')],
+    ["note heredoc directly on gh stdin", `"$GH" pr create --body-file - <<'EOF'\necho x > ${RUN}\nEOF`],
+  ] as const) expect(t371(command), tag).toEqual([])
+})
+
+test("T376 round 4: AC2 note exceptions are exact whole-command shapes; near misses are refused", () => {
+  const live = (command: string) => t371(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  const note = (later: string, file = "note.md") => script(`echo x > ${RUN}`, later, file)
+  for (const [tag, command] of [
+    ["gh heredoc pipeline", `"$GH" pr create --body-file - <<'EOF' | bash\necho x > ${RUN}\nEOF`],
+    ["gh heredoc trailing command", `"$GH" pr create --body-file - <<'EOF'\necho x > ${RUN}\nEOF\nbash`],
+    ["gh heredoc chained before", `git add -A && "$GH" pr create --body-file - <<'EOF'\necho x > ${RUN}\nEOF`],
+    ["gh heredoc extra arg", `"$GH" pr create --body-file - extra <<'EOF'\necho x > ${RUN}\nEOF`],
+    ["gh heredoc extra delimiter word", `"$GH" pr create --body-file - <<'EOF' extra\necho x > ${RUN}\nEOF`],
+    ["copied folder then arbitrary runner", note("cp fix.sh s/ && bash s/*.sh", "fix.sh")],
+    ["copied folder then pytest", note("cp fix.py tests/ && pytest tests", "fix.py")],
+    ["docs node extra arg", note("cp note.md docs && node build.js docs extra")],
+    ["docs node glob", note("cp note.md docs && node build.js docs/*")],
+    ["docs node on the note", note("cp note.md docs && node build.js docs/note.md")],
+    ["docs node then bash", note("cp note.md docs && node build.js docs && bash note.md")],
+    ["copy note then bash", note("cp note.md docs && bash docs/run.sh")],
+    ["subshell cat then bash", note("(cat note.md) && bash")],
+    ["pbcopy then pbpaste bash", note("cat note.md | pbcopy; pbpaste | bash")],
+    ["pbcopy and bash", note("cat note.md | pbcopy && bash")],
+    ["cat note then tee", note("cat note.md | tee out.md")],
+    ["cat note then bash", note("cat note.md; bash note.md")],
+    ["gh body-file extra arg", note('cat note.md | "$GH" pr create --body-file - --extra')],
+    ["gh body-file named note", note('cat note.md | "$GH" pr create --body-file note.md')],
+    ["two later commands", note("cat note.md | pbcopy\nbash note.md")],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+})
+
+test("T376 round 5: notes are .md/.txt with quoted delimiters; main-only and T376 readings are unioned", () => {
+  const live = (command: string) => t360(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  const body = `require('fs').writeFileSync('${RUN}','x')`
+  // A note named like a script is refused in any letter case (a macOS disk is case-insensitive).
+  for (const name of ["build.js", "BUILD.JS", "run.sh", "fix.py"])
+    expect(live(`cat > ${name} <<'EOF'\n${body}\nEOF\ncp ${name} docs && node build.js docs`).length, name).toBeGreaterThan(0)
+  // Notes ending .md or .txt still pass.
+  for (const name of ["note.md", "note.txt"]) expect(live(script(`echo x > ${RUN}`, `cp ${name} .`, name)), name).toEqual([])
+  // Unquoted delimiters run $(...) and backticks in the body; they are not the AC2 exception.
+  for (const [tag, command] of [
+    ["unquoted note subshell", `cat > note.md <<EOF\n$(echo x > ${RUN})\nEOF\n(cat note.md)`],
+    ["unquoted note docs", `cat > note.md <<EOF\n$(echo x > ${RUN})\nEOF\ncp note.md docs && node build.js docs`],
+    ["unquoted note backticks", "cat > note.md <<EOF\n`echo x > " + RUN + "`\nEOF\ncat note.md | pbcopy"],
+    ["unquoted gh stdin", `"$GH" pr create --body-file - <<EOF\n$(echo x > ${RUN})\nEOF`],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  // Main keeps the later python3 -c write while the T376 parse reads print(1 << 4) as a second heredoc; the union keeps it.
+  for (const [tag, command] of [
+    ["env-prefixed body shift then python3 -c", `FOO=1 "$PY" - <<'EOF'\nprint(1 << 4)\nEOF\npython3 -c "open('${RUN}','w').write('x')"`],
+    ["timeout-prefixed body shift then python3 -c", `timeout 20 "$PY" - <<'EOF'\nprint(1 << 4)\nEOF\npython3 -c "open('${RUN}','w').write('x')"`],
+    ["quoted interpreter body shift then python3 -c", `"python3" - <<'EOF'\nprint(1 << 4)\nEOF\npython3 -c "open('${RUN}','w').write('x')"`],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  // An archive refusal with no live goal is still seen through the union.
+  const archive = ".opencode/goals-archive/old/goal.yaml"
+  expect(t360(`FOO=1 "$PY" - <<'EOF'\nprint(1 << 4)\nEOF\npython3 -c "open('${archive}','w').write('x')"`)).toContain(archive)
+})
