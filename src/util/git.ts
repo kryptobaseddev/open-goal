@@ -598,10 +598,11 @@ async function worktreeDetail(cwd: string, concurrency: number, top: string | Pr
   const listing =
     keptList !== undefined
       ? Promise.resolve({ ok: true, out: keptList, code: 0 })
-      : gitAsync(cwd, ["worktree", "list", "--porcelain"], env).then((r) => {
-          if (r.ok) keepOutput(listId, listingInputs(cwd, env, pass), r.out, pass)
-          return r
-        })
+      : ((pre) =>
+          gitAsync(cwd, ["worktree", "list", "--porcelain"], env).then((r) => {
+            if (r.ok) keepOutput(listId, pre, r.out, pass)
+            return r
+          }))(listId === undefined ? undefined : before(listingInputs(cwd, env, pass), pass))
   // A listing that overflows while `top` is awaited is still raised below, by the await of `listing`, never as an unhandled rejection.
   listing.catch(() => {})
   const known = await top
@@ -971,16 +972,30 @@ function keptOutput(id: string | undefined, pass: Pass): string | undefined {
 }
 /** Keeps a git output that succeeded when every path it rests on is settled; `started` precedes the git process, so a path git read
  *  while it changed is racy and keeps nothing. */
-function keepOutput(id: string | undefined, inputs: Inputs | undefined, out: string, pass: Pass): void {
+function keepOutput(id: string | undefined, inputs: Taken | undefined, out: string, pass: Pass): void {
   if (id === undefined || !inputs) return
-  const { paths, reals } = inputs
+  const { paths, lines, reals, resolved } = inputs
+  // What was read before git ran is the baseline; it is kept only when it still reads the same after git ran (a change while git read
+  // it might be in the output or not). Stat lines are also settled (older than the racy window, as everywhere in the probe).
+  for (let i = 0; i < paths.length; i++) {
+    const s = cachedStat(paths[i]!, pass.cache)
+    if (!s || s.line !== lines[i] || !settled(s, pass) || statOf(paths[i]!, lines[i])?.line !== lines[i]) return
+  }
+  for (let i = 0; i < reals.length; i++) if (realOrMissing(reals[i]!) !== resolved[i]) return
+  outputMemo.set(id, { paths, lines, reals, resolved, out, at: Date.now(), hits: 0 }, paths.length + reals.length + 1)
+}
+
+/** Inputs read before git runs: each path's stat line and each real path as they were then. */
+type Taken = Inputs & { lines: string[]; resolved: string[] }
+function before(inputs: Inputs | undefined, pass: Pass): Taken | undefined {
+  if (!inputs) return undefined
   const lines: string[] = []
-  for (const path of paths) {
+  for (const path of inputs.paths) {
     const s = cachedStat(path, pass.cache)
-    if (!s || !settled(s, pass)) return
+    if (!s) return undefined
     lines.push(s.line)
   }
-  outputMemo.set(id, { paths, lines, reals, resolved: reals.map(realOrMissing), out, at: Date.now(), hits: 0 }, paths.length + reals.length + 1)
+  return { ...inputs, lines, resolved: inputs.reals.map(realOrMissing) }
 }
 
 /** What a kept output rests on: paths whose stat lines must read the same, and paths whose real path must resolve the same. */
@@ -998,7 +1013,8 @@ const realOrMissing = (path: string) => {
 const systemConfigs = new Map<string, string | undefined>()
 function systemConfig(env: GitEnv | undefined): string | undefined {
   const vars = env ?? process.env
-  const at = vars.PATH ?? ""
+  // Keyed by everything that chooses the file: the git on PATH and the variables that name or disable it.
+  const at = JSON.stringify([vars.PATH ?? "", vars.GIT_CONFIG_SYSTEM ?? null, vars.GIT_CONFIG_NOSYSTEM ?? null])
   if (systemConfigs.has(at)) return systemConfigs.get(at)
   let found: string | undefined
   try {
@@ -1448,6 +1464,9 @@ async function conversionAnswers(top: string, self: TreeDetail, trees: { path: s
     const kept = keptOutput(id, pass)
     if (kept !== undefined) return [{ files: JSON.parse(kept) as string[] }]
   }
+  // The real git and common directories as they were before git ran (see `before`).
+  const preDirs = id === undefined ? undefined : gitDirsOf(top, pass)
+  const preReals = preDirs && [preDirs.gitDir, preDirs.commonDir].map(realOrMissing)
   const root = await configFacts(top, env)
   if (isUnsupported(root)) return root
   const perTreeAttrs = Boolean(root.relativeAttrs || root.attrTree) || treeAttrs
@@ -1463,7 +1482,9 @@ async function conversionAnswers(top: string, self: TreeDetail, trees: { path: s
     const xdg = vars.XDG_CONFIG_HOME || (vars.HOME ? join(vars.HOME, ".config") : undefined)
     const system = systemConfig(env)
     const paths = dirs && system && [...dirs.paths, ...root.files, ...userConfigs(env), ...(xdg ? [join(xdg, "git", "attributes")] : []), join(dirs.commonDir, "info", "attributes"), join(dirs.commonDir, "config"), join(dirs.gitDir, "config.worktree"), system, join(dirname(system), "gitattributes")]
-    const inputs = paths && !includesConfig([join(dirs.commonDir, "config"), join(dirs.gitDir, "config.worktree"), ...userConfigs(env), system], pass) ? { paths, reals: [dirs.gitDir, dirs.commonDir] } : undefined
+    // The config files git named are known only after it ran; they are stat'd now and kept only when settled and unchanged after.
+    const taken = paths && preReals && !includesConfig([join(dirs.commonDir, "config"), join(dirs.gitDir, "config.worktree"), ...userConfigs(env), system], pass) ? before({ paths, reals: [dirs.gitDir, dirs.commonDir] }, pass) : undefined
+    const inputs = taken && preReals ? { ...taken, resolved: preReals } : undefined
     keepOutput(id, inputs, JSON.stringify(root.files), pass)
     return [{ files: root.files }]
   }
@@ -1716,8 +1737,9 @@ export async function measuredFingerprint(cwd: string, env?: GitEnv, options: { 
     const revId = memoId("rev-parse", cwd, env)
     const kept = keptOutput(revId, pass)
     if (kept !== undefined) return Promise.resolve({ ok: true, out: kept, code: 0 })
+    const pre = revId === undefined ? undefined : before(headInputs(cwd, env, pass), pass)
     return gitAsync(cwd, ["rev-parse", "--is-inside-work-tree", "--show-toplevel", "HEAD"], env).then((r) => {
-      if (r.ok) keepOutput(revId, headInputs(cwd, env, pass), r.out, pass)
+      if (r.ok) keepOutput(revId, pre, r.out, pass)
       return r
     })
   }

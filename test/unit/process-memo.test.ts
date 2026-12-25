@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test"
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { measuredFingerprint, type ProbeSlot } from "../../src/util/git"
@@ -35,17 +35,17 @@ chmodSync(join(bin, "git"), 0o755)
 const warmEnv = { ...env, PATH: `${bin}:${env.PATH}` }
 
 /** A probe-miss measurement in this process (a fresh slot each time, as a tick whose probe missed), with the git commands it ran. */
-async function warm(root: string): Promise<{ fp: string | undefined; ran: string[] }> {
+async function warm(root: string, e: Record<string, string | undefined> = warmEnv): Promise<{ fp: string | undefined; ran: string[] }> {
   writeFileSync(log, "")
-  const fp = await measuredFingerprint(root, warmEnv, { probe: {} as ProbeSlot })
+  const fp = await measuredFingerprint(root, e, { probe: {} as ProbeSlot })
   const ran = readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => line.replace(/^--no-replace-objects -c core.quotePath=false /, ""))
   return { fp, ran }
 }
 /** The same measurement in a fresh process: nothing kept. */
-function cold(root: string): string {
+function cold(root: string, e: Record<string, string | undefined> = env): string {
   const src = join(import.meta.dir, "..", "..", "src", "util", "git.ts")
   const code = `const { measuredFingerprint } = await import(${JSON.stringify(src)}); process.stdout.write(String(await measuredFingerprint(${JSON.stringify(root)}, process.env, { probe: {} })))`
-  const r = Bun.spawnSync([process.execPath, "-e", code], { cwd: root, env, stdout: "pipe", stderr: "pipe" })
+  const r = Bun.spawnSync([process.execPath, "-e", code], { cwd: root, env: e, stdout: "pipe", stderr: "pipe" })
   if (r.exitCode) throw new Error(r.stderr.toString())
   return r.stdout.toString()
 }
@@ -234,4 +234,63 @@ test("T381: from a linked worktree, moving main's parent behind a compat symlink
   const edited = await warm(wt)
   expect(edited.fp).toBe(cold(wt))
   expect(edited.fp).not.toBe(after.fp)
+})
+
+/** A git wrapper first on PATH that logs like the default one, may give git a compiled-in system config of its own (`system`, used
+ *  when GIT_CONFIG_SYSTEM is unset), and may run `after` once git printed for a command matching `match`, before it exits. */
+function wrapped(name: string, opts: { system?: string; match?: string; after?: string }): Record<string, string | undefined> {
+  const dir = join(scratch, `bin-${name}`)
+  mkdirSync(dir)
+  const system = opts.system ? `if [ -z "\${GIT_CONFIG_SYSTEM+x}" ]; then GIT_CONFIG_SYSTEM='${opts.system}'; export GIT_CONFIG_SYSTEM; fi\n` : ""
+  const after = opts.after ? `case "$*" in *'${opts.match}'*) out=$('${realGit}' "$@"); rc=$?; ${opts.after}; printf '%s\\n' "$out"; exit $rc;; esac\n` : ""
+  writeFileSync(join(dir, "git"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\n${system}${after}exec '${realGit}' "$@"\n`)
+  chmodSync(join(dir, "git"), 0o755)
+  return { ...env, PATH: `${dir}:${env.PATH}` }
+}
+
+test("T381: main's parent moved behind a compat symlink while git lists the worktrees keeps nothing: the real paths are taken before git runs", async () => {
+  const d = join(scratch, `race-${++n}`)
+  mkdirSync(join(d, "par"), { recursive: true })
+  const root = join(d, "par", "main")
+  git(d, "init", "-q", "-b", "main", root)
+  writeFileSync(join(root, "a.txt"), "a\n")
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "init")
+  const wt = join(d, "wt")
+  git(root, "worktree", "add", "-q", "-b", `r-${n}`, wt)
+  const trigger = join(d, "trigger")
+  const par = join(d, "par")
+  const e = wrapped(`race-${n}`, { match: "worktree list", after: `if [ -f '${trigger}' ]; then rm -f '${trigger}'; mv '${par}' '${join(d, "par2")}'; ln -s par2 '${par}'; fi` })
+  await settle()
+  writeFileSync(trigger, "")
+  await warm(wt, e)
+  expect(existsSync(trigger)).toBe(false)
+  await settle()
+  expect((await warm(wt, e)).fp).toBe(cold(wt, e))
+  writeFileSync(join(d, "par2", "main", "a.txt"), "EDITED\n")
+  await settle()
+  expect((await warm(wt, e)).fp).toBe(cold(wt, e))
+})
+
+test("T381: the system config git reads is told per GIT_CONFIG_SYSTEM: a Stop that named another one leaves later Stops on git's own", async () => {
+  const root = join(scratch, `repo-${++n}`)
+  git(scratch, "init", "-q", "-b", "main", root)
+  writeFileSync(join(root, "a.txt"), "a\r\nb\r\n")
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "init")
+  writeFileSync(join(root, "a.txt"), "a\nb\n")
+  const other = join(scratch, `sys-other-${n}`)
+  const own = join(scratch, `sys-own-${n}`)
+  writeFileSync(other, "[user]\n\tname = a\n")
+  writeFileSync(own, "[user]\n\tname = b\n")
+  const e = wrapped(`sys-${n}`, { system: own })
+  await settle()
+  await warm(root, { ...e, GIT_CONFIG_SYSTEM: other })
+  await warm(root, e)
+  const clean = (await warm(root, e)).fp
+  expect(clean).toBe(cold(root, e))
+  appendFileSync(own, "[core]\n\tautocrlf = true\n")
+  await settle()
+  const now = (await warm(root, e)).fp
+  expect(now).toBe(cold(root, e))
 })
