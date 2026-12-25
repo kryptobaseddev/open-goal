@@ -1,8 +1,8 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
-import { OPENCODE_ADAPTER } from "../../src/engine/harness"
+import { join, relative } from "node:path"
+import { OPENCODE_ADAPTER, adapterFor } from "../../src/engine/harness"
 import { recoverRuns } from "../../src/engine/run-recovery"
 import { initialRun, setStatus } from "../../src/engine/state"
 import { DEFAULTS, GoalApp, reviewGraceDelay } from "../../src/server/app"
@@ -13,7 +13,7 @@ import { fakeHost } from "./fake-host"
 // in-memory holds; run.json, the ledger and the decision sidecar stay the record. Fake clock only (setSystemTime); the
 // grace callback is called directly, never waited for.
 
-const GOAL = `schema: goal/v1\nid: demo\ntitle: demo goal\nintent:\n  verbatim: "x"\noutcome: y\nnon_goals: [z]\ncriteria:\n  - id: C1\n    statement: s\n    check: {kind: human, ask: "ok?"}\n`
+const GOAL = `schema: goal/v1\nid: demo\ntitle: demo goal\nintent:\n  verbatim: "x"\noutcome: y\nnon_goals: [z]\nprotect: [oracle.txt]\ncriteria:\n  - id: C1\n    statement: s\n    check: {kind: human, ask: "ok?"}\n`
 const GRACE = 60_000
 const T0 = Date.UTC(2026, 11, 20, 12)
 const KEY = "review-grace:run_a"
@@ -24,9 +24,51 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 
+/** An engine on a fake host that keeps the hooks and tools it registers, so a test calls the real write guard and goal tools. */
 function engine(root: string) {
-  const host = fakeHost({ location: { directory: root }, options: { reviewGraceMs: GRACE } })
-  return { app: new GoalApp(OPENCODE_ADAPTER, host) as any, prompts: (host.prompts as any).prompt.calls as any[][] }
+  const hooks: Record<string, (event: any) => Promise<void>> = {}
+  const tools: Record<string, any> = {}
+  const disposable = { dispose() {} }
+  const host = fakeHost({
+    location: { directory: root },
+    options: { reviewGraceMs: GRACE },
+    hooks: {
+      session: { hook: async () => disposable },
+      tool: { hook: async (name: string, fn: any) => { hooks[name] = fn; return disposable } },
+    } as any,
+    tools: { tool: { transform: async (fn: any) => { fn({ add: (t: any) => { tools[t.name] = t } }); return disposable } }, agent: { transform: async () => disposable } } as any,
+  })
+  return { app: new GoalApp(OPENCODE_ADAPTER, host) as any, prompts: (host.prompts as any).prompt.calls as any[][], hooks, tools }
+}
+
+/** The same startup recovery start() runs (recoverRuns, then the deferred owner-review recovery and the grace re-arm), un-stubbed. */
+async function restart(root: string) {
+  const next = engine(root)
+  const b = next.app
+  recoverRuns({ store: b.store, runs: b.runs, amendmentReviews: b.amendmentReviews, recoveredAmendmentRuns: b.recoveredAmendmentRuns, pendingResumes: b.pendingResumes, notice: () => {} })
+  await b.deferredRecovery()
+  return next
+}
+
+const release = async (app: any) => {
+  setSystemTime(new Date(T0 + GRACE + 1))
+  await app.reviewGraceDue("demo", "run_a")
+  expect(app.runs.has("ses_a")).toBe(false)
+}
+
+/** Runs `act` on a fresh waiting goal, once held and once released, and returns both outcomes. */
+async function beforeAndAfter(act: (app: any, setup: Awaited<ReturnType<typeof reviewWaiting>>) => Promise<unknown>) {
+  const outcomes: unknown[] = []
+  for (const released of [false, true]) {
+    const setup = await reviewWaiting()
+    setup.app.verify = async () => {}
+    setup.app.admit = async () => {}
+    if (released) await release(setup.app)
+    else setSystemTime(new Date(T0 + GRACE + 1))
+    outcomes.push(await act(setup.app, setup))
+    await setup.app.stop()
+  }
+  return outcomes
 }
 
 /** A project with one OpenCode-driven run stopped at needs_review and its sign-off decision raised. */
@@ -34,7 +76,8 @@ async function reviewWaiting() {
   setSystemTime(new Date(T0))
   const root = mkdtempSync(join(tmpdir(), "ocg-review-grace-"))
   roots.push(root)
-  const { app, prompts } = engine(root)
+  const e = engine(root)
+  const { app, prompts } = e
   mkdirSync(app.store.locate("demo"), { recursive: true })
   writeFileSync(join(app.store.locate("demo"), "goal.yaml"), GOAL)
   const read = app.store.readContract("demo")
@@ -43,7 +86,7 @@ async function reviewWaiting() {
   app.runs.set("ses_a", state)
   app.persist(state)
   await app.decide("ses_a", "demo", "needs_review", M.needsSignOff(["C1"]), { criteria: ["C1"] }, undefined, state)
-  return { root, app, prompts, decision: app.decisions.all("ses_a")[0] }
+  return { root, app, prompts, hooks: e.hooks, tools: e.tools, decision: app.decisions.all("ses_a")[0] }
 }
 
 const graceLines = (app: any) => app.store.all("demo").filter((e: any) => e.type === "review-grace")
@@ -88,22 +131,15 @@ test("past the grace the same pending decision is re-presented once, never a new
   await app.stop()
 })
 
-test("a restart recovers the released run from disk and never re-presents it a second time", async () => {
+test("a restart after the release shows the decision once (startup's own ask) and the grace adds none", async () => {
   const { root, app, decision } = await reviewWaiting()
-  setSystemTime(new Date(T0 + GRACE + 1))
-  await app.reviewGraceDue("demo", "run_a")
+  await release(app)
   await app.stop()
 
   setSystemTime(new Date(T0 + 3 * GRACE))
-  const next = engine(root)
-  const b = next.app
-  recoverRuns({ store: b.store, runs: b.runs, amendmentReviews: b.amendmentReviews, recoveredAmendmentRuns: b.recoveredAmendmentRuns, pendingResumes: b.pendingResumes, notice: () => {} })
-  expect(b.runs.get("ses_a")).toMatchObject({ runId: "run_a", status: "needs_review" })
-  // The restart's own review recovery is covered by the decision tests; here only the grace is judged.
-  b.recoverOwnerReviews = async () => {}
-  await b.deferredRecovery()
+  const { app: b, prompts } = await restart(root)
   await b.reviewGraceDue("demo", "run_a")
-  expect(next.prompts.length).toBe(0)
+  expect(prompts.length).toBe(1)
   expect(graceLines(b).length).toBe(1)
   expect(b.runs.has("ses_a")).toBe(false)
   expect(b.timers.has(KEY)).toBe(false)
@@ -111,22 +147,121 @@ test("a restart recovers the released run from disk and never re-presents it a s
   await b.stop()
 })
 
-test("a restart before the grace ran out still re-presents it once when it falls due", async () => {
+test("a restart after the grace fell due counts its startup ask as the grace: shown once in that start", async () => {
   const { root, app, decision } = await reviewWaiting()
   await app.stop()
   setSystemTime(new Date(T0 + GRACE + 1))
-  const next = engine(root)
-  const b = next.app
-  recoverRuns({ store: b.store, runs: b.runs, amendmentReviews: b.amendmentReviews, recoveredAmendmentRuns: b.recoveredAmendmentRuns, pendingResumes: b.pendingResumes, notice: () => {} })
-  b.recoverOwnerReviews = async () => {}
-  await b.deferredRecovery()
-  expect(b.timers.has(KEY)).toBe(true)
+  const { app: b, prompts } = await restart(root)
   await b.reviewGraceDue("demo", "run_a")
   await b.reviewGraceDue("demo", "run_a")
-  expect(next.prompts.length).toBe(1)
+  expect(prompts.length).toBe(1)
   expect(graceLines(b)).toMatchObject([{ decision: decision.id }])
   expect(b.runs.has("ses_a")).toBe(false)
   await b.stop()
+})
+
+test("a restart before the grace ran out asks at startup, and the grace still shows it once when due", async () => {
+  const { root, app } = await reviewWaiting()
+  await app.stop()
+  setSystemTime(new Date(T0 + GRACE / 2))
+  const { app: b, prompts } = await restart(root)
+  expect(prompts.length).toBe(1)
+  expect(graceLines(b).length).toBe(0)
+  expect(b.timers.has(KEY)).toBe(true)
+  setSystemTime(new Date(T0 + GRACE + 1))
+  await b.reviewGraceDue("demo", "run_a")
+  await b.reviewGraceDue("demo", "run_a")
+  expect(prompts.length).toBe(2)
+  expect(graceLines(b).length).toBe(1)
+  await b.stop()
+})
+
+test("a run handed to a Stop-tick harness on disk while the timer is armed is neither shown nor released", async () => {
+  const { app, prompts } = await reviewWaiting()
+  const disk = app.store.readRun("demo")
+  disk.harness = adapterFor("claude").identity()
+  expect(app.store.writeRun(disk).written).toBe(true)
+  setSystemTime(new Date(T0 + GRACE + 1))
+  await app.reviewGraceDue("demo", "run_a")
+  expect(prompts.length).toBe(1)
+  expect(graceLines(app).length).toBe(0)
+  expect(app.store.all("demo").some((e: any) => e.type === "review-released")).toBe(false)
+  expect(app.runs.has("ses_a")).toBe(true)
+  await app.stop()
+})
+
+test("the write guard still refuses run state, goal.yaml and protected paths of a released goal, from any session", async () => {
+  const outcomes = await beforeAndAfter(async (app, { hooks }) => {
+    await app.registerHooks()
+    const dir = relative(app.root, app.store.locate("demo"))
+    const refusals: Array<[string, string, boolean]> = []
+    for (const sessionID of ["ses_a", "ses_b"])
+      for (const path of [`${dir}/run.json`, `${dir}/goal.yaml`, "oracle.txt"]) {
+        const refused = await hooks["execute.before"]!({ sessionID, tool: "write", input: { path } }).then(() => false, () => true)
+        refusals.push([sessionID, path, refused])
+      }
+    return refusals
+  })
+  expect((outcomes[0] as any[]).every(([, , refused]) => refused)).toBe(true)
+  expect(outcomes[1]).toEqual(outcomes[0])
+})
+
+test("owner acts from a session with no goal (approve, resume, abort) act as before the release", async () => {
+  for (const [action, arg] of [["approve", "C1"], ["resume", undefined], ["abort", undefined]] as const) {
+    const outcomes = await beforeAndAfter(async (app) => {
+      const result = await app.ownerAct("ses_x", action, arg)
+      return { result, status: app.store.readRun("demo").status }
+    })
+    expect(outcomes[1]).toEqual(outcomes[0])
+  }
+})
+
+test("attaching another goal into the released session is refused as before", async () => {
+  const outcomes = await beforeAndAfter(async (app, { decision }) => {
+    const other = { ...app.store.readContract("demo").contract, id: "other", title: "other goal" }
+    mkdirSync(app.store.locate("other"), { recursive: true })
+    writeFileSync(join(app.store.locate("other"), "goal.yaml"), GOAL.replace("id: demo", "id: other").replace("title: demo goal", "title: other goal"))
+    const read = app.store.readContract("other")
+    const run = initialRun({ ...other, ...read.contract }, { sessionID: "ses_c", runId: "run_o", lock: read.lock, harness: OPENCODE_ADAPTER.identity() })
+    setStatus(run, "paused", "paused by you")
+    app.store.writeRun(run)
+    const result = await app.ownerAct("ses_a", "attach", "other")
+    return { result, decision: app.decisions.get(decision.id).status, other: app.store.readRun("other").sessionID }
+  })
+  expect((outcomes[0] as any).result.ok).toBe(false)
+  expect(outcomes[1]).toEqual(outcomes[0])
+})
+
+test("goal_progress records on the released needs_review goal as before", async () => {
+  const outcomes = await beforeAndAfter(async (app, { tools }) => {
+    await app.registerTools()
+    app.ready = true
+    const out = await tools.progress.execute({ note: "still waiting", next: "owner review" }, { sessionID: "ses_a" })
+    const disk = app.store.readRun("demo")
+    return { out: out.metadata ?? out.content, status: disk.status, note: disk.progress?.note }
+  })
+  expect((outcomes[0] as any).note).toBe("still waiting")
+  expect(outcomes[1]).toEqual(outcomes[0])
+})
+
+test("session.deleted aborts the released run as before", async () => {
+  const outcomes = await beforeAndAfter(async (app) => {
+    await app.onEvent({ type: "session.deleted", data: { sessionID: "ses_a" } })
+    await app.queue
+    return app.store.readRun("demo").status
+  })
+  expect(outcomes).toEqual(["aborted", "aborted"])
+})
+
+test("owner chat while released is not charged to the run when it resumes", async () => {
+  const outcomes = await beforeAndAfter(async (app) => {
+    const usage = (input: number) => app.onEvent({ type: "session.usage.updated", data: { sessionID: "ses_a", tokens: { input }, cost: 0 } })
+    await usage(50_000)
+    await app.ownerAct("ses_a", "resume")
+    await usage(51_100)
+    return app.runs.get("ses_a").usage.tokens
+  })
+  expect(outcomes).toEqual([1_100, 1_100])
 })
 
 for (const action of ["approve", "reject"] as const) {

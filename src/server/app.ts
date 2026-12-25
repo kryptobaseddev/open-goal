@@ -166,6 +166,8 @@ export class GoalApp {
   private readonly amendmentReviews: AmendmentStore
   private readonly decisions: DecisionStore
   private runs = new Map<string, RunState>()
+  /** T195: needs_review runs whose in-memory copy the grace released, by session; run.json holds them (rehold, heldRuns). */
+  private released = new Map<string, { slug: string; runId: string }>()
   /** T214: the lineage this engine observed, kept outside the project (src/engine/lineage-store.ts). */
   private readonly lineage = new LineageStore()
   /** The project's key in the lineage store: its real path. */
@@ -542,12 +544,15 @@ export class GoalApp {
       if (this.disposed) return
       const state = runOf(this.reads, slug, runId)
       if (!state || state.status !== "needs_review") return
+      // A run handed to a Stop-tick harness meanwhile (on disk, by another writer) is not this engine's to show or release.
+      const disk = diskRun(this.store, slug)
+      if (!this.drivesRun(state) || (disk?.runId === runId && !this.drivesRun(disk))) return
       const request = this.reviewDecisionOf(state)
+      // Another live server issued the decision: it presents it, not this one.
+      if (request && request.issuerPID !== process.pid && processAlive(request.issuerPID)) return
       const anchor = this.reviewAnchor(state, request)
       if (reviewGraceDelay(anchor.at, this.options.reviewGraceMs, Date.now()) > 0) return this.armReviewGrace(state)
-      if (!this.store.recent(slug, 2000).some((e) => e.type === "review-grace" && e.runId === runId && e.anchor === anchor.id)) {
-        // Marked before it is shown, so a crash mid-presentation never shows it twice.
-        this.store.ledger(slug, { type: "review-grace", runId, anchor: anchor.id, graceMs: this.options.reviewGraceMs, ...(request ? { decision: request.id } : {}) })
+      if (this.markReviewGrace(state, request)) {
         if (!request) this.noticeM(state.sessionID, M.needsReview(state.reason ?? "owner review is waiting"))
         else {
           this.noticeM(state.sessionID, request.message)
@@ -563,6 +568,39 @@ export class GoalApp {
     })
   }
 
+  /** Write the run's `review-grace` line unless it has one for this anchor: true when this call wrote it (the caller shows the decision). Marked before it is shown, so a crash mid-presentation never shows it twice. */
+  private markReviewGrace(state: RunState, request = this.reviewDecisionOf(state)): boolean {
+    const anchor = this.reviewAnchor(state, request)
+    if (this.store.recent(state.slug, 2000).some((e) => e.type === "review-grace" && e.runId === state.runId && e.anchor === anchor.id)) return false
+    this.store.ledger(state.slug, { type: "review-grace", runId: state.runId, anchor: anchor.id, graceMs: this.options.reviewGraceMs, ...(request ? { decision: request.id } : {}) })
+    return true
+  }
+
+  /** A released run read back from disk while it is still that run in that session; the record is dropped once the generation moved on. */
+  private releasedRun(sessionID: string): RunState | undefined {
+    const released = this.released.get(sessionID)
+    if (!released) return undefined
+    const disk = currentRunOf(this.reads, released.slug)
+    if (disk?.runId === released.runId && disk.sessionID === sessionID) return disk
+    this.released.delete(sessionID)
+    return undefined
+  }
+
+  /** Hold released runs in memory again (one session's, or all): an owner act, a launch, a session event or a worker tool acts on the disk copy as it did on memory. */
+  private rehold(sessionID?: string) {
+    for (const sid of sessionID === undefined ? [...this.released.keys()] : [sessionID]) {
+      const disk = this.releasedRun(sid)
+      this.released.delete(sid)
+      if (disk && !this.runs.has(sid)) this.runs.set(sid, disk)
+    }
+  }
+
+  /** Every run memory holds plus the released ones read back from disk, for reads that must not change with a release (the write guard). */
+  private heldRuns(): RunState[] {
+    const released = [...this.released.keys()].filter((sid) => !this.runs.has(sid)).flatMap((sid) => this.releasedRun(sid) ?? [])
+    return [...this.runs.values(), ...released]
+  }
+
   /** Drop the run's timers and in-memory copies once disk holds it; an owner act or a restart reads it back from run.json and the ledger. */
   private releaseReviewHold(state: RunState) {
     const disk = diskRun(this.store, state.slug)
@@ -573,7 +611,9 @@ export class GoalApp {
     this.notes.delete(state.sessionID)
     this.loaded.delete(state.slug)
     this.pendingResumes = this.pendingResumes.filter((s) => s.runId !== state.runId)
-    if (this.runs.get(state.sessionID)?.runId === state.runId) this.runs.delete(state.sessionID)
+    if (this.runs.get(state.sessionID)?.runId !== state.runId) return
+    this.runs.delete(state.sessionID)
+    this.released.set(state.sessionID, { slug: state.slug, runId: state.runId })
     this.store.ledger(state.slug, { type: "review-released", runId: state.runId, graceMs: this.options.reviewGraceMs })
   }
 
@@ -610,7 +650,7 @@ export class GoalApp {
     // an unrelated inspection turn is still busy. ownerAct still validates
     // the exact state/lock/reviews and never admits a competing kickoff.
     // Do not bypass an actual native form or a cross-session hold.
-    const own = this.runs.get(sessionID)
+    const own = this.runs.get(sessionID) ?? this.releasedRun(sessionID)
     if (sub === "resume" && f.forms.size === 0 && own && !ownerCan(own, "resume")) return false
     // T367 round 2: amend confirm applies a contract re-lock and may resume a budget hold, the same continuation work as
     // resume: run it during the busy turn, where amendGoal's !busy check leaves the one admission to the turn's end.
@@ -961,6 +1001,7 @@ export class GoalApp {
   private async prepareLaunch(sessionID: string, slug: string, fresh: boolean) {
     const loaded = this.load(slug)
     if ("error" in loaded) throw new Error(loaded.error)
+    this.rehold()
     const here = this.runs.get(sessionID)
     if (!fresh && here && !isTerminal(here.status)) throw new Error(`This session owns ${here.slug}; choose a fresh session rather than replacing a live goal.`)
     if ([...this.runs.values()].some((s) => s.slug === slug && !isTerminal(s.status))) throw new Error(`Goal ${slug} is already live; manage it instead of launching again.`)
@@ -1124,6 +1165,7 @@ export class GoalApp {
       if (reviewed.issuerPID !== process.pid && processAlive(reviewed.issuerPID)) throw new Error("Another live server owns the displayed launch review; nothing started.")
       if ([...this.launches.all(), ...this.decisions.all(), ...this.amendmentReviews.all()].some((p) => p.ownerMessageID === source.id))
         throw new Error("That actual owner message was already consumed; no launch replayed.")
+      this.rehold()
       if ([...this.runs.values()].some((state) => state.slug === slug && !isTerminal(state.status))) throw new Error("That goal is already live; no new run or approval was created.")
       const here = this.runs.get(sessionID)
       if (here && !isTerminal(here.status)) throw new Error("This session owns a live goal; manage it or choose an exact native fresh-session review. No chat launch or replacement was inferred.")
@@ -1324,6 +1366,9 @@ export class GoalApp {
           if (form.state?.status === "pending") { this.factsOf(p.sessionID).forms.add(p.formID); continue }
         } catch { /* Core question forms can disappear on reload. */ }
       }
+      // T195: this ask is the grace's presentation when the grace already ran out, so the grace does not show it again.
+      const run = p.kind === "needs_review" ? runOf(this.reads, p.slug, p.target.runId) : undefined
+      if (run?.status === "needs_review" && this.options.reviewGraceMs && this.drivesRun(run) && reviewGraceDelay(this.reviewAnchor(run, p).at, this.options.reviewGraceMs, Date.now()) === 0) this.markReviewGrace(run, p)
       const next = this.decisions.reopenForm(p.id)
       if (next) await this.askDecisionForm(next.sessionID, next.slug, next.kind, next.id, next.message)
     }
@@ -1542,6 +1587,7 @@ export class GoalApp {
    *  which already holds it (the queue is not reentrant). */
   private async startGoalLocked(sessionID: string, slug: string, source: "command" | "tool", options: StartOptions = {}): Promise<string> {
     // Admission is shared with the runtime's bin (src/engine/start.ts): same checks, same order, row written before anything announces it.
+    this.rehold()
     const ports: StartPorts = { root: this.root, runs: this.runs, store: this.store, cache: this.loaded, launches: () => this.launches.all(), witness: (state) => this.witnessLineage(state), hostRecord: (state, exec) => void writeStartRecord(this.attr, state, exec) }
     const admitted = await admitStart(ports, {
       slug,
@@ -1902,6 +1948,8 @@ export class GoalApp {
     }
     const sid: string | undefined = data.sessionID
     if (!sid) return
+    // T195: an event of a released run's session (owner chat usage, deletion) acts on its disk copy, held again.
+    this.rehold(sid)
     if (type === "session.execution.started") {
       const facts = this.factsOf(sid)
       facts.busy = true
@@ -2321,6 +2369,8 @@ export class GoalApp {
 
   async ownerAct(sessionID: string, action: "pause" | "resume" | "abort" | "verify" | "approve" | "reject" | "amend" | "archive" | "attach" | "start" | "start-next" | "decompose" | "revert" | "rebase" | "bless" | "rebind" | "migrate", arg?: string, via: "form" | "dialog" = "dialog", decisionId?: string, source: "command" | "rpc" | "form" = "rpc"): Promise<{ ok: boolean; message: string }> {
     return this.serial(async () => {
+      // T195: an owner act sees released runs as it saw them in memory.
+      this.rehold()
       const pending = this.pendingDecisions.get(sessionID)
       const request = this.decisions.get(decisionId ?? pending?.id ?? "")
       if (decisionId && (!request || request.sessionID !== sessionID)) return { ok: false, message: "Unknown decision or wrong owner session; nothing executed." }
@@ -3581,8 +3631,9 @@ export class GoalApp {
       await this.host.hooks.tool.hook("execute.before", async (event: any) => {
         // T310: no tool of a turn runs before the turn's starting commit set is read.
         await this.beginTurn(event.sessionID)
-        const state = this.runs.get(event.sessionID)
-        const live = [...this.runs.values()].filter((s) => !isTerminal(s.status))
+        // T195: a released run is still live: its folder and protected paths stay guarded from disk.
+        const state = this.runs.get(event.sessionID) ?? this.releasedRun(event.sessionID)
+        const live = this.heldRuns().filter((s) => !isTerminal(s.status))
         const contract = state && this.contractOf(state)
         if (event.tool === "question" && state && contract && isActive(state.status) && contract.autonomy.questions === "defer" && !this.ownsQuestion(event.sessionID, event.input))
           // Exception: the engine-initiated decision form is the owner's ask; the worker's own questions stay deferred.
@@ -3858,7 +3909,7 @@ export class GoalApp {
         return typeof out === "string" ? { content: out } : { content: json(out), metadata: out }
       },
     })
-    const forSession = (context: any) => this.runs.get(context.sessionID)
+    const forSession = (context: any) => { this.rehold(context.sessionID); return this.runs.get(context.sessionID) }
     const guard = (context: any, action: Parameters<typeof modelCan>[1]) => {
       const state = forSession(context)
       const why = modelCan(state, action)
