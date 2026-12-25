@@ -28,6 +28,9 @@
 //               lift a budget/backstop hold whose confirmed amendment raised the limit; the next Stop
 //               drives it. Refuses OpenCode-driven runs, owner pauses and other stopped runs (use /goal
 //               resume in the session), and refuses while a staged amendment is unresolved.
+//   ocg archive <slug>
+//               the owner's archive for a goal that is not running or verifying, from any harness: the
+//               folder moves to goals-archive intact, with an archived ledger receipt and a registry update.
 //   ocg pending --json
 //               every kind:human criterion a live run still waits for, with the
 //               exact question to route: one JSON line, read-only.
@@ -42,7 +45,7 @@
 //
 // We deliberately do NOT install our own Stop hook in any harness: CLEO's
 // dispatcher owns Stop, and a second entry would tick twice.
-import { readFileSync, writeFileSync, writeSync } from "node:fs"
+import { readFileSync, realpathSync, writeFileSync, writeSync } from "node:fs"
 import pkg from "../package.json"
 import { InstallError, installProject, PACKAGE_NAME } from "../src/cli/install"
 import { cleoRunner } from "../src/cli/cleo-runner"
@@ -51,6 +54,7 @@ import { activeGoalForSession, readStatus, statusRollupInput, statusSummary } fr
 import { cleoReader, cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
 import { tickAdapter } from "../src/engine/harness"
 import { announceAfterWrite, Store } from "../src/engine/store"
+import { Registry } from "../src/engine/registry"
 import { budgetHoldRefusal, isTerminal, modelCan, newestRun, opencodeDriven, ownerCan, resumeRunState, type RunState } from "../src/engine/state"
 import { lockedContract } from "../src/engine/locked-contract"
 import { AmendmentStore, stagedAmendmentRefusal } from "../src/engine/amendments"
@@ -187,6 +191,7 @@ const USAGE = [
   "       cleo-goal claim --summary <text> [--evidence C1=<note> ...] [--session <harness session id>]",
   `       ${PROGRESS_USAGE}`,
   "       cleo-goal resume <slug>   (lift a budget/backstop hold whose confirmed amendment raised the limit; the next Stop drives it; other stops and OpenCode runs use /goal resume)",
+  "       cleo-goal archive <slug>   (T396: move a goal that is not running or verifying into goals-archive, history intact; refuses a moving run)",
   "       cleo-goal pending --json   (every kind:human criterion a live run still waits for, with the question to route; read-only)",
   "       cleo-goal approve <slug> --criterion <C-id> --run <runId> --lock <lock> --decision <cleo decision id>   (settle a kind:human criterion through a proven CLEO decision; reject takes the same flags)",
   "                env OCGOAL_DECIDER_AGENTS=<id,id,…> — the CLEO agent ids whose stored decisions may settle a routine human",
@@ -597,6 +602,52 @@ if (sub === "resume") {
   store.ledger(slug, { type: "resumed", by: "owner", source: "ocg-resume", lock: state.lock, turn: state.turn })
   console.error(`ocg resume: resumed ${slug} (run ${state.runId})`)
   writeStdout(`${JSON.stringify({ ok: true, slug, runId: state.runId, status: state.status })}\n`)
+  process.exit(0)
+}
+
+// T396: the owner's archive from any harness (OpenCode's /goal archive does the same in its session). Demote, never
+// delete: the folder moves into goals-archive with its ledger and evidence, and the registry still answers yes. A run
+// that is running or verifying is refused: an engine or tick may be writing it.
+if (sub === "archive") {
+  const slug = positionals((a) => !a.startsWith("-"))[0]
+  if (!slug) {
+    console.error("usage: cleo-goal archive <slug>")
+    process.exit(2)
+  }
+  const refuseArchive = (reason: string): never => {
+    console.error(`ocg archive: ${reason}`)
+    writeStdout(`${JSON.stringify({ ok: false, slug, reason })}\n`)
+    process.exit(1)
+  }
+  if (!SLUG_SHAPE.test(slug)) refuseArchive(`"${slug}" is not a goal id`)
+  const state = store.readRun(slug)
+  const hasContract = (() => {
+    try {
+      return Boolean(store.readContract(slug))
+    } catch {
+      return false
+    }
+  })()
+  if (!state && !hasContract) refuseArchive(`no goal "${slug}" here`)
+  if (state && (state.status === "running" || state.status === "verifying"))
+    refuseArchive(`goal "${slug}" is ${state.status}; pause it first (/goal pause in its session, or let the run stop) so nothing is writing it`)
+  const finalStatus = state?.status ?? "draft"
+  store.ledger(slug, { type: "archived", from: finalStatus, by: "owner", source: "ocg-archive" })
+  try {
+    new Registry().update(realpathSync(root), slug, {
+      title: state?.title ?? slug,
+      status: finalStatus,
+      ...(state?.runId ? { runId: state.runId } : {}),
+      ...(state?.lock ? { lock: state.lock } : {}),
+      archived: true,
+      updatedAt: Date.now(),
+    })
+  } catch (error) {
+    console.error(`ocg archive: the machine-level registry was not updated (${why(error)}); it is a derived index and rebuilds`)
+  }
+  store.archive(slug)
+  console.error(`ocg archive: archived ${slug} (was ${finalStatus}); history is intact in the archive`)
+  writeStdout(`${JSON.stringify({ ok: true, slug, from: finalStatus, ...(state?.runId ? { runId: state.runId } : {}) })}\n`)
   process.exit(0)
 }
 
