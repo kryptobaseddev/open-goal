@@ -29,7 +29,7 @@ import { INTERVIEW_MODES, INTERVIEW_TOPICS, decideInterviewMode } from "../engin
 import { interviewPlan, kickoffTriage, triageRefusal } from "../engine/kickoff-admission"
 import { goalHelp } from "./help"
 import { buildGoalView, listText, statusText, targetOf, timelineOf } from "./view"
-import { adopt, currentRunOf, diskRun, mirrorDisk, runOf, stateFor, type RunReads } from "../engine/run-reads"
+import { adopt, currentRunOf, diskRun, mirrorDisk, recency, runOf, stateFor, type RunReads } from "../engine/run-reads"
 import { divergenceOf, divergenceRefusal, loadContract, lockedContract, lockProviderOf, type ContractCache, type LoadedContract } from "../engine/locked-contract"
 import { recoverRuns } from "../engine/run-recovery"
 import { staleDecision } from "../engine/stale-decisions"
@@ -125,6 +125,8 @@ export type Options = {
   nativeForms: boolean
   /** T297 AC6: how long the launch gate waits for the host's session list before reading it as incomplete (the flag, retire and human-decision paths read the same list under the same bound). A host test sets 0 to hold an incomplete list. */
   hostListDeadlineMs: number
+  /** T195: how long a needs_review goal waits before its same pending decision is re-presented once and the engine releases the run's timers and in-memory holds (disk stays the record). 0 turns it off. */
+  reviewGraceMs: number
 }
 
 export const DEFAULTS: Options = {
@@ -142,6 +144,12 @@ export const DEFAULTS: Options = {
   launchApprovalMs: 10 * 60_000,
   nativeForms: true,
   hostListDeadlineMs: HOST_LIST_DEADLINE_MS,
+  reviewGraceMs: 24 * 60 * 60_000,
+}
+
+/** T195: ms until a needs_review grace that began at `anchorAt` is due (0 when due), within the timer ceiling. */
+export function reviewGraceDelay(anchorAt: number, graceMs: number, now: number): number {
+  return Math.min(2 ** 31 - 1, Math.max(0, anchorAt + graceMs - now))
 }
 
 type StartOptions = { acknowledgeSupersede?: boolean; expectedLock?: string; decisionId?: string; handoff?: Handoff }
@@ -336,6 +344,8 @@ export class GoalApp {
     await Promise.allSettled([reviews, this.resumeRestarted()])
     // A stop() during recovery disposed this engine: it recovered nothing.
     if (this.disposed) return
+    // T195: a needs_review run recovered from disk keeps its grace; one already re-presented is only released again.
+    for (const state of [...this.runs.values()]) this.armReviewGrace(state)
     this.startupRecovered = true
   }
 
@@ -491,7 +501,80 @@ export class GoalApp {
     this.emitUpdate(state)
     // T317: a completion closes them itself, after its complete card is published.
     if (isTerminal(state.status) && !this.completing.has(state.runId)) this.closeMootDecisions(state)
+    this.armReviewGrace(state)
     return outcome
+  }
+
+  // ───────────────────────────── T195: the needs_review grace
+
+  private reviewGraceKey(state: Pick<RunState, "runId">): string { return `review-grace:${state.runId}` }
+
+  /** The open needs_review decision about this run, newest first. */
+  private reviewDecisionOf(state: RunState): DecisionRequest | undefined {
+    return this.decisions.all(state.sessionID)
+      .filter((p) => p.kind === "needs_review" && ["pending", "interrupted"].includes(p.status) && p.target.runId === state.runId)
+      .sort((a, b) => b.createdAt - a.createdAt)[0]
+  }
+
+  /** What the grace counts from, by durable records only: the open decision, else the latest flag, else the run. */
+  private reviewAnchor(state: RunState, request = this.reviewDecisionOf(state)): { id: string; at: number } {
+    if (request) return { id: `decision:${request.id}`, at: request.createdAt }
+    const flag = state.flags?.at(-1)
+    if (flag) return { id: `flag:${flag.at}`, at: flag.at }
+    return { id: `run:${state.runId}`, at: recency(state) }
+  }
+
+  /** Arm the grace timer of a needs_review run this engine drives; any other status drops it. */
+  private armReviewGrace(state: RunState) {
+    const key = this.reviewGraceKey(state)
+    if (state.status !== "needs_review" || !this.options.reviewGraceMs || this.disposed || !this.drivesRun(state)) {
+      if (this.timers.has(key)) { clearTimeout(this.timers.get(key)); this.timers.delete(key) }
+      return
+    }
+    if (this.timers.has(key)) return
+    const delay = reviewGraceDelay(this.reviewAnchor(state).at, this.options.reviewGraceMs, Date.now())
+    this.timers.set(key, setTimeout(() => { this.timers.delete(key); void this.reviewGraceDue(state.slug, state.runId) }, delay))
+  }
+
+  /** The grace ran out: re-present the SAME open decision once (a `review-grace` ledger line marks it, across restarts), then release the run. */
+  private reviewGraceDue(slug: string, runId: string): Promise<void> {
+    return this.serial(async () => {
+      if (this.disposed) return
+      const state = runOf(this.reads, slug, runId)
+      if (!state || state.status !== "needs_review") return
+      const request = this.reviewDecisionOf(state)
+      const anchor = this.reviewAnchor(state, request)
+      if (reviewGraceDelay(anchor.at, this.options.reviewGraceMs, Date.now()) > 0) return this.armReviewGrace(state)
+      if (!this.store.recent(slug, 2000).some((e) => e.type === "review-grace" && e.runId === runId && e.anchor === anchor.id)) {
+        // Marked before it is shown, so a crash mid-presentation never shows it twice.
+        this.store.ledger(slug, { type: "review-grace", runId, anchor: anchor.id, graceMs: this.options.reviewGraceMs, ...(request ? { decision: request.id } : {}) })
+        if (!request) this.noticeM(state.sessionID, M.needsReview(state.reason ?? "owner review is waiting"))
+        else {
+          this.noticeM(state.sessionID, request.message)
+          try {
+            if (request.status === "pending" && request.formID) this.publishDecision(request)
+            else await this.reviewDecision(request.sessionID, request.id)
+          } catch (error) {
+            this.store.ledger(slug, { type: "review-grace-failed", runId, decision: request.id, error: String(error).slice(0, 300) })
+          }
+        }
+      }
+      this.releaseReviewHold(state)
+    })
+  }
+
+  /** Drop the run's timers and in-memory copies once disk holds it; an owner act or a restart reads it back from run.json and the ledger. */
+  private releaseReviewHold(state: RunState) {
+    const disk = diskRun(this.store, state.slug)
+    if (!disk || disk.runId !== state.runId || disk.lock !== state.lock) return
+    // Memory ahead of disk is written first; a refused write keeps the hold.
+    if (disk !== state && (recency(state) > recency(disk) || (state.revision ?? 0) > (disk.revision ?? 0)) && !this.persist(state).written) return
+    for (const key of [state.sessionID, this.reviewGraceKey(state)]) { clearTimeout(this.timers.get(key)); this.timers.delete(key) }
+    this.notes.delete(state.sessionID)
+    this.loaded.delete(state.slug)
+    this.pendingResumes = this.pendingResumes.filter((s) => s.runId !== state.runId)
+    if (this.runs.get(state.sessionID)?.runId === state.runId) this.runs.delete(state.sessionID)
+    this.store.ledger(state.slug, { type: "review-released", runId: state.runId, graceMs: this.options.reviewGraceMs })
   }
 
   /** T233: append a transition's events after its run.json write. */

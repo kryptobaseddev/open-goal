@@ -298,7 +298,9 @@ Use the object form in your OpenCode config to change defaults:
 { "plugins": [{ "package": "github:kryptobaseddev/open-goal#v0.5.0", "options": { "stallTurns": 4, "cooldownMs": 3000 } }] }
 ```
 
-`backstopTurns` (200, only when the contract has no turn budget) · `cooldownMs` (1500) · `stallTurns` (3) · `recoveryAt` (2) · `blockerRepeats` (3) · `maxPromptFailures` (3) · `verifierAgent` ("goal-verifier") · `verifierTimeoutMs` (240000) · `liveChecks` (true) · `launchApprovalMs` (600000).
+`backstopTurns` (200, only when the contract has no turn budget) · `cooldownMs` (1500) · `stallTurns` (3) · `recoveryAt` (2) · `blockerRepeats` (3) · `maxPromptFailures` (3) · `verifierAgent` ("goal-verifier") · `verifierTimeoutMs` (240000) · `liveChecks` (true) · `launchApprovalMs` (600000) · `reviewGraceMs` (86400000, 24 h; 0 turns it off).
+
+`reviewGraceMs` is how long a `needs_review` goal waits for the owner. When it runs out, the engine shows the same pending decision once more, as the native form or the owner dialog (a flagged goal with no decision gets its review notice again). It never raises a new decision. Then it drops the run's timers and in-memory copy. `run.json`, the ledger and the decision record stay on disk, so an approve, reject or resume afterwards, or a restart, reads the run back from disk and acts as before. The ledger records a `review-grace` line, written before the decision is shown, and a `review-released` line. The `review-grace` line keeps a restart from showing the decision a second time.
 
 ## Development
 
