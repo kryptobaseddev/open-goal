@@ -168,9 +168,37 @@ try {
     heredoc("echo x > " + W, "cp fix.sh /tmp/run.sh\ncat /tmp/run.sh"),
     heredoc("echo x > " + W, "gh pr create --body-file note.md", "note.md"), heredoc("echo x > " + W, "git commit -F note.md", "note.md"),
   ]
+  // T376: env/timeout/quoted/continued interpreter heredocs and scripts made by ln or cat >; notes copied, moved,
+  // cat in a subshell, piped to pbcopy, or passed on stdin to gh are allowed.
+  const py = "open('" + W + "','w').write('x')"
+  const t376Notes = [
+    heredoc("echo x > " + W, "cp note.md docs && node build.js docs", "note.md"),
+    heredoc("echo x > " + W, "cp note.md .", "note.md"),
+    heredoc("echo x > " + W, "mv note.md src/", "note.md"),
+    heredoc("echo x > " + W, "(cat note.md)", "note.md"),
+    heredoc("echo x > " + W, "cat note.md | pbcopy", "note.md"),
+    heredoc("echo x > " + W, '"$GH" pr create --body-file - < note.md', "note.md"),
+    heredoc("echo x > " + W, 'cat note.md | "$GH" pr create --body-file -', "note.md"),
+    `"$GH" pr create --body-file - <<'EOF'\necho x > ${W}\nEOF`,
+  ]
+  const t376 = [
+    `FOO=1 "$PY" - <<'EOF'\n${py}\nEOF`,
+    `timeout 20 "$PY" - <<'EOF'\n${py}\nEOF`,
+    `"$VENV/bin/python" - <<'EOF'\n${py}\nEOF`,
+    `"python3" - <<'EOF'\n${py}\nEOF`,
+    heredoc(py, "python3 -mfix", "fix.py"),
+    heredoc(py, '"$PY" -m fix', "fix.py"),
+    heredoc("echo x > " + W, "cat fix.sh |\nbash"),
+    heredoc("echo x > " + W, "cat fix.sh | \\\n bash"),
+    heredoc("echo x > " + W, "ln fix.sh run.sh && bash run.sh"),
+    heredoc("echo x > " + W, "ln -s fix.sh /tmp/run.sh\nbash /tmp/run.sh"),
+    heredoc("echo x > " + W, "bash fix.sh"),
+    heredoc("echo x > " + W, "bash run.sh", "run.sh"),
+    ...t376Notes,
+  ]
   // Lost refusals the working tree means: mkdir of a store, and a heredoc note that is never run or is passed as data.
   const dataNotes = [heredoc("echo x > " + W, "gh pr create --body-file note.md", "note.md"), heredoc("echo x > " + W, "git commit -F note.md", "note.md")]
-  const meantAllowed = new Set([...notes, ...dataNotes, ...later("git add @"), ...later("cat @")])
+  const meantAllowed = new Set([...notes, ...dataNotes, ...later("git add @"), ...later("cat @"), ...t376Notes.filter((c) => c.includes("docs && node") || c.includes("(cat note.md)") || c.includes("pbcopy") || c.includes('--body-file'))])
   // T363 round 2: an absolute parent glob that can match an archive is intended to be refused even with no live goal
   // (the base read absolute paths without the project root); every other gained refusal with no live goal is a regression.
   const meantGained = new Set(["rm -rf /tmp/project/.opencode/goal*", "rm -rf /tmp/project/.opencode/*"])
@@ -211,6 +239,7 @@ try {
   run("heredoc file then run", runLater)
   run("T363 git clean, shell -c, store parents and sudo", t363)
   run("T371 pipe-adjacent find, script flows and data notes", t371)
+EAD
   const homeBefore = process.env.HOME
   process.env.HOME = tmp
   try {
@@ -219,6 +248,7 @@ try {
     if (homeBefore === undefined) delete process.env.HOME
     else process.env.HOME = homeBefore
   }
+  run("T376 prefixed/quoted heredocs, linked scripts and note data", t376)
 } finally {
   spawnSync("git", ["worktree", "remove", "--force", baseTree], { cwd: repo })
   rmSync(tmp, { recursive: true, force: true })

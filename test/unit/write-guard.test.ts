@@ -728,3 +728,35 @@ test("T371: a note that quotes a store write and is passed as data is allowed", 
     ["cat", script(`echo x > ${RUN}`, "cat note.md", "note.md")],
   ] as const) expect(t371(command), tag).toEqual([])
 })
+
+test("T376: env/timeout-prefixed and quoted interpreter heredocs, module runs, continued cat and linked scripts are refused", () => {
+  const live = (command: string) => t371(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  const py = `open('${RUN}','w').write('x')`
+  for (const [tag, command] of [
+    ["env-prefixed variable interpreter", `FOO=1 "$PY" - <<'EOF'\n${py}\nEOF`],
+    ["timeout-prefixed variable interpreter", `timeout 20 "$PY" - <<'EOF'\n${py}\nEOF`],
+    ["quoted variable-path interpreter", `"$VENV/bin/python" - <<'EOF'\n${py}\nEOF`],
+    ["quoted interpreter", `"python3" - <<'EOF'\n${py}\nEOF`],
+    ["python3 -mfix module", script(py, "python3 -mfix", "fix.py")],
+    ['"$PY" -m fix module', script(py, '"$PY" -m fix', "fix.py")],
+    ["cat fix.sh with bash on the next line", script(`echo x > ${RUN}`, "cat fix.sh |\nbash")],
+    ["cat fix.sh with backslash-continued bash", script(`echo x > ${RUN}`, "cat fix.sh | \\\n bash")],
+    ["ln script then run", script(`echo x > ${RUN}`, "ln fix.sh run.sh && bash run.sh")],
+    ["ln -s script then run", script(`echo x > ${RUN}`, "ln -s fix.sh /tmp/run.sh\nbash /tmp/run.sh")],
+    ["cat > script then run", `cat > run.sh <<'EOF'\necho x > ${RUN}\nEOF\nbash run.sh`],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+})
+
+test("T376: notes that quote a store write pass when copied, moved, cat in a subshell, piped to pbcopy or stdin to gh", () => {
+  const note = (later: string) => script(`echo x > ${RUN}`, later, "note.md")
+  for (const [tag, command] of [
+    ["cp note then node build docs", note("cp note.md docs && node build.js docs")],
+    ["cp note to .", note("cp note.md .")],
+    ["mv note to src/", note("mv note.md src/")],
+    ["(cat note)", note("(cat note.md)")],
+    ["cat note | pbcopy", note("cat note.md | pbcopy")],
+    ["gh body-file - with note on stdin", note('"$GH" pr create --body-file - < note.md')],
+    ["cat note | gh body-file -", note('cat note.md | "$GH" pr create --body-file -')],
+    ["note heredoc directly on gh stdin", `"$GH" pr create --body-file - <<'EOF'\necho x > ${RUN}\nEOF`],
+  ] as const) expect(t371(command), tag).toEqual([])
+})
