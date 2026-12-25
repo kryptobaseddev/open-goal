@@ -628,15 +628,20 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   // produced the continuation, so the seam owns both.
   const recorded: LedgerInput[] = []
   // T397: a goal started through a command before any hook ran records `unknown`; the first Stop whose hook
-  // declares a real harness (CLEO_HOOK_PROVIDER or AGY's ANTIGRAVITY_CONVERSATION_ID) names that producer. A run
-  // already carrying a real producer is never renamed by a later tick.
-  const unknownProducer = !live.harness || live.harness.name === "unknown"
-  if (unknownProducer && identity.name !== "unknown") {
+  // declares a real harness (CLEO_HOOK_PROVIDER or AGY's ANTIGRAVITY_CONVERSATION_ID) names that producer, but
+  // ONLY when the Stop payload names the run's session (present and equal to its binding, or binding it now). A
+  // sessionless stop, or one from another session, never renames the producer. A run already carrying a real
+  // producer is never renamed by a later tick.
+  const sessionMatchesBinding = Boolean(session) && (!live.bound || live.bound.sessionID === session)
+  const unknownProducer = live.harness?.name === "unknown"
+  if (unknownProducer && identity.name !== "unknown" && sessionMatchesBinding) {
     const previous = live.harness?.name
     live.harness = identity
     if (live.bound && live.bound.harness === "unknown") live.bound = { ...live.bound, harness: identity.name }
     recorded.push({ type: "harness", name: identity.name, version: identity.version, capabilities: identity.capabilities, source: "tick", ...(previous ? { previous } : {}) })
     log.push(`recorded harness ${identity.name} from the Stop hook`)
+  } else if (unknownProducer && identity.name !== "unknown") {
+    log.push(`harness is recorded as unknown; not renaming it to ${identity.name} without this run's session in the Stop payload`)
   } else if (!live.harness) {
     live.harness = identity
     recorded.push({ type: "harness", name: identity.name, version: identity.version, capabilities: identity.capabilities, source: "tick" })

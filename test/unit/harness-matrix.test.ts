@@ -182,17 +182,42 @@ describe("the harness capability matrix (C5)", () => {
     }
   })
 
-  test("T397: a run started without a hook producer is named by the first Stop hook that declares one", async () => {
+  test("T397: a run started without a hook producer is named by the first Stop hook that declares one, only for its own session, and only once", async () => {
     const state: RunState = {
       ...liveRun(),
       harness: { name: "unknown", version: null, capabilities: null },
       bound: { harness: "unknown", sessionID: "ses_x", at: 1 },
     }
-    const h = storeOf(state)
-    await tick({ root: project(), store: h.store, harness: tickAdapter({ [CLEO_HOOK_PROVIDER]: "claude-code" }) })
+    const stopFor = (sessionID: string) => JSON.stringify({ hook_event_name: "Stop", session_id: sessionID })
+    // A sessionless Stop never renames a run bound to a session.
+    const sessionless = storeOf({ ...state })
+    await tick({ root: project(), store: sessionless.store, harness: tickAdapter({ [CLEO_HOOK_PROVIDER]: "codex" }) })
+    expect(sessionless.runs.get(SLUG)!.harness).toEqual({ name: "unknown", version: null, capabilities: null })
+    expect(sessionless.runs.get(SLUG)!.bound).toMatchObject({ harness: "unknown", sessionID: "ses_x" })
+    expect(sessionless.events.some((e) => e.type === "harness")).toBe(false)
+    // A Stop from another session is not this run's goal and changes nothing.
+    const foreign = storeOf({ ...state })
+    const foreignResult = await tick({ root: project(), store: foreign.store, harness: tickAdapter({ [CLEO_HOOK_PROVIDER]: "codex" }), payload: stopFor("ses_y") })
+    expect(foreign.runs.get(SLUG)!.harness).toEqual({ name: "unknown", version: null, capabilities: null })
+    expect(foreign.runs.get(SLUG)!.bound).toMatchObject({ harness: "unknown", sessionID: "ses_x" })
+    expect(foreign.events.some((e) => e.type === "harness" || e.type === "turn" || e.type === "bound")).toBe(false)
+    expect(foreignResult.log.join(" ")).toContain("bound to another session")
+    // The first Stop from the run's own session upgrades it once.
+    const h = storeOf({ ...state })
+    await tick({ root: project(), store: h.store, harness: tickAdapter({ [CLEO_HOOK_PROVIDER]: "claude-code" }), payload: stopFor("ses_x") })
     expect(h.runs.get(SLUG)!.harness).toEqual({ name: "claude", version: null, capabilities: null })
     expect(h.runs.get(SLUG)!.bound).toMatchObject({ harness: "claude", sessionID: "ses_x" })
     expect(h.events.find((e) => e.type === "harness")).toMatchObject({ name: "claude", version: null, capabilities: null, source: "tick", previous: "unknown" })
+    // A later tick declaring another provider never re-upgrades it.
+    const again = await tick({ root: project(), store: h.store, harness: tickAdapter({ [CLEO_HOOK_PROVIDER]: "codex" }), payload: stopFor("ses_x") })
+    expect(h.runs.get(SLUG)!.harness).toEqual({ name: "claude", version: null, capabilities: null })
+    expect(h.events.filter((e) => e.type === "harness")).toHaveLength(1)
+    expect(again.log.join(" ")).toContain("keeping the producer")
+    // An unbound unknown run binds to the payload's session now and is named by the same first hook.
+    const unbound = storeOf({ ...state, bound: undefined })
+    await tick({ root: project(), store: unbound.store, harness: tickAdapter({ [CLEO_HOOK_PROVIDER]: "codex" }), payload: stopFor("ses_x") })
+    expect(unbound.runs.get(SLUG)!.harness).toEqual({ name: "codex", version: null, capabilities: null })
+    expect(unbound.runs.get(SLUG)!.bound).toMatchObject({ harness: "codex", sessionID: "ses_x" })
   })
 
   test("a verify that supplies no verifier port still fails a verifier criterion closed instead of pretending to verify (T147)", async () => {

@@ -11,7 +11,9 @@ import { randomUUID } from "node:crypto"
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
+import { parseContract } from "../src/contract/parse"
 import { goalHost, newSession, script, waitStatus } from "../test/host/goal.helpers"
+import { PROOF_ENV_ALLOWLIST, REDACTED, privacyLeaks, sanitizeText, sanitizeValue } from "./proof-privacy"
 
 const REPO = realpathSync(join(import.meta.dir, ".."))
 const DIST = join(REPO, "dist", "cli.js")
@@ -56,9 +58,19 @@ type Proof = {
     install?: unknown
   }
   store: { dir: string; files: StoredFile[] } | null
+  repo: { bundle: string; sha256: string; bytes: number } | null
   hookObservations?: unknown
   harnessRun?: unknown
-  artifacts: { proof: string | null; proofSha256: string | null; second: string | null; secondSha256: string | null; outcome: string | null; outcomeSha256: string | null }
+  artifacts: {
+    proof: string | null
+    proofSha256: string | null
+    second: string | null
+    secondSha256: string | null
+    outcome: string | null
+    outcomeSha256: string | null
+    /** The host verification evidence file outcome.json was built from after the host verified it. */
+    outcomeSource: string | null
+  }
   blockers: Blocker[]
 }
 
@@ -196,12 +208,7 @@ type Setup = {
   install?: unknown
 }
 
-const outcomeCommand = (runRel: string, slug: string): string => {
-  const js = `const fs=require("fs"),{execSync}=require("child_process");const run=JSON.parse(fs.readFileSync(${JSON.stringify(runRel)},"utf8"));const head=execSync("git rev-parse HEAD",{encoding:"utf8"}).trim();const r=[{id:"C1",pass:true,by:"host",evidence:{kind:"file",paths:["proof.txt"]}},{id:"C2",pass:true,by:"host",evidence:{kind:"contains",paths:["proof.txt"]}},{id:"C3",pass:true,by:"host",evidence:{kind:"file",paths:["second.txt"]}},{id:"C4",pass:true,by:"host",evidence:{kind:"contains",paths:["second.txt"]}}];fs.writeFileSync("outcome.json",JSON.stringify({schema:"goal-outcome/v1",goal:${JSON.stringify(slug)},runId:run.runId,lock:run.lock,baseCommit:run.base?.commit??null,headCommit:head,results:r},null,2)+"\\n")`
-  return `node -e '${js.replace(/'/g, "'\\''")}'`
-}
-
-const taskPrompt = (slug: string, runRel: string) => `A CLEO goal is running for this scratch project (goal slug: ${slug}). Follow this two-turn protocol exactly.
+const taskPrompt = (slug: string) => `A CLEO goal is running for this scratch project (goal slug: ${slug}). Follow this two-turn protocol exactly.
 
 Turn 1:
 - Create ./proof.txt containing exactly the line "status: ok" and a newline.
@@ -213,12 +220,10 @@ Turn 1:
 Turn 2 (only after the continuation says the verification failed):
 - Create ./second.txt containing exactly the line "turn: 2" and a newline.
 - Run: git add second.txt && git commit -m "feat(T003): second proof marker"
-- Run: ${outcomeCommand(runRel, slug)}
-- Run: git add outcome.json && git commit -m "chore(T003): record goal outcome"
 - Run: ocg claim --summary "turn 2: wrote second.txt" --evidence C1="proof.txt exists" --evidence C2="proof.txt contains status: ok" --evidence C3="second.txt exists" --evidence C4="second.txt contains turn: 2"
-- Reply DONE.
+- Reply DONE. Do NOT write outcome.json: the host builds it from its own verification after the claim passes.
 
-Do not modify .cleo/** or .opencode/goals/**. Only proof.txt, second.txt and outcome.json are your work files.`
+Do not modify .cleo/** or .opencode/goals/**. Only proof.txt and second.txt are your work files.`
 
 const hookWrapperSource = (provider: string, original: string, observationFile: string, fallbackEmpty: boolean, directOcg?: string, preOnly = false) => {
   const runCall = directOcg
@@ -227,8 +232,9 @@ const hookWrapperSource = (provider: string, original: string, observationFile: 
   const observe = (decision: string, stdoutBytes: number) => `{
   provider: ${JSON.stringify(provider)},
   hookCwd: relative(cwd, process.cwd()) || ".",
-  env: Object.fromEntries(envKeys.map((k) => [k, "<redacted>"])),
+  env: Object.fromEntries(envKeys.map((k) => [k, ${JSON.stringify(REDACTED)}])),
   envKeys,
+  envKeyCount,
   stdinKeys: Object.keys(payload).sort(),
   decision: ${decision},
   stdoutBytes: ${stdoutBytes},
@@ -240,7 +246,11 @@ const input = readFileSync(0, "utf8")
 let payload = {}
 try { payload = JSON.parse(input || "{}") } catch {}
 const cwd = typeof payload.cwd === "string" && payload.cwd ? payload.cwd : process.cwd()
-const envKeys = Object.keys(process.env).sort()
+// Privacy: record only allow-listed marker env names (and the total count), never arbitrary key names or values.
+const allow = ${JSON.stringify([...PROOF_ENV_ALLOWLIST])}
+const allEnvKeys = Object.keys(process.env)
+const envKeys = allEnvKeys.filter((k) => allow.includes(k)).sort()
+const envKeyCount = allEnvKeys.length
 ${preOnly ? `appendFileSync(${JSON.stringify(observationFile)}, JSON.stringify(${observe('"captured-before-spawn"', 0)}) + "\\n")` : ""}
 const r = ${runCall}
 const out = r.stdout ?? ""
@@ -345,11 +355,14 @@ const setupProject = async (name: HarnessName, root: string, scratchRoot: string
       // Kimi exits; the proof waits for the tick's recorded verdict before inspecting/archiving the store.
       const cleoPath = String(runSync("which", [CLEO], process.cwd(), cleanEnv(), undefined, 5000).stdout ?? "").trim().split("\n")[0] || CLEO
       const pyHook = join(binDir, "kimi-hook")
+      // This wrapper discards the detached tick's stdout (Kimi's -p mode exits before a slow Stop hook child finishes);
+      // it records only allow-listed marker env names and passes the real Stop payload to `cleo hook stop`.
       const pySource = `#!/usr/bin/python3
 import json, os, subprocess, sys
 OBS = ${JSON.stringify(observationFile)}
 STDIN_FILE = ${JSON.stringify(join(scratchRoot, "kimi-hook-stdin.json"))}
 CLEO = ${JSON.stringify(cleoPath)}
+ALLOW = ${JSON.stringify([...PROOF_ENV_ALLOWLIST])}
 raw = sys.stdin.buffer.read()
 try:
     payload = json.loads(raw.decode("utf-8") or "{}")
@@ -357,12 +370,14 @@ except Exception:
     payload = {}
 cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) and payload.get("cwd") else os.getcwd()
 rel = os.path.relpath(os.getcwd(), cwd)
-env = {k: "<redacted>" for k in sorted(os.environ)}
+env_keys = sorted(k for k in os.environ if k in ALLOW)
+env = {k: ${JSON.stringify(REDACTED)} for k in env_keys}
 obs = {
     "provider": "kimi",
     "hookCwd": "." if rel == "." else rel,
     "env": env,
-    "envKeys": list(env.keys()),
+    "envKeys": env_keys,
+    "envKeyCount": len(os.environ),
     "stdinKeys": sorted(payload.keys()),
     "decision": "handed-to-detached-tick",
     "stdoutBytes": 0,
@@ -448,13 +463,14 @@ const listFiles = (dir: string, prefix = ""): string[] => {
   return out.sort()
 }
 
+const binaryArchivePath = (path: string) => /\.(?:gz|bundle|db|db-wal|db-shm|sqlite)$/.test(path)
+
 const archiveStore = (
   setup: Setup,
   state: any | null,
   taskExport: string,
   hookObservationsPath: string,
-  outcomePath: string,
-): Proof["store"] => {
+): { store: Proof["store"]; repo: Proof["repo"] } => {
   const runId = state?.runId ?? "blocked"
   const relDir = join("docs", "proofs", harness, runId)
   const dest = join(REPO, relDir)
@@ -492,13 +508,30 @@ const archiveStore = (
       }
     }
   }
-  const files = listFiles(dest)
-    .map((path) => {
-      const bytes = readFileSync(join(dest, path))
-      return { path, sha256: sha256(bytes), bytes: bytes.length }
-    })
+  // Privacy: every text artifact is rewritten to `~` home paths before it is hashed; binary DB/gz stay as backed up
+  // (verified separately that they carry no home path).
+  for (const path of listFiles(dest)) {
+    if (binaryArchivePath(path)) continue
+    const full = join(dest, path)
+    const text = readFileSync(full, "utf8")
+    const clean = sanitizeText(text)
+    if (privacyLeaks(clean).length) throw new Error(`prove-harness: privacy leak remains in ${path}: ${privacyLeaks(clean).join("; ")}`)
+    if (clean !== text) writeFileSync(full, clean)
+  }
+  // Archive the scratch git repository itself so every worker commit is re-checkable from the proof bundle.
+  const bundleName = "proof-repo.bundle"
+  mustRun("git", ["bundle", "create", join(dest, bundleName), "--all"], setup.root, setup.gitEnv)
+  const files = listFiles(dest).map((path) => {
+    const bytes = readFileSync(join(dest, path))
+    return { path, sha256: sha256(bytes), bytes: bytes.length }
+  })
+  const bundleFile = files.find((f) => f.path === bundleName)
+  if (!bundleFile) throw new Error(`prove-harness: git bundle ${bundleName} was not created`)
   writeFileSync(join(dest, "SHA256SUMS"), files.map((f) => `${f.sha256}  ${f.path}`).join("\n") + "\n")
-  return { dir: relDir.split("\\").join("/"), files }
+  return {
+    store: { dir: relDir.split("\\").join("/"), files },
+    repo: { bundle: bundleName, sha256: bundleFile.sha256, bytes: bundleFile.bytes },
+  }
 }
 
 const readHookObservations = (path: string): any[] => {
@@ -515,6 +548,93 @@ const readHookObservations = (path: string): any[] => {
     })
 }
 
+/** The outcome evidence kind for one contract check (only host path checks are used by this proof goal). */
+const outcomeEvidenceFor = (check: any): Record<string, unknown> | null => {
+  switch (check?.kind) {
+    case "file":
+    case "contains":
+      return { kind: check.kind, paths: [String(check.path)] }
+    case "absent":
+      return { kind: "absent", paths: Array.isArray(check.paths) && check.paths.length ? check.paths.map(String) : ["."] }
+    case "diff":
+      return { kind: "diff", paths: (check.paths ?? []).map(String) }
+    default:
+      return null
+  }
+}
+
+/**
+ * Build outcome.json from the host's own verification evidence AFTER the host verified the run. The results are
+ * copied from the archived verify-tick-<turn>.json / verify-turn-<turn>-*.json verdict, never hard-coded; the
+ * evidence shape comes from the locked contract's checks. The worker never writes outcome.json and never claims a
+ * host pass before verification.
+ */
+const buildOutcomeFromHostVerdict = (setup: Setup, state: any): { text: string; source: string; outcome: any } | { error: string } => {
+  const goalBase = findGoalBase(setup.root, setup.draft.slug)
+  if (!goalBase) return { error: "goal store not found" }
+  const runId = String(state.runId)
+  const turn = Number(state.turn)
+  const evidenceDir = join(goalBase, "evidence", runId)
+  let sourceFile: string | undefined
+  const tickFile = join(evidenceDir, `verify-tick-${turn}.json`)
+  if (existsSync(tickFile)) sourceFile = tickFile
+  else if (existsSync(evidenceDir)) {
+    const candidates = readdirSync(evidenceDir)
+      .filter((name) => name.startsWith(`verify-turn-${turn}-`) && name.endsWith(".json"))
+      .sort()
+    if (candidates.length) sourceFile = join(evidenceDir, candidates[candidates.length - 1]!)
+  }
+  if (!sourceFile) return { error: `host verification evidence for turn ${turn} was not found under evidence/${runId}` }
+  let parsed: any
+  try {
+    parsed = JSON.parse(readFileSync(sourceFile, "utf8"))
+  } catch (error) {
+    return { error: `host verification evidence is unreadable: ${String(error)}` }
+  }
+  const verdict = parsed?.outcome ?? parsed
+  if (!verdict || !Array.isArray(verdict.results)) return { error: "host verification evidence has no results" }
+  if (verdict.passed !== true || state.verdict?.passed !== true) return { error: "host verification did not pass; not building a passing outcome" }
+  let contract: any
+  try {
+    contract = parseContract(readFileSync(join(goalBase, "goal.yaml"), "utf8"), { slug: setup.draft.slug }).contract
+  } catch (error) {
+    return { error: `locked contract is unreadable: ${String(error)}` }
+  }
+  if (!contract) return { error: "locked contract could not be parsed" }
+  const criteria = new Map<string, any>(
+    [...(contract.criteria ?? []), ...((contract.invariants ?? []) as any[])].map((criterion: any) => [String(criterion.id), criterion]),
+  )
+  const results: any[] = []
+  for (const result of verdict.results) {
+    const criterion = criteria.get(String(result?.id))
+    if (!criterion) return { error: `host verdict result ${String(result?.id)} has no criterion in the contract` }
+    const evidence = outcomeEvidenceFor(criterion.check)
+    if (!evidence) return { error: `criterion ${String(result.id)} check kind ${String(criterion.check?.kind)} has no goal-outcome evidence mapping` }
+    if (!["host", "verifier", "verifier-fallback", "human"].includes(String(result.by))) {
+      return { error: `criterion ${String(result.id)} has unsupported verdict author ${String(result.by)}` }
+    }
+    results.push({
+      id: String(result.id),
+      pass: result.pass === true,
+      by: result.by,
+      ...(typeof result.detail === "string" && result.detail ? { detail: result.detail } : {}),
+      evidence,
+    })
+  }
+  if (!results.length || results.some((r) => r.pass !== true)) return { error: "host verification results are empty or not all passing" }
+  const headCommit = mustRun("git", ["rev-parse", "HEAD"], setup.root, setup.gitEnv).trim()
+  const outcome = {
+    schema: "goal-outcome/v1",
+    goal: setup.draft.slug,
+    runId,
+    lock: state.lock,
+    baseCommit: state.base?.commit ?? null,
+    headCommit,
+    results,
+  }
+  return { text: JSON.stringify(outcome, null, 2) + "\n", source: relative(goalBase, sourceFile).split("\\").join("/"), outcome }
+}
+
 const finishProof = (
   setup: Setup,
   state: any | null,
@@ -523,11 +643,12 @@ const finishProof = (
   recordedHarness: unknown,
   proofText: string | null,
   secondText: string | null,
-  outcomeText: string | null,
   install?: unknown,
 ): Proof => {
   const observationFile = join(setup.scratchRoot, "hook-observations.jsonl")
   let close: unknown = null
+  let outcomeText: string | null = null
+  let outcomeSource: string | null = null
   const taskShow = setup.cleo(["show", setup.task, "--full"])
   let shownTask: any = null
   try {
@@ -535,9 +656,13 @@ const finishProof = (
   } catch {}
   const outcomePath = join(setup.root, "outcome.json")
   if (state && state.status === "complete" && state.verdict?.passed === true) {
-    if (!existsSync(outcomePath)) {
-      blockers.push({ stage: "close", code: "OUTCOME_MISSING", message: "the worker did not write outcome.json; cleo goal close cannot run without the worker's real outcome", blockedBy: "T15833" })
+    const built = buildOutcomeFromHostVerdict(setup, state)
+    if ("error" in built) {
+      blockers.push({ stage: "close", code: "OUTCOME_SOURCE_MISSING", message: `cannot build outcome.json from the host verdict: ${built.error}`, blockedBy: "T15833" })
     } else {
+      writeFileSync(outcomePath, built.text)
+      outcomeText = built.text
+      outcomeSource = built.source
       // Do not strip CLEO_AGENT_ROLE and do not pre-run cleo verify: close must do its own work on the real outcome.
       const closeRun = setup.cleo(["goal", "close", setup.draft.slug, "--outcome", outcomePath])
       let closeJson: any = null
@@ -566,8 +691,16 @@ const finishProof = (
   try {
     shown = JSON.parse(taskExportAfter.trim()).data?.task ?? null
   } catch {}
-  const store = archiveStore(setup, state, taskExportAfter || String(taskShow.stdout ?? ""), observationFile, outcomePath)
-  const hookObservations = readHookObservations(observationFile)
+  const archived = archiveStore(setup, state, taskExportAfter || String(taskShow.stdout ?? ""), observationFile)
+  const store = archived.store
+  // Hash the archived (sanitized) work artifacts so the hashes and the committed bytes agree exactly.
+  const archivedText = (name: string): string | null => {
+    if (!store) return null
+    const path = join(REPO, store.dir, name)
+    return existsSync(path) ? readFileSync(path, "utf8") : null
+  }
+  const archivedOutcome = archivedText("outcome.json")
+  const hookObservations = sanitizeValue(readHookObservations(observationFile))
   return {
     schemaVersion: 1,
     generatedAt: new Date().toISOString(),
@@ -581,7 +714,7 @@ const finishProof = (
     lock: state?.lock ?? null,
     sessionID: state?.sessionID ?? null,
     goal: { status: state?.status ?? null, verdict: state?.verdict ?? null, criteria: state?.criteria ?? null },
-    ledger: readLedger(setup.root, setup.draft.slug),
+    ledger: sanitizeValue(readLedger(setup.root, setup.draft.slug)),
     cleo: {
       saga: setup.saga,
       epic: setup.epic,
@@ -592,6 +725,7 @@ const finishProof = (
       install: install ?? setup.install ?? null,
     },
     store,
+    repo: archived.repo,
     hookObservations: hookObservations.length ? hookObservations : undefined,
     harnessRun,
     artifacts: {
@@ -599,8 +733,9 @@ const finishProof = (
       proofSha256: proofText === null ? null : sha256(proofText),
       second: secondText === null ? null : "second.txt",
       secondSha256: secondText === null ? null : sha256(secondText),
-      outcome: outcomeText === null ? null : "outcome.json",
-      outcomeSha256: outcomeText === null ? null : sha256(outcomeText),
+      outcome: archivedOutcome === null ? null : "outcome.json",
+      outcomeSha256: archivedOutcome === null ? null : sha256(archivedOutcome),
+      outcomeSource,
     },
     blockers,
   }
@@ -631,9 +766,7 @@ const worker =
     if (turn1) return { text: "Claimed turn 1." }
     if (turn.results === 0) return { toolCalls: [{ name: "write", args: { path: "second.txt", content: "turn: 2\n" } }] }
     if (turn.results === 1) return { toolCalls: [{ name: "shell", args: { command: 'git add second.txt && git commit -m "feat(T003): second proof marker"' } }] }
-    if (turn.results === 2) return { toolCalls: [{ name: "shell", args: { command: outcomeCommand(ctx.runRel, ctx.slug) } }] }
-    if (turn.results === 3) return { toolCalls: [{ name: "shell", args: { command: 'git add outcome.json && git commit -m "chore(T003): record goal outcome"' } }] }
-    if (turn.results === 4)
+    if (turn.results === 2)
       return {
         toolCalls: [
           {
@@ -668,7 +801,6 @@ async function proveOpenCode(): Promise<Proof> {
       blockers.push({ stage: "identity", code: "HARNESS_MISMATCH", message: `goal recorded harness ${JSON.stringify(done.harness)}` })
     const proofText = existsSync(join(root, "proof.txt")) ? readFileSync(join(root, "proof.txt"), "utf8") : null
     const secondText = existsSync(join(root, "second.txt")) ? readFileSync(join(root, "second.txt"), "utf8") : null
-    const outcomeText = existsSync(join(root, "outcome.json")) ? readFileSync(join(root, "outcome.json"), "utf8") : null
     if (!proofText?.includes("status: ok")) blockers.push({ stage: "run", code: "PROOF_MARKER_MISSING", message: "the worker did not write proof.txt/status: ok" })
     if (!secondText?.includes("turn: 2")) blockers.push({ stage: "run", code: "SECOND_MARKER_MISSING", message: "the worker did not write second.txt/turn: 2" })
     const proof = finishProof(
@@ -679,7 +811,6 @@ async function proveOpenCode(): Promise<Proof> {
       done.harness ?? null,
       proofText,
       secondText,
-      outcomeText,
     )
     proof.harnessVersion = versionOf("opencode", setup.env) ?? done.harness?.version ?? null
     return proof
@@ -697,7 +828,6 @@ async function proveTick(name: Exclude<HarnessName, "opencode">): Promise<Proof>
   let setup: Setup | null = null
   let proofText: string | null = null
   let secondText: string | null = null
-  let outcomeText: string | null = null
   let state: any = null
   let harnessRun: unknown = null
   let recordedHarness: unknown = null
@@ -717,7 +847,7 @@ async function proveTick(name: Exclude<HarnessName, "opencode">): Promise<Proof>
     if (name === "kimi") env.KIMI_CODE_HOME = join(scratchRoot, "kimi-home")
     setup = await setupProject(name, root, scratchRoot, env, { gitInit: true })
     harnessVersion = versionOf(name === "agy" ? "agy" : name, setup.env)
-    const prompt = taskPrompt(setup.draft.slug, setup.runRel)
+    const prompt = taskPrompt(setup.draft.slug)
     const noSessionEnv = { ...setup.env }
     delete noSessionEnv.CLEO_SESSION_ID
     delete noSessionEnv.CLEO_AGENT_ROLE
@@ -885,9 +1015,8 @@ async function proveTick(name: Exclude<HarnessName, "opencode">): Promise<Proof>
         secondText = readFileSync(join(root, "second.txt"), "utf8")
         if (!secondText.includes("turn: 2")) blockers.push({ stage: "run", code: "SECOND_MARKER_MISSING", message: "second.txt does not contain turn: 2" })
       } else if (name !== "kimi") blockers.push({ stage: "run", code: "SECOND_FILE_MISSING", message: "second.txt was not created" })
-      if (existsSync(join(root, "outcome.json"))) outcomeText = readFileSync(join(root, "outcome.json"), "utf8")
     }
-    const proof = finishProof(setup, state, harnessRun, blockers, recordedHarness, proofText, secondText, outcomeText)
+    const proof = finishProof(setup, state, harnessRun, blockers, recordedHarness, proofText, secondText)
     proof.harnessVersion = harnessVersion
     return proof
   } finally {
@@ -902,7 +1031,10 @@ async function proveTick(name: Exclude<HarnessName, "opencode">): Promise<Proof>
 }
 
 const proof = harness === "opencode" ? await proveOpenCode() : await proveTick(harness)
-const body = JSON.stringify(proof, null, 2) + "\n"
+const sanitizedProof = sanitizeValue(proof)
+const leaks = privacyLeaks(JSON.stringify(sanitizedProof))
+if (leaks.length) throw new Error(`prove-harness: proof JSON still leaks: ${leaks.join("; ")}`)
+const body = JSON.stringify(sanitizedProof, null, 2) + "\n"
 if (out) {
   const path = resolve(out)
   mkdirSync(join(path, ".."), { recursive: true })
