@@ -190,13 +190,37 @@ These reach 100x against 0.13.1:
 - A fresh import plus `tick()`, and the probe path, when another session holds the goal or the run is held.
 
 These do not:
-- Any spawned process. Node's own startup is about 110 to 120 ms, so the bin tops out near 26x, and only when 0.13.1 was slow.
+- Any spawned process. Node's own startup is about 110 to 120 ms here, so the bin tops out near 26x, and only when 0.13.1 was slow. Most of that is the `node` binary, not the bin (T385, below).
 - CLEO 2026.12.19's hook. It starts `cleo`, then a second Node process for `cleo-goal tick`, and runs ask-enforce after an empty tick. That puts it at 245 to 335 ms with no git, at most 13x. The open-goal tick is the spawned-bin column inside that time.
 - The no-goal case outside a warm process. 0.13.1 already did no git there, so both pay mostly Node startup.
 - A fresh probe hit, at 85.5x. Importing the bundle and writing the turn cost about 35 ms.
 - A Stop that records a turn while the probe misses, and a would-pause Stop. Both read git across all 170 worktrees, about 0.9 to 2.9 s in any process. The probe answers the next Stops on an unchanged tree without git (the probe-hit row), for up to 20 calls or 10 minutes.
 
 Note that 0.13.1 ticked another session's goal as its own: it returned a continuation where this build stays silent, so part of that speedup is the fix.
+
+##### Spawned bin startup and the compile cache (T385)
+
+`dist/cli.js` is a 1 KB launcher. It turns on Node's on-disk V8 compile cache (`module.enableCompileCache`, Node 22.1 and later) and then imports the CLI bundle, `dist/cli-main.js`, so later runs load the compiled bundle from the cache instead of compiling 515 KB of JavaScript. The cache can only cover code compiled after it is turned on, which is why the CLI is a second file.
+
+- **Where.** `$XDG_CACHE_HOME/cleo-goal` when that variable is an absolute path, else `~/Library/Caches/cleo-goal` on macOS or `~/.cache/cleo-goal` elsewhere, else `<os.tmpdir()>/cleo-goal` when there is no home directory. Node adds a per-version, per-user folder below it.
+- **Never in the project.** The cache is skipped when that dir would be inside the working directory, for example with `HOME` set to the project.
+- **Failures change nothing.** A Node without the API, a missing or read-only dir or `EACCES` leaves the bin running uncached. It prints nothing and gives the same answer. `NODE_DISABLE_COMPILE_CACHE=1` turns the cache off. The setting is not passed to child processes, such as a goal's checks.
+
+`test/unit/bin-compile-cache.test.ts` checks that the tick's stdout, stderr, exit code and project files are identical with the cache cold, warm, disabled, read-only, under a read-only parent and with a relative `XDG_CACHE_HOME`.
+
+These figures are medians of 30 interleaved spawns of `tick` in a project with no goal store, on Node 26.12.1, Apple silicon and a loaded machine:
+
+| `node` | `--version` | empty script | bin before | bin after | inside the process, before → after |
+|---|---|---|---|---|---|
+| mise shim → Homebrew (the bench's `node`) | 107.0 ms | 121.2 ms | 140.7 ms | 134.4 ms | 33.0 → 27.5 ms |
+| Homebrew `/opt/homebrew/bin/node` | 93.8 ms | 107.3 ms | 127.1 ms | 119.0 ms | 32.8 → 27.6 ms |
+| official Node build (mise install) | 17.7 ms | 30.3 ms | 48.7 ms | 43.0 ms | 33.0 → 26.7 ms |
+
+The cache cuts the bin's own cost, its time above an empty script, by about a third: from about 19 ms to about 12 to 13 ms. It cannot halve the spawned column. Homebrew's Node links about 100 shared libraries and spends about 90 ms before running any JavaScript (`--version` alone), and the mise shim adds about 13 ms. The official build starts in a fifth of that time. A dispatcher that wants a fast spawned tick should point at an official Node build, or call `@cleocode/goal/tick` in-process.
+
+We measured two other options and did not ship them:
+- **A smaller tick-only entry.** With the cache on, importing only `dist/tick.js` (395 KB) took the same time as the whole CLI.
+- **`node --snapshot-blob`.** It needs a flag on the `node` command line, and a `#!/usr/bin/env node` bin cannot pass one portably.
 
 CLEO 2026.12.19 runs the tick only in a directory with `.opencode/goals` (`hasGoalWorkspace`). The bench therefore pins this store there through `.cleo/goal-store.json`. `--store cleo` keeps the canonical `.cleo/goals`, where the CLEO path is n/a. `--quick` (4 goals, 4 worktrees, 3 runs) is what `test/unit/bench-cleo-stop.test.ts` runs in CI.
 
