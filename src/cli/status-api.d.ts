@@ -128,6 +128,8 @@ export type GoalStatusJson = {
   criteria: StatusCriterion[]
   /** T373: why `criteria` carries no text; absent when the locked contract was read. */
   criteriaReason?: string
+  /** T377: why `budget` carries no limits; absent when the locked contract was read. */
+  budgetReason?: string
   proven: number
   total: number
   steps: GoalPlanStep[] | null

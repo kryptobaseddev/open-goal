@@ -46,6 +46,8 @@ export type GoalStatusJson = {
   criteria: StatusCriterion[]
   /** T373: why `criteria` carries no text; absent when the locked contract was read. */
   criteriaReason?: string
+  /** T377: why `budget` carries no limits; absent when the locked contract was read. */
+  budgetReason?: string
   proven: number
   total: number
   /** T368: the locked plan's steps (id, title, status) in contract order; [] when none; null when no locked contract
@@ -92,8 +94,8 @@ export function selectRun(store: Store): RunState | undefined {
 }
 
 /** The run and its locked contract, read once per call and shared by the rollup input and the reply. `contract` keeps
- *  the prior status read's fallback for budget; `stepsContract` is strict: the locked contract only, never an unlocked
- *  changed goal.yaml, with `stepsReason` when unavailable (T373 also uses it for criteria text). */
+ *  the prior status read's fallback for workstreams/rollup; `stepsContract` is strict: the locked contract only, never
+ *  an unlocked changed goal.yaml, with `stepsReason` when unavailable (T373 uses it for criteria text, T377 for budget). */
 export type StatusView = { run: RunState; contract: Contract | undefined; stepsContract: Contract | undefined; stepsReason?: string } | undefined
 
 export function statusView(store: Store): StatusView {
@@ -133,7 +135,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     }
   })
   const states = Object.values(run.criteria).filter((c) => c && typeof c === "object")
-  const budget = contract ? budgetUse(run, contract, now) : { ratio: 0, parts: [] }
+  const budget = lockedContract ? budgetUse(run, lockedContract, now) : { ratio: 0, parts: [] }
   const workstreams = contract ? workstreamRows(contract, run.workstreams) : []
   let bound: BoundRunStatus | undefined
   let recovery: StrandedVerification | undefined
@@ -169,6 +171,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     ...(extras.cleo ? { cleo: extras.cleo } : {}),
     ...(workstreams.length ? { workstreams, workstreamsProven: aggregate(Object.values(run.workstreams ?? {})) } : {}),
     budget: { ratio: budget.ratio, parts: budget.parts.map((p) => ({ name: p.name, used: p.used, limit: p.limit })) },
+    ...(lockedContract ? {} : { budgetReason: view.stepsReason ?? "the locked contract is unavailable" }),
     verdict: run.verdict ? { passed: run.verdict.passed, lines: run.verdict.lines, turn: run.verdict.turn } : null,
     blocker: run.blocker ? { key: run.blocker.key, count: run.blocker.count, reason: run.blocker.reason } : null,
     updatedAt: run.updatedAt,

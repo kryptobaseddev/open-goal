@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Fixed
+- **With a diverged goal.yaml, `status --json` budget limits come from the recorded locked snapshot, never the edited file; without a snapshot the limits are omitted with an additive `budgetReason`, the same rule as criteria and steps (T377).**
+
 ## 0.14.6 — 2026-12-25
 
 Ships the Stop fast-path probe that CLEO asked for, along with progress reports, checkpoints and a stronger write guard. `activeGoalForSession` (and `ocg active --session <id> --json`) answers in about 20 ms in-process whether a Stop has goal work, so CLEO can skip the tick when the answer is `none` (T355). `ocg start` records the launching lead as the run's parent (T263). Agents on tick harnesses can record progress with `ocg progress` (T366, T372), budget stops write a host checkpoint (T365), and crashes mid-write are repaired (T370). A budget-limited run stays unchanged by later Stops, and a confirmed amendment resumes it (T364, T367). `status --json` returns the locked plan steps and the last progress note (T368), and an edited `goal.yaml` no longer supplies the plan, the criteria or the verification to the tick, or the steps and criteria to status (T373). With a goal live, the write guard now also refuses `find` and `xargs` removals, `git clean` and `git stash` on the store, `bash -c` strings, heredoc runners and removals of the store's parents, while notes and ordinary commands still run. The guard PRs' replays of more than 548,000 recorded commands lost no refusal (T360, T363, T371).
