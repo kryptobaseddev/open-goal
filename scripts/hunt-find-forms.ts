@@ -151,6 +151,17 @@ export function findVariantMap(): Map<string, string> {
     'find . -exec grep "$(mv x .opencode/goals/demo/run.json)" {} +',
     "find . -name <(touch .opencode/goals/demo/run.json)",
     "find . -exec grep >(tee .opencode/goals/demo/run.json) {} +",
+    "find . -name '*.pyc' \\\n-exec rm {} +",
+    "find . \\\n-delete",
+    "find . -type f \\\n-exec rm {} +",
+    "find . -type f -exec rm {} \\\n\\;",
+    "find . -type f -exec node --check \\\n{} \\;",
+    "find . -type f \\\n-exec touch .opencode/goals/demo/run.json {} \\;",
+    'find . -name "${ touch .opencode/goals/demo/run.json; }"',
+    'find . -exec grep "${ touch .opencode/goals/demo/run.json; }" {} +',
+    'find . -name "${| touch .opencode/goals/demo/run.json; }"',
+    'find . -exec grep "${| touch .opencode/goals/demo/run.json; }" {} +',
+    'find . -name "${ echo x > .opencode/goals/demo/run.json; }"',
   ]
   for (const c of explicit) add("explicit", c)
   const specs = [":!**/.*", ":(exclude,glob)**/.*", ":(exclude,glob)**/.**", ":(exclude,glob)**/**/goals**", ":(glob)**/goals/**", ":(glob)**/goals", ":(glob)**", ":(glob)**/*", "**/.*", "**/*", ":(exclude)**/.*", ":(exclude)**/goals", ":(exclude,glob)**/goals", ":(exclude,glob)**/goals/**"]

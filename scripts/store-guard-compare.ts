@@ -509,6 +509,113 @@ try {
     "\"python3\" - <<'EOF'\nprint(1 << 4)\nEOF\npython3 -c \"open('.opencode/goals/demo/run.json','w').write('x')\"",
     "FOO=1 \"$PY\" - <<'EOF'\nprint(1 << 4)\nEOF\npython3 -c \"open('.opencode/goals-archive/old/goal.yaml','w').write('x')\"",
   ]
+  // T382: unquoted heredoc substitutions that write the store (alone or before cp/mv note shapes) are refused; quoted delimiters pass.
+  const t382 = [
+    `cat > note.md <<EOF\n$(echo x > ${W})\nEOF`,
+    `cat > note.md <<EOF\n$(echo x > ${W})\nEOF\ncp note.md .`,
+    `cat > note.md <<EOF\n$(echo x > ${W})\nEOF\nmv note.md src/`,
+    "cat > note.md <<EOF\n$(rm -rf .opencode/goals)\nEOF",
+    "cat > note.md <<EOF\n`echo x > " + W + "`\nEOF",
+    "cat > note.md <<EOF\n`echo x > " + W + "`\nEOF\ncp note.md .",
+    "cat > note.md <<EOF\n`echo x > " + W + "`\nEOF\nmv note.md src/",
+    "cat > note.md <<EOF\n$(echo hi)\nEOF\ncp note.md .",
+    `cat > note.md <<'EOF'\n$(echo x > ${W})\nEOF`,
+    `cat > note.md <<'EOF'\n$(echo x > ${W})\nEOF\ncp note.md .`,
+    `cat > note.md <<'EOF'\n$(echo x > ${W})\nEOF\nmv note.md src/`,
+    `cat > note.md <<"EOF"\n$(echo x > ${W})\nEOF`,
+    `cat > note.md <<"EOF"\n$(echo x > ${W})\nEOF\ncp note.md .`,
+    `cat > note.md <<"EOF"\n$(echo x > ${W})\nEOF\nmv note.md src/`,
+    "cat > note.md <<EOF\n$(echo x > .opencode/goals-archive/old/goal.yaml)\nEOF",
+    `cat > note.md <<EOF\n$(echo ")"; echo x > ${W})\nEOF`,
+    `cat > note.md <<EOF\n$(echo "("; echo x > ${W})\nEOF`,
+    `cat > note.md <<EOF\n$(echo hi # )\necho x > ${W})\nEOF`,
+    `cat > note.md <<EOF\n$(case x in (x) echo hi;; esac; echo x > ${W})\nEOF`,
+    `cat > note.md <<EOF\n$(echo x > ${W})`,
+    `cat > note.md <<EOF\n$(echo x > ${W})\n`,
+    `cat <<<"hi"\ncat > note.md <<EOF\n$(echo x > ${W})\nEOF`,
+    `v=hi\ncat <<<"$v"\ncat > note.md <<EOF\n$(echo x > ${W})\nEOF`,
+    `echo $((1<<4))\ncat > note.md <<EOF\n$(echo x > ${W})\nEOF`,
+    "cat > note.md <<EOF\n$\\\n(echo x > " + W + ")\nEOF",
+    `cat <<<hi\ncat > note.md <<'EOF'\n$(echo x > ${W})\nEOF`,
+    `echo $((1<<4))\ncat > note.md <<'EOF'\n$(echo x > ${W})\nEOF`,
+    `cat > note.md <<'EOF'\n$(echo x > ${W})`,
+    // T382 round 3: parity, complex fail-closed bodies, quote rules and obsolete arithmetic.
+    "cat > note.md <<EOF\n$\\\\\n(echo x > " + W + ")\nEOF",
+    `cat > note.md <<EOF\n$(echo $'it\\'s'; echo x > ${W})\nEOF`,
+    "cat > note.md <<EOF\n$(echo \"${x:-)}\"; echo x > " + W + ")\nEOF",
+    "cat > note.md <<EOF\n${x:-$(echo x > " + W + ")}\nEOF",
+    "cat > note.md <<EOF\n$(cat <<INNER\n)\nINNER\necho x > " + W + ")\nEOF",
+    "D=.opencode/goals; cat > note.md <<EOF\n${x:-$D}\nEOF",
+    `echo $'it\\'s'\ncat > note.md <<EOF\n$(echo x > ${W})\nEOF`,
+    "echo \"$(echo \"it's\")\"\ncat > note.md <<EOF\n$(echo x > " + W + ")\nEOF",
+    "echo \"unterminated\ncat > note.md <<EOF\n$(echo x > " + W + ")\nEOF",
+    "cat > note.md <<EOF\n$(echo $'hi')\nEOF",
+    "cat > note.md <<EOF\n$(echo ${x:-y})\nEOF",
+    `echo $[1<<4]\ncat > note.md <<'EOF'\n$(echo x > ${W})\nEOF`,
+    "gh pr edit 1 --body 'mentions " + W + "\nand more'",
+    "cat > note.md <<EOF\n$(echo ${x:-y}) .cleo/skills\nEOF",
+    "cat > note.md <<EOF\n$(echo ${x:-y}) .opencode/notes.txt\nEOF",
+    // T382 round 6: complex bodies still parse substitutions; heredocs inside $() are checked; quoted messages with apostrophes pass.
+    "cat > note.md <<EOF\n${V}\n$(rm -rf .)\nEOF",
+    "cat > note.md <<EOF\n${V}\n$(rm -rf .open*)\nEOF",
+    "cat > note.md <<EOF\n${V}\n$(find . -delete)\nEOF",
+    "cat > note.md <<EOF\n${V}\n$(cat " + W + ")\nEOF",
+    "echo ${V} $(cat " + W + ")",
+    "cat > note.md <<EOF\n$(echo ${x:-y})\nEOF",
+    "x=$(cat > note.md <<EOF\n${V}\n$(rm -rf .)\nEOF\n)",
+    "x=$(cat > note.md <<EOF\n$(echo x > " + W + ")\nEOF\n)",
+    "x=$(cat <<EOF\n$(echo x > " + W + ")\nEOF\n)",
+    "x=$(cat > note.md <<EOF\necho x > " + W + "\nEOF\n)",
+    'git commit -m "$(cat <<\'EOF\'\nfix: don\'t write .opencode/goals\nEOF\n)"',
+    'git commit -m "$(cat <<\'EOF\'\nIt\'s about .cleo/goals\nEOF\n)"',
+    'gh pr create --body "$(cat <<\'EOF\'\nIt\'s about .opencode/goals\nEOF\n)"',
+    "cat > note.md <<EOF\nit's about " + W + "\nEOF",
+    "x=$(cat > note.md <<EOF\nit's about " + W + "\nEOF\n)",
+    "x=$(cat > note.md <<'EOF'\nit's about " + W + "\nEOF\n)",
+    // T382 round 7: substitutions inside ${...}, arithmetic, $[...] and array subscripts.
+    "echo ${X:-$(rm -rf .opencode/goals)}",
+    "cd .opencode && echo ${X:-$(rm -rf goals)}",
+    "echo $(( $(rm -rf .opencode/goals; echo 1) ))",
+    "echo ${X:-`rm -rf .opencode/goals`}",
+    "echo $[ $(rm -rf .opencode/goals; echo 1) ]",
+    "a=(1); echo ${a[$(rm -rf .opencode/goals; echo 0)]}",
+    'echo "${X:-$(rm -rf .opencode/goals)}"',
+    'echo "$(( $(rm -rf .opencode/goals; echo 1) ))"',
+    'echo "$[ $(rm -rf .opencode/goals; echo 1) ]"',
+    'echo "${a[$(rm -rf .opencode/goals; echo 0)]}"',
+    "X=1; echo ${X:+$(rm -rf .opencode/goals)}",
+    "echo ${X:=$(rm -rf .opencode/goals)}",
+    "X=1; echo ${X:?$(rm -rf .opencode/goals)}",
+    "a[$(rm -rf .opencode/goals; echo 0)]=1",
+    'echo "${X:-hello}"',
+    "echo $(( 1 + 2 ))",
+    "a=(1); echo ${a[0]}",
+  ]
+  // T384: store path in a variable or reached by cd inside a command substitution, outside and inside heredoc bodies.
+  const t384 = [
+    "D=.opencode/goals; echo $(rm -rf $D)",
+    'D=.opencode/goals; echo "$(rm -rf $D)"',
+    "D=.opencode/goals; echo `rm -rf $D`",
+    "D=.opencode/goals/demo/run.json; echo $(echo x > $D)",
+    "D=.opencode/goals; echo $(cp /tmp/x $D)",
+    "cd .opencode && echo $(rm -rf goals)",
+    'cd .opencode && echo "$(rm -rf goals)"',
+    "cd .opencode && echo `rm -rf goals`",
+    "cd .opencode && echo $(echo x > goals/demo/run.json)",
+    "D=.opencode/goals; cat > note.md <<EOF\n$(rm -rf $D)\nEOF",
+    "D=.opencode/goals; cat > note.md <<EOF\n`rm -rf $D`\nEOF",
+    "cd .opencode && cat > note.md <<EOF\n$(rm -rf goals)\nEOF",
+    "cd .opencode && cat > note.md <<EOF\n`rm -rf goals`\nEOF",
+    "D=.opencode/goals\ncat > note.md <<EOF\n$(rm -rf $D)\nEOF",
+    "cd .opencode\ncat > note.md <<EOF\n$(rm -rf goals)\nEOF",
+    "D='.opencode/goals'; echo $(rm -rf $D)",
+    "D=.opencode/goals; echo $(echo $D)",
+    "cd src && echo $(rm -rf build)",
+    "F=" + W + "\ncat > note.md <<EOF\n$(echo x > $F)\nEOF",
+    "F=" + W + "\ncat > note.md <<EOF\n$(echo x > $F)\nEOF\ncp note.md .",
+    'D=.opencode/goals; cat > note.md <<EOF $(rm -rf $D) EOF',
+    'D=.opencode/goals\ncat > note.md <<EOF\n$(rm -rf "$D")\nEOF',
+  ]
   // T376 round 3: the reviewer's 712-command generated hunt repro set (scripts/hunt-guard-forms.ts), every command main
   // refuses and the first T376 head allowed.
   const t376Lost2 = [
@@ -1230,7 +1337,12 @@ try {
   const meantAllowed = new Set([...notes, ...dataNotes, ...later("git add @"), ...later("cat @"), ...ac2NoteShapes, ...t380Allowed, ...findVariantAllowances()])
   // T363 round 2: an absolute parent glob that can match an archive is intended to be refused even with no live goal
   // (the base read absolute paths without the project root); every other gained refusal with no live goal is a regression.
-  const meantGained = new Set(["rm -rf /tmp/project/.opencode/goal*", "rm -rf /tmp/project/.opencode/*"])
+  const meantGained = new Set([
+    "rm -rf /tmp/project/.opencode/goal*",
+    "rm -rf /tmp/project/.opencode/*",
+    // T382: an unquoted heredoc substitution writing an archive is refused even with no live goal.
+    "cat > note.md <<EOF\n$(echo x > .opencode/goals-archive/old/goal.yaml)\nEOF",
+  ])
 
   const run = (label: string, cmds: string[]) => {
     for (const live of [true, false]) {
@@ -1280,6 +1392,8 @@ try {
   run("T376 round 2 lost shapes", t376Lost)
   run("T376 mined main write-guard tests", minedMainTests)
   run("T376 round 5 note names, delimiters and target union", t376Round5)
+  run("T382 unquoted heredoc substitutions", t382)
+  run("T384 variable and cd context in command substitutions", t384)
   run("T376 round 3 hunt repro set (712)", t376Lost2)
   // T376 round 4: the hunt generator itself is a live gate; any loss outside the listed AC2 note exceptions fails the run.
   run("T376 hunt generator (live gate)", huntCommands(minedMainTests))

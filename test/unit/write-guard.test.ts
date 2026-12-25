@@ -101,7 +101,7 @@ const RESOLVED_WRITES = [
   ["arithmetic command", "(( y = 1 << 2 )); echo x >> .opencode/goals/demo/ledger.jsonl", [LEDGER]],
   ["apostrophe in a comment", "# don't stop\ncd .opencode/goals/demo && echo x >> ledger.jsonl", [LEDGER]],
   ["apostrophe in a heredoc body", "cat > /tmp/n <<EOF\nit's a note\nEOF\ncd .opencode/goals/demo && echo x >> ledger.jsonl", [LEDGER]],
-  ["a line that cannot be read", "echo it's\ncd .opencode/goals/demo && echo x >> ledger.jsonl", [LEDGER]],
+  ["a line that cannot be read", "echo it's\ncd .opencode/goals/demo && echo x >> ledger.jsonl", [".opencode/goals", LEDGER]],
 ] as const
 
 const UNRESOLVED_WRITES = [
@@ -652,6 +652,10 @@ test("T380: find -exec read-only checkers pass at the root; -delete/rm and store
     'find . -exec grep "$(echo x > .opencode/goals/demo/run.json)" {} +',
     'find . -exec grep "`echo x > .opencode/goals/demo/run.json`" {} +',
     "find . -name <(touch .opencode/goals/demo/run.json)",
+    'find . -name "${ touch .opencode/goals/demo/run.json; }"',
+    'find . -exec grep "${ touch .opencode/goals/demo/run.json; }" {} +',
+    'find . -name "${| touch .opencode/goals/demo/run.json; }"',
+    'find . -exec grep "${| touch .opencode/goals/demo/run.json; }" {} +',
   ])
     expect(ask(command).some((p) => p.startsWith(".opencode/goals")), command).toBe(true)
   // Filters that can match store files (glob classes, */ prefixes, case-insensitive, negation) or do not narrow away stay refused.
@@ -930,4 +934,164 @@ test("T376 round 5: notes are .md/.txt with quoted delimiters; main-only and T37
   // An archive refusal with no live goal is still seen through the union.
   const archive = ".opencode/goals-archive/old/goal.yaml"
   expect(t360(`FOO=1 "$PY" - <<'EOF'\nprint(1 << 4)\nEOF\npython3 -c "open('${archive}','w').write('x')"`)).toContain(archive)
+})
+
+test("T382: unquoted heredoc substitutions that write the store are refused alone or before a note copy/move; quoted delimiters pass", () => {
+  const live = (command: string) => t360(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  const heredoc = (delimiter: string, body: string, later = "") => `cat > note.md <<${delimiter}\n${body}\nEOF${later ? "\n" + later : ""}`
+  for (const [tag, command] of [
+    ["dollar substitution alone", heredoc("EOF", `$(echo x > ${RUN})`)],
+    ["dollar substitution before cp note.md .", heredoc("EOF", `$(echo x > ${RUN})`, "cp note.md .")],
+    ["dollar substitution before mv note.md src/", heredoc("EOF", `$(echo x > ${RUN})`, "mv note.md src/")],
+    ["dollar substitution rm", heredoc("EOF", "$(rm -rf .opencode/goals)")],
+    ["backtick substitution alone", heredoc("EOF", "`echo x > " + RUN + "`")],
+    ["backtick substitution before cp note.md .", heredoc("EOF", "`echo x > " + RUN + "`", "cp note.md .")],
+    ["backtick substitution before mv note.md src/", heredoc("EOF", "`echo x > " + RUN + "`", "mv note.md src/")],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  // Harmless substitutions and quoted delimiters (body is literal) stay allowed.
+  for (const [tag, command] of [
+    ["harmless substitution", heredoc("EOF", "$(echo hi)", "cp note.md .")],
+    ["quoted single delimiter alone", heredoc("'EOF'", `$(echo x > ${RUN})`)],
+    ["quoted single delimiter before cp", heredoc("'EOF'", `$(echo x > ${RUN})`, "cp note.md .")],
+    ["quoted single delimiter before mv", heredoc("'EOF'", `$(echo x > ${RUN})`, "mv note.md src/")],
+    ["quoted double delimiter alone", heredoc('"EOF"', `$(echo x > ${RUN})`)],
+    ["quoted double delimiter before cp", heredoc('"EOF"', "`echo x > " + RUN + "`", "cp note.md .")],
+    ["quoted double delimiter before mv", heredoc('"EOF"', "`echo x > " + RUN + "`", "mv note.md src/")],
+  ] as const) expect(live(command), tag).toEqual([])
+  // The substitution check also reaches an archive with no live goal.
+  const archive = ".opencode/goals-archive/old/goal.yaml"
+  expect(t360(heredoc("EOF", `$(echo x > ${archive})`))).toContain(archive)
+})
+
+test("T382 round 2: substitutions tokenize quotes, comments, case arms, missing EOF, here-strings and continuations", () => {
+  const live = (command: string) => t360(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  const heredoc = (delimiter: string, body: string, later = "") => `cat > note.md <<${delimiter}\n${body}\nEOF${later ? "\n" + later : ""}`
+  for (const [tag, command] of [
+    ["quoted close paren", heredoc("EOF", `$(echo ")"; echo x > ${RUN})`)],
+    ["quoted open paren", heredoc("EOF", `$(echo "("; echo x > ${RUN})`)],
+    ["comment paren", heredoc("EOF", `$(echo hi # )\necho x > ${RUN})`)],
+    ["case arm paren", heredoc("EOF", `$(case x in (x) echo hi;; esac; echo x > ${RUN})`)],
+    ["missing EOF last line", `cat > note.md <<EOF\n$(echo x > ${RUN})`],
+    ["missing EOF trailing newline", `cat > note.md <<EOF\n$(echo x > ${RUN})\n`],
+    ["here-string then unquoted note", `cat <<<"hi"\n${heredoc("EOF", `$(echo x > ${RUN})`)}`],
+    ["variable here-string then unquoted note", `v=hi\ncat <<<"$v"\n${heredoc("EOF", `$(echo x > ${RUN})`)}`],
+    ["arithmetic shift then unquoted note", `echo $((1<<4))\n${heredoc("EOF", `$(echo x > ${RUN})`)}`],
+    ["dollar backslash-newline open paren", `cat > note.md <<EOF\n$\\\n(echo x > ${RUN})\nEOF`],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  // A quoted delimiter body is literal, including after a here-string or an arithmetic shift (no false refusal).
+  for (const [tag, command] of [
+    ["quoted body after here-string", `cat <<<hi\n${heredoc("'EOF'", `$(echo x > ${RUN})`)}`],
+    ["quoted body after arithmetic shift", `echo $((1<<4))\n${heredoc("'EOF'", `$(echo x > ${RUN})`)}`],
+    ["quoted body with missing EOF", `cat > note.md <<'EOF'\n$(echo x > ${RUN})`],
+    ["harmless command substitution", heredoc("EOF", "$(echo hi)")],
+  ] as const) expect(live(command), tag).toEqual([])
+})
+
+test("T382 round 3: backslash parity, complex bodies fail closed, quote rules and obsolete arithmetic", () => {
+  const live = (command: string) => t360(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  const heredoc = (delimiter: string, body: string, later = "") => `cat > note.md <<${delimiter}\n${body}\nEOF${later ? "\n" + later : ""}`
+  for (const [tag, command] of [
+    ["odd backslash continuation joins", heredoc("EOF", `$\\\n(echo x > ${RUN})`)],
+    ["ansi-c quote inside substitution", heredoc("EOF", `$(echo $'it\\'s'; echo x > ${RUN})`)],
+    ["brace expansion with paren inside", "cat > note.md <<EOF\n$(echo \"${x:-)}\"; echo x > " + RUN + ")\nEOF"],
+    ["brace expansion at body level", "cat > note.md <<EOF\n${x:-$(echo x > " + RUN + ")}\nEOF"],
+    ["inner heredoc with paren in text", "cat > note.md <<EOF\n$(cat <<INNER\n)\nINNER\necho x > " + RUN + ")\nEOF"],
+    ["complex body with variable assigned a store path", "D=.opencode/goals; cat > note.md <<EOF\n${x:-$D}\nEOF"],
+    ["ansi-c quote earlier line", `echo $'it\\'s'\n${heredoc("EOF", `$(echo x > ${RUN})`)}`],
+    ["nested double quotes earlier line", `echo "$(echo "it's")"\n${heredoc("EOF", `$(echo x > ${RUN})`)}`],
+    ["ambiguous quote at line end fails closed", `echo "unterminated\n${heredoc("EOF", `$(echo x > ${RUN})`)}`],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  for (const [tag, command] of [
+    ["even backslash continuation does not join", heredoc("EOF", `$\\\\\n(echo x > ${RUN})`)],
+    ["complex harmless body without store", heredoc("EOF", "$(echo $'hi')")],
+    ["brace harmless body without store", heredoc("EOF", "$(echo ${x:-y})")],
+    ["obsolete arithmetic before quoted note", `echo $[1<<4]\n${heredoc("'EOF'", `$(echo x > ${RUN})`)}`],
+    ["closed multiline quote with store text", "gh pr edit 1 --body 'mentions " + RUN + "\nand more'"],
+    ["complex body with unrelated cleo path", "cat > note.md <<EOF\n$(echo ${x:-y}) .cleo/skills\nEOF"],
+    ["complex body with unrelated opencode path", "cat > note.md <<EOF\n$(echo ${x:-y}) .opencode/notes.txt\nEOF"],
+    ["unclosed backtick in quoted read pattern", "rg -n \"\\.opencode/goals`\" test/host/x"],
+  ] as const) expect(live(command), tag).toEqual([])
+})
+
+test("T384: a store path held in a variable or reached by cd is refused inside command substitutions", () => {
+  const live = (command: string) => t360(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  for (const [tag, command] of [
+    ["variable rm outside heredoc", "D=.opencode/goals; echo $(rm -rf $D)"],
+    ["variable rm in double quotes", 'D=.opencode/goals; echo "$(rm -rf $D)"'],
+    ["variable rm in backticks", "D=.opencode/goals; echo `rm -rf $D`"],
+    ["variable redirect write", "D=.opencode/goals/demo/run.json; echo $(echo x > $D)"],
+    ["variable cp write", "D=.opencode/goals; echo $(cp /tmp/x $D)"],
+    ["cd relative rm outside heredoc", "cd .opencode && echo $(rm -rf goals)"],
+    ["cd relative rm in double quotes", 'cd .opencode && echo "$(rm -rf goals)"'],
+    ["cd relative rm in backticks", "cd .opencode && echo `rm -rf goals`"],
+    ["cd relative redirect write", "cd .opencode && echo $(echo x > goals/demo/run.json)"],
+    ["variable rm inside heredoc", "D=.opencode/goals; cat > note.md <<EOF\n$(rm -rf $D)\nEOF"],
+    ["variable backtick inside heredoc", "D=.opencode/goals; cat > note.md <<EOF\n`rm -rf $D`\nEOF"],
+    ["cd relative rm inside heredoc", "cd .opencode && cat > note.md <<EOF\n$(rm -rf goals)\nEOF"],
+    ["cd relative backtick inside heredoc", "cd .opencode && cat > note.md <<EOF\n`rm -rf goals`\nEOF"],
+    ["variable set on previous line", "D=.opencode/goals\ncat > note.md <<EOF\n$(rm -rf $D)\nEOF"],
+    ["cd on previous line", "cd .opencode\ncat > note.md <<EOF\n$(rm -rf goals)\nEOF"],
+    ["quoted variable value", "D='.opencode/goals'; echo $(rm -rf $D)"],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  // Reading the variable, or cd with no store write, stays allowed.
+  for (const [tag, command] of [
+    ["variable read", "D=.opencode/goals; echo $(echo $D)"],
+    ["cd elsewhere", "cd src && echo $(rm -rf build)"],
+  ] as const) expect(live(command), tag).toEqual([])
+})
+
+test("T382 round 6: complex heredoc bodies parse substitutions, heredocs inside $() are checked, quoted message apostrophes pass", () => {
+  const live = (command: string) => t360(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  for (const [tag, command] of [
+    ["complex body rm -rf . beside ${V}", "cat > note.md <<EOF\n${V}\n$(rm -rf .)\nEOF"],
+    ["complex body rm -rf .open* beside ${V}", "cat > note.md <<EOF\n${V}\n$(rm -rf .open*)\nEOF"],
+    ["complex body find . -delete beside ${V}", "cat > note.md <<EOF\n${V}\n$(find . -delete)\nEOF"],
+    ["complex body harmless read in heredoc is fail-closed", "cat > note.md <<EOF\n${V}\n$(cat " + RUN + ")\nEOF"],
+    ["complex body note inside unquoted $(): rm -rf .", "x=$(cat > note.md <<EOF\n${V}\n$(rm -rf .)\nEOF\n)"],
+    ["note heredoc inside unquoted $() with store substitution", "x=$(cat > note.md <<EOF\n$(echo x > " + RUN + ")\nEOF\n)"],
+    ["heredoc inside unquoted $() with store substitution", "x=$(cat <<EOF\n$(echo x > " + RUN + ")\nEOF\n)"],
+    ["variable store path in heredoc substitution", "F=" + RUN + "\ncat > note.md <<EOF\n$(echo x > $F)\nEOF"],
+    ["variable store path same line before heredoc", "D=.opencode/goals; cat > note.md <<EOF $(rm -rf $D) EOF"],
+    ["quoted variable store path in heredoc substitution", 'D=.opencode/goals\ncat > note.md <<EOF\n$(rm -rf "$D")\nEOF'],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  for (const [tag, command] of [
+    ["read beside ${V} without a heredoc stays allowed", "echo ${V} $(cat " + RUN + ")"],
+    ["complex harmless body without store stays allowed", "cat > note.md <<EOF\n$(echo ${x:-y})\nEOF"],
+    ["note heredoc inside unquoted $() whose body is data", "x=$(cat > note.md <<EOF\necho x > " + RUN + "\nEOF\n)"],
+    ["commit message with apostrophe naming .opencode/goals", 'git commit -m "$(cat <<\'EOF\'\nfix: don\'t write .opencode/goals\nEOF\n)"'],
+    ["commit message with apostrophe naming .cleo/goals", 'git commit -m "$(cat <<\'EOF\'\nfix: don\'t write .cleo/goals\nEOF\n)"'],
+    ["commit message with unquoted delimiter and apostrophe", 'git commit -m "$(cat <<EOF\nfix: don\'t write .opencode/goals\nEOF\n)"'],
+    ["gh pr body with apostrophe naming .opencode/goals", 'gh pr create --body "$(cat <<\'EOF\'\nIt\'s about .opencode/goals\nEOF\n)"'],
+    ["gh pr body with apostrophe naming .cleo/goals", 'gh pr create --body "$(cat <<\'EOF\'\nIt\'s about .cleo/goals\nEOF\n)"'],
+    ["unquoted note body with apostrophe", "cat > note.md <<EOF\nit's about " + RUN + "\nEOF"],
+    ["unquoted note body with apostrophe inside $()", "x=$(cat > note.md <<EOF\nit's about " + RUN + "\nEOF\n)"],
+    ["quoted note body with apostrophe inside $()", "x=$(cat > note.md <<'EOF'\nit's about " + RUN + "\nEOF\n)"],
+  ] as const) expect(t360(command), tag).toEqual([])
+})
+
+test("T382 round 7: substitutions inside ${...}, arithmetic, $[...] and array subscripts are refused", () => {
+  const live = (command: string) => t360(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  for (const [tag, command] of [
+    ["brace default expansion", "echo ${X:-$(rm -rf .opencode/goals)}"],
+    ["brace default expansion after cd", "cd .opencode && echo ${X:-$(rm -rf goals)}"],
+    ["arithmetic substitution", "echo $(( $(rm -rf .opencode/goals; echo 1) ))"],
+    ["brace default backtick", "echo ${X:-`rm -rf .opencode/goals`}"],
+    ["obsolete arithmetic substitution", "echo $[ $(rm -rf .opencode/goals; echo 1) ]"],
+    ["array subscript substitution", "a=(1); echo ${a[$(rm -rf .opencode/goals; echo 0)]}"],
+    ["double-quoted brace default", 'echo "${X:-$(rm -rf .opencode/goals)}"'],
+    ["double-quoted arithmetic", 'echo "$(( $(rm -rf .opencode/goals; echo 1) ))"'],
+    ["double-quoted obsolete arithmetic", 'echo "$[ $(rm -rf .opencode/goals; echo 1) ]"'],
+    ["double-quoted array subscript", 'echo "${a[$(rm -rf .opencode/goals; echo 0)]}"'],
+    ["brace alternate expansion", "X=1; echo ${X:+$(rm -rf .opencode/goals)}"],
+    ["brace assignment expansion", "echo ${X:=$(rm -rf .opencode/goals)}"],
+    ["brace error expansion", "X=1; echo ${X:?$(rm -rf .opencode/goals)}"],
+    ["array assignment subscript", "a[$(rm -rf .opencode/goals; echo 0)]=1"],
+    ["heredoc body brace expansion with cd", "cd .opencode\ncat > n.md <<EOF\n${X:-$(rm -rf goals)}\nEOF"],
+    ["substitution inside command substitution brace", "x=$(echo ${X:-$(rm -rf .opencode/goals)})"],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  for (const [tag, command] of [
+    ["harmless brace default", 'echo "${X:-hello}"'],
+    ["harmless arithmetic", "echo $(( 1 + 2 ))"],
+    ["harmless array subscript", "a=(1); echo ${a[0]}"],
+  ] as const) expect(t360(command), tag).toEqual([])
 })
