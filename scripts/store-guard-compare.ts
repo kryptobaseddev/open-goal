@@ -139,6 +139,12 @@ try {
     "git clean -fdx :", "git stash push -u -- :", "git clean -fdx -- ':(icase).OPENCODE'", "git stash push -u -- ':(icase).OPENCODE'",
     "git clean -fdx -- ':!.opencode/goals'", "git stash push -u -- ':!.opencode/goals'", "git clean -fdx -- ':(exclude).opencode/goals'",
     'rm -rf "$HOME"', "rm -rf {.opencode,dist}", "find .. -delete", "rm -rf {dist,build}", "find src -delete",
+    // T375 round 2: wildcard exclusions only spare when they cover files below the store; :/! and :: magic; goal.yaml globs.
+    "git clean -fdx -- ':!*goals'", "git stash push -u -- ':!*goals'", "git clean -fdx -- ':!**/goals'",
+    "git clean -fdx -- ':!.opencode/goal?'", "git clean -fdx -- ':!*.opencode'", "git clean -fdx -- ':(exclude,glob)*'",
+    "git clean -fdx -- ':(exclude,attr:foo)'", "git clean -fdx -- ':/!src'", "git stash push -u -- ':/^src'",
+    "git clean -fdx -- '::'", "git clean -fdx -- '*.yaml'", "git clean -fdx -- '*goal.yaml'", "git clean -fdx -- '**/goal.yaml'",
+    "rm -rf ${PWD}/{.opencode,dist}",
   ]
   // Lost refusals the working tree means: mkdir of a store, and a heredoc note that is never run.
   const notes = ["mkdir -p .opencode/goals", "mkdir -p .opencode/goals/", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF\ngit add notes.md"]

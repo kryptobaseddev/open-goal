@@ -512,6 +512,50 @@ test("T375: an exclusion spares the store only when it covers the whole store fo
   expect(ask("find src -delete")).toEqual([])
 })
 
+test("T375 round 2: wildcard exclusions spare the store only when they also cover every file below it; :/! and :: are git magic", () => {
+  const base = scratchDir()
+  const project = join(base, "project")
+  mkdirSync(join(project, ".opencode", "goals", "demo"), { recursive: true })
+  mkdirSync(join(project, ".git"), { recursive: true })
+  mkdirSync(join(project, "src"))
+  const ask = (command: string) => shellWriteTargets(command, R3_STORE, [], "", [], project)
+  const wildcardExcludes = [
+    ":!*goals", ":!*/goals", ":!**/goals", ":!.opencode/goal?", ":!.opencode/goal[s]",
+    ":!*.opencode", ":!.opencod?", ":!?opencode",
+    ":(exclude,glob)*", ":(exclude,glob)**/goals", ":(exclude,attr:foo)",
+  ]
+  for (const spec of wildcardExcludes) {
+    for (const command of [`git clean -fdx -- '${spec}'`, `git stash push -u -- '${spec}'`])
+      expect(ask(command), command).toContain(".opencode/goals")
+  }
+  for (const spec of [":/!src", ":/^src", "::"]) {
+    for (const command of [`git clean -fdx -- '${spec}'`, `git stash push -u -- '${spec}'`])
+      expect(ask(command), command).toContain(".opencode/goals")
+  }
+  for (const spec of ["*.yaml", "*goal.yaml", "**/goal.yaml"]) {
+    expect(ask(`git clean -fdx -- '${spec}'`), spec).toContain(".opencode/goals")
+    expect(ask(`git stash push -u -- '${spec}'`), spec).toContain(".opencode/goals")
+  }
+  // Exclusions that really cover the whole store folder and its files still spare it.
+  for (const command of [
+    "git clean -fdx -- ':!.opencode/goals'",
+    "git clean -fdx -- ':(exclude,literal).opencode/goals'",
+    "git clean -fdx -- ':!.opencode/goal*'",
+    "git clean -fdx -- ':!**'",
+  ])
+    expect(ask(command), command).toEqual([])
+  // Brace expansion after a parameter expansion (${PWD}/{...}) still resolves the store parent.
+  expect(ask("rm -rf ${PWD}/{.opencode,dist}")).toContain(".opencode/goals")
+  expect(ask("rm -rf {.opencode,dist}")).toContain(".opencode/goals")
+  expect(ask("rm -rf {dist,build}")).toEqual([])
+  // Ancestor reach 1 stays limited to unfiltered find -delete; checkouts, chmod and filtered find keep main's pass.
+  expect(ask("find .. -delete")).toContain(".opencode/goals")
+  expect(ask("find .. -name '*.pyc' -delete")).toEqual([])
+  expect(ask("git checkout -- ..")).toEqual([])
+  expect(ask("git restore ..")).toEqual([])
+  expect(ask("chmod -R u+w ..")).toEqual([])
+})
+
 test("T363: sudo options (sudo -u root, -n, --user=root) are skipped like a plain sudo prefix", () => {
   for (const command of [
     "sudo -u root rm -rf .opencode/goals",

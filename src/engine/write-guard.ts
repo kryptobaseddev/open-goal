@@ -437,39 +437,42 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   // `reach`: 0 the path alone; 1 a parent of a live store too (find, xargs, git, chmod -R); 2 the project root as well (rm, mv).
   // A parent answers a live store only: an archive is guarded for writes into it, not for a parent's removal.
   // `baseDir` resolves relative operands (git -C moves git's cwd); `skipArchives` keeps archives out of git clean and stash.
-  // T375: shell brace expansion: a word with a comma group {.opencode,dist} stands for each alternative.
-  const braceExpand = (word: string): string[] => {
-    const open = word.indexOf("{")
-    if (open < 0) return [word]
-    let depth = 0
-    let close = -1
-    for (let i = open; i < word.length; i++) {
-      if (word[i] === "{") depth++
-      else if (word[i] === "}" && --depth === 0) { close = i; break }
+  // T375 round 2: shell brace expansion for any comma group ({.opencode,dist}, ${PWD}/{...}), skipping ${VAR}.
+  const braceExpand = (word: string, depth = 0): string[] => {
+    if (depth > 8) return [word]
+    for (let open = 0; open < word.length; open++) {
+      if (word[open] !== "{" || (open > 0 && word[open - 1] === "$")) continue
+      let nest = 0
+      let close = -1
+      for (let i = open; i < word.length; i++) {
+        if (word[i] === "{") nest++
+        else if (word[i] === "}" && --nest === 0) { close = i; break }
+      }
+      if (close < 0) continue
+      const body = word.slice(open + 1, close)
+      const parts: string[] = []
+      let inner = 0
+      let start = 0
+      let comma = false
+      for (let i = 0; i < body.length; i++) {
+        const c = body[i]!
+        if (c === "{") inner++
+        else if (c === "}") inner--
+        else if (c === "," && inner === 0) { parts.push(body.slice(start, i)); start = i + 1; comma = true }
+      }
+      parts.push(body.slice(start))
+      if (!comma) continue
+      const pre = word.slice(0, open)
+      const post = word.slice(close + 1)
+      return parts.flatMap((part) => braceExpand(pre + part + post, depth + 1))
     }
-    if (close < 0) return [word]
-    const body = word.slice(open + 1, close)
-    const parts: string[] = []
-    let inner = 0
-    let start = 0
-    let comma = false
-    for (let i = 0; i < body.length; i++) {
-      const c = body[i]!
-      if (c === "{") inner++
-      else if (c === "}") inner--
-      else if (c === "," && inner === 0) { parts.push(body.slice(start, i)); start = i + 1; comma = true }
-    }
-    parts.push(body.slice(start))
-    if (!comma) return [word]
-    const pre = word.slice(0, open)
-    const post = word.slice(close + 1)
-    return parts.flatMap((part) => braceExpand(pre + part + post))
+    return [word]
   }
-  const write = (word: string, reach: 0 | 1 | 2 = 0, baseDir: Dir = here, skipArchives = false) => {
+  const write = (word: string, reach: 0 | 1 | 2 = 0, baseDir: Dir = here, skipArchives = false, ancestorRemoval = false) => {
     if (!word || word === "-" || /^&?[0-9]+$/.test(word) || /^\/dev\//.test(word)) return
     if (temporary(word)) return
     const braces = braceExpand(word)
-    if (braces.length > 1) { for (const alt of braces) write(alt, reach, baseDir, skipArchives); return }
+    if (braces.length > 1) { for (const alt of braces) write(alt, reach, baseDir, skipArchives, ancestorRemoval); return }
     // T360: a whole operand that is a variable this command never set may name anything below the cwd, the cwd itself included.
     // T363: $PWD is the cwd itself, so a removal of it at the project root reaches the live stores too; a copy INTO the root
     // (reach 0: cp file "$PWD/") only writes the directory, not the store.
@@ -502,7 +505,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       if (!led && baseDir.base !== undefined) {
         const mapped = mapTarget(spelling, baseDir)
         if (mapped.ancestor) {
-          if (reach >= 1) for (const dir of existingLiveStores()) found.add(dir)
+          if (reach === 2 || ancestorRemoval) for (const dir of existingLiveStores()) found.add(dir)
           return
         }
         if (mapped.outside || mapped.path === undefined) return
@@ -526,7 +529,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     const mapped = mapTarget(value!, baseDir)
     if (mapped.ancestor) {
-      if (reach >= 1) for (const dir of existingLiveStores()) found.add(dir)
+      if (reach === 2 || ancestorRemoval) for (const dir of existingLiveStores()) found.add(dir)
       return
     }
     if (mapped.outside || mapped.path === undefined) return
@@ -597,11 +600,13 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   }
   // T363 round 4: git pathspecs (magic, glob or exclude-only) matched against the store, its ancestors, the root and
   // its ancestors. In git pathspecs * crosses /, unlike shell globs; `:/` and :(...top) anchor at the repo top.
-  // T375: parse the magic flags (icase, literal, exclude, top); a lone `:` is the whole tree. A pathspec matches from
-  // its base (cwd unless top), so a no-slash name only matches at that base, not a component deeper in the path.
-  type GitPathspec = { raw: string; pattern: string; exclude: boolean; top: boolean; magic: boolean; icase: boolean; literal: boolean }
+  // T375 round 2: parse the magic flags (icase, literal, exclude, top, glob, attr); a lone `:` and `::` are the whole
+  // tree, `:/!` and `:/^` are top plus exclude. A pathspec matches from its base (cwd unless top), so a no-slash name
+  // only matches at that base, not a component deeper in the path. `glob` magic stops `*` at `/`.
+  type GitPathspec = { raw: string; pattern: string; exclude: boolean; top: boolean; magic: boolean; icase: boolean; literal: boolean; glob: boolean; attr: boolean }
   const parseGitPathspec = (raw: string): GitPathspec => {
-    if (raw === ":") return { raw, pattern: "", exclude: false, top: true, magic: true, icase: false, literal: false }
+    const plain = { icase: false, literal: false, glob: false, attr: false }
+    if (raw === ":" || raw === "::") return { raw, pattern: "", exclude: false, top: true, magic: true, ...plain }
     if (raw.startsWith(":(")) {
       const close = raw.indexOf(")")
       if (close > 0) {
@@ -614,21 +619,25 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
           magic: true,
           icase: magics.includes("icase"),
           literal: magics.includes("literal"),
+          glob: magics.includes("glob"),
+          attr: magics.some((m) => m === "attr" || m.startsWith("attr:")),
         }
       }
     }
-    if (raw.startsWith(":/")) return { raw, pattern: raw.slice(2), exclude: false, top: true, magic: true, icase: false, literal: false }
-    if (raw.startsWith(":!") || raw.startsWith(":^")) return { raw, pattern: raw.slice(2), exclude: true, top: false, magic: true, icase: false, literal: false }
-    return { raw, pattern: raw, exclude: false, top: false, magic: false, icase: false, literal: false }
+    if (raw.startsWith(":/!") || raw.startsWith(":/^")) return { raw, pattern: raw.slice(3), exclude: true, top: true, magic: true, ...plain }
+    if (raw.startsWith(":/")) return { raw, pattern: raw.slice(2), exclude: false, top: true, magic: true, ...plain }
+    if (raw.startsWith(":!") || raw.startsWith(":^")) return { raw, pattern: raw.slice(2), exclude: true, top: false, magic: true, ...plain }
+    return { raw, pattern: raw, exclude: false, top: false, magic: false, ...plain }
   }
-  const gitGlobRegex = (pattern: string, icase = false): RegExp | undefined => {
+  const gitGlobRegex = (pattern: string, icase = false, glob = false): RegExp | undefined => {
     let re = "^"
     for (let i = 0; i < pattern.length; i++) {
       const ch = pattern[i]!
       if (ch === "*") {
+        const start = i
         while (pattern[i + 1] === "*") i++
-        re += ".*"
-      } else if (ch === "?") re += "."
+        re += glob && i === start ? "[^/]*" : ".*"
+      } else if (ch === "?") re += glob ? "[^/]" : "."
       else if (ch === "[") {
         const end = pattern.indexOf("]", i + 1)
         if (end > i) {
@@ -650,7 +659,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (p === "") return true
     if (p === ".") return c === "." || c === ""
     if (!ps.literal && /[*?[]/.test(p)) {
-      const re = gitGlobRegex(p, ps.icase)
+      const re = gitGlobRegex(p, ps.icase, ps.glob)
       return re ? re.test(c) : true
     }
     const left = ps.icase ? p.toLowerCase() : p
@@ -671,20 +680,21 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (repo) return repo
     return rootAbs && (hereAbs === rootAbs || hereAbs.startsWith(`${rootAbs}/`)) ? rootAbs : undefined
   }
-  // T375: positive pathspecs can reach the store folder, an ancestor folder, or any file inside it (the run folder's
-  // goal.yaml, run.json, ledger.jsonl and a nested demo file are the shapes a glob can name).
+  // T375: positive pathspecs can reach the store folder, an ancestor folder, or any file inside it (goal.yaml, run.json,
+  // ledger.jsonl and a nested demo file are the shapes a glob can name).
+  const storeFileShapes = ["x", "x.json", "x.jsonl", "x.yaml", "goal.yaml", "demo", "demo/x", "demo/run.json", "demo/ledger.jsonl", "demo/goal.yaml"]
   const pathspecCandidates = (base: string, storeAbs: string): string[] => {
     const out: string[] = []
     const rel = relative(base, storeAbs).split("\\").join("/")
     if (rel === "" || rel === ".") {
-      out.push(".", "x", "x.json", "x.jsonl", "demo/x", "demo/run.json", "demo/ledger.jsonl")
+      out.push(".", ...storeFileShapes)
     } else if (!rel.startsWith("..") && !isAbsolute(rel)) {
       out.push(".")
       const parts = rel.split("/")
       for (let i = 1; i <= parts.length; i++) out.push(parts.slice(0, i).join("/"))
-      for (const inside of ["x", "x.json", "x.jsonl", "demo", "demo/x", "demo/run.json", "demo/ledger.jsonl"]) out.push(`${rel}/${inside}`)
+      for (const inside of storeFileShapes) out.push(`${rel}/${inside}`)
     } else if (base.startsWith(`${storeAbs}/`)) {
-      out.push(".", "x", "x.json", "x.jsonl", "demo/x", "demo/run.json", "demo/ledger.jsonl")
+      out.push(".", ...storeFileShapes)
     }
     return out
   }
@@ -696,26 +706,33 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     const candidates = pathspecCandidates(base, storeAbs)
     return candidates.some((candidate) => gitPatternMatches(ps, candidate))
   }
-  // T375: an exclusion spares the store only when it covers the whole store folder from its base: the store directory
-  // itself or an ancestor directory. A pattern that only matches some files inside it (run.json, ledger.jsonl, a run
-  // folder) leaves the rest of the store reachable and does not spare it.
+  // T375 round 2: an exclusion spares the store only when it covers the whole store folder from its base: the store
+  // directory itself or an ancestor directory (literal matches extend to files below). A wildcard match on a folder
+  // name does not exclude the files below it in git, so a wildcard exclusion must also match every file shape below
+  // the store; a pattern matching only some files (or an attr magic without a path) does not spare the store.
   const pathspecSparesStore = (ps: GitPathspec, gitHere: Dir, dir: string): boolean => {
-    if (!rootAbs) return false
+    if (!rootAbs || ps.attr) return false
     const base = pathspecBase(ps, gitHere)
     if (!base) return false
     const storeAbs = join(rootAbs, dir)
     const rel = relative(base, storeAbs).split("\\").join("/")
-    const candidates: string[] = []
+    const folderCandidates: string[] = []
+    const belowCandidates: string[] = []
     if (rel === "" || rel === ".") {
-      candidates.push(".")
+      folderCandidates.push(".")
+      belowCandidates.push("x", "x.json", "x.jsonl", "goal.yaml", "demo/goal.yaml", "demo/run.json", "demo/ledger.jsonl")
     } else if (!rel.startsWith("..") && !isAbsolute(rel)) {
       const parts = rel.split("/")
-      for (let i = 1; i <= parts.length; i++) candidates.push(parts.slice(0, i).join("/"))
-      candidates.push(".")
+      for (let i = 1; i <= parts.length; i++) folderCandidates.push(parts.slice(0, i).join("/"))
+      folderCandidates.push(".")
+      belowCandidates.push(...["x", "x.json", "x.jsonl", "goal.yaml", "demo/goal.yaml", "demo/run.json", "demo/ledger.jsonl"].map((f) => `${rel}/${f}`))
     } else if (base.startsWith(`${storeAbs}/`)) {
-      candidates.push(".")
-    }
-    return candidates.some((candidate) => gitPatternMatches(ps, candidate))
+      folderCandidates.push(".")
+      belowCandidates.push("x", "x.json", "x.jsonl", "goal.yaml", "demo/goal.yaml", "demo/run.json", "demo/ledger.jsonl")
+    } else return false
+    if (!folderCandidates.some((candidate) => gitPatternMatches(ps, candidate))) return false
+    if (!ps.literal && /[*?[]/.test(ps.pattern)) return belowCandidates.every((candidate) => gitPatternMatches(ps, candidate))
+    return true
   }
   const isPlainPathspec = (ps: GitPathspec) => !ps.magic && ps.pattern !== "." && !/[*?[]/.test(ps.pattern)
   // A shell remover glob (* does not cross /, and does not match a leading dot) tested against the project root, its
@@ -805,7 +822,10 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     // T360: find -delete, or -exec of anything but a reader, removes what it finds: each start path, and a parent of a store.
     if (name === "find") {
       const runs = args.some((a, i) => a === "-delete" || (/^-(?:exec|execdir|ok|okdir)$/.test(a) && !READERS.test((args[i + 1] ?? "").split("/").pop()!)))
-      if (runs) for (const start of findStarts(args)) write(start, 1)
+      // T375 round 2: a filtered find above the project (find .. -name '*.pyc' -delete) keeps main's filter allowance;
+      // an unfiltered find .. -delete removes the project and its store.
+      const filtered = args.some((a) => /^-(?:name|iname|path|ipath|regex|iregex|type|empty|newer|mtime|size|user|group|perm)$/.test(a))
+      if (runs) for (const start of findStarts(args)) write(start, 1, here, false, !filtered)
       return
     }
     // xargs runs its command on what the pipe feeds it: find's start paths or ls's directories (other producers: a limit).
