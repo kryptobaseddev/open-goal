@@ -111,6 +111,61 @@ test("T396: an engine still holding an archived run cannot write it back into th
   expect(existsSync(join(store.dir("demo"), "run.json"))).toBe(false)
 })
 
+test("T396: a live copy an engine wrote back after the archive moves into the archive beside the run, with a receipt", () => {
+  const { root, store, registry } = project()
+  const held = seed(store, "demo", "complete")
+  expect(archive(root, registry, ["demo"]).code).toBe(0)
+  // An engine on an older version (no tombstone) writes the run straight back.
+  mkdirSync(store.dir("demo"), { recursive: true })
+  writeFileSync(join(store.dir("demo"), "run.json"), JSON.stringify({ ...held, status: "needs_review" }))
+  const r = archive(root, registry, ["demo", "--abort"])
+  expect(r.code).toBe(0)
+  expect(r.body).toMatchObject({ ok: true, recovered: true, from: "needs_review", runId: "r-demo" })
+  expect(existsSync(join(store.dir("demo"), "run.json"))).toBe(false)
+  expect(readFileSync(join(store.archivedPath("demo"), "ledger.jsonl"), "utf8")).toContain('"type":"resurrected-copy-archived"')
+})
+
+test("T396: a repeat after a crash completes the archived receipt and the registry entry", () => {
+  const { root, store, registry } = project()
+  seed(store, "demo", "complete")
+  // A crash right after the move: no receipt, no registry entry.
+  store.archive("demo")
+  const r = archive(root, registry, ["demo"])
+  expect(r.body).toMatchObject({ ok: true, already: true })
+  expect(readFileSync(join(store.archivedPath("demo"), "ledger.jsonl"), "utf8")).toContain('"type":"archived"')
+  const projects = Object.values(JSON.parse(readFileSync(registry, "utf8")).projects) as Array<{ goals: Record<string, { archived?: boolean }> }>
+  expect(projects[0]!.goals.demo!.archived).toBe(true)
+})
+
+test("T396: an ambiguous harness environment is refused, and an unidentified caller is journaled as unknown", () => {
+  const { root, store, registry } = project()
+  seed(store, "demo", "complete")
+  const ambiguous = archive(root, registry, ["demo"], { CLAUDE_CODE_SESSION_ID: "s-demo", CODEX_THREAD_ID: "other" })
+  expect(ambiguous.code).toBe(1)
+  expect(String(ambiguous.body.reason)).toContain("ambiguous")
+  expect(archive(root, registry, ["demo"]).code).toBe(0)
+  expect(readFileSync(join(store.archivedPath("demo"), "ledger.jsonl"), "utf8")).toContain('"by":"unknown"')
+})
+
+test("T396: an OpenCode worker's own session cannot archive its goal", () => {
+  const { root, store, registry } = project()
+  seed(store, "demo", "needs_review")
+  const r = archive(root, registry, ["demo", "--abort"], { OPENCODE_SESSION_ID: "s-demo" })
+  expect(r.code).toBe(1)
+  expect(store.readRun("demo")!.status).toBe("needs_review")
+})
+
+test("T396: a held engine's late ledger line and evidence land in the archive, never in a stray live folder", () => {
+  const { root, store, registry } = project()
+  seed(store, "demo", "complete")
+  expect(archive(root, registry, ["demo"]).code).toBe(0)
+  const held = new Store(root)
+  held.ledger("demo", { type: "late" })
+  held.evidence("demo", "r-demo", "late", { x: 1 })
+  expect(existsSync(store.dir("demo"))).toBe(false)
+  expect(readFileSync(join(store.archivedPath("demo"), "ledger.jsonl"), "utf8")).toContain('"type":"late"')
+})
+
 test("T396: an unknown goal is refused", () => {
   const { root, registry } = project()
   expect(archive(root, registry, ["nope"]).code).toBe(1)

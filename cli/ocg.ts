@@ -45,7 +45,8 @@
 //
 // We deliberately do NOT install our own Stop hook in any harness: CLEO's
 // dispatcher owns Stop, and a second entry would tick twice.
-import { existsSync, readFileSync, realpathSync, writeFileSync, writeSync } from "node:fs"
+import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync, writeSync } from "node:fs"
+import { basename, join } from "node:path"
 import pkg from "../package.json"
 import { InstallError, installProject, PACKAGE_NAME } from "../src/cli/install"
 import { cleoRunner } from "../src/cli/cleo-runner"
@@ -626,11 +627,44 @@ if (sub === "archive") {
     process.exit(1)
   }
   if (!SLUG_SHAPE.test(slug)) refuseArchive(`"${slug}" is not a goal id`)
+  // Who is asking: the calling shell's harness session (resolved as claim resolves it), or OpenCode's. An ambiguous
+  // environment is refused as claim refuses it; a caller no variable names is recorded as unknown, never as the owner.
+  const picked = harnessSessionFromEnv(tickAdapter(process.env).identity().name)
+  if (picked.ambiguous) refuseArchive(`ambiguous harness session: ${picked.ambiguous} are all set and CLEO_HOOK_PROVIDER names no harness; set CLEO_HOOK_PROVIDER to the harness running this archive`)
+  const callers = [picked.session, process.env.OPENCODE_SESSION_ID?.trim()].filter((s): s is string => Boolean(s))
+  const actor = { by: callers.length ? "owner-cli" : "unknown", ...(callers.length ? { actorSessionID: callers[0] } : {}), source: "ocg-archive" }
+  const archivedRun = store.readRun(slug, { archived: true })
+  const registryUpdate = (run: RunState) => {
+    try {
+      new Registry().update(realpathSync(root), slug, { title: run.title, status: run.status, runId: run.runId, ...(run.lock ? { lock: run.lock } : {}), archived: true, updatedAt: Date.now() })
+    } catch (error) {
+      console.error(`ocg archive: the machine-level registry was not updated (${why(error)}); it is a derived index and rebuilds`)
+    }
+  }
+  const archivedLedgerHas = (type: string, runId: string): boolean => {
+    try {
+      return readFileSync(join(store.archivedPath(slug), "ledger.jsonl"), "utf8")
+        .split("\n")
+        .some((line) => {
+          try {
+            const event = JSON.parse(line) as { type?: string; runId?: string }
+            return event.type === type && (event.runId === undefined || event.runId === runId)
+          } catch {
+            return false
+          }
+        })
+    } catch {
+      return false
+    }
+  }
   const state = store.readRun(slug)
   if (!state) {
-    const archived = store.readRun(slug, { archived: true })
-    if (archived) {
-      writeStdout(`${JSON.stringify({ ok: true, slug, already: true, from: archived.status, runId: archived.runId })}\n`)
+    if (archivedRun) {
+      // A repeat completes what a crash may have left out: the receipts and the registry entry.
+      if (archivedRun.status === "aborted" && !archivedLedgerHas("aborted", archivedRun.runId)) store.ledger(slug, { type: "aborted", reason: "owner", runId: archivedRun.runId, recovered: true, ...actor }, { archived: true })
+      if (!archivedLedgerHas("archived", archivedRun.runId)) store.ledger(slug, { type: "archived", from: archivedRun.status, runId: archivedRun.runId, recovered: true, ...actor }, { archived: true })
+      registryUpdate(archivedRun)
+      writeStdout(`${JSON.stringify({ ok: true, slug, already: true, from: archivedRun.status, runId: archivedRun.runId })}\n`)
       process.exit(0)
     }
     refuseArchive(`no goal run "${slug}" here`)
@@ -638,43 +672,44 @@ if (sub === "archive") {
   const run = state!
   if (["running", "waiting", "verifying"].includes(run.status))
     refuseArchive(`goal "${slug}" is ${run.status}; pause it first (/goal pause in its session, or let the run stop) so nothing is writing it`)
-  if (!isTerminal(run.status) && !abort) refuseArchive(`goal "${slug}" is ${run.status}; abort it before archiving: cleo-goal archive ${slug} --abort`)
-  const caller = harnessSessionFromEnv(tickAdapter(process.env).identity().name).session
   const own = [run.sessionID, run.bound?.sessionID].filter(Boolean)
-  if (caller && own.includes(caller)) refuseArchive(`this shell is goal "${slug}"'s own session (${caller}); a goal's worker cannot archive its goal, its owner or lead does`)
+  if (callers.some((caller) => own.includes(caller))) refuseArchive(`this shell is goal "${slug}"'s own session; a goal's worker cannot archive its goal, its owner or lead does`)
   const children = store.slugs().flatMap((other) => {
     if (other === slug) return []
     try {
+      const raw = store.readRunRaw(other)
+      if (raw && !store.readRun(other)) return [`${other} (unreadable run record)`]
       const child = store.readRun(other)
       return child && !isTerminal(child.status) && child.parentSessionID && own.includes(child.parentSessionID) ? [other] : []
     } catch {
-      return []
+      return [`${other} (unreadable run record)`]
     }
   })
-  if (children.length) refuseArchive(`goal "${slug}" has live child goals (${children.join(", ")}); finish or archive them first`)
-  if (existsSync(store.archivedPath(slug))) refuseArchive(`an archived goal "${slug}" already exists in goals-archive; nothing was changed`)
-  const actor = { by: "owner-cli", ...(caller ? { actorSessionID: caller } : {}), source: "ocg-archive" }
+  if (children.length) refuseArchive(`goal "${slug}" may have live child goals (${children.join(", ")}); finish or archive them first`)
+  // A live copy of a run already archived (an engine that still held it wrote it back): the copy moves into the archive
+  // beside the run, with a receipt, so nothing is lost and the live store is clear.
+  if (archivedRun?.runId === run.runId) {
+    const from = store.locate(slug)
+    const into = join(store.archivedPath(slug), `resurrected-${Date.now()}`)
+    renameSync(from, into)
+    store.ledger(slug, { type: "resurrected-copy-archived", runId: run.runId, status: run.status, path: basename(into), ...actor }, { archived: true })
+    registryUpdate(archivedRun)
+    console.error(`ocg archive: ${slug} was already archived; a live copy written back by an engine that still held it (status ${run.status}) moved into the archive beside it`)
+    writeStdout(`${JSON.stringify({ ok: true, slug, recovered: true, from: run.status, runId: run.runId })}\n`)
+    process.exit(0)
+  }
+  if (!isTerminal(run.status) && !abort) refuseArchive(`goal "${slug}" is ${run.status}; abort it before archiving: cleo-goal archive ${slug} --abort`)
+  if (archivedRun || existsSync(store.archivedPath(slug))) refuseArchive(`an archived goal "${slug}" (another run) already exists in goals-archive; nothing was changed`)
   const from = run.status
   if (!isTerminal(run.status)) {
     setStatus(run, "aborted", "aborted by the owner before archiving")
     const written = store.writeRun(run)
     if (!written.written) refuseArchive(`the run record changed while aborting (${written.reason}); nothing was archived; read status and try again`)
-    store.ledger(slug, { type: "aborted", reason: "owner", ...actor, from, turn: run.turn })
+    store.ledger(slug, { type: "aborted", reason: "owner", runId: run.runId, ...actor, from, turn: run.turn })
   }
   store.archive(slug)
-  store.ledger(slug, { type: "archived", from: run.status, ...actor }, { archived: true })
-  try {
-    new Registry().update(realpathSync(root), slug, {
-      title: run.title,
-      status: run.status,
-      runId: run.runId,
-      ...(run.lock ? { lock: run.lock } : {}),
-      archived: true,
-      updatedAt: Date.now(),
-    })
-  } catch (error) {
-    console.error(`ocg archive: the machine-level registry was not updated (${why(error)}); it is a derived index and rebuilds`)
-  }
+  store.ledger(slug, { type: "archived", from: run.status, runId: run.runId, ...actor }, { archived: true })
+  registryUpdate(run)
   console.error(`ocg archive: archived ${slug} (${from === run.status ? `was ${from}` : `was ${from}, aborted`}); history is intact in the archive`)
   writeStdout(`${JSON.stringify({ ok: true, slug, from, status: run.status, runId: run.runId })}\n`)
   process.exit(0)
