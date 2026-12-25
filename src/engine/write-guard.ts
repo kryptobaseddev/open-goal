@@ -94,12 +94,105 @@ const NAME_VALUE = /^(?:export\s+|local\s+|readonly\s+|declare\s+)?([A-Za-z_][A-
 
 /** The command without its comments and heredoc bodies (text, never run here); quotes and escapes are kept as written. With
  *  `keepRun`, a heredoc on a line that names an interpreter, a shell, eval, source or xargs, or a variable command such as
- *  `"$PY" -`, keeps its body: that body runs. T371 adds tsx/ts-node and the variable command form. T376 parses command
- *  words (env/timeout prefixes, quoted and variable-path interpreters) and only treats a later command as running a
- *  heredoc script when it actually executes it. */
+ *  `"$PY" -`, keeps its body: that body runs. T371 adds tsx/ts-node and the variable command form. */
 const RUNNERS = String.raw`(?:[^\s;&|()<>'"]*/)?(?:python[\d.]*|node|bun|deno|ruby|perl|php|osascript|awk|gawk|sh|bash|zsh|dash|ksh|fish|eval|source|xargs|tsx|ts-node|ts-node-esm|jiti)`
 const RUNS_BODY = new RegExp(String.raw`(?:^|[\s;&|(])${RUNNERS}(?=[\s;&|)<]|$)`)
 const RUNS_VAR = /(?:^|[|;&]\s*)(?:(?:sudo|env|command|nohup|time|exec)\s+(?:-\S+\s+)*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)?(?:"\$(?:\{?[A-Za-z_][A-Za-z0-9_]*\}?)"|'\$(?:\{?[A-Za-z_][A-Za-z0-9_]*\}?)'|\$(?:\{?[A-Za-z_][A-Za-z0-9_]*\}?))(?=\s|$)/
+const mainRunsBodyLine = (line: string) => RUNS_BODY.test(line) || RUNS_VAR.test(line)
+// The file a heredoc line writes its body to (`cat > fix.py <<EOF`, `tee fix.py <<EOF`), when the same command runs it later.
+const MAIN_NOT_RUN = /^(?:git|gh|cp|mv|rm|chmod|chown|touch|mkdir|ln|install|open|code|vim?|nano)$/
+const mainSplitSegments = (text: string): string[] => {
+  const out: string[] = []
+  let start = 0
+  let quote: string | undefined
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!
+    if (quote) {
+      if (c === "\\" && quote === '"') i++
+      else if (c === quote) quote = undefined
+      continue
+    }
+    if (c === "\\") { i++; continue }
+    if (c === "'" || c === '"') { quote = c; continue }
+    const next = text[i + 1]
+    const cut = (n: number) => { out.push(text.slice(start, i)); i += n - 1; start = i + 1 }
+    if (c === "\n" || c === ";") { cut(1); continue }
+    if (c === "&") {
+      if (next === "&") { cut(2); continue }
+      const prev = text[i - 1]
+      if (prev !== ">" && prev !== "<") cut(1)
+      continue
+    }
+    if (c === "|" && next === "|") cut(2)
+  }
+  out.push(text.slice(start))
+  return out.map((s) => s.trim()).filter(Boolean)
+}
+const mainSplitPipe = (segment: string): string[] => {
+  const out: string[] = []
+  let start = 0
+  let quote: string | undefined
+  for (let i = 0; i < segment.length; i++) {
+    const c = segment[i]!
+    if (quote) {
+      if (c === "\\" && quote === '"') i++
+      else if (c === quote) quote = undefined
+      continue
+    }
+    if (c === "\\") { i++; continue }
+    if (c === "'" || c === '"') { quote = c; continue }
+    if (c === "|") {
+      out.push(segment.slice(start, i))
+      if (segment[i + 1] === "&") i++
+      start = i + 1
+    }
+  }
+  out.push(segment.slice(start))
+  return out.map((s) => s.trim()).filter(Boolean)
+}
+const mainRunsLater = (line: string, rest: string) => {
+  const m = /(?:>>?|\btee(?:\s+-a)?)\s*['"]?([^\s;&|<>()'"]+)/.exec(line)
+  const base = m?.[1]?.split("/").pop()
+  if (!base) return false
+  const names = new Set([base])
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  // A later command naming a heredoc file only runs it when it is not a reader or data consumer (cat F, git add F,
+  // git commit -F F, gh ... --body-file F). T371 follows pipelines (cat F | bash), copies/moves (cp F /tmp/run.sh then
+  // bash /tmp/run.sh) and python3 -m on a module written as F.py.
+  const mentions = (text: string, name: string) => {
+    if (new RegExp(String.raw`(?:^|[\s'"/<=])${esc(name)}(?![\w.-])`).test(text)) return true
+    if (name.endsWith(".py")) {
+      const stem = esc(name.slice(0, -3))
+      if (/\bpython[\d.]*\b/.test(text) && new RegExp(String.raw`-m\s+["']?(?:[A-Za-z0-9_]+\.)*${stem}(?![\w.-])`).test(text)) return true
+    }
+    return false
+  }
+  for (const segment of mainSplitSegments(rest)) {
+    if (![...names].some((name) => mentions(segment, name))) continue
+    for (const stage of mainSplitPipe(segment)) {
+      const words = stage.trim().split(/\s+/).map((w) => w.replace(/^['"]|['"]$/g, "")).filter(Boolean)
+      while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]!)) words.shift()
+      const head = (words[0] ?? "").split("/").pop() ?? ""
+      if (head === "cp" || head === "mv" || head === "install") {
+        const operands = words.slice(1).filter((w) => !w.startsWith("-"))
+        const dest = operands[operands.length - 1]
+        if (dest && operands.length > 1) {
+          const d = dest.replace(/\/+$/, "").split("/").pop()
+          if (d) names.add(d)
+        }
+        continue
+      }
+      if (!READERS.test(head) && !MAIN_NOT_RUN.test(head)) return true
+    }
+  }
+  return false
+}
+
+/** The command without its comments and heredoc bodies (text, never run here); quotes and escapes are kept as written. With
+ *  `keepRun`, a heredoc on a line that names an interpreter, a shell, eval, source or xargs, or a variable command such as
+ *  `"$PY" -`, keeps its body: that body runs. T371 adds tsx/ts-node and the variable command form. T376 parses command
+ *  words (env/timeout prefixes, quoted and variable-path interpreters) and only treats a later command as running a
+ *  heredoc script when it actually executes it. */
 const RUNNER_BASE = new RegExp(String.raw`^(?:python[\d.]*|node|bun|deno|ruby|perl|php|osascript|awk|gawk|sh|bash|zsh|dash|ksh|fish|eval|source|xargs|tsx|ts-node|ts-node-esm|jiti)$`)
 const prefixArgOptions = (prefix: string): Set<string> => {
   if (prefix === "sudo") return SUDO_ARG_OPTIONS
@@ -113,7 +206,7 @@ const prefixArgOptions = (prefix: string): Set<string> => {
 const runnableName = (word: string) => RUNNER_BASE.test(word.replace(/^['"]|['"]$/g, "").split("/").pop() ?? "")
 const WRAPPERS = /^(?:npx|bunx|pnpm|yarn|npm|uv|uvx)$/
 // The file a heredoc line writes its body to (`cat > fix.py <<EOF`, `tee fix.py <<EOF`), when the same command runs it later.
-const NOT_RUN = /^(?:git|gh|cp|mv|rm|chmod|chown|touch|mkdir|ln|install|open|code|vim?|nano|pbcopy|pbpaste|xclip|xsel|wl-copy|cd|pushd|popd)$/
+const T376_NOT_RUN = /^(?:git|gh|cp|mv|rm|chmod|chown|touch|mkdir|ln|install|open|code|vim?|nano|pbcopy|pbpaste|xclip|xsel|wl-copy|cd|pushd|popd)$/
 const CONTENT_READERS = /^(?:cat|head|tail|less|more|grep|egrep|fgrep|rg|cut|sort|uniq|tr|base64|xxd|od|strings|nl|rev|fold|column|tac|jq)$/
 type ParsedStage = { head: string; args: string[]; redirects: string[]; outputs: string[]; all: string[] }
 const parseTokens = (raw: string[]): ParsedStage | undefined => {
@@ -169,7 +262,7 @@ const parseStage = (stage: string): ParsedStage | undefined => {
 const variableDataConsumer = (args: string[]) =>
   args.some((a) => /^(?:--body-file(?:=.*)?|--message(?:=.*)?|--file(?:=.*)?|-F)$/.test(a)) ||
   new Set(["pr", "commit", "add", "push", "issue", "release", "api", "comment", "edit", "create"]).has(args[0] ?? "")
-const runsBodyLine = (line: string) => {
+const t376RunsBodyLine = (line: string) => {
   // T376 round 2: main's broad scan stays first: a runner named anywhere on the heredoc line (after |, in a keyword,
   // wrapper, prefix or redirect) runs the body.
   if (RUNS_BODY.test(line)) return true
@@ -195,7 +288,7 @@ const runsBodyLine = (line: string) => {
   }
   return false
 }
-const splitSegments = (text: string): string[] => {
+const t376SplitSegments = (text: string): string[] => {
   const out: string[] = []
   let start = 0
   let quote: string | undefined
@@ -226,7 +319,7 @@ const splitSegments = (text: string): string[] => {
   out.push(text.slice(start))
   return out.map((s) => s.trim()).filter(Boolean)
 }
-const splitPipe = (segment: string): string[] => {
+const t376SplitPipe = (segment: string): string[] => {
   const out: string[] = []
   let start = 0
   let quote: string | undefined
@@ -248,7 +341,7 @@ const splitPipe = (segment: string): string[] => {
   out.push(segment.slice(start))
   return out.map((s) => s.trim()).filter(Boolean)
 }
-const runsLater = (line: string, rest: string) => {
+const t376RunsLater = (line: string, rest: string) => {
   const m = /(?:>>?|\btee(?:\s+-a)?)\s*['"]?([^\s;&|<>()'"]+)/.exec(line)
   const base = m?.[1]?.split("/").pop()
   if (!base) return false
@@ -324,11 +417,11 @@ const runsLater = (line: string, rest: string) => {
     }
     return { stdin: true, script: undefined as string | undefined }
   }
-  for (const segment of splitSegments(rest.replace(/\\\r?\n/g, " "))) {
+  for (const segment of t376SplitSegments(rest.replace(/\\\r?\n/g, " "))) {
     if (!mentionsAny(segment)) continue
     if (/<\(/.test(segment)) return true
     let pipeHasName = false
-    for (const stage of splitPipe(segment)) {
+    for (const stage of t376SplitPipe(segment)) {
       const parsed = parseStage(stage)
       if (!parsed) return true
       const rawHead = parsed.head
@@ -337,7 +430,7 @@ const runsLater = (line: string, rest: string) => {
       const stageText = [rawHead, ...args, ...parsed.redirects, ...parsed.outputs].join(" ")
       const mentionsHere = mentionsAny(stageText)
       const inputFromName = parsed.redirects.some(mentionsAny) || pipeHasName
-      const dataCommand = NOT_RUN.test(head) || /[$`]/.test(rawHead) && variableDataConsumer(args)
+      const dataCommand = T376_NOT_RUN.test(head) || /[$`]/.test(rawHead) && variableDataConsumer(args)
       if (/^(?:cp|mv|install|ln)$/.test(head)) { addAlias(args); pipeHasName = false; continue }
       if (dataCommand) { pipeHasName = false; continue }
       if (head === "xargs") {
@@ -345,7 +438,7 @@ const runsLater = (line: string, rest: string) => {
           let k = 0
           while (k < args.length && args[k]!.startsWith("-")) k += /^(?:-I|-n|-L|-P|-d|-E|-s|-a)$/.test(args[k]!) ? 2 : 1
           const inner = baseWord(args[k] ?? "")
-          if (inner && !READERS.test(inner) && !NOT_RUN.test(inner)) return true
+          if (inner && !READERS.test(inner) && !T376_NOT_RUN.test(inner)) return true
         }
         pipeHasName = false
         continue
@@ -404,6 +497,77 @@ const runsLater = (line: string, rest: string) => {
     }
   }
   return false
+}
+
+// T376 round 3 layering: main's decision first and unchanged; T376 adds its AC1 refusals on top; the only new allowances
+// are the explicit AC2 note-data shapes.
+const stdBaseWord = (w: string) => w.replace(/^['"]|['"]$/g, "").replace(/\/+$/, "").split("/").pop() ?? ""
+const heredocHeadLine = (line: string) => {
+  const cut = line.indexOf("<<")
+  return cut >= 0 ? line.slice(0, cut) : line
+}
+const isDataHeredocLine = (line: string): boolean => {
+  const parsed = parseStage(heredocHeadLine(line))
+  if (!parsed) return false
+  const head = stdBaseWord(parsed.head)
+  return variableDataConsumer(parsed.args) && (/[$`]/.test(parsed.head) || head === "gh" || head === "git")
+}
+const noteDataException = (line: string, rest: string): boolean => {
+  const m = /(?:>>?|\btee(?:\s+-a)?)\s*['"]?([^\s;&|<>()'"]+)/.exec(line)
+  const base = m?.[1]?.split("/").pop()
+  if (!base) return false
+  const names = new Set([base])
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const mentions = (text: string, name: string) => {
+    if (new RegExp(String.raw`(?:^|[\s'"/<=])${esc(name)}(?![\w.-])`).test(text)) return true
+    if (name.endsWith(".py")) {
+      const stem = esc(name.slice(0, -3))
+      if (new RegExp(String.raw`(?:^|[\s;&|(])-m\s*["']?(?:[A-Za-z0-9_]+\.)*${stem}(?![\w.-])`).test(text)) return true
+    }
+    return false
+  }
+  const mentionsAny = (text: string) => [...names].some((name) => mentions(text, name))
+  const isNameWord = (w: string) => names.has(stdBaseWord(w)) || mentionsAny(w)
+  const addAlias = (args: string[]) => {
+    const operands = args.filter((a) => !a.startsWith("-"))
+    if (operands.length < 2) return
+    const dest = operands[operands.length - 1]!
+    const src = operands[operands.length - 2]!
+    if (!(dest.endsWith("/") || stdBaseWord(dest) === "." || stdBaseWord(dest) === "..") && (isNameWord(src) || operands.slice(0, -1).some(isNameWord))) {
+      const d = stdBaseWord(dest)
+      if (d) names.add(d)
+    }
+  }
+  for (const segment of t376SplitSegments(rest.replace(/\\\r?\n/g, " "))) {
+    if (!mentionsAny(segment)) continue
+    if (/<\(/.test(segment)) return false
+    for (const stage of t376SplitPipe(segment)) {
+      const parsed = parseStage(stage)
+      if (!parsed) return false
+      const rawHead = parsed.head
+      const head = stdBaseWord(rawHead)
+      const args = parsed.args
+      if (/^(?:cp|mv|install|ln)$/.test(head)) { addAlias(args); continue }
+      if (T376_NOT_RUN.test(head)) continue
+      if (/[$`]/.test(rawHead) && variableDataConsumer(args)) continue
+      if (CONTENT_READERS.test(head) || READERS.test(head)) {
+        if (parsed.outputs.length) return false
+        continue
+      }
+      // A copied/moved note passed as an argument to a build command whose script is not the note (cp note.md docs && node build.js docs).
+      if (head === "node" && args.length && !args[0]!.startsWith("-") && !isNameWord(args[0]!) && !parsed.redirects.some(mentionsAny)) continue
+      return false
+    }
+  }
+  return true
+}
+const runsBodyLine = (line: string): boolean => {
+  if (isDataHeredocLine(line)) return false
+  return mainRunsBodyLine(line) || t376RunsBodyLine(line)
+}
+const runsLater = (line: string, rest: string): boolean => {
+  if (noteDataException(line, rest)) return false
+  return mainRunsLater(line, rest) || t376RunsLater(line, rest)
 }
 function withoutText(command: string, keepRun = false): string {
   let out = ""
