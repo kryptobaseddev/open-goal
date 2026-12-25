@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **`scripts/bench-cleo-stop.ts`: what one CLEO Stop costs end to end, against the 100x target over 0.13.1 (T374).** It builds a temporary repository with 170 linked worktrees and a 20-goal store. It then times six cases (no goal, another session's goal, an active turn with the stat probe missing and hitting, a held `budget_limited` run, a would-pause Stop) through five paths: the spawned bin, a fresh import plus `tick()`, a warm `tick()`, the T355 probe plus the tick it does not skip, and the installed CLEO's `cleo hook stop` run with a temporary HOME. Each time is set against `@cleocode/goal@0.13.1`'s bin, installed from npm. The bench checks that every path gives the same answer. `--quick` runs in CI (`test/unit/bench-cleo-stop.test.ts`, which checks the output's shape only). The README's "Stop cost" section has the measured table. 100x is reached only in-process, on Stops that read no git: warm in every such case, and fresh when another session holds the goal or the run is held. Spawned processes (Node startup), CLEO 2026.12.19's two-process hook, and Stops that read git across 170 worktrees stay at 1.3x to 20x. It also found that CLEO 2026.12.19 ticks only a directory with `.opencode/goals`.
+
 ### Fixed
 - **With a diverged goal.yaml, `status --json` budget comes from the recorded locked snapshot, never the edited file, and is `null` with an additive `budgetReason` without a snapshot; `ocg active` also computes `budgetRatio` from the locked contract (matching lock or snapshot) and answers `unknown` with a reason when none is readable (T377 AC1, AC2).**
 
