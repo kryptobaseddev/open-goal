@@ -1278,8 +1278,8 @@ test("T388 review: xargs, command-word/option variables, and shell-setup forms s
     ["strict non-store anchored filter", "git ls-files | grep '^.changeset/' | xargs rm"],
     ["escaped non-store anchored filter", "git ls-files | grep '^\\.changeset/' | xargs rm"],
     ["cut then non-store anchored filter", "git status --porcelain | cut -c4- | grep '^.changeset/' | xargs rm"],
-    ["store-excluding grep -E ./ filter", "git ls-files | grep -Ev '^(\\./)?\\.(opencode|cleo)/' | xargs rm"],
-    ["store-excluding grep -E ./ filter after cut", "git status --porcelain | cut -c4- | grep -Ev '^(\\./)?\\.(opencode|cleo)/' | xargs rm"],
+    ["store-excluding grep -E ./ filter", "git ls-files | grep -Ev '^(\\./)?\\.(opencode|cleo)(/|$)' | xargs rm"],
+    ["store-excluding grep -E ./ filter after cut", "git status --porcelain | cut -c4- | grep -Ev '^(\\./)?\\.(opencode|cleo)(/|$)' | xargs rm"],
     ["git add of store path", "git add .opencode/goals/demo/run.json"],
     ["index-only git rm --cached", "git rm --cached .opencode/goals/demo/run.json"],
     ["index-only git rm -r --cached --", "git rm -r --cached -- .opencode/goals"],
@@ -1316,12 +1316,12 @@ test("T388 re-review: BRE grep filters, $(...) argument lists, parallel/fd exec,
   const live = (command: string) => t360(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
   for (const [tag, command] of [
     // (a) BRE grep -v filters nothing; -E without ./ still misses grep -r . output.
-    ["BRE grep -v filters nothing", "git ls-files | grep -v '^\\.(opencode|cleo)/' | xargs rm"],
-    ["BRE grep -v with ls-files -o", "git ls-files -o | grep -v '^\\.(opencode|cleo)/' | xargs rm"],
-    ["BRE grep -v after status cut", "git status --porcelain | cut -c4- | grep -v '^\\.(opencode|cleo)/' | xargs rm"],
-    ["BRE grep -v after rg hidden", "rg -l --hidden foo | grep -v '^\\.(opencode|cleo)/' | xargs rm"],
-    ["-E grep without ./ misses grep -r .", "grep -rl foo . | grep -Ev '^\\.(opencode|cleo)/' | xargs rm"],
-    ["-E grep without ./ misses find .", "find . | grep -Ev '^\\.(opencode|cleo)/' | xargs rm"],
+    ["BRE grep -v filters nothing", "git ls-files | grep -v '^\\.(opencode|cleo)(/|$)' | xargs rm"],
+    ["BRE grep -v with ls-files -o", "git ls-files -o | grep -v '^\\.(opencode|cleo)(/|$)' | xargs rm"],
+    ["BRE grep -v after status cut", "git status --porcelain | cut -c4- | grep -v '^\\.(opencode|cleo)(/|$)' | xargs rm"],
+    ["BRE grep -v after rg hidden", "rg -l --hidden foo | grep -v '^\\.(opencode|cleo)(/|$)' | xargs rm"],
+    ["-E grep without ./ misses grep -r .", "grep -rl foo . | grep -Ev '^\\.(opencode|cleo)(/|$)' | xargs rm"],
+    ["-E grep without ./ misses find .", "find . | grep -Ev '^\\.(opencode|cleo)(/|$)' | xargs rm"],
     ["ls-files -o unfiltered", "git ls-files -o | xargs rm"],
     ["rg hidden unfiltered", "rg -l --hidden foo | xargs rm"],
     // (b) command substitution and backtick argument lists from unbounded producers.
@@ -1367,7 +1367,6 @@ test("T388 re-review: BRE grep filters, $(...) argument lists, parallel/fd exec,
     ["base64 decode redirect to xargs", "base64 --decode < /tmp/list | xargs rm"],
     ["rev redirect to xargs", "rev < /tmp/list | xargs rm"],
     ["rev file to xargs", "rev list.txt | xargs rm"],
-    ["printf safe text to xargs", "printf '%s\\n' src/file | xargs rm"],
     ["printf store text to xargs", "printf '%s\\n' .opencode/goals | xargs rm"],
     ["echo script to sh", "echo 'rm -rf .opencode/goals' | sh"],
     ["echo script to bash", "echo 'rm -rf .opencode/goals' | bash"],
@@ -1388,10 +1387,10 @@ test("T388 re-review: BRE grep filters, $(...) argument lists, parallel/fd exec,
     ["rm scoped grep substitution", "rm -rf $(grep -rl foo src)"],
     ["rm scoped git ls-files substitution", "rm -rf $(git ls-files -- src)"],
     ["for loop scoped git ls-files substitution", "for f in $(git ls-files -- src); do rm -rf \"$f\"; done"],
-    ["hint pattern after git ls-files", "git ls-files | grep -Ev '^(\\./)?\\.(opencode|cleo)/' | xargs rm"],
-    ["hint pattern after status cut", "git status --porcelain | cut -c4- | grep -Ev '^(\\./)?\\.(opencode|cleo)/' | xargs rm"],
-    ["hint pattern after rg hidden", "rg -l --hidden foo | grep -Ev '^(\\./)?\\.(opencode|cleo)/' | xargs rm"],
-    ["hint pattern after grep -r .", "grep -rl foo . | grep -Ev '^(\\./)?\\.(opencode|cleo)/' | xargs rm"],
+    ["hint pattern after git ls-files", "git ls-files | grep -Ev '^(\\./)?\\.(opencode|cleo)(/|$)' | xargs rm"],
+    ["hint pattern after status cut", "git status --porcelain | cut -c4- | grep -Ev '^(\\./)?\\.(opencode|cleo)(/|$)' | xargs rm"],
+    ["hint pattern after rg hidden", "rg -l --hidden foo | grep -Ev '^(\\./)?\\.(opencode|cleo)(/|$)' | xargs rm"],
+    ["hint pattern after grep -r .", "grep -rl foo . | grep -Ev '^(\\./)?\\.(opencode|cleo)(/|$)' | xargs rm"],
     ["status explicit non-store pathspec cut", "git status --porcelain -- src | cut -c4- | xargs rm"],
     ["parallel scoped pathspec", "git ls-files -- src | parallel rm"],
     ["parallel scoped rg", "rg -l foo src | parallel rm"],
@@ -1400,6 +1399,7 @@ test("T388 re-review: BRE grep filters, $(...) argument lists, parallel/fd exec,
     ["fd read-only exec", "fd -H -x cat"],
     ["fd scoped path exec", "fd . src -x rm"],
     ["echo safe text to xargs", "echo src | xargs rm"],
+    ["printf safe text to xargs", "printf '%s\\n' src/file | xargs rm"],
     ["grep scoped to src to xargs", "grep -rl foo src | xargs rm"],
   ] as const) expect(t360(command), tag).toEqual([])
 })
@@ -1430,4 +1430,51 @@ test("T388 classification: outside-project targets, scoped git status and filter
   expect(run('for j in $(gh api jobs); do echo x > src/log-$j.txt; done')).toEqual([])
   for (const command of ['for j in $(gh api jobs); do echo x > log-$j.txt; done', 'for j in $(gh api jobs); do echo x > .opencode/$j.txt; done'])
     expect(live(command), command).toBe(true)
+})
+
+test("T388 re-review round 3: bare store filters, grep non-filters, absolute producers, parallel/sem stdin and dot-glob loops", () => {
+  const root = scratchDir()
+  mkdirSync(join(root, ".opencode", "goals"), { recursive: true })
+  mkdirSync(join(root, ".cleo", "goals"), { recursive: true })
+  mkdirSync(join(root, "src"), { recursive: true })
+  const run = (command: string) => targetPaths("shell", { command }, T360_ALL, [], T360_ARCHIVES, root)
+  const live = (command: string) => run(command).some((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/") || p === ".cleo/goals")
+  for (const [tag, command] of [
+    // old hint with trailing / keeps bare .opencode and .cleo
+    ["old hint find bare entries", "find . -maxdepth 1 | grep -Ev '^(\\./)?\\.(opencode|cleo)/' | xargs rm -rf"],
+    ["old hint ls bare entries", "ls -A | grep -Ev '^(\\./)?\\.(opencode|cleo)/' | xargs rm -rf"],
+    // -x / -w / -G are not path filters
+    ["grep -Evx is not a path filter", "grep -Evx '^(\\./)?\\.(opencode|cleo)(/|$)' < list | xargs rm -rf"],
+    ["grep -Evw is not a path filter", "grep -Evw '^(\\./)?\\.(opencode|cleo)(/|$)' < list | xargs rm -rf"],
+    ["grep -E -G -v is BRE not a path filter", "grep -E -G -v '^(\\./)?\\.(opencode|cleo)(/|$)' < list | xargs rm -rf"],
+    // absolute or .. producers are unbounded
+    ["find absolute PWD", 'find "$PWD" | xargs rm -rf'],
+    ["find src/.. parent", "find src/.. | xargs rm -rf"],
+    ["git -C src ls-files dotdot", "git -C src ls-files -o .. | xargs rm -rf"],
+    ["rg absolute PWD", 'rg -l --hidden foo "$PWD" | xargs rm -rf'],
+    // GNU parallel stdin, --xargs and sem alias
+    ["parallel stdin list", "parallel rm < /tmp/list"],
+    ["parallel --xargs stdin list", "parallel --xargs rm < /tmp/list"],
+    ["sem alias store arg", "sem rm -rf .opencode/goals"],
+    // dot-glob loops and shell dotglob switches
+    ["dot-glob loop class", 'for f in .[a-z]*; do rm -rf "$f"; done'],
+    ["dot-glob loop star", 'for f in .*; do rm -rf "$f"; done'],
+    ["dot-glob loop .o*", 'for f in .o*; do rm -rf "$f"; done'],
+    ["dot-glob loop .*/goals", 'for f in .*/goals; do rm -rf "$f"; done'],
+    ["shopt -s dotglob then *", "shopt -s dotglob; rm -rf *"],
+    ["GLOBIGNORE then *", "GLOBIGNORE=x; rm -rf *"],
+    ["setopt globdots then *", "setopt globdots; rm -rf *"],
+    ["zsh *(D) qualifier", "rm -rf *(D)"],
+  ] as const) expect(live(command), tag).toBe(true)
+  for (const [tag, command] of [
+    ["new hint find .", "find . -maxdepth 1 | grep -Ev '^(\\./)?\\.(opencode|cleo)(/|$)' | xargs rm -rf"],
+    ["new hint ls -A", "ls -A | grep -Ev '^(\\./)?\\.(opencode|cleo)(/|$)' | xargs rm -rf"],
+    ["printf static non-store path to xargs", "printf '%s\\n' src/a.ts | xargs rm"],
+    ["git ls-files grep .ts suffix to sed", "git ls-files | grep '\\.ts$' | xargs sed -i 's/a/b/'"],
+    ["git grep list to sed", "git grep -l foo | xargs sed -i 's/a/b/'"],
+    ["git diff names to bun biome format", "git diff --name-only | xargs bun x biome format --write"],
+    ["dirname non-store substitution", "rm -rf $(dirname src/a/b.ts)"],
+    ["normal glob loop without dotglob", 'for f in src/*.ts; do rm -rf "$f"; done'],
+    ["normal star removal without dotglob", "rm -rf *"],
+  ] as const) expect(run(command), tag).toEqual([])
 })
