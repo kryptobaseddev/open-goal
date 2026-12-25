@@ -593,32 +593,87 @@ test("T380: find -exec read-only checkers pass at the root; -delete/rm and store
   mkdirSync(join(project, "dist"))
   const ask = (command: string) => shellWriteTargets(command, R3_STORE, [], "", [], project)
   const fromOpencode = (command: string) => shellWriteTargets(command, R3_STORE, [], ".opencode", [], project)
-  // Known read-only -exec commands pass at the project root (main allowed them).
+  // T380 round 2: a whole safe find expression (-type/-name/-path and read-only -exec readers) passes at the project root.
   for (const command of [
     "find . -type f -exec node --check {} \\;",
     "find . -type f -exec node --check {} +",
+    "find . -type f -execdir node --check {} \\;",
+    "find . -exec node --check {} \\;",
     "find . -type f -exec grep -n store {} \\;",
+    "find . -type f -exec grep -c store {} \\;",
     "find . -type f -exec wc -l {} +",
     "find . -type f -exec sha256sum {} +",
+    "find . -type f -exec sha256sum -c checksums {} \\;",
     "find . -type f -exec file {} \\;",
+    "find . -type f -exec cat {} \\;",
+    "find . -name '*.pyc' -delete",
+    "find .. -name '*.pyc' -delete",
+    "find . -mmin -10 -name '*.pyc' -delete",
+    "find . -newermt 2020-01-01 -name '*.pyc' -delete",
+    "find . -path './dist/*' -delete",
   ])
     expect(ask(command), command).toEqual([])
-  // Destructive find stays refused at the root.
-  for (const command of ["find . -delete", "find . -exec rm {} +", "find . -type f -exec rm -f {} +"])
+  // Destructive find stays refused at the root, including -delete/second -exec after the escaped semicolon and code-loading options.
+  for (const command of [
+    "find . -delete",
+    "find . -exec rm {} +",
+    "find . -type f -exec rm -f {} +",
+    "find . -type f -exec node --check {} \\; -delete",
+    "find . -type f -exec node --check {} \\; -exec rm {} \\;",
+    "find . -maxdepth 1 -exec rm -rf {} +",
+    "find . -maxdepth 4 -delete",
+    "find . -maxdepth 1 -type f -delete",
+    "find . -mmin -10 -delete",
+    "find . -newermt 2020-01-01 -delete",
+    "find . -type f -exec node --check -r x.js {} \\;",
+    "find . -type f -exec node --check --require x.js {} \\;",
+    "find . -type f -exec node --check --import x.js {} \\;",
+    "find . -type f -exec node --check -e 'x' {} \\;",
+    "find . -type f -exec node --check --eval 'x' {} \\;",
+    "find . -type f -ok node --check {} \\;",
+    "find . -type f -okdir node --check {} \\;",
+    "find . -type f -exec sh -c 'x' {} \\;",
+    "find . -type f -exec grep -n store {} \\; -exec rm {} \\;",
+    "find . -type f -exec cat {} \\; -delete",
+    "find . -type f -exec file -C {} \\;",
+    "find . -exec rm {} \\; -name '*.pyc'",
+  ])
     expect(ask(command), command).toContain(".opencode/goals")
-  // Cheap main-shared gaps: maxdepth/wholename/mmin/newermt narrow, while name filters that match store files do not.
-  for (const command of ["find . -maxdepth 1 -type f -delete", "find . -wholename './dist/*' -delete", "find . -mmin -10 -delete", "find . -newermt 2020-01-01 -delete"])
+  // Filters that can match store files (glob classes, */ prefixes, case-insensitive, negation) or do not narrow away stay refused.
+  for (const command of [
+    "find .. -name run.json -delete",
+    "find .. -name '*' -delete",
+    "find . -name 'run.*' -delete",
+    "find . -wholename '*/.opencode/*' -delete",
+    "find . -wholename '*/run.*' -delete",
+    "find . -wholename '*/[r]un.json' -delete",
+    "find . -iwholename '*/RUN.JSON' -delete",
+    "find . -wholename './dist/*' -delete",
+    "find . -not -wholename './dist/*' -delete",
+    "find . -not -name '*.pyc' -delete",
+    "find . ! -name '*.pyc' -delete",
+    "find . -name '*.pyc' -wholename '*/.opencode/*' -delete",
+    "find . -name '*.pyc' -not -wholename './dist/*' -delete",
+    "find . -name run.json -exec node --check {} \\; -delete",
+    "find .. | xargs rm",
+    "find . | xargs rm",
+    "find . -name run.json | xargs rm",
+  ])
+    expect(ask(command), command).toContain(".opencode/goals")
+  // The xargs change must not refuse store-excluding filters or read-only checkers main allows.
+  for (const command of ["find . -name '*.pyc' | xargs rm", "find . -name '*.js' | xargs node --check"])
     expect(ask(command), command).toEqual([])
-  for (const command of ["find .. -name run.json -delete", "find .. -name '*' -delete", "find .. | xargs rm"])
-    expect(ask(command), command).toContain(".opencode/goals")
-  // Positive pathspecs relative to a subfolder and (glob) **/ reach the store.
+  // Positive pathspecs relative to a subfolder and (glob) **/ reach the store; plain :!**/.* does not widen an exclusion.
   for (const command of [
     "git clean -fdx -- ':(glob)..'",
     "git clean -fdx -- ':(icase)..'",
     "git clean -fdx -- ':(literal)../.opencode'",
     "git clean -fdx -- ':(glob)**/goals/**'",
+    "git clean -fdx -- ':!**/.*'",
+    "git clean -fdx -- ':(exclude,glob)**/.*'",
   ])
     expect(fromOpencode(command), command).toContain(".opencode/goals")
+  expect(ask("git clean -fdx -- ':!**/.*'")).toContain(".opencode/goals")
 })
 
 test("T363: sudo options (sudo -u root, -n, --user=root) are skipped like a plain sudo prefix", () => {

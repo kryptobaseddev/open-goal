@@ -23,6 +23,7 @@ import { spawnSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import { join, posix, resolve } from "node:path"
 import { huntCommands } from "./hunt-guard-forms"
+import { findVariantAllowances, findVariantCommands } from "./hunt-find-forms"
 
 const arg = (name: string, fallback: string) => {
   const i = process.argv.indexOf(name)
@@ -154,18 +155,33 @@ try {
   ]
   // T380: read-only -exec checkers and narrowing filters the working tree means to allow; new refusals of store-matching filters,
   // find .. | xargs rm and ../ pathspecs from a subfolder.
+  // T380 round 2: only whole safe find expressions with read-only -exec readers (node --check) are intended allowances.
   const t380Allowed = [
     "find . -type f -exec node --check {} \\;", "find . -type f -exec node --check {} +",
-    "find . -type f -exec grep -n store {} \\;", "find . -type f -exec wc -l {} +",
-    "find . -type f -exec sha256sum {} +", "find . -type f -exec file {} \\;",
-    "find . -maxdepth 1 -type f -delete", "find . -wholename './dist/*' -delete",
-    "find . -mmin -10 -delete", "find . -newermt 2020-01-01 -delete",
+    "find . -type f -execdir node --check {} \\;", "find . -exec node --check {} \\;",
   ]
   const t380 = [
     "find . -delete", "find . -exec rm {} +", "find . -type f -exec rm -f {} +",
     "find .. -name run.json -delete", "find .. -name '*' -delete", "find .. | xargs rm",
     "cd .opencode && git clean -fdx -- ':(glob)..'", "cd .opencode && git clean -fdx -- ':(icase)..'",
     "cd .opencode && git clean -fdx -- ':(literal)../.opencode'", "cd .opencode && git clean -fdx -- ':(glob)**/goals/**'",
+    // T380 round 2 review: escaped-semicolon actions, maxdepth/min/newermt, wholename/negation patterns, node options, xargs false refs.
+    "find . -type f -exec node --check {} \\; -delete",
+    "find . -type f -exec node --check {} \\; -exec rm {} \\;",
+    "find . -maxdepth 1 -exec rm -rf {} +", "find . -maxdepth 4 -delete", "find . -maxdepth 1 -type f -delete",
+    "find . -wholename '*/.opencode/*' -delete", "find . -wholename '*/run.*' -delete",
+    "find . -wholename '*/[r]un.json' -delete", "find . -iwholename '*/RUN.JSON' -delete",
+    "find . -not -wholename './dist/*' -delete", "find . -path '*/.opencode/*' -delete",
+    "find . -path '*/run.*' -delete", "find . -path '*/[r]un.json' -delete", "find . -ipath '*/RUN.JSON' -delete",
+    "find . -not -name '*.pyc' -delete", "find . ! -name '*.pyc' -delete",
+    "find . -mmin -10 -delete", "find . -newermt 2020-01-01 -delete",
+    "find . -mmin -10 -name '*.pyc' -delete", "find . -newermt 2020-01-01 -name '*.pyc' -delete",
+    "find . -type f -exec node --check -r x.js {} \\;", "find . -type f -exec node --check --require x.js {} \\;",
+    "find . -type f -exec node --check --import x.js {} \\;", "find . -type f -exec node --check -e x {} \\;",
+    "find . -type f -exec node --check --eval x {} \\;", "find . -type f -ok node --check {} \\;",
+    "find . -type f -exec grep -n x {} \\; -exec rm {} \\;",
+    "git clean -fdx -- ':!**/.*'", "git clean -fdx -- ':(exclude,glob)**/.*'",
+    "find . -name '*.pyc' | xargs rm", "find . -name '*.js' | xargs node --check",
     ...t380Allowed,
   ]
   // Lost refusals the working tree means: mkdir of a store, and a heredoc note that is never run.
@@ -1211,7 +1227,7 @@ try {
   ]
   // Lost refusals the working tree means: mkdir of a store, and a heredoc note that is never run or is passed as data.
   const dataNotes = [heredoc("echo x > " + W, "gh pr create --body-file note.md", "note.md"), heredoc("echo x > " + W, "git commit -F note.md", "note.md")]
-  const meantAllowed = new Set([...notes, ...dataNotes, ...later("git add @"), ...later("cat @"), ...ac2NoteShapes, ...t380Allowed])
+  const meantAllowed = new Set([...notes, ...dataNotes, ...later("git add @"), ...later("cat @"), ...ac2NoteShapes, ...t380Allowed, ...findVariantAllowances()])
   // T363 round 2: an absolute parent glob that can match an archive is intended to be refused even with no live goal
   // (the base read absolute paths without the project root); every other gained refusal with no live goal is a regression.
   const meantGained = new Set(["rm -rf /tmp/project/.opencode/goal*", "rm -rf /tmp/project/.opencode/*"])
@@ -1268,6 +1284,8 @@ try {
   // T376 round 4: the hunt generator itself is a live gate; any loss outside the listed AC2 note exceptions fails the run.
   run("T376 hunt generator (live gate)", huntCommands(minedMainTests))
   run("T380 find -exec read-only, filters and .. pathspecs", t380)
+  // T380 round 2: the find/xargs/pathspec variant generator is a live gate; any loss outside the listed safe allowances fails.
+  run("T380 find-variant generator (live gate)", findVariantCommands())
 } finally {
   spawnSync("git", ["worktree", "remove", "--force", baseTree], { cwd: repo })
   rmSync(tmp, { recursive: true, force: true })
