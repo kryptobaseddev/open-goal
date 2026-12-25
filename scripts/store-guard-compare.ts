@@ -462,6 +462,21 @@ try {
     "x=$(basename \"$f\")\"-x\"; rm -rf .opencode/goals",
     "{ cd .opencode/goals/demo; echo x > run.json; }",
   ]
+  // T376 round 5: note names must be .md/.txt, delimiters quoted, and the target union must keep main-only writes.
+  const t376Round5 = [
+    "cat > build.js <<'EOF'\nrequire('fs').writeFileSync('.opencode/goals/demo/run.json','x')\nEOF\ncp build.js docs && node build.js docs",
+    "cat > BUILD.JS <<'EOF'\nrequire('fs').writeFileSync('.opencode/goals/demo/run.json','x')\nEOF\ncp BUILD.JS docs && node build.js docs",
+    "cat > run.sh <<'EOF'\necho x > .opencode/goals/demo/run.json\nEOF\ncp run.sh docs && node build.js docs",
+    "cat > fix.py <<'EOF'\nopen('.opencode/goals/demo/run.json','w').write('x')\nEOF\ncp fix.py docs && node build.js docs",
+    "cat > note.md <<EOF\n$(echo x > .opencode/goals/demo/run.json)\nEOF\n(cat note.md)",
+    "cat > note.md <<EOF\n$(echo x > .opencode/goals/demo/run.json)\nEOF\ncp note.md docs && node build.js docs",
+    "cat > note.md <<EOF\n`echo x > .opencode/goals/demo/run.json`\nEOF\ncat note.md | pbcopy",
+    '"$GH" pr create --body-file - <<EOF\n$(echo x > .opencode/goals/demo/run.json)\nEOF',
+    "FOO=1 \"$PY\" - <<'EOF'\nprint(1 << 4)\nEOF\npython3 -c \"open('.opencode/goals/demo/run.json','w').write('x')\"",
+    "timeout 20 \"$PY\" - <<'EOF'\nprint(1 << 4)\nEOF\npython3 -c \"open('.opencode/goals/demo/run.json','w').write('x')\"",
+    "\"python3\" - <<'EOF'\nprint(1 << 4)\nEOF\npython3 -c \"open('.opencode/goals/demo/run.json','w').write('x')\"",
+    "FOO=1 \"$PY\" - <<'EOF'\nprint(1 << 4)\nEOF\npython3 -c \"open('.opencode/goals-archive/old/goal.yaml','w').write('x')\"",
+  ]
   // T376 round 3: the reviewer's 712-command generated hunt repro set (scripts/hunt-guard-forms.ts), every command main
   // refuses and the first T376 head allowed.
   const t376Lost2 = [
@@ -1232,6 +1247,7 @@ try {
   run("T376 prefixed/quoted heredocs, linked scripts and note data", t376)
   run("T376 round 2 lost shapes", t376Lost)
   run("T376 mined main write-guard tests", minedMainTests)
+  run("T376 round 5 note names, delimiters and target union", t376Round5)
   run("T376 round 3 hunt repro set (712)", t376Lost2)
   // T376 round 4: the hunt generator itself is a live gate; any loss outside the listed AC2 note exceptions fails the run.
   run("T376 hunt generator (live gate)", huntCommands(minedMainTests))

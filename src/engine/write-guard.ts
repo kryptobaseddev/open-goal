@@ -20,8 +20,12 @@ export function targetPaths(tool: string, input: any, goalsRel: readonly string[
  */
 export function shellWriteTargets(input: string, goalsRel: readonly string[] = [LEGACY_GOALS_REL], engineFiles: readonly string[] = [], cwd = "", archives: readonly string[] = [], projectRoot = ""): string[] {
   // T360: comments and a note's heredoc body are text, not commands; a body fed to an interpreter or a shell is still read.
-  const command = withoutText(input, !ac2NoteShape(input))
+  // T376 round 5: read targets with bodies kept by main's rule only and by main || T376, and union them so the T376 rule
+  // can never hide a later write main sees.
+  const bodiesAreData = ac2NoteShape(input)
+  const commands = bodiesAreData ? [withoutText(input, false)] : [withoutText(input, true, true), withoutText(input, true, false)]
   const found = new Set<string>()
+  for (const command of new Set(commands)) {
   // Engine-only files outside the project (lineage store): matched by name wherever the command puts it, write-shaped uses only; returned as real path.
   for (const file of new Set(engineFiles)) {
     const name = basename(file).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
@@ -67,6 +71,7 @@ export function shellWriteTargets(input: string, goalsRel: readonly string[] = [
       ].some((pattern) => pattern.test(command))
       if (writeish) found.add(relative)
     }
+  }
   }
   for (const path of resolvedWriteTargets(input, goalsRel, cwd, archives, 0, projectRoot)) found.add(path)
   return [...found]
@@ -505,24 +510,26 @@ const runsBodyLine = (line: string): boolean => mainRunsBodyLine(line) || t376Ru
 const runsLater = (line: string, rest: string): boolean => mainRunsLater(line, rest) || t376RunsLater(line, rest)
 const ac2NoteShape = (command: string): boolean => {
   const lines = command.replace(/\r\n/g, "\n").split("\n")
-  const delim = /^(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))$/
   const endOf = (from: number, tag: string): number => {
     for (let i = from; i < lines.length; i++) if (lines[i]!.replace(/^\t+/, "") === tag) return i
     return -1
   }
   const first = lines[0] ?? ""
+  // T376 round 5: only quoted delimiters (an unquoted body would run $(...) and backticks), and only .md/.txt note names
+  // (a note named build.js would be the script run by the docs shape).
+  const quoted = "<<-?(?:'([A-Za-z_][A-Za-z0-9_]*)'|\"([A-Za-z_][A-Za-z0-9_]*)\")$"
   // Direct gh stdin heredoc: exactly `"$GH" pr create --body-file - <<'EOF'`, body, `EOF`, and nothing after.
-  const gh = /^"\$GH" pr create --body-file - <<-?(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))$/.exec(first)
+  const gh = new RegExp(`^"\\$GH" pr create --body-file - ${quoted}`).exec(first)
   if (gh) {
-    const tag = gh[1] ?? gh[2] ?? gh[3]!
+    const tag = gh[1] ?? gh[2]!
     const end = endOf(1, tag)
     return end >= 1 && lines.slice(end + 1).every((line) => line === "")
   }
-  // Note heredoc: exactly `cat > NAME <<'EOF'`, body, `EOF`, then exactly one exact AC2 data use of NAME.
-  const note = /^cat > ([A-Za-z0-9_][A-Za-z0-9_.-]*) <<-?(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))$/.exec(first)
+  // Note heredoc: exactly `cat > NAME.md <<'EOF'`, body, `EOF`, then exactly one exact AC2 data use of NAME.
+  const note = new RegExp(`^cat > ([A-Za-z0-9_][A-Za-z0-9_.-]*\\.(?:md|txt)) ${quoted}`).exec(first)
   if (!note) return false
   const name = note[1]!
-  const tag = note[2] ?? note[3] ?? note[4]!
+  const tag = note[2] ?? note[3]!
   const end = endOf(1, tag)
   if (end < 1) return false
   const tail = lines.slice(end + 1)
@@ -539,7 +546,7 @@ const ac2NoteShape = (command: string): boolean => {
     new RegExp(`^cat ${esc} \\| "\\$GH" pr create --body-file -$`),
   ].some((re) => re.test(later))
 }
-function withoutText(command: string, keepRun = false): string {
+function withoutText(command: string, keepRun = false, mainOnly = false): string {
   let out = ""
   const heredocs: string[] = []
   for (let i = 0; i < command.length; i++) {
@@ -569,7 +576,9 @@ function withoutText(command: string, keepRun = false): string {
       while (from > 1 && command[from - 2] === "\\") from = command.lastIndexOf("\n", from - 2) + 1
       const to = command.indexOf("\n", i)
       const line = command.slice(from, to < 0 ? command.length : to)
-      if (keepRun && (runsBodyLine(line) || runsLater(line, command.slice(to < 0 ? command.length : to)))) { out += command.slice(i, k); i = k - 1; continue }
+      const rest = command.slice(to < 0 ? command.length : to)
+      const bodyRuns = mainOnly ? mainRunsBodyLine(line) || mainRunsLater(line, rest) : runsBodyLine(line) || runsLater(line, rest)
+      if (keepRun && bodyRuns) { out += command.slice(i, k); i = k - 1; continue }
       heredocs.push(delimiter)
       out += `<< ${delimiter} `
       i = k - 1

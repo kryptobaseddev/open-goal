@@ -792,3 +792,29 @@ test("T376 round 4: AC2 note exceptions are exact whole-command shapes; near mis
     ["two later commands", note("cat note.md | pbcopy\nbash note.md")],
   ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
 })
+
+test("T376 round 5: notes are .md/.txt with quoted delimiters; main-only and T376 readings are unioned", () => {
+  const live = (command: string) => t360(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  const body = `require('fs').writeFileSync('${RUN}','x')`
+  // A note named like a script is refused in any letter case (a macOS disk is case-insensitive).
+  for (const name of ["build.js", "BUILD.JS", "run.sh", "fix.py"])
+    expect(live(`cat > ${name} <<'EOF'\n${body}\nEOF\ncp ${name} docs && node build.js docs`).length, name).toBeGreaterThan(0)
+  // Notes ending .md or .txt still pass.
+  for (const name of ["note.md", "note.txt"]) expect(live(script(`echo x > ${RUN}`, `cp ${name} .`, name)), name).toEqual([])
+  // Unquoted delimiters run $(...) and backticks in the body; they are not the AC2 exception.
+  for (const [tag, command] of [
+    ["unquoted note subshell", `cat > note.md <<EOF\n$(echo x > ${RUN})\nEOF\n(cat note.md)`],
+    ["unquoted note docs", `cat > note.md <<EOF\n$(echo x > ${RUN})\nEOF\ncp note.md docs && node build.js docs`],
+    ["unquoted note backticks", "cat > note.md <<EOF\n`echo x > " + RUN + "`\nEOF\ncat note.md | pbcopy"],
+    ["unquoted gh stdin", `"$GH" pr create --body-file - <<EOF\n$(echo x > ${RUN})\nEOF`],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  // Main keeps the later python3 -c write while the T376 parse reads print(1 << 4) as a second heredoc; the union keeps it.
+  for (const [tag, command] of [
+    ["env-prefixed body shift then python3 -c", `FOO=1 "$PY" - <<'EOF'\nprint(1 << 4)\nEOF\npython3 -c "open('${RUN}','w').write('x')"`],
+    ["timeout-prefixed body shift then python3 -c", `timeout 20 "$PY" - <<'EOF'\nprint(1 << 4)\nEOF\npython3 -c "open('${RUN}','w').write('x')"`],
+    ["quoted interpreter body shift then python3 -c", `"python3" - <<'EOF'\nprint(1 << 4)\nEOF\npython3 -c "open('${RUN}','w').write('x')"`],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  // An archive refusal with no live goal is still seen through the union.
+  const archive = ".opencode/goals-archive/old/goal.yaml"
+  expect(t360(`FOO=1 "$PY" - <<'EOF'\nprint(1 << 4)\nEOF\npython3 -c "open('${archive}','w').write('x')"`)).toContain(archive)
+})
