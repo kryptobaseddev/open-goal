@@ -584,6 +584,43 @@ test("T375 round 3: :!/ and :^/ are top+exclude, top-dot exclusions cover nothin
   expect(fromOpencode("find .. -name '*.pyc' -delete")).toEqual([])
 })
 
+test("T380: find -exec read-only checkers pass at the root; -delete/rm and store-matching filters stay refused; more main-shared gaps", () => {
+  const base = scratchDir()
+  const project = join(base, "project")
+  mkdirSync(join(project, ".opencode", "goals", "demo"), { recursive: true })
+  mkdirSync(join(project, ".git"), { recursive: true })
+  mkdirSync(join(project, "src"))
+  mkdirSync(join(project, "dist"))
+  const ask = (command: string) => shellWriteTargets(command, R3_STORE, [], "", [], project)
+  const fromOpencode = (command: string) => shellWriteTargets(command, R3_STORE, [], ".opencode", [], project)
+  // Known read-only -exec commands pass at the project root (main allowed them).
+  for (const command of [
+    "find . -type f -exec node --check {} \\;",
+    "find . -type f -exec node --check {} +",
+    "find . -type f -exec grep -n store {} \\;",
+    "find . -type f -exec wc -l {} +",
+    "find . -type f -exec sha256sum {} +",
+    "find . -type f -exec file {} \\;",
+  ])
+    expect(ask(command), command).toEqual([])
+  // Destructive find stays refused at the root.
+  for (const command of ["find . -delete", "find . -exec rm {} +", "find . -type f -exec rm -f {} +"])
+    expect(ask(command), command).toContain(".opencode/goals")
+  // Cheap main-shared gaps: maxdepth/wholename/mmin/newermt narrow, while name filters that match store files do not.
+  for (const command of ["find . -maxdepth 1 -type f -delete", "find . -wholename './dist/*' -delete", "find . -mmin -10 -delete", "find . -newermt 2020-01-01 -delete"])
+    expect(ask(command), command).toEqual([])
+  for (const command of ["find .. -name run.json -delete", "find .. -name '*' -delete", "find .. | xargs rm"])
+    expect(ask(command), command).toContain(".opencode/goals")
+  // Positive pathspecs relative to a subfolder and (glob) **/ reach the store.
+  for (const command of [
+    "git clean -fdx -- ':(glob)..'",
+    "git clean -fdx -- ':(icase)..'",
+    "git clean -fdx -- ':(literal)../.opencode'",
+    "git clean -fdx -- ':(glob)**/goals/**'",
+  ])
+    expect(fromOpencode(command), command).toContain(".opencode/goals")
+})
+
 test("T363: sudo options (sudo -u root, -n, --user=root) are skipped like a plain sudo prefix", () => {
   for (const command of [
     "sudo -u root rm -rf .opencode/goals",

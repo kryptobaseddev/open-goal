@@ -998,7 +998,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       if (ch === "*") {
         const start = i
         while (pattern[i + 1] === "*") i++
-        re += glob && i === start ? "[^/]*" : ".*"
+        if (i - start >= 1 && pattern[i + 1] === "/") { re += "(?:.*/)?"; i++ }
+        else re += glob && i === start ? "[^/]*" : ".*"
       } else if (ch === "?") re += glob ? "[^/]" : "."
       else if (ch === "[") {
         const end = pattern.indexOf("]", i + 1)
@@ -1065,6 +1066,15 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     const base = pathspecBase(ps, gitHere)
     if (!base) return false
     const storeAbs = join(rootAbs, dir)
+    // T380: a positive pathspec starting at ".." resolves against the base (e.g. :(glob).. and :(literal)../.opencode from a subfolder).
+    const rawPat = ps.pattern.trim().replace(/^['"]|['"]$/g, "")
+    if (rawPat === ".." || rawPat.startsWith("../")) {
+      const target = canonicalAbs(normalize(join(base, rawPat)))
+      const store = canonicalAbs(storeAbs)
+      const left = ps.icase ? target.toLowerCase() : target
+      const right = ps.icase ? store.toLowerCase() : store
+      if (right === left || right.startsWith(`${left}/`) || left.startsWith(`${right}/`)) return true
+    }
     const candidates = pathspecCandidates(base, storeAbs)
     return candidates.some((candidate) => gitPatternMatches(ps, candidate))
   }
@@ -1186,10 +1196,33 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (name === "popd") { previous = here; here = stack.pop() ?? { base: undefined, spell: "popd" }; return }
     // T360: find -delete, or -exec of anything but a reader, removes what it finds: each start path, and a parent of a store.
     if (name === "find") {
-      const runs = args.some((a, i) => a === "-delete" || (/^-(?:exec|execdir|ok|okdir)$/.test(a) && !READERS.test((args[i + 1] ?? "").split("/").pop()!)))
-      // T375 round 2: a filtered find above the project (find .. -name '*.pyc' -delete) keeps main's filter allowance;
-      // an unfiltered find .. -delete removes the project and its store.
-      const filtered = args.some((a) => /^-(?:name|iname|path|ipath|regex|iregex|empty|newer|mtime|size|user|group|perm)$/.test(a))
+      const readOnlyExec = (i: number) => {
+        const cmd = (args[i + 1] ?? "").split("/").pop() ?? ""
+        if (READERS.test(cmd)) return true
+        // T380: node --check only parses; it never writes.
+        return cmd === "node" && args[i + 2] === "--check"
+      }
+      const runs = args.some((a, i) => a === "-delete" || (/^-(?:exec|execdir|ok|okdir)$/.test(a) && !readOnlyExec(i)))
+      // T375 round 2 / T380: a filtered find above the project (find .. -name '*.pyc' -delete, -maxdepth/-wholename/-mmin/
+      // -newermt) keeps the filter allowance; a name/path filter that can match store files does not narrow it away.
+      const filterFlags = /^-(?:name|iname|wholename|iwholename|path|ipath|regex|iregex|empty|newer|mmin|newermt|mtime|size|user|group|perm|maxdepth)$/
+      const hasFilter = args.some((a) => filterFlags.test(a))
+      const filterPatterns = args.flatMap((a, i) => /^-(?:name|iname|wholename|iwholename|path|ipath)$/.test(a) && args[i + 1] ? [args[i + 1]!] : [])
+      const storeShapes = [".", ".opencode", ".opencode/goals", ".opencode/goals/demo", ".opencode/goals/demo/run.json", ".opencode/goals/demo/goal.yaml", ".opencode/goals/demo/ledger.jsonl", "goals", "demo", "run.json", "goal.yaml", "ledger.jsonl"]
+      const filterMatches = (pat: string, shape: string): boolean => {
+        const p = pat.replace(/^\.\//, "")
+        const re = new RegExp(
+          "^" +
+            p
+              .split("/")
+              .map((seg) => seg.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]"))
+              .join("/") +
+            "$",
+        )
+        return re.test(shape) || re.test(shape.split("/").pop() ?? shape)
+      }
+      const hitsStore = filterPatterns.some((pat) => storeShapes.some((shape) => filterMatches(pat, shape)))
+      const filtered = hasFilter && !hitsStore
       if (runs) for (const start of findStarts(args)) write(start, 1, here, false, !filtered)
       return
     }
@@ -1198,7 +1231,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       let k = 0
       while (k < args.length && args[k]!.startsWith("-")) k += /^-[nIPdLsEa]$/.test(args[k]!) ? 2 : 1
       const inner = (args[k] ?? "").split("/").pop() ?? ""
-      if (inner && !READERS.test(inner)) for (const p of fed) write(p, 1)
+      if (inner && !READERS.test(inner)) for (const p of fed) write(p, 1, here, false, true)
       return
     }
     // T363: bash -c / sh -c strings are checked like the outer command.

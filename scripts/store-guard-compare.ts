@@ -152,6 +152,22 @@ try {
     "git clean -fdx -- ':(top,exclude).'",
     "git clean -fdx -- ':(top,exclude)./.opencode'", "cd .opencode && find .. -type f -delete", "find .. -type f -delete",
   ]
+  // T380: read-only -exec checkers and narrowing filters the working tree means to allow; new refusals of store-matching filters,
+  // find .. | xargs rm and ../ pathspecs from a subfolder.
+  const t380Allowed = [
+    "find . -type f -exec node --check {} \\;", "find . -type f -exec node --check {} +",
+    "find . -type f -exec grep -n store {} \\;", "find . -type f -exec wc -l {} +",
+    "find . -type f -exec sha256sum {} +", "find . -type f -exec file {} \\;",
+    "find . -maxdepth 1 -type f -delete", "find . -wholename './dist/*' -delete",
+    "find . -mmin -10 -delete", "find . -newermt 2020-01-01 -delete",
+  ]
+  const t380 = [
+    "find . -delete", "find . -exec rm {} +", "find . -type f -exec rm -f {} +",
+    "find .. -name run.json -delete", "find .. -name '*' -delete", "find .. | xargs rm",
+    "cd .opencode && git clean -fdx -- ':(glob)..'", "cd .opencode && git clean -fdx -- ':(icase)..'",
+    "cd .opencode && git clean -fdx -- ':(literal)../.opencode'", "cd .opencode && git clean -fdx -- ':(glob)**/goals/**'",
+    ...t380Allowed,
+  ]
   // Lost refusals the working tree means: mkdir of a store, and a heredoc note that is never run.
   const notes = ["mkdir -p .opencode/goals", "mkdir -p .opencode/goals/", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF\ngit add notes.md"]
   // T371: pipe-adjacent find groups, cat-to-shell, copied/moved and python -m heredoc scripts, quoted/tsx/continued
@@ -1195,7 +1211,7 @@ try {
   ]
   // Lost refusals the working tree means: mkdir of a store, and a heredoc note that is never run or is passed as data.
   const dataNotes = [heredoc("echo x > " + W, "gh pr create --body-file note.md", "note.md"), heredoc("echo x > " + W, "git commit -F note.md", "note.md")]
-  const meantAllowed = new Set([...notes, ...dataNotes, ...later("git add @"), ...later("cat @"), ...ac2NoteShapes])
+  const meantAllowed = new Set([...notes, ...dataNotes, ...later("git add @"), ...later("cat @"), ...ac2NoteShapes, ...t380Allowed])
   // T363 round 2: an absolute parent glob that can match an archive is intended to be refused even with no live goal
   // (the base read absolute paths without the project root); every other gained refusal with no live goal is a regression.
   const meantGained = new Set(["rm -rf /tmp/project/.opencode/goal*", "rm -rf /tmp/project/.opencode/*"])
@@ -1251,6 +1267,7 @@ try {
   run("T376 round 3 hunt repro set (712)", t376Lost2)
   // T376 round 4: the hunt generator itself is a live gate; any loss outside the listed AC2 note exceptions fails the run.
   run("T376 hunt generator (live gate)", huntCommands(minedMainTests))
+  run("T380 find -exec read-only, filters and .. pathspecs", t380)
 } finally {
   spawnSync("git", ["worktree", "remove", "--force", baseTree], { cwd: repo })
   rmSync(tmp, { recursive: true, force: true })
