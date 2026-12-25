@@ -38,10 +38,26 @@ const result = await Bun.build({
 })
 if (!result.success) throw new AggregateError(result.logs, "CLI build failed")
 if (result.outputs.length !== 1) throw new Error("Expected one self-contained CLI module")
-const body = (await result.outputs[0].text()).replace(/^#!.*\n/, "")
-const contents = `#!/usr/bin/env node\n${body}`
-if (/\bfrom\s*["']@cleocode\/core|\brequire\(["']@cleocode\/core/.test(body)) throw new Error("dist/cli.js imports @cleocode/core statically; it must stay a dynamic, optional peer")
-if (/\bBun\./.test(body)) throw new Error("dist/cli.js references the Bun global; the bin must run on plain Node")
+// T385: the CLI itself is dist/cli-main.js; the bin, dist/cli.js, is a small launcher that turns on the per-user V8
+// compile cache (src/cli/compile-cache.ts) and then imports it, so the cache covers the whole CLI bundle.
+const contents = (await result.outputs[0].text()).replace(/^#!.*\n/, "")
+const launcher = await Bun.build({
+  entrypoints: [join(root, "cli/bin.ts")],
+  root,
+  target: "node",
+  format: "esm",
+  minify: { whitespace: true, syntax: true, identifiers: false },
+  // Kept as written and resolved at runtime next to the launcher: dist/cli-main.js (Bun's external skips relative paths).
+  plugins: [{ name: "cli-main-external", setup: (build) => build.onResolve({ filter: /^\.\/cli-main\.js$/ }, (args) => ({ path: args.path, external: true })) }],
+})
+if (!launcher.success) throw new AggregateError(launcher.logs, "bin launcher build failed")
+if (launcher.outputs.length !== 1) throw new Error("Expected one self-contained bin launcher")
+const bin = `#!/usr/bin/env node\n${(await launcher.outputs[0].text()).replace(/^#!.*\n/, "")}`
+if (!bin.includes('"./cli-main.js"')) throw new Error("dist/cli.js must load ./cli-main.js")
+if (bin.length > 4096) throw new Error(`dist/cli.js is ${bin.length} bytes; the launcher must stay small (it is compiled before the cache is on)`)
+if (/\bBun\./.test(bin)) throw new Error("dist/cli.js references the Bun global; the bin must run on plain Node")
+if (/\bfrom\s*["']@cleocode\/core|\brequire\(["']@cleocode\/core/.test(contents)) throw new Error("dist/cli-main.js imports @cleocode/core statically; it must stay a dynamic, optional peer")
+if (/\bBun\./.test(contents)) throw new Error("dist/cli-main.js references the Bun global; the bin must run on plain Node")
 // T290: the status reader CLEO imports in-process (@cleocode/goal/status), built the same way.
 const reader = await Bun.build({
   entrypoints: [join(root, "src/cli/status.ts")],
@@ -72,10 +88,11 @@ if (ticker.outputs.length !== 1) throw new Error("Expected one self-contained ti
 const tick = await ticker.outputs[0].text()
 if (/\bfrom\s*["']@cleocode\/core|\brequire\(["']@cleocode\/core/.test(tick)) throw new Error("dist/tick.js imports @cleocode/core statically")
 if (/\bBun\.|\b(from\s*|import\(\s*)["'](bun:|bun["']|@opencode\/|@opentui\/)/.test(tick)) throw new Error("dist/tick.js references Bun or OpenCode; it must run on plain Node")
-for (const [name, text] of [["cli.js", contents], ["status.js", status], ["tick.js", tick]])
+for (const [name, text] of [["cli-main.js", contents], ["status.js", status], ["tick.js", tick]])
   if (/LOG_TOKENS|LOG_STREAM/.test(text)) throw new Error(`dist/${name} still reads the yaml debug variables`)
 const outputs = {
-  "cli.js": contents,
+  "cli.js": bin,
+  "cli-main.js": contents,
   "status.js": status,
   "tick.js": tick,
   // Hand-kept; its one import is ./status.js (dist/status.d.ts). test/unit/tick-export.test.ts pins it to the source.
