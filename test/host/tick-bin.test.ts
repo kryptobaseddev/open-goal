@@ -16,7 +16,9 @@ const GOAL = `schema: goal/v1\nid: ${SLUG}\ntitle: demo goal\nintent:\n  verbati
 
 const dirs: string[] = []
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })))
-const contract = parseContract(GOAL, { slug: SLUG }).contract!
+const parsedGoal = parseContract(GOAL, { slug: SLUG })
+const contract = parsedGoal.contract!
+const GOAL_LOCK = parsedGoal.lock
 
 function project(run?: Partial<RunState> | "no-run"): string {
   const root = mkdtempSync(join(tmpdir(), "ocg-tickbin-"))
@@ -25,7 +27,7 @@ function project(run?: Partial<RunState> | "no-run"): string {
   mkdirSync(join(root, ".opencode", "goals", SLUG), { recursive: true })
   writeFileSync(join(root, ".opencode", "goals", SLUG, "goal.yaml"), GOAL)
   if (run === "no-run") return root
-  const base = initialRun(contract, { sessionID: "ses_x", runId: "r1", lock: "a".repeat(64), now: 1 })
+  const base = initialRun(contract, { sessionID: "ses_x", runId: "r1", lock: GOAL_LOCK, now: 1 })
   writeFileSync(join(root, ".opencode", "goals", SLUG, "run.json"), JSON.stringify({ ...base, ...run, counters: { noProgress: 0, failures: 0, ...(run.counters ?? {}) } }))
   return root
 }

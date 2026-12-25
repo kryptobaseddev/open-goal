@@ -31,7 +31,9 @@ import { Store } from "../../src/engine/store"
 const SLUG = "demo"
 const RUN = "run-1"
 const GOAL = `schema: goal/v1\nid: ${SLUG}\ntitle: demo goal\nintent:\n  verbatim: "x"\noutcome: y\nnon_goals: [z]\ncriteria:\n  - id: C1\n    statement: s\n    check: {kind: command, run: "sleep 20", timeout: 300}\nplan:\n  - {id: S1, title: do it, proves: [C1]}\n`
-const contract = parseContract(GOAL, { slug: SLUG }).contract!
+const parsedGoal = parseContract(GOAL, { slug: SLUG })
+const contract = parsedGoal.contract!
+const GOAL_LOCK = parsedGoal.lock
 const DEMO = { contract, text: GOAL }
 const CLAUDE = { name: "claude" as const, version: null, capabilities: null }
 const STOP_A = JSON.stringify({ hook_event_name: "Stop", session_id: "ses_A" })
@@ -51,7 +53,7 @@ function project(): string {
 }
 
 function run(over: Partial<RunState> = {}): RunState {
-  const base = initialRun(contract, { sessionID: "ses_x", runId: RUN, lock: "a".repeat(64), now: 1 })
+  const base = initialRun(contract, { sessionID: "ses_x", runId: RUN, lock: GOAL_LOCK, now: 1 })
   return { ...base, turn: 4, status: "running", harness: CLAUDE, bound: { harness: "claude", sessionID: "ses_A", at: 1 }, updatedAt: 10, ...over }
 }
 
@@ -165,8 +167,8 @@ describe("a run is bound to the Stop session it was sealed for, and only that se
 
   test("a run started for a recorded session is sealed at start, and two such runs are driven only by their own sessions in both orders (T212 round 1)", async () => {
     for (const order of [["A", "B"], ["B", "A"]] as const) {
-      const a = { ...initialRun(contract, { sessionID: "ses_A", runId: "ra", lock: "a".repeat(64), now: 1, harness: CLAUDE }), turn: 4, updatedAt: 10 }
-      const b = { ...initialRun(contract, { sessionID: "ses_B", runId: "rb", lock: "a".repeat(64), now: 1, harness: CLAUDE }), slug: SLUG + "-b", turn: 4, updatedAt: 20 }
+      const a = { ...initialRun(contract, { sessionID: "ses_A", runId: "ra", lock: GOAL_LOCK, now: 1, harness: CLAUDE }), turn: 4, updatedAt: 10 }
+      const b = { ...initialRun(contract, { sessionID: "ses_B", runId: "rb", lock: GOAL_LOCK, now: 1, harness: CLAUDE }), slug: SLUG + "-b", turn: 4, updatedAt: 20 }
       expect(a.bound).toEqual({ harness: "claude", sessionID: "ses_A", at: 1 })
       expect(b.bound).toEqual({ harness: "claude", sessionID: "ses_B", at: 1 })
       const h = storeOf(a)
@@ -187,7 +189,7 @@ describe("a run is bound to the Stop session it was sealed for, and only that se
   test("an unbound legacy run is matched on its recorded session id before the single-unbound rule, in both orders (T212 round 1)", async () => {
     for (const order of [["A", "B"], ["B", "A"]] as const) {
       const base = (sessionID: string, runId: string, updatedAt: number) => ({
-        ...initialRun(contract, { sessionID, runId, lock: "a".repeat(64), now: 1 }),
+        ...initialRun(contract, { sessionID, runId, lock: GOAL_LOCK, now: 1 }),
         harness: CLAUDE,
         bound: undefined,
         turn: 4,
@@ -320,13 +322,13 @@ describe("a Stop that finds a verification in flight does not bump the run (T212
     writeFileSync(join(dir, "goal.yaml"), GOAL)
     const store = new Store(root)
     const state = {
-      ...initialRun(contract, { sessionID: "ses_A", runId: RUN, lock: "a".repeat(64), now: 1, harness: CLAUDE }),
+      ...initialRun(contract, { sessionID: "ses_A", runId: RUN, lock: GOAL_LOCK, now: 1, harness: CLAUDE }),
       status: "running" as const,
       turn: 3,
       claim: { at: 2, turn: 3, summary: "did it", evidence: { C1: "ran" } },
     }
     expect(store.writeRun(state).written).toBe(true)
-    store.ledger(SLUG, { type: "start", runId: RUN, lock: "a".repeat(64), sessionID: "ses_A" })
+    store.ledger(SLUG, { type: "start", runId: RUN, lock: GOAL_LOCK, sessionID: "ses_A" })
     let release!: () => void
     let first: { stdout: string; log: string[] } | undefined
     const firstNow = Date.now()
@@ -417,9 +419,9 @@ describe("real processes: the dispatcher stops a tick mid-check (T212)", () => {
     mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, "goal.yaml"), GOAL)
     const store = new Store(root)
-    const state = { ...initialRun(contract, { sessionID: "ses_A", runId: RUN, lock: "a".repeat(64), now: 1, harness: CLAUDE }), status: "running" as const, turn: 3, claim: { at: 2, turn: 3, summary: "did it", evidence: { C1: "ran" } } }
+    const state = { ...initialRun(contract, { sessionID: "ses_A", runId: RUN, lock: GOAL_LOCK, now: 1, harness: CLAUDE }), status: "running" as const, turn: 3, claim: { at: 2, turn: 3, summary: "did it", evidence: { C1: "ran" } } }
     expect(store.writeRun(state).written).toBe(true)
-    store.ledger(SLUG, { type: "start", runId: RUN, lock: "a".repeat(64), sessionID: "ses_A" })
+    store.ledger(SLUG, { type: "start", runId: RUN, lock: GOAL_LOCK, sessionID: "ses_A" })
     const env = { ...(process.env as Record<string, string>), PATH: "/usr/bin:/bin:/usr/sbin:/sbin", CLEO_HOOK_PROVIDER: "claude-code", CLEO_GOAL_TICK_TIMEOUT_MS: "30000", CLEO_GOAL_TICK_DEADLINE_MS: String(Date.now() + 30_000) }
     const read = () => JSON.parse(readFileSync(join(dir, "run.json"), "utf8"))
     const ledger = () => readFileSync(join(dir, "ledger.jsonl"), "utf8")
