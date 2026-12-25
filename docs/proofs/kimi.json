@@ -1,0 +1,335 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-25T23:29:33.623Z",
+  "ok": false,
+  "harness": "kimi",
+  "harnessVersion": "2.11.0",
+  "recordedHarness": {
+    "name": "kimi",
+    "version": null,
+    "capabilities": [
+      "transcript"
+    ],
+    "continuationLimit": 1
+  },
+  "openGoal": {
+    "commit": "f056dec1138097c1715d8dbed79230fbf2c9030b",
+    "describe": "v0.14.7-16-gf056dec",
+    "dirty": false,
+    "diffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "status": []
+  },
+  "slug": "t003",
+  "runId": "2af895e4c001",
+  "lock": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+  "sessionID": "session_24e1bcde-8ee5-49a8-9132-29ba25b490e8",
+  "goal": {
+    "status": "running",
+    "verdict": {
+      "passed": false,
+      "lines": [
+        "C3 FAILED [host] second.txt exists after the first verification and states turn: 2\n    second.txt does not exist",
+        "C4 FAILED [host] second.txt exists after the first verification and states turn: 2\n    second.txt not found"
+      ],
+      "at": 1798241372702,
+      "turn": 1
+    },
+    "criteria": {
+      "C1": {
+        "status": "pass",
+        "by": "host",
+        "at": 1798241372702,
+        "detail": "proof.txt exists",
+        "rejections": 0
+      },
+      "C2": {
+        "status": "pass",
+        "by": "host",
+        "at": 1798241372702,
+        "detail": "proof.txt contains the expected text",
+        "rejections": 0
+      },
+      "C3": {
+        "status": "fail",
+        "by": "host",
+        "at": 1798241372702,
+        "detail": "second.txt does not exist",
+        "rejections": 0
+      },
+      "C4": {
+        "status": "fail",
+        "by": "host",
+        "at": 1798241372702,
+        "detail": "second.txt not found",
+        "rejections": 0
+      }
+    }
+  },
+  "ledger": [
+    {
+      "t": 1798241345083,
+      "type": "kickoff-triage",
+      "surface": "start:command",
+      "decision": "new",
+      "mode": "new",
+      "sessionID": "session_24e1bcde-8ee5-49a8-9132-29ba25b490e8"
+    },
+    {
+      "t": 1798241345129,
+      "type": "start",
+      "runId": "2af895e4c001",
+      "sessionID": "session_24e1bcde-8ee5-49a8-9132-29ba25b490e8",
+      "source": "command",
+      "lock": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+      "commit": "b693261322ffaa9c3a503d1dea12efcac7ff7dae",
+      "parentSessionID": "ses_d507eca55ffeW1mlzU0uXybVQU",
+      "harness": {
+        "name": "unknown",
+        "version": null,
+        "capabilities": null
+      },
+      "boundSessionID": "session_24e1bcde-8ee5-49a8-9132-29ba25b490e8",
+      "boundHarness": "unknown",
+      "actorSessionID": "ses_20261225232853_587d10",
+      "provenance": {
+        "actor": "ses_20261225232853_587d10",
+        "onBehalfOf": "owner",
+        "delegation": "agent-role",
+        "source": "command"
+      },
+      "authority": "guardrail",
+      "contractProvider": "cleocode-core@2026.12.18"
+    },
+    {
+      "t": 1798241366882,
+      "type": "claim",
+      "turn": 0,
+      "source": "ocg-claim",
+      "evidence": 4
+    },
+    {
+      "t": 1798241372711,
+      "type": "capability-unsupported",
+      "runId": "2af895e4c001",
+      "lock": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+      "harness": "kimi",
+      "harnessVersion": null,
+      "capability": "continuation",
+      "neededBy": [
+        "every goal"
+      ],
+      "remedy": "Run it on a harness that keeps an agent working turn after turn.",
+      "text": "Kimi Code cannot run this goal: every goal needs a way to keep the agent working after a turn ends, which this harness does not provide here. Run it on a harness that keeps an agent working turn after turn.",
+      "source": "tick"
+    },
+    {
+      "t": 1798241372757,
+      "type": "harness",
+      "name": "kimi",
+      "version": null,
+      "capabilities": [
+        "transcript"
+      ],
+      "source": "tick",
+      "previous": "unknown"
+    },
+    {
+      "t": 1798241372757,
+      "type": "turn",
+      "turn": 1,
+      "kind": "tick",
+      "boundSessionID": "session_24e1bcde-8ee5-49a8-9132-29ba25b490e8",
+      "tools": 0,
+      "activity": false,
+      "changed": true,
+      "progress": true,
+      "noProgress": 0
+    },
+    {
+      "t": 1798241372763,
+      "type": "verify-start",
+      "source": "claim",
+      "turn": 1,
+      "by": "tick",
+      "revision": 4,
+      "token": "30767:1798241372702:gzb48v3e895",
+      "pid": 30767,
+      "deadlineAt": 1798241402569
+    },
+    {
+      "t": 1798241372799,
+      "type": "continuation-unsupported",
+      "harness": "kimi",
+      "goal": "t003",
+      "kind": "verdict",
+      "limit": 1,
+      "remedy": "Run the goal on a harness that can continue it, or drive it with CLEO-issued prompts.",
+      "source": "tick"
+    }
+  ],
+  "cleo": {
+    "saga": "T001",
+    "epic": "T002",
+    "task": "T003",
+    "taskStatus": "pending",
+    "verification": {
+      "passed": false,
+      "round": 1,
+      "gates": {
+        "implemented": false,
+        "testsPassed": false,
+        "qaPassed": false
+      },
+      "lastAgent": null,
+      "lastUpdated": null,
+      "failureLog": [],
+      "initializedAt": "2026-12-25T23:28:55.354Z"
+    },
+    "close": null,
+    "install": {
+      "harness": "kimi",
+      "bin": "/private/var/folders/9f/83wg9xhx7hg_6vfc0dks52f00000gn/T/ocg-prove-kimi-O2PazI/bin/cleo-goal",
+      "delivery": {
+        "provider": "kimi",
+        "target": "/private/var/folders/9f/83wg9xhx7hg_6vfc0dks52f00000gn/T/ocg-prove-kimi-O2PazI/project/.cleo-kimi/config.toml",
+        "status": "installed"
+      },
+      "launch": "env KIMI_CODE_HOME=/private/var/folders/9f/83wg9xhx7hg_6vfc0dks52f00000gn/T/ocg-prove-kimi-O2PazI/project/.cleo-kimi kimi"
+    }
+  },
+  "store": {
+    "dir": "docs/proofs/kimi/2af895e4c001",
+    "files": [
+      {
+        "path": "cleo-task.json",
+        "sha256": "fd128ab271e6bd6765c94c5a21c7dd9e4e8381ed398a7f6114688349a61f4f95",
+        "bytes": 2582
+      },
+      {
+        "path": "cleo.db.gz",
+        "sha256": "0e5e11a853b5d9c3d48082474aad693901df9c6e29393cc2b9245e1a127e7ce4",
+        "bytes": 143390
+      },
+      {
+        "path": "evidence/2af895e4c001/contract.json",
+        "sha256": "3eca9bf5a13b7b65017869891623ce2e7d3b8548bd45094cea494a5f24d4dcdf",
+        "bytes": 1702
+      },
+      {
+        "path": "evidence/2af895e4c001/contract.yaml",
+        "sha256": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+        "bytes": 1519
+      },
+      {
+        "path": "evidence/2af895e4c001/verify-tick-1.json",
+        "sha256": "c8caefb01b8852a58bcc2a38bd2aeec6487c4a202fbab259cb4caf0a58feac3e",
+        "bytes": 830
+      },
+      {
+        "path": "goal.yaml",
+        "sha256": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+        "bytes": 1519
+      },
+      {
+        "path": "hook-observations.jsonl",
+        "sha256": "857477ab9db40ffecdaa5b9fd21091ab31881f6218567f5d93107de7f6fcf583",
+        "bytes": 558
+      },
+      {
+        "path": "ledger.jsonl",
+        "sha256": "8704d6faeb05f110ec5b135298ab44377ddcbae579408009456c426d267fc896",
+        "bytes": 2211
+      },
+      {
+        "path": "probe.json",
+        "sha256": "ceab603c86e3b9b43c8ed1b18353c9a66fa2197b6ac35ce774105e4e740e5905",
+        "bytes": 7013
+      },
+      {
+        "path": "probe.trees.json",
+        "sha256": "e3554c036a30a5067f05418db7d2c063aec3346d911cfe0d5030c2cb916cf93c",
+        "bytes": 194
+      },
+      {
+        "path": "proof-repo.bundle",
+        "sha256": "7ff2771ee6a287486874b5df9bc924568e1a3bda2b5c4729591f2cf7f9961e66",
+        "bytes": 11374
+      },
+      {
+        "path": "proof.txt",
+        "sha256": "43cb7d808205b5f809a6988c15d75f09afcd75607ea0c69c7e85110d7f4e3022",
+        "bytes": 11
+      },
+      {
+        "path": "run.json",
+        "sha256": "0d9f2906cd4345083a96c08175f9a773bf3ae55a2f4e85c92c32915158a6dc7b",
+        "bytes": 3046
+      }
+    ]
+  },
+  "repo": {
+    "bundle": "proof-repo.bundle",
+    "sha256": "7ff2771ee6a287486874b5df9bc924568e1a3bda2b5c4729591f2cf7f9961e66",
+    "bytes": 11374
+  },
+  "hookObservations": [
+    {
+      "provider": "kimi",
+      "hookCwd": ".",
+      "env": {
+        "CLEO_ASK_ENFORCE": "<redacted>",
+        "CLEO_DIR": "<redacted>",
+        "CLEO_HEAVY_COMMAND_HOOK": "<redacted>",
+        "CLEO_HOME": "<redacted>"
+      },
+      "envKeys": [
+        "CLEO_ASK_ENFORCE",
+        "CLEO_DIR",
+        "CLEO_HEAVY_COMMAND_HOOK",
+        "CLEO_HOME"
+      ],
+      "envKeyCount": 119,
+      "stdinKeys": [
+        "agent_id",
+        "client_type",
+        "cwd",
+        "finish_reason",
+        "first_step_of_turn",
+        "hook_event_name",
+        "response_text",
+        "session_id",
+        "session_title",
+        "step",
+        "stop_hook_active",
+        "transcript_path",
+        "turn_id",
+        "usage"
+      ],
+      "decision": "handed-to-detached-tick",
+      "stdoutBytes": 0
+    }
+  ],
+  "harnessRun": {
+    "command": "kimi -S <session> --output-format stream-json -p",
+    "exitCode": 0,
+    "sessionID": "session_24e1bcde-8ee5-49a8-9132-29ba25b490e8",
+    "finalMessage": "Turn 1 complete. Waiting for host continuation."
+  },
+  "artifacts": {
+    "proof": "proof.txt",
+    "proofSha256": "43cb7d808205b5f809a6988c15d75f09afcd75607ea0c69c7e85110d7f4e3022",
+    "second": null,
+    "secondSha256": null,
+    "outcome": null,
+    "outcomeSha256": null,
+    "outcomeSource": null
+  },
+  "blockers": [
+    {
+      "stage": "continuation",
+      "code": "CONTINUATION_UNSUPPORTED",
+      "message": "Kimi has no native continuation; the first turn verified partial failure ({\"passed\":false,\"lines\":[\"C3 FAILED [host] second.txt exists after the first verification and states turn: 2\\n    second.txt does not exist\",\"C4 FAILED [host] second.txt exists after the first verification and states turn: 2\\n    second.txt not found\"],\"at\":1798241372702,\"turn\":1}), so the tick held instead of continuing. Blocked by T401 (external continuation driver).",
+      "blockedBy": "T401"
+    }
+  ]
+}

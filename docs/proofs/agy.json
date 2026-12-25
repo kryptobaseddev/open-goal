@@ -1,0 +1,415 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-25T23:28:47.682Z",
+  "ok": false,
+  "harness": "agy",
+  "harnessVersion": "1.6.4",
+  "recordedHarness": {
+    "name": "antigravity",
+    "version": null,
+    "capabilities": null
+  },
+  "openGoal": {
+    "commit": "f056dec1138097c1715d8dbed79230fbf2c9030b",
+    "describe": "v0.14.7-16-gf056dec",
+    "dirty": false,
+    "diffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "status": []
+  },
+  "slug": "t003",
+  "runId": "2af883ba3001",
+  "lock": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+  "sessionID": "92cb7076-2e9c-4303-ab84-f611a92cf8b1",
+  "goal": {
+    "status": "complete",
+    "verdict": {
+      "passed": true,
+      "lines": [
+        "All required criteria passed."
+      ],
+      "at": 1798241324434,
+      "turn": 2
+    },
+    "criteria": {
+      "C1": {
+        "status": "pass",
+        "by": "host",
+        "at": 1798241324434,
+        "detail": "proof.txt exists",
+        "rejections": 0
+      },
+      "C2": {
+        "status": "pass",
+        "by": "host",
+        "at": 1798241324434,
+        "detail": "proof.txt contains the expected text",
+        "rejections": 0
+      },
+      "C3": {
+        "status": "pass",
+        "by": "host",
+        "at": 1798241324434,
+        "detail": "second.txt exists",
+        "rejections": 0
+      },
+      "C4": {
+        "status": "pass",
+        "by": "host",
+        "at": 1798241324434,
+        "detail": "second.txt contains the expected text",
+        "rejections": 0
+      }
+    }
+  },
+  "ledger": [
+    {
+      "t": 1798241270675,
+      "type": "kickoff-triage",
+      "surface": "start:command",
+      "decision": "new",
+      "mode": "new",
+      "sessionID": "92cb7076-2e9c-4303-ab84-f611a92cf8b1"
+    },
+    {
+      "t": 1798241270716,
+      "type": "start",
+      "runId": "2af883ba3001",
+      "sessionID": "92cb7076-2e9c-4303-ab84-f611a92cf8b1",
+      "source": "command",
+      "lock": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+      "commit": "a2d65f273631f39cf236b4718e2bb9c5f5180652",
+      "parentSessionID": "ses_d507eca55ffeW1mlzU0uXybVQU",
+      "harness": {
+        "name": "unknown",
+        "version": null,
+        "capabilities": null
+      },
+      "boundSessionID": "92cb7076-2e9c-4303-ab84-f611a92cf8b1",
+      "boundHarness": "unknown",
+      "actorSessionID": "ses_20261225232734_e7483c",
+      "provenance": {
+        "actor": "ses_20261225232734_e7483c",
+        "onBehalfOf": "owner",
+        "delegation": "agent-role",
+        "source": "command"
+      },
+      "authority": "guardrail",
+      "contractProvider": "cleocode-core@2026.12.18"
+    },
+    {
+      "t": 1798241290753,
+      "type": "claim",
+      "turn": 0,
+      "source": "ocg-claim",
+      "evidence": 4
+    },
+    {
+      "t": 1798241298932,
+      "type": "harness",
+      "name": "antigravity",
+      "version": null,
+      "capabilities": null,
+      "source": "tick",
+      "previous": "unknown"
+    },
+    {
+      "t": 1798241298932,
+      "type": "turn",
+      "turn": 1,
+      "kind": "tick",
+      "boundSessionID": "92cb7076-2e9c-4303-ab84-f611a92cf8b1",
+      "tools": 0,
+      "activity": false,
+      "changed": true,
+      "progress": true,
+      "noProgress": 0
+    },
+    {
+      "t": 1798241298937,
+      "type": "verify-start",
+      "source": "claim",
+      "turn": 1,
+      "by": "tick",
+      "revision": 4,
+      "token": "8442:1798241298890:7itazrbuvb",
+      "pid": 8442,
+      "deadlineAt": 1798241328871.04
+    },
+    {
+      "t": 1798241317129,
+      "type": "claim",
+      "turn": 1,
+      "source": "ocg-claim",
+      "evidence": 4
+    },
+    {
+      "t": 1798241324469,
+      "type": "turn",
+      "turn": 2,
+      "kind": "tick",
+      "boundSessionID": "92cb7076-2e9c-4303-ab84-f611a92cf8b1",
+      "tools": 0,
+      "activity": false,
+      "changed": true,
+      "progress": true,
+      "noProgress": 0
+    },
+    {
+      "t": 1798241324474,
+      "type": "verify-start",
+      "source": "claim",
+      "turn": 2,
+      "by": "tick",
+      "revision": 8,
+      "token": "16157:1798241324434:knbe57ud63r",
+      "pid": 16157,
+      "deadlineAt": 1798241354410.818
+    },
+    {
+      "t": 1798241324507,
+      "type": "complete",
+      "turn": 2
+    }
+  ],
+  "cleo": {
+    "saga": "T001",
+    "epic": "T002",
+    "task": "T003",
+    "taskStatus": "pending",
+    "verification": {
+      "passed": false,
+      "round": 1,
+      "gates": {
+        "implemented": false,
+        "testsPassed": false,
+        "qaPassed": false
+      },
+      "lastAgent": null,
+      "lastUpdated": null,
+      "failureLog": [],
+      "initializedAt": "2026-12-25T23:27:37.207Z"
+    },
+    "close": {
+      "taskId": "T003",
+      "alreadyDone": false,
+      "recordedGates": [],
+      "satisfied": [],
+      "open": [
+        {
+          "alias": "AC1",
+          "blocker": "cleo verify refused (E_SIGNING_UNAUTHORIZED): E_SIGNING_UNAUTHORIZED: caller pid=17435 has no registered ancestor root on this signing broker."
+        },
+        {
+          "alias": "AC2",
+          "blocker": "cleo verify refused (E_SIGNING_UNAUTHORIZED): E_SIGNING_UNAUTHORIZED: caller pid=17435 has no registered ancestor root on this signing broker."
+        }
+      ],
+      "ready": false,
+      "completion": null
+    },
+    "install": {
+      "harness": "agy",
+      "delivery": {
+        "provider": "manual-workspace-hook",
+        "target": "/private/var/folders/9f/83wg9xhx7hg_6vfc0dks52f00000gn/T/ocg-prove-agy-DP1vlK/project/.agents/hooks.json",
+        "status": "installed",
+        "note": "CLEO has no antigravity Stop provider yet (cleocode T15744); the hook observes env and runs `ocg tick` with AGY's native continue decision passed through unchanged"
+      }
+    }
+  },
+  "store": {
+    "dir": "docs/proofs/agy/2af883ba3001",
+    "files": [
+      {
+        "path": "cleo-task.json",
+        "sha256": "63bcd826a38ed3f99057c8716d82c9ffc9b8a12594b5826e743626c4221d8520",
+        "bytes": 2581
+      },
+      {
+        "path": "cleo.db.gz",
+        "sha256": "cd6e7fd9a7675bd9b6d23710634ae96c638058a5293caee415d7ead2f55ae9b6",
+        "bytes": 143889
+      },
+      {
+        "path": "evidence/2af883ba3001/contract.json",
+        "sha256": "3eca9bf5a13b7b65017869891623ce2e7d3b8548bd45094cea494a5f24d4dcdf",
+        "bytes": 1702
+      },
+      {
+        "path": "evidence/2af883ba3001/contract.yaml",
+        "sha256": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+        "bytes": 1519
+      },
+      {
+        "path": "evidence/2af883ba3001/verify-tick-1.json",
+        "sha256": "c8caefb01b8852a58bcc2a38bd2aeec6487c4a202fbab259cb4caf0a58feac3e",
+        "bytes": 830
+      },
+      {
+        "path": "evidence/2af883ba3001/verify-tick-2.json",
+        "sha256": "61b72655a155e295fb44764a36ee9baccb18149255adde1d4ad5c863e666547f",
+        "bytes": 636
+      },
+      {
+        "path": "goal.yaml",
+        "sha256": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+        "bytes": 1519
+      },
+      {
+        "path": "hook-observations.jsonl",
+        "sha256": "acba948a8c18ab9534ac7fe34dcfecc338153efc3e9afd37d419de4cd3dfa980",
+        "bytes": 1239
+      },
+      {
+        "path": "ledger.jsonl",
+        "sha256": "fc31690b7db72b9cea32134880f045ccf3a95fe02ae286be33964aba916c8a0f",
+        "bytes": 1890
+      },
+      {
+        "path": "outcome.json",
+        "sha256": "0a2b376cdf26e48e9e1a86d771ba79e6c0980d610537134ee6906c19f66c76d8",
+        "bytes": 1188
+      },
+      {
+        "path": "probe.stale.json",
+        "sha256": "d07fce3103b07d5dec628b9b52762ae189005ab29a6fa0fecc5c047b13fbb7f0",
+        "bytes": 7101
+      },
+      {
+        "path": "probe.state.json",
+        "sha256": "db69c3df43565387d2440aa2aa66e7ed5b526711f35a2b428ed1271151ad3fba",
+        "bytes": 23
+      },
+      {
+        "path": "probe.trees.json",
+        "sha256": "46e59d732a25719ca1cd81431aed8e823e11582719b7a7c199a4cd139aec279f",
+        "bytes": 193
+      },
+      {
+        "path": "proof-repo.bundle",
+        "sha256": "2b2089886cb97641121fa4f5a80b8220b5182798811bb58ae5ae015dd64bd638",
+        "bytes": 11865
+      },
+      {
+        "path": "proof.txt",
+        "sha256": "43cb7d808205b5f809a6988c15d75f09afcd75607ea0c69c7e85110d7f4e3022",
+        "bytes": 11
+      },
+      {
+        "path": "run.json",
+        "sha256": "4384c9aaab7ba830c3a7a919d74c85b0d11c130c278ff2b413d70e1c227680d8",
+        "bytes": 2753
+      },
+      {
+        "path": "second.txt",
+        "sha256": "412cbf322ee0812e0757483446e015420eb2330bd68a0fdcb29d8f1471b3f7c4",
+        "bytes": 8
+      }
+    ]
+  },
+  "repo": {
+    "bundle": "proof-repo.bundle",
+    "sha256": "2b2089886cb97641121fa4f5a80b8220b5182798811bb58ae5ae015dd64bd638",
+    "bytes": 11865
+  },
+  "hookObservations": [
+    {
+      "provider": "antigravity",
+      "hookCwd": ".agents",
+      "env": {
+        "ANTIGRAVITY_CONVERSATION_ID": "<redacted>",
+        "CLEO_ASK_ENFORCE": "<redacted>",
+        "CLEO_DIR": "<redacted>",
+        "CLEO_HEAVY_COMMAND_HOOK": "<redacted>",
+        "CLEO_HOME": "<redacted>"
+      },
+      "envKeys": [
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "CLEO_ASK_ENFORCE",
+        "CLEO_DIR",
+        "CLEO_HEAVY_COMMAND_HOOK",
+        "CLEO_HOME"
+      ],
+      "envKeyCount": 116,
+      "stdinKeys": [
+        "artifactDirectoryPath",
+        "continuationActive",
+        "conversationId",
+        "cwd",
+        "error",
+        "executionNum",
+        "fullyIdle",
+        "hookEventName",
+        "lastUserInput",
+        "modelName",
+        "rootConversationId",
+        "terminationReason",
+        "transcriptPath",
+        "workspacePaths"
+      ],
+      "decision": "continue",
+      "stdoutBytes": 642
+    },
+    {
+      "provider": "antigravity",
+      "hookCwd": ".agents",
+      "env": {
+        "ANTIGRAVITY_CONVERSATION_ID": "<redacted>",
+        "CLEO_ASK_ENFORCE": "<redacted>",
+        "CLEO_DIR": "<redacted>",
+        "CLEO_HEAVY_COMMAND_HOOK": "<redacted>",
+        "CLEO_HOME": "<redacted>"
+      },
+      "envKeys": [
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "CLEO_ASK_ENFORCE",
+        "CLEO_DIR",
+        "CLEO_HEAVY_COMMAND_HOOK",
+        "CLEO_HOME"
+      ],
+      "envKeyCount": 116,
+      "stdinKeys": [
+        "artifactDirectoryPath",
+        "continuationActive",
+        "conversationId",
+        "cwd",
+        "error",
+        "executionNum",
+        "fullyIdle",
+        "hookEventName",
+        "lastUserInput",
+        "modelName",
+        "rootConversationId",
+        "terminationReason",
+        "transcriptPath",
+        "workspacePaths"
+      ],
+      "decision": "empty",
+      "stdoutBytes": 0
+    }
+  ],
+  "harnessRun": {
+    "command": "agy -p ... --conversation <id> --output-format json",
+    "exitCode": 0,
+    "conversationID": "92cb7076-2e9c-4303-ab84-f611a92cf8b1",
+    "status": "SUCCESS",
+    "response": "Turn 1 complete: created [proof.txt](file:///private/var/folders/9f/83wg9xhx7hg_6vfc0dks52f00000gn/T/ocg-prove-agy-DP1vlK/project/proof.txt), committed `a66185c`, and recorded the `ocg claim` for `t003`. Waiting for host verification.\nDONE\n"
+  },
+  "artifacts": {
+    "proof": "proof.txt",
+    "proofSha256": "43cb7d808205b5f809a6988c15d75f09afcd75607ea0c69c7e85110d7f4e3022",
+    "second": "second.txt",
+    "secondSha256": "412cbf322ee0812e0757483446e015420eb2330bd68a0fdcb29d8f1471b3f7c4",
+    "outcome": "outcome.json",
+    "outcomeSha256": "0a2b376cdf26e48e9e1a86d771ba79e6c0980d610537134ee6906c19f66c76d8",
+    "outcomeSource": "evidence/2af883ba3001/verify-tick-2.json"
+  },
+  "blockers": [
+    {
+      "stage": "close",
+      "code": "E_SIGNING_UNAUTHORIZED",
+      "message": "AC1: cleo verify refused (E_SIGNING_UNAUTHORIZED): E_SIGNING_UNAUTHORIZED: caller pid=17435 has no registered ancestor root on this signing broker.; AC2: cleo verify refused (E_SIGNING_UNAUTHORIZED): E_SIGNING_UNAUTHORIZED: caller pid=17435 has no registered ancestor root on this signing broker.",
+      "blockedBy": "T15833"
+    }
+  ]
+}
