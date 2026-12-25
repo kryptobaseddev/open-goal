@@ -101,16 +101,25 @@ const RUNNERS = String.raw`(?:[^\s;&|()<>'"]*/)?(?:python[\d.]*|node|bun|deno|ru
 const RUNS_BODY = new RegExp(String.raw`(?:^|[\s;&|(])${RUNNERS}(?=[\s;&|)<]|$)`)
 const RUNS_VAR = /(?:^|[|;&]\s*)(?:(?:sudo|env|command|nohup|time|exec)\s+(?:-\S+\s+)*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)?(?:"\$(?:\{?[A-Za-z_][A-Za-z0-9_]*\}?)"|'\$(?:\{?[A-Za-z_][A-Za-z0-9_]*\}?)'|\$(?:\{?[A-Za-z_][A-Za-z0-9_]*\}?))(?=\s|$)/
 const RUNNER_BASE = new RegExp(String.raw`^(?:python[\d.]*|node|bun|deno|ruby|perl|php|osascript|awk|gawk|sh|bash|zsh|dash|ksh|fish|eval|source|xargs|tsx|ts-node|ts-node-esm|jiti)$`)
-const PREFIX_ARG_OPTIONS = new Set([...SUDO_ARG_OPTIONS, "-n", "--adjustment", "-i", "-o", "-e", "-f", "--format", "--output", "-k", "--kill-after", "-s", "--signal", "-u", "--unset", "-C", "--chdir", "-S", "--split-string"])
+const prefixArgOptions = (prefix: string): Set<string> => {
+  if (prefix === "sudo") return SUDO_ARG_OPTIONS
+  if (prefix === "env") return new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"])
+  if (prefix === "timeout") return new Set(["-s", "--signal", "-k", "--kill-after"])
+  if (prefix === "nice") return new Set(["-n", "--adjustment"])
+  if (prefix === "stdbuf") return new Set(["-i", "-o", "-e"])
+  if (prefix === "time") return new Set(["-f", "--format", "-o", "--output"])
+  return new Set()
+}
 const runnableName = (word: string) => RUNNER_BASE.test(word.replace(/^['"]|['"]$/g, "").split("/").pop() ?? "")
 const WRAPPERS = /^(?:npx|bunx|pnpm|yarn|npm|uv|uvx)$/
 // The file a heredoc line writes its body to (`cat > fix.py <<EOF`, `tee fix.py <<EOF`), when the same command runs it later.
 const NOT_RUN = /^(?:git|gh|cp|mv|rm|chmod|chown|touch|mkdir|ln|install|open|code|vim?|nano|pbcopy|pbpaste|xclip|xsel|wl-copy|cd|pushd|popd)$/
-const CONTENT_READERS = /^(?:cat|head|tail|less|more|grep|egrep|fgrep|rg|sed|awk|gawk|cut|sort|uniq|tr|tee|base64|xxd|od|strings|nl|rev|fold|column|tac|jq)$/
-type ParsedStage = { head: string; args: string[]; redirects: string[]; all: string[] }
+const CONTENT_READERS = /^(?:cat|head|tail|less|more|grep|egrep|fgrep|rg|cut|sort|uniq|tr|base64|xxd|od|strings|nl|rev|fold|column|tac|jq)$/
+type ParsedStage = { head: string; args: string[]; redirects: string[]; outputs: string[]; all: string[] }
 const parseTokens = (raw: string[]): ParsedStage | undefined => {
   const tokens: string[] = []
   const redirects: string[] = []
+  const outputs: string[] = []
   for (let i = 0; i < raw.length; i++) {
     const t = raw[i]!
     if (t === "<" || /^\d?<$/.test(t)) {
@@ -119,7 +128,8 @@ const parseTokens = (raw: string[]): ParsedStage | undefined => {
       continue
     }
     if (/^(?:\d?(?:>>?|>\||&>|&>>|<>))$/.test(t)) {
-      if (raw[i + 1] !== undefined) i++
+      if (raw[i + 1] !== undefined) outputs.push(raw[i + 1]!)
+      i++
       continue
     }
     if (t === "(" || t === ")" || OPERATORS.has(t)) continue
@@ -129,27 +139,30 @@ const parseTokens = (raw: string[]): ParsedStage | undefined => {
   for (;;) {
     while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]!)) i++
     const p = tokens[i]
-    if (!p || !PREFIX_WORDS.has(p.replace(/^['"]|['"]$/g, "").split("/").pop() ?? p)) break
+    if (!p) break
+    const pBase = p.replace(/^['"]|['"]$/g, "").split("/").pop() ?? p
+    if (!PREFIX_WORDS.has(pBase)) break
     i++
+    const argOptions = prefixArgOptions(pBase)
     while (i < tokens.length) {
       const t = tokens[i]!
       if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) || /^\d+(?:\.\d+)?[smhd]?$/.test(t)) { i++; continue }
       if (t.startsWith("-") && t !== "-") {
         i++
-        if (!t.includes("=") && PREFIX_ARG_OPTIONS.has(t) && i < tokens.length) i++
+        if (!t.includes("=") && argOptions.has(t) && i < tokens.length) i++
         continue
       }
       break
     }
   }
   if (i >= tokens.length) return undefined
-  return { head: tokens[i]!, args: tokens.slice(i + 1), redirects, all: tokens }
+  return { head: tokens[i]!, args: tokens.slice(i + 1), redirects, outputs, all: tokens }
 }
 const parseStage = (stage: string): ParsedStage | undefined => {
   const words = shellWords(stage)
   if (!words) {
     const simple = stage.trim().split(/\s+/).map((w) => w.replace(/^['"]|['"]$/g, "")).filter(Boolean)
-    return simple.length ? { head: simple[0]!, args: simple.slice(1), redirects: [], all: simple } : undefined
+    return simple.length ? { head: simple[0]!, args: simple.slice(1), redirects: [], outputs: [], all: simple } : undefined
   }
   return parseTokens(words)
 }
@@ -157,6 +170,9 @@ const variableDataConsumer = (args: string[]) =>
   args.some((a) => /^(?:--body-file(?:=.*)?|--message(?:=.*)?|--file(?:=.*)?|-F)$/.test(a)) ||
   new Set(["pr", "commit", "add", "push", "issue", "release", "api", "comment", "edit", "create"]).has(args[0] ?? "")
 const runsBodyLine = (line: string) => {
+  // T376 round 2: main's broad scan stays first: a runner named anywhere on the heredoc line (after |, in a keyword,
+  // wrapper, prefix or redirect) runs the body.
+  if (RUNS_BODY.test(line)) return true
   const cut = line.indexOf("<<")
   const words = shellWords(cut >= 0 ? line.slice(0, cut) : line)
   if (!words) return RUNS_BODY.test(line) || RUNS_VAR.test(line)
@@ -262,48 +278,85 @@ const runsLater = (line: string, rest: string) => {
     }
     return false
   }
-  const positional = (args: string[]) => {
-    for (let i = 0; i < args.length; i++) {
-      const a = args[i]!
-      if (a === "-") return { stdin: true, script: undefined as string | undefined }
-      if (a.startsWith("-")) {
-        if (/^(?:-c|-e|-p|-r|--eval|--print|--require|-W|-X|--import|--loader|-o|-O)$/.test(a)) i++
-        continue
-      }
-      return { stdin: false, script: a as string | undefined }
-    }
-    return { stdin: true, script: undefined as string | undefined }
-  }
   const addAlias = (args: string[]) => {
     const operands = args.filter((a) => !a.startsWith("-"))
     if (operands.length < 2) return
     const dest = operands[operands.length - 1]!
     const src = operands[operands.length - 2]!
-    if (!(/[$`]/.test(dest) || dest.endsWith("/") || baseWord(dest) === "." || baseWord(dest) === "..") && (isNameWord(src) || operands.slice(0, -1).some(isNameWord))) {
+    if (!(dest.endsWith("/") || baseWord(dest) === "." || baseWord(dest) === "..") && (isNameWord(src) || operands.slice(0, -1).some(isNameWord))) {
       const d = baseWord(dest)
       if (d) names.add(d)
     }
   }
+  const addOutputs = (outputs: string[]) => {
+    for (const dest of outputs) {
+      if (dest.endsWith("/") || baseWord(dest) === "." || baseWord(dest) === "..") continue
+      const d = baseWord(dest)
+      if (d) names.add(d)
+    }
+  }
+  const optionExecutes = (args: string[]): boolean => {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!
+      if (/^(?:-c|-e|-p|-r|--eval|--print|--require|--import|--loader|-f|--file)$/.test(a)) {
+        const value = args[i + 1]
+        if (value !== undefined && mentionsAny(value)) return true
+      }
+      if (/^(?:--import|--require|--loader|-r|-f|--file)=/.test(a) && mentionsAny(a.slice(a.indexOf("=") + 1))) return true
+    }
+    return false
+  }
+  const VALUE_OPTIONS = new Set(["-c", "-e", "-p", "-r", "--eval", "--print", "--require", "--import", "--loader", "-W", "-X", "--env-file", "--conditions", "-o", "-O", "-m", "-f", "--file", "--config", "--input-type"])
+  const shellRunner = (runner: string) => /^(?:sh|bash|zsh|dash|ksh|fish)$/.test(runner)
+  const positional = (args: string[], runner: string) => {
+    let stdinForced = false
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!
+      if (a === "-") return { stdin: true, script: undefined as string | undefined }
+      if (a.startsWith("-") && a.length > 1) {
+        if (shellRunner(runner) && /^-[A-Za-z]*s[A-Za-z]*$/.test(a)) stdinForced = true
+        if (VALUE_OPTIONS.has(a)) i++
+        else if (/^--(?:env-file|conditions|import|loader|require)=/.test(a)) { /* value included */ }
+        continue
+      }
+      if (stdinForced) return { stdin: true, script: undefined as string | undefined }
+      return { stdin: false, script: a as string | undefined }
+    }
+    return { stdin: true, script: undefined as string | undefined }
+  }
   for (const segment of splitSegments(rest.replace(/\\\r?\n/g, " "))) {
     if (!mentionsAny(segment)) continue
+    if (/<\(/.test(segment)) return true
     let pipeHasName = false
     for (const stage of splitPipe(segment)) {
       const parsed = parseStage(stage)
-      if (!parsed) continue
+      if (!parsed) return true
       const rawHead = parsed.head
       const head = baseWord(rawHead)
       const args = parsed.args
-      const stageText = [rawHead, ...args, ...parsed.redirects].join(" ")
+      const stageText = [rawHead, ...args, ...parsed.redirects, ...parsed.outputs].join(" ")
       const mentionsHere = mentionsAny(stageText)
       const inputFromName = parsed.redirects.some(mentionsAny) || pipeHasName
       const dataCommand = NOT_RUN.test(head) || /[$`]/.test(rawHead) && variableDataConsumer(args)
       if (/^(?:cp|mv|install|ln)$/.test(head)) { addAlias(args); pipeHasName = false; continue }
       if (dataCommand) { pipeHasName = false; continue }
+      if (head === "xargs") {
+        if (inputFromName) {
+          let k = 0
+          while (k < args.length && args[k]!.startsWith("-")) k += /^(?:-I|-n|-L|-P|-d|-E|-s|-a)$/.test(args[k]!) ? 2 : 1
+          const inner = baseWord(args[k] ?? "")
+          if (inner && !READERS.test(inner) && !NOT_RUN.test(inner)) return true
+        }
+        pipeHasName = false
+        continue
+      }
       if (CONTENT_READERS.test(head)) {
+        if (mentionsHere && parsed.outputs.length) addOutputs(parsed.outputs)
         pipeHasName = mentionsHere || pipeHasName
         continue
       }
       if (READERS.test(head)) {
+        if (mentionsHere && parsed.outputs.length) addOutputs(parsed.outputs)
         pipeHasName = mentionsHere || pipeHasName
         continue
       }
@@ -312,30 +365,39 @@ const runsLater = (line: string, rest: string) => {
       let scriptArgs = args
       if (WRAPPERS.test(head) && args.length) {
         let k = 0
-        while (k < args.length && args[k]!.startsWith("-")) k++
+        while (k < args.length) {
+          const a = args[k]!
+          if ((a === "-p" || a === "--package") && k + 1 < args.length) { k += 2; continue }
+          if (a.startsWith("-")) { k++; continue }
+          break
+        }
         if (k < args.length) {
           runner = baseWord(args[k]!)
           scriptArgs = args.slice(k + 1)
         }
       } else if ((head === "bun" || head === "npm" || head === "pnpm" || head === "yarn") && args.length) {
         const k = args.findIndex((t) => !t.startsWith("-"))
-        if (k >= 0 && (args[k] === "run" || args[k] === "run-script")) scriptArgs = args.slice(k + 1)
+        if (k >= 0 && (args[k] === "run" || args[k] === "run-script" || args[k] === "test")) scriptArgs = args.slice(k + 1)
         else if (k >= 0 && (args[k] === "x" || args[k] === "exec")) {
           const restArgs = args.slice(k + 1)
           const p = restArgs.findIndex((t) => !t.startsWith("-"))
           if (p >= 0) { runner = baseWord(restArgs[p]!); scriptArgs = restArgs.slice(p + 1) }
         }
+      } else if (head === "deno" && (args[0] === "run" || args[0] === "test")) {
+        scriptArgs = args.slice(1)
+      } else if ((head === "tsx" || head === "ts-node" || head === "ts-node-esm") && args[0] === "watch") {
+        scriptArgs = args.slice(1)
       }
       const variable = /[$`]/.test(rawHead) || /[$`]/.test(runner)
       if (variable && variableDataConsumer(scriptArgs)) { pipeHasName = false; continue }
       if (!variable && !runnableName(runner) && runner !== ".") {
-        // An unknown command with a candidate argument could run it; keep the guard conservative.
-        if (mentionsHere && (args.some(isNameWord) || inputFromName)) return true
-        pipeHasName = false
-        continue
+        // Any other command in a segment naming the script stays conservative, as in main.
+        return true
       }
+      if (optionExecutes(scriptArgs)) return true
       if (moduleMatches(scriptArgs)) return true
-      const pos = positional(scriptArgs)
+      if (scriptArgs.includes("-m") && scriptArgs.some(isNameWord)) return true
+      const pos = positional(scriptArgs, runner)
       if (pos.script !== undefined && isNameWord(pos.script)) return true
       if (pos.stdin && inputFromName) return true
       pipeHasName = false

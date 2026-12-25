@@ -744,6 +744,11 @@ test("T376: env/timeout-prefixed and quoted interpreter heredocs, module runs, c
     ["ln script then run", script(`echo x > ${RUN}`, "ln fix.sh run.sh && bash run.sh")],
     ["ln -s script then run", script(`echo x > ${RUN}`, "ln -s fix.sh /tmp/run.sh\nbash /tmp/run.sh")],
     ["cat > script then run", `cat > run.sh <<'EOF'\necho x > ${RUN}\nEOF\nbash run.sh`],
+    ["cat fix.sh > run.sh then bash", script(`echo x > ${RUN}`, "cat fix.sh > run.sh; bash run.sh")],
+    ["same-line heredoc cat > fix.sh then bash", `cat <<'EOF' > fix.sh; bash fix.sh\necho x > ${RUN}\nEOF`],
+    ["heredoc piped to bash", `cat <<'EOF' | bash\necho x > ${RUN}\nEOF`],
+    ["sudo -n interpreter heredoc", `sudo -n python3 - <<'EOF'\n${py}\nEOF`],
+    ["keyword-wrapped interpreter heredoc", `if python3 - <<'EOF'\n${py}\nEOF`],
   ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
 })
 
