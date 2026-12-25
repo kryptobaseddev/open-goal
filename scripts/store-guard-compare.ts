@@ -114,6 +114,12 @@ try {
     "rm -rf /tmp/x/.opencode", "rm -rf /tmp/x/.cleo", "git -C /tmp/x clean -fdx", "git -C /tmp/x stash -u", "git -C /tmp/project clean -fdx", 'cp file "$PWD/"', "cp file $PWD",
     "git clean -fdx -e '*.log'", "git clean --exclude '*.log' -fdx", "git clean -fdx .opencode/goals-archive", "git clean -fdx .cleo/goals-archive",
     "git clean -fdx -e '*.log' .opencode/goals", "sudo -uroot rm -rf .opencode", "sudo -nu root rm -rf .opencode",
+    // T363 round 3: ancestors of the project root, whole-tree pathspecs, excludes, HOME/~/mktemp and bash -c variables.
+    "rm -rf \"$(dirname '/tmp/project')\"", "rm -rf /tmp/project/..", "cd /tmp/project && git clean -fdx ..",
+    "git clean -fdx :/", "git clean -fdx ':(top)'", "git clean -fdx '*'", "git stash -u -- :/",
+    "git clean -fdx -e .opencode", "git clean -fdx --exclude=.opencode", "git clean -fdx -e node_modules",
+    "cd \"$(mktemp -d)\" && git init -q . && git clean -fdx", "cd ~/other && git stash -u", "cd $HOME/other && git clean -fdx",
+    "D=.opencode; bash -c \"rm -rf $D\"", "D=.opencode; sh -c \"echo x > $D/goals/demo/run.json\"",
   ]
   // Lost refusals the working tree means: mkdir of a store, and a heredoc note that is never run.
   const notes = ["mkdir -p .opencode/goals", "mkdir -p .opencode/goals/", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF", "cat > notes.md <<'EOF'\necho x > " + W + "\nEOF\ngit add notes.md"]

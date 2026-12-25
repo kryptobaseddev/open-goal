@@ -30,7 +30,12 @@ the guard, so absolute paths, `cd` and `git -C` resolve against it (a path in
 another directory, `rm -rf /tmp/x/.opencode` or `git -C /tmp/x clean -fdx`,
 passes); `git stash`/`git clean` parse value-taking options (`-m wip`) and
 pathspecs, and keep archives out of their branches; `cp file "$PWD/"` is a
-copy into the directory, not a store parent. A refused write names
+copy into the directory, not a store parent. Round 3: a folder containing the
+project (and the repo root above a project subfolder) reaches its store for
+removers, `git clean` and `git stash`; `:/`, `:(top)` and a bare `*` pathspec are
+the whole tree; `~`/`$HOME` and `$(dirname <path>)` expand, `$(mktemp -d)` is
+outside, `git clean -e .opencode`/`-e .cleo` spares the store, and known shell
+variables carry into `bash -c`. A refused write names
 the supported tools: `goal_progress`, `goal_wait`, `goal_block`, `goal_flag`,
 `goal_claim`, `goal_manage`, `goal_recover_divergence`.
 
@@ -53,7 +58,8 @@ supported tool and that `run.json` is unchanged. Its captured shapes:
 | `git clean -fdx` · `git clean -fd` · `git stash -u` · `git stash -u -m wip` · `git stash --include-untracked` | **refused** (working tree reaches the store; archives excluded) |
 | `bash -c 'rm -rf .opencode/goals/demo/run.json'` · `sh -c "rm -rf .opencode/goals"` | **refused** |
 | `rm -rf "$PWD/.opencode"` · `rm -rf <project>/.opencode` · `rm -rf <project>` · `sudo -u root rm -rf .opencode/goals` · `sudo -uroot rm -rf .opencode` | **refused** |
-| `rm -rf /tmp/x/.opencode` · `git -C /tmp/x clean -fdx` · `cp file "$PWD/"` · `git stash push -u -- notes.txt` | **allowed** (other directory, copy into cwd, limited stash) |
+| `rm -rf <folder containing project>` · `git -C .. clean -fdx` · `git clean -fdx :/` · `git clean -fdx "*"` · `git stash -u -- :/` · `D=.opencode; bash -c "rm -rf $D"` | **refused** (ancestor/repo root, whole-tree pathspec, carried variable) |
+| `rm -rf /tmp/x/.opencode` · `git -C /tmp/x clean -fdx` · `cp file "$PWD/"` · `git stash push -u -- notes.txt` · `git clean -fdx -e .opencode` · `cd ~/other && git stash -u` · `cd "$(mktemp -d)" && git clean -fdx` | **allowed** (other directory, copy into cwd, limited stash, excluded store, home/mktemp elsewhere) |
 | `cat run.json` · `grep -c version run.json` · `ls -la .opencode/goals/demo` | **allowed** (reads) |
 | `python3 -c "import json;print(json.load(open('run.json'))['status'])"` | **allowed** (read interpreter) |
 

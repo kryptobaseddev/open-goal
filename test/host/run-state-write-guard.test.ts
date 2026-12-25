@@ -75,6 +75,11 @@ test("a shell write into a live goal folder is refused and names the supported t
       ["show-toplevel git clean", 'cd "$(git rev-parse --show-toplevel)" && git clean -fdx'],
       ["project gate glob", `rm -rf '${host.project}'/.opencode/goal*`],
       ["sudo attached option", "sudo -uroot rm -rf .opencode"],
+      ["parent folder of the project", `rm -rf '${host.project}/..'`],
+      ["clean whole tree pathspec", "git clean -fdx :/"],
+      ["clean star pathspec", 'git clean -fdx "*"'],
+      ["stash whole tree pathspec", "git stash -u -- :/"],
+      ["bash -c with an outer variable", 'D=.opencode; bash -c "rm -rf $D"'],
     ] as const) {
       command = cmd
       const result = await attempt(host, owner, cmd, tag)

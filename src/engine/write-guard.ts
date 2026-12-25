@@ -1,6 +1,7 @@
 // The run-state write guard's pure path readers: which goal-folder paths a tool call writes.
-import { realpathSync } from "node:fs"
-import { basename, join, normalize } from "node:path"
+import { existsSync, realpathSync } from "node:fs"
+import { homedir } from "node:os"
+import { basename, dirname, join, normalize } from "node:path"
 import { NAME_KEYWORDS, shellWords } from "../server/host-guard"
 import { LEGACY_GOALS_REL } from "./store-root"
 
@@ -176,7 +177,7 @@ function withoutText(command: string, keepRun = false): string {
  * Limits (an accident guard, not a sandbox): symlinks are not followed, inline interpreters and eval are left to the pattern pass
  * above, and an unresolvable target that never spells the store (a variable from the environment) passes.
  */
-function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd: string, archives: readonly string[] = [], depth = 0, projectRoot = ""): string[] {
+function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd: string, archives: readonly string[] = [], depth = 0, projectRoot = "", inherited?: ReadonlyMap<string, { value?: string; raw: string }>): string[] {
   const found = new Set<string>()
   const tidy = (p: string) => normalize(p).replace(/(.)\/+$/, "$1") || "."
   // A real absolute path: canonicalise the existing prefix so /var/... and /private/var/... (or /tmp and /private/tmp) compare equal.
@@ -198,6 +199,23 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   // project root for older callers. A path outside it never reaches a store, and a relative path is resolved against it.
   const rootAbs = projectRoot.startsWith("/") ? canonicalAbs(projectRoot) : cwd.startsWith("/") ? canonicalAbs(cwd) : undefined
   const initialBase = cwd ? (cwd.startsWith("/") ? canonicalAbs(cwd) : rootAbs ? tidy(join(rootAbs, cwd)) : tidy(cwd)) : (rootAbs ?? "")
+  const homeAbs = (() => {
+    const home = process.env.HOME || homedir()
+    return home && home.startsWith("/") ? canonicalAbs(home) : undefined
+  })()
+  // T363 round 3: the nearest enclosing git repository root (a .git dir or worktree file), for git operations outside the
+  // project root that still span the project (project in a repo subfolder, or another path of the same repo).
+  const repoRootOf = (dir: string): string | undefined => {
+    let cur = canonicalAbs(dir)
+    if (!cur.startsWith("/")) return undefined
+    for (;;) {
+      if (existsSync(join(cur, ".git"))) return cur
+      const parent = dirname(cur)
+      if (parent === cur) return undefined
+      cur = parent
+    }
+  }
+  const projectRepo = rootAbs ? repoRootOf(rootAbs) : undefined
   const storeRel = goalsRel.map((dir) => tidy(dir))
   const parentOf = (dir: string) => (dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : "")
   const endsWithPath = (text: string, suffix: string) => {
@@ -246,7 +264,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     words.push(`${read[i]}(${read.slice(i + 2, j).join(" ")})`)
     i = j
   }
-  const vars = new Map<string, { value?: string; raw: string }>()
+  const vars = new Map<string, { value?: string; raw: string }>(inherited ? [...inherited] : [])
   // The shell's cwd: base when known; else `spell`, the spelling it was reached by, or `outside` for a temporary directory.
   type Dir = { base: string | undefined; spell: string; outside?: boolean }
   let here: Dir = initialBase === "" ? { base: "", spell: "" } : { base: initialBase, spell: initialBase }
@@ -254,15 +272,40 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   const stack: Dir[] = []
   // A word with the variables set so far substituted: value is undefined when anything dynamic is left; raw keeps its spelling,
   // where a dynamic variable's own spelling counts only as the word's lead (notes-$n.txt is a file name, whatever $n reads).
-  const expand = (word: string) => {
+  // Known static substitutions before variable expansion: ~ and $HOME (T363 round 3), $PWD/$(pwd), $(git rev-parse
+  // --show-toplevel) and $(dirname <static path>). Unresolvable spellings stay dynamic and are judged by their whole text.
+  const substituteKnown = (word: string): string => {
     let pre = word
-    // T363 round 2: $PWD and $(pwd) are the actual shell cwd (an absolute one is known); $(git rev-parse --show-toplevel) is
-    // the project root. Only when known: an unresolvable spelling stays dynamic and is judged by its whole text.
+    if (homeAbs) {
+      pre = pre.replace(/^~(?=\/|$)/, homeAbs)
+      pre = pre.replace(/\$\{HOME\}|\$HOME(?![A-Za-z0-9_])/g, (m) => (vars.has("HOME") ? m : homeAbs))
+    }
     if (here.base !== undefined && here.base.startsWith("/")) {
       pre = pre.replace(/\$\{PWD\}|\$PWD(?![A-Za-z0-9_])/g, (m) => (vars.has("PWD") ? m : here.base!))
       pre = pre.replace(/\$\(\s*pwd\s*\)|`\s*pwd\s*`/g, here.base)
     }
     if (rootAbs) pre = pre.replace(/\$\(\s*git\s+rev-parse\s+--show-toplevel\s*\)/g, rootAbs)
+    pre = pre.replace(/\$\(\s*dirname\s+([^()]+?)\s*\)/g, (match, rawArg: string) => {
+      let arg = rawArg.trim()
+      if ((arg.startsWith("'") && arg.endsWith("'")) || (arg.startsWith('"') && arg.endsWith('"'))) arg = arg.slice(1, -1)
+      if (homeAbs) arg = arg.replace(/^~(?=\/|$)/, homeAbs)
+      arg = arg.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, a, b) => {
+        const name = a ?? b
+        if (name === "PWD" && !vars.has("PWD") && here.base?.startsWith("/")) return here.base
+        if (name === "HOME" && !vars.has("HOME") && homeAbs) return homeAbs
+        const v = vars.get(name)
+        return v?.value ?? v?.raw ?? m
+      })
+      if (arg.startsWith("/")) return dirname(tidy(arg))
+      if (arg === "." || arg === "") return "."
+      if (arg.startsWith("~") || arg.startsWith("$")) return match
+      if (here.base?.startsWith("/")) return dirname(tidy(join(here.base, arg)))
+      return match
+    })
+    return pre
+  }
+  const expand = (word: string) => {
+    const pre = substituteKnown(word)
     let dynamic = /`|\$\(/.test(pre)
     const sub = (pick: (v: { value?: string; raw: string }, at: number) => string | undefined) =>
       pre.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, a, b, at: number) => {
@@ -297,25 +340,22 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     for (let i = 0; i < Math.min(p.length, d.length); i++) if (!partMatches(p[i]!, d[i]!)) return undefined
     return p.length >= d.length ? "in" : "above"
   }
-  // Where a resolved target stands: map an absolute path under the root to its relative spelling; anything else is outside.
-  const mapTarget = (rawValue: string, baseDir: Dir): { path?: string; outside?: boolean } => {
+  // Where a resolved target stands: an absolute path at/under the root is its relative spelling; a strict ancestor of the
+  // root (the folder containing the project, the repo root above a project subfolder) reaches the project for removers;
+  // anything else is outside.
+  const mapAbs = (abs: string): { path?: string; outside?: boolean; ancestor?: boolean } => {
+    if (!rootAbs) return { outside: true }
+    if (abs === rootAbs) return { path: "." }
+    if (abs.startsWith(`${rootAbs}/`)) return { path: abs.slice(rootAbs.length + 1) }
+    if (abs === "/" || rootAbs.startsWith(`${abs}/`)) return { ancestor: true }
+    return { outside: true }
+  }
+  const mapTarget = (rawValue: string, baseDir: Dir): { path?: string; outside?: boolean; ancestor?: boolean } => {
     if (!rawValue || rawValue.startsWith("~")) return { outside: true }
-    if (rawValue.startsWith("/")) {
-      if (!rootAbs) return { outside: true }
-      const abs = canonicalAbs(rawValue)
-      if (abs === rootAbs) return { path: "." }
-      if (abs.startsWith(`${rootAbs}/`)) return { path: abs.slice(rootAbs.length + 1) }
-      return { outside: true }
-    }
+    if (rawValue.startsWith("/")) return mapAbs(canonicalAbs(rawValue))
     if (baseDir.base === undefined) return { outside: true }
     const base = baseDir.base
-    if (base.startsWith("/")) {
-      const abs = canonicalAbs(join(base, rawValue))
-      if (!rootAbs) return { outside: true }
-      if (abs === rootAbs) return { path: "." }
-      if (abs.startsWith(`${rootAbs}/`)) return { path: abs.slice(rootAbs.length + 1) }
-      return { outside: true }
-    }
+    if (base.startsWith("/")) return mapAbs(canonicalAbs(join(base, rawValue)))
     return { path: tidy(join(base === "" ? "." : base, rawValue)) }
   }
   // `reach`: 0 the path alone; 1 a parent of a live store too (find, xargs, git, chmod -R); 2 the project root as well (rm, mv).
@@ -331,6 +371,10 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (whole && vars.get(whole[1]!)?.value === undefined) {
       if (baseDir.base === undefined) { if (!baseDir.outside) refuse(baseDir.spell); return }
       const mapped = mapTarget(baseDir.base, { base: "", spell: "" })
+      if (mapped.ancestor) {
+        if (whole[1] === "PWD" && reach > 0) for (const dir of existingLiveStores()) found.add(dir)
+        return
+      }
       // mapTarget treats a relative base as relative input; re-read it directly for a relative model.
       const relBase = baseDir.base.startsWith("/") ? mapped.path : tidy(baseDir.base === "" ? "." : baseDir.base)
       if (relBase === undefined) return
@@ -349,6 +393,10 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       if (!led && baseDir.base === undefined && baseDir.outside) return
       if (!led && baseDir.base !== undefined) {
         const mapped = mapTarget(spelling, baseDir)
+        if (mapped.ancestor) {
+          if (reach === 2) for (const dir of existingLiveStores()) found.add(dir)
+          return
+        }
         if (mapped.outside || mapped.path === undefined) return
         refuse(mapped.path)
       } else {
@@ -358,6 +406,10 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       return
     }
     const mapped = mapTarget(value!, baseDir)
+    if (mapped.ancestor) {
+      if (reach === 2) for (const dir of existingLiveStores()) found.add(dir)
+      return
+    }
     if (mapped.outside || mapped.path === undefined) return
     const p = mapped.path
     for (let i = 0; i < goalsRel.length; i++) {
@@ -372,7 +424,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   // A cd (or git -C) from `from`: an absolute or relative directory, following the same variables and substitutions.
   const enterFrom = (from: Dir, dir: string | undefined): Dir => {
     if (dir === undefined) return { base: undefined, spell: "~" }
-    if (temporary(dir)) return { base: undefined, spell: dir, outside: true }
+    if (temporary(dir) || /\$\(\s*mktemp\b|`\s*mktemp\b/.test(dir)) return { base: undefined, spell: dir, outside: true }
     const { value, raw } = expand(dir)
     const text = value ?? raw
     if (value?.startsWith("/")) return { base: canonicalAbs(value), spell: value }
@@ -389,16 +441,42 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   let piped: string[] = []
   const findStarts = (args: string[]) => { const starts: string[] = []; for (const a of args) { if (/^[-(!\x01]/.test(a)) break; starts.push(a) } return starts.length ? starts : ["."] }
   const liveStores = () => goalsRel.filter((dir) => !archives.includes(dir)).map((dir) => tidy(dir))
+  // A store that does not exist under a real project root cannot be reached (a deleted historical root has none).
+  const existingLiveStores = () => liveStores().filter((dir) => !rootAbs || existsSync(join(rootAbs, dir)))
   // Whether a directory (after git -C) is inside this project, so whole-repository git operations reach its stores.
   const insideProject = (dir: Dir) => {
     if (dir.outside) return false
     if (dir.base === undefined) return true
     if (dir.base.startsWith("/")) {
       if (!rootAbs) return false
-      return dir.base === rootAbs || dir.base.startsWith(`${rootAbs}/`)
+      const base = canonicalAbs(dir.base)
+      return base === rootAbs || base.startsWith(`${rootAbs}/`)
     }
     return !dir.base.startsWith("..")
   }
+  // A git directory in the same repository as the project (even outside the project subtree, or the repo root above a
+  // project subfolder): stash spans that repository. A different repo or a non-repo ancestor does not.
+  const sameProjectRepo = (dir: Dir) => {
+    if (!projectRepo || dir.outside || !dir.base || !dir.base.startsWith("/")) return false
+    return repoRootOf(dir.base) === projectRepo
+  }
+  const stashCoversProject = (dir: Dir) => insideProject(dir) || sameProjectRepo(dir)
+  // T363 round 3: git clean -e/--exclude that matches the store directory (or its parent folder, e.g. .opencode) spares it.
+  const sparedByExcludes = (dir: string, excludes: readonly string[]) => {
+    if (!excludes.length) return false
+    const candidate = dir.split("/").filter(Boolean)
+    for (const raw of excludes) {
+      if (!raw || raw.startsWith("!")) continue
+      const pat = raw.trim().replace(/^\/+|\/+$/g, "")
+      if (!pat) continue
+      const parts = pat.split("/").filter(Boolean)
+      if (!pat.includes("/")) {
+        if (candidate.some((seg) => partMatches(pat, seg))) return true
+      } else if (parts.length <= candidate.length && parts.every((p, i) => partMatches(p, candidate[i]!))) return true
+    }
+    return false
+  }
+  const isWholeTreePathspec = (p: string) => p === ":/" || p === "*" || /^:\(top(?:,[^)]*)?\)(?:\.|\*)?$/.test(p) || p === ":(top)"
   let cmd: string[] = []
   const flush = () => {
     let w = cmd
@@ -476,7 +554,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         const a = args[i]!
         if (/^-[A-Za-z]*c[A-Za-z]*$/.test(a) && args[i + 1] !== undefined && depth < 4) {
           const nestedCwd = here.base !== undefined ? here.base : here.outside ? here.spell : cwd
-          for (const p of resolvedWriteTargets(args[i + 1]!, goalsRel, nestedCwd, archives, depth + 1, rootAbs ?? projectRoot)) found.add(p)
+          for (const p of resolvedWriteTargets(args[i + 1]!, goalsRel, nestedCwd, archives, depth + 1, rootAbs ?? projectRoot, vars)) found.add(p)
         }
       }
       return
@@ -503,6 +581,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         let dry = false
         let afterDash = false
         const paths: string[] = []
+        const excludes: string[] = []
         for (let j = 0; j < rest.length; j++) {
           const a = rest[j]!
           if (afterDash) { paths.push(a); continue }
@@ -510,7 +589,11 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
           if (a.startsWith("--")) {
             const eq = a.indexOf("=")
             const long = eq >= 0 ? a.slice(0, eq) : a
-            if (long === "--exclude") { if (eq < 0) j++; continue }
+            if (long === "--exclude") {
+              const val = eq >= 0 ? a.slice(eq + 1) : (rest[++j] ?? "")
+              if (val) excludes.push(val)
+              continue
+            }
             if (long === "--force") force = true
             else if (long === "--dry-run") dry = true
             continue
@@ -518,7 +601,11 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
           if (a.startsWith("-") && a.length > 1) {
             for (let c = 1; c < a.length; c++) {
               const ch = a[c]!
-              if (ch === "e") { if (c === a.length - 1) j++; break }
+              if (ch === "e") {
+                const val = c === a.length - 1 ? (rest[++j] ?? "") : a.slice(c + 1)
+                if (val) excludes.push(val)
+                break
+              }
               if (ch === "f") force = true
               else if (ch === "n") dry = true
             }
@@ -526,10 +613,42 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
           }
           paths.push(a)
         }
-        if (force && !dry) {
-          if (paths.length) for (const op of paths) write(op, 2, gitHere, true)
-          else if (gitHere.base === undefined && !gitHere.outside) for (const dir of liveStores()) found.add(dir)
-          else write(".", 2, gitHere, true)
+        if (force && !dry && !gitHere.outside) {
+          // A store spared by -e (or one that does not exist under a real project root) is not a target.
+          const cleanStores = () => {
+            for (const dir of existingLiveStores()) if (!sparedByExcludes(dir, excludes)) found.add(dir)
+          }
+          // From one directory below: the stores that directory reaches (the store itself/inside, or a parent of one).
+          const cleanFrom = (rel: string) => {
+            if (rel === "." || rel === "") { cleanStores(); return }
+            for (const dir of existingLiveStores()) {
+              if (sparedByExcludes(dir, excludes)) continue
+              const at = relation(rel, dir)
+              if (at === "in") found.add(rel === dir || rel.startsWith(`${dir}/`) ? rel : dir)
+              else if (at === "above") found.add(dir)
+            }
+          }
+          if (paths.some(isWholeTreePathspec)) {
+            // :/ , :(top) or a bare * names the whole repository: it reaches the project stores when this git cwd is in
+            // the project or the same repository (the repo root above a project subfolder included).
+            if (stashCoversProject(gitHere)) cleanStores()
+            return
+          }
+          if (paths.length) {
+            for (const op of paths) write(op, 2, gitHere, true)
+            return
+          }
+          const base = gitHere.base
+          if (base === undefined) { cleanStores(); return }
+          if (!base.startsWith("/")) { cleanFrom(base === "" ? "." : tidy(base)); return }
+          const absBase = canonicalAbs(base)
+          if (!rootAbs) return
+          if (absBase === rootAbs) { cleanStores(); return }
+          if (absBase.startsWith(`${rootAbs}/`)) { cleanFrom(absBase.slice(rootAbs.length + 1)); return }
+          // git clean from a folder containing the project (an ancestor): only a git repository covering the project
+          // cleans it; a non-repo ancestor such as /tmp is not this project's repository.
+          const ancestor = absBase === "/" || rootAbs.startsWith(`${absBase}/`)
+          if (ancestor && projectRepo && repoRootOf(absBase) === projectRepo) cleanStores()
         }
         return
       }
@@ -562,9 +681,12 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
           positionals.push(a)
         }
         action ??= "push"
-        if ((action === "push" || action === "save") && untracked) {
-          if (action === "push" && positionals.length) for (const p of positionals) write(p, 2, gitHere, true)
-          else if (insideProject(gitHere)) for (const dir of liveStores()) found.add(dir)
+        if ((action === "push" || action === "save") && untracked && !gitHere.outside) {
+          if (action === "push" && positionals.length) {
+            if (positionals.some(isWholeTreePathspec)) {
+              if (stashCoversProject(gitHere)) for (const dir of existingLiveStores()) found.add(dir)
+            } else for (const p of positionals) write(p, 2, gitHere, true)
+          } else if (stashCoversProject(gitHere)) for (const dir of existingLiveStores()) found.add(dir)
         }
         return
       }

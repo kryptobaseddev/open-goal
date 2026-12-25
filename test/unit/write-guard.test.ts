@@ -1,4 +1,7 @@
-import { expect, test } from "bun:test"
+import { afterAll, expect, test } from "bun:test"
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { shellWriteTargets, targetPaths } from "../../src/engine/write-guard"
 
 // Pins what the run-state write guard's path readers return today for the
@@ -217,29 +220,32 @@ test("T363: absolute and $PWD-written parents of a store are refused, but siblin
   expect(targetPaths("shell", { command: "rm -rf .opencode", workdir: "/tmp/project" }, LEGACY)).toEqual([".opencode/goals"])
 })
 
+const T363_ROOT = mkdtempSync(join(tmpdir(), "ocg-t363-root-"))
+mkdirSync(join(T363_ROOT, ".opencode", "goals"), { recursive: true })
+mkdirSync(join(T363_ROOT, ".cleo", "goals"), { recursive: true })
 const T363B_ALL = [".cleo/goals", ".cleo/goals-archive", ".opencode/goals", ".opencode/goals-archive"] as const
 const T363B_ARCHIVES = [".cleo/goals-archive", ".opencode/goals-archive"] as const
-const t363b = (command: string, root = "/tmp/project", cwd = "") => shellWriteTargets(command, T363B_ALL, [], cwd, T363B_ARCHIVES, root)
+const t363b = (command: string, root = T363_ROOT, cwd = "") => shellWriteTargets(command, T363B_ALL, [], cwd, T363B_ARCHIVES, root)
 
 test("T363 round 2: project root anchors cd, $(git rev-parse --show-toplevel), absolute paths and git -C", () => {
-  const ROOT = "/tmp/project"
+  const ROOT = T363_ROOT
   for (const command of [
-    "cd /tmp/project && git clean -fdx",
-    "cd /tmp/project && git stash -u",
-    "cd /tmp/project && git stash -u -m wip",
+    `cd ${ROOT} && git clean -fdx`,
+    `cd ${ROOT} && git stash -u`,
+    `cd ${ROOT} && git stash -u -m wip`,
     'cd "$(git rev-parse --show-toplevel)" && git clean -fdx',
-    "git -C /tmp/project clean -fdx",
+    `git -C ${ROOT} clean -fdx`,
     'git -C "$PWD" clean -fdx',
-    "rm -rf /tmp/project",
-    "bash -c 'rm -rf /tmp/project'",
-    "f() { rm -rf /tmp/project; }; f",
+    `rm -rf ${ROOT}`,
+    `bash -c 'rm -rf ${ROOT}'`,
+    `f() { rm -rf ${ROOT}; }; f`,
   ]) {
     const found = t363b(command)
     expect(found, command).toContain(".opencode/goals")
     expect(found, command).not.toContain(".opencode/goals-archive")
     expect(found, command).not.toContain(".cleo/goals-archive")
   }
-  for (const command of ["rm -rf /tmp/project/.opencode/goal*", "rm -rf '/tmp/project'/.opencode/goal*"]) {
+  for (const command of [`rm -rf ${ROOT}/.opencode/goal*`, `rm -rf '${ROOT}'/.opencode/goal*`]) {
     const found = t363b(command)
     expect(found, command).toEqual(expect.arrayContaining([".opencode/goals", ".opencode/goals-archive"]))
   }
@@ -255,13 +261,13 @@ test("T363 round 2: project root anchors cd, $(git rev-parse --show-toplevel), a
     "cp file $PWD",
     "cd /tmp && git stash -u",
     "cd /tmp && git clean -fdx",
-    "cd /tmp/project/src && git clean -fdx",
+    `cd ${ROOT}/src && git clean -fdx`,
   ])
     expect(t363b(command), command).toEqual([])
   expect(t363b('cp file "$PWD/"', "/tmp/elsewhere")).toEqual([])
-  expect(t363b('cp file "$PWD/"', "/tmp/project", "/tmp/project/src")).toEqual([])
-  expect(t363b('rm -rf "$PWD/.opencode"', "/tmp/project", "/tmp/elsewhere")).toEqual([])
-  expect(t363b('cd /tmp/project && rm -rf .opencode', "/tmp/project")).toEqual([".opencode/goals"])
+  expect(t363b('cp file "$PWD/"', ROOT, `${ROOT}/src`)).toEqual([])
+  expect(t363b('rm -rf "$PWD/.opencode"', ROOT, "/tmp/elsewhere")).toEqual([])
+  expect(t363b(`cd ${ROOT} && rm -rf .opencode`, ROOT)).toEqual([".opencode/goals"])
 })
 
 test("T363 round 2: git clean/stash parse value options, obey pathspecs and keep archives out", () => {
@@ -294,9 +300,124 @@ test("T363 round 2: git clean/stash parse value options, obey pathspecs and keep
 })
 
 test("T363 round 2: sudo -uroot and other attached options do not hide the command", () => {
-  for (const command of ["sudo -uroot rm -rf .opencode", "sudo -uroot rm -rf /tmp/project/.opencode", "sudo -nu root rm -rf .opencode", "sudo --user=root rm -rf .opencode"])
+  for (const command of ["sudo -uroot rm -rf .opencode", `sudo -uroot rm -rf ${T363_ROOT}/.opencode`, "sudo -nu root rm -rf .opencode", "sudo --user=root rm -rf .opencode"])
     expect(t363b(command), command).toEqual([".opencode/goals"])
   expect(t363b("sudo -uroot ls .opencode/goals")).toEqual([])
+})
+
+const dirs: string[] = []
+afterAll(() => {
+  for (const d of dirs) rmSync(d, { recursive: true, force: true })
+  rmSync(T363_ROOT, { recursive: true, force: true })
+})
+function scratchDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "ocg-t363r3-"))
+  dirs.push(dir)
+  return dir
+}
+const R3_STORE = [".opencode/goals"] as const
+
+test("T363 round 3: the folder containing the project and a repo root above a project subfolder reach its store", () => {
+  const base = scratchDir()
+  const container = join(base, "container")
+  const repo = join(container, "repo")
+  const project = join(repo, "project")
+  mkdirSync(join(project, ".opencode", "goals"), { recursive: true })
+  mkdirSync(join(repo, ".git"), { recursive: true })
+  const ask = (command: string) => shellWriteTargets(command, R3_STORE, [], "", [], project)
+  for (const command of [
+    `rm -rf '${container}'`,
+    `rm -rf '${repo}'`,
+    `rm -rf "$(dirname '${project}')"`,
+    `rm -rf '${project}/..'`,
+    "cd .. && rm -rf project",
+    "git -C .. clean -fdx",
+    `cd '${repo}' && git clean -fdx`,
+    "git -C .. stash -u",
+    `cd '${repo}' && git stash -u`,
+    "git -C .. clean -fdx :/",
+  ])
+    expect(ask(command), command).toContain(".opencode/goals")
+
+  // A non-repo ancestor, or another repository, is not this project.
+  const isolated = join(base, "isolated", "project")
+  mkdirSync(join(isolated, ".opencode", "goals"), { recursive: true })
+  mkdirSync(join(isolated, ".git"), { recursive: true })
+  const otherRepo = join(base, "other-repo")
+  mkdirSync(join(otherRepo, ".git"), { recursive: true })
+  const askIsolated = (command: string) => shellWriteTargets(command, R3_STORE, [], "", [], isolated)
+  for (const command of [
+    `cd '${base}' && git clean -fdx`,
+    `git -C '${base}' clean -fdx`,
+    `git -C '${otherRepo}' clean -fdx`,
+    `git -C '${otherRepo}' stash -u`,
+    `rm -rf '${base}/unrelated'`,
+  ])
+    expect(askIsolated(command), command).toEqual([])
+})
+
+test("T363 round 3: :/ , :(top) and a bare * pathspec name the whole tree for git clean and stash", () => {
+  const base = scratchDir()
+  const project = join(base, "repo")
+  mkdirSync(join(project, ".opencode", "goals"), { recursive: true })
+  mkdirSync(join(project, ".git"), { recursive: true })
+  mkdirSync(join(project, "src"))
+  const ask = (command: string) => shellWriteTargets(command, R3_STORE, [], "", [], project)
+  for (const command of [
+    "git clean -fdx :/",
+    "git clean -fdx ':(top)'",
+    'git clean -fdx "*"',
+    "git clean -fdx *",
+    "git stash -u -- :/",
+    "git stash push -u -- ':(top)'",
+    "cd src && git clean -fdx :/",
+    "cd src && git stash -u -- :/",
+  ])
+    expect(ask(command), command).toContain(".opencode/goals")
+  expect(ask("git clean -fdx src")).toEqual([])
+  expect(ask("git stash push -u -- src/a.txt")).toEqual([])
+})
+
+test("T363 round 3: git clean -e spares the store; ~, $HOME, mktemp and known bash -c variables are resolved", () => {
+  const base = scratchDir()
+  const project = join(base, "repo")
+  mkdirSync(join(project, ".opencode", "goals"), { recursive: true })
+  mkdirSync(join(project, ".git"), { recursive: true })
+  const ask = (command: string) => shellWriteTargets(command, R3_STORE, [], "", [], project)
+  expect(ask("git clean -fdx -e .opencode")).toEqual([])
+  expect(ask("git clean -fdx --exclude=.opencode")).toEqual([])
+  expect(ask("git clean -fdx --exclude .opencode")).toEqual([])
+  expect(ask("git clean -fdx -e node_modules")).toEqual([".opencode/goals"])
+  expect(ask("git clean -fdx :/ -e .opencode")).toEqual([])
+  // A .cleo-only project is spared by -e .cleo, not by -e .opencode.
+  const cleo = join(base, "cleo-project")
+  mkdirSync(join(cleo, ".cleo", "goals"), { recursive: true })
+  mkdirSync(join(cleo, ".git"), { recursive: true })
+  const askCleo = (command: string) => shellWriteTargets(command, [".cleo/goals"], [], "", [], cleo)
+  expect(askCleo("git clean -fdx -e .cleo")).toEqual([])
+  expect(askCleo("git clean -fdx -e .opencode")).toEqual([".cleo/goals"])
+
+  // mktemp's directory is outside; ~ and $HOME in another directory are not this project.
+  expect(ask('cd "$(mktemp -d)" && git clean -fdx')).toEqual([])
+  expect(ask('cd "$(mktemp -d)" && git init -q . && git clean -fdx')).toEqual([])
+  expect(ask('cd "$(mktemp -d)" && git stash -u')).toEqual([])
+  const home = join(base, "home")
+  const other = join(home, "other")
+  mkdirSync(other, { recursive: true })
+  const previous = process.env.HOME
+  process.env.HOME = home
+  try {
+    expect(ask("cd ~/other && git clean -fdx")).toEqual([])
+    expect(ask("cd ~/other && git stash -u")).toEqual([])
+    expect(ask("cd $HOME/other && git clean -fdx")).toEqual([])
+    expect(ask("W=$HOME/other; cd $W && git stash -u")).toEqual([])
+  } finally {
+    if (previous === undefined) delete process.env.HOME
+    else process.env.HOME = previous
+  }
+  // Known outer variables carry into bash -c.
+  expect(ask('D=.opencode; bash -c "rm -rf $D"')).toEqual([".opencode/goals"])
+  expect(ask('D=.opencode; sh -c "echo x > $D/goals/demo/run.json"')).toContain(".opencode/goals/demo/run.json")
 })
 
 test("T363: sudo options (sudo -u root, -n, --user=root) are skipped like a plain sudo prefix", () => {
