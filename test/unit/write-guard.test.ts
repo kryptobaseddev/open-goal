@@ -1153,8 +1153,18 @@ test("T388: eval, xargs, default expansions, loops, arrays, here-strings, proces
     ["unseen read fails closed when it reaches a write", "read D < list.txt; rm -rf $D"],
     ["unseen set fails closed when it reaches a write", "set -- $(cat list.txt); rm -rf $1"],
     ["dynamic for list fails closed when it reaches a write", "for d in $(cat list.txt); do rm -rf $d; done"],
+    ["dynamic for under store parent fails closed", "for d in $(cat list.txt); do rm -rf .opencode/$d; done"],
+    ["xargs find dot removal", "find . -name '*.json' | xargs rm"],
+    ["xargs ls root removal", "ls | xargs rm"],
   ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
   for (const [tag, command] of [
+    ["benign xargs git diff pathspec", "git diff --name-only -- src | xargs rm"],
+    ["benign xargs find src", "find src -name '*.tmp' | xargs rm"],
+    ["benign xargs git ls-files pathspec", "git ls-files -- src | xargs rm"],
+    ["benign xargs replace copies out", "git ls-files -z | xargs -0 -I{} rsync -R {} /tmp/out/"],
+    ["benign xargs safe produced list", "git ls-files 'src/**' > /tmp/xlist; xargs rm < /tmp/xlist"],
+    ["benign xargs tr file", "tr '\\n' '\\0' < /tmp/list | xargs -0 rm -f"],
+    ["benign for glob removal", 'for f in src/*.ts; do rm -rf "$f"; done'],
     ["benign here-string", "cat <<< 'text .opencode/goals'"],
     ["benign here-string read substitution", 'grep x <<< "$(cat ' + RUN + ')"'],
     ["benign process substitution read", "diff <(cat " + RUN + ") <(echo {})"],
