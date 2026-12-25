@@ -6,6 +6,7 @@ import { OPENCODE_ADAPTER, adapterFor } from "../../src/engine/harness"
 import { recoverRuns } from "../../src/engine/run-recovery"
 import { initialRun, setStatus } from "../../src/engine/state"
 import { DEFAULTS, GoalApp, reviewGraceDelay } from "../../src/server/app"
+import { decisionChoices } from "../../src/engine/decisions"
 import { M } from "../../src/server/messages"
 import { fakeHost } from "./fake-host"
 
@@ -25,7 +26,7 @@ afterEach(() => {
 })
 
 /** An engine on a fake host that keeps the hooks and tools it registers, so a test calls the real write guard and goal tools. */
-function engine(root: string) {
+function engine(root: string, forms?: Record<string, unknown>) {
   const hooks: Record<string, (event: any) => Promise<void>> = {}
   const tools: Record<string, any> = {}
   const disposable = { dispose() {} }
@@ -36,15 +37,17 @@ function engine(root: string) {
       session: { hook: async () => disposable },
       tool: { hook: async (name: string, fn: any) => { hooks[name] = fn; return disposable } },
     } as any,
+    ...(forms ? { forms: forms as any } : {}),
     tools: { tool: { transform: async (fn: any) => { fn({ add: (t: any) => { tools[t.name] = t } }); return disposable } }, agent: { transform: async () => disposable } } as any,
   })
   return { app: new GoalApp(OPENCODE_ADAPTER, host) as any, prompts: (host.prompts as any).prompt.calls as any[][], hooks, tools }
 }
 
 /** The same startup recovery start() runs (recoverRuns, then the deferred owner-review recovery and the grace re-arm), un-stubbed. */
-async function restart(root: string) {
-  const next = engine(root)
+async function restart(root: string, forms?: Record<string, unknown>, ready?: (app: any) => void) {
+  const next = engine(root, forms)
   const b = next.app
+  ready?.(b)
   recoverRuns({ store: b.store, runs: b.runs, amendmentReviews: b.amendmentReviews, recoveredAmendmentRuns: b.recoveredAmendmentRuns, pendingResumes: b.pendingResumes, notice: () => {} })
   await b.deferredRecovery()
   return next
@@ -57,12 +60,13 @@ const release = async (app: any) => {
 }
 
 /** Runs `act` on a fresh waiting goal, once held and once released, and returns both outcomes. */
-async function beforeAndAfter(act: (app: any, setup: Awaited<ReturnType<typeof reviewWaiting>>) => Promise<unknown>) {
+async function beforeAndAfter(act: (app: any, setup: Awaited<ReturnType<typeof reviewWaiting>>) => Promise<unknown>, options: { goal?: string; pre?: (app: any) => Promise<void> } = {}) {
   const outcomes: unknown[] = []
   for (const released of [false, true]) {
-    const setup = await reviewWaiting()
+    const setup = await reviewWaiting(options.goal)
     setup.app.verify = async () => {}
     setup.app.admit = async () => {}
+    await options.pre?.(setup.app)
     if (released) await release(setup.app)
     else setSystemTime(new Date(T0 + GRACE + 1))
     outcomes.push(await act(setup.app, setup))
@@ -72,14 +76,14 @@ async function beforeAndAfter(act: (app: any, setup: Awaited<ReturnType<typeof r
 }
 
 /** A project with one OpenCode-driven run stopped at needs_review and its sign-off decision raised. */
-async function reviewWaiting() {
+async function reviewWaiting(goal = GOAL) {
   setSystemTime(new Date(T0))
   const root = mkdtempSync(join(tmpdir(), "ocg-review-grace-"))
   roots.push(root)
   const e = engine(root)
   const { app, prompts } = e
   mkdirSync(app.store.locate("demo"), { recursive: true })
-  writeFileSync(join(app.store.locate("demo"), "goal.yaml"), GOAL)
+  writeFileSync(join(app.store.locate("demo"), "goal.yaml"), goal)
   const read = app.store.readContract("demo")
   const state = initialRun(read.contract, { sessionID: "ses_a", runId: "run_a", lock: read.lock, harness: OPENCODE_ADAPTER.identity() })
   setStatus(state, "needs_review", "owner sign-off needed: C1")
@@ -262,6 +266,77 @@ test("owner chat while released is not charged to the run when it resumes", asyn
     return app.runs.get("ses_a").usage.tokens
   })
   expect(outcomes).toEqual([1_100, 1_100])
+})
+
+const usage = (app: any, input: number) => app.onEvent({ type: "session.usage.updated", data: { sessionID: "ses_a", tokens: { input }, cost: 0 } })
+
+test("owner chat that moved the token baseline only in memory before the release is not charged on resume", async () => {
+  const outcomes = await beforeAndAfter(async (app) => {
+    await app.ownerAct("ses_a", "resume")
+    await usage(app, 41_100)
+    return app.runs.get("ses_a").usage.tokens
+  }, {
+    pre: async (app) => {
+      await usage(app, 1_000)
+      app.persist(app.runs.get("ses_a"))
+      // Owner chat moves the baseline in memory only (no save, no updatedAt change).
+      await usage(app, 41_000)
+    },
+  })
+  expect(outcomes).toEqual([100, 100])
+})
+
+test("the owner-acts form from a session with no goal finds the released run as before", async () => {
+  const outcomes = await beforeAndAfter(async (app) => {
+    const result = await app.presentOwnerActs("ses_x")
+    const offered = app.decisions.all("ses_x").map((p: any) => p.message.choices.map((c: any) => c.label))
+    return { message: result.message, offered }
+  })
+  // The fake host opens no native form, so the review is offered and then cancelled the same way in both cases.
+  expect((outcomes[0] as any).offered).toEqual([["Resume demo", "Approve C1", "Reject C1", "Cancel operation"]])
+  expect(outcomes[1]).toEqual(outcomes[0])
+})
+
+test("a delegating contract's released run is still journaled for other sessions' commits", async () => {
+  const outcomes = await beforeAndAfter(async (app) => app.delegatingRuns().map((r: any) => r.state.runId), {
+    goal: GOAL.replace("protect: [oracle.txt]\n", "protect: [oracle.txt]\nautonomy:\n  delegate: [bless]\n"),
+  })
+  expect(outcomes).toEqual([["run_a"], ["run_a"]])
+})
+
+test("the grace's own prompt turn holds the run again, and its end releases it again without a second presentation", async () => {
+  const { app, prompts } = await reviewWaiting()
+  await release(app)
+  expect(prompts.length).toBe(2)
+  await app.onEvent({ type: "session.execution.started", data: { sessionID: "ses_a" } })
+  expect(app.runs.has("ses_a")).toBe(true)
+  await app.onEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_a" } })
+  await app.queue
+  expect(app.timers.has(KEY)).toBe(true)
+  await app.reviewGraceDue("demo", "run_a")
+  expect(app.runs.has("ses_a")).toBe(false)
+  expect(app.timers.has(KEY)).toBe(false)
+  expect(prompts.length).toBe(2)
+  expect(graceLines(app).length).toBe(1)
+  await app.stop()
+})
+
+test("a restart past the grace with the form still open announces the decision once", async () => {
+  const { root, app, decision } = await reviewWaiting()
+  const request = app.decisions.get(decision.id)
+  const bound = app.decisions.bind({ id: "form_1", sessionID: "ses_a", fields: [{ key: "action", title: request.question, options: decisionChoices(request).map((c: any) => ({ value: c.label, label: c.label })) }] })
+  expect(bound?.formID).toBe("form_1")
+  await app.stop()
+  setSystemTime(new Date(T0 + GRACE + 1))
+  const events: string[] = []
+  const pending = { get: async () => ({ state: { status: "pending" } }), create: async () => ({}), cancel: async () => {} }
+  const { app: b, prompts } = await restart(root, pending, (b) => { b.rpc = { events: { emit: async (name: string) => { events.push(name) } } } })
+  await b.reviewGraceDue("demo", "run_a")
+  expect(events.filter((name) => name === "decision").length).toBe(1)
+  expect(prompts.length).toBe(0)
+  expect(graceLines(b).length).toBe(1)
+  expect(b.runs.has("ses_a")).toBe(false)
+  await b.stop()
 })
 
 for (const action of ["approve", "reject"] as const) {

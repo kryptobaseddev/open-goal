@@ -168,6 +168,8 @@ export class GoalApp {
   private runs = new Map<string, RunState>()
   /** T195: needs_review runs whose in-memory copy the grace released, by session; run.json holds them (rehold, heldRuns). */
   private released = new Map<string, { slug: string; runId: string }>()
+  /** T195: sessions whose released run was held again; the grace releases it again at their turn end. */
+  private reheld = new Set<string>()
   /** T214: the lineage this engine observed, kept outside the project (src/engine/lineage-store.ts). */
   private readonly lineage = new LineageStore()
   /** The project's key in the lineage store: its real path. */
@@ -591,8 +593,15 @@ export class GoalApp {
     for (const sid of sessionID === undefined ? [...this.released.keys()] : [sessionID]) {
       const disk = this.releasedRun(sid)
       this.released.delete(sid)
-      if (disk && !this.runs.has(sid)) this.runs.set(sid, disk)
+      if (disk && !this.runs.has(sid)) { this.runs.set(sid, disk); this.reheld.add(sid) }
     }
+  }
+
+  /** At the end of a turn in a session whose released run was held again, the grace releases it again once that turn is done (it re-presents nothing). */
+  private rearmReheld(sessionID: string) {
+    if (!this.reheld.delete(sessionID)) return
+    const state = this.runs.get(sessionID)
+    if (state) this.armReviewGrace(state)
   }
 
   /** Every run memory holds plus the released ones read back from disk, for reads that must not change with a release (the write guard). */
@@ -603,18 +612,20 @@ export class GoalApp {
 
   /** Drop the run's timers and in-memory copies once disk holds it; an owner act or a restart reads it back from run.json and the ledger. */
   private releaseReviewHold(state: RunState) {
-    const disk = diskRun(this.store, state.slug)
-    if (!disk || disk.runId !== state.runId || disk.lock !== state.lock) return
-    // Memory ahead of disk is written first; a refused write keeps the hold.
-    if (disk !== state && (recency(state) > recency(disk) || (state.revision ?? 0) > (disk.revision ?? 0)) && !this.persist(state).written) return
-    for (const key of [state.sessionID, this.reviewGraceKey(state)]) { clearTimeout(this.timers.get(key)); this.timers.delete(key) }
-    this.notes.delete(state.sessionID)
-    this.loaded.delete(state.slug)
-    this.pendingResumes = this.pendingResumes.filter((s) => s.runId !== state.runId)
-    if (this.runs.get(state.sessionID)?.runId !== state.runId) return
-    this.runs.delete(state.sessionID)
-    this.released.set(state.sessionID, { slug: state.slug, runId: state.runId })
-    this.store.ledger(state.slug, { type: "review-released", runId: state.runId, graceMs: this.options.reviewGraceMs })
+    const held = this.runs.get(state.sessionID)
+    if (held?.runId !== state.runId) return
+    const disk = diskRun(this.store, held.slug)
+    if (!disk || disk.runId !== held.runId || disk.lock !== held.lock) return
+    // Memory is always written first: fields that move without a save (the token baseline owner chat moves) would be lost. A refused write keeps the hold.
+    if (!this.persist(held).written) return
+    for (const key of [held.sessionID, this.reviewGraceKey(held)]) { clearTimeout(this.timers.get(key)); this.timers.delete(key) }
+    this.notes.delete(held.sessionID)
+    this.loaded.delete(held.slug)
+    this.pendingResumes = this.pendingResumes.filter((s) => s.runId !== held.runId)
+    this.reheld.delete(held.sessionID)
+    this.runs.delete(held.sessionID)
+    this.released.set(held.sessionID, { slug: held.slug, runId: held.runId })
+    this.store.ledger(held.slug, { type: "review-released", runId: held.runId, graceMs: this.options.reviewGraceMs })
   }
 
   /** T233: append a transition's events after its run.json write. */
@@ -1358,6 +1369,9 @@ export class GoalApp {
       const current = this.decisionTarget(p.slug)
       const stale = staleDecision(p, p.target, current)
       if (stale.stale) { this.silenceDecision(p, stale); continue }
+      // T195: this presentation (the dialog, an open form or a fresh ask) is the grace's when the grace already ran out, so the grace does not show it again.
+      const run = p.kind === "needs_review" ? runOf(this.reads, p.slug, p.target.runId) : undefined
+      if (run?.status === "needs_review" && this.options.reviewGraceMs && this.drivesRun(run) && reviewGraceDelay(this.reviewAnchor(run, p).at, this.options.reviewGraceMs, Date.now()) === 0) this.markReviewGrace(run, p)
       this.publishDecision(p)
       if (p.formID && typeof api?.get === "function") {
         try {
@@ -1366,9 +1380,6 @@ export class GoalApp {
           if (form.state?.status === "pending") { this.factsOf(p.sessionID).forms.add(p.formID); continue }
         } catch { /* Core question forms can disappear on reload. */ }
       }
-      // T195: this ask is the grace's presentation when the grace already ran out, so the grace does not show it again.
-      const run = p.kind === "needs_review" ? runOf(this.reads, p.slug, p.target.runId) : undefined
-      if (run?.status === "needs_review" && this.options.reviewGraceMs && this.drivesRun(run) && reviewGraceDelay(this.reviewAnchor(run, p).at, this.options.reviewGraceMs, Date.now()) === 0) this.markReviewGrace(run, p)
       const next = this.decisions.reopenForm(p.id)
       if (next) await this.askDecisionForm(next.sessionID, next.slug, next.kind, next.id, next.message)
     }
@@ -1972,7 +1983,7 @@ export class GoalApp {
     }
     if (type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted") {
       this.turnBegins.delete(sid)
-      void this.serial(() => this.turnEnded(sid))
+      void this.serial(async () => { await this.turnEnded(sid); this.rearmReheld(sid) })
     }
     const state = this.runs.get(sid)
     if (!state) return
@@ -2451,7 +2462,7 @@ export class GoalApp {
 
   /** T197: live runs whose contract delegates an act; only they need commit attribution. */
   private delegatingRuns(): Array<{ state: RunState; root: string }> {
-    return [...this.runs.values()].flatMap((state) => {
+    return this.heldRuns().flatMap((state) => {
       if (isTerminal(state.status)) return []
       const contract = this.contractOf(state)
       return contract?.autonomy.delegate?.length ? [{ state, root: this.executionRoot(contract) }] : []
@@ -2623,7 +2634,7 @@ export class GoalApp {
 
   /** One native form with every owner act that applies to the session's goal now (or the goal named by key); typed commands and the RPC stay. */
   async presentOwnerActs(sessionID: string, key?: string): Promise<{ ok: boolean; message: string; decisionId?: string }> {
-    const live = [...this.runs.values()].filter((r) => !isTerminal(r.status))
+    const live = this.heldRuns().filter((r) => !isTerminal(r.status))
     const summary = key ? this.list().find((g) => g.key === key) : undefined
     if (key && !summary) return { ok: false, message: "That goal is not in this project; nothing was offered." }
     let state = summary ? runOf(this.reads, summary.slug, summary.runId) : this.stateFor(sessionID)
@@ -3378,7 +3389,7 @@ export class GoalApp {
         return { ok: false, actionExecuted: false, plan,
           message: `Nothing is migratable${plan.goals.length ? `: ${plan.goals.map((goal) => `${goal.slug} (${goal.reason ?? "not migratable"})`).join(", ")}` : ": the legacy store holds no goal folders"}. Nothing moved.` }
       // T325: this session's current run (an ended run whose goal was restarted elsewhere is not it), else a live one.
-      const state = this.stateFor(sessionID) ?? [...this.runs.values()].find((run) => !isTerminal(run.status))
+      const state = this.stateFor(sessionID) ?? this.heldRuns().find((run) => !isTerminal(run.status))
       if (!state)
         return { ok: false, actionExecuted: false,
           message: "Open this project's goal (or start one) so the migration review is bound to a real generation; nothing moved." }
@@ -3415,7 +3426,7 @@ export class GoalApp {
           message: `Selected goal identity changed; the goal is a NEW generation since the tuple you passed${selected?.runId === target.runId ? ` (lock ${target.lock.slice(0, 12)} → ${String(selected?.lock).slice(0, 12)})` : ""}. The goal KEY is live:<slug>:<runId>, not the bare slug. Retry goal_manage with the refreshed target above, or read it from goal_status.` }
       if (!selected.valid || selected.archived || !selected.runId) {
         // A goal whose only fault is disk differing from its lock is not read-only: name the one supported fix.
-        const liveGoal = [...this.runs.values()].find((s) => s.slug === selected.slug && !isTerminal(s.status))
+        const liveGoal = this.heldRuns().find((s) => s.slug === selected.slug && !isTerminal(s.status))
         const divergent = liveGoal && divergenceOf(this.store, liveGoal)
         if (liveGoal && divergent)
           return { ok: false, actionExecuted: false, target: targetOf(liveGoal), message: `${divergenceRefusal(liveGoal, divergent)} No ${action} was executed.` }
