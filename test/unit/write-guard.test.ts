@@ -1006,5 +1006,9 @@ test("T382 round 3: backslash parity, complex bodies fail closed, quote rules an
     ["complex harmless body without store", heredoc("EOF", "$(echo $'hi')")],
     ["brace harmless body without store", heredoc("EOF", "$(echo ${x:-y})")],
     ["obsolete arithmetic before quoted note", `echo $[1<<4]\n${heredoc("'EOF'", `$(echo x > ${RUN})`)}`],
+    ["closed multiline quote with store text", "gh pr edit 1 --body 'mentions " + RUN + "\nand more'"],
+    ["complex body with unrelated cleo path", "cat > note.md <<EOF\n$(echo ${x:-y}) .cleo/skills\nEOF"],
+    ["complex body with unrelated opencode path", "cat > note.md <<EOF\n$(echo ${x:-y}) .opencode/notes.txt\nEOF"],
+    ["unclosed backtick in quoted read pattern", "rg -n \"\\.opencode/goals`\" test/host/x"],
   ] as const) expect(live(command), tag).toEqual([])
 })

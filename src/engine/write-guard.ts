@@ -947,14 +947,15 @@ const extractSubstitutions = (text: string, bodyText: boolean): string[] => {
 const unquotedHeredocSubstitutions = (command: string, goalsRel: readonly string[], archives: readonly string[]): string[] => {
   const subs: string[] = []
   const stores = [...new Set([...goalsRel, ...archives])]
+  const mayRun = command.includes("$(") || command.includes("<<") || command.includes("`")
+  if (!mayRun && !stores.some((dir) => command.includes(dir))) return []
   const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
   const storeIn = (text: string): string[] => {
     const out: string[] = []
     for (const dir of stores) {
-      const parent = dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : ""
-      const hit = (p: string) => new RegExp(`(?:^|[^\\w.-])${escRe(p)}(?:[^\\w.-]|$)`).test(text)
-      // A parent match means a live store's folder; archives are only matched by their own path (no-live safety).
-      if (hit(dir) || (!archives.includes(dir) && parent && hit(parent))) out.push(dir)
+      // Fail-closed "mentions a store path" is the store folder itself, never its parent folder (which would match
+      // unrelated .cleo/skills, .cleo/audit or .opencode notes in quoted command text).
+      if (new RegExp(`(?:^|[^\\w.-])${escRe(dir)}(?:[^\\w.-]|$)`).test(text)) out.push(dir)
     }
     return out
   }
@@ -979,18 +980,18 @@ const unquotedHeredocSubstitutions = (command: string, goalsRel: readonly string
     if (kind === "single") {
       const end = command.indexOf("'", j)
       if (end < 0) return { end: command.length, ambiguous: true }
-      return { end: end + 1, ambiguous: command.slice(start, end).includes("\n") }
+      return { end: end + 1, ambiguous: false }
     }
     while (j < command.length) {
       const ch = command[j]!
       if (kind === "ansi") {
         if (ch === "\\") { j += 2; continue }
-        if (ch === "'") return { end: j + 1, ambiguous: command.slice(start, j).includes("\n") }
+        if (ch === "'") return { end: j + 1, ambiguous: false }
         j++
         continue
       }
       if (ch === "\\") { j += 2; continue }
-      if (ch === '"') return { end: j + 1, ambiguous: command.slice(start, j).includes("\n") }
+      if (ch === '"') return { end: j + 1, ambiguous: false }
       if (ch === "$" && command[j + 1] === "(") {
         const r = readCommandSub(command, j + 1)
         if (command[r.end] !== ")") return { end: command.length, ambiguous: true }
@@ -1005,7 +1006,8 @@ const unquotedHeredocSubstitutions = (command: string, goalsRel: readonly string
       }
       if (ch === "`") {
         const r = readBacktick(command, j)
-        if (command[r.end] !== "`") return { end: command.length, ambiguous: true }
+        // An unclosed backtick is a shell syntax error (nothing runs); treat it literally rather than fail closed on text.
+        if (command[r.end] !== "`") { j++; continue }
         j = r.end + 1
         continue
       }
@@ -1039,7 +1041,6 @@ const unquotedHeredocSubstitutions = (command: string, goalsRel: readonly string
     if (c === "$" && command[i + 1] === "{") {
       const end = skipBrace(command, i + 1)
       if (end >= command.length && command[end - 1] !== "}") forceRefuse(command.slice(i))
-      else if (command.slice(i, end).includes("\n")) forceRefuse(command.slice(i))
       i = end
       continue
     }
@@ -1068,7 +1069,7 @@ const unquotedHeredocSubstitutions = (command: string, goalsRel: readonly string
     }
     if (c === "`") {
       const r = readBacktick(command, i)
-      if (command[r.end] !== "`") forceRefuse(command.slice(i))
+      if (command[r.end] !== "`") { i++; continue }
       i = r.end + 1
       continue
     }

@@ -552,6 +552,9 @@ try {
     "cat > note.md <<EOF\n$(echo $'hi')\nEOF",
     "cat > note.md <<EOF\n$(echo ${x:-y})\nEOF",
     `echo $[1<<4]\ncat > note.md <<'EOF'\n$(echo x > ${W})\nEOF`,
+    "gh pr edit 1 --body 'mentions " + W + "\nand more'",
+    "cat > note.md <<EOF\n$(echo ${x:-y}) .cleo/skills\nEOF",
+    "cat > note.md <<EOF\n$(echo ${x:-y}) .opencode/notes.txt\nEOF",
   ]
   // T376 round 3: the reviewer's 712-command generated hunt repro set (scripts/hunt-guard-forms.ts), every command main
   // refuses and the first T376 head allowed.
