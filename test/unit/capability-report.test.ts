@@ -73,9 +73,9 @@ describe("the report of an unsupported capability is structured, and its text is
       expect(capabilityReport(reporting, need!).text).toContain(`${label} cannot run this goal: criterion C3 needs the independent verifier`)
     }
     // the capabilities judged stay the executing adapter's (the tick asks `adapter`, and makes the report under `reporting`):
-    // `unknown` has a loop, so a host-only goal lacks nothing, whatever the record says
+    // `unknown` and Antigravity (T397: native continue decision) have a loop, so a host-only goal lacks nothing, whatever the record says
     expect(missingCapabilities(unnamed, contract(COMMAND))).toEqual([])
-    expect(missingCapabilities(adapterFor("antigravity"), contract(COMMAND)).map((need) => need.capability)).toEqual(["continuation"])
+    expect(missingCapabilities(adapterFor("antigravity"), contract(COMMAND))).toEqual([])
     // a dispatcher that named a harness is the one named, whatever the run recorded
     const claude = adapterFor("claude")
     expect(reportingAdapter(claude, { name: "hermes", version: null, capabilities: null })).toBe(claude)

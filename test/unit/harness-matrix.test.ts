@@ -7,6 +7,7 @@ import { initialRun, type RunState } from "../../src/engine/state"
 import { parseContract } from "../../src/contract/parse"
 import { verifyClaim } from "../../src/verify/pipeline"
 import {
+  ANTIGRAVITY_CONVERSATION_ENV,
   CLEO_HOOK_PROVIDER,
   HARNESS_NAMES,
   KIMI_STOP_RETRIGGER_LIMIT,
@@ -35,7 +36,7 @@ const MATRIX: Record<HarnessName, HarnessCapabilities> = {
   codex: { start: false, continuation: true, events: false, tools: false, forms: false, verifier: true, tui: false, steering: false, transcript: true, version: false, humanApproval: false },
   hermes: { start: false, continuation: true, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: true, version: false, humanApproval: false },
   kimi: { start: false, continuation: false, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: true, version: false, humanApproval: false },
-  antigravity: { start: false, continuation: false, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: false, version: false, humanApproval: false },
+  antigravity: { start: false, continuation: true, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: false, version: false, humanApproval: false },
   unknown: { start: false, continuation: true, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: true, version: false, humanApproval: false },
 }
 
@@ -85,21 +86,36 @@ describe("the harness capability matrix (C5)", () => {
     expect(tickAdapter({}).verification.kind).toBe("host-only")
   })
 
-  test("Antigravity is named, declares only what the tick can deliver there (nothing), each absence with its surface, and no Stop dispatcher value names it (T210, review of #164)", () => {
+  test("Antigravity is detected from its hook environment marker, continues with its native continue decision, and keeps no verifier or transcript (T397, T210 review of #164)", () => {
     expect(HARNESS_NAMES).toContain("antigravity")
     const antigravity = adapterFor("antigravity")
     expect(antigravity.name).toBe("antigravity")
     expect(antigravity.capabilities).toEqual(MATRIX.antigravity)
-    expect(Object.values(antigravity.capabilities).every((value) => value === false)).toBe(true)
-    // what it cannot do is said, each with its surface, never guessed
-    expect(antigravity.continuation("continue", "keep going")).toEqual({ kind: "none", reason: expect.stringContaining('"decision":"continue"') })
+    // its Stop hook answers {"decision":"continue","reason":…}; the adapter emits exactly that from the tick
+    const continuation = antigravity.continuation("continue", "keep going")
+    expect(continuation).toEqual({
+      kind: "stop-block",
+      tail: "continue",
+      reason: "keep going",
+      payload: JSON.stringify({ decision: "continue", reason: "keep going" }),
+    })
     expect(antigravity.verification).toEqual({ kind: "host-only", reason: expect.stringContaining("no headless agy -p runner is built for the independent verifier") })
     expect(antigravity.forms).toBeNull()
     expect(antigravity.identity()).toEqual({ name: "antigravity", version: null, capabilities: null })
     expect(antigravity.admission().kind).toBe("cleo-start")
-    // CLEO's STOP_DISPATCH_PROVIDERS is ['claude-code', 'codex', 'kimi']: nothing a dispatcher can send names Antigravity
+    // CLEO's STOP_DISPATCH_PROVIDERS is still ['claude-code', 'codex', 'kimi']: no dispatcher value names Antigravity, but the
+    // hook process the real AGY CLI runs carries ANTIGRAVITY_CONVERSATION_ID (observed in `.agents/hooks.json`).
     for (const value of ["antigravity", "agy", "google-antigravity", "Antigravity"]) expect(harnessFromHookProvider(value), value).toBe("unknown")
     expect(tickAdapter({ CLEO_HOOK_PROVIDER: "antigravity" }).name).toBe("unknown")
+    for (const [env, name] of [
+      [{ [ANTIGRAVITY_CONVERSATION_ENV]: "conv-1" }, "antigravity"],
+      [{ [ANTIGRAVITY_CONVERSATION_ENV]: "  " }, "unknown"],
+      [{ [CLEO_HOOK_PROVIDER]: "claude-code", [ANTIGRAVITY_CONVERSATION_ENV]: "conv-1" }, "claude"],
+    ] as const) {
+      const adapter = tickAdapter(env)
+      expect(adapter.name, JSON.stringify(env)).toBe(name)
+      expect(adapter.identity().name, JSON.stringify(env)).toBe(name)
+    }
   })
 
   test("CLEO_HOOK_PROVIDER is the only signal, and an unknown value stays unknown", () => {
@@ -148,6 +164,22 @@ describe("the harness capability matrix (C5)", () => {
     // The capability set the profile with no runner declares (T210: Claude Code and Codex add the verifier on top of it).
     expect(TICK_CAPABILITIES.forms).toBe(false)
     expect(TICK_CAPABILITIES.verifier).toBe(false)
+  })
+
+  test("T397: an Antigravity hook environment is recorded as antigravity and continued with its native continue decision", async () => {
+    const saved = process.env[ANTIGRAVITY_CONVERSATION_ENV]
+    process.env[ANTIGRAVITY_CONVERSATION_ENV] = "conv-1"
+    delete process.env[CLEO_HOOK_PROVIDER]
+    try {
+      const h = storeOf(liveRun())
+      const result = await tick({ root: project(), store: h.store })
+      expect(result.harness).toBe("antigravity")
+      expect(JSON.parse(result.stdout)).toMatchObject({ decision: "continue", reason: expect.any(String) })
+      expect(h.runs.get(SLUG)!.harness).toEqual({ name: "antigravity", version: null, capabilities: null })
+    } finally {
+      if (saved === undefined) delete process.env[ANTIGRAVITY_CONVERSATION_ENV]
+      else process.env[ANTIGRAVITY_CONVERSATION_ENV] = saved
+    }
   })
 
   test("a verify that supplies no verifier port still fails a verifier criterion closed instead of pretending to verify (T147)", async () => {

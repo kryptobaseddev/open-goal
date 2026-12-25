@@ -1,19 +1,19 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-25T20:52:42.035Z",
-  "ok": false,
+  "generatedAt": "2026-12-25T21:04:36.003Z",
+  "ok": true,
   "harness": "agy",
   "harnessVersion": "1.6.4",
   "recordedHarness": {
-    "name": "unknown",
+    "name": "antigravity",
     "version": null,
     "capabilities": null
   },
-  "openGoalCommit": "1b3a186924053f6e1b43e012b88d3967d070b362",
+  "openGoalCommit": "95585b2d7a25ab9a227827911c815eed66982ec4",
   "slug": "t003",
-  "runId": "2aef9a8a7001",
+  "runId": "2af0498ec001",
   "lock": "1f2ba2716e81b92ed4f64b762afd8cdabc925694bd84cf9ffe8b7605d94386ed",
-  "sessionID": "89ef666a-e907-4e69-b19f-9bcfd9be02b1",
+  "sessionID": "c533f671-2af4-4526-9a73-7c48b3b4a2ae",
   "goal": {
     "status": "complete",
     "verdict": {
@@ -21,28 +21,28 @@
       "lines": [
         "All required criteria passed."
       ],
-      "at": 1798231954499,
+      "at": 1798232669913,
       "turn": 1
     },
     "criteria": {
       "C1": {
         "status": "pass",
         "by": "host",
-        "at": 1798231954499,
+        "at": 1798232669913,
         "detail": "exit 0 in 0.3s",
         "rejections": 0
       },
       "I1": {
         "status": "pass",
         "by": "host",
-        "at": 1798231954499,
+        "at": 1798232669913,
         "detail": "exit 0 in 0.3s",
         "rejections": 0
       },
       "I2": {
         "status": "pass",
         "by": "host",
-        "at": 1798231954499,
+        "at": 1798232669913,
         "detail": "exit 0 in 0.3s",
         "rejections": 0
       }
@@ -50,15 +50,15 @@
   },
   "ledger": [
     {
-      "t": 1798231926094,
+      "t": 1798232643058,
       "type": "kickoff-triage",
       "surface": "start:command",
       "decision": "new",
       "mode": "new",
-      "sessionID": "89ef666a-e907-4e69-b19f-9bcfd9be02b1"
+      "sessionID": "c533f671-2af4-4526-9a73-7c48b3b4a2ae"
     },
     {
-      "t": 1798231926987,
+      "t": 1798232643849,
       "type": "rehearsal",
       "turn": 0,
       "baseline": [
@@ -77,24 +77,24 @@
       ]
     },
     {
-      "t": 1798231926987,
+      "t": 1798232643849,
       "type": "start",
-      "runId": "2aef9a8a7001",
-      "sessionID": "89ef666a-e907-4e69-b19f-9bcfd9be02b1",
+      "runId": "2af0498ec001",
+      "sessionID": "c533f671-2af4-4526-9a73-7c48b3b4a2ae",
       "source": "command",
       "lock": "1f2ba2716e81b92ed4f64b762afd8cdabc925694bd84cf9ffe8b7605d94386ed",
-      "commit": "44a24f7751cee67b18140c1c4aa99c3132476972",
+      "commit": "95b03f4f0fc953f605bb0c52cf1bf750ad3f7999",
       "parentSessionID": "ses_d69784027ffe24YWLKi1LM8Umd",
       "harness": {
-        "name": "unknown",
+        "name": "antigravity",
         "version": null,
         "capabilities": null
       },
-      "boundSessionID": "89ef666a-e907-4e69-b19f-9bcfd9be02b1",
-      "boundHarness": "unknown",
-      "actorSessionID": "ses_20261225205148_19412b",
+      "boundSessionID": "c533f671-2af4-4526-9a73-7c48b3b4a2ae",
+      "boundHarness": "antigravity",
+      "actorSessionID": "ses_20261225210348_ee706e",
       "provenance": {
-        "actor": "ses_20261225205148_19412b",
+        "actor": "ses_20261225210348_ee706e",
         "onBehalfOf": "owner",
         "delegation": "agent-role",
         "source": "command"
@@ -103,18 +103,18 @@
       "contractProvider": "cleocode-core@2026.12.18"
     },
     {
-      "t": 1798231947358,
+      "t": 1798232661962,
       "type": "claim",
       "turn": 0,
       "source": "ocg-claim",
       "evidence": 1
     },
     {
-      "t": 1798231954571,
+      "t": 1798232669971,
       "type": "turn",
       "turn": 1,
       "kind": "tick",
-      "boundSessionID": "89ef666a-e907-4e69-b19f-9bcfd9be02b1",
+      "boundSessionID": "c533f671-2af4-4526-9a73-7c48b3b4a2ae",
       "tools": 0,
       "activity": false,
       "changed": true,
@@ -122,18 +122,18 @@
       "noProgress": 0
     },
     {
-      "t": 1798231954576,
+      "t": 1798232669976,
       "type": "verify-start",
       "source": "claim",
       "turn": 1,
       "by": "tick",
       "revision": 4,
-      "token": "54150:1798231954499:dhod4mwgp2q",
-      "pid": 54150,
-      "deadlineAt": 1798231984473.956
+      "token": "31804:1798232669913:3numvbbp8u",
+      "pid": 31804,
+      "deadlineAt": 1798232699888.69
     },
     {
-      "t": 1798231955485,
+      "t": 1798232670789,
       "type": "complete",
       "turn": 1
     }
@@ -152,9 +152,9 @@
         "qaPassed": true
       },
       "lastAgent": "cleo-goal-close",
-      "lastUpdated": "2026-12-25T20:52:38.853Z",
+      "lastUpdated": "2026-12-25T21:04:33.563Z",
       "failureLog": [],
-      "initializedAt": "2026-12-25T20:51:51.640Z",
+      "initializedAt": "2026-12-25T21:03:50.552Z",
       "evidence": {
         "qaPassed": {
           "atoms": [
@@ -163,8 +163,8 @@
               "tool": "typecheck",
               "exitCode": 0,
               "stdoutTail": "",
-              "treeHash": "23ea191d2c39f20b1496e1d9c54b207b7d89e061",
-              "headSha": "762ee40e637d15483100d90a3b2ddbb71d900f60",
+              "treeHash": "d618105cefde97efccdbeebbf94546e056d637ce",
+              "headSha": "a50a85d87b3853253dd38b01e410b91e45fae63c",
               "cacheHit": false,
               "resources": {
                 "heapMb": 4096,
@@ -188,7 +188,7 @@
               "resolvedAcUuid": "94af975f-7e47-5b07-97fc-f8f2715a3222"
             }
           ],
-          "capturedAt": "2026-12-25T20:52:39.208Z",
+          "capturedAt": "2026-12-25T21:04:33.869Z",
           "capturedBy": "cleo-goal-close",
           "scope": {
             "taskId": "T003",
@@ -211,26 +211,26 @@
         {
           "binding": {
             "version": 1,
-            "verificationId": "67632a6b-b55d-4cb4-a888-c01c164918e7",
+            "verificationId": "c9696db1-925d-4251-b043-511230255ae1",
             "identity": {
-              "projectId": "48479511-dad6-4518-8738-efb4f83032c4",
-              "projectRoot": "/private/var/folders/9f/83wg9xhx7hg_6vfc0dks52f00000gn/T/ocg-prove-agy-nC9FRj/project",
+              "projectId": "b0939e0a-b630-45a1-bc77-6786f51828c7",
+              "projectRoot": "/private/var/folders/9f/83wg9xhx7hg_6vfc0dks52f00000gn/T/ocg-prove-agy-bbbNnN/project",
               "actor": "cleo-goal-close",
               "operation": "check.gate.verify",
-              "idempotencyKey": "T003:cbb17a24-29ef-468d-a6a3-d42e336f6411"
+              "idempotencyKey": "T003:a6064b5e-424a-4c86-a430-dae41635d4cd"
             },
             "taskId": "T003",
             "criterionId": "94af975f-7e47-5b07-97fc-f8f2715a3222",
             "criterionHash": "e1bcf284d38913dc1a9c03ac4d7db09587ddb87dc96c6f41f735a3c8ff33c928",
             "gateHash": "e1bcf284d38913dc1a9c03ac4d7db09587ddb87dc96c6f41f735a3c8ff33c928",
-            "capturedAt": "2026-12-25T20:52:39.232Z",
-            "deadlineAt": 1798231971208,
+            "capturedAt": "2026-12-25T21:04:33.890Z",
+            "deadlineAt": 1798232685869,
             "invocation": {
               "command": "node",
               "args": [
                 "proof-check.mjs"
               ],
-              "cwd": "/private/var/folders/9f/83wg9xhx7hg_6vfc0dks52f00000gn/T/ocg-prove-agy-nC9FRj/project",
+              "cwd": "/private/var/folders/9f/83wg9xhx7hg_6vfc0dks52f00000gn/T/ocg-prove-agy-bbbNnN/project",
               "environmentHash": "7153ccde2beb40f43752e69f521060d10aea96847c03573c271b064cc0cc76af",
               "executable": "/opt/homebrew/Cellar/mise/2026.9.12/bin/mise",
               "environmentKeys": {
@@ -249,28 +249,28 @@
             },
             "artifacts": [
               {
-                "path": "/private/var/folders/9f/83wg9xhx7hg_6vfc0dks52f00000gn/T/ocg-prove-agy-nC9FRj/project/proof-check.mjs",
+                "path": "/private/var/folders/9f/83wg9xhx7hg_6vfc0dks52f00000gn/T/ocg-prove-agy-bbbNnN/project/proof-check.mjs",
                 "sha256": "860342a556bdcea9dd6acc83a29a2964df42680f3b0df1cde56d900b59fb9983",
                 "bytes": 136
               }
             ],
             "tree": {
-              "headSha": "762ee40e637d15483100d90a3b2ddbb71d900f60",
-              "treeHash": "7889b100a088b1bad26df2fde0c7b345c4a4b9a3",
+              "headSha": "a50a85d87b3853253dd38b01e410b91e45fae63c",
+              "treeHash": "bd9a4f5f52420ff644cc054d325b6523ab3d2cf3",
               "clean": true,
               "cwd": ".",
               "inputsHash": "2d7489e208a63287bd649bef6f2ce453b3afce042741204aa9db177508c037db",
-              "baseSha": "762ee40e637d15483100d90a3b2ddbb71d900f60"
+              "baseSha": "a50a85d87b3853253dd38b01e410b91e45fae63c"
             }
           },
           "index": 0,
           "req": "R-PROOF",
           "kind": "command",
           "result": "pass",
-          "durationMs": 266,
+          "durationMs": 224,
           "execution": {
             "started": true,
-            "targetPid": 55181,
+            "targetPid": 33199,
             "exitCode": 0,
             "signal": null,
             "error": null,
@@ -278,7 +278,7 @@
             "stdout": "",
             "stderr": "",
             "outputTruncated": false,
-            "durationMs": 266,
+            "durationMs": 224,
             "mode": "pgid",
             "nativeMemory": "unverified",
             "cleanupScope": "process-group",
@@ -287,10 +287,10 @@
             "cleanupObservation": "process-group-absent",
             "cleanupErrors": []
           },
-          "checkedAt": "2026-12-25T20:52:39.417Z",
+          "checkedAt": "2026-12-25T21:04:34.035Z",
           "checkedBy": "cleo-goal-close",
           "source": "cache",
-          "cachedAt": "2026-12-25T20:52:37.388Z"
+          "cachedAt": "2026-12-25T21:04:32.258Z"
         }
       ],
       "attestation": {
@@ -318,7 +318,7 @@
       "harness": "agy",
       "delivery": {
         "provider": "manual-workspace-hook",
-        "target": "/private/var/folders/9f/83wg9xhx7hg_6vfc0dks52f00000gn/T/ocg-prove-agy-nC9FRj/project/.agents/hooks.json",
+        "target": "/private/var/folders/9f/83wg9xhx7hg_6vfc0dks52f00000gn/T/ocg-prove-agy-bbbNnN/project/.agents/hooks.json",
         "status": "installed",
         "note": "CLEO has no antigravity Stop provider yet (T15744); workspace hook translates ocg tick block -> continue"
       }
@@ -327,19 +327,18 @@
   "harnessRun": {
     "command": "agy -p ... --conversation <id> --output-format json",
     "exitCode": 0,
-    "conversationID": "89ef666a-e907-4e69-b19f-9bcfd9be02b1",
+    "conversationID": "c533f671-2af4-4526-9a73-7c48b3b4a2ae",
     "status": "SUCCESS",
-    "response": "DONE\n"
+    "response": "DONE\n",
+    "detectedEnvironment": {
+      "marker": "ANTIGRAVITY_CONVERSATION_ID",
+      "value": "c533f671-2af4-4526-9a73-7c48b3b4a2ae",
+      "hookCwd": ".agents"
+    }
   },
   "artifacts": {
     "proof": "proof.txt",
     "proofSha256": "43cb7d808205b5f809a6988c15d75f09afcd75607ea0c69c7e85110d7f4e3022"
   },
-  "blockers": [
-    {
-      "stage": "identity",
-      "code": "HARNESS_NOT_RECORDED",
-      "message": "goal recorded harness {\"name\":\"unknown\",\"version\":null,\"capabilities\":null}; expected antigravity (CLEO has no antigravity provider and open-goal does not map antigravity yet: T15744/T15415)"
-    }
-  ]
+  "blockers": []
 }

@@ -41,7 +41,7 @@ if (!["opencode", "claude", "codex", "kimi", "agy"].includes(harness)) {
 const out = value("--out")
 const keep = args.includes("--keep")
 
-type Blocker = { stage: string; code: string; message: string }
+type Blocker = { stage: string; code: string; message: string; blockedBy?: string }
 type Proof = {
   schemaVersion: 1
   generatedAt: string
@@ -276,7 +276,7 @@ const setupProject = async (name: HarnessName, root: string, scratchRoot: string
     const stopScript = join(binDir, "agy-stop.mjs")
     writeFileSync(
       stopScript,
-      `import { readFileSync } from "node:fs"\nimport { spawnSync } from "node:child_process"\nimport { resolve } from "node:path"\nconst input = readFileSync(0, "utf8")\nlet payload = {}\ntry { payload = JSON.parse(input || "{}") } catch {}\nconst cwd = typeof payload.cwd === "string" && payload.cwd ? payload.cwd : resolve(process.cwd(), "..")\nconst r = spawnSync(${JSON.stringify(join(binDir, "ocg"))}, ["tick"], { input, encoding: "utf8", env: { ...process.env, CLEO_HOOK_PROVIDER: "antigravity" }, cwd })\nconst out = (r.stdout || "").trim()\nif (!out) { console.log(JSON.stringify({ decision: "" })); process.exit(0) }\ntry {\n  const j = JSON.parse(out)\n  if (j.decision === "block") console.log(JSON.stringify({ decision: "continue", reason: j.reason }))\n  else if (j.final === false) console.log(JSON.stringify({ decision: "" }))\n  else console.log(out)\n} catch {\n  console.log(out)\n}\n`,
+      `import { readFileSync } from "node:fs"\nimport { spawnSync } from "node:child_process"\nimport { resolve } from "node:path"\nconst input = readFileSync(0, "utf8")\nlet payload = {}\ntry { payload = JSON.parse(input || "{}") } catch {}\nconst cwd = typeof payload.cwd === "string" && payload.cwd ? payload.cwd : resolve(process.cwd(), "..")\n// AGY's hook process carries ANTIGRAVITY_CONVERSATION_ID; tickAdapter reads it (no manual provider override).\nconst r = spawnSync(${JSON.stringify(join(binDir, "ocg"))}, ["tick"], { input, encoding: "utf8", env: { ...process.env }, cwd })\nconst out = (r.stdout || "").trim()\nif (!out) { console.log(JSON.stringify({ decision: "" })); process.exit(0) }\ntry {\n  const j = JSON.parse(out)\n  if (j.decision === "block") console.log(JSON.stringify({ decision: "continue", reason: j.reason }))\n  else if (j.final === false) console.log(JSON.stringify({ decision: "" }))\n  else console.log(out)\n} catch {\n  console.log(out)\n}\n`,
     )
     writeFileSync(
       join(agentsDir, "hooks.json"),
@@ -586,7 +586,12 @@ async function proveTick(name: Exclude<HarnessName, "opencode">): Promise<Proof>
             code = j?.error?.code ?? code
             message = j?.error?.message ?? message
           } catch {}
-          blockers.push({ stage: "start", code, message: message.slice(0, 1200) })
+          blockers.push({
+            stage: "start",
+            code,
+            message: `${message.slice(0, 1200)}${code === "E_CAPABILITY" ? " (blocked by T401: external continuation driver)" : ""}`,
+            ...(code === "E_CAPABILITY" ? { blockedBy: "T401" } : {}),
+          })
           harnessRun = { command: "kimi --output-format stream-json -p (session created)", exitCode: first.status, sessionID: kimiSession, started: false }
         } else {
           const second = runSync("kimi", ["-S", kimiSession, "--output-format", "stream-json", "-p", taskPrompt], root, noSessionEnv, undefined, 240000)
@@ -617,7 +622,9 @@ async function proveTick(name: Exclude<HarnessName, "opencode">): Promise<Proof>
       if (!conversationId) {
         blockers.push({ stage: "start", code: "AGY_NO_CONVERSATION", message: `agy did not report conversation_id: ${(String(first.stderr) || String(first.stdout)).slice(0, 1000)}` })
       } else {
-        const startEnv = { ...setup.env, CLEO_HOOK_PROVIDER: "antigravity" }
+        // The real AGY hook process carries ANTIGRAVITY_CONVERSATION_ID (observed with cwd <project>/.agents);
+        // tickAdapter detects the same marker for the start and for each Stop tick.
+        const startEnv = { ...setup.env, ANTIGRAVITY_CONVERSATION_ID: conversationId }
         const started = setup.cleo(["goal", "start", setup.draft.slug, "--session", conversationId], startEnv)
         if (started.status !== 0) {
           let code = "START_FAILED"
@@ -642,7 +649,7 @@ async function proveTick(name: Exclude<HarnessName, "opencode">): Promise<Proof>
           try {
             parsed = JSON.parse(String(second.stdout || "").trim())
           } catch {}
-          harnessRun = { command: "agy -p ... --conversation <id> --output-format json", exitCode: second.status, conversationID: conversationId, status: parsed?.status ?? null, response: parsed?.response ?? null }
+          harnessRun = { command: "agy -p ... --conversation <id> --output-format json", exitCode: second.status, conversationID: conversationId, status: parsed?.status ?? null, response: parsed?.response ?? null, detectedEnvironment: { marker: "ANTIGRAVITY_CONVERSATION_ID", value: conversationId, hookCwd: ".agents" } }
           if (second.status !== 0 || parsed?.status === "ERROR") blockers.push({ stage: "run", code: "HARNESS_RUN_FAILED", message: `agy exited ${second.status}: ${(String(second.stderr) || String(second.stdout)).slice(0, 1000)}` })
           state = readRun(root, setup.draft.slug)
           recordedHarness = state?.harness ?? null

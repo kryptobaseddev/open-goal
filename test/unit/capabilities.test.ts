@@ -110,10 +110,8 @@ describe("the refusal names the harness, what asks for it, and the way out (T213
     expect(unsupportedCapability(adapterFor("kimi"), need)).toBe(
       "Kimi Code cannot run this goal: every goal needs a way to keep the agent working after a turn ends, which this harness does not provide here. Run it on a harness that keeps an agent working turn after turn.",
     )
-    // Review of #164: Antigravity, by name, has no loop either
-    expect(unsupportedCapability(adapterFor("antigravity"), missingCapabilities(adapterFor("antigravity"), contract(COMMAND))[0]!)).toBe(
-      "Antigravity cannot run this goal: every goal needs a way to keep the agent working after a turn ends, which this harness does not provide here. Run it on a harness that keeps an agent working turn after turn.",
-    )
+    // T397: Antigravity's Stop hook continues with its native continue decision, so a host-only goal asks nothing it lacks.
+    expect(missingCapabilities(adapterFor("antigravity"), contract(COMMAND))).toEqual([])
     // and when nothing at all names the harness, the label says so rather than "this harness"
     const unknown = missingCapabilities(adapterFor("unknown"), contract(COMMAND + HUMAN)).find((n) => n.capability === "humanApproval")
     expect(unsupportedCapability(adapterFor("unknown"), unknown!)).toContain("An unnamed harness (CLEO's Stop dispatcher declared none) cannot run this goal: criterion C2 needs")
