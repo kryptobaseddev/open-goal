@@ -8,7 +8,7 @@ export type Status = "running" | "waiting" | "verifying" | "paused" | "blocked" 
 export type CriterionStatus = "unknown" | "pass" | "fail" | "claimed" | "stale" | "disputed"
 export type StartProvenance = { actor?: string; onBehalfOf?: string; delegation?: string; source?: string; agent?: string }
 export type HarnessName = "opencode" | "claude" | "codex" | "hermes" | "kimi" | "antigravity" | "unknown"
-export type HarnessIdentity = { name: HarnessName; version: string | null; capabilities: string[] | null; continuationLimit?: number }
+export type HarnessIdentity = { name: HarnessName; version: string | null; capabilities: string[] | null; continuationLimit?: number; continuationDriver?: "orca" }
 export type CleoGate = "implemented" | "testsPassed" | "qaPassed"
 
 /** One CLEO evidence atom; the rollup reads `kind` and, for `satisfies`, `targetAcAlias`. */

@@ -52,6 +52,8 @@ export type HarnessIdentity = {
   capabilities: string[] | null
   /** The most Stop-hook re-triggers the harness documents (Kimi: 1); absent means none is declared, never that there is none. */
   continuationLimit?: number
+  /** T401: the external driver that keeps this harness's agent working, when the harness cannot itself. */
+  continuationDriver?: ContinuationDriver["kind"]
 }
 
 /**
@@ -85,6 +87,26 @@ export type ContinuationSurface =
   | { kind: "stop-block"; tail: TailKind; reason: string; payload: string }
   /** T211: the harness cannot keep the agent working turn after turn; `reason` says why. */
   | { kind: "none"; reason: string }
+  /** T401: an external driver keeps the agent working: the tick hands it the next prompt, and the harness's own Stop ends. */
+  | { kind: "driver"; tail: TailKind; reason: string; driver: ContinuationDriver }
+
+/** T401: who re-prompts a worker whose harness cannot continue it itself. `orca`: Orca delivers the prompt to the worker's
+ *  terminal (orca orchestration send, queued until the agent is idle). */
+export type ContinuationDriver = { kind: "orca"; terminal: string }
+
+/** T401: the environment variable a launcher sets to declare a driver: `orca` (the terminal from ORCA_TERMINAL_HANDLE) or `orca:<terminal handle>`. */
+export const CONTINUATION_DRIVER_ENV = "OCGOAL_CONTINUATION_DRIVER"
+
+/** T401: the driver the environment declares, or why the declaration cannot be used (undefined when none is declared). */
+export function declaredDriver(env: Record<string, string | undefined>): { driver?: ContinuationDriver; error?: string } | undefined {
+  const raw = env[CONTINUATION_DRIVER_ENV]?.trim()
+  if (!raw) return undefined
+  const [kind, handle] = raw.split(/:(.*)/s) as [string, string | undefined]
+  if (kind !== "orca") return { error: `${CONTINUATION_DRIVER_ENV}=${raw} names no driver this version knows (orca, or orca:<terminal handle>)` }
+  const terminal = (handle ?? env.ORCA_TERMINAL_HANDLE ?? "").trim()
+  if (!/^term_[A-Za-z0-9_-]+$/.test(terminal)) return { error: `${CONTINUATION_DRIVER_ENV}=${raw} names no Orca terminal handle (term_...), and ORCA_TERMINAL_HANDLE is unset` }
+  return { driver: { kind: "orca", terminal } }
+}
 
 export type EventSurface =
   | { kind: "session-events"; turnSignal: string }
@@ -301,9 +323,24 @@ function tickAdapterFor(name: DispatchedHarness): HarnessAdapter {
   }
 }
 
-/** The tick adapter for the harness the dispatcher declared (default: the real env). */
+/** The tick adapter for the harness the dispatcher declared (default: the real env). T401: a harness that cannot continue
+ *  itself gains continuation through a declared external driver; one that can keeps its own surface. */
 export function tickAdapter(env: Record<string, string | undefined> = process.env): HarnessAdapter {
-  return tickAdapterFor(harnessFromHookProvider(env[CLEO_HOOK_PROVIDER]))
+  const base = tickAdapterFor(harnessFromHookProvider(env[CLEO_HOOK_PROVIDER]))
+  const declared = declaredDriver(env)
+  if (base.capabilities.continuation || !declared?.driver) return base
+  return withDriver(base, declared.driver)
+}
+
+/** T401: `adapter` with its continuation provided by `driver`; the identity records the driver for a reader of the run. */
+export function withDriver(adapter: HarnessAdapter, driver: ContinuationDriver): HarnessAdapter {
+  const capabilities: HarnessCapabilities = { ...adapter.capabilities, continuation: true }
+  return {
+    ...adapter,
+    capabilities,
+    identity: (input) => ({ ...adapter.identity(input), capabilities: capabilityList(capabilities), continuationDriver: driver.kind }),
+    continuation: (tail, reason) => ({ kind: "driver", tail, reason, driver }),
+  }
 }
 
 /** The declared adapter for any named harness — the seam's matrix, in code. */

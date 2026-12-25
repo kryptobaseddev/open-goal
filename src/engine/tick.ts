@@ -22,6 +22,7 @@ import { resolveStoreRoots } from "./store-root"
 import { announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "./store"
 import type { VerifyOutcome } from "../verify/pipeline"
 import { why } from "../util/why"
+import { type Drive, spawnDrive } from "./drive"
 import { budgetCheckpoint, buildPostGoalSummary } from "../summary/build"
 import { completionAudit } from "../summary/audit"
 import { cleoFacts, type Runner } from "./cleo-link"
@@ -60,6 +61,8 @@ export type TickDeps = {
   store: TickStore
   /** The repository fingerprint now (git), or undefined when it cannot be taken. */
   fingerprint?: RecordInputs["fingerprint"]
+  /** T401: hands the next prompt to an external continuation driver (default: a detached orca send). */
+  drive?: Drive
   /** Run the claim verification. Absent means the tick cannot finish a goal. The budget (T212) bounds its host checks. */
   verify?: (state: RunState, contract: Contract, contractText: string, budget: TickBudget) => Promise<VerifyOutcome>
   /** The raw harness Stop payload, when the harness passed one. */
@@ -315,8 +318,16 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   const harness = identity.name
   // Keep the agent working through the adapter's own continuation surface, so the
   // tick and the in-process path share the mechanism as well as the decision.
-  const block = (tail: TailKind, reason: string): string => {
+  // T401: a driver surface hands the prompt to the driver and answers nothing, so the harness's own Stop ends and the
+  // driver's prompt starts the next turn; the ledger records the hand-off.
+  const block = (tail: TailKind, reason: string, run: RunState): string => {
     const surface = adapter.continuation(tail, reason)
+    if (surface.kind === "driver") {
+      const { command } = (deps.drive ?? spawnDrive(deps.env ?? process.env))(surface.driver, { slug: run.slug, runId: run.runId, turn: run.turn, tail, prompt: reason })
+      deps.store.ledger(run.slug, { type: "driven", driver: surface.driver.kind, terminal: surface.driver.terminal, turn: run.turn, tail, chars: reason.length, command: command[0], source: "tick" })
+      log.push(`goal ${run.slug}: handed the ${tail} continuation to the ${surface.driver.kind} driver (${surface.driver.terminal})`)
+      return ""
+    }
     if (surface.kind !== "stop-block") throw new Error(`${adapter.name} cannot continue a session through the Stop dispatcher`)
     return surface.payload
   }
@@ -755,7 +766,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       if (!write(live)) return { stdout: HOLD, log, harness }
       log.push(`goal ${live.slug} did not pass verification: ${outcome.lines.slice(0, 2).join(" ").slice(0, 200)}`)
       if (!canContinue) return refuse("verdict")
-      return { stdout: block("verdict", clipTailNote(renderTailNote(live, contract, "verdict", now, ".opencode/goals", adapter.capabilities), REASON_CAP)), log, harness }
+      return { stdout: block("verdict", clipTailNote(renderTailNote(live, contract, "verdict", now, ".opencode/goals", adapter.capabilities), REASON_CAP), live), log, harness }
     }
     case "admit":
     case "schedule": {
@@ -768,7 +779,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       if (!write(live, wrapup ? [{ type: "wrapup", ratio: budgetUse(live, contract, now).ratio, backstop: false }] : [])) return { stdout: HOLD, log, harness }
       const reason = clipTailNote(renderTailNote(live, contract, tail, now, ".opencode/goals", adapter.capabilities), REASON_CAP)
       log.push(`goal ${live.slug}: decision ${action.kind}; continuing with the ${tail} continuation (${reason.length} chars)`)
-      return { stdout: block(tail, reason), log, harness }
+      return { stdout: block(tail, reason, live), log, harness }
     }
     default: {
       // T354: a budget stop has the same receipts as the OpenCode engine: the budget_limited ledger line and a
