@@ -568,3 +568,40 @@ test("T360: a heredoc body fed to an interpreter or a shell is still read", () =
   expect(t360("cat > fix.sh <<'EOF'\necho x > .opencode/goals/demo/run.json\nEOF\nbash < fix.sh")).toEqual([RUN])
   expect(t360("python3 - \\\n<<'EOF'\nopen('.opencode/goals/demo/run.json','w').write('x')\nEOF")).toEqual([RUN])
 })
+
+// T371: the #187 reviewer's non-blocking misses.
+const t371 = t360
+const script = (body: string, later: string, file = "fix.sh") => `cat > ${file} <<'EOF'\n${body}\nEOF\n${later}`
+
+test("T371: pipe-adjacent find groups, cat-to-shell, copied/moved and python -m heredoc scripts, quoted/tsx/continued interpreters are refused", () => {
+  const live = (command: string) => t371(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  for (const [tag, command] of [
+    ["find group no space before |xargs", "find .opencode/goals \\( -name a -o -name b \\)|xargs rm"],
+    ["find group no space before ;xargs", "find .opencode/goals \\( -name a -o -name b \\);xargs rm"],
+    ["find group no space before &xargs", "find .opencode/goals \\( -name a -o -name b \\)&xargs rm"],
+    ["cat fix.sh | bash", script(`echo x > ${RUN}`, "cat fix.sh | bash")],
+    ["cat fix.sh | sh", script(`echo x > ${RUN}`, "cat fix.sh | sh")],
+    ["copied heredoc script then run", script(`echo x > ${RUN}`, "cp fix.sh /tmp/run.sh\nbash /tmp/run.sh")],
+    ["moved heredoc script then run", script(`echo x > ${RUN}`, "mv fix.sh /tmp/run.sh && sh /tmp/run.sh")],
+    ["python3 -m on a heredoc module", script(`open('${RUN}','w').write('x')`, "python3 -m fix", "fix.py")],
+    ['heredoc to "$PY" -', `"$PY" - <<'EOF'\nopen('${RUN}','w').write('x')\nEOF`],
+    ["heredoc to tsx -", `tsx - <<'EOF'\nrequire('fs').writeFileSync('${RUN}','x')\nEOF`],
+    ["heredoc to npx tsx -", `npx tsx - <<'EOF'\nrequire('fs').writeFileSync('${RUN}','x')\nEOF`],
+    ['continued "$PY" heredoc', `"$PY" \\\n - <<'EOF'\nopen('${RUN}','w').write('x')\nEOF`],
+    ["continued tsx heredoc", `tsx \\\n - <<'EOF'\nrequire('fs').writeFileSync('${RUN}','x')\nEOF`],
+    ["continued interpreter heredoc", `python3 \\\n - <<'EOF'\nopen('${RUN}','w').write('x')\nEOF`],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  // A copied script that is only read afterwards, or a heredoc that only reads, still passes.
+  expect(t371(script(`echo x > ${RUN}`, "cp fix.sh /tmp/run.sh\ncat /tmp/run.sh"))).toEqual([])
+  expect(t371(script(`print(open('${RUN}').read())`, "python3 -m fix", "fix.py"))).toEqual([])
+})
+
+test("T371: a note that quotes a store write and is passed as data is allowed", () => {
+  for (const [tag, command] of [
+    ["gh pr create --body-file", script(`echo x > ${RUN}`, "gh pr create --body-file fix.sh", "note.md")],
+    ["git commit -F", script(`echo x > ${RUN}`, "git commit -F note.md", "note.md")],
+    ["git commit --file=", script(`echo x > ${RUN}`, "git commit --file=note.md", "note.md")],
+    ["git add", script(`echo x > ${RUN}`, "git add note.md", "note.md")],
+    ["cat", script(`echo x > ${RUN}`, "cat note.md", "note.md")],
+  ] as const) expect(t371(command), tag).toEqual([])
+})
