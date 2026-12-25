@@ -3679,7 +3679,7 @@ export class GoalApp {
           })
           const ownerReceipt = (kind === "active" || kind === "legacy") && /(^|\/)\.(?:owner-|launch-approvals)/.test(rel)
           if (kind === "active-archive" || kind === "legacy-archive" || ownerReceipt || ownedRunPath || (state && !isTerminal(state.status) && (kind === "active" || kind === "legacy")))
-            throw new Error("The goal contract and run state are owned by the owner and the host. Do not edit a live goal folder, owner consent records or archived history. Run state changes go through goal_progress, goal_wait, goal_block, goal_flag, goal_claim, goal_manage or goal_recover_divergence; a contract change goes through goal_propose_amendment for native owner acceptance.")
+            throw new Error("The goal contract and run state are owned by the owner and the host. Do not edit a live goal folder, owner consent records or archived history. If a broad shell command was refused, narrow it instead: use `-- <pathspec>` on git commands and xargs inputs or filter store paths with `grep -v '^\\.(opencode|cleo)/'`. Run state changes go through goal_progress, goal_wait, goal_block, goal_flag, goal_claim, goal_manage or goal_recover_divergence; a contract change goes through goal_propose_amendment for native owner acceptance.")
           // A goal-less manager session may propose a diff, but it is not a
           // loophole for editing another session's protected oracle.
           if (live.some((s) => matchesAny(rel, this.contractOf(s)?.protect ?? [])))

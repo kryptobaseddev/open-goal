@@ -48,6 +48,8 @@ export function shellWriteTargets(input: string, goalsRel: readonly string[] = [
     const commands = bodiesAreData ? [withoutText(text, false)] : [withoutText(text, true, true), withoutText(text, true, false)]
     if (level < 256) for (const event of commandSubstitutionEvents(text, goalsRel, archives, atCwd, vars)) scan(event.content, event.cwd, event.vars, level + 1)
   for (const command of new Set(commands)) {
+  // T388 review: index-only git rm --cached/--staged is not a removal of store files; blank it (same length) for pattern checks.
+  const patternCommand = command.replace(/\bgit\s+rm\b[^;|&\n]*?(?:--cached|--staged)\b[^;|&\n]*/g, (m) => m.replace(/[^\n]/g, " "))
   // Engine-only files outside the project (lineage store): matched by name wherever the command puts it, write-shaped uses only; returned as real path.
   for (const file of new Set(engineFiles)) {
     const name = basename(file).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
@@ -64,12 +66,12 @@ export function shellWriteTargets(input: string, goalsRel: readonly string[] = [
       new RegExp(`\\b(?:python3?|node|bun|deno|ruby|perl|php|tsx|ts-node|ts-node-esm)\\b[\\s\\S]*(?:\\.write\\(|open\\([^)]*['"][wa]|writeFile|appendFile|createWriteStream|unlink|remove|rename|>>?)[\\s\\S]*${name}(?![\\w.-])`),
       new RegExp(`\\b(?:python3?|node|bun|deno|ruby|perl|php|tsx|ts-node|ts-node-esm)\\b[\\s\\S]*${name}(?![\\w.-])[\\s\\S]*?(?:\\.write\\(|open\\([^)]*['"][wa]|writeFile|appendFile|createWriteStream|unlink|remove|rename)`),
     ]
-    if (writeish.some((pattern) => pattern.test(command))) found.add(file)
+    if (writeish.some((pattern) => pattern.test(patternCommand))) found.add(file)
   }
   for (const dir of new Set(goalsRel)) {
     const marker = new RegExp(`${dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\/`, "g")
-    for (const match of command.matchAll(marker)) {
-      const rest = command.slice(match.index! + match[0].length)
+    for (const match of patternCommand.matchAll(marker)) {
+      const rest = patternCommand.slice(match.index! + match[0].length)
       const tail = /^([^\s'";|&)>]+)/.exec(rest)?.[1]
       const relative = tail ? `${dir}/${tail}` : undefined
       if (!relative) continue
@@ -90,7 +92,7 @@ export function shellWriteTargets(input: string, goalsRel: readonly string[] = [
         new RegExp(`(?:writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream|truncate)\\(\\s*['\"]${escaped}['\"]`),
         new RegExp(`['\"]${escaped}['\"]\\s*,\\s*['\"][wa]`),
         new RegExp(`\\b(?:python3?|node|bun|deno|ruby|perl|php|tsx|ts-node|ts-node-esm)\\b[\s\S]*?(?:writeFile|appendFile|createWriteStream|truncate|unlink|rename|copyFile)`),
-      ].some((pattern) => pattern.test(command))
+      ].some((pattern) => pattern.test(patternCommand))
       if (writeish) found.add(relative)
     }
   }
@@ -1086,14 +1088,55 @@ class VarOverlay implements ReadonlyMap<string, ShellVar> {
 /** T388: static shell expansion for the guard: $V, ${V}, ${V:-default}, ${V#pat}, ${V%pat}, ${V/a/b}, ${V:i:n},
  *  $((...))-free arithmetic, array indexes ${a[i]} and simple $(echo ...) / $(printf ...) command substitutions. Returns
  *  undefined when the value is dynamic or unsupported; callers fall back to their spelling/fail-closed checks. */
-const globParamRegex = (pat: string): RegExp | undefined => {
+const globParamSource = (pat: string): string | undefined => {
   let re = ""
   for (const ch of pat) {
     if (ch === "*") re += ".*"
     else if (ch === "?") re += "."
     else re += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
   }
-  try { return new RegExp(`^${re}$`) } catch { return undefined }
+  try { new RegExp(re); return re } catch { return undefined }
+}
+const globParamRegex = (pat: string): RegExp | undefined => {
+  const source = globParamSource(pat)
+  if (source === undefined) return undefined
+  try { return new RegExp(`^${source}$`) } catch { return undefined }
+}
+/** Replace the first (or every) glob-pattern match anywhere in value (bash ${V/pat/repl}, ${V//pat/repl}). */
+const replaceParamPattern = (value: string, pat: string, repl: string, all: boolean): string | undefined => {
+  if (!pat) return value
+  const source = globParamSource(pat)
+  if (source === undefined) return undefined
+  if (!all) {
+    for (let start = 0; start <= value.length; start++) {
+      // Bash takes the longest match at the leftmost position.
+      for (let end = value.length; end >= start; end--) {
+        try {
+          if (new RegExp(`^(?:${source})$`).test(value.slice(start, end))) return value.slice(0, start) + repl + value.slice(end)
+        } catch { return undefined }
+      }
+    }
+    return value
+  }
+  let out = ""
+  let at = 0
+  while (at <= value.length) {
+    let found = false
+    for (let start = at; start <= value.length && !found; start++) {
+      for (let end = value.length; end >= start; end--) {
+        try {
+          if (new RegExp(`^(?:${source})$`).test(value.slice(start, end))) {
+            out += value.slice(at, start) + repl
+            at = end === start ? end + 1 : end
+            found = true
+            break
+          }
+        } catch { return undefined }
+      }
+    }
+    if (!found) { out += value.slice(at); break }
+  }
+  return out
 }
 const staticCommandSubValue = (content: string, lookup: ReadonlyMap<string, ShellVar>, depth: number): string | undefined => {
   if (depth > 6) return undefined
@@ -1143,10 +1186,43 @@ const staticCommandSubValue = (content: string, lookup: ReadonlyMap<string, Shel
     }
     return out
   }
+  // T388 review: $(which rm), $(command -v rm), $(type -P rm) produce a command name.
+  if (name === "which" || name === "type") {
+    let args = w.slice(1)
+    while (args.length && args[0]!.startsWith("-")) args = args.slice(1)
+    if (args.length !== 1) return undefined
+    const v = expandStaticShellText(args[0]!, lookup, depth + 1)
+    return v && v.trim() ? v.trim() : undefined
+  }
+  if (name === "command" && w[1] === "-v" && w.length === 3) {
+    const v = expandStaticShellText(w[2]!, lookup, depth + 1)
+    return v && v.trim() ? v.trim() : undefined
+  }
+  if (name === "basename" && w.length === 2) {
+    const v = expandStaticShellText(w[1]!, lookup, depth + 1)
+    return v && v.trim() ? v.trim().replace(/\/+$/, "").split("/").pop() : undefined
+  }
   return undefined
 }
 const expandBraceParam = (inner: string, lookup: ReadonlyMap<string, ShellVar>, depth: number, setter?: (name: string, value: ShellVar) => void): string | undefined => {
   if (depth > 8) return undefined
+  // T388 review: indirect expansion ${!name} (one or more levels) resolves the variable named by another.
+  if (inner.startsWith("!") && inner.length > 1 && !inner.startsWith("!#") && !inner.startsWith("![")) {
+    const rest = inner.slice(1)
+    const direct = /^([A-Za-z_][A-Za-z0-9_]*|[0-9]+)$/.exec(rest)
+    if (direct) {
+      const ref = lookup.get(direct[1]!)
+      if (ref === undefined) return undefined
+      if (ref.unknown) return undefined
+      const targetName = ref.value
+      if (targetName === undefined) return undefined
+      if (targetName === direct[1]!) return ref.value
+      const target = lookup.get(targetName)
+      if (target?.unknown) return undefined
+      return target?.value
+    }
+    return undefined
+  }
   if (inner.startsWith("#") && inner.length > 1) {
     const rest = inner.slice(1)
     const arrLen = /^([A-Za-z_][A-Za-z0-9_]*)\[(?:@|\*)\]$/.exec(rest)
@@ -1173,6 +1249,23 @@ const expandBraceParam = (inner: string, lookup: ReadonlyMap<string, ShellVar>, 
     else value = idx === 0 ? entry?.value : undefined
   } else if (entry?.array && value === undefined) value = entry.array[0]
   if (!rest) return value
+  // T388 review: case conversion (${V,,} ${V^^} ${V,} ${V^}) and ${V@Q} / ${V@U} / ${V@L} / ${V@u}.
+  if (rest === ",," || rest === "^^" || rest === "," || rest === "^") {
+    if (value === undefined) return undefined
+    if (rest === ",,") return value.toLowerCase()
+    if (rest === "^^") return value.toUpperCase()
+    if (rest === ",") return value.length ? value[0]!.toLowerCase() + value.slice(1) : value
+    return value.length ? value[0]!.toUpperCase() + value.slice(1) : value
+  }
+  if (rest.startsWith("@")) {
+    if (rest.length !== 2 || value === undefined) return undefined
+    const op = rest[1]!
+    if (op === "Q") return value
+    if (op === "U") return value.toUpperCase()
+    if (op === "L") return value.toLowerCase()
+    if (op === "u") return value.length ? value[0]!.toUpperCase() + value.slice(1) : value
+    return undefined
+  }
   // Operators, longest first: :- := :+ :? and plain - = + ?, ## #, %% %, // /, :offset.
   const m = /^(:-|:=|:\+|:\?|-|=|\+|##|#|%%|%|\/\/|\/|:)/.exec(rest)
   if (!m) return undefined
@@ -1220,24 +1313,21 @@ const expandBraceParam = (inner: string, lookup: ReadonlyMap<string, ShellVar>, 
     const pat = expandStaticShellText(patRaw, lookup, depth + 1)
     const repl = expandStaticShellText(replRaw, lookup, depth + 1)
     if (pat === undefined || repl === undefined) return undefined
-    if (!pat) return value
-    const re = globParamRegex(pat)
-    if (!re) return undefined
-    if (op === "//") return value.replace(new RegExp(re.source, "g"), repl)
-    for (let n = 0; n <= value.length; n++) {
-      const seg = value.slice(0, n)
-      if (re.test(seg)) return repl + value.slice(n)
-    }
-    return value
+    const replaced = replaceParamPattern(value, pat, repl, op === "//")
+    return replaced === undefined ? undefined : replaced
   }
   if (op === ":") {
     const parts = rest.split(":")
-    const offText = expandStaticShellText(parts[0]!, lookup, depth + 1)
+    // T388 review: ${V::-1} has an omitted offset (0) and a negative length.
+    const offRaw = parts[0] ?? ""
+    const offText = offRaw.trim() === "" ? "0" : expandStaticShellText(offRaw, lookup, depth + 1)
     if (offText === undefined || !/^-?\d+$/.test(offText.trim())) return undefined
     let start = Number(offText.trim())
     if (start < 0) start = Math.max(0, value.length + start)
     if (parts.length === 1) return value.slice(start)
-    const lenText = expandStaticShellText(parts.slice(1).join(":"), lookup, depth + 1)
+    const lenRaw = parts.slice(1).join(":")
+    if (lenRaw.trim() === "") return value.slice(start)
+    const lenText = expandStaticShellText(lenRaw, lookup, depth + 1)
     if (lenText === undefined || !/^-?\d+$/.test(lenText.trim())) return undefined
     let len = Number(lenText.trim())
     if (len < 0) len = Math.max(0, value.length - start + len)
@@ -1350,6 +1440,51 @@ const expandAssignmentValue = (name: string, rawValue: string, append: boolean, 
   return { value: append ? `${prev?.value ?? ""}${expanded}` : expanded, raw: rawValue }
 }
 
+/** T388 review: split a read/readarray input line by IFS (default whitespace, or explicit delimiter characters). */
+const splitReadFieldsByIfs = (line: string, ifs: string | undefined, count: number): string[] => {
+  let text = line.replace(/\r?\n$/, "")
+  if (count <= 0) return []
+  if (ifs === undefined || (ifs.length > 0 && /^[ \t\n]+$/.test(ifs))) {
+    text = text.replace(/^[ \t]+/, "")
+    const fields: string[] = []
+    let pos = 0
+    for (let n = 0; n < count - 1; n++) {
+      while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) pos++
+      const start = pos
+      while (pos < text.length && text[pos] !== " " && text[pos] !== "\t") pos++
+      fields.push(text.slice(start, pos))
+    }
+    while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) pos++
+    fields.push(text.slice(pos).replace(/[ \t]+$/, ""))
+    return fields
+  }
+  if (ifs === "") return [text]
+  const delims = new Set([...ifs])
+  const isWhite = (ch: string) => ch === " " || ch === "\t" || ch === "\n"
+  const isDelim = (ch: string) => delims.has(ch)
+  const hasWhite = [...delims].some(isWhite)
+  let pos = 0
+  if (hasWhite) while (pos < text.length && isDelim(text[pos]!) && isWhite(text[pos]!)) pos++
+  const fields: string[] = []
+  for (let n = 0; n < count; n++) {
+    if (n === count - 1) {
+      let rest = text.slice(pos)
+      if (hasWhite) rest = rest.replace(/[ \t\n]+$/, "")
+      fields.push(rest)
+      break
+    }
+    const start = pos
+    while (pos < text.length && !isDelim(text[pos]!)) pos++
+    fields.push(text.slice(start, pos))
+    if (pos < text.length) {
+      if (isWhite(text[pos]!)) {
+        while (pos < text.length && isDelim(text[pos]!) && isWhite(text[pos]!)) pos++
+        if (pos < text.length && isDelim(text[pos]!)) pos++
+      } else pos++
+    }
+  }
+  return fields
+}
 /** T382/T384: command substitutions in shell code and in unquoted heredoc bodies, with the shell variables and cwd at
  *  that point (a static assignment before it, or a cd before it, carries into the substitution). */
 const commandSubstitutionEvents = (command: string, goalsRel: readonly string[], archives: readonly string[], initialCwd: string, inherited?: ReadonlyMap<string, ShellVar>): SubEvent[] => {
@@ -1358,6 +1493,7 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
   if (!mayRun && !stores.some((dir) => command.includes(dir))) return []
   const events: SubEvent[] = []
   let vars = VarEnv.from(inherited)
+  const subsAliases = new Map<string, string>()
   let cwd = initialCwd
   let i = 0
   let pending: { delim: string; quoted: boolean; stripTabs: boolean; cwd: string; vars: ReadonlyMap<string, ShellVar> }[] = []
@@ -1520,7 +1656,32 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
     tokens = []
     const cmdHereStrings = hereStrings
     hereStrings = []
+    // T388 review: expand aliases in this shell scope (an alias body like `cd .opencode` moves the cwd for later substitutions).
+    for (let pass = 0; pass < 8; pass++) {
+      let i = 0
+      while (i < t.length && NAME_KEYWORDS.test(t[i]!)) i++
+      while (i < t.length && (NAME_VALUE.test(t[i]!) || /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(t[i]!))) i++
+      while (i < t.length && PREFIX_WORDS.has(t[i]!)) {
+        const prefix = t[i++]!
+        if (prefix === "sudo") {
+          while (i < t.length && t[i]!.startsWith("-")) { const opt = t[i++]!; if (opt === "--") break; if (SUDO_ARG_OPTIONS.has(opt) && i < t.length) i++ }
+        } else {
+          while (i < t.length && (t[i]!.startsWith("-") || NAME_VALUE.test(t[i]!))) i++
+        }
+      }
+      const name = (t[i] ?? "").split("/").pop() ?? ""
+      if (!subsAliases.has(name)) break
+      const body = shellWords(subsAliases.get(name)!) ?? [subsAliases.get(name)!]
+      t = [...t.slice(0, i), ...body, ...t.slice(i + 1)]
+    }
     while (t.length && NAME_KEYWORDS.test(t[0]!)) t = t.slice(1)
+    if (t[0] === "alias") {
+      for (const a of t.slice(1)) {
+        const eq = a.indexOf("=")
+        if (eq > 0) subsAliases.set(a.slice(0, eq), a.slice(eq + 1))
+      }
+      return
+    }
     if (t[0] === "for") {
       const name = t[1]
       const inAt = t.indexOf("in", 2)
@@ -1552,7 +1713,12 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
       while (t.length && (NAME_VALUE.test(t[0]!) || /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(t[0]!) || /^[A-Za-z_][A-Za-z0-9_]*\[[^\]]*\]=/.test(t[0]!))) assignments.push(t.shift()!)
     }
     takeAssignments()
-    if (/^(?:export|local|readonly|declare|typeset)$/.test(t[0] ?? "")) { t.shift(); takeAssignments() }
+    if (/^(?:export|local|readonly|declare|typeset)$/.test(t[0] ?? "")) {
+      t.shift()
+      while (t.length && /^[-+]/.test(t[0]!) && t[0] !== "--") t.shift()
+      if (t[0] === "--") t.shift()
+      takeAssignments()
+    }
     const prefixAssignments = [...assignments]
     if (!t.length) {
       for (const a of prefixAssignments) applyAssignment(a)
@@ -1568,6 +1734,47 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
           if (SUDO_ARG_OPTIONS.has(opt) && t.length) t.shift()
         }
         while (t.length && NAME_VALUE.test(t[0]!)) t.shift()
+      } else if (prefix === "env") {
+        let envAgain = true
+        while (envAgain && t.length) {
+          envAgain = false
+          while (t.length && t[0]!.startsWith("-") && t[0] !== "-") {
+            const opt = t.shift()!
+            if (opt === "--") break
+            if (opt === "--split-string" || opt === "--split-string=" || opt.startsWith("--split-string=")) {
+              const str = opt.includes("=") ? opt.slice("--split-string=".length) : t.shift()
+              if (str !== undefined) {
+                const split = shellWords(str)
+                if (split) { t.unshift(...split); envAgain = true }
+                else forceRefuse(str)
+              }
+              continue
+            }
+            if (opt === "-C" || opt === "-u" || opt === "--chdir" || opt === "--unset") { if (t.length) t.shift(); continue }
+            if (opt.startsWith("--")) continue
+            for (let c = 1; c < opt.length; c++) {
+              const ch = opt[c]!
+              if (ch === "i" || ch === "0" || ch === "v") continue
+              if (ch === "u" || ch === "C") { if (!opt.slice(c + 1) && t.length) t.shift(); break }
+              if (ch === "S") {
+                const str = opt.slice(c + 1) || t.shift()
+                if (str !== undefined) {
+                  const split = shellWords(str)
+                  if (split) { t.unshift(...split); envAgain = true }
+                  else forceRefuse(str)
+                }
+                break
+              }
+              break
+            }
+          }
+          while (t.length && NAME_VALUE.test(t[0]!)) {
+            const a = t.shift()!
+            prefixAssignments.push(a)
+            applyAssignment(a)
+          }
+          if (envAgain) continue
+        }
       } else {
         while (t.length && (t[0]!.startsWith("-") || NAME_VALUE.test(t[0]!))) t.shift()
       }
@@ -1599,17 +1806,54 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
       }
       return
     }
-    if (cmd === "read") {
+    if (cmd === "readarray" || cmd === "mapfile") {
       let k = 0
-      while (k < args.length && args[k]!.startsWith("-")) k++
-      const names = args.slice(k)
+      while (k < args.length && args[k]!.startsWith("-") && args[k] !== "-") {
+        const opt = args[k]!
+        if (opt === "--") { k++; break }
+        if (/^-[dOnsucC]$/.test(opt)) { k += 2; continue }
+        k++
+      }
+      const arrName = args.slice(k).find((a) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(a)) ?? "MAPFILE"
       const input = cmdHereStrings[cmdHereStrings.length - 1]
       const text = input !== undefined ? expandSimple(input) : undefined
-      const fields = text !== undefined ? text.trim().split(/\s+/) : []
+      if (text !== undefined) {
+        const elems = text.split(/\r?\n/)
+        if (elems.length && elems[elems.length - 1] === "") elems.pop()
+        vars = vars.set(arrName, { value: elems[0] ?? "", raw: input ?? "", array: elems })
+      } else vars = vars.set(arrName, { value: undefined, raw: "", unknown: true })
+      return
+    }
+    if (cmd === "read") {
+      let k = 0
+      let arrayName: string | undefined
+      while (k < args.length && args[k]!.startsWith("-") && args[k] !== "-") {
+        const opt = args[k]!
+        if (opt === "--") { k++; break }
+        if (opt === "-a" && args[k + 1] !== undefined) { arrayName = args[k + 1]; k += 2; continue }
+        if (opt.startsWith("-a") && opt.length > 2) { arrayName = opt.slice(2); k++; continue }
+        if (/^-[dnNptui]$/.test(opt)) { k += 2; continue }
+        k++
+      }
+      let names = args.slice(k).filter((a) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(a))
+      if (arrayName) names = [arrayName]
+      else if (!names.length) names = ["REPLY"]
+      const input = cmdHereStrings[cmdHereStrings.length - 1]
+      const text = input !== undefined ? expandSimple(input) : undefined
+      let ifs: string | undefined = vars.get("IFS")?.value
+      for (const a of prefixAssignments) {
+        const m = /^IFS=([\s\S]*)$/.exec(a)
+        if (m) ifs = expandSimple(m[1]!)
+      }
+      if (arrayName) {
+        const vals = text !== undefined ? splitReadFieldsByIfs(text, ifs, Number.MAX_SAFE_INTEGER) : undefined
+        vars = vars.set(arrayName, vals !== undefined ? { value: vals[0] ?? "", raw: input ?? "", array: vals } : { value: undefined, raw: "", unknown: true })
+        return
+      }
+      const fields = text !== undefined ? splitReadFieldsByIfs(text, ifs, names.length) : []
       for (let n = 0; n < names.length; n++) {
         const name = names[n]!
-        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue
-        const value = text === undefined ? undefined : n === names.length - 1 ? fields.slice(n).join(" ") : fields[n]
+        const value = text === undefined ? undefined : n === names.length - 1 ? fields[n] ?? text : fields[n] ?? ""
         vars = vars.set(name, value === undefined ? { value: undefined, raw: "", unknown: true } : { value, raw: input ?? "" })
       }
       return
@@ -1904,9 +2148,169 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       return Boolean(parent && endsWithPath(hay, parent))
     })
   const refuse = (text: string) => { for (const dir of named(text)) found.add(dir) }
+  // T388 review: shell function definitions and aliases. Collect them, inline calls at their execution point (so `cd` in a
+  // function/alias carries to later commands, and `f arg` passes positional parameters), and scan defined bodies for writes.
+  const preprocessShellDefs = (input: string): { text: string; bodies: string[] } => {
+    const defs = new Map<string, string>()
+    const aliases = new Map<string, string>()
+    const bodies: string[] = []
+    const KEEP_START = new Set(["if", "then", "else", "elif", "do", "while", "until", "fi", "done", "!", "time", "builtin", "command", "exec", "env", "sudo", "nohup", "nice", "stdbuf", "timeout"])
+    const skipAtom = (s: string, i: number): number => {
+      const c = s[i]!
+      if (c === "\\") return Math.min(s.length, i + 2)
+      if (c === "'") { const end = s.indexOf("'", i + 1); return end < 0 ? s.length : end + 1 }
+      if (c === '"') {
+        let j = i + 1
+        while (j < s.length) {
+          if (s[j] === "\\") j += 2
+          else if (s[j] === '"') return j + 1
+          else j++
+        }
+        return s.length
+      }
+      if (c === "`") { const r = readBacktick(s, i); return Math.min(s.length, r.end + 1) }
+      if (c === "$" && s[i + 1] === "(") { const r = readCommandSub(s, i + 1); return Math.min(s.length, r.end + 1) }
+      if (c === "$" && s[i + 1] === "{") return Math.min(s.length, skipBrace(s, i + 1))
+      return i + 1
+    }
+    const commandEnd = (s: string, from: number): number => {
+      let i = from
+      while (i < s.length) {
+        const c = s[i]!
+        if (c === "'" || c === '"' || c === "`" || c === "\\" || (c === "$" && (s[i + 1] === "(" || s[i + 1] === "{"))) { i = skipAtom(s, i); continue }
+        if (c === ";" || c === "\n" || c === "|" || c === "&" || c === ")" || c === "}") return i
+        i++
+      }
+      return i
+    }
+    const braceEnd = (s: string, open: number): number => {
+      let depth = 0
+      let i = open
+      while (i < s.length) {
+        const c = s[i]!
+        if (c === "'" || c === '"' || c === "`" || c === "\\" || (c === "$" && (s[i + 1] === "(" || s[i + 1] === "{")) || c === "`") { i = skipAtom(s, i); continue }
+        if (c === "{") depth++
+        else if (c === "}" && --depth === 0) return i
+        i++
+      }
+      return -1
+    }
+    // Pass 1: remove definitions and collect functions/aliases.
+    let stripped = ""
+    let atStart = true
+    let i = 0
+    while (i < input.length) {
+      const c = input[i]!
+      if (c === " " || c === "\t" || c === "\r") { stripped += c; i++; continue }
+      if (c === "\n" || c === ";" || c === "|" || c === "&" || c === "(" || c === "{") { stripped += c; i++; atStart = true; continue }
+      if (c === ")" || c === "}") { stripped += c; i++; atStart = false; continue }
+      if (c === "'" || c === '"' || c === "`" || c === "\\" || (c === "$" && (input[i + 1] === "(" || input[i + 1] === "{"))) {
+        const j = skipAtom(input, i); stripped += input.slice(i, j); i = j; atStart = false; continue
+      }
+      if (!atStart) { stripped += c; i++; continue }
+      const rest = input.slice(i)
+      const fm = /^function\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*\))?\s*\{/.exec(rest) ?? /^([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*\{/.exec(rest)
+      if (fm) {
+        const name = fm[1] ?? fm[2]!
+        const open = i + fm[0].length - 1
+        const close = braceEnd(input, open)
+        if (close >= 0) {
+          const body = input.slice(open + 1, close)
+          defs.set(name, body)
+          bodies.push(body)
+          i = close + 1
+          atStart = false
+          continue
+        }
+      }
+      const am = /^alias(?=\s)/.exec(rest)
+      if (am) {
+        const end = commandEnd(input, i)
+        const words = shellWords(input.slice(i, end)) ?? []
+        for (const w of words.slice(1)) {
+          const eq = w.indexOf("=")
+          if (eq > 0) aliases.set(w.slice(0, eq), w.slice(eq + 1))
+        }
+        i = end
+        atStart = false
+        continue
+      }
+      const wm = /^[A-Za-z_][A-Za-z0-9_]*/.exec(rest)
+      if (wm) {
+        const word = wm[0]
+        const j = i + word.length
+        if (input[j] === "=") {
+          let k = j + 1
+          while (k < input.length && !/[\s;&|()<>]/.test(input[k]!)) k = skipAtom(input, k)
+          stripped += input.slice(i, k)
+          i = k
+          continue
+        }
+        if (KEEP_START.has(word)) { stripped += word; i = j; continue }
+        stripped += word
+        i = j
+        atStart = false
+        continue
+      }
+      stripped += c; i++; atStart = false
+    }
+    // Pass 2: inline function calls and aliases at command position (bounded passes for nested calls).
+    let text = stripped
+    for (let pass = 0; pass < 8; pass++) {
+      let out = ""
+      let at = true
+      let changed = false
+      let j = 0
+      while (j < text.length) {
+        const c = text[j]!
+        if (c === " " || c === "\t" || c === "\r") { out += c; j++; continue }
+        if (c === "\n" || c === ";" || c === "|" || c === "&" || c === "(" || c === "{") { out += c; j++; at = true; continue }
+        if (c === ")" || c === "}") { out += c; j++; at = false; continue }
+        if (c === "'" || c === '"' || c === "`" || c === "\\" || (c === "$" && (text[j + 1] === "(" || text[j + 1] === "{"))) {
+          const k = skipAtom(text, j); out += text.slice(j, k); j = k; at = false; continue
+        }
+        if (!at) { out += c; j++; continue }
+        const rest = text.slice(j)
+        const wm = /^[A-Za-z_][A-Za-z0-9_]*/.exec(rest)
+        if (wm) {
+          const word = wm[0]
+          const k = j + word.length
+          if (text[k] === "=") {
+            let e = k + 1
+            while (e < text.length && !/[\s;&|()<>]/.test(text[e]!)) e = skipAtom(text, e)
+            out += text.slice(j, e); j = e; continue
+          }
+          if (KEEP_START.has(word)) { out += word; j = k; continue }
+          if (defs.has(word)) {
+            const end = commandEnd(text, k)
+            const argsText = text.slice(k, end).trim()
+            out += `set -- ${argsText}; ${defs.get(word)}`
+            j = end
+            at = false
+            changed = true
+            continue
+          }
+          if (aliases.has(word)) {
+            out += aliases.get(word)!
+            j = k
+            at = false
+            changed = true
+            continue
+          }
+          out += word; j = k; at = false; continue
+        }
+        out += c; j++; at = false
+      }
+      text = out
+      if (!changed) break
+      if (text.length > 256 * 1024) break
+    }
+    return { text, bodies }
+  }
+  const shellPre = preprocessShellDefs(withoutText(command))
   // find's grouping parentheses, escaped or quoted and standing as whole words, become words of their own (\x01 and \x02), never a subshell.
   // T371: the closing paren may touch a following separator (\)|xargs rm, \); , \)&).
-  const baseText = withoutText(command)
+  const baseText = shellPre.text
     .replace(/(^|\s)(?:\\\(|'\('|"\(")(?=\s|$|[;|&)<>])/gm, "$1\x01")
     .replace(/(^|\s)(?:\\\)|'\)'|"\)")(?=\s|$|[;|&)<>])/gm, "$1\x02")
   // T380 round 3: main's parser is untouched; only the enhanced pass keeps esc and quoted semicolons as find words.
@@ -2120,9 +2524,15 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     const { value, raw } = expand(word)
     if (value === undefined || (baseDir.base === undefined && !value.startsWith("/"))) {
-      const unknownVar = [...word.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*|[0-9]+)\}?/g)].some((m) => vars.get(m[1]!)?.unknown)
-      if (value === undefined && unknownVar && /(?:^|[^\w.-])(?:\.opencode|\.cleo)(?:\/|$)/.test(raw)) {
-        for (const dir of existingLiveStores()) found.add(dir)
+      const unknownVar = [...word.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*|[0-9]+)/g)].some((m) => vars.get(m[1]!)?.unknown) ||
+        [...word.matchAll(/\$\{!([A-Za-z_][A-Za-z0-9_]*)\}/g)].some((m) => {
+          const ref = vars.get(m[1]!)
+          if (ref?.unknown) return true
+          return Boolean(ref?.value && vars.get(ref.value)?.unknown)
+        })
+      // T388 review: a write target built from an unseen read/set/readarray/array value (even with a suffix like $a[0] or $D/x) fails closed.
+      if (value === undefined && unknownVar) {
+        addLiveFailClosed()
         return
       }
       const spelling = value ?? raw
@@ -2226,19 +2636,252 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     return !pathspecs.every(outsideStore)
   }
-  const stageCouldNameStore = (stages: readonly PipeStage[], directStdin?: string): boolean => {
-    if (directStdin !== undefined) return directStdin !== "/dev/null"
-    if (!stages.length) return true
-    for (const s of stages) {
-      if (s.text.includes(".opencode") || s.text.includes(".cleo")) return true
-      if (s.name === "find" && findStarts(s.args).some(pathCanNameStore)) return true
-      if (s.name === "ls") {
-        const operands = s.args.filter((a) => !a.startsWith("-"))
-        if ((operands.length ? operands : ["."]).some(pathCanNameStore)) return true
-      }
-      if (s.name === "git" && gitLsFilesCouldNameStore(s.args)) return true
+  const outsideStorePath = (ps: string): boolean => {
+    const p = ps.replace(/^\.\//, "")
+    if (!p || p === "." || p === ".." || p.startsWith("../") || p.startsWith("/") || p.startsWith("~") || p.startsWith(":") || p.startsWith("^")) return false
+    const first = p.split("/")[0]!
+    if (first === ".opencode" || first === ".cleo" || /[*?\[]/.test(first)) return false
+    return true
+  }
+  const grepBRE = (p: string): string => p.replace(/\\([()|+?])/g, "$1")
+  const grepAnchoredNonStore = (p: string): boolean => {
+    if (!p.startsWith("^")) return false
+    let re: RegExp
+    try { re = new RegExp(grepBRE(p)) } catch { return false }
+    // An anchored pattern that matches no spelling of a store path (relative or absolute) can only emit non-store paths.
+    const dirs = [...new Set(goalsRel.map((d) => tidy(d)))]
+    if (!dirs.length) return false
+    for (const dir of dirs) {
+      const candidates = [dir, `${dir}/x`, `${dir}/demo/run.json`, `./${dir}`, `./${dir}/x`]
+      if (rootAbs) candidates.push(`${rootAbs}/${dir}`, `${rootAbs}/${dir}/demo/run.json`)
+      for (const cand of candidates) if (re.test(cand)) return false
     }
-    return false
+    return true
+  }
+  const grepExcludesStores = (patterns: readonly string[], icase: boolean, dotPaths = false): boolean => {
+    if (!patterns.length) return false
+    let res: RegExp[]
+    try { res = patterns.map((p) => new RegExp(grepBRE(p), icase ? "i" : "")) } catch { return false }
+    const dirs = [...new Set(goalsRel.map((d) => tidy(d)))]
+    if (!dirs.length) return false
+    for (const dir of dirs) {
+      // Typical relative path spellings; a ./ output stage (find .) also emits ./-prefixed paths.
+      const candidates = [dir, `${dir}/x`, `${dir}/demo/run.json`, ...(dotPaths ? [`./${dir}`, `./${dir}/x`] : [])]
+      if (!candidates.every((cand) => res.some((re) => re.test(cand)))) return false
+    }
+    return true
+  }
+  const grepStageInfo = (args: string[]): { patterns: string[]; patternUnknown: boolean; invert: boolean; listOnly: boolean; files: string[]; recursiveNoPaths: boolean } => {
+    const patterns: string[] = []
+    let patternUnknown = false
+    let patternSpecified = false
+    let invert = false
+    let listOnly = false
+    const files: string[] = []
+    let afterDash = false
+    let i = 0
+    const takeValueOpts = new Set(["-A", "-B", "-C", "-m", "-d", "-D", "-f", "--file", "--regexp", "-e", "--include", "--exclude", "--exclude-dir", "--color", "--colour"])
+    while (i < args.length) {
+      const a = args[i]!
+      if (!afterDash && a === "--") { afterDash = true; i++; continue }
+      if (!afterDash && a.startsWith("-") && a !== "-") {
+        if (a === "-e" || a === "--regexp") { patterns.push(args[i + 1] ?? ""); patternSpecified = true; i += 2; continue }
+        if (a.startsWith("--regexp=")) { patterns.push(a.slice("--regexp=".length)); patternSpecified = true; i++; continue }
+        if (a === "-f" || a === "--file" || a.startsWith("--file=")) { patternUnknown = true; patternSpecified = true; i += a === "-f" || a === "--file" ? 2 : 1; continue }
+        if (a.startsWith("-") && !a.startsWith("--") && a.length > 2 && /e/.test(a.slice(1))) {
+          const at = a.indexOf("e")
+          if (at > 1) {
+            const attached = a.slice(at + 1)
+            if (attached) { patterns.push(attached); patternSpecified = true; i++; continue }
+            patterns.push(args[i + 1] ?? ""); patternSpecified = true; i += 2; continue
+          }
+        }
+        if (a.startsWith("--") && a.includes("=")) { i++; continue }
+        if (takeValueOpts.has(a)) { i += 2; continue }
+        if (!a.startsWith("--") && a.length > 1 && /[v]/.test(a.slice(1))) invert = true
+        if (!a.startsWith("--") && /[lL]/.test(a.slice(1))) listOnly = true
+        if (a === "--invert-match") invert = true
+        if (a === "--files-with-matches" || a === "--files-without-match") listOnly = true
+        i++
+        continue
+      }
+      if (!patternSpecified && !patternUnknown && patterns.length === 0) { patterns.push(a); patternSpecified = true; i++; continue }
+      files.push(a)
+      i++
+    }
+    return { patterns, patternUnknown, invert, listOnly, files, recursiveNoPaths: files.length === 0 }
+  }
+  const rgStageInfo = (args: string[]): { patterns: string[]; patternUnknown: boolean; invert: boolean; listOnly: boolean; files: string[]; filesOnly: boolean } => {
+    const patterns: string[] = []
+    let patternUnknown = false
+    let patternSpecified = false
+    let invert = false
+    let listOnly = false
+    let filesOnly = false
+    const files: string[] = []
+    const valueOpts = new Set(["-e", "-f", "-g", "-t", "-T", "-m", "-A", "-B", "-C", "-M", "-d", "-D", "-E", "-j", "--regexp", "--file", "--glob", "--iglob", "--type", "--type-not", "--max-count", "--context", "--max-columns", "--max-depth", "--threads", "--encoding"])
+    let i = 0
+    let afterDash = false
+    while (i < args.length) {
+      const a = args[i]!
+      if (!afterDash && a === "--") { afterDash = true; i++; continue }
+      if (!afterDash && a.startsWith("-") && a !== "-") {
+        if (a === "--files") { filesOnly = true; i++; continue }
+        if (a === "-e" || a === "--regexp") { patterns.push(args[i + 1] ?? ""); patternSpecified = true; i += 2; continue }
+        if (a.startsWith("--regexp=")) { patterns.push(a.slice("--regexp=".length)); patternSpecified = true; i++; continue }
+        if (a === "-f" || a === "--file" || a.startsWith("--file=")) { patternUnknown = true; patternSpecified = true; i += a === "-f" || a === "--file" ? 2 : 1; continue }
+        if (a === "-e" && i + 1 < args.length) { patterns.push(args[i + 1]!); patternSpecified = true; i += 2; continue }
+        if (valueOpts.has(a)) { if (a === "-f") patternUnknown = true; i += 2; continue }
+        if (a.startsWith("--") && a.includes("=")) { i++; continue }
+        if (!a.startsWith("--") && /[lL]/.test(a.slice(1))) listOnly = true
+        if (!a.startsWith("--") && /v/.test(a.slice(1))) invert = true
+        if (a === "--files-with-matches" || a === "--files-without-match") listOnly = true
+        if (a === "--invert-match") invert = true
+        i++
+        continue
+      }
+      if (!filesOnly && !patternSpecified && !patternUnknown && patterns.length === 0) { patterns.push(a); patternSpecified = true; i++; continue }
+      files.push(a)
+      i++
+    }
+    return { patterns, patternUnknown, invert, listOnly: listOnly || filesOnly, files, filesOnly }
+  }
+  const gitStageCouldNameStore = (args: string[]): boolean => {
+    if (gitLsFilesCouldNameStore(args)) return true
+    let i = 0
+    while (i < args.length) {
+      const a = args[i]!
+      if (a === "--") { i++; break }
+      if (["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"].includes(a)) { i += 2; continue }
+      if (a.startsWith("-")) { i++; continue }
+      break
+    }
+    const sub = args[i]
+    if (!sub) return false
+    const rest = args.slice(i + 1)
+    const dash = rest.indexOf("--")
+    const after = dash >= 0 ? rest.slice(dash + 1) : []
+    const pathProducers = new Set(["ls-files", "status", "diff", "show", "log", "diff-tree", "whatchanged", "stash", "grep", "ls-tree"])
+    if (pathProducers.has(sub)) {
+      if (dash >= 0) {
+        if (!after.length) return true
+        return !after.every(outsideStorePath)
+      }
+      // `git ls-files src` / `git grep x src` without --: treat a trailing non-option path conservatively unless sub is ls-files.
+      if (sub === "ls-files") return gitLsFilesCouldNameStore(args)
+      return true
+    }
+    // Other git commands may print a path (rev-parse --show-toplevel, diff --no-index, etc.).
+    return true
+  }
+  const inputFileOutsideProject = (raw: string): boolean => {
+    const ex = expand(raw)
+    const value = ex.value ?? raw
+    if (!value) return false
+    if (safeProducedFiles.has(raw) || safeProducedFiles.has(value)) return true
+    if (value === "/dev/null") return true
+    if (!value.startsWith("/")) return false
+    if (!rootAbs) return true
+    const p = canonicalAbs(value)
+    return !(p === rootAbs || p.startsWith(`${rootAbs}/`))
+  }
+  const filterStage = (name: string): boolean => /^(?:tr|cut|sort|uniq|head|tail|nl|rev|fold|column|tac|base64|xxd|od|strings|awk|gawk|sed|perl|jq|paste|comm|join|wc|cat)$/.test(name)
+  const stageCouldNameStore = (stages: readonly PipeStage[], directStdin?: string): boolean => {
+    if (directStdin !== undefined) {
+      if (directStdin === "/dev/null") return false
+      if (safeProducedFiles.has(directStdin)) return false
+      // An unknown file fed straight to xargs is unseen; only a safely produced list is allowed here.
+      return true
+    }
+    if (!stages.length) return true
+    let possible = false
+    let started = false
+    // Whether an upstream stage emits ./-prefixed paths (find .), which some anchored exclude filters do not cover.
+    let dotPaths = false
+    for (const s of stages) {
+      if (s.stdin !== undefined) {
+        if (s.stdin === "/dev/null" || safeProducedFiles.has(s.stdin)) possible = false
+        else possible = !inputFileOutsideProject(s.stdin)
+        started = true
+        dotPaths = false
+      }
+      const n = s.name
+      const args = s.args
+      if (n === "echo" || n === "printf") {
+        const vals = args.filter((a) => !a.startsWith("-"))
+        possible = vals.some((a) => pathCanNameStore(a) || /[$`]/.test(a))
+        dotPaths = vals.some((a) => a.startsWith("./"))
+        started = true
+        continue
+      }
+      if (n === "find") {
+        const starts = findStarts(args)
+        const firstPred = args.findIndex((a) => /^[-(!\x01]/.test(a))
+        const expr = firstPred < 0 ? [] : args.slice(firstPred)
+        let filterSafe = false
+        try {
+          const m = findMatchersFor()
+          filterSafe = findFilterExcludesStore(expr, m.nameHitsStore, m.pathHitsStore, m.regexHitsStore)
+        } catch {}
+        possible = starts.some(pathCanNameStore) && !filterSafe
+        dotPaths = starts.some((p) => p === "." || p === "./" || p.startsWith("./"))
+        started = true
+        continue
+      }
+      if (n === "ls") {
+        const operands = args.filter((a) => !a.startsWith("-"))
+        possible = (operands.length ? operands : ["."]).some(pathCanNameStore)
+        dotPaths = false
+        started = true
+        continue
+      }
+      if (n === "git") {
+        possible = gitStageCouldNameStore(args)
+        dotPaths = false
+        started = true
+        continue
+      }
+      if (n === "grep" || n === "egrep" || n === "fgrep") {
+        const info = grepStageInfo(args)
+        const anchored = !info.invert && info.patterns.length > 0 && !info.patternUnknown && info.patterns.every(grepAnchoredNonStore)
+        if (anchored) { possible = false; dotPaths = false }
+        else if (info.invert && !info.patternUnknown && grepExcludesStores(info.patterns, false, dotPaths)) { possible = false; dotPaths = false }
+        else if (info.listOnly && info.files.length > 0 && info.files.every((f) => !pathCanNameStore(f))) { possible = false; dotPaths = false }
+        else if (info.files.length > 0) possible = true
+        else if (!started) possible = true
+      } else if (n === "rg") {
+        const info = rgStageInfo(args)
+        const anchored = !info.invert && info.patterns.length > 0 && !info.patternUnknown && info.patterns.every(grepAnchoredNonStore)
+        const paths = info.files.length ? info.files : ["."]
+        if (anchored) { possible = false; dotPaths = false }
+        else if (info.filesOnly && info.files.length > 0 && info.files.every((f) => !pathCanNameStore(f))) { possible = false; dotPaths = false }
+        else if (info.invert && !info.patternUnknown && grepExcludesStores(info.patterns, false, dotPaths)) { possible = false; dotPaths = false }
+        else if (info.listOnly && info.files.length > 0 && info.files.every((f) => !pathCanNameStore(f))) { possible = false; dotPaths = false }
+        else if (info.files.length > 0) possible = true
+        else if (!started || paths.some(pathCanNameStore)) possible = true
+      } else if (n === "fd" || n === "fdfind") {
+        const pos = args.filter((a) => !a.startsWith("-"))
+        const paths = pos.length > 1 ? pos.slice(1) : ["."]
+        if (pos.length > 0 || !started) possible = paths.some(pathCanNameStore)
+        dotPaths = false
+        if (!started) started = true
+      } else if (filterStage(n)) {
+        if (s.stdin === undefined && !started) possible = true
+        // A filter fed by a safe upstream stays safe; a file operand on sed/awk/perl reads content, so remain conservative.
+        if (s.stdin === undefined && /^(?:sed|awk|gawk|perl)$/.test(n) && args.some((a) => !a.startsWith("-"))) possible = true
+      } else if (n === "gh" || n === "node" || n === "bun" || n === "python3" || n === "python" || n === "npm" || n === "pnpm" || n === "yarn") {
+        possible = true
+      } else {
+        possible = true
+      }
+      if (s.text.includes(".opencode") || s.text.includes(".cleo")) {
+        const filterSafeHere =
+          (n === "grep" || n === "egrep" || n === "fgrep") && (() => { const info = grepStageInfo(args); return info.patterns.length > 0 && !info.patternUnknown && ((!info.invert && info.patterns.every(grepAnchoredNonStore)) || (info.invert && grepExcludesStores(info.patterns, false, dotPaths))) })()
+        if (!filterSafeHere) possible = true
+      }
+      started = true
+    }
+    return possible
   }
   let findMatchers: ReturnType<typeof findStoreMatchers> | undefined
   const findMatchersFor = () => (findMatchers ??= findStoreMatchers(goalsRel, archives))
@@ -2462,21 +3105,26 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   let cmd: string[] = []
   let hereStrings: string[] = []
   let stdinFile: string | undefined
-  type PipeStage = { name: string; args: string[]; text: string }
+  type PipeStage = { name: string; args: string[]; text: string; stdin?: string }
   let pipeStages: PipeStage[] = []
   let prevOp = ""
   let cmdOutputs: string[] = []
   const safeProducedFiles = new Set<string>()
-  const feedCouldNameStore = (stages: readonly PipeStage[], directStdin?: string): boolean => {
-    if (directStdin !== undefined) {
-      if (directStdin === "/dev/null") return false
-      return !safeProducedFiles.has(directStdin)
-    }
-    return stageCouldNameStore(stages)
-  }
+  const feedCouldNameStore = (stages: readonly PipeStage[], directStdin?: string): boolean => stageCouldNameStore(stages, directStdin)
   const aliases = new Map<string, string>()
   const liveGoalDirs = () => goalsRel.filter((dir) => !archives.includes(dir))
-  const addLiveFailClosed = () => { for (const dir of liveGoalDirs()) found.add(dir) }
+  // T388 review: an absolute cwd outside the project cannot reach its stores; fail closed only where writes can land in the project.
+  const cwdReachesProject = (): boolean => {
+    if (here.outside) return false
+    if (here.base === undefined || !here.base.startsWith("/")) return true
+    if (!rootAbs) return true
+    const base = canonicalAbs(here.base)
+    return base === rootAbs || base.startsWith(`${rootAbs}/`)
+  }
+  const addLiveFailClosed = () => {
+    if (!cwdReachesProject()) return
+    for (const dir of liveGoalDirs()) found.add(dir)
+  }
   // A script operand is path-like (a slash, a shell extension, or a leading variable/home). Bare words after a broken quote in prose are not scripts.
   const plausibleScriptArg = (s: string) => /[\\/]/.test(s) || /\.(?:sh|bash|zsh|ksh|dash)$/i.test(s) || /^[$~]/.test(s)
   const shellQuoteWord = (s: string) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`)
@@ -2485,6 +3133,15 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (depth + extra > 8) return
     for (const p of resolvedWriteTargets(text, goalsRel, currentCwdText(), archives, depth + extra, rootAbs ?? projectRoot, childVars, t380Mode)) found.add(p)
   }
+  // T388 review: shell -c scripts, sourced files, eval bodies and function bodies are shell code too; their own command
+  // substitutions (hidden from the outer scan by quotes) are checked with the variables and cwd at that point.
+  const recurseWithSubs = (text: string, childVars: ReadonlyMap<string, ShellVar> = vars, extra = 1) => {
+    recurseText(text, childVars, extra)
+    if (depth + extra > 8) return
+    for (const ev of commandSubstitutionEvents(text, goalsRel, archives, currentCwdText(), childVars)) recurseText(ev.content, ev.vars, extra)
+  }
+  // A defined shell function/alias body is checked even if the definition is the only thing in the command.
+  for (const body of shellPre.bodies) recurseWithSubs(body, vars, 2)
   const assignmentParts = (a: string): { name: string; index?: string; append: boolean; rawValue: string } | undefined => {
     const m = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]*)\])?(\+?=)([\s\S]*)$/.exec(a)
     if (!m) return undefined
@@ -2525,6 +3182,88 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     for (const a of assignments) applyAssignmentToken(a, env, env)
     return env
   }
+  // T388 review: positional parameters set by `set --` (including "$@" forwarding, and passed to functions).
+  const positionalTokens = (lookup: ReadonlyMap<string, ShellVar> = vars): string[] => {
+    const keys = [...lookup.keys()].filter((k) => /^[1-9][0-9]*$/.test(k)).sort((a, b) => Number(a) - Number(b))
+    const out: string[] = []
+    for (const k of keys) {
+      const v = lookup.get(k)
+      if (!v) continue
+      if (v.unknown || v.value === undefined) { out.push(`$${k}`); continue }
+      for (const part of v.value.split(/\s+/).filter(Boolean)) out.push(part)
+    }
+    return out
+  }
+  // T388 review: POSIX read field splitting with IFS (default whitespace or explicit delimiter characters).
+  const splitReadFields = (line: string, ifs: string | undefined, count: number): string[] => {
+    let text = line.replace(/\r?\n$/, "")
+    if (count <= 0) return []
+    if (ifs === undefined || (ifs.length > 0 && /^[ \t\n]+$/.test(ifs))) {
+      text = text.replace(/^[ \t]+/, "")
+      const fields: string[] = []
+      let pos = 0
+      for (let n = 0; n < count - 1; n++) {
+        while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) pos++
+        const start = pos
+        while (pos < text.length && text[pos] !== " " && text[pos] !== "\t") pos++
+        fields.push(text.slice(start, pos))
+      }
+      while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) pos++
+      fields.push(text.slice(pos).replace(/[ \t]+$/, ""))
+      return fields
+    }
+    if (ifs === "") return [text]
+    const delims = new Set([...ifs])
+    const isWhite = (ch: string) => ch === " " || ch === "\t" || ch === "\n"
+    const isDelim = (ch: string) => delims.has(ch)
+    const hasWhite = [...delims].some(isWhite)
+    let pos = 0
+    if (hasWhite) while (pos < text.length && isDelim(text[pos]!) && isWhite(text[pos]!)) pos++
+    const fields: string[] = []
+    for (let n = 0; n < count; n++) {
+      if (n === count - 1) {
+        let rest = text.slice(pos)
+        if (hasWhite) rest = rest.replace(/[ \t\n]+$/, "")
+        fields.push(rest)
+        break
+      }
+      const start = pos
+      while (pos < text.length && !isDelim(text[pos]!)) pos++
+      fields.push(text.slice(start, pos))
+      if (pos < text.length) {
+        if (isWhite(text[pos]!)) {
+          while (pos < text.length && isDelim(text[pos]!) && isWhite(text[pos]!)) pos++
+          if (pos < text.length && isDelim(text[pos]!)) pos++
+        } else pos++
+      }
+    }
+    return fields
+  }
+  const assignmentTokenPattern = /^(?:[A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=/
+  // T388 review: statically expand variable / command-substitution words (command words, options and operands) before interpreting them.
+  const expandStaticTokenList = (tokens: readonly string[], lookup: ReadonlyMap<string, ShellVar> = vars, setter: (name: string, value: ShellVar) => void = (name, value) => { vars.set(name, value) }): string[] => {
+    const out: string[] = []
+    for (const tok of tokens) {
+      if (!tok || tok.startsWith("\x06A\x06") || tok.startsWith("\x05")) { out.push(tok); continue }
+      if (assignmentTokenPattern.test(tok)) { out.push(tok); continue }
+      const arrayAt = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\[(?:@|\*)\]\}$/.exec(tok)
+      if (arrayAt) {
+        const entry = lookup.get(arrayAt[1]!)
+        if (entry?.array) { out.push(...entry.array); continue }
+        if (entry?.unknown) { out.push(`$${arrayAt[1]}`); continue }
+        continue
+      }
+      if (/^\$(?:@|\*|\{[@*]\})$/.test(tok)) { out.push(...positionalTokens(lookup)); continue }
+      if (!/[$`]/.test(tok)) { out.push(tok); continue }
+      const value = expandStaticShellText(tok, lookup, 0, setter)
+      if (value === undefined) { out.push(tok); continue }
+      if (value === "") continue
+      // Field splitting applies to an unquoted expansion standing as a word; a token that already held whitespace came from quotes.
+      if (/\s/.test(value) && !/\s/.test(tok)) out.push(...value.split(/\s+/).filter(Boolean))
+      else out.push(value)
+    }
+    return out
+  }
   const rootExists = rootAbs !== undefined && existsSync(rootAbs)
   const readUnseenScript = (rawPath: string): { content?: string; unseen: boolean; failClosed: boolean } => {
     const ex = expand(rawPath)
@@ -2560,95 +3299,139 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     cmdOutputs = []
     const flushText = [...w, ...(cmdStdin !== undefined ? ["<", cmdStdin] : []), ...cmdHereStrings, ...outputs.flatMap((o) => [">", o])].join(" ")
     const incomingFeed = prevOp === "|" ? pipeStages : []
-    while (w.length && NAME_KEYWORDS.test(w[0]!)) w = w.slice(1)
-    // Expand array expansions standing as whole words (including command position).
-    w = w.flatMap((tok) => {
-      const m = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\[(?:@|\*)\]\}$/.exec(tok)
-      if (m) {
-        const arr = vars.get(m[1]!)?.array
-        if (arr) return arr
-      }
-      return [tok]
-    })
     const assignments: string[] = []
-    const takeAssignments = () => {
-      while (w.length && (w[0]!.startsWith("\x06A\x06") || NAME_VALUE.test(w[0]!) || /^[A-Za-z_][A-Za-z0-9_]*\[[^\]]*\]=/.test(w[0]!) || /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(w[0]!))) assignments.push(w.shift()!)
-    }
-    takeAssignments()
-    if (/^(?:export|local|readonly|declare|typeset)$/.test(w[0] ?? "")) { w.shift(); takeAssignments() }
-    // Only an assignment standing alone sets a shell variable; one before a command is that command's environment.
-    if (!w.length) {
-      for (const a of assignments) applyAssignmentToken(a)
-      pipeStages = [...incomingFeed, { name: "", args: [], text: flushText }]
-      return
-    }
-    // Prefixes and keywords in any order (time { …; }, sudo if …); T363 skips sudo's options and their arguments.
-    for (let again = true; again; ) {
-      again = false
-      while (w.length && PREFIX_WORDS.has(w[0]!)) {
-        again = true
-        const prefix = w.shift()!
-        if (prefix === "env") {
-          // env options: -i/-0/-u NAME/-C DIR/-S STRING/--split-string=; a split string replaces the command words.
-          while (w.length && w[0]!.startsWith("-")) {
-            const opt = w.shift()!
-            if (opt === "--") break
-            if (opt === "-S" || opt === "--split-string") {
-              const str = w.shift()
-              if (str !== undefined) {
-                const split = shellWords(str)
-                if (split) w = [...split, ...w]
-                else addLiveFailClosed()
-              }
-              continue
-            }
-            if (opt.startsWith("--split-string=")) {
-              const split = shellWords(opt.slice("--split-string=".length))
-              if (split) w = [...split, ...w]
-              else addLiveFailClosed()
-              continue
-            }
-            if (opt === "-C" || opt === "-u" || opt === "--chdir" || opt === "--unset") { if (w.length) w.shift(); continue }
-            if (opt.startsWith("-S") && opt.length > 2) {
-              const split = shellWords(opt.slice(2))
-              if (split) w = [...split, ...w]
-              else addLiveFailClosed()
-              continue
-            }
-          }
-          while (w.length && NAME_VALUE.test(w[0]!)) w.shift()
-          continue
-        }
-        if (prefix === "sudo") {
-          while (w.length && w[0]!.startsWith("-") && w[0] !== "-") {
-            const opt = w.shift()!
-            if (opt === "--") break
-            if (opt.startsWith("--")) {
-              const eq = opt.indexOf("=")
-              const long = eq >= 0 ? opt.slice(0, eq) : opt
-              if (eq < 0 && SUDO_ARG_OPTIONS.has(long) && w.length) w.shift()
-              continue
-            }
-            // Combined short options and attached values: -u root, -uroot, -nu root.
-            let takesNext = false
-            for (let c = 1; c < opt.length; c++) {
-              if ("ugpCDRTrtU".includes(opt[c]!)) {
-                if (c === opt.length - 1) takesNext = true
-                break
-              }
-            }
-            if (takesNext && w.length) w.shift()
-          }
-          while (w.length && NAME_VALUE.test(w[0]!)) w.shift()
-          continue
-        }
-        while (w.length && (w[0]!.startsWith("-") || NAME_VALUE.test(w[0]!) || /^[0-9]+[smhd]?$/.test(w[0]!))) w = w.slice(1)
+    let aliasDepth = 0
+    let name = ""
+    let args: string[] = []
+    for (;;) {
+      while (w.length && NAME_KEYWORDS.test(w[0]!)) w = w.slice(1)
+      // T388 review: expand array expansions, positional "$@", variables and static command substitutions standing as words.
+      w = expandStaticTokenList(w)
+      while (w.length && NAME_KEYWORDS.test(w[0]!)) w = w.slice(1)
+      const takeAssignments = () => {
+        while (w.length && (w[0]!.startsWith("\x06A\x06") || NAME_VALUE.test(w[0]!) || /^[A-Za-z_][A-Za-z0-9_]*\[[^\]]*\]=/.test(w[0]!) || /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(w[0]!))) assignments.push(w.shift()!)
       }
-      while (w.length && NAME_KEYWORDS.test(w[0]!)) { again = true; w = w.slice(1) }
+      takeAssignments()
+      if (/^(?:export|local|readonly|declare|typeset)$/.test(w[0] ?? "")) {
+        w.shift()
+        // T388 review: declare -r D=..., declare -x D=... (flags before the assignments).
+        while (w.length && /^[-+]/.test(w[0]!) && w[0] !== "--") w.shift()
+        if (w[0] === "--") w.shift()
+        takeAssignments()
+      }
+      // Only an assignment standing alone sets a shell variable; one before a command is that command's environment.
+      if (!w.length) {
+        for (const a of assignments) applyAssignmentToken(a)
+        pipeStages = [...incomingFeed, { name: "", args: [], text: flushText, ...(cmdStdin !== undefined ? { stdin: cmdStdin } : {}) }]
+        return
+      }
+      // Prefixes and keywords in any order (time { …; }, sudo if …); T363 skips sudo's options and their arguments.
+      for (let again = true; again; ) {
+        again = false
+        while (w.length && PREFIX_WORDS.has(w[0]!)) {
+          again = true
+          const prefix = w.shift()!
+          if (prefix === "env") {
+            // env options: -i/-0/-u NAME/-C DIR/-S STRING/--split-string=; a split string replaces the command words.
+            // T388 review: clustered -iS splits the next (or attached) string, and NAME=VALUE assignments reach the child.
+            let envMore = true
+            while (envMore && w.length) {
+              envMore = false
+              while (w.length && w[0]!.startsWith("-") && w[0] !== "-") {
+                const opt = w.shift()!
+                if (opt === "--") { envMore = false; break }
+                if (opt === "--split-string" || opt === "--split-string=") {
+                  const str = opt.includes("=") ? opt.slice("--split-string=".length) : w.shift()
+                  if (str !== undefined) {
+                    const split = shellWords(str)
+                    if (split) { w = [...split, ...w]; envMore = true }
+                    else addLiveFailClosed()
+                  }
+                  continue
+                }
+                if (opt.startsWith("--split-string=")) {
+                  const split = shellWords(opt.slice("--split-string=".length))
+                  if (split) { w = [...split, ...w]; envMore = true }
+                  else addLiveFailClosed()
+                  continue
+                }
+                if (opt === "-C" || opt === "-u" || opt === "--chdir" || opt === "--unset") { if (w.length) w.shift(); continue }
+                if (opt.startsWith("--chdir=") || opt.startsWith("--unset=") || opt === "--ignore-environment" || opt === "--null" || opt === "--") continue
+                if (opt.startsWith("--")) continue
+                // short option cluster: -i, -0, -v, -u NAME, -C DIR, -S STRING / -iS ...
+                for (let c = 1; c < opt.length; c++) {
+                  const ch = opt[c]!
+                  if (ch === "i" || ch === "0" || ch === "v") continue
+                  if (ch === "u" || ch === "C") {
+                    const attached = opt.slice(c + 1)
+                    if (!attached && w.length) w.shift()
+                    break
+                  }
+                  if (ch === "S") {
+                    const attached = opt.slice(c + 1)
+                    const str = attached || w.shift()
+                    if (str !== undefined) {
+                      const split = shellWords(str)
+                      if (split) { w = [...split, ...w]; envMore = true }
+                      else addLiveFailClosed()
+                    }
+                    break
+                  }
+                  break
+                }
+              }
+              while (w.length && NAME_VALUE.test(w[0]!)) assignments.push(w.shift()!)
+              if (envMore) continue
+            }
+            continue
+          }
+          if (prefix === "sudo") {
+            while (w.length && w[0]!.startsWith("-") && w[0] !== "-") {
+              const opt = w.shift()!
+              if (opt === "--") break
+              if (opt.startsWith("--")) {
+                const eq = opt.indexOf("=")
+                const long = eq >= 0 ? opt.slice(0, eq) : opt
+                if (eq < 0 && SUDO_ARG_OPTIONS.has(long) && w.length) w.shift()
+                continue
+              }
+              // Combined short options and attached values: -u root, -uroot, -nu root.
+              let takesNext = false
+              for (let c = 1; c < opt.length; c++) {
+                if ("ugpCDRTrtU".includes(opt[c]!)) {
+                  if (c === opt.length - 1) takesNext = true
+                  break
+                }
+              }
+              if (takesNext && w.length) w.shift()
+            }
+            while (w.length && NAME_VALUE.test(w[0]!)) w.shift()
+            continue
+          }
+          while (w.length && (w[0]!.startsWith("-") || NAME_VALUE.test(w[0]!) || /^[0-9]+[smhd]?$/.test(w[0]!))) w = w.slice(1)
+        }
+        while (w.length && NAME_KEYWORDS.test(w[0]!)) { again = true; w = w.slice(1) }
+      }
+      if (!w.length) {
+        for (const a of assignments) applyAssignmentToken(a)
+        pipeStages = [...incomingFeed, { name: "", args: [], text: flushText, ...(cmdStdin !== undefined ? { stdin: cmdStdin } : {}) }]
+        return
+      }
+      const candidate = (w[0] ?? "").split("/").pop() ?? ""
+      if (aliases.has(candidate) && aliasDepth < 8) {
+        // T388 review: inline an alias in this shell scope so `cd` inside it carries to later commands.
+        const bodyWords = shellWords(aliases.get(candidate)!) ?? [aliases.get(candidate)!]
+        const rest = w.slice(1)
+        w = [...assignments, ...bodyWords, ...rest]
+        assignments.length = 0
+        aliasDepth++
+        continue
+      }
+      name = (w[0] ?? "").split("/").pop() ?? ""
+      args = w.slice(1)
+      break
     }
-    const name = (w[0] ?? "").split("/").pop() ?? ""
-    const args = w.slice(1)
-    pipeStages = [...incomingFeed, { name, args, text: flushText }]
+    pipeStages = [...incomingFeed, { name, args, text: flushText, ...(cmdStdin !== undefined ? { stdin: cmdStdin } : {}) }]
     if (outputs.length) {
       const safe = !stageCouldNameStore(pipeStages)
       for (const o of outputs) {
@@ -2657,6 +3440,19 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       }
     }
     const env = assignments.length ? envWithPrefixes(assignments) : vars
+    // T388 review: an unresolved dynamic command word ($CMD / $(cat f) that could not be expanded) with a store-naming
+    // or unseen argument can be any writer; fail closed.
+    if (/[$`]/.test(w[0] ?? "")) {
+      const wordsAfter = w.slice(1)
+      const risky = wordsAfter.some((a) => {
+        const ex = expand(a)
+        const s = ex.value ?? a
+        if (/(?:^|[^\w.-])(?:\.opencode|\.cleo)(?:\/|$)/.test(s)) return true
+        if (goalsRel.some((d) => s.includes(d))) return true
+        return [...a.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*|[0-9]+)/g)].some((m) => vars.get(m[1]!)?.unknown)
+      })
+      if (risky) addLiveFailClosed()
+    }
     if (name === "for") {
       const varName = args[0]
       const inAt = args.indexOf("in")
@@ -2694,15 +3490,41 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       return
     }
     if (name === "eval") {
-      const text = args.map((a) => { const e = expand(a); return e.value ?? e.raw }).join(" ")
-      if (text.trim()) recurseText(text, env)
+      const pieces: string[] = []
+      let dynamicEval = false
+      for (const a of args) {
+        const e = expand(a)
+        if (e.value === undefined && /[$`]/.test(a)) { dynamicEval = true; break }
+        pieces.push(e.value ?? e.raw)
+      }
+      // T388 review: eval "$(cat f)" / eval "$UNSEEN" can run any command; fail closed on unresolved eval text.
+      if (dynamicEval) addLiveFailClosed()
+      else {
+        const text = pieces.join(" ")
+        if (text.trim()) recurseWithSubs(text, env)
+      }
       return
     }
     if (name === "source" || name === ".") {
-      const p = args.find((a) => !a.startsWith("-"))
+      // T388 review: source of a process substitution or stdin has unseen script text; fail closed (or read a known here-string).
+      if (args.some((a) => a.includes("\x05"))) { addLiveFailClosed(); return }
+      const p = args.find((a) => a === "-" || a === "--" || !a.startsWith("-"))
+      if (p === "/dev/stdin" || p === "/dev/fd/0" || p === "/proc/self/fd/0" || p === "-") {
+        if (cmdHereStrings.length) {
+          for (const h of cmdHereStrings) {
+            const ex = expand(h)
+            recurseWithSubs(ex.value ?? h, env)
+          }
+        } else if (cmdStdin !== undefined && cmdStdin !== "/dev/null") {
+          const r = readUnseenScript(cmdStdin)
+          if (r.content !== undefined && depth < 6) recurseWithSubs(r.content, env)
+          else addLiveFailClosed()
+        } else addLiveFailClosed()
+        return
+      }
       if (p && plausibleScriptArg(p)) {
         const r = readUnseenScript(p)
-        if (r.content !== undefined && depth < 6) recurseText(r.content, env)
+        if (r.content !== undefined && depth < 6) recurseWithSubs(r.content, env)
         else if (r.failClosed && liveGoalDirs().length) addLiveFailClosed()
       }
       return
@@ -2718,18 +3540,72 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       }
       return
     }
+    if (name === "readarray" || name === "mapfile") {
+      // T388 review: readarray/mapfile fills an array from lines; unknown input leaves the array unknown and fails closed on use.
+      let k = 0
+      while (k < args.length && args[k]!.startsWith("-") && args[k] !== "-") {
+        const opt = args[k]!
+        if (opt === "--") { k++; break }
+        if (/^-[dOnsucC]$/.test(opt) || opt === "-u" || opt === "-d" || opt === "-n" || opt === "-O" || opt === "-s" || opt === "-c" || opt === "-C") { k += 2; continue }
+        if (/^-[a-z]/.test(opt) && opt.length > 2) { k++; continue }
+        k++
+      }
+      const arrName = args.slice(k).find((a) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(a)) ?? "MAPFILE"
+      const input = cmdHereStrings[cmdHereStrings.length - 1]
+      let elems: string[] | undefined
+      if (input !== undefined) {
+        const ex = expand(input)
+        if (ex.value !== undefined) {
+          elems = ex.value.split(/\r?\n/)
+          if (elems.length && elems[elems.length - 1] === "") elems.pop()
+        }
+      } else if (cmdStdin === "/dev/null") elems = []
+      if (elems !== undefined) vars.set(arrName, { value: elems[0] ?? "", raw: input ?? "", array: elems })
+      else vars.set(arrName, { value: undefined, raw: "", unknown: true })
+      return
+    }
     if (name === "read") {
       let k = 0
-      while (k < args.length && args[k]!.startsWith("-")) k++
-      const names = args.slice(k)
+      let arrayName: string | undefined
+      while (k < args.length && args[k]!.startsWith("-") && args[k] !== "-") {
+        const opt = args[k]!
+        if (opt === "--") { k++; break }
+        if (opt === "-a" && args[k + 1] !== undefined) { arrayName = args[k + 1]; k += 2; continue }
+        if (opt.startsWith("-a") && opt.length > 2) { arrayName = opt.slice(2); k++; continue }
+        if (/^-[dnNptui]$/.test(opt)) { k += 2; continue }
+        k++
+      }
+      let names = args.slice(k).filter((a) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(a))
+      if (arrayName) names = [arrayName]
+      else if (!names.length) names = ["REPLY"]
       const input = cmdHereStrings[cmdHereStrings.length - 1]
       const ex = input !== undefined ? expand(input) : undefined
-      const fields = ex?.value !== undefined ? ex.value.trim().split(/\s+/) : []
+      const ifsVar = env.get("IFS")
+      const ifs = ifsVar ? ifsVar.value : undefined
+      if (input !== undefined && ex?.value === undefined) {
+        for (const nm of names) vars.set(nm, { value: undefined, raw: "", unknown: true })
+        return
+      }
+      if (input === undefined && cmdStdin !== undefined && cmdStdin !== "/dev/null") {
+        // A file read: its contents are unknown unless it is a safely produced list; fail closed.
+        for (const nm of names) vars.set(nm, { value: undefined, raw: "", unknown: true })
+        return
+      }
+      if (input === undefined && cmdStdin === undefined) {
+        for (const nm of names) vars.set(nm, { value: undefined, raw: "", unknown: true })
+        return
+      }
+      const text = input !== undefined ? ex!.value! : ""
+      const fields = splitReadFields(text, ifs, arrayName ? Number.MAX_SAFE_INTEGER : names.length)
+      if (arrayName) {
+        const vals = splitReadFields(text, ifs, Number.MAX_SAFE_INTEGER)
+        vars.set(arrayName, { value: vals[0] ?? "", raw: input ?? "", array: vals })
+        return
+      }
       for (let n = 0; n < names.length; n++) {
         const nm = names[n]!
-        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(nm)) continue
-        const value = ex?.value === undefined ? undefined : n === names.length - 1 ? fields.slice(n).join(" ") : fields[n]
-        vars.set(nm, value === undefined ? { value: undefined, raw: "", unknown: true } : { value, raw: input ?? "" })
+        const value = n === names.length - 1 ? fields[n] ?? text : fields[n] ?? ""
+        vars.set(nm, { value, raw: input ?? "" })
       }
       return
     }
@@ -2819,7 +3695,13 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       const rest = args.slice(k + 1)
       const haveInput = fed.length > 0 || cmdHereStrings.length > 0
       const feed = fed.length ? fed : cmdHereStrings.map((h) => expand(h).value ?? h)
-      const xargsMutates = Boolean(inner) && (WRITERS.test(inner) || ((inner === "sed" || inner === "gsed" || inner === "perl") && rest.some((a) => /^-[A-Za-z]*i/.test(a) || a.startsWith("--in-place"))))
+      const xargsMutates = Boolean(inner) && (
+        WRITERS.test(inner) ||
+        ((inner === "sed" || inner === "gsed" || inner === "perl") && rest.some((a) => /^-[A-Za-z]*i/.test(a) || a.startsWith("--in-place"))) ||
+        SHELLS.test(inner) ||
+        /^(?:python[\d.]*|node|bun|deno|ruby|perl|php|osascript|awk|gawk|tsx|ts-node|ts-node-esm|jiti)$/.test(inner) ||
+        (inner === "git" && rest.some((a) => /^(?:rm|mv|checkout|restore|clean|stash|update-index)$/.test(a)))
+      )
       if (inner && !READERS.test(inner)) {
         if (!haveInput && xargsMutates && feedCouldNameStore(incomingFeed, cmdStdin)) {
           // With -I, substitute a store path for the placeholder: allow when it only feeds reads or a destination outside the root.
@@ -2856,33 +3738,51 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         const a = args[i]!
         if (/^-[A-Za-z]*c[A-Za-z]*$/.test(a) && args[i + 1] !== undefined && depth < 4) {
           hasC = true
-          recurseText(args[i + 1]!, env)
+          // T388 review: sh -c '...' _ path passes $0 = _ and $1, $2 ... = path...
+          const child = new VarOverlay(env)
+          const positional = args.slice(i + 2)
+          for (let p = 0; p < positional.length; p++) {
+            const raw = positional[p]!
+            const ex = expand(raw)
+            child.set(String(p), ex.value === undefined ? { value: undefined, raw: ex.raw, unknown: true } : { value: ex.value, raw: ex.raw })
+          }
+          recurseWithSubs(args[i + 1]!, child)
         }
       }
       if (!hasC) {
-        if (cmdHereStrings.length) {
+        let scriptArg: string | undefined
+        let syntaxOnly = false
+        for (let i = 0; i < args.length; i++) {
+          const a = args[i]!
+          if (a === "--") { scriptArg = args[i + 1]; break }
+          if (a.startsWith("-")) {
+            if (/^-[A-Za-z]*n[A-Za-z]*$/.test(a)) syntaxOnly = true
+            if (/^-(?:o|O|\+O)$/.test(a)) { i++; continue }
+            continue
+          }
+          scriptArg = a
+          break
+        }
+        if (args.some((a) => a.includes("\x05"))) { addLiveFailClosed(); return }
+        if (scriptArg && !syntaxOnly && plausibleScriptArg(scriptArg)) {
+          const r = readUnseenScript(scriptArg)
+          if (r.content !== undefined && depth < 6) recurseWithSubs(r.content, env)
+          else if (r.failClosed && liveGoalDirs().length) addLiveFailClosed()
+        } else if (cmdHereStrings.length) {
           for (const h of cmdHereStrings) {
             const ex = expand(h)
-            recurseText(ex.value ?? h, env)
+            recurseWithSubs(ex.value ?? h, env)
           }
-        } else {
-          let scriptArg: string | undefined
-          let syntaxOnly = false
-          for (let i = 0; i < args.length; i++) {
-            const a = args[i]!
-            if (a === "--") { scriptArg = args[i + 1]; break }
-            if (a.startsWith("-")) {
-              if (/^-[A-Za-z]*n[A-Za-z]*$/.test(a)) syntaxOnly = true
-              if (/^-(?:o|O|\+O)$/.test(a)) { i++; continue }
-              continue
-            }
-            scriptArg = a
-            break
-          }
-          if (scriptArg && !syntaxOnly && plausibleScriptArg(scriptArg)) {
-            const r = readUnseenScript(scriptArg)
-            if (r.content !== undefined && depth < 6) recurseText(r.content, env)
-            else if (r.failClosed && liveGoalDirs().length) addLiveFailClosed()
+        } else if (cmdStdin !== undefined && cmdStdin !== "/dev/null") {
+          // bash < file / cat file | bash: read a static script file when known, otherwise fail closed.
+          if (/^(?:-$|\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0)$/.test(cmdStdin)) addLiveFailClosed()
+          else {
+            // A heredoc just written to this file in the same command is read by the heredoc handling already.
+            const escaped = cmdStdin.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+            const heredocFed = new RegExp(`(?:>>?|\\btee\\s+(?:-a\\s+)?)\\s*['"]?${escaped}['"]?(?![\\w.-])[^\\n]*<<`).test(command)
+            const r = readUnseenScript(cmdStdin)
+            if (r.content !== undefined && depth < 6) recurseWithSubs(r.content, env)
+            else if ((r.failClosed || liveGoalDirs().length) && !heredocFed) addLiveFailClosed()
           }
         }
       }
@@ -3063,7 +3963,11 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         return
       }
       if (/^(?:checkout|restore|rm|mv)$/.test(sub ?? "")) {
-        for (let j = 0; j < rest.length; j++) {
+        // T388 review: index-only git rm/restore (--cached/--staged without --worktree) does not touch the store files.
+        const cached = rest.some((a) => a === "--cached" || a === "--staged")
+        const worktree = rest.some((a) => a === "--worktree" || a === "-W")
+        const indexOnly = (sub === "rm" && cached) || (sub === "restore" && cached && !worktree)
+        if (!indexOnly) for (let j = 0; j < rest.length; j++) {
           const a = rest[j]!
           if (a.startsWith("-")) {
             if ((a === "-b" || a === "-B" || a === "--orphan" || a === "--conflict" || a === "--pathspec-from-file") && rest[j + 1] !== undefined) j++
@@ -3129,6 +4033,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         if (words[j] === "(") d++
         else if (words[j] === ")" && --d === 0) break
       }
+      // A process substitution is an operand for the command (source <(...), bash <(...)); mark it as unseen.
+      if (w === "<") cmd.push("\x05")
       i = j
       continue
     }

@@ -1188,3 +1188,127 @@ test("T388: eval, xargs, default expansions, loops, arrays, here-strings, proces
   expect(ask("source ./safe.sh")).toEqual([])
   expect(ask("bash ./safe.sh")).toEqual([])
 })
+
+test("T388 review: xargs, command-word/option variables, and shell-setup forms still reach the store", () => {
+  const live = (command: string) => t360(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  for (const [tag, command] of [
+    // HIGH: recursive/unbounded path producers piped to mutating xargs.
+    ["grep recursive list to xargs", "grep -rl x . | xargs rm"],
+    ["grep default recursive list to xargs", "grep -rl x | xargs rm"],
+    ["ripgrep files-with-matches to xargs", "rg -l foo | xargs rm"],
+    ["fd to xargs", "fd | xargs rm"],
+    ["ripgrep --files to xargs", "rg --files | xargs rm"],
+    ["git status porcelain cut to xargs", "git status --porcelain | cut -c4- | xargs rm"],
+    ["git diff names to xargs", "git diff --name-only | xargs rm"],
+    ["git ls-files to xargs", "git ls-files | xargs rm"],
+    ["cat file to xargs", "cat list.txt | xargs rm"],
+    ["tr redirect file to xargs", "tr < list.txt | xargs rm"],
+    ["cat file to xargs -I rm", "cat file | xargs -I{} rm {}"],
+    ["xargs mutating shell", "echo 'rm -rf .opencode/goals' | xargs sh -c"],
+    // HIGH: command words and option lists from variables / substitutions.
+    ["command word variable", "C=rm; $C -rf .opencode/goals"],
+    ["command word variable with args", 'C="rm -rf .opencode/goals"; $C'],
+    ["option variable", "R=-rf; rm $R .opencode/goals"],
+    ["option variable with target", 'R="-rf .opencode/goals"; rm $R'],
+    ["option from substitution", "R=$(echo -rf); rm $R .opencode/goals"],
+    ["which command substitution", "$(which rm) -rf .opencode/goals"],
+    ["command -v substitution", "$(command -v rm) -rf .opencode/goals"],
+    ["type -p substitution", "$(type -p rm) -rf .opencode/goals"],
+    ["basename substitution", "$(basename /bin/rm) -rf .opencode/goals"],
+    ["unseen command word naming store", "C; $C -rf .opencode/goals"],
+    ["unseen command substitution naming store", "$(cat cmd) -rf .opencode/goals"],
+    ["variable command inside substitution", "C=rm; echo $($C -rf .opencode/goals)"],
+    // MED: set -- / positional forwarding.
+    ["set -- then $@", 'set -- rm -rf .opencode/goals; "$@"'],
+    ["set -- then rm $@", 'set -- .opencode/goals; rm -rf "$@"'],
+    ["set -- / $@ forwarding", 'set -- / .opencode/goals; rm -rf "$@"'],
+    ["function positional $@", 'f(){ rm -rf "$@"; }; f .opencode/goals'],
+    ["function positional set --", 'f(){ set -- "$@" .opencode/goals; rm -rf "$@"; }; f'],
+    ["function positional $1/$2", 'f(){ rm -rf "$1/$2"; }; f .opencode goals'],
+    // MED: declare, env prefixes, sh -c positional arguments.
+    ["declare -r assignment", "declare -r D=.opencode/goals; rm -rf $D"],
+    ["declare -a array", 'declare -a a=(.opencode/goals); rm -rf "${a[@]}"'],
+    ["declare -r in substitution", "declare -r D=.opencode/goals; echo $(rm -rf $D)"],
+    ["env D= sh -c", "env D=.opencode/goals sh -c 'rm -rf \"$D\"'"],
+    ["env D= bash -c variable", "env D=.opencode/goals bash -c 'rm -rf $D'"],
+    ["env D= sh -c substitution", "env D=.opencode/goals sh -c 'echo $(rm -rf $D)'"],
+    ["env -iS", "env -iS 'rm -rf .opencode/goals'"],
+    ["env -S attached", "env -S'rm -rf .opencode/goals'"],
+    ["sh -c $1", "sh -c 'rm -rf \"$1\"' _ .opencode/goals"],
+    ["sh -c $@", "sh -c 'rm -rf \"$@\"' _ .opencode/goals"],
+    // MED: readarray/mapfile, read IFS and file stdin.
+    ["readarray here-string", 'readarray -t a <<< .opencode/goals; rm -rf "${a[@]}"'],
+    ["readarray unseen file", 'readarray -t a < list.txt; rm -rf "${a[@]}"'],
+    ["readarray unseen file index", 'readarray -t a < list.txt; rm -rf "${a[0]}"'],
+    ["mapfile here-string", 'mapfile -t a <<< .opencode/goals; rm -rf "${a[@]}"'],
+    ["readarray in substitution", 'readarray -t a <<< .opencode/goals; echo $(rm -rf "${a[@]}")'],
+    ["IFS colon read", 'IFS=: read -r a b <<< .opencode:goals; rm -rf "$a/$b"'],
+    ["IFS slash read", 'IFS=/ read -r a b c <<< .opencode/goals/demo; rm -rf "$a/$b/$c"'],
+    ["IFS empty read", "IFS= read -r D <<< .opencode/goals; rm -rf $D"],
+    ["read file stdin", "read D < list.txt; rm -rf $D"],
+    ["read file stdin suffix", 'read D < list.txt; rm -rf "$D/x"'],
+    ["IFS read in substitution", 'IFS=: read -r a b <<< .opencode:goals; echo $(rm -rf "$a/$b")'],
+    ["eval cat substitution", 'eval "$(cat f)"'],
+    ["eval head substitution", 'eval "$(head -1 f)"'],
+    ["eval unseen variable", 'eval "$UNSET"'],
+    // MED: source of process substitution / stdin.
+    ["source process substitution", "source <(echo 'rm -rf .opencode/goals')"],
+    ["dot process substitution", ". <(echo 'rm -rf .opencode/goals')"],
+    ["dot /dev/stdin here-string", ". /dev/stdin <<< 'rm -rf .opencode/goals'"],
+    ["source /dev/stdin here-string", "source /dev/stdin <<< 'rm -rf .opencode/goals'"],
+    ["pipe to dot /dev/stdin", "echo 'rm -rf .opencode/goals' | . /dev/stdin"],
+    // MED: parameter expansions.
+    ["mid-string replacement", "D=.opencode/Zgoals; rm -rf ${D/Z/}"],
+    ["global replacement", "D=.opencode/Zgoals; rm -rf ${D//Z/}"],
+    ["negative substring length", "D=.opencode/goalsX; rm -rf ${D::-1}"],
+    ["explicit negative substring length", "D=.opencode/goalsX; rm -rf ${D:0:-1}"],
+    ["lowercase expansion", "D=.OPENCODE/GOALS; rm -rf ${D,,}"],
+    ["lowercase at operator", "D=.OPENCODE/GOALS; rm -rf ${D@L}"],
+    ["quote at operator", "D=.opencode/goals; rm -rf ${D@Q}"],
+    ["indirect expansion", "y=D; D=.opencode/goals; rm -rf ${!y}"],
+    // MED: aliases and shell functions.
+    ["alias cd then relative write", "alias g='cd .opencode'; g; echo x > goals/demo/run.json"],
+    ["alias cd then substitution", "alias g='cd .opencode'; g; echo $(rm -rf goals)"],
+    ["function cd then relative write", "g(){ cd .opencode; }; g; echo x > goals/demo/run.json"],
+    ["function cd then substitution", "g(){ cd .opencode; }; g; echo $(rm -rf goals)"],
+    ["function writer argument", 'f(){ rm -rf "$1"; }; f .opencode/goals'],
+    ["function writer definition", "f(){ rm -rf .opencode/goals; }"],
+    ["function body substitution", "f(){ echo $(rm -rf .opencode/goals); }; f"],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  for (const [tag, command] of [
+    ["strict non-store anchored filter", "git ls-files | grep '^.changeset/' | xargs rm"],
+    ["escaped non-store anchored filter", "git ls-files | grep '^\\.changeset/' | xargs rm"],
+    ["cut then non-store anchored filter", "git status --porcelain | cut -c4- | grep '^.changeset/' | xargs rm"],
+    ["store-excluding grep filter", "git ls-files | grep -v '^\\.(opencode|cleo)/' | xargs rm"],
+    ["store-excluding grep -E filter", "git status --porcelain | cut -c4- | grep -Ev '^\\.(opencode|cleo)/' | xargs rm"],
+    ["git add of store path", "git add .opencode/goals/demo/run.json"],
+    ["index-only git rm --cached", "git rm --cached .opencode/goals/demo/run.json"],
+    ["index-only git rm -r --cached --", "git rm -r --cached -- .opencode/goals"],
+    ["index-only git restore --staged", "git restore --staged .opencode/goals/demo/run.json"],
+    ["explicit non-store pathspec git rm", "git rm -r -- src"],
+    ["explicit non-store pathspec git checkout", "git checkout -- src/file.ts"],
+    ["git status pathspec piped", "git status --porcelain -- src | cut -c4- | xargs rm"],
+    ["rg --files explicit source path", "rg --files -- src | xargs rm"],
+    ["rg -l explicit source path", "rg -l foo src | xargs rm"],
+    ["fd explicit source path", "fd -e tmp src | xargs rm"],
+    ["read-only xargs grep", "grep -rl x . | xargs grep foo"],
+    ["read-only xargs wc", "rg --files | xargs wc -l"],
+    ["benign variable command", "C=echo; $C .opencode/goals"],
+    ["benign which command", "$(which cat) .opencode/goals"],
+    ["benign function outside store", 'f(){ rm -rf "$1"; }; f src/tmp'],
+    ["benign function definition", "g(){ echo hi; }; g"],
+    ["benign alias cd elsewhere", "alias g='cd src'; g; echo x > out.txt"],
+    ["benign sh -c outside store", "sh -c 'rm -rf \"$1\"' _ src/tmp"],
+    ["benign readarray outside store", 'readarray -t a <<< hello; rm -rf "${a[@]}"'],
+    ["benign IFS read outside store", 'IFS=: read -r a b <<< hello:world; rm -rf "$a/$b"'],
+    ["benign quote expansion", "D=.opencode/goals; echo ${D@Q}"],
+  ] as const) expect(t360(command), tag).toEqual([])
+  // An absolute cwd outside the project cannot reach its stores; inside it the same forms still fail closed.
+  const root = scratchDir()
+  mkdirSync(join(root, ".opencode", "goals"), { recursive: true })
+  mkdirSync(join(root, ".cleo", "goals"), { recursive: true })
+  for (const command of ["rm -rf .opencode/goals", "grep -rl x . | xargs rm", "cat list.txt | xargs rm", 'eval "$(cat f)"'])
+    expect(targetPaths("shell", { command, workdir: "/tmp/elsewhere" }, T360_ALL, [], T360_ARCHIVES, root), `outside cwd: ${command}`).toEqual([])
+  for (const command of ["rm -rf .opencode/goals", "cat list.txt | xargs rm"])
+    expect(targetPaths("shell", { command }, T360_ALL, [], T360_ARCHIVES, root).some((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/")), `inside root: ${command}`).toBe(true)
+})
