@@ -157,6 +157,29 @@ describe("status carries plan steps and the last progress note (T368)", () => {
     expect(JSON.stringify(withSnapshot)).not.toContain("later unlocked criterion text")
   })
 
+  test("T377: diverged budget limits come from the locked snapshot, never the edited file; without a snapshot budget limits are omitted with a reason", () => {
+    const lockedText = goalText([{ id: "S1", title: "locked step" }])
+    const editedText = lockedText.replace("budget: {turns: 10}", "budget: {turns: 999}")
+    const p = project("diverged-budget", [{ id: "S1", title: "locked step" }], (run) => {
+      run.turn = 3
+    })
+    p.store.writeContractSnapshot(SLUG, p.run.runId, p.run.lock, lockedText)
+    writeFileSync(p.store.contractPath(SLUG), editedText)
+    const fromSnapshot = goalStatus(p.store, 2000)
+    expect(fromSnapshot.budget).toEqual({ ratio: 0.3, parts: [{ name: "turns", used: 3, limit: 10 }] })
+    expect(fromSnapshot.budgetReason).toBeUndefined()
+    expect(JSON.stringify(fromSnapshot)).not.toContain("999")
+
+    const q = project("diverged-budget-none", [{ id: "S1", title: "locked step" }], (run) => {
+      run.turn = 3
+    })
+    writeFileSync(q.store.contractPath(SLUG), editedText)
+    const without = goalStatus(q.store, 2000)
+    expect(without.budget).toBeNull()
+    expect(without.budgetReason).toMatch(/changed since the run's contract was locked/)
+    expect(JSON.stringify(without)).not.toContain("999")
+  })
+
   test("progress without a next action keeps next absent; missing steps and no progress are empty and null", () => {
     const p = project("nonext", [{ id: "S1", title: "only step" }], (run) => {
       run.steps = { S1: "pending" }

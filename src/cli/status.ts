@@ -46,6 +46,8 @@ export type GoalStatusJson = {
   criteria: StatusCriterion[]
   /** T373: why `criteria` carries no text; absent when the locked contract was read. */
   criteriaReason?: string
+  /** T377: why `budget` carries no limits; absent when the locked contract was read. */
+  budgetReason?: string
   proven: number
   total: number
   /** T368: the locked plan's steps (id, title, status) in contract order; [] when none; null when no locked contract
@@ -60,7 +62,7 @@ export type GoalStatusJson = {
   /** Declared workstreams; a run without workstreams omits the field. */
   workstreams?: Array<{ id: string; title: string; task: string; worker: string; done_when: string; status: string; reason?: string; at?: number }>
   workstreamsProven?: { total: number; accepted: number; rejected: number; pending: number; proven: boolean }
-  budget: { ratio: number; parts: Array<{ name: string; used: number; limit: number }> }
+  budget: { ratio: number; parts: Array<{ name: string; used: number; limit: number }> } | null
   verdict: { passed: boolean; lines: string[]; turn: number } | null
   blocker: { key: string; count: number; reason: string } | null
   updatedAt: number
@@ -92,8 +94,8 @@ export function selectRun(store: Store): RunState | undefined {
 }
 
 /** The run and its locked contract, read once per call and shared by the rollup input and the reply. `contract` keeps
- *  the prior status read's fallback for budget; `stepsContract` is strict: the locked contract only, never an unlocked
- *  changed goal.yaml, with `stepsReason` when unavailable (T373 also uses it for criteria text). */
+ *  the prior status read's fallback for workstreams/rollup; `stepsContract` is strict: the locked contract only, never
+ *  an unlocked changed goal.yaml, with `stepsReason` when unavailable (T373 uses it for criteria text, T377 for budget). */
 export type StatusView = { run: RunState; contract: Contract | undefined; stepsContract: Contract | undefined; stepsReason?: string } | undefined
 
 export function statusView(store: Store): StatusView {
@@ -133,7 +135,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     }
   })
   const states = Object.values(run.criteria).filter((c) => c && typeof c === "object")
-  const budget = contract ? budgetUse(run, contract, now) : { ratio: 0, parts: [] }
+  const budget = lockedContract ? budgetUse(run, lockedContract, now) : undefined
   const workstreams = contract ? workstreamRows(contract, run.workstreams) : []
   let bound: BoundRunStatus | undefined
   let recovery: StrandedVerification | undefined
@@ -168,7 +170,8 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     progress: progressOf(run),
     ...(extras.cleo ? { cleo: extras.cleo } : {}),
     ...(workstreams.length ? { workstreams, workstreamsProven: aggregate(Object.values(run.workstreams ?? {})) } : {}),
-    budget: { ratio: budget.ratio, parts: budget.parts.map((p) => ({ name: p.name, used: p.used, limit: p.limit })) },
+    budget: budget ? { ratio: budget.ratio, parts: budget.parts.map((p) => ({ name: p.name, used: p.used, limit: p.limit })) } : null,
+    ...(lockedContract ? {} : { budgetReason: view.stepsReason ?? "the locked contract is unavailable" }),
     verdict: run.verdict ? { passed: run.verdict.passed, lines: run.verdict.lines, turn: run.verdict.turn } : null,
     blocker: run.blocker ? { key: run.blocker.key, count: run.blocker.count, reason: run.blocker.reason } : null,
     updatedAt: run.updatedAt,
@@ -263,14 +266,14 @@ export function activeGoalForSession({ sessionId, root = process.cwd(), now = Da
     }
     // T364 (CLEO #191): a Stop on a budget-limited run returns the tick's hold before any contract read; CLEO must keep that hold.
     if (live.status === "budget_limited") return answer("unknown", `goal ${live.slug} is budget_limited; the tick holds the session until the owner resumes it`, live.runId)
-    let contract: Contract | undefined
-    try {
-      contract = store.readContract(live.slug)?.contract
-    } catch {
-      contract = undefined
+    // T377 AC2: budget comes from the locked contract (matching disk lock or recorded snapshot), never an edited
+    // goal.yaml; without one the tick holds a diverged run, so the probe is unknown.
+    const locked = readLockedContract(store, live)
+    if (!locked.contract) {
+      const diverged = locked.reason?.includes("changed since the run's contract was locked")
+      return answer("unknown", diverged ? `goal ${live.slug} has no readable locked contract (${locked.reason}); the tick holds` : `goal ${live.slug} has no readable contract; the tick holds`, live.runId)
     }
-    if (!contract) return answer("unknown", `goal ${live.slug} has no readable contract; the tick holds`, live.runId)
-    return { state: "active", active: true, runId: live.runId, budgetRatio: budgetUse(live, contract, now).ratio, reason: null }
+    return { state: "active", active: true, runId: live.runId, budgetRatio: budgetUse(live, locked.contract, now).ratio, reason: null }
   } catch (error) {
     return answer("unknown", `the goal store cannot be read (${why(error)})`)
   }
