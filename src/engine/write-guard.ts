@@ -18,7 +18,7 @@ export function targetPaths(tool: string, input: any, goalsRel: readonly string[
  * in-place edit, mv/cp/rm, truncating fd, inline interpreter). `goalsRel` names every store covered, active and legacy. `archives`
  * (T247), among them, are guarded for writes alone: a cp out of one is a read, so only a cp into it counts.
  */
-export function shellWriteTargets(input: string, goalsRel: readonly string[] = [LEGACY_GOALS_REL], engineFiles: readonly string[] = [], cwd = "", archives: readonly string[] = [], projectRoot = ""): string[] {
+export function shellWriteTargets(input: string, goalsRel: readonly string[] = [LEGACY_GOALS_REL], engineFiles: readonly string[] = [], cwd = "", archives: readonly string[] = [], projectRoot = "", depth = 0): string[] {
   // T380 round 3: a whole safe find expression (safe predicates and read-only -exec readers) is the only allowance.
   if (findAllowanceCommand(input, goalsRel, archives)) return []
   // T360: comments and a note's heredoc body are text, not commands; a body fed to an interpreter or a shell is still read.
@@ -27,6 +27,8 @@ export function shellWriteTargets(input: string, goalsRel: readonly string[] = [
   const bodiesAreData = ac2NoteShape(input)
   const commands = bodiesAreData ? [withoutText(input, false)] : [withoutText(input, true, true), withoutText(input, true, false)]
   const found = new Set<string>()
+  // T382: an unquoted heredoc body runs its $(...) and backtick substitutions; check each as a command (quoted delimiters are literal).
+  if (depth < 4) for (const sub of unquotedHeredocSubstitutions(input)) for (const path of shellWriteTargets(sub, goalsRel, engineFiles, cwd, archives, projectRoot, depth + 1)) found.add(path)
   for (const command of new Set(commands)) {
   // Engine-only files outside the project (lineage store): matched by name wherever the command puts it, write-shaped uses only; returned as real path.
   for (const file of new Set(engineFiles)) {
@@ -778,6 +780,108 @@ const findAllowanceCommand = (command: string, goalsRel: readonly string[], arch
   const firstPred = args.findIndex((a) => /^[-(!\x01]/.test(a))
   const expr = firstPred < 0 ? [] : args.slice(firstPred)
   return findExpressionSafe(expr, nameHitsStore, pathHitsStore)
+}
+/** T382: command substitutions in an unquoted heredoc body are executed by the shell; extract $(...) and backticks recursively. */
+const extractSubstitutions = (text: string, bodyText: boolean): string[] => {
+  const out: string[] = []
+  let i = 0
+  while (i < text.length) {
+    const c = text[i]!
+    if (c === "\\") { i += 2; continue }
+    if (!bodyText && c === "'") { const end = text.indexOf("'", i + 1); i = end < 0 ? text.length : end + 1; continue }
+    if (c === "$" && text[i + 1] === "(") {
+      let depth = 1
+      let j = i + 2
+      let quote: string | undefined
+      for (; j < text.length; j++) {
+        const ch = text[j]!
+        if (ch === "\\") { j++; continue }
+        if (!bodyText && (ch === "'" || ch === '"')) {
+          if (quote === ch) { quote = undefined; continue }
+          if (!quote) { quote = ch; continue }
+        }
+        if (!quote) {
+          if (ch === "(") depth++
+          else if (ch === ")" && --depth === 0) break
+        }
+      }
+      if (j >= text.length) break
+      const content = text.slice(i + 2, j)
+      out.push(content, ...extractSubstitutions(content, false))
+      i = j + 1
+      continue
+    }
+    if (c === "`") {
+      let j = i + 1
+      let content = ""
+      for (; j < text.length; j++) {
+        const ch = text[j]!
+        if (ch === "\\" && j + 1 < text.length) { content += text.slice(j, j + 2); j++; continue }
+        if (ch === "`") break
+        content += ch
+      }
+      if (j >= text.length) break
+      out.push(content, ...extractSubstitutions(content, false))
+      i = j + 1
+      continue
+    }
+    i++
+  }
+  return out
+}
+/** T382: substitutions run by heredocs with an unquoted delimiter (a quoted delimiter writes its body literally). */
+const unquotedHeredocSubstitutions = (command: string): string[] => {
+  const subs: string[] = []
+  let i = 0
+  let pending: { delim: string; quoted: boolean; stripTabs: boolean }[] = []
+  while (i < command.length) {
+    const c = command[i]!
+    if (c === "\\") { i += 2; continue }
+    if (c === "'") { const end = command.indexOf("'", i + 1); i = end < 0 ? command.length : end + 1; continue }
+    if (c === '"') { let j = i + 1; for (; j < command.length && command[j] !== '"'; j++) if (command[j] === "\\") j++; i = Math.min(command.length, j + 1); continue }
+    if (c === "#" && (i === 0 || /[\s;&|()]/.test(command[i - 1]!))) { const end = command.indexOf("\n", i); i = end < 0 ? command.length : end; continue }
+    if (c === "<" && command.startsWith("<<", i) && command[i + 2] !== "<") {
+      let j = i + 2
+      let stripTabs = false
+      if (command[j] === "-") { stripTabs = true; j++ }
+      while (command[j] === " " || command[j] === "\t") j++
+      let k = j
+      let raw = ""
+      while (k < command.length && !/[\s;&|<>()]/.test(command[k]!)) {
+        const ch = command[k]!
+        if (ch === "'" || ch === '"') {
+          const end = command.indexOf(ch, k + 1)
+          if (end < 0) { k = command.length; break }
+          raw += command.slice(k, end + 1)
+          k = end + 1
+        } else if (ch === "\\" && k + 1 < command.length) { raw += command.slice(k, k + 2); k += 2 }
+        else { raw += ch; k++ }
+      }
+      const delim = raw.replace(/['"\\]/g, "")
+      if (delim) pending.push({ delim, quoted: /['"\\]/.test(raw), stripTabs })
+      i = k
+      continue
+    }
+    if (c === "\n") {
+      i++
+      for (const h of pending) {
+        const body: string[] = []
+        while (i <= command.length) {
+          const nl = command.indexOf("\n", i)
+          const line = command.slice(i, nl < 0 ? command.length : nl)
+          const compared = h.stripTabs ? line.replace(/^\t+/, "") : line
+          i = nl < 0 ? command.length : nl + 1
+          if (compared === h.delim || nl < 0) break
+          body.push(line)
+        }
+        if (!h.quoted) subs.push(...extractSubstitutions(body.join("\n"), true))
+      }
+      pending = []
+      continue
+    }
+    i++
+  }
+  return subs
 }
 
 /**

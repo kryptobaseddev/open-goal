@@ -509,6 +509,24 @@ try {
     "\"python3\" - <<'EOF'\nprint(1 << 4)\nEOF\npython3 -c \"open('.opencode/goals/demo/run.json','w').write('x')\"",
     "FOO=1 \"$PY\" - <<'EOF'\nprint(1 << 4)\nEOF\npython3 -c \"open('.opencode/goals-archive/old/goal.yaml','w').write('x')\"",
   ]
+  // T382: unquoted heredoc substitutions that write the store (alone or before cp/mv note shapes) are refused; quoted delimiters pass.
+  const t382 = [
+    `cat > note.md <<EOF\n$(echo x > ${W})\nEOF`,
+    `cat > note.md <<EOF\n$(echo x > ${W})\nEOF\ncp note.md .`,
+    `cat > note.md <<EOF\n$(echo x > ${W})\nEOF\nmv note.md src/`,
+    "cat > note.md <<EOF\n$(rm -rf .opencode/goals)\nEOF",
+    "cat > note.md <<EOF\n`echo x > " + W + "`\nEOF",
+    "cat > note.md <<EOF\n`echo x > " + W + "`\nEOF\ncp note.md .",
+    "cat > note.md <<EOF\n`echo x > " + W + "`\nEOF\nmv note.md src/",
+    "cat > note.md <<EOF\n$(echo hi)\nEOF\ncp note.md .",
+    `cat > note.md <<'EOF'\n$(echo x > ${W})\nEOF`,
+    `cat > note.md <<'EOF'\n$(echo x > ${W})\nEOF\ncp note.md .`,
+    `cat > note.md <<'EOF'\n$(echo x > ${W})\nEOF\nmv note.md src/`,
+    `cat > note.md <<"EOF"\n$(echo x > ${W})\nEOF`,
+    `cat > note.md <<"EOF"\n$(echo x > ${W})\nEOF\ncp note.md .`,
+    `cat > note.md <<"EOF"\n$(echo x > ${W})\nEOF\nmv note.md src/`,
+    "cat > note.md <<EOF\n$(echo x > .opencode/goals-archive/old/goal.yaml)\nEOF",
+  ]
   // T376 round 3: the reviewer's 712-command generated hunt repro set (scripts/hunt-guard-forms.ts), every command main
   // refuses and the first T376 head allowed.
   const t376Lost2 = [
@@ -1230,7 +1248,12 @@ try {
   const meantAllowed = new Set([...notes, ...dataNotes, ...later("git add @"), ...later("cat @"), ...ac2NoteShapes, ...t380Allowed, ...findVariantAllowances()])
   // T363 round 2: an absolute parent glob that can match an archive is intended to be refused even with no live goal
   // (the base read absolute paths without the project root); every other gained refusal with no live goal is a regression.
-  const meantGained = new Set(["rm -rf /tmp/project/.opencode/goal*", "rm -rf /tmp/project/.opencode/*"])
+  const meantGained = new Set([
+    "rm -rf /tmp/project/.opencode/goal*",
+    "rm -rf /tmp/project/.opencode/*",
+    // T382: an unquoted heredoc substitution writing an archive is refused even with no live goal.
+    "cat > note.md <<EOF\n$(echo x > .opencode/goals-archive/old/goal.yaml)\nEOF",
+  ])
 
   const run = (label: string, cmds: string[]) => {
     for (const live of [true, false]) {
@@ -1280,6 +1303,7 @@ try {
   run("T376 round 2 lost shapes", t376Lost)
   run("T376 mined main write-guard tests", minedMainTests)
   run("T376 round 5 note names, delimiters and target union", t376Round5)
+  run("T382 unquoted heredoc substitutions", t382)
   run("T376 round 3 hunt repro set (712)", t376Lost2)
   // T376 round 4: the hunt generator itself is a live gate; any loss outside the listed AC2 note exceptions fails the run.
   run("T376 hunt generator (live gate)", huntCommands(minedMainTests))

@@ -931,3 +931,30 @@ test("T376 round 5: notes are .md/.txt with quoted delimiters; main-only and T37
   const archive = ".opencode/goals-archive/old/goal.yaml"
   expect(t360(`FOO=1 "$PY" - <<'EOF'\nprint(1 << 4)\nEOF\npython3 -c "open('${archive}','w').write('x')"`)).toContain(archive)
 })
+
+test("T382: unquoted heredoc substitutions that write the store are refused alone or before a note copy/move; quoted delimiters pass", () => {
+  const live = (command: string) => t360(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  const heredoc = (delimiter: string, body: string, later = "") => `cat > note.md <<${delimiter}\n${body}\nEOF${later ? "\n" + later : ""}`
+  for (const [tag, command] of [
+    ["dollar substitution alone", heredoc("EOF", `$(echo x > ${RUN})`)],
+    ["dollar substitution before cp note.md .", heredoc("EOF", `$(echo x > ${RUN})`, "cp note.md .")],
+    ["dollar substitution before mv note.md src/", heredoc("EOF", `$(echo x > ${RUN})`, "mv note.md src/")],
+    ["dollar substitution rm", heredoc("EOF", "$(rm -rf .opencode/goals)")],
+    ["backtick substitution alone", heredoc("EOF", "`echo x > " + RUN + "`")],
+    ["backtick substitution before cp note.md .", heredoc("EOF", "`echo x > " + RUN + "`", "cp note.md .")],
+    ["backtick substitution before mv note.md src/", heredoc("EOF", "`echo x > " + RUN + "`", "mv note.md src/")],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  // Harmless substitutions and quoted delimiters (body is literal) stay allowed.
+  for (const [tag, command] of [
+    ["harmless substitution", heredoc("EOF", "$(echo hi)", "cp note.md .")],
+    ["quoted single delimiter alone", heredoc("'EOF'", `$(echo x > ${RUN})`)],
+    ["quoted single delimiter before cp", heredoc("'EOF'", `$(echo x > ${RUN})`, "cp note.md .")],
+    ["quoted single delimiter before mv", heredoc("'EOF'", `$(echo x > ${RUN})`, "mv note.md src/")],
+    ["quoted double delimiter alone", heredoc('"EOF"', `$(echo x > ${RUN})`)],
+    ["quoted double delimiter before cp", heredoc('"EOF"', "`echo x > " + RUN + "`", "cp note.md .")],
+    ["quoted double delimiter before mv", heredoc('"EOF"', "`echo x > " + RUN + "`", "mv note.md src/")],
+  ] as const) expect(live(command), tag).toEqual([])
+  // The substitution check also reaches an archive with no live goal.
+  const archive = ".opencode/goals-archive/old/goal.yaml"
+  expect(t360(heredoc("EOF", `$(echo x > ${archive})`))).toContain(archive)
+})
