@@ -3,7 +3,7 @@
 ## Unreleased
 
 ### Fixed
-- **With a diverged goal.yaml, `status --json` budget limits come from the recorded locked snapshot, never the edited file; without a snapshot the limits are omitted with an additive `budgetReason`, the same rule as criteria and steps (T377).**
+- **With a diverged goal.yaml, `status --json` budget comes from the recorded locked snapshot, never the edited file, and is `null` with an additive `budgetReason` without a snapshot; `ocg active` also computes `budgetRatio` from the locked contract (matching lock or snapshot) and answers `unknown` with a reason when none is readable (T377 AC1, AC2).**
 
 ## 0.14.6 — 2026-12-25
 

@@ -259,6 +259,26 @@ describe("every case where the tick holds the session is unknown, never none (T3
     const probe = await agrees(root, "ses_A", "unknown")
     expect(probe).toEqual({ state: "unknown", active: false, runId: "run-g", budgetRatio: null, reason: "goal g has no readable contract; the tick holds" })
   })
+
+  test("T377 AC2: the probe's budget comes from the locked snapshot, never an edited goal.yaml; no locked contract is unknown", async () => {
+    const lockedText = GOAL("b")
+    const editedText = lockedText.replace("budget: {turns: 10}", "budget: {turns: 999}")
+    const root = project([{ slug: "b", over: BOUND("ses_A") }])
+    const store = new Store(root)
+    store.writeContractSnapshot("b", "run-b", parseContract(lockedText, { slug: "b" }).lock, lockedText)
+    writeFileSync(store.contractPath("b"), editedText)
+    const withSnapshot = await agrees(root, "ses_A", "active", "b")
+    expect(withSnapshot.budgetRatio).toBe(0.3)
+
+    const bare = project([{ slug: "nb", over: BOUND("ses_A") }])
+    const store2 = new Store(bare)
+    writeFileSync(store2.contractPath("nb"), GOAL("nb").replace("budget: {turns: 10}", "budget: {turns: 999}"))
+    const without = await agrees(bare, "ses_A", "unknown")
+    expect(without.runId).toBe("run-nb")
+    expect(without.budgetRatio).toBeNull()
+    expect(without.reason).toMatch(/no readable locked contract/)
+    expect(without.reason).toMatch(/changed since the run's contract was locked/)
+  })
 })
 
 describe("the bin and the bundle (T355 AC1)", () => {

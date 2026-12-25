@@ -175,7 +175,7 @@ describe("status carries plan steps and the last progress note (T368)", () => {
     })
     writeFileSync(q.store.contractPath(SLUG), editedText)
     const without = goalStatus(q.store, 2000)
-    expect(without.budget).toEqual({ ratio: 0, parts: [] })
+    expect(without.budget).toBeNull()
     expect(without.budgetReason).toMatch(/changed since the run's contract was locked/)
     expect(JSON.stringify(without)).not.toContain("999")
   })

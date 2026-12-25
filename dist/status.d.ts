@@ -138,7 +138,7 @@ export type GoalStatusJson = {
   cleo?: CleoRollup
   workstreams?: Array<{ id: string; title: string; task: string; worker: string; done_when: string; status: string; reason?: string; at?: number }>
   workstreamsProven?: { total: number; accepted: number; rejected: number; pending: number; proven: boolean }
-  budget: { ratio: number; parts: Array<{ name: string; used: number; limit: number }> }
+  budget: { ratio: number; parts: Array<{ name: string; used: number; limit: number }> } | null
   verdict: { passed: boolean; lines: string[]; turn: number } | null
   blocker: { key: string; count: number; reason: string } | null
   updatedAt: number
