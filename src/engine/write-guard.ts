@@ -1529,15 +1529,19 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
         if (inAt >= 0) values = t.slice(inAt + 1).filter((v) => !OPERATORS.has(v))
         else values = Array.from({ length: 9 }, (_, k) => vars.get(String(k + 1))?.value).filter((v): v is string => v !== undefined)
         let chosen: string | undefined
-        let dangerous = false
+        let chosenValue: string | undefined
+        let chosenStore = false
+        let unseen = false
         for (const v of values) {
           const ex = expandSimple(v)
           const raw = ex ?? v
-          const bad = stores.some((d) => raw.includes(d)) || /(?:^|[^\w.-])(?:\.opencode|\.cleo)(?:\/|$)/.test(raw) || /[*?[`]|\$\(/.test(raw)
-          if (chosen === undefined || bad) { chosen = raw; dangerous = bad }
+          const storeText = stores.some((d) => raw.includes(d)) || /(?:^|[^\w.-])(?:\.opencode|\.cleo)(?:\/|$)/.test(raw)
+          if (ex === undefined) unseen = true
+          if (chosen === undefined || storeText) { chosen = raw; chosenValue = ex; chosenStore = storeText }
         }
         if (chosen !== undefined) {
-          if (dangerous) { const value = expandSimple(chosen); vars = vars.set(name, value === undefined ? { value: undefined, raw: chosen, unknown: true } : { value, raw: chosen }) }
+          if (unseen) vars = vars.set(name, { value: undefined, raw: chosen, unknown: true })
+          else if (chosenStore) vars = vars.set(name, { value: chosenValue, raw: chosen })
           else vars = vars.set(name, { value: undefined, raw: chosen })
         }
       }
@@ -2116,6 +2120,11 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     const { value, raw } = expand(word)
     if (value === undefined || (baseDir.base === undefined && !value.startsWith("/"))) {
+      const unknownVar = [...word.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*|[0-9]+)\}?/g)].some((m) => vars.get(m[1]!)?.unknown)
+      if (value === undefined && unknownVar && /(?:^|[^\w.-])(?:\.opencode|\.cleo)(?:\/|$)/.test(raw)) {
+        for (const dir of existingLiveStores()) found.add(dir)
+        return
+      }
       const spelling = value ?? raw
       const led = /^[$`/~]/.test(spelling)
       if (!led && baseDir.base === undefined && baseDir.outside) return
@@ -2180,6 +2189,57 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   let piped: string[] = []
   let pipedNarrowed = false
   const findStarts = (args: string[]) => { const starts: string[] = []; for (const a of args) { if (/^[-(!\x01]/.test(a)) break; starts.push(a) } return starts.length ? starts : ["."] }
+  // T388 lead ruling: an xargs stdin source counts only when its text says the store, or it is find/ls over . or a store parent,
+  // or git ls-files without a pathspec outside the store, or an unseen direct stdin file. A pipeline of plain text filters does not.
+  const pathCanNameStore = (raw: string): boolean => {
+    const v = (expand(raw).value ?? raw).replace(/^\.\//, "")
+    if (!v || v === "." || v === ".." || v.startsWith("../") || v === "/") return true
+    if (v === ".opencode" || v === ".cleo" || v.startsWith(".opencode/") || v.startsWith(".cleo/")) return true
+    if (rootAbs && (v === rootAbs || v.startsWith(`${rootAbs}/`))) {
+      const rel = v === rootAbs ? "." : v.slice(rootAbs.length + 1)
+      return rel === "." || rel === ".opencode" || rel === ".cleo" || rel.startsWith(".opencode/") || rel.startsWith(".cleo/")
+    }
+    return false
+  }
+  const gitLsFilesCouldNameStore = (args: string[]): boolean => {
+    const at = args.indexOf("ls-files")
+    if (at < 0) return false
+    const rest = args.slice(at + 1)
+    const pathspecs: string[] = []
+    let afterDash = false
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i]!
+      if (!afterDash && a === "--") { afterDash = true; continue }
+      if (!afterDash && a.startsWith("-")) {
+        if (["-x", "-X", "--exclude", "--exclude-from", "--format", "--abbrev"].includes(a)) i++
+        continue
+      }
+      pathspecs.push(a)
+    }
+    if (!pathspecs.length) return true
+    const outsideStore = (ps: string): boolean => {
+      const p = ps.replace(/^\.\//, "")
+      if (!p || p === "." || p === ".." || p.startsWith("../") || p.startsWith("/") || p.startsWith("~") || p.startsWith(":")) return false
+      const first = p.split("/")[0]!
+      if (first === ".opencode" || first === ".cleo" || /[*?\[]/.test(first)) return false
+      return true
+    }
+    return !pathspecs.every(outsideStore)
+  }
+  const stageCouldNameStore = (stages: readonly PipeStage[], directStdin?: string): boolean => {
+    if (directStdin !== undefined) return directStdin !== "/dev/null"
+    if (!stages.length) return true
+    for (const s of stages) {
+      if (s.text.includes(".opencode") || s.text.includes(".cleo")) return true
+      if (s.name === "find" && findStarts(s.args).some(pathCanNameStore)) return true
+      if (s.name === "ls") {
+        const operands = s.args.filter((a) => !a.startsWith("-"))
+        if ((operands.length ? operands : ["."]).some(pathCanNameStore)) return true
+      }
+      if (s.name === "git" && gitLsFilesCouldNameStore(s.args)) return true
+    }
+    return false
+  }
   let findMatchers: ReturnType<typeof findStoreMatchers> | undefined
   const findMatchersFor = () => (findMatchers ??= findStoreMatchers(goalsRel, archives))
   const liveStores = () => goalsRel.filter((dir) => !archives.includes(dir)).map((dir) => tidy(dir))
@@ -2402,7 +2462,18 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   let cmd: string[] = []
   let hereStrings: string[] = []
   let stdinFile: string | undefined
-  let pipedKnown = false
+  type PipeStage = { name: string; args: string[]; text: string }
+  let pipeStages: PipeStage[] = []
+  let prevOp = ""
+  let cmdOutputs: string[] = []
+  const safeProducedFiles = new Set<string>()
+  const feedCouldNameStore = (stages: readonly PipeStage[], directStdin?: string): boolean => {
+    if (directStdin !== undefined) {
+      if (directStdin === "/dev/null") return false
+      return !safeProducedFiles.has(directStdin)
+    }
+    return stageCouldNameStore(stages)
+  }
   const aliases = new Map<string, string>()
   const liveGoalDirs = () => goalsRel.filter((dir) => !archives.includes(dir))
   const addLiveFailClosed = () => { for (const dir of liveGoalDirs()) found.add(dir) }
@@ -2430,23 +2501,23 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     const p = assignmentParts(token)
     if (!p) return
-    const valueOf = (raw: string) => expand(raw).value
+    const valueFrom = (raw: string) => expand(raw).value
     if (p.index === undefined && !p.append) {
-      target.set(p.name, { value: valueOf(p.rawValue), raw: p.rawValue })
+      target.set(p.name, { value: valueFrom(p.rawValue), raw: p.rawValue })
       return
     }
     const prev = lookup.get(p.name)
     if (p.index !== undefined) {
       const arr = prev?.array ? [...prev.array] : []
-      const idxRaw = valueOf(p.index) ?? p.index
+      const idxRaw = valueFrom(p.index) ?? p.index
       const idx = Number(idxRaw)
       if (Number.isInteger(idx) && idx >= 0) {
-        arr[idx] = valueOf(p.rawValue) ?? p.rawValue
+        arr[idx] = valueFrom(p.rawValue) ?? p.rawValue
         target.set(p.name, { value: arr.find((x) => x !== undefined) ?? arr[idx], raw: p.rawValue, array: arr })
       }
       return
     }
-    const val = valueOf(p.rawValue)
+    const val = valueFrom(p.rawValue)
     target.set(p.name, { value: prev?.value !== undefined && val !== undefined ? prev.value + val : undefined, raw: (prev?.raw ?? "") + p.rawValue, ...(prev?.array ? { array: prev.array } : {}) })
   }
   const envWithPrefixes = (assignments: string[]): VarOverlay => {
@@ -2460,7 +2531,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     const value = ex.value ?? rawPath
     const plain = /^(?:\.\/)?[^/\\]+$/.test(rawPath.trim())
     if (!value || value.startsWith("~") || /[*?[\]{}]/.test(value) || value.startsWith("$")) return { unseen: true, failClosed: rootAbs === undefined ? plain : false }
-    const baseAbs = here.base !== undefined ? (here.base.startsWith("/") ? here.base : rootAbs ? tidy(join(rootAbs, here.base === "" ? "." : here.base)) : undefined) : rootAbs
+    // A relative script under an unknown cwd cannot be resolved; do not assume the project root.
+    const baseAbs = here.base !== undefined ? (here.base.startsWith("/") ? here.base : rootAbs ? tidy(join(rootAbs, here.base === "" ? "." : here.base)) : undefined) : undefined
     const absolute = value.startsWith("/") ? canonicalAbs(value) : baseAbs ? tidy(join(baseAbs, value)) : undefined
     if (absolute) {
       try {
@@ -2472,6 +2544,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       const insideRoot = rootExists && rootAbs !== undefined && (absolute === rootAbs || absolute.startsWith(`${rootAbs}/`))
       return { unseen: true, failClosed: rootAbs === undefined ? plain : insideRoot }
     }
+    // Unknown cwd: fail closed only when the script body itself is seen and reaches the store (handled by recursion).
+    if (here.base === undefined && rootAbs !== undefined) return { unseen: true, failClosed: false }
     // No project root/model: a bare script name in the cwd is treated as able to reach a live store.
     return { unseen: true, failClosed: rootAbs === undefined ? plain : false }
   }
@@ -2482,6 +2556,10 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     hereStrings = []
     const cmdStdin = stdinFile
     stdinFile = undefined
+    const outputs = cmdOutputs
+    cmdOutputs = []
+    const flushText = [...w, ...(cmdStdin !== undefined ? ["<", cmdStdin] : []), ...cmdHereStrings, ...outputs.flatMap((o) => [">", o])].join(" ")
+    const incomingFeed = prevOp === "|" ? pipeStages : []
     while (w.length && NAME_KEYWORDS.test(w[0]!)) w = w.slice(1)
     // Expand array expansions standing as whole words (including command position).
     w = w.flatMap((tok) => {
@@ -2499,7 +2577,11 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     takeAssignments()
     if (/^(?:export|local|readonly|declare|typeset)$/.test(w[0] ?? "")) { w.shift(); takeAssignments() }
     // Only an assignment standing alone sets a shell variable; one before a command is that command's environment.
-    if (!w.length) { for (const a of assignments) applyAssignmentToken(a); return }
+    if (!w.length) {
+      for (const a of assignments) applyAssignmentToken(a)
+      pipeStages = [...incomingFeed, { name: "", args: [], text: flushText }]
+      return
+    }
     // Prefixes and keywords in any order (time { …; }, sudo if …); T363 skips sudo's options and their arguments.
     for (let again = true; again; ) {
       again = false
@@ -2566,6 +2648,14 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     const name = (w[0] ?? "").split("/").pop() ?? ""
     const args = w.slice(1)
+    pipeStages = [...incomingFeed, { name, args, text: flushText }]
+    if (outputs.length) {
+      const safe = !stageCouldNameStore(pipeStages)
+      for (const o of outputs) {
+        if (safe) safeProducedFiles.add(o)
+        else safeProducedFiles.delete(o)
+      }
+    }
     const env = assignments.length ? envWithPrefixes(assignments) : vars
     if (name === "for") {
       const varName = args[0]
@@ -2573,15 +2663,19 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       const values = inAt >= 0 ? args.slice(inAt + 1).filter((v) => !OPERATORS.has(v)) : Array.from({ length: 9 }, (_, k) => vars.get(String(k + 1))?.value).filter((v): v is string => v !== undefined)
       if (varName && /^[A-Za-z_][A-Za-z0-9_]*$/.test(varName)) {
         let chosen: string | undefined
-        let dangerous = false
+        let chosenValue: string | undefined
+        let chosenStore = false
+        let unseen = false
         for (const v of values) {
           const ex = expand(v)
           const raw = ex.value ?? v
-          const bad = goalsRel.some((d) => raw.includes(d)) || /(?:^|[^\w.-])(?:\.opencode|\.cleo)(?:\/|$)/.test(raw) || /[*?[`]|\$\(/.test(raw)
-          if (chosen === undefined || bad) { chosen = raw; dangerous = bad }
+          const storeText = goalsRel.some((d) => raw.includes(d)) || /(?:^|[^\w.-])(?:\.opencode|\.cleo)(?:\/|$)/.test(raw)
+          if (ex.value === undefined) unseen = true
+          if (chosen === undefined || storeText) { chosen = raw; chosenValue = ex.value; chosenStore = storeText }
         }
         if (chosen !== undefined) {
-          if (dangerous) { const value = expandStaticShellText(chosen, vars, 0); vars.set(varName, value === undefined ? { value: undefined, raw: chosen, unknown: true } : { value, raw: chosen }) }
+          if (unseen) vars.set(varName, { value: undefined, raw: chosen, unknown: true })
+          else if (chosenStore) vars.set(varName, { value: chosenValue, raw: chosen })
           else vars.set(varName, { value: undefined, raw: chosen })
         }
       }
@@ -2646,12 +2740,10 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     const fed = piped
     const fedNarrowed = pipedNarrowed
-    const fedKnown = pipedKnown
     // Path producers for xargs: find, ls, and echo/printf's static arguments (printf -v writes a variable, not stdout).
     piped = name === "find" ? findStarts(args) : name === "ls" ? (args.filter((a) => !a.startsWith("-")).length ? args.filter((a) => !a.startsWith("-")) : ["."]) : name === "echo" ? args.filter((a) => !a.startsWith("-")) : name === "printf" ? args.filter((a) => !a.startsWith("-")) : []
     piped = piped.map((p) => { const ex = expand(p); return ex.value ?? p })
     pipedNarrowed = false
-    pipedKnown = ["find", "ls", "echo", "printf"].includes(name) && !piped.some((p, i) => p === args[i] && /\$|`/.test(p))
     if (name === "cd" || name === "pushd") {
       const dir = args.find((a) => a === "-" || !a.startsWith("-"))
       let next: Dir
@@ -2727,11 +2819,21 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       const rest = args.slice(k + 1)
       const haveInput = fed.length > 0 || cmdHereStrings.length > 0
       const feed = fed.length ? fed : cmdHereStrings.map((h) => expand(h).value ?? h)
-      const stdinUnseen = cmdStdin !== undefined && cmdStdin !== "/dev/null"
+      const xargsMutates = Boolean(inner) && (WRITERS.test(inner) || ((inner === "sed" || inner === "gsed" || inner === "perl") && rest.some((a) => /^-[A-Za-z]*i/.test(a) || a.startsWith("--in-place"))))
       if (inner && !READERS.test(inner)) {
-        if (!haveInput && REMOVERS.test(inner) && (stdinUnseen || (cmdStdin === undefined && !fedKnown))) {
-          addLiveFailClosed()
-          return
+        if (!haveInput && xargsMutates && feedCouldNameStore(incomingFeed, cmdStdin)) {
+          // With -I, substitute a store path for the placeholder: allow when it only feeds reads or a destination outside the root.
+          let safeDestination = false
+          if (replace && rest.some((a) => a.includes(replace))) {
+            const sentinel = liveGoalDirs()[0] ?? ".opencode/goals"
+            const trialCommand = [innerRaw, ...rest.map((a) => a.split(replace).join(sentinel))].map(shellQuoteWord).join(" ")
+            const trial = resolvedWriteTargets(trialCommand, goalsRel, currentCwdText(), archives, depth + 1, rootAbs ?? projectRoot, env, t380Mode)
+            if (!trial.length) safeDestination = true
+          }
+          if (!safeDestination) {
+            addLiveFailClosed()
+            return
+          }
         }
         if (haveInput) {
           for (const p of feed) {
@@ -3015,6 +3117,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       // T371: keep the producer's paths across a following xargs even when the separator touches the previous word
       // (`find ... \)|xargs rm`, `\);&xargs rm`); another command's flush clears them when it is not find or ls.
       flush()
+      prevOp = w
       if (w === "(") saved.push([here, previous, ...stack])
       else if (w === ")" && saved.length) { const [h, p, ...s] = saved.pop()!; here = h!; previous = p!; stack.splice(0, stack.length, ...s) }
       continue
@@ -3029,7 +3132,15 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       i = j
       continue
     }
-    if (REDIRECTS.test(w)) { const t = words[i + 1]; if (t !== undefined && !OPERATORS.has(t)) { write(t); i++ }; continue }
+    if (REDIRECTS.test(w)) {
+      const t = words[i + 1]
+      if (t !== undefined && !OPERATORS.has(t)) {
+        write(t)
+        if (w === ">" || w === ">>" || w === ">|" || w === "&>" || w === "&>>") cmdOutputs.push(t)
+        i++
+      }
+      continue
+    }
     if (w === "<<<") { const t = words[i + 1]; if (t !== undefined) { hereStrings.push(t); i++ }; continue }
     if (w === "<") { const t = words[i + 1]; if (t !== undefined) { stdinFile = t; i++ }; continue }
     if (w === "<<" || w === "<&") { i++; continue }
