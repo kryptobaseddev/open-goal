@@ -1,5 +1,5 @@
 // The run-state write guard's pure path readers: which goal-folder paths a tool call writes.
-import { existsSync, realpathSync } from "node:fs"
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, normalize, relative } from "node:path"
 import { NAME_KEYWORDS, shellWords } from "../server/host-guard"
@@ -718,7 +718,7 @@ function withoutText(command: string, keepRun = false, mainOnly = false): string
       continue
     }
     if (c === "#" && (i === 0 || /[\s;&|()]/.test(command[i - 1]!))) { const end = command.indexOf("\n", i); i = (end < 0 ? command.length : end) - 1; continue }
-    if (c === "<" && command.startsWith("<<", i) && command[i + 2] !== "<") {
+    if (c === "<" && command.startsWith("<<", i) && command[i + 2] !== "<" && command[i - 1] !== "<") {
       let j = i + 2
       if (command[j] === "-") j++
       while (command[j] === " " || command[j] === "\t") j++
@@ -1021,7 +1021,7 @@ const extractSubstitutions = (text: string, bodyText: boolean): string[] => {
   }
   return out
 }
-type ShellVar = { value?: string; raw: string }
+type ShellVar = { value?: string; raw: string; array?: string[]; unknown?: boolean }
 type SubEvent = { content: string; cwd: string; vars: ReadonlyMap<string, ShellVar> }
 /** T382 round 7: persistent shell-variable snapshot (one binding node per assignment). Copying a Map per substitution
  *  made N assignments and N substitutions quadratic; a persisted node gives O(1) assignment and O(1) snapshot, and a
@@ -1083,17 +1083,285 @@ class VarOverlay implements ReadonlyMap<string, ShellVar> {
   forEach(callbackfn: (value: ShellVar, key: string, map: ReadonlyMap<string, ShellVar>) => void, thisArg?: unknown): void { this.materialize().forEach((v, k) => callbackfn.call(thisArg, v, k, this)) }
   [Symbol.iterator](): MapIterator<[string, ShellVar]> { return this.entries() }
 }
+/** T388: static shell expansion for the guard: $V, ${V}, ${V:-default}, ${V#pat}, ${V%pat}, ${V/a/b}, ${V:i:n},
+ *  $((...))-free arithmetic, array indexes ${a[i]} and simple $(echo ...) / $(printf ...) command substitutions. Returns
+ *  undefined when the value is dynamic or unsupported; callers fall back to their spelling/fail-closed checks. */
+const globParamRegex = (pat: string): RegExp | undefined => {
+  let re = ""
+  for (const ch of pat) {
+    if (ch === "*") re += ".*"
+    else if (ch === "?") re += "."
+    else re += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  }
+  try { return new RegExp(`^${re}$`) } catch { return undefined }
+}
+const staticCommandSubValue = (content: string, lookup: ReadonlyMap<string, ShellVar>, depth: number): string | undefined => {
+  if (depth > 6) return undefined
+  const words = shellWords(content)
+  if (!words || !words.length) return undefined
+  let w = words
+  while (w.length && NAME_KEYWORDS.test(w[0]!)) w = w.slice(1)
+  const name = (w[0] ?? "").split("/").pop()
+  if (name === "echo") {
+    let args = w.slice(1)
+    if (args[0] === "-n") args = args.slice(1)
+    const vals = args.map((a) => expandStaticShellText(a, lookup, depth + 1))
+    if (vals.some((v) => v === undefined)) return undefined
+    return vals.join(" ")
+  }
+  if (name === "printf") {
+    let args = w.slice(1)
+    while (args.length && args[0]!.startsWith("-")) {
+      if (args[0] === "-v") return undefined
+      args = args.slice(1)
+    }
+    const fmtRaw = args.shift()
+    if (fmtRaw === undefined) return undefined
+    const fmt = expandStaticShellText(fmtRaw, lookup, depth + 1)
+    const vals = args.map((a) => expandStaticShellText(a, lookup, depth + 1))
+    if (fmt === undefined || vals.some((v) => v === undefined)) return undefined
+    let out = ""
+    let at = 0
+    for (let i = 0; i < fmt.length; i++) {
+      const c = fmt[i]!
+      if (c === "%" && fmt[i + 1] === "%") { out += "%"; i++; continue }
+      if (c === "%") {
+        const m = /^%[-+0 #]*\d*(?:\.\d+)?([sdib])/.exec(fmt.slice(i))
+        if (!m) return undefined
+        let v = vals[at++] ?? ""
+        if (m[1] === "i" || m[1] === "d") {
+          const n = Number(v)
+          if (!Number.isFinite(n)) return undefined
+          v = String(Math.trunc(n))
+        }
+        out += v
+        i += m[0].length - 1
+        continue
+      }
+      if (c === "\\" && fmt[i + 1] === "n") { out += "\n"; i++; continue }
+      out += c
+    }
+    return out
+  }
+  return undefined
+}
+const expandBraceParam = (inner: string, lookup: ReadonlyMap<string, ShellVar>, depth: number, setter?: (name: string, value: ShellVar) => void): string | undefined => {
+  if (depth > 8) return undefined
+  if (inner.startsWith("#") && inner.length > 1) {
+    const rest = inner.slice(1)
+    const arrLen = /^([A-Za-z_][A-Za-z0-9_]*)\[(?:@|\*)\]$/.exec(rest)
+    if (arrLen) return String(lookup.get(arrLen[1]!)?.array?.length ?? 0)
+    if (/^(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+)$/.test(rest)) {
+      const v = lookup.get(rest)
+      return String(v?.value?.length ?? 0)
+    }
+    return undefined
+  }
+  const parsed = /^([A-Za-z_][A-Za-z0-9_]*|[0-9]+)(?:\[([^\]]*)\])?/.exec(inner)
+  if (!parsed) return undefined
+  const name = parsed[1]!
+  const idxRaw = parsed[2]
+  let rest = inner.slice(parsed[0].length)
+  const entry = lookup.get(name)
+  let value = entry?.value
+  if (idxRaw !== undefined) {
+    if (idxRaw === "@" || idxRaw === "*") return entry?.array?.join(" ")
+    const idxText = expandStaticShellText(idxRaw, lookup, depth + 1)
+    if (idxText === undefined || !/^-?\d+$/.test(idxText.trim())) return undefined
+    const idx = Number(idxText.trim())
+    if (entry?.array) value = idx >= 0 ? entry.array[idx] : entry.array[entry.array.length + idx]
+    else value = idx === 0 ? entry?.value : undefined
+  } else if (entry?.array && value === undefined) value = entry.array[0]
+  if (!rest) return value
+  // Operators, longest first: :- := :+ :? and plain - = + ?, ## #, %% %, // /, :offset.
+  const m = /^(:-|:=|:\+|:\?|-|=|\+|##|#|%%|%|\/\/|\/|:)/.exec(rest)
+  if (!m) return undefined
+  const op = m[1]!
+  rest = rest.slice(op.length)
+  if (op === ":-" || op === "-" || op === ":=" || op === "=") {
+    const use = value !== undefined && (op.startsWith(":") ? value !== "" : true)
+    if (use) return value
+    const fallback = expandStaticShellText(rest, lookup, depth + 1)
+    if (fallback !== undefined && (op === ":=" || op === "=")) setter?.(name, { value: fallback, raw: fallback })
+    return fallback
+  }
+  if (op === ":+" || op === "+") {
+    const use = value !== undefined && (op === ":+" ? value !== "" : true)
+    return use ? expandStaticShellText(rest, lookup, depth + 1) : ""
+  }
+  if (op === ":?" || op === "?") {
+    const use = value !== undefined && (op === ":?" ? value !== "" : true)
+    return use ? value : ""
+  }
+  if (value === undefined) return undefined
+  if (op === "#" || op === "##" || op === "%" || op === "%%") {
+    const pat = expandStaticShellText(rest, lookup, depth + 1)
+    if (pat === undefined) return undefined
+    const re = globParamRegex(pat)
+    if (!re) return undefined
+    const pref = op === "#" || op === "##"
+    const longest = op === "##" || op === "%%"
+    let best = -1
+    for (let n = 0; n <= value.length; n++) {
+      const seg = pref ? value.slice(0, n) : value.slice(value.length - n)
+      if (re.test(seg)) { if (longest ? n > best : best < 0 || n < best) best = n }
+    }
+    if (best < 0) return value
+    return pref ? value.slice(best) : value.slice(0, value.length - best)
+  }
+  if (op === "/" || op === "//") {
+    let split = -1
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === "\\") { i++; continue }
+      if (rest[i] === "/") { split = i; break }
+    }
+    const patRaw = split < 0 ? rest : rest.slice(0, split)
+    const replRaw = split < 0 ? "" : rest.slice(split + 1)
+    const pat = expandStaticShellText(patRaw, lookup, depth + 1)
+    const repl = expandStaticShellText(replRaw, lookup, depth + 1)
+    if (pat === undefined || repl === undefined) return undefined
+    if (!pat) return value
+    const re = globParamRegex(pat)
+    if (!re) return undefined
+    if (op === "//") return value.replace(new RegExp(re.source, "g"), repl)
+    for (let n = 0; n <= value.length; n++) {
+      const seg = value.slice(0, n)
+      if (re.test(seg)) return repl + value.slice(n)
+    }
+    return value
+  }
+  if (op === ":") {
+    const parts = rest.split(":")
+    const offText = expandStaticShellText(parts[0]!, lookup, depth + 1)
+    if (offText === undefined || !/^-?\d+$/.test(offText.trim())) return undefined
+    let start = Number(offText.trim())
+    if (start < 0) start = Math.max(0, value.length + start)
+    if (parts.length === 1) return value.slice(start)
+    const lenText = expandStaticShellText(parts.slice(1).join(":"), lookup, depth + 1)
+    if (lenText === undefined || !/^-?\d+$/.test(lenText.trim())) return undefined
+    let len = Number(lenText.trim())
+    if (len < 0) len = Math.max(0, value.length - start + len)
+    return value.slice(start, start + len)
+  }
+  return undefined
+}
+const expandStaticShellText = (text: string, lookup: ReadonlyMap<string, ShellVar>, depth = 0, setter?: (name: string, value: ShellVar) => void): string | undefined => {
+  if (depth > 12) return undefined
+  let out = ""
+  let i = 0
+  while (i < text.length) {
+    const ch = text[i]!
+    if (ch === "\\") {
+      if (i + 1 < text.length) { out += text[i + 1]; i += 2 } else { out += "\\"; i++ }
+      continue
+    }
+    if (ch === "'") {
+      const end = text.indexOf("'", i + 1)
+      if (end < 0) return undefined
+      out += text.slice(i + 1, end)
+      i = end + 1
+      continue
+    }
+    if (ch === '"') {
+      let j = i + 1
+      let seg = ""
+      for (; j < text.length; j++) {
+        if (text[j] === "\\" && j + 1 < text.length) { seg += text.slice(j, j + 2); j++; continue }
+        if (text[j] === '"') break
+        seg += text[j]
+      }
+      if (j >= text.length) return undefined
+      const inner = expandStaticShellText(seg, lookup, depth + 1, setter)
+      if (inner === undefined) return undefined
+      out += inner
+      i = j + 1
+      continue
+    }
+    if (ch === "`") {
+      const r = readBacktick(text, i)
+      if (text[r.end] !== "`") return undefined
+      const val = staticCommandSubValue(r.content, lookup, depth + 1)
+      if (val === undefined) return undefined
+      out += val
+      i = r.end + 1
+      continue
+    }
+    if (ch === "$") {
+      if (text[i + 1] === "(") {
+        if (text[i + 2] === "(") return undefined
+        const r = readCommandSub(text, i + 1)
+        if (text[r.end] !== ")") return undefined
+        const val = staticCommandSubValue(r.content, lookup, depth + 1)
+        if (val === undefined) return undefined
+        out += val
+        i = r.end + 1
+        continue
+      }
+      if (text[i + 1] === "{") {
+        const end = skipBrace(text, i + 1)
+        if (end > text.length || text[end - 1] !== "}") return undefined
+        const val = expandBraceParam(text.slice(i + 2, end - 1), lookup, depth + 1, setter)
+        if (val === undefined) return undefined
+        out += val
+        i = end
+        continue
+      }
+      if (text[i + 1] === "[") return undefined
+      if (text[i + 1] === "'") {
+        // ANSI-C simple escapes (no nested expansion).
+        let j = i + 2
+        let val = ""
+        for (; j < text.length; j++) {
+          if (text[j] === "\\" && j + 1 < text.length) {
+            const e = text[j + 1]!
+            val += e === "n" ? "\n" : e === "t" ? "\t" : e === "r" ? "\r" : e
+            j++
+            continue
+          }
+          if (text[j] === "'") break
+          val += text[j]
+        }
+        if (j >= text.length) return undefined
+        out += val
+        i = j + 1
+        continue
+      }
+      const m = /^(?:([A-Za-z_][A-Za-z0-9_]*)|([0-9]+))/.exec(text.slice(i + 1))
+      if (!m) return undefined
+      const v = lookup.get(m[1] ?? m[2]!)
+      if (!v || v.value === undefined) return undefined
+      out += v.value
+      i += 1 + m[0].length
+      continue
+    }
+    out += ch
+    i++
+  }
+  return out
+}
+/** T388: a variable assignment value (VAR=word or VAR+=word), accepting defaults, arrays and simple command substitutions. */
+const expandAssignmentValue = (name: string, rawValue: string, append: boolean, vars: ReadonlyMap<string, ShellVar>, setter: (name: string, value: ShellVar) => void): ShellVar => {
+  const prev = vars.get(name)
+  const expanded = expandStaticShellText(rawValue, vars, 0, setter)
+  if (expanded === undefined) {
+    const raw = append ? `${prev?.raw ?? ""}${rawValue}` : rawValue
+    return { value: undefined, raw, ...(prev?.array ? { array: prev.array } : {}) }
+  }
+  return { value: append ? `${prev?.value ?? ""}${expanded}` : expanded, raw: rawValue }
+}
+
 /** T382/T384: command substitutions in shell code and in unquoted heredoc bodies, with the shell variables and cwd at
  *  that point (a static assignment before it, or a cd before it, carries into the substitution). */
 const commandSubstitutionEvents = (command: string, goalsRel: readonly string[], archives: readonly string[], initialCwd: string, inherited?: ReadonlyMap<string, ShellVar>): SubEvent[] => {
   const stores = [...new Set([...goalsRel, ...archives])]
-  const mayRun = command.includes("$(") || command.includes("`") || command.includes("<<") || (command.includes("$") && /\\\r?\n/.test(command))
+  const mayRun = command.includes("$(") || command.includes("`") || command.includes("<<") || command.includes("<(") || command.includes(">(") || (command.includes("$") && /\\\r?\n/.test(command))
   if (!mayRun && !stores.some((dir) => command.includes(dir))) return []
   const events: SubEvent[] = []
   let vars = VarEnv.from(inherited)
   let cwd = initialCwd
   let i = 0
   let pending: { delim: string; quoted: boolean; stripTabs: boolean; cwd: string; vars: ReadonlyMap<string, ShellVar> }[] = []
+  let hereStrings: string[] = []
   let tokens: string[] = []
   let token = ""
   let tokenStarted = false
@@ -1188,16 +1456,61 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
     }
     return { end: command.length, ambiguous: true }
   }
-  const expandSimple = (s: string): string | undefined => {
+  const setVar = (name: string, value: ShellVar) => { vars = vars.set(name, value) }
+  const expandSimple = (s: string): string | undefined => expandStaticShellText(s, vars, 0, setVar)
+  const assignmentAt = (a: string): { name: string; index?: string; append: boolean; rawValue: string } | undefined => {
+    const m = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]*)\])?(\+?=)([\s\S]*)$/.exec(a)
+    if (!m) return undefined
+    return { name: m[1]!, ...(m[2] !== undefined ? { index: m[2] } : {}), append: m[3]!.startsWith("+"), rawValue: m[4]! }
+  }
+  const applyAssignment = (a: string, base: ReadonlyMap<string, ShellVar> = vars, write = setVar) => {
+    const p = assignmentAt(a)
+    if (!p) return
+    if (p.index === undefined && !p.append) {
+      write(p.name, { value: expandStaticShellText(p.rawValue, base, 0), raw: p.rawValue })
+      return
+    }
+    const prev = base.get(p.name)
+    if (p.index !== undefined) {
+      const arr = prev?.array ? [...prev.array] : []
+      const idxRaw = expandStaticShellText(p.index, base, 0) ?? p.index
+      const idx = Number(idxRaw)
+      const val = expandStaticShellText(p.rawValue, base, 0) ?? p.rawValue
+      if (Number.isInteger(idx) && idx >= 0) {
+        arr[idx] = val
+        write(p.name, { value: arr.find((x) => x !== undefined) ?? val, raw: p.rawValue, array: arr })
+      }
+      return
+    }
+    const expanded = expandStaticShellText(p.rawValue, base, 0)
+    write(p.name, { value: prev?.value !== undefined && expanded !== undefined ? prev.value + expanded : undefined, raw: (prev?.raw ?? "") + p.rawValue, ...(prev?.array ? { array: prev.array } : {}) })
+  }
+  const staticPrintf = (args: string[]): string | undefined => {
+    if (!args.length) return undefined
+    const fmt = expandSimple(args[0]!)
+    if (fmt === undefined) return undefined
+    const vals = args.slice(1).map((a) => expandSimple(a))
+    if (vals.some((v) => v === undefined)) return undefined
     let out = ""
-    for (let k = 0; k < s.length; k++) {
-      if (s[k] !== "$") { out += s[k]!; continue }
-      const m = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/.exec(s.slice(k))
-      if (!m) { out += "$"; continue }
-      const v = vars.get(m[1]!)
-      if (v?.value === undefined) return undefined
-      out += v.value
-      k += m[0].length - 1
+    let at = 0
+    for (let k = 0; k < fmt.length; k++) {
+      const c = fmt[k]!
+      if (c === "%" && fmt[k + 1] === "%") { out += "%"; k++; continue }
+      if (c === "%") {
+        const m = /^%[-+0 #]*\d*(?:\.\d+)?([sdib])/.exec(fmt.slice(k))
+        if (!m) return undefined
+        let v = vals[at++] ?? ""
+        if (m[1] === "i" || m[1] === "d") {
+          const n = Number(v)
+          if (!Number.isFinite(n)) return undefined
+          v = String(Math.trunc(n))
+        }
+        out += v
+        k += m[0].length - 1
+        continue
+      }
+      if (c === "\\" && fmt[k + 1] === "n") { out += "\n"; k++; continue }
+      out += c
     }
     return out
   }
@@ -1205,24 +1518,105 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
     pushToken()
     let t = tokens
     tokens = []
+    const cmdHereStrings = hereStrings
+    hereStrings = []
     while (t.length && NAME_KEYWORDS.test(t[0]!)) t = t.slice(1)
-    const assignments: string[] = []
-    while (t.length && NAME_VALUE.test(t[0]!)) assignments.push(t.shift()!)
-    if (/^(?:export|local|readonly|declare)$/.test(t[0] ?? "")) { t.shift(); while (t.length && NAME_VALUE.test(t[0]!)) assignments.push(t.shift()!) }
-    if (!t.length) {
-      for (const a of assignments) {
-        const [, name, rawVal] = NAME_VALUE.exec(a)!
-        vars = vars.set(name!, { value: expandSimple(rawVal!), raw: rawVal! })
+    if (t[0] === "for") {
+      const name = t[1]
+      const inAt = t.indexOf("in", 2)
+      if (name && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+        let values: string[]
+        if (inAt >= 0) values = t.slice(inAt + 1).filter((v) => !OPERATORS.has(v))
+        else values = Array.from({ length: 9 }, (_, k) => vars.get(String(k + 1))?.value).filter((v): v is string => v !== undefined)
+        let chosen: string | undefined
+        let dangerous = false
+        for (const v of values) {
+          const ex = expandSimple(v)
+          const raw = ex ?? v
+          const bad = stores.some((d) => raw.includes(d)) || /(?:^|[^\w.-])(?:\.opencode|\.cleo)(?:\/|$)/.test(raw) || /[*?[`]|\$\(/.test(raw)
+          if (chosen === undefined || bad) { chosen = raw; dangerous = bad }
+        }
+        if (chosen !== undefined) {
+          if (dangerous) { const value = expandSimple(chosen); vars = vars.set(name, value === undefined ? { value: undefined, raw: chosen, unknown: true } : { value, raw: chosen }) }
+          else vars = vars.set(name, { value: undefined, raw: chosen })
+        }
       }
       return
     }
-    const cmd = t[0]!
-    if (cmd === "cd" || cmd === "pushd") {
-      const arg = t.slice(1).find((a) => a === "-" || !a.startsWith("-"))
-      if (arg && arg !== "-") {
-        const value = expandSimple(arg)
-        if (value) cwd = value.startsWith("/") ? normalize(value) : normalize(cwd ? join(cwd, value) : value)
+    const assignments: string[] = []
+    const takeAssignments = () => {
+      while (t.length && (NAME_VALUE.test(t[0]!) || /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(t[0]!) || /^[A-Za-z_][A-Za-z0-9_]*\[[^\]]*\]=/.test(t[0]!))) assignments.push(t.shift()!)
+    }
+    takeAssignments()
+    if (/^(?:export|local|readonly|declare|typeset)$/.test(t[0] ?? "")) { t.shift(); takeAssignments() }
+    const prefixAssignments = [...assignments]
+    if (!t.length) {
+      for (const a of prefixAssignments) applyAssignment(a)
+      return
+    }
+    // Strip command prefixes (builtin/command/env/exec/...): builtin cd and command cd are cd.
+    while (t.length && PREFIX_WORDS.has(t[0]!)) {
+      const prefix = t.shift()!
+      if (prefix === "sudo") {
+        while (t.length && t[0]!.startsWith("-")) {
+          const opt = t.shift()!
+          if (opt === "--") break
+          if (SUDO_ARG_OPTIONS.has(opt) && t.length) t.shift()
+        }
+        while (t.length && NAME_VALUE.test(t[0]!)) t.shift()
+      } else {
+        while (t.length && (t[0]!.startsWith("-") || NAME_VALUE.test(t[0]!))) t.shift()
       }
+    }
+    // Prefix assignments before a command are in its environment (including a heredoc it reads).
+    if (prefixAssignments.length && pending.length) {
+      for (const h of pending) {
+        let hv = VarEnv.from(h.vars)
+        for (const a of prefixAssignments) applyAssignment(a, hv, (name, v) => { hv = hv.set(name, v) })
+        h.vars = hv
+      }
+    }
+    const cmd = (t[0] ?? "").split("/").pop() ?? ""
+    const args = t.slice(1)
+    if (cmd === "cd" || cmd === "pushd") {
+      const arg = args.find((a) => a === "-" || !a.startsWith("-"))
+      if (arg === "-") return
+      const rawDir = arg ?? "~"
+      const expanded = expandSimple(rawDir)
+      const value = expanded === "~" || expanded === undefined ? (rawDir === "~" || arg === undefined ? vars.get("HOME")?.value : expanded) : expanded
+      if (value && value !== "~") cwd = value.startsWith("/") ? normalize(value) : normalize(cwd ? join(cwd, value) : value)
+      return
+    }
+    if (cmd === "set") {
+      const at = args.indexOf("--")
+      if (at >= 0) {
+        const vals = args.slice(at + 1)
+        for (let k = 0; k < vals.length; k++) { const value = expandSimple(vals[k]!); vars = vars.set(String(k + 1), value === undefined ? { value: undefined, raw: vals[k]!, unknown: true } : { value, raw: vals[k]! }) }
+      }
+      return
+    }
+    if (cmd === "read") {
+      let k = 0
+      while (k < args.length && args[k]!.startsWith("-")) k++
+      const names = args.slice(k)
+      const input = cmdHereStrings[cmdHereStrings.length - 1]
+      const text = input !== undefined ? expandSimple(input) : undefined
+      const fields = text !== undefined ? text.trim().split(/\s+/) : []
+      for (let n = 0; n < names.length; n++) {
+        const name = names[n]!
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue
+        const value = text === undefined ? undefined : n === names.length - 1 ? fields.slice(n).join(" ") : fields[n]
+        vars = vars.set(name, value === undefined ? { value: undefined, raw: "", unknown: true } : { value, raw: input ?? "" })
+      }
+      return
+    }
+    if (cmd === "printf" && args[0] === "-v" && args[1] && /^[A-Za-z_][A-Za-z0-9_]*$/.test(args[1])) {
+      const value = staticPrintf(args.slice(2))
+      vars = vars.set(args[1], value === undefined ? { value: undefined, raw: args.slice(2).join(" "), unknown: true } : { value, raw: args.slice(2).join(" ") })
+      return
+    }
+    if (cmd === "unset") {
+      for (const a of args.filter((x) => !x.startsWith("-"))) vars = vars.set(a, { value: undefined, raw: "" })
     }
   }
   const eventsFromBody = (body: string, ctx: { cwd: string; vars: ReadonlyMap<string, ShellVar> }) => {
@@ -1287,7 +1681,7 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
       const end = skipBrace(command, i + 1)
       if (end >= command.length && command[end - 1] !== "}") forceRefuse(command.slice(i))
       addEmbedded(command.slice(i + 2, command[end - 1] === "}" ? end - 1 : end))
-      token += "\x05"
+      token += command.slice(i, end)
       tokenStarted = true
       i = end
       continue
@@ -1322,7 +1716,7 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
       const r = readCommandSub(command, i + 1)
       if (command[r.end] !== ")") forceRefuse(command.slice(i))
       else addSub(r.content)
-      token += "\x05"
+      token += command.slice(i, r.end + 1)
       tokenStarted = true
       i = r.end + 1
       continue
@@ -1331,9 +1725,43 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
       const r = readBacktick(command, i)
       if (command[r.end] !== "`") { i++; continue }
       addSub(r.content)
+      token += command.slice(i, r.end + 1)
+      tokenStarted = true
+      i = r.end + 1
+      continue
+    }
+    if ((c === "<" || c === ">") && command[i + 1] === "(") {
+      const r = readCommandSub(command, i + 1)
+      if (command[r.end] !== ")") forceRefuse(command.slice(i))
+      else addSub(r.content)
       token += "\x05"
       tokenStarted = true
       i = r.end + 1
+      continue
+    }
+    if (c === "<" && command.startsWith("<<<", i)) {
+      let j = i + 3
+      while (command[j] === " " || command[j] === "\t") j++
+      const start = j
+      let quote: string | undefined
+      let depth = 0
+      for (; j < command.length; j++) {
+        const ch = command[j]!
+        if (quote) {
+          if (ch === "\\" && quote !== "'" && j + 1 < command.length) { j++; continue }
+          if (ch === quote) quote = undefined
+          continue
+        }
+        if (ch === "\\" && j + 1 < command.length) { j++; continue }
+        if (ch === "'" || ch === '"') { quote = ch; continue }
+        if (ch === "(") depth++
+        else if (ch === ")" && depth > 0) depth--
+        if (depth === 0 && /[\s;&|<>]/.test(ch)) break
+      }
+      const raw = command.slice(start, j)
+      for (const content of extractSubstitutions(raw, false)) addSub(content)
+      hereStrings.push(raw)
+      i = j
       continue
     }
     if (c === "<" && command.startsWith("<<", i) && command[i + 2] !== "<" && command[i - 1] !== "<") {
@@ -1490,14 +1918,33 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
   }
   // An unquoted $( ) is read as one word (its text kept for the store's spelling).
-  const words: string[] = []
+  const rawWords: string[] = []
   for (let i = 0; i < read.length; i++) {
-    if (!read[i]!.endsWith("$") || read[i + 1] !== "(") { words.push(read[i]!); continue }
+    if (!read[i]!.endsWith("$") || read[i + 1] !== "(") { rawWords.push(read[i]!); continue }
     let depth = 0
     let j = i + 1
     for (; j < read.length; j++) if (read[j] === "(") depth++; else if (read[j] === ")" && --depth === 0) break
-    words.push(`${read[i]}(${read.slice(i + 2, j).join(" ")})`)
+    rawWords.push(`${read[i]}(${read.slice(i + 2, j).join(" ")})`)
     i = j
+  }
+  // T388: array literal assignment `a=(one two)` becomes one marker token carrying its elements.
+  const words: string[] = []
+  for (let i = 0; i < rawWords.length; i++) {
+    const w = rawWords[i]!
+    const m = /^([A-Za-z_][A-Za-z0-9_]*)=$/.exec(w)
+    if (m && rawWords[i + 1] === "(") {
+      let depth = 0
+      let j = i + 1
+      const elems: string[] = []
+      for (; j < rawWords.length; j++) {
+        const x = rawWords[j]!
+        if (x === "(") { depth++; if (depth > 1) elems.push(x) }
+        else if (x === ")") { depth--; if (depth === 0) break; elems.push(x) }
+        else if (depth >= 1) elems.push(x)
+      }
+      if (depth === 0) { words.push(`\x06A\x06${m[1]}\x06${elems.join("\x06")}`); i = j; continue }
+    }
+    words.push(w)
   }
   const vars = new VarOverlay(inherited)
   // The shell's cwd: base when known; else `spell`, the spelling it was reached by, or `outside` for a temporary directory.
@@ -1546,9 +1993,11 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   }
   const expand = (word: string) => {
     const pre = substituteKnown(word)
+    const staticValue = expandStaticShellText(pre, vars, 0, (name, value) => { vars.set(name, value) })
+    if (staticValue !== undefined && !/`|\$\(/.test(staticValue)) return { value: staticValue.includes("$") ? undefined : staticValue, raw: staticValue }
     let dynamic = /`|\$\(/.test(pre)
     const sub = (pick: (v: { value?: string; raw: string }, at: number) => string | undefined) =>
-      pre.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, a, b, at: number) => {
+      pre.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+)\}|\$([A-Za-z_][A-Za-z0-9_]*|[0-9]+)/g, (m, a, b, at: number) => {
         const v = vars.get(a ?? b)
         const out = v ? pick(v, at) : undefined
         if (out === undefined) dynamic = true
@@ -1641,7 +2090,11 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     // T363: $PWD is the cwd itself, so a removal of it at the project root reaches the live stores too; a copy INTO the root
     // (reach 0: cp file "$PWD/") only writes the directory, not the store.
     // T375: $HOME resolves like ~ through substituteKnown below, not as an unset whole variable.
-    const whole = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(word)
+    const whole = /^\$\{?([A-Za-z_][A-Za-z0-9_]*|[0-9]+)\}?$/.exec(word)
+    if (whole && vars.get(whole[1]!)?.unknown) {
+      for (const dir of existingLiveStores()) found.add(dir)
+      return
+    }
     const knownHome = whole?.[1] === "HOME" && !vars.has("HOME") && Boolean(getHomeAbs())
     if (whole && !knownHome && vars.get(whole[1]!)?.value === undefined) {
       if (baseDir.base === undefined) { if (!baseDir.outside) refuse(baseDir.spell); return }
@@ -1947,21 +2400,143 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     return targets.some((target) => shellGlobMatchesAbs(patternAbs, target))
   }
   let cmd: string[] = []
+  let hereStrings: string[] = []
+  let stdinFile: string | undefined
+  let pipedKnown = false
+  const aliases = new Map<string, string>()
+  const liveGoalDirs = () => goalsRel.filter((dir) => !archives.includes(dir))
+  const addLiveFailClosed = () => { for (const dir of liveGoalDirs()) found.add(dir) }
+  // A script operand is path-like (a slash, a shell extension, or a leading variable/home). Bare words after a broken quote in prose are not scripts.
+  const plausibleScriptArg = (s: string) => /[\\/]/.test(s) || /\.(?:sh|bash|zsh|ksh|dash)$/i.test(s) || /^[$~]/.test(s)
+  const shellQuoteWord = (s: string) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`)
+  const currentCwdText = () => (here.base !== undefined ? here.base : here.outside ? here.spell : cwd)
+  const recurseText = (text: string, childVars: ReadonlyMap<string, ShellVar> = vars, extra = 1) => {
+    if (depth + extra > 8) return
+    for (const p of resolvedWriteTargets(text, goalsRel, currentCwdText(), archives, depth + extra, rootAbs ?? projectRoot, childVars, t380Mode)) found.add(p)
+  }
+  const assignmentParts = (a: string): { name: string; index?: string; append: boolean; rawValue: string } | undefined => {
+    const m = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]*)\])?(\+?=)([\s\S]*)$/.exec(a)
+    if (!m) return undefined
+    return { name: m[1]!, ...(m[2] !== undefined ? { index: m[2] } : {}), append: m[3]!.startsWith("+"), rawValue: m[4]! }
+  }
+  const applyAssignmentToken = (token: string, target: { set(name: string, v: ShellVar): unknown } = vars, lookup: ReadonlyMap<string, ShellVar> = vars) => {
+    if (token.startsWith("\x06A\x06")) {
+      const parts = token.split("\x06")
+      const name = parts[2] ?? ""
+      if (!name) return
+      const elems = parts.slice(3).map((e) => { const v = expandStaticShellText(e, lookup, 0); return v === undefined ? e : v })
+      target.set(name, { value: elems[0] ?? "", raw: token, array: elems })
+      return
+    }
+    const p = assignmentParts(token)
+    if (!p) return
+    const valueOf = (raw: string) => expand(raw).value
+    if (p.index === undefined && !p.append) {
+      target.set(p.name, { value: valueOf(p.rawValue), raw: p.rawValue })
+      return
+    }
+    const prev = lookup.get(p.name)
+    if (p.index !== undefined) {
+      const arr = prev?.array ? [...prev.array] : []
+      const idxRaw = valueOf(p.index) ?? p.index
+      const idx = Number(idxRaw)
+      if (Number.isInteger(idx) && idx >= 0) {
+        arr[idx] = valueOf(p.rawValue) ?? p.rawValue
+        target.set(p.name, { value: arr.find((x) => x !== undefined) ?? arr[idx], raw: p.rawValue, array: arr })
+      }
+      return
+    }
+    const val = valueOf(p.rawValue)
+    target.set(p.name, { value: prev?.value !== undefined && val !== undefined ? prev.value + val : undefined, raw: (prev?.raw ?? "") + p.rawValue, ...(prev?.array ? { array: prev.array } : {}) })
+  }
+  const envWithPrefixes = (assignments: string[]): VarOverlay => {
+    const env = new VarOverlay(vars)
+    for (const a of assignments) applyAssignmentToken(a, env, env)
+    return env
+  }
+  const rootExists = rootAbs !== undefined && existsSync(rootAbs)
+  const readUnseenScript = (rawPath: string): { content?: string; unseen: boolean; failClosed: boolean } => {
+    const ex = expand(rawPath)
+    const value = ex.value ?? rawPath
+    const plain = /^(?:\.\/)?[^/\\]+$/.test(rawPath.trim())
+    if (!value || value.startsWith("~") || /[*?[\]{}]/.test(value) || value.startsWith("$")) return { unseen: true, failClosed: rootAbs === undefined ? plain : false }
+    const baseAbs = here.base !== undefined ? (here.base.startsWith("/") ? here.base : rootAbs ? tidy(join(rootAbs, here.base === "" ? "." : here.base)) : undefined) : rootAbs
+    const absolute = value.startsWith("/") ? canonicalAbs(value) : baseAbs ? tidy(join(baseAbs, value)) : undefined
+    if (absolute) {
+      try {
+        if (statSync(absolute).isFile()) {
+          const size = statSync(absolute).size
+          if (size <= 512 * 1024) return { content: readFileSync(absolute, "utf8"), unseen: false, failClosed: false }
+        }
+      } catch {}
+      const insideRoot = rootExists && rootAbs !== undefined && (absolute === rootAbs || absolute.startsWith(`${rootAbs}/`))
+      return { unseen: true, failClosed: rootAbs === undefined ? plain : insideRoot }
+    }
+    // No project root/model: a bare script name in the cwd is treated as able to reach a live store.
+    return { unseen: true, failClosed: rootAbs === undefined ? plain : false }
+  }
   const flush = () => {
     let w = cmd
     cmd = []
+    const cmdHereStrings = hereStrings
+    hereStrings = []
+    const cmdStdin = stdinFile
+    stdinFile = undefined
     while (w.length && NAME_KEYWORDS.test(w[0]!)) w = w.slice(1)
+    // Expand array expansions standing as whole words (including command position).
+    w = w.flatMap((tok) => {
+      const m = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\[(?:@|\*)\]\}$/.exec(tok)
+      if (m) {
+        const arr = vars.get(m[1]!)?.array
+        if (arr) return arr
+      }
+      return [tok]
+    })
     const assignments: string[] = []
-    while (w.length && NAME_VALUE.test(w[0]!)) assignments.push(w.shift()!)
-    if (/^(?:export|local|readonly|declare)$/.test(w[0] ?? "")) { w.shift(); while (w.length && NAME_VALUE.test(w[0]!)) assignments.push(w.shift()!) }
+    const takeAssignments = () => {
+      while (w.length && (w[0]!.startsWith("\x06A\x06") || NAME_VALUE.test(w[0]!) || /^[A-Za-z_][A-Za-z0-9_]*\[[^\]]*\]=/.test(w[0]!) || /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(w[0]!))) assignments.push(w.shift()!)
+    }
+    takeAssignments()
+    if (/^(?:export|local|readonly|declare|typeset)$/.test(w[0] ?? "")) { w.shift(); takeAssignments() }
     // Only an assignment standing alone sets a shell variable; one before a command is that command's environment.
-    if (!w.length) for (const a of assignments) { const [, name, text] = NAME_VALUE.exec(a)!; const { value, raw } = expand(text!); vars.set(name!, { value, raw }) }
+    if (!w.length) { for (const a of assignments) applyAssignmentToken(a); return }
     // Prefixes and keywords in any order (time { …; }, sudo if …); T363 skips sudo's options and their arguments.
     for (let again = true; again; ) {
       again = false
       while (w.length && PREFIX_WORDS.has(w[0]!)) {
         again = true
         const prefix = w.shift()!
+        if (prefix === "env") {
+          // env options: -i/-0/-u NAME/-C DIR/-S STRING/--split-string=; a split string replaces the command words.
+          while (w.length && w[0]!.startsWith("-")) {
+            const opt = w.shift()!
+            if (opt === "--") break
+            if (opt === "-S" || opt === "--split-string") {
+              const str = w.shift()
+              if (str !== undefined) {
+                const split = shellWords(str)
+                if (split) w = [...split, ...w]
+                else addLiveFailClosed()
+              }
+              continue
+            }
+            if (opt.startsWith("--split-string=")) {
+              const split = shellWords(opt.slice("--split-string=".length))
+              if (split) w = [...split, ...w]
+              else addLiveFailClosed()
+              continue
+            }
+            if (opt === "-C" || opt === "-u" || opt === "--chdir" || opt === "--unset") { if (w.length) w.shift(); continue }
+            if (opt.startsWith("-S") && opt.length > 2) {
+              const split = shellWords(opt.slice(2))
+              if (split) w = [...split, ...w]
+              else addLiveFailClosed()
+              continue
+            }
+          }
+          while (w.length && NAME_VALUE.test(w[0]!)) w.shift()
+          continue
+        }
         if (prefix === "sudo") {
           while (w.length && w[0]!.startsWith("-") && w[0] !== "-") {
             const opt = w.shift()!
@@ -1991,14 +2566,100 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     const name = (w[0] ?? "").split("/").pop() ?? ""
     const args = w.slice(1)
+    const env = assignments.length ? envWithPrefixes(assignments) : vars
+    if (name === "for") {
+      const varName = args[0]
+      const inAt = args.indexOf("in")
+      const values = inAt >= 0 ? args.slice(inAt + 1).filter((v) => !OPERATORS.has(v)) : Array.from({ length: 9 }, (_, k) => vars.get(String(k + 1))?.value).filter((v): v is string => v !== undefined)
+      if (varName && /^[A-Za-z_][A-Za-z0-9_]*$/.test(varName)) {
+        let chosen: string | undefined
+        let dangerous = false
+        for (const v of values) {
+          const ex = expand(v)
+          const raw = ex.value ?? v
+          const bad = goalsRel.some((d) => raw.includes(d)) || /(?:^|[^\w.-])(?:\.opencode|\.cleo)(?:\/|$)/.test(raw) || /[*?[`]|\$\(/.test(raw)
+          if (chosen === undefined || bad) { chosen = raw; dangerous = bad }
+        }
+        if (chosen !== undefined) {
+          if (dangerous) { const value = expandStaticShellText(chosen, vars, 0); vars.set(varName, value === undefined ? { value: undefined, raw: chosen, unknown: true } : { value, raw: chosen }) }
+          else vars.set(varName, { value: undefined, raw: chosen })
+        }
+      }
+      return
+    }
+    if (name === "alias") {
+      for (const a of args) {
+        const eq = a.indexOf("=")
+        if (eq > 0) aliases.set(a.slice(0, eq), a.slice(eq + 1))
+      }
+      return
+    }
+    if (aliases.has(name)) {
+      const bodyWords = shellWords(aliases.get(name)!) ?? [aliases.get(name)!]
+      recurseText([...bodyWords, ...args].map(shellQuoteWord).join(" "), env)
+      return
+    }
+    if (name === "eval") {
+      const text = args.map((a) => { const e = expand(a); return e.value ?? e.raw }).join(" ")
+      if (text.trim()) recurseText(text, env)
+      return
+    }
+    if (name === "source" || name === ".") {
+      const p = args.find((a) => !a.startsWith("-"))
+      if (p && plausibleScriptArg(p)) {
+        const r = readUnseenScript(p)
+        if (r.content !== undefined && depth < 6) recurseText(r.content, env)
+        else if (r.failClosed && liveGoalDirs().length) addLiveFailClosed()
+      }
+      return
+    }
+    if (name === "set") {
+      const at = args.indexOf("--")
+      if (at >= 0) {
+        const vals = args.slice(at + 1)
+        for (let k = 0; k < vals.length; k++) {
+          const ex = expand(vals[k]!)
+          vars.set(String(k + 1), ex.value === undefined ? { value: undefined, raw: ex.raw, unknown: true } : { value: ex.value, raw: ex.raw })
+        }
+      }
+      return
+    }
+    if (name === "read") {
+      let k = 0
+      while (k < args.length && args[k]!.startsWith("-")) k++
+      const names = args.slice(k)
+      const input = cmdHereStrings[cmdHereStrings.length - 1]
+      const ex = input !== undefined ? expand(input) : undefined
+      const fields = ex?.value !== undefined ? ex.value.trim().split(/\s+/) : []
+      for (let n = 0; n < names.length; n++) {
+        const nm = names[n]!
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(nm)) continue
+        const value = ex?.value === undefined ? undefined : n === names.length - 1 ? fields.slice(n).join(" ") : fields[n]
+        vars.set(nm, value === undefined ? { value: undefined, raw: "", unknown: true } : { value, raw: input ?? "" })
+      }
+      return
+    }
+    if (name === "printf" && args[0] === "-v" && args[1]) {
+      const val = staticCommandSubValue(`printf ${args.slice(2).map(shellQuoteWord).join(" ")}`, vars, 0)
+      vars.set(args[1], val === undefined ? { value: undefined, raw: args.slice(2).join(" "), unknown: true } : { value: val, raw: args.slice(2).join(" ") })
+      return
+    }
     const fed = piped
     const fedNarrowed = pipedNarrowed
-    // Only find and ls are read as path producers; another command's words are not paths.
-    piped = name === "find" ? findStarts(args) : name === "ls" ? (args.filter((a) => !a.startsWith("-")).length ? args.filter((a) => !a.startsWith("-")) : ["."]) : []
+    const fedKnown = pipedKnown
+    // Path producers for xargs: find, ls, and echo/printf's static arguments (printf -v writes a variable, not stdout).
+    piped = name === "find" ? findStarts(args) : name === "ls" ? (args.filter((a) => !a.startsWith("-")).length ? args.filter((a) => !a.startsWith("-")) : ["."]) : name === "echo" ? args.filter((a) => !a.startsWith("-")) : name === "printf" ? args.filter((a) => !a.startsWith("-")) : []
+    piped = piped.map((p) => { const ex = expand(p); return ex.value ?? p })
     pipedNarrowed = false
+    pipedKnown = ["find", "ls", "echo", "printf"].includes(name) && !piped.some((p, i) => p === args[i] && /\$|`/.test(p))
     if (name === "cd" || name === "pushd") {
       const dir = args.find((a) => a === "-" || !a.startsWith("-"))
-      const next = dir === "-" ? previous : enter(dir)
+      let next: Dir
+      if (dir === "-") next = previous
+      else if (dir === undefined) {
+        const home = vars.get("HOME")?.value
+        next = home !== undefined ? enter(home) : enter(undefined)
+      } else next = enter(dir)
       if (name === "pushd") stack.push(here)
       previous = here
       here = next
@@ -2052,21 +2713,75 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     // T380 round 2: a find whose pattern filter excludes store files narrows the feed; an unfiltered find reaches a parent store.
     if (name === "xargs") {
       let k = 0
-      while (k < args.length && args[k]!.startsWith("-")) k += /^-[nIPdLsEa]$/.test(args[k]!) ? 2 : 1
-      const inner = (args[k] ?? "").split("/").pop() ?? ""
+      let replace: string | undefined
+      while (k < args.length && args[k]!.startsWith("-")) {
+        const opt = args[k]!
+        if (opt === "-I" || opt === "--replace") { replace = args[k + 1]; k += 2; continue }
+        if (opt.startsWith("-I") && opt.length > 2) { replace = opt.slice(2); k++; continue }
+        if (opt.startsWith("--replace=")) { replace = opt.slice("--replace=".length); k++; continue }
+        if (/^-[nLPdEsa]$/.test(opt)) { k += 2; continue }
+        k++
+      }
+      const innerRaw = args[k] ?? ""
+      const inner = innerRaw.split("/").pop() ?? ""
+      const rest = args.slice(k + 1)
+      const haveInput = fed.length > 0 || cmdHereStrings.length > 0
+      const feed = fed.length ? fed : cmdHereStrings.map((h) => expand(h).value ?? h)
+      const stdinUnseen = cmdStdin !== undefined && cmdStdin !== "/dev/null"
       if (inner && !READERS.test(inner)) {
-        if (t380Mode) for (const p of fed) write(p, 1, here, false, !fedNarrowed)
-        else for (const p of fed) write(p, 1)
+        if (!haveInput && REMOVERS.test(inner) && (stdinUnseen || (cmdStdin === undefined && !fedKnown))) {
+          addLiveFailClosed()
+          return
+        }
+        if (haveInput) {
+          for (const p of feed) {
+            if (t380Mode && fedNarrowed && REMOVERS.test(inner)) continue
+            write(p, 1, here, false, t380Mode ? !fedNarrowed : false)
+          }
+        }
+        const sample = REMOVERS.test(inner) ? "" : (feed[0] ?? "")
+        const replaced = rest.map((a) => (replace ? a.split(replace).join(sample) : a))
+        const cmdWords = [innerRaw, ...replaced]
+        if (!replace && sample) cmdWords.push(sample)
+        recurseText(cmdWords.map(shellQuoteWord).join(" "), env)
       }
       return
     }
-    // T363: bash -c / sh -c strings are checked like the outer command.
+    // T363: bash -c / sh -c strings are checked like the outer command; T388 shells run here-strings and script files too.
     if (SHELLS.test(name)) {
+      let hasC = false
       for (let i = 0; i < args.length; i++) {
         const a = args[i]!
         if (/^-[A-Za-z]*c[A-Za-z]*$/.test(a) && args[i + 1] !== undefined && depth < 4) {
-          const nestedCwd = here.base !== undefined ? here.base : here.outside ? here.spell : cwd
-          for (const p of resolvedWriteTargets(args[i + 1]!, goalsRel, nestedCwd, archives, depth + 1, rootAbs ?? projectRoot, vars, t380Mode)) found.add(p)
+          hasC = true
+          recurseText(args[i + 1]!, env)
+        }
+      }
+      if (!hasC) {
+        if (cmdHereStrings.length) {
+          for (const h of cmdHereStrings) {
+            const ex = expand(h)
+            recurseText(ex.value ?? h, env)
+          }
+        } else {
+          let scriptArg: string | undefined
+          let syntaxOnly = false
+          for (let i = 0; i < args.length; i++) {
+            const a = args[i]!
+            if (a === "--") { scriptArg = args[i + 1]; break }
+            if (a.startsWith("-")) {
+              if (/^-[A-Za-z]*n[A-Za-z]*$/.test(a)) syntaxOnly = true
+              if (/^-(?:o|O|\+O)$/.test(a)) { i++; continue }
+              continue
+            }
+            scriptArg = a
+            break
+          }
+          if (scriptArg && !syntaxOnly && plausibleScriptArg(scriptArg)) {
+            const r = readUnseenScript(scriptArg)
+            if (r.content !== undefined && depth < 6) recurseText(r.content, env)
+            else if (r.failClosed && liveGoalDirs().length) addLiveFailClosed()
+          }
         }
       }
       return
@@ -2259,7 +2974,14 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     const operands = args.filter((a) => !a.startsWith("-"))
     const reach = REMOVERS.test(name) ? 2 : /^(?:chmod|chown)$/.test(name) && args.some((a) => /^-[A-Za-z]*R/.test(a)) ? 1 : 0
-    if (name === "sed" || name === "gsed" || name === "perl") { if (args.some((a) => /^-[A-Za-z]*i/.test(a) || a.startsWith("--in-place"))) for (const p of operands) write(p); return }
+    if (name === "sed" || name === "gsed" || name === "perl") {
+      if (args.some((a) => /^-[A-Za-z]*i/.test(a) || a.startsWith("--in-place"))) {
+        // The first operand of sed is its script, not a file; -i with a backup suffix may add an empty operand.
+        const files = name === "perl" ? operands : operands.filter((a) => a !== "").slice(1)
+        for (const p of files) write(p)
+      }
+      return
+    }
     if (!WRITERS.test(name)) return
     if (name === "dd") { for (const a of args) if (a.startsWith("of=")) write(a.slice(3)); return }
     // -t DIR (also -tDIR, -vt DIR, --target-directory=DIR) names the destination of cp, mv, install and ln (rsync's -t keeps times).
@@ -2297,8 +3019,20 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       else if (w === ")" && saved.length) { const [h, p, ...s] = saved.pop()!; here = h!; previous = p!; stack.splice(0, stack.length, ...s) }
       continue
     }
+    if ((w === "<" || w === ">") && words[i + 1] === "(") {
+      let d = 0
+      let j = i + 1
+      for (; j < words.length; j++) {
+        if (words[j] === "(") d++
+        else if (words[j] === ")" && --d === 0) break
+      }
+      i = j
+      continue
+    }
     if (REDIRECTS.test(w)) { const t = words[i + 1]; if (t !== undefined && !OPERATORS.has(t)) { write(t); i++ }; continue }
-    if (w === "<" || w === "<<" || w === "<<<" || w === "<&") { i++; continue }
+    if (w === "<<<") { const t = words[i + 1]; if (t !== undefined) { hereStrings.push(t); i++ }; continue }
+    if (w === "<") { const t = words[i + 1]; if (t !== undefined) { stdinFile = t; i++ }; continue }
+    if (w === "<<" || w === "<&") { i++; continue }
     cmd.push(w)
   }
   flush()
