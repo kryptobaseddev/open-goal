@@ -4,4 +4,4 @@
 import { enableBinCompileCache } from "../src/cli/compile-cache"
 
 enableBinCompileCache()
-await import(new URL("./cli-main.js", import.meta.url).href)
+await import("./cli-main.js")

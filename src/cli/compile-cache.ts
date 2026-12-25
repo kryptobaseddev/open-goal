@@ -2,7 +2,6 @@
 // `ocg tick` reuses the compiled bundle instead of compiling ~500 KB of JavaScript on every Stop. The cache is per user
 // and outside the project; every failure (no API, no home, EACCES, a read-only dir) leaves the bin running uncached.
 import { realpathSync } from "node:fs"
-import nodeModule from "node:module"
 import { homedir, tmpdir } from "node:os"
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
 
@@ -22,6 +21,17 @@ export function compileCacheDir(env: Readonly<Record<string, string | undefined>
 
 type Enable = (directory: string) => unknown
 
+/** module.enableCompileCache through process.getBuiltinModule (Node 22.3+; engines require 22.14), so this file imports no
+ *  loader module (test/unit/contract-imports.test.ts). Undefined, so the bin runs uncached, when either is missing. */
+function builtinEnable(): Enable | undefined {
+  try {
+    const mod = (process as { getBuiltinModule?: (id: string) => unknown }).getBuiltinModule?.("node:module") as { enableCompileCache?: Enable } | undefined
+    return typeof mod?.enableCompileCache === "function" ? mod.enableCompileCache.bind(mod) : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** dir with its deepest existing ancestor resolved through symlinks (macOS /var is /private/var), so it compares with cwd. */
 function realish(dir: string): string {
   try {
@@ -36,7 +46,7 @@ function realish(dir: string): string {
  *  Node has no module.enableCompileCache, or when the dir would land inside the working directory (a HOME set to the
  *  project): the bin never writes into the project. Node itself answers a dir it cannot create or write with a status, not
  *  an error, and honors NODE_DISABLE_COMPILE_CACHE=1. Never throws, never prints. */
-export function enableBinCompileCache(env: Readonly<Record<string, string | undefined>> = process.env, enable: Enable | null | undefined = (nodeModule as { enableCompileCache?: Enable }).enableCompileCache): boolean {
+export function enableBinCompileCache(env: Readonly<Record<string, string | undefined>> = process.env, enable: Enable | null | undefined = builtinEnable()): boolean {
   try {
     if (typeof enable !== "function") return false
     const dir = compileCacheDir(env)

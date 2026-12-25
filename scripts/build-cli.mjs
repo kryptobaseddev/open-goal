@@ -47,6 +47,8 @@ const launcher = await Bun.build({
   target: "node",
   format: "esm",
   minify: { whitespace: true, syntax: true, identifiers: false },
+  // Kept as written and resolved at runtime next to the launcher: dist/cli-main.js (Bun's external skips relative paths).
+  plugins: [{ name: "cli-main-external", setup: (build) => build.onResolve({ filter: /^\.\/cli-main\.js$/ }, (args) => ({ path: args.path, external: true })) }],
 })
 if (!launcher.success) throw new AggregateError(launcher.logs, "bin launcher build failed")
 if (launcher.outputs.length !== 1) throw new Error("Expected one self-contained bin launcher")
