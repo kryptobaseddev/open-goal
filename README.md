@@ -176,25 +176,27 @@ The baseline is `@cleocode/goal@0.13.1`'s bin, installed from npm with no user c
 
 | case | spawned bin | fresh import + `tick()` | warm `tick()` (Bun) | probe (+ tick) | CLEO `hook stop` | 0.13.1 bin |
 |---|---|---|---|---|---|---|
-| no goal | 120.8 ms (0.9x) | 15.8 ms (7x) | 1.2 ms (93.7x) | 13.8 ms (8x) | 348.9 ms (0.3x) | 110.6 ms |
-| another session's goal | 119.8 ms (19.9x) | 14.7 ms (161.8x) | 1.3 ms (1902.8x) | 20.1 ms (118.2x) | 324.3 ms (7.3x) | 2378.6 ms |
-| active goal turn, probe misses | 235.8 ms (11.2x) | 128.1 ms (20.5x) | 18.6 ms (141.2x) | 143.8 ms (18.3x) | 410.6 ms (6.4x) | 2629.8 ms |
-| active goal turn, probe hit | 152.5 ms (16.9x) | 41.9 ms (61.4x) | 10.8 ms (238.2x) | 52.9 ms (48.7x) | 337.1 ms (7.6x) | 2574.9 ms |
-| held `budget_limited` run | 130.9 ms (24x) | 15.4 ms (204.2x) | 1.0 ms (3106x) | 21.4 ms (146.3x) | 281.1 ms (11.2x) | 3137.1 ms |
-| would-pause Stop | 295.7 ms (8.5x) | 159.8 ms (15.8x) | 22.9 ms (110.2x) | 151.8 ms (16.6x) | 396.7 ms (6.4x) | 2522.3 ms |
+| no goal | 124.99 ms (1x) | 16.08 ms (7.5x) | 1.22 ms (98.6x) | 13.43 ms (9x) | 349.03 ms (0.3x) | 120.25 ms |
+| another session's goal | 122.16 ms (20.9x) | 15.28 ms (167x) | 1.19 ms (2144.2x) | 21.28 ms (119.9x) | 353.79 ms (7.2x) | 2551.56 ms |
+| active goal turn, probe misses | 280.12 ms (10.5x) | 172.3 ms (17x) | 23.74 ms (123.7x) | 188.27 ms (15.6x) | 465.66 ms (6.3x) | 2935.55 ms |
+| active goal turn, probe hit | 145.54 ms (20x) | 40.98 ms (71.1x) | 9.69 ms (300.8x) | 52.07 ms (56x) | 299.05 ms (9.7x) | 2915.1 ms |
+| held `budget_limited` run | 119.61 ms (22.5x) | 15.77 ms (170.4x) | 1.12 ms (2399.6x) | 23.27 ms (115.5x) | 278.96 ms (9.6x) | 2687.55 ms |
+| would-pause Stop | 276.38 ms (9.2x) | 168.95 ms (15x) | 22.06 ms (115.2x) | 177.95 ms (14.3x) | 396.34 ms (6.4x) | 2541.95 ms |
 
-The bench checked every sample of every path of this build, and of CLEO: its answer (a continuation, a hold or nothing) and the goal's status and turn afterwards. All matched the case. 0.13.1's answers are only recorded.
+Measured on 7ff5090 (median of 20, a loaded machine). The bench checked every sample of every path of this build, and of CLEO: its answer (a continuation, a hold or nothing) and the goal's status and turn afterwards. All matched the case. 0.13.1's answers are only recorded.
 
 These reach 100x against 0.13.1:
-- The warm in-process `tick()` in every case but no goal, including a turn whose probe misses (git reads all 170 worktrees) and a would-pause Stop. Those two Stops are 18.6 and 22.9 ms warm (T381, down from about 1 s before T379 and 85 to 195 ms after it): the process keeps what git and the files said while the stat lines and real paths they rest on read the same, so an untouched worktree costs a few stats and a realpath (see `src/util/git.ts`, "T381: what one process keeps").
+- The warm in-process `tick()` in every case but no goal, including a turn whose probe misses (git reads all 170 worktrees) and a would-pause Stop. Those two Stops are 23.74 and 22.06 ms warm (T381, down from about 1 s before T379 and 85 to 195 ms after it): the process keeps what git and the files said while the stat lines and real paths they rest on read the same, taken before git runs, so an untouched worktree costs a few stats and a realpath (see `src/util/git.ts`, "T381: what one process keeps").
 - A fresh import plus `tick()`, and the probe path, when another session holds the goal or the run is held.
 
 These do not:
-- The warm no-goal case, at 93.7x here (1.2 ms against 0.13.1's 110.6 ms, which read no git either); it has been 70x to 136x across runs.
-- Any spawned process. The bin takes 119.8 to 152.5 ms even on Stops that read no git, mostly Node's own startup, so it tops out at 24x here. Most of that is the `node` binary, not the bin (T385, below).
-- CLEO 2026.12.19's hook. It starts `cleo`, then a second Node process for `cleo-goal tick`, and runs ask-enforce after an empty tick. That puts it at 281.1 to 410.6 ms, at most 11.2x. The open-goal tick is the spawned-bin column inside that time.
-- A fresh probe hit, at 61.4x (41.9 ms). Importing the bundle and writing the turn cost most of that.
-- A Stop that reads git in a fresh process (probe miss, would-pause): 128.1 to 159.8 ms with a fresh import (15.8x to 20.5x), 235.8 to 295.7 ms spawned (8.5x to 11.2x). A fresh process keeps nothing between Stops, so it lists the worktrees with git and reads every index again; the floor of the warm case is the four git processes that measure the main work tree itself (most of its warm time on this loaded machine), which no memo stands in for.
+- The warm no-goal case, at 98.6x here (1.22 ms against 0.13.1's 120.25 ms, which read no git either); it has been 70x to 136x across runs.
+- Any spawned process. The bin takes 119.61 to 145.54 ms even on Stops that read no git, mostly Node's own startup, so it tops out at 22.5x here. Most of that is the `node` binary, not the bin (T385, below).
+- CLEO 2026.12.19's hook. It starts `cleo`, then a second Node process for `cleo-goal tick`, and runs ask-enforce after an empty tick. That puts it at 278.96 to 465.66 ms, at most 9.7x. The open-goal tick is the spawned-bin column inside that time.
+- A fresh probe hit, at 71.1x (40.98 ms). Importing the bundle and writing the turn cost most of that.
+- A Stop that reads git in a fresh process (probe miss, would-pause): 168.95 to 172.3 ms with a fresh import (15x to 17x), 276.38 to 280.12 ms spawned (9.2x to 10.5x). A fresh process keeps nothing between Stops, so it lists the worktrees with git and reads every index again; the floor of the warm case is the four git processes that measure the main work tree itself (most of its warm time on this loaded machine), which no memo stands in for.
+
+Limit: a path renamed and renamed back while one git process runs (A to B to A) reads the same before and after, so a listing taken mid-rename can be kept; it is bounded by the memo's 20 uses or 10 minutes.
 
 Note that 0.13.1 ticked another session's goal as its own: it returned a continuation where this build stays silent, so part of that speedup is the fix.
 
