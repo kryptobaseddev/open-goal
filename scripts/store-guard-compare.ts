@@ -616,6 +616,65 @@ try {
     'D=.opencode/goals; cat > note.md <<EOF $(rm -rf $D) EOF',
     'D=.opencode/goals\ncat > note.md <<EOF\n$(rm -rf "$D")\nEOF',
   ]
+  // T388: eval, xargs, defaults, loops/arrays, here-strings/process substitution, setters, cd forms, aliases/source.
+  const t388 = [
+    "eval 'rm -rf .opencode/goals'",
+    "C='rm -rf .opencode/goals'; eval $C",
+    "D=.opencode/goals; eval \"rm -rf $D\"",
+    'eval "rm -rf .open""code/goals"',
+    'eval "$(echo rm -rf .opencode/goals)"',
+    "eval \"$(printf 'rm -rf .opencode/go%s' als)\"",
+    "echo .opencode/goals | xargs rm -rf",
+    "printf '%s\\n' .opencode/goals/demo/run.json | xargs -I{} sh -c 'echo x > {}'",
+    "xargs rm < list.txt",
+    "echo src | xargs -I{} cp -r {} .opencode/goals/",
+    "rm -rf ${D:-.opencode/goals}",
+    "rm -rf ${D-.opencode/goals}",
+    "rm -rf ${D:-.opencode}/goals",
+    "rm -rf ${D:=.opencode/goals}",
+    "echo x > ${F:-.opencode/goals/demo/run.json}",
+    "D=x; rm -rf ${D/x/.opencode\\/goals}",
+    "D=1; rm -rf ${D:+.opencode/goals}",
+    "cat > n.md <<EOF\n$(rm -rf ${D:-.opencode/goals})\nEOF",
+    "for d in .opencode/goals; do rm -rf $d; done",
+    "a=(.opencode/goals); rm -rf \"${a[@]}\"",
+    "a=(rm -rf .opencode/goals); \"${a[@]}\"",
+    "a=(.opencode goals); rm -rf \"${a[0]}/${a[1]}\"",
+    "a=(.opencode/goals); rm -rf $a",
+    "a[1]=.opencode/goals; rm -rf ${a[1]}",
+    "bash <<< 'rm -rf .opencode/goals'",
+    "D=.opencode/goals; sh <<< \"rm -rf $D\"",
+    "cat <(rm -rf .opencode/goals)",
+    "echo x > >(tee .opencode/goals/demo/run.json)",
+    "echo x | tee >(cat > .opencode/goals/demo/run.json)",
+    "env -S 'rm -rf .opencode/goals'",
+    "env -S \"sh -c 'echo x > .opencode/goals/demo/run.json'\"",
+    "set -- .opencode/goals; rm -rf $1",
+    "read D <<< .opencode/goals; rm -rf $D",
+    "printf -v D %s .opencode/goals; rm -rf $D",
+    "D=$(echo .opencode/goals); rm -rf $D",
+    "typeset D=.opencode/goals; echo $(rm -rf $D)",
+    "D=.opencode/goals sh -c 'rm -rf \"$D\"'",
+    "builtin cd .opencode && echo $(rm -rf goals)",
+    "command cd .opencode && echo $(rm -rf goals)",
+    "cd ${D:-.opencode} && echo $(rm -rf goals)",
+    'cd "$(echo .opencode)" && echo $(rm -rf goals)',
+    "HOME=.opencode; cd; echo $(rm -rf goals)",
+    "alias ll='rm -rf .opencode/goals'\nll",
+    "alias x=rm\nx -rf .opencode/goals",
+    "source ./evil.sh",
+    "bash evil.sh",
+    "printf 'rm -rf .opencode/goals\\n' > s.sh; source s.sh",
+    "cat <<< 'text .opencode/goals'",
+    'grep x <<< "$(cat ' + W + ')"',
+    "diff <(cat " + W + ") <(echo {})",
+    "find .opencode/goals -name '*.json'",
+    'echo "${X:-hello}" > out.txt',
+    "echo ${X:-.opencode/goals is the store}",
+    "echo ${X:-$(cat " + W + ")}",
+    "echo $(( $(wc -l < " + W + ") + 1 ))",
+    "cd .opencode && echo ${X:-$(date)}",
+  ]
   // T376 round 3: the reviewer's 712-command generated hunt repro set (scripts/hunt-guard-forms.ts), every command main
   // refuses and the first T376 head allowed.
   const t376Lost2 = [
@@ -1394,6 +1453,7 @@ try {
   run("T376 round 5 note names, delimiters and target union", t376Round5)
   run("T382 unquoted heredoc substitutions", t382)
   run("T384 variable and cd context in command substitutions", t384)
+  run("T388 eval, xargs, defaults, loops, arrays, here-strings, setters, cd, aliases/source", t388)
   run("T376 round 3 hunt repro set (712)", t376Lost2)
   // T376 round 4: the hunt generator itself is a live gate; any loss outside the listed AC2 note exceptions fails the run.
   run("T376 hunt generator (live gate)", huntCommands(minedMainTests))

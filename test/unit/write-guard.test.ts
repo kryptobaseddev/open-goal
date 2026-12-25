@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { shellWriteTargets, targetPaths } from "../../src/engine/write-guard"
@@ -81,6 +81,7 @@ const RESOLVED_WRITES = [
   ["cd in steps", "cd .opencode; cd goals/demo; echo x > ledger.jsonl", [LEDGER]],
   ["cd .. back in", "cd .opencode/goals-archive && echo x > ../goals/demo/ledger.jsonl", [LEDGER]],
   ["variable", "d=.opencode/goals; echo x >> $d/demo/ledger.jsonl", [LEDGER]],
+  ["command substitution variable", "d=$(echo .opencode/goals); echo x >> $d/demo/ledger.jsonl", [LEDGER]],
   ["braced variable", 'd=".opencode/goals/demo"; tee -a "${d}/ledger.jsonl" < /dev/null', [LEDGER]],
   ["quote splicing", "dd of=.opencode/goa''ls/demo/ledger.jsonl if=/dev/null", [LEDGER]],
   ["quote splicing redirect", "echo x >> .opencode/\"goals\"/demo/ledger.jsonl", [LEDGER]],
@@ -107,7 +108,6 @@ const RESOLVED_WRITES = [
 const UNRESOLVED_WRITES = [
   ["substituted cd", 'cd "$(git rev-parse --show-toplevel)/.opencode/goals/demo" && echo x >> ledger.jsonl'],
   ["unquoted substituted cd", "cd $(dirname .opencode/goals/demo/run.json) && echo x >> ledger.jsonl"],
-  ["substituted variable", "d=$(echo .opencode/goals); echo x >> $d/demo/ledger.jsonl"],
   ["a line that cannot be read, naming the store", "echo it's .opencode/goals\necho done"],
   ["the store behind a substituted variable", "root=$(git rev-parse --show-toplevel); echo x > $root/.opencode/goals/demo/zz1"],
   ["the store behind an environment variable", "echo x > $PWD/.opencode/goals/demo/zz2"],
@@ -1094,4 +1094,87 @@ test("T382 round 7: substitutions inside ${...}, arithmetic, $[...] and array su
     ["harmless arithmetic", "echo $(( 1 + 2 ))"],
     ["harmless array subscript", "a=(1); echo ${a[0]}"],
   ] as const) expect(t360(command), tag).toEqual([])
+})
+
+test("T388: eval, xargs, default expansions, loops, arrays, here-strings, process substitution and variable setters reach the store", () => {
+  const live = (command: string) => t360(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  for (const [tag, command] of [
+    ["eval single quoted rm", "eval 'rm -rf .opencode/goals'"],
+    ["eval variable command", "C='rm -rf .opencode/goals'; eval $C"],
+    ["eval double quoted static D", "D=.opencode/goals; eval \"rm -rf $D\""],
+    ["eval split quoting", 'eval "rm -rf .open""code/goals"'],
+    ["eval command substitution", 'eval "$(echo rm -rf .opencode/goals)"'],
+    ["eval printf hex", "eval \"$(printf 'rm -rf .opencode/go%s' als)\""],
+    ["xargs echo rm", "echo .opencode/goals | xargs rm -rf"],
+    ["xargs printf sh", "printf '%s\\n' .opencode/goals/demo/run.json | xargs -I{} sh -c 'echo x > {}'"],
+    ["xargs unseen stdin file", "xargs rm < list.txt"],
+    ["xargs cp destination", "echo src | xargs -I{} cp -r {} .opencode/goals/"],
+    ["default :- rm", "rm -rf ${D:-.opencode/goals}"],
+    ["default - rm", "rm -rf ${D-.opencode/goals}"],
+    ["default :- parent", "rm -rf ${D:-.opencode}/goals"],
+    ["default := rm", "rm -rf ${D:=.opencode/goals}"],
+    ["default redirect", "echo x > ${F:-.opencode/goals/demo/run.json}"],
+    ["default replacement", "D=x; rm -rf ${D/x/.opencode\\/goals}"],
+    ["default alternate", "D=1; rm -rf ${D:+.opencode/goals}"],
+    ["default in heredoc substitution", "cat > n.md <<EOF\n$(rm -rf ${D:-.opencode/goals})\nEOF"],
+    ["for loop over store", "for d in .opencode/goals; do rm -rf $d; done"],
+    ["array expansion rm", "a=(.opencode/goals); rm -rf \"${a[@]}\""],
+    ["array command", "a=(rm -rf .opencode/goals); \"${a[@]}\""],
+    ["array parts", "a=(.opencode goals); rm -rf \"${a[0]}/${a[1]}\""],
+    ["array zsh plain", "a=(.opencode/goals); rm -rf $a"],
+    ["array index assignment", "a[1]=.opencode/goals; rm -rf ${a[1]}"],
+    ["here-string bash", "bash <<< 'rm -rf .opencode/goals'"],
+    ["here-string sh variable", "D=.opencode/goals; sh <<< \"rm -rf $D\""],
+    ["process substitution input", "cat <(rm -rf .opencode/goals)"],
+    ["process substitution output", "echo x > >(tee .opencode/goals/demo/run.json)"],
+    ["process substitution tee arg", "echo x | tee >(cat > .opencode/goals/demo/run.json)"],
+    ["env -S", "env -S 'rm -rf .opencode/goals'"],
+    ["env -S shell", "env -S \"sh -c 'echo x > .opencode/goals/demo/run.json'\""],
+    ["set positional", "set -- .opencode/goals; rm -rf $1"],
+    ["read here-string", "read D <<< .opencode/goals; rm -rf $D"],
+    ["printf -v", "printf -v D %s .opencode/goals; rm -rf $D"],
+    ["command substitution assignment", "D=$(echo .opencode/goals); rm -rf $D"],
+    ["typeset assignment", "typeset D=.opencode/goals; echo $(rm -rf $D)"],
+    ["prefix env child shell", "D=.opencode/goals sh -c 'rm -rf \"$D\"'"],
+    ["builtin cd", "builtin cd .opencode && echo $(rm -rf goals)"],
+    ["command cd", "command cd .opencode && echo $(rm -rf goals)"],
+    ["cd default expansion", "cd ${D:-.opencode} && echo $(rm -rf goals)"],
+    ["cd command substitution", "cd \"$(echo .opencode)\" && echo $(rm -rf goals)"],
+    ["cd HOME variable", "HOME=.opencode; cd; echo $(rm -rf goals)"],
+    ["alias rm", "alias ll='rm -rf .opencode/goals'\nll"],
+    ["alias command word", "alias x=rm\nx -rf .opencode/goals"],
+    ["source unseen/scripting", "source ./evil.sh"],
+    ["bash script file", "bash evil.sh"],
+    ["sourced new script", "printf 'rm -rf .opencode/goals\\n' > s.sh; source s.sh"],
+    ["read then substitution", "read D <<< .opencode/goals; echo $(rm -rf $D)"],
+    ["printf -v then substitution", "printf -v D %s .opencode/goals; echo $(rm -rf $D)"],
+    ["set -- then substitution", "set -- .opencode/goals; echo $(rm -rf $1)"],
+    ["command substitution assignment then substitution", "D=$(echo .opencode/goals); echo $(rm -rf $D)"],
+    ["unseen read fails closed when it reaches a write", "read D < list.txt; rm -rf $D"],
+    ["unseen set fails closed when it reaches a write", "set -- $(cat list.txt); rm -rf $1"],
+    ["dynamic for list fails closed when it reaches a write", "for d in $(cat list.txt); do rm -rf $d; done"],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  for (const [tag, command] of [
+    ["benign here-string", "cat <<< 'text .opencode/goals'"],
+    ["benign here-string read substitution", 'grep x <<< "$(cat ' + RUN + ')"'],
+    ["benign process substitution read", "diff <(cat " + RUN + ") <(echo {})"],
+    ["benign find read", "find .opencode/goals -name '*.json'"],
+    ["benign default expansion", 'echo "${X:-hello}" > out.txt'],
+    ["benign default store text", "echo ${X:-.opencode/goals is the store}"],
+    ["benign default read substitution", "echo ${X:-$(cat " + RUN + ")}"],
+    ["benign arithmetic read substitution", "echo $(( $(wc -l < " + RUN + ") + 1 ))"],
+    ["benign cd brace date", "cd .opencode && echo ${X:-$(date)}"],
+  ] as const) expect(t360(command), tag).toEqual([])
+  const root = scratchDir()
+  mkdirSync(join(root, ".opencode", "goals"), { recursive: true })
+  writeFileSync(join(root, "evil.sh"), "echo x > .opencode/goals/demo/run.json\n")
+  writeFileSync(join(root, "safe.sh"), "echo safe >/dev/null\n")
+  const ask = (command: string) => targetPaths("shell", { command }, T360_ALL, [], T360_ARCHIVES, root)
+  const hits = (command: string) => ask(command).some((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  expect(hits("source ./evil.sh")).toBe(true)
+  expect(hits("bash ./evil.sh")).toBe(true)
+  expect(hits("source ./missing.sh")).toBe(true)
+  expect(hits("bash ./missing.sh")).toBe(true)
+  expect(ask("source ./safe.sh")).toEqual([])
+  expect(ask("bash ./safe.sh")).toEqual([])
 })
