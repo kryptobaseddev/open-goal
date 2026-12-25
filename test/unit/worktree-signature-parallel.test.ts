@@ -119,6 +119,42 @@ test("T379 round 2: an ignored .gitattributes in a linked worktree disables the 
   expect(slot.unsupported ?? (slot.probe ? "" : "unsupported")).toContain("text")
 })
 
+test("T379 round 3: a committed .gitattributes deleted from a linked worktree still disables the shared probe", async () => {
+  const root = join(scratch, "conv-index")
+  git(scratch, "init", "-q", "-b", "main", root)
+  writeFileSync(join(root, "a.txt"), "aaaa\n")
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "init")
+  const tree = join(scratch, "conv-index-wt")
+  git(root, "worktree", "add", "-q", "-b", "conv-index-wt", tree)
+  writeFileSync(join(tree, ".gitattributes"), "*.txt text\n")
+  git(tree, "add", ".gitattributes")
+  git(tree, "commit", "-qm", "attrs")
+  rmSync(join(tree, ".gitattributes"))
+  const slot: ProbeSlot = {}
+  await measuredFingerprint(root, undefined, { probe: slot })
+  // Git still reads the committed .gitattributes from the index; the probe must not share raw bytes for that tree.
+  expect(slot.unsupported ?? (slot.probe ? "" : "unsupported")).toContain("text")
+})
+
+test("T379 round 3: a relative core.attributesFile present only in a linked worktree disables the shared probe", async () => {
+  const root = join(scratch, "conv-rel")
+  git(scratch, "init", "-q", "-b", "main", root)
+  writeFileSync(join(root, "a.txt"), "aaaa\n")
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "init")
+  const tree = join(scratch, "conv-rel-wt")
+  git(root, "worktree", "add", "-q", "-b", "conv-rel-wt", tree)
+  mkdirSync(join(root, ".git", "info"), { recursive: true })
+  writeFileSync(join(root, ".git", "info", "exclude"), "my.attrs\n")
+  git(root, "config", "core.attributesFile", "my.attrs")
+  writeFileSync(join(tree, "my.attrs"), "*.txt text\n")
+  const slot: ProbeSlot = {}
+  await measuredFingerprint(root, undefined, { probe: slot })
+  // Git resolves the relative attributes file in each worktree; this linked one converts, so the probe cannot be shared.
+  expect(slot.unsupported ?? (slot.probe ? "" : "unsupported")).toContain("text")
+})
+
 test("T379 round 2: a racy same-size edit at the index mtime falls back to git and is seen", async () => {
   const root = join(scratch, "racy")
   git(scratch, "init", "-q", "-b", "main", root)

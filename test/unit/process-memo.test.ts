@@ -101,6 +101,8 @@ test("T381: a same-size write that keeps the old mtime (a same-second write) is 
     git(b, "update-index", "--refresh")
   })
   const before = statSync(join(b, "README.md"), { bigint: true })
+  // A new ctime second: git without nanosecond times compares ctime by the second, and the fresh process is git's answer.
+  await Bun.sleep(1100)
   writeFileSync(join(b, "README.md"), "# ROOT\n")
   utimesSync(join(b, "README.md"), second, second)
   const after = statSync(join(b, "README.md"), { bigint: true })
