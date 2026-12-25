@@ -208,15 +208,19 @@ Note that 0.13.1 ticked another session's goal as its own: it returned a continu
 
 `test/unit/bin-compile-cache.test.ts` checks that the tick's stdout, stderr, exit code and project files are identical with the cache cold, warm, disabled, read-only, under a read-only parent and with a relative `XDG_CACHE_HOME`.
 
-These figures are medians of 30 interleaved spawns of `tick` in a project with no goal store, on Node 26.12.1, Apple silicon and a loaded machine:
+`bun scripts/bench-bin-startup.ts` measures the cut. On each node binary it finds, it interleaves spawns of three things: an empty script, the previous bin (`dist/cli.js` and its siblings at `--old-ref`, default `origin/main`) and this build's bin. Each bin runs `tick` with a Stop JSON on stdin, in a project with no goal store. The binaries are the `PATH` node, `/opt/homebrew/bin/node`, an official build of the same version from mise or nvm, and any `--node <path>`. A bin's own cost is its median minus the empty script's median on the same binary. The script fails unless both bins give identical stdout, stderr and exit code, and unless every binary's cut is at least `--threshold` percent (default 20).
 
-| `node` | `--version` | empty script | bin before | bin after | inside the process, before → after |
+This run used 25 rounds, Node 26.12.1, Apple silicon and a loaded machine, with the previous bin from `origin/main`:
+
+| `node` | empty script | old bin | new bin | own cost, old → new | cut |
 |---|---|---|---|---|---|
-| mise shim → Homebrew (the bench's `node`) | 107.0 ms | 121.2 ms | 140.7 ms | 134.4 ms | 33.0 → 27.5 ms |
-| Homebrew `/opt/homebrew/bin/node` | 93.8 ms | 107.3 ms | 127.1 ms | 119.0 ms | 32.8 → 27.6 ms |
-| official Node build (mise install) | 17.7 ms | 30.3 ms | 48.7 ms | 43.0 ms | 33.0 → 26.7 ms |
+| `PATH` node (mise shim → Homebrew, the Stop bench's `node`) | 100.2 ms | 117.9 ms | 113.3 ms | 17.7 → 13.0 ms | 26.4% |
+| Homebrew `/opt/homebrew/bin/node` | 87.2 ms | 104.4 ms | 98.5 ms | 17.2 → 11.3 ms | 34.5% |
+| official build (mise install) | 26.8 ms | 44.5 ms | 38.1 ms | 17.7 → 11.3 ms | 36.3% |
 
-The cache cuts the bin's own cost, its time above an empty script, by about a third: from about 19 ms to about 12 to 13 ms. It cannot halve the spawned column. Homebrew's Node links about 100 shared libraries and spends about 90 ms before running any JavaScript (`--version` alone), and the mise shim adds about 13 ms. The official build starts in a fifth of that time. A dispatcher that wants a fast spawned tick should point at an official Node build, or call `@cleocode/goal/tick` in-process.
+A separate 25-round interleaved review run measured cuts of 28.1% (mise shim), 40.8% (Homebrew) and 23.6% (official). The cut varies with machine load, and every run cleared 20%.
+
+The node binary itself dominates the spawned cost, not the bin. Homebrew's Node links about 100 shared libraries and spends about 90 ms before running any JavaScript (`node --version` alone), and the mise shim adds about 13 ms. The official build runs an empty script in about 27 ms, so the same tick spawns in about 38 ms instead of about 100 to 115 ms. A dispatcher that wants a fast spawned tick should point at an official Node build, or call `@cleocode/goal/tick` in-process.
 
 We measured two other options and did not ship them:
 - **A smaller tick-only entry.** With the cache on, importing only `dist/tick.js` (395 KB) took the same time as the whole CLI.
