@@ -1,0 +1,120 @@
+{
+  "version": 1,
+  "slug": "t003",
+  "title": "T003: Proof task",
+  "harness": {
+    "name": "kimi",
+    "version": null,
+    "capabilities": [
+      "transcript"
+    ],
+    "continuationLimit": 1
+  },
+  "bound": {
+    "harness": "kimi",
+    "sessionID": "session_13f97a14-e3fe-4f64-b967-cbe5575025a0",
+    "at": 1798238072863
+  },
+  "sessionID": "session_13f97a14-e3fe-4f64-b967-cbe5575025a0",
+  "runId": "2af577017001",
+  "lock": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+  "revision": 5,
+  "status": "running",
+  "createdAt": 1798238072863,
+  "updatedAt": 1798238100260,
+  "turn": 1,
+  "activeMs": 27397,
+  "activeSince": 1798238100260,
+  "usage": {
+    "tokens": 0,
+    "cost": 0,
+    "baseTokens": null,
+    "baseCost": null
+  },
+  "base": {
+    "commit": "7c509cbc958ae2d6e1d7a2d2c28753e97d7ea15b"
+  },
+  "counters": {
+    "noProgress": 0,
+    "failures": 0
+  },
+  "wrapup": false,
+  "criteria": {
+    "C1": {
+      "status": "pass",
+      "by": "host",
+      "at": 1798238100160,
+      "detail": "proof.txt exists",
+      "rejections": 0
+    },
+    "C2": {
+      "status": "pass",
+      "by": "host",
+      "at": 1798238100160,
+      "detail": "proof.txt contains the expected text",
+      "rejections": 0
+    },
+    "C3": {
+      "status": "fail",
+      "by": "host",
+      "at": 1798238100160,
+      "detail": "second.txt does not exist",
+      "rejections": 0
+    },
+    "C4": {
+      "status": "fail",
+      "by": "host",
+      "at": 1798238100160,
+      "detail": "second.txt not found",
+      "rejections": 0
+    }
+  },
+  "steps": {},
+  "turnFacts": {
+    "tools": 0,
+    "goalCalls": 0,
+    "stepsChanged": false,
+    "progressRecorded": false
+  },
+  "steers": 0,
+  "compacted": false,
+  "flags": [],
+  "amendments": [],
+  "parentSessionID": "ses_d69784027ffe24YWLKi1LM8Umd",
+  "fingerprint": "ef34e4aec6f018834fca",
+  "provenance": {
+    "actor": "ses_20261225223418_7c4ce7",
+    "onBehalfOf": "owner",
+    "delegation": "agent-role",
+    "source": "command"
+  },
+  "writtenAt": 1798238100261,
+  "writtenBy": {
+    "pid": 31161,
+    "startedAt": 1798238100137,
+    "sessionID": "session_13f97a14-e3fe-4f64-b967-cbe5575025a0"
+  },
+  "transcript": {
+    "path": "/private/var/folders/9f/83wg9xhx7hg_6vfc0dks52f00000gn/T/ocg-prove-kimi-w76DJ0/kimi-home/sessions/wd_project_662ef0f535f3/session_13f97a14-e3fe-4f64-b967-cbe5575025a0/agents/main/wire.jsonl",
+    "ino": 1079229966,
+    "offset": 245262,
+    "anchor": "b5b060788dd0a0c2fe05dd343b9854956db5000289c9bd28bacba83ae583c070",
+    "toolCalls": 0,
+    "ownerMessages": 0,
+    "progressCall": false
+  },
+  "activity": {
+    "kind": "verifying",
+    "since": 1798238100160,
+    "detail": "check C4 · 4/4"
+  },
+  "verdict": {
+    "passed": false,
+    "lines": [
+      "C3 FAILED [host] second.txt exists after the first verification and states turn: 2\n    second.txt does not exist",
+      "C4 FAILED [host] second.txt exists after the first verification and states turn: 2\n    second.txt not found"
+    ],
+    "at": 1798238100160,
+    "turn": 1
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "schema": "goal-outcome/v1",
+  "goal": "t003",
+  "runId": "2af5640a2001",
+  "lock": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+  "baseCommit": "96759e06f7e03e4d3ae1e123d30de924e010f518",
+  "headCommit": "8e7bf527c12793ae0655068ca095b356933db82f",
+  "results": [
+    {
+      "id": "C1",
+      "pass": true,
+      "by": "host",
+      "evidence": {
+        "kind": "file",
+        "paths": [
+          "proof.txt"
+        ]
+      }
+    },
+    {
+      "id": "C2",
+      "pass": true,
+      "by": "host",
+      "evidence": {
+        "kind": "contains",
+        "paths": [
+          "proof.txt"
+        ]
+      }
+    },
+    {
+      "id": "C3",
+      "pass": true,
+      "by": "host",
+      "evidence": {
+        "kind": "file",
+        "paths": [
+          "second.txt"
+        ]
+      }
+    },
+    {
+      "id": "C4",
+      "pass": true,
+      "by": "host",
+      "evidence": {
+        "kind": "contains",
+        "paths": [
+          "second.txt"
+        ]
+      }
+    }
+  ]
+}
