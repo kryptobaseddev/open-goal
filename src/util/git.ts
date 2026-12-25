@@ -1005,6 +1005,15 @@ function userConfigs(env: GitEnv | undefined): string[] {
   return [...(vars.HOME ? [join(vars.HOME, ".gitconfig")] : []), ...(xdg ? [join(xdg, "git", "config")] : [])]
 }
 
+/** T381: whether any of these config files has an [include] or [includeIf] section. The files it includes (core.bare, core.worktree,
+ *  extensions) are not in the stat set, so an answer resting on such a config is never kept. */
+function includesConfig(paths: string[], pass: Pass): boolean {
+  return paths.some((path) => {
+    const text = readKept(path, pass)
+    return text === undefined || /^\s*\[\s*include(?:if)?\b/im.test(text)
+  })
+}
+
 /** The paths a HEAD in `gitDir` resolves through: HEAD, and the loose branch ref it names (else packed-refs, always listed); undefined
  *  for a HEAD that is neither a branch of refs/heads nor a commit, or a branch ref that is itself symbolic. */
 function headPaths(gitDir: string, commonDir: string, pass: Pass): string[] | undefined {
@@ -1025,7 +1034,9 @@ function headInputs(cwd: string, env: GitEnv | undefined, pass: Pass): string[] 
   const head = headPaths(dirs.gitDir, dirs.commonDir, pass)
   if (!head) return undefined
   const { gitDir, commonDir } = dirs
-  return [...dirs.paths, ...head, join(commonDir, "packed-refs"), join(commonDir, "reftable"), join(commonDir, "config"), join(gitDir, "config.worktree"), ...userConfigs(env)]
+  const configs = [join(commonDir, "config"), join(gitDir, "config.worktree"), ...userConfigs(env)]
+  if (includesConfig(configs, pass)) return undefined
+  return [...dirs.paths, ...head, join(commonDir, "packed-refs"), join(commonDir, "reftable"), ...configs]
 }
 
 /** What decides `worktree list --porcelain` in cwd: `headInputs` for the main worktree (its HEAD in the common directory), the
@@ -1037,7 +1048,9 @@ function listingInputs(cwd: string, env: GitEnv | undefined, pass: Pass): string
   const { commonDir } = dirs
   const main = headPaths(commonDir, commonDir, pass)
   if (!main) return undefined
-  const paths = [...dirs.paths, ...main, join(commonDir, "packed-refs"), join(commonDir, "reftable"), join(commonDir, "config"), join(commonDir, "config.worktree"), ...userConfigs(env)]
+  const configs = [join(commonDir, "config"), join(commonDir, "config.worktree"), ...userConfigs(env)]
+  if (includesConfig(configs, pass)) return undefined
+  const paths = [...dirs.paths, ...main, join(commonDir, "packed-refs"), join(commonDir, "reftable"), ...configs]
   const root = join(commonDir, "worktrees")
   paths.push(root)
   const listed = namesOf(root, pass)
