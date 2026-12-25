@@ -76,6 +76,11 @@ test("T379: a clean linked worktree is fast-pathed, and unstaged, staged and unt
   expect(await fingerprint(root)).toBe(clean)
   writeFileSync(join(tree, "new.txt"), "new\n")
   expect(await fingerprint(root)).not.toBe(clean)
+  // A commit in the linked worktree moves its HEAD and the fingerprint.
+  const withNew = await fingerprint(root)
+  git(tree, "add", "new.txt")
+  git(tree, "commit", "-qm", "linked work")
+  expect(await fingerprint(root)).not.toBe(withNew)
 })
 
 // T289: a git output over the 64 MiB cap used to be hashed as its first 64 MiB, which is not what the sync reader hashed (it cut

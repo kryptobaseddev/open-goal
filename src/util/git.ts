@@ -504,11 +504,42 @@ async function worktreeDetail(cwd: string, concurrency: number, top: string | Pr
     return pending
   }
   const first = new Set(options.first ?? [])
-  // The order reads are started in; the text keeps git's listing order.
+  // T349: whether a worktree's cheap signals (HEAD and its ref, index, top directory, packed-refs) moved since its last read.
+  const movedSince = (path: string, at: number): boolean => {
+    if (!at) return false
+    try {
+      const dot = join(path, ".git")
+      const dotStat = lstatSync(dot)
+      let gitDir = dot
+      if (dotStat.isFile()) {
+        const pointer = /^gitdir: (.+)$/m.exec(readFileSync(dot, "utf8"))
+        if (!pointer) return false
+        gitDir = resolve(path, pointer[1]!.trim())
+      } else if (!dotStat.isDirectory()) return false
+      const commonText = readOf(join(gitDir, "commondir"))
+      const commonDir = commonText === undefined ? gitDir : commonText === "-" ? gitDir : resolve(gitDir, commonText.trim())
+      const signals = [dot, path, join(gitDir, "HEAD"), join(gitDir, "index"), join(commonDir, "packed-refs")]
+      const head = readOf(join(gitDir, "HEAD"))
+      const ref = head && /^ref: (refs\/heads\/\S+)\s*$/.exec(head)?.[1]
+      if (ref) signals.push(join(commonDir, ref))
+      return signals.some((file) => {
+        try {
+          return statSync(file).mtimeMs > at
+        } catch {
+          return false
+        }
+      })
+    } catch {
+      return false
+    }
+  }
+  // The order reads are started in; the text keeps git's listing order. T349: moved cheap signals first, then least recently
+  // read. The run's workspace stays first whatever the deadline (T346).
   const rank = (path: string | undefined) => {
     if (path === undefined || deadlineAt === undefined) return [0, 0]
     if (first.has(realOrSelf(path))) return [0, 0]
-    return [1, cache?.[path]?.at ?? 0]
+    const at = cache?.[path]?.at ?? 0
+    return [at > 0 && movedSince(path, at) ? 1 : 2, at]
   }
   const ranks = blocks.map((block) => rank(pathOf(block)))
   const order = blocks.map((_, i) => i).sort((a, b) => ranks[a]![0]! - ranks[b]![0]! || ranks[a]![1]! - ranks[b]![1]! || a - b)

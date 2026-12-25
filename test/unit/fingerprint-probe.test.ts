@@ -1,12 +1,12 @@
 import { afterAll, expect, test } from "bun:test"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
 import { initialRun, setStatus } from "../../src/engine/state"
 import { onTurnEnd, type LoopHost, type SessionFacts } from "../../src/engine/turn-application"
 import { DEFAULTS } from "../../src/server/app"
-import { measuredFingerprint, type ProbeSlot } from "../../src/util/git"
+import { measuredFingerprint, type ProbeSlot, type TreeCache } from "../../src/util/git"
 
 // T339: measuredFingerprint with `probe` (the tick's advance check, which passes the run) returns the last fingerprint without spawning
 // git when a stat probe of the paths that decide it reads the same; T342: when only tracked files of its own tree moved, it derives the
@@ -675,6 +675,24 @@ test("a miss measures with git alone and names HEAD from the probe's git directo
     await probed(root, slot)
     expect(slot.probe?.fp).toBe(slot.fingerprint!)
   }
+})
+
+test("T349: a worktree whose index mtime moved since its last read is read before older untouched worktrees", async () => {
+  const root = await repo()
+  const trees = Array.from({ length: 12 }, (_, i) => join(scratch, `moved-${n}-${i}`))
+  for (const [i, tree] of trees.entries()) git(root, "worktree", "add", "-q", "-b", `m${i}`, tree)
+  const linked = trees.map((tree) => realpathSync(tree))
+  const cache: TreeCache = {}
+  await measuredFingerprint(root, env, { cache })
+  // All caches are dated "now + 5s" so every untouched tree's signals look old; only the touched tree's index moves past it.
+  const future = Date.now() + 5000
+  for (const tree of linked) cache[tree]!.at = future
+  const touched = linked[3]!
+  const gitDir = git(touched, "rev-parse", "--absolute-git-dir")
+  utimesSync(join(gitDir, "index"), new Date(future + 5000), new Date(future + 5000))
+  await measuredFingerprint(root, env, { cache, deadlineAt: 0 })
+  expect(cache[touched]!.at).not.toBe(future)
+  expect(cache[touched]!.at).toBeLessThanOrEqual(Date.now())
 })
 
 test("a probe that misses before it is used delays the next rebuild 1, 2, 4, then 8 turns", async () => {
