@@ -98,6 +98,26 @@ describe("a live tick sends a tick harness only harness-aware prompts (T356 roun
     expect(reason).not.toContain("goal_progress")
   })
 
+  test("a diverged goal.yaml renders the locked snapshot plan, never the unlocked file (T373)", async () => {
+    const p = project(NO_BUDGET, (parsed) => {
+      const s = initialRun(parsed.contract!, { sessionID: "ses_A", runId: "run1", lock: parsed.lock, now: 999_000, harness: CLAUDE })
+      s.turn = 1
+      return s
+    })
+    p.store.writeContractSnapshot(SLUG, p.state.runId, p.state.lock, NO_BUDGET)
+    const unlocked = NO_BUDGET.replace(
+      "  - {id: S1, title: Write proof.txt, proves: [C1]}",
+      "  - {id: S1, title: Write proof.txt, proves: [C1]}\n  - {id: S2, title: Unlocked plan step, proves: []}",
+    )
+    writeFileSync(p.store.contractPath(SLUG), unlocked)
+    const result = await tick({ ...p.deps, now: 10_000 })
+    const reason = String((JSON.parse(result.stdout) as { reason?: string }).reason)
+    expect(result.stdout).toContain('"decision":"block"')
+    expect(reason).toContain("Plan: S1 active")
+    expect(reason).not.toContain("S2")
+    expect(reason).not.toContain("Unlocked plan step")
+  })
+
   test("verification feedback through the tick names the claim command that runs and says re-locking a changed contract needs OpenCode", async () => {
     const original = NO_BUDGET
     const changed = NO_BUDGET.replace("title: tick prompt demo", "title: tick prompt demo (edited)")

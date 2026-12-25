@@ -176,7 +176,40 @@ describe("cleo-goal progress on the built CLI (T366)", () => {
       expect(refused.code).toBe(1)
       expect(refused.stderr).toContain(status)
       expect(snapshot()).toEqual(held)
+      if (status === "verifying") {
+        // T373: claim is refused with the same verifying reason and leaves the verdict in flight untouched.
+        const refusedClaim = f.bin(["claim", "--summary", "late claim", "--evidence", "C1=ok", "--session", "ses_A"])
+        expect(refusedClaim.code).toBe(1)
+        expect(refusedClaim.stderr).toContain("the goal is verifying; wait for its verdict")
+        expect(snapshot()).toEqual(held)
+        expect(f.run("alpha").claim).toBeUndefined()
+      }
     }
+  }, 60_000)
+
+  test("under an unset CLEO_HOOK_PROVIDER, KIMI_CODE_SESSION_ID beside an inherited Claude or Codex id is refused as ambiguous naming --session (T373)", () => {
+    const f = project(["alpha", "beta"], "built")
+    f.start("alpha", "ses_A")
+    f.start("beta", "ses_B")
+    const snapshot = () => ["alpha", "beta"].map((slug) => [f.run(slug), f.ledger(slug)])
+    const before = snapshot()
+    const combos = [
+      { KIMI_CODE_SESSION_ID: "ses_kimi", CLAUDE_CODE_SESSION_ID: "ses_A", CODEX_THREAD_ID: "" },
+      { KIMI_CODE_SESSION_ID: "ses_kimi", CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "ses_B" },
+    ]
+    for (const combo of combos) {
+      for (const args of [["claim", "--summary", "wrong run", "--evidence", "C1=ok"], ["progress", "--summary", "wrong run"]]) {
+        const r = f.bin(args, { CLEO_HOOK_PROVIDER: "", ...combo })
+        expect(r.code, args.join(" ")).toBe(1)
+        expect(r.stderr).toContain("ambiguous harness session")
+        expect(r.stderr).toContain("KIMI_CODE_SESSION_ID")
+        expect(r.stderr).toContain("--session")
+        expect(r.stderr).toContain(combo.CLAUDE_CODE_SESSION_ID ? "CLAUDE_CODE_SESSION_ID" : "CODEX_THREAD_ID")
+      }
+    }
+    expect(snapshot()).toEqual(before)
+    expect(f.run("alpha").claim).toBeUndefined()
+    expect(f.run("beta").claim).toBeUndefined()
   }, 60_000)
 
   for (const mode of ["bin", "in-process"]) test(`${mode} Stop counts a progress report exactly once without an edit or transcript`, async () => {

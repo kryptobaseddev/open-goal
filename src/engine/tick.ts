@@ -10,7 +10,7 @@
 import { existsSync } from "node:fs"
 import { join } from "node:path"
 import type { Contract } from "../contract/types"
-import { clipTailNote, renderTailNote } from "../contract/provider"
+import { checkLockSettled, clipTailNote, parseContract, renderTailNote } from "../contract/provider"
 import type { TailKind } from "../contract/render"
 import { capabilityReport, missingCapabilities, reportingAdapter } from "./capabilities"
 import { budgetUse, holdsStopReadOnly, isTerminal, newestRun, noteLockSkew, setStatus, type RunState } from "./state"
@@ -48,7 +48,9 @@ export type TickStore = {
   readRun: (slug: string) => RunState | undefined
   /** T172: a refusal (newer on-disk generation) is reported, never swallowed. */
   writeRun: (state: RunState, options?: { skipUnchanged?: boolean }) => RunWriteOutcome | void
-  readContract: (slug: string) => { contract?: Contract; text: string } | undefined
+  readContract: (slug: string) => { contract?: Contract; text: string; lock?: string } | undefined
+  /** T373: the exact bytes of a run's locked contract snapshot, when the store has one. */
+  lockedText?: (slug: string, runId: string, lock: string) => string
   ledger: (slug: string, event: Record<string, unknown> & { type: string }) => void
   evidence: (slug: string, runId: string, name: string, data: unknown) => string
 }
@@ -377,6 +379,30 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     } else log.push("no live goal here; nothing to tick")
     return { stdout: "", log, harness }
   }
+  // T373: when goal.yaml diverged from the run's lock, use the exact locked snapshot (contract.yaml /
+  // contract-<lock>.yaml) for the plan, tail note and verification, never the unlocked file. Only when no snapshot
+  // exists does the disk contract answer, as before.
+  const readTickContract = (): { contract?: Contract; text: string; lock?: string } | undefined => {
+    let disk: { contract?: Contract; text: string; lock?: string } | undefined
+    let diskError: unknown
+    try {
+      disk = deps.store.readContract(live.slug)
+    } catch (error) {
+      diskError = error
+    }
+    if (disk?.contract && (disk.lock === undefined || disk.lock === live.lock)) return disk
+    try {
+      const text = deps.store.lockedText?.(live.slug, live.runId, live.lock)
+      if (text) {
+        const parsed = parseContract(text, { slug: live.slug })
+        if (parsed.contract && checkLockSettled(text, live.lock).ok) return { contract: parsed.contract, text }
+      }
+    } catch {
+      // a torn or missing snapshot falls back to the disk answer (and its lock-mismatch verdict)
+    }
+    if (diskError) throw diskError
+    return disk
+  }
   // T364: leave the budget stop intact until the owner resumes. Even capability checks can append ledger entries.
   let budgetWriterAlive = false
   if (live.status === "budget_limited") {
@@ -432,7 +458,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
               if (current.missing) {
                 let read: { contract?: Contract; text: string } | undefined
                 try {
-                  read = deps.store.readContract(live.slug)
+                  read = readTickContract()
                 } catch (error) {
                   log.push(`could not read the contract for ${live.slug} (${why(error)}); cannot recover the budget-stop ledger lines`)
                 }
@@ -500,7 +526,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   log.push(`harness ${identity.name}: ${identity.capabilities ? identity.capabilities.join(", ") : "capabilities not declared by the dispatcher"}`)
   let read: { contract?: Contract; text: string } | undefined
   try {
-    read = deps.store.readContract(live.slug)
+    read = readTickContract()
   } catch (error) {
     log.push(`could not read the contract for ${live.slug} (${why(error)}); holding`)
     return { stdout: HOLD, log, harness }

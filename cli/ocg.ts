@@ -435,9 +435,11 @@ if (sub === "claim" || sub === "progress") {
     // T372: Kimi Code injects KIMI_CODE_SESSION_ID into Bash tool child processes (kimi-code 2.10.1); read it for Kimi
     // only, never borrow another harness's session id, and still treat it as absent when unset.
     if (declaredHarness === "kimi") return { session: first("KIMI_CODE_SESSION_ID") }
-    const named = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID"]
+    const named = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID"]
       .map((key) => ({ key, value: process.env[key]?.trim() ?? "" }))
       .filter((x) => x.value)
+    // T373: a Kimi shell that inherited a Claude or Codex session variable is never resolved by blind precedence.
+    if (named.some((x) => x.key === "KIMI_CODE_SESSION_ID") && named.length > 1) return { ambiguous: named.map((x) => x.key).join(", ") }
     if (new Set(named.map((x) => x.value)).size > 1) return { ambiguous: named.map((x) => x.key).join(", ") }
     return { session: named[0]?.value }
   })()
@@ -497,6 +499,12 @@ if (sub === "claim" || sub === "progress") {
   }
   if (!live || (sub === "progress" && live.harness?.name === "opencode")) {
     console.error(sub === "claim" ? "no live goal here; nothing to claim" : "ocg progress: no live Stop goal here; no progress recorded")
+    process.exit(1)
+  }
+  // T373: a separate CLI write during verification would invalidate the verifying tick's revision, so claim and progress
+  // both refuse while the host is verifying; claim must not overwrite the run and lose the verdict in flight.
+  if (sub === "claim" && live.status === "verifying") {
+    console.error("ocg claim: the goal is verifying; wait for its verdict")
     process.exit(1)
   }
   if (sub === "progress") {

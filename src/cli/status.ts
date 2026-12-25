@@ -196,7 +196,8 @@ const cap = (text: string) => (text.length > SUMMARY_TEXT_CAP ? `${text.slice(0,
 export function statusSummary(store: Store, now = Date.now(), view: StatusView = statusView(store)): GoalStatusSummary {
   const full = goalStatus(store, now, {}, view)
   const active = view ? Object.entries(view.run.steps ?? {}).find(([, step]) => step === "active")?.[0] : undefined
-  const title = active === undefined ? undefined : (view?.contract?.plan.find((step) => step.id === active)?.title ?? "")
+  // T373: the summary renders the locked plan (snapshot), never a diverged unlocked goal.yaml.
+  const title = active === undefined ? undefined : (view?.stepsContract?.plan.find((step) => step.id === active)?.title ?? "")
   return {
     schemaVersion: STATUS_SCHEMA_VERSION,
     summary: true,
