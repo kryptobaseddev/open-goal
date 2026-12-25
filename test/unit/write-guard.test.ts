@@ -962,3 +962,27 @@ test("T382: unquoted heredoc substitutions that write the store are refused alon
   const archive = ".opencode/goals-archive/old/goal.yaml"
   expect(t360(heredoc("EOF", `$(echo x > ${archive})`))).toContain(archive)
 })
+
+test("T382 round 2: substitutions tokenize quotes, comments, case arms, missing EOF, here-strings and continuations", () => {
+  const live = (command: string) => t360(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  const heredoc = (delimiter: string, body: string, later = "") => `cat > note.md <<${delimiter}\n${body}\nEOF${later ? "\n" + later : ""}`
+  for (const [tag, command] of [
+    ["quoted close paren", heredoc("EOF", `$(echo ")"; echo x > ${RUN})`)],
+    ["quoted open paren", heredoc("EOF", `$(echo "("; echo x > ${RUN})`)],
+    ["comment paren", heredoc("EOF", `$(echo hi # )\necho x > ${RUN})`)],
+    ["case arm paren", heredoc("EOF", `$(case x in (x) echo hi;; esac; echo x > ${RUN})`)],
+    ["missing EOF last line", `cat > note.md <<EOF\n$(echo x > ${RUN})`],
+    ["missing EOF trailing newline", `cat > note.md <<EOF\n$(echo x > ${RUN})\n`],
+    ["here-string then unquoted note", `cat <<<"hi"\n${heredoc("EOF", `$(echo x > ${RUN})`)}`],
+    ["variable here-string then unquoted note", `v=hi\ncat <<<"$v"\n${heredoc("EOF", `$(echo x > ${RUN})`)}`],
+    ["arithmetic shift then unquoted note", `echo $((1<<4))\n${heredoc("EOF", `$(echo x > ${RUN})`)}`],
+    ["dollar backslash-newline open paren", `cat > note.md <<EOF\n$\\\n(echo x > ${RUN})\nEOF`],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  // A quoted delimiter body is literal, including after a here-string or an arithmetic shift (no false refusal).
+  for (const [tag, command] of [
+    ["quoted body after here-string", `cat <<<hi\n${heredoc("'EOF'", `$(echo x > ${RUN})`)}`],
+    ["quoted body after arithmetic shift", `echo $((1<<4))\n${heredoc("'EOF'", `$(echo x > ${RUN})`)}`],
+    ["quoted body with missing EOF", `cat > note.md <<'EOF'\n$(echo x > ${RUN})`],
+    ["harmless command substitution", heredoc("EOF", "$(echo hi)")],
+  ] as const) expect(live(command), tag).toEqual([])
+})

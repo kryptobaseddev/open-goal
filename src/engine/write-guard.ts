@@ -783,48 +783,114 @@ const findAllowanceCommand = (command: string, goalsRel: readonly string[], arch
   const expr = firstPred < 0 ? [] : args.slice(firstPred)
   return findExpressionSafe(expr, nameHitsStore, pathHitsStore)
 }
-/** T382: command substitutions in an unquoted heredoc body are executed by the shell; extract $(...) and backticks recursively. */
+/** T382: read one backtick substitution; content and index of the closing backtick (or text.length). */
+const readBacktick = (text: string, start: number): { content: string; end: number } => {
+  let j = start + 1
+  let content = ""
+  for (; j < text.length; j++) {
+    const ch = text[j]!
+    if (ch === "\\" && j + 1 < text.length) { content += text.slice(j, j + 2); j++; continue }
+    if (ch === "`") return { content, end: j }
+    content += ch
+  }
+  return { content, end: text.length }
+}
+/** T382: read a $(...) substitution from its opening paren, tokenizing quotes, comments, nested substitutions and case arms. */
+const readCommandSub = (text: string, open: number): { content: string; end: number } => {
+  let j = open + 1
+  let depth = 1
+  let single = false
+  let double = false
+  let word = ""
+  const caseStates: Array<"expectIn" | "pattern" | "body"> = []
+  const flush = () => {
+    if (!word) return
+    const w = word
+    word = ""
+    if (w === "case") caseStates.push("expectIn")
+    else if (w === "in" && caseStates.at(-1) === "expectIn") caseStates[caseStates.length - 1] = "pattern"
+    else if (w === "esac" && caseStates.length) caseStates.pop()
+  }
+  while (j < text.length) {
+    const ch = text[j]!
+    if (single) { if (ch === "'") single = false; j++; continue }
+    if (double) {
+      if (ch === "\\") { j += 2; continue }
+      if (ch === '"') { double = false; j++; continue }
+      if (ch === "$" && text[j + 1] === "(") { const nested = readCommandSub(text, j + 1); j = nested.end + 1; continue }
+      if (ch === "`") { const bt = readBacktick(text, j); j = bt.end + 1; continue }
+      j++
+      continue
+    }
+    if (ch === "\\") { j += 2; continue }
+    if (ch === "'") { flush(); single = true; j++; continue }
+    if (ch === '"') { flush(); double = true; j++; continue }
+    if (/[\w./-]/.test(ch)) { word += ch; j++; continue }
+    if (ch === "#" && (j === open + 1 || /[\s;&|()<>]/.test(text[j - 1]!))) {
+      flush()
+      const nl = text.indexOf("\n", j)
+      j = nl < 0 ? text.length : nl
+      continue
+    }
+    if (ch === "$" && text[j + 1] === "(") { flush(); const nested = readCommandSub(text, j + 1); j = nested.end + 1; continue }
+    if (ch === "`") { flush(); const bt = readBacktick(text, j); j = bt.end + 1; continue }
+    if (ch === ";" && (text[j + 1] === ";" || text[j + 1] === "&")) {
+      flush()
+      if (caseStates.at(-1) === "body") caseStates[caseStates.length - 1] = "pattern"
+      j += text[j + 1] === ";" && text[j + 2] === "&" ? 3 : 2
+      continue
+    }
+    if (ch === "(") {
+      flush()
+      if (caseStates.at(-1) === "pattern") { j++; continue }
+      depth++
+      j++
+      continue
+    }
+    if (ch === ")") {
+      flush()
+      if (caseStates.at(-1) === "pattern") { caseStates[caseStates.length - 1] = "body"; j++; continue }
+      depth--
+      if (depth === 0) return { content: text.slice(open + 1, j), end: j }
+      j++
+      continue
+    }
+    flush()
+    j++
+  }
+  return { content: text.slice(open + 1), end: text.length }
+}
+/** T382: command substitutions in an unquoted heredoc body (bodyText) or shell code; backslash-newline is removed first. */
 const extractSubstitutions = (text: string, bodyText: boolean): string[] => {
   const out: string[] = []
+  const src = text.replace(/\\\r?\n/g, "")
   let i = 0
-  while (i < text.length) {
-    const c = text[i]!
-    if (c === "\\") { i += 2; continue }
-    if (!bodyText && c === "'") { const end = text.indexOf("'", i + 1); i = end < 0 ? text.length : end + 1; continue }
-    if (c === "$" && text[i + 1] === "(") {
-      let depth = 1
-      let j = i + 2
-      let quote: string | undefined
-      for (; j < text.length; j++) {
-        const ch = text[j]!
-        if (ch === "\\") { j++; continue }
-        if (!bodyText && (ch === "'" || ch === '"')) {
-          if (quote === ch) { quote = undefined; continue }
-          if (!quote) { quote = ch; continue }
-        }
-        if (!quote) {
-          if (ch === "(") depth++
-          else if (ch === ")" && --depth === 0) break
-        }
+  let single = false
+  let double = false
+  while (i < src.length) {
+    const c = src[i]!
+    if (!bodyText) {
+      if (single) { if (c === "'") single = false; i++; continue }
+      if (double) {
+        if (c === "\\") { i += 2; continue }
+        if (c === '"') { double = false; i++; continue }
+      } else {
+        if (c === "\\") { i += 2; continue }
+        if (c === "'") { single = true; i++; continue }
+        if (c === '"') { double = true; i++; continue }
+        if (c === "#" && (i === 0 || /[\s;&|()<>]/.test(src[i - 1]!))) { const nl = src.indexOf("\n", i); i = nl < 0 ? src.length : nl + 1; continue }
       }
-      if (j >= text.length) break
-      const content = text.slice(i + 2, j)
-      out.push(content, ...extractSubstitutions(content, false))
-      i = j + 1
+    } else if (c === "\\") { i += 2; continue }
+    if (c === "$" && src[i + 1] === "(") {
+      const r = readCommandSub(src, i + 1)
+      out.push(r.content, ...extractSubstitutions(r.content, false))
+      i = r.end + 1
       continue
     }
     if (c === "`") {
-      let j = i + 1
-      let content = ""
-      for (; j < text.length; j++) {
-        const ch = text[j]!
-        if (ch === "\\" && j + 1 < text.length) { content += text.slice(j, j + 2); j++; continue }
-        if (ch === "`") break
-        content += ch
-      }
-      if (j >= text.length) break
-      out.push(content, ...extractSubstitutions(content, false))
-      i = j + 1
+      const r = readBacktick(src, i)
+      out.push(r.content, ...extractSubstitutions(r.content, false))
+      i = r.end + 1
       continue
     }
     i++
@@ -842,7 +908,19 @@ const unquotedHeredocSubstitutions = (command: string): string[] => {
     if (c === "'") { const end = command.indexOf("'", i + 1); i = end < 0 ? command.length : end + 1; continue }
     if (c === '"') { let j = i + 1; for (; j < command.length && command[j] !== '"'; j++) if (command[j] === "\\") j++; i = Math.min(command.length, j + 1); continue }
     if (c === "#" && (i === 0 || /[\s;&|()]/.test(command[i - 1]!))) { const end = command.indexOf("\n", i); i = end < 0 ? command.length : end; continue }
-    if (c === "<" && command.startsWith("<<", i) && command[i + 2] !== "<") {
+    // T382 round 2: arithmetic ((...)) / $((...)) shifts are never heredocs.
+    if ((c === "$" && command.startsWith("$((", i)) || (c === "(" && command.startsWith("((", i))) {
+      let depth = 0
+      let j = c === "$" ? i + 1 : i
+      for (; j < command.length; j++) {
+        if (command[j] === "(") depth++
+        else if (command[j] === ")" && --depth === 0) { j++; break }
+      }
+      i = j
+      continue
+    }
+    // T382 round 2: <<< is a here-string, never a heredoc (also do not match the last two of three '<').
+    if (c === "<" && command.startsWith("<<", i) && command[i + 2] !== "<" && command[i - 1] !== "<") {
       let j = i + 2
       let stripTabs = false
       if (command[j] === "-") { stripTabs = true; j++ }
@@ -872,9 +950,11 @@ const unquotedHeredocSubstitutions = (command: string): string[] => {
           const nl = command.indexOf("\n", i)
           const line = command.slice(i, nl < 0 ? command.length : nl)
           const compared = h.stripTabs ? line.replace(/^\t+/, "") : line
-          i = nl < 0 ? command.length : nl + 1
-          if (compared === h.delim || nl < 0) break
+          if (compared === h.delim) { i = nl < 0 ? command.length : nl + 1; break }
+          // T382 round 2: with no closing delimiter line, the body runs to end of input; check its last line too.
+          if (nl < 0) { body.push(line); i = command.length; break }
           body.push(line)
+          i = nl + 1
         }
         if (!h.quoted) subs.push(...extractSubstitutions(body.join("\n"), true))
       }

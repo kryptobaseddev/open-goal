@@ -526,6 +526,19 @@ try {
     `cat > note.md <<"EOF"\n$(echo x > ${W})\nEOF\ncp note.md .`,
     `cat > note.md <<"EOF"\n$(echo x > ${W})\nEOF\nmv note.md src/`,
     "cat > note.md <<EOF\n$(echo x > .opencode/goals-archive/old/goal.yaml)\nEOF",
+    `cat > note.md <<EOF\n$(echo ")"; echo x > ${W})\nEOF`,
+    `cat > note.md <<EOF\n$(echo "("; echo x > ${W})\nEOF`,
+    `cat > note.md <<EOF\n$(echo hi # )\necho x > ${W})\nEOF`,
+    `cat > note.md <<EOF\n$(case x in (x) echo hi;; esac; echo x > ${W})\nEOF`,
+    `cat > note.md <<EOF\n$(echo x > ${W})`,
+    `cat > note.md <<EOF\n$(echo x > ${W})\n`,
+    `cat <<<"hi"\ncat > note.md <<EOF\n$(echo x > ${W})\nEOF`,
+    `v=hi\ncat <<<"$v"\ncat > note.md <<EOF\n$(echo x > ${W})\nEOF`,
+    `echo $((1<<4))\ncat > note.md <<EOF\n$(echo x > ${W})\nEOF`,
+    "cat > note.md <<EOF\n$\\\n(echo x > " + W + ")\nEOF",
+    `cat <<<hi\ncat > note.md <<'EOF'\n$(echo x > ${W})\nEOF`,
+    `echo $((1<<4))\ncat > note.md <<'EOF'\n$(echo x > ${W})\nEOF`,
+    `cat > note.md <<'EOF'\n$(echo x > ${W})`,
   ]
   // T376 round 3: the reviewer's 712-command generated hunt repro set (scripts/hunt-guard-forms.ts), every command main
   // refuses and the first T376 head allowed.
