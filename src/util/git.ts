@@ -954,7 +954,7 @@ function namesOf(dir: string, pass: Pass): Stat | undefined {
 }
 
 /** A git output kept by the stat lines of the paths it was read from; see the T381 rule above. */
-type KeptOutput = { paths: string[]; lines: string[]; out: string; at: number; hits: number }
+type KeptOutput = { paths: string[]; lines: string[]; reals: string[]; resolved: string[]; out: string; at: number; hits: number }
 const outputMemo = new Kept<string, KeptOutput>(MEMO_WEIGHT)
 /** The output kept under `id` while every path it rests on reads the same; undefined (run git) otherwise. Each path after the first
  *  few is named by the contents of the ones before it (`listingInputs`, `headInputs`), so when those read the same the same paths
@@ -963,20 +963,53 @@ function keptOutput(id: string | undefined, pass: Pass): string | undefined {
   const kept = id === undefined ? undefined : outputMemo.get(id)
   if (!kept || !(Date.now() - kept.at < PROBE_MAX_AGE_MS) || !(kept.hits < PROBE_MAX_HITS)) return undefined
   for (let i = 0; i < kept.paths.length; i++) if (cachedStat(kept.paths[i]!, pass.cache, kept.lines[i])?.line !== kept.lines[i]) return undefined
+  // Git prints paths it resolved through symlinks (the main worktree as the real common directory's parent, a linked worktree's real
+  // path): a symlink retargeted or a parent moved behind a compat symlink changes them with no statted file moving.
+  for (let i = 0; i < kept.reals.length; i++) if (realOrMissing(kept.reals[i]!) !== kept.resolved[i]) return undefined
   kept.hits++
   return kept.out
 }
 /** Keeps a git output that succeeded when every path it rests on is settled; `started` precedes the git process, so a path git read
  *  while it changed is racy and keeps nothing. */
-function keepOutput(id: string | undefined, paths: string[] | undefined, out: string, pass: Pass): void {
-  if (id === undefined || !paths) return
+function keepOutput(id: string | undefined, inputs: Inputs | undefined, out: string, pass: Pass): void {
+  if (id === undefined || !inputs) return
+  const { paths, reals } = inputs
   const lines: string[] = []
   for (const path of paths) {
     const s = cachedStat(path, pass.cache)
     if (!s || !settled(s, pass)) return
     lines.push(s.line)
   }
-  outputMemo.set(id, { paths, lines, out, at: Date.now(), hits: 0 }, paths.length + 1)
+  outputMemo.set(id, { paths, lines, reals, resolved: reals.map(realOrMissing), out, at: Date.now(), hits: 0 }, paths.length + reals.length + 1)
+}
+
+/** What a kept output rests on: paths whose stat lines must read the same, and paths whose real path must resolve the same. */
+type Inputs = { paths: string[]; reals: string[] }
+const realOrMissing = (path: string) => {
+  try {
+    return realpathSync(path)
+  } catch {
+    return "\0missing"
+  }
+}
+
+/** T381: the system config file git reads (`git config --system` names it, in its origin or in the error for an absent one), asked once
+ *  per git on PATH; undefined (keep nothing) when it cannot be told. Its gitattributes is beside it. */
+const systemConfigs = new Map<string, string | undefined>()
+function systemConfig(env: GitEnv | undefined): string | undefined {
+  const vars = env ?? process.env
+  const at = vars.PATH ?? ""
+  if (systemConfigs.has(at)) return systemConfigs.get(at)
+  let found: string | undefined
+  try {
+    const r = spawnSync("git", ["config", "--system", "--list", "--show-origin"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...envOption(env) })
+    found = /^file:(\S[^\t]*)\t/m.exec(r.stdout ?? "")?.[1] ?? /unable to read config file '([^']+)'/.exec(r.stderr ?? "")?.[1]
+    if (found && !isAbsolute(found)) found = undefined
+  } catch {
+    found = undefined
+  }
+  systemConfigs.set(at, found)
+  return found
 }
 
 /** A work tree's .git, git directory and common directory, read through the memo; undefined when cwd holds no .git (git would search
@@ -1028,29 +1061,35 @@ function headPaths(gitDir: string, commonDir: string, pass: Pass): string[] | un
 
 /** What decides `rev-parse --is-inside-work-tree --show-toplevel HEAD` in cwd: its .git (cwd must hold one), the git directories,
  *  HEAD and its ref, packed-refs, the repository, worktree and user configs (core.worktree, core.bare), and no reftable. */
-function headInputs(cwd: string, env: GitEnv | undefined, pass: Pass): string[] | undefined {
+function headInputs(cwd: string, env: GitEnv | undefined, pass: Pass): Inputs | undefined {
   const dirs = gitDirsOf(cwd, pass)
   if (!dirs) return undefined
   const head = headPaths(dirs.gitDir, dirs.commonDir, pass)
   if (!head) return undefined
   const { gitDir, commonDir } = dirs
-  const configs = [join(commonDir, "config"), join(gitDir, "config.worktree"), ...userConfigs(env)]
+  const system = systemConfig(env)
+  if (!system) return undefined
+  const configs = [join(commonDir, "config"), join(gitDir, "config.worktree"), ...userConfigs(env), system]
   if (includesConfig(configs, pass)) return undefined
-  return [...dirs.paths, ...head, join(commonDir, "packed-refs"), join(commonDir, "reftable"), ...configs]
+  return { paths: [...dirs.paths, ...head, join(commonDir, "packed-refs"), join(commonDir, "reftable"), ...configs], reals: [gitDir, commonDir] }
 }
 
 /** What decides `worktree list --porcelain` in cwd: `headInputs` for the main worktree (its HEAD in the common directory), the
  *  worktrees directory (its names: which worktrees exist), and for each its gitdir file, HEAD and ref, locked file (its reason), and
  *  the .git its gitdir names (whether it is prunable); undefined for a relative gitdir (git resolves it through symlinks) or any doubt. */
-function listingInputs(cwd: string, env: GitEnv | undefined, pass: Pass): string[] | undefined {
+function listingInputs(cwd: string, env: GitEnv | undefined, pass: Pass): Inputs | undefined {
   const dirs = gitDirsOf(cwd, pass)
   if (!dirs) return undefined
   const { commonDir } = dirs
   const main = headPaths(commonDir, commonDir, pass)
   if (!main) return undefined
-  const configs = [join(commonDir, "config"), join(commonDir, "config.worktree"), ...userConfigs(env)]
+  const system = systemConfig(env)
+  if (!system) return undefined
+  const configs = [join(commonDir, "config"), join(commonDir, "config.worktree"), ...userConfigs(env), system]
   if (includesConfig(configs, pass)) return undefined
   const paths = [...dirs.paths, ...main, join(commonDir, "packed-refs"), join(commonDir, "reftable"), ...configs]
+  // The main worktree is printed from the real common directory, each linked one from its gitdir file's target as git resolves it.
+  const reals = [dirs.gitDir, commonDir]
   const root = join(commonDir, "worktrees")
   paths.push(root)
   const listed = namesOf(root, pass)
@@ -1067,8 +1106,9 @@ function listingInputs(cwd: string, env: GitEnv | undefined, pass: Pass): string
     const head = headPaths(dir, commonDir, pass)
     if (!head) return undefined
     paths.push(target, ...head)
+    reals.push(dirname(target))
   }
-  return paths
+  return { paths, reals }
 }
 
 /** The probe paths read now (or earlier in this call); undefined when any cannot be read. */
@@ -1421,7 +1461,9 @@ async function conversionAnswers(top: string, self: TreeDetail, trees: { path: s
     const dirs = gitDirsOf(top, pass)
     const vars = env ?? process.env
     const xdg = vars.XDG_CONFIG_HOME || (vars.HOME ? join(vars.HOME, ".config") : undefined)
-    const inputs = dirs && [...dirs.paths, ...root.files, ...userConfigs(env), ...(xdg ? [join(xdg, "git", "attributes")] : []), join(dirs.commonDir, "info", "attributes"), join(dirs.commonDir, "config"), join(dirs.gitDir, "config.worktree")]
+    const system = systemConfig(env)
+    const paths = dirs && system && [...dirs.paths, ...root.files, ...userConfigs(env), ...(xdg ? [join(xdg, "git", "attributes")] : []), join(dirs.commonDir, "info", "attributes"), join(dirs.commonDir, "config"), join(dirs.gitDir, "config.worktree"), system, join(dirname(system), "gitattributes")]
+    const inputs = paths && !includesConfig([join(dirs.commonDir, "config"), join(dirs.gitDir, "config.worktree"), ...userConfigs(env), system], pass) ? { paths, reals: [dirs.gitDir, dirs.commonDir] } : undefined
     keepOutput(id, inputs, JSON.stringify(root.files), pass)
     return [{ files: root.files }]
   }

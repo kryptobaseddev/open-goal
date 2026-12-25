@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test"
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { measuredFingerprint, type ProbeSlot } from "../../src/util/git"
@@ -181,4 +181,57 @@ test("T381: a config with an [include] keeps no listing or rev-parse (the includ
   expect(second.fp).toBe(cold(root))
   expect(second.ran.some((line) => line.startsWith("worktree list"))).toBe(true)
   expect(second.ran.some((line) => line.startsWith("rev-parse --is-inside-work-tree"))).toBe(true)
+})
+
+/** A main repository at `<d>/<parent>/main` with one linked worktree at `<d>/wt`, warmed: the second warm call from the linked
+ *  worktree answers from the kept listing and rev-parse. */
+async function moved(parent: string, pointer: (d: string) => string): Promise<{ d: string; wt: string; clean: string }> {
+  const d = join(scratch, `move-${++n}`)
+  mkdirSync(join(d, parent), { recursive: true })
+  const root = join(d, parent, "main")
+  git(d, "init", "-q", "-b", "main", root)
+  writeFileSync(join(root, "a.txt"), "a\n")
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "init")
+  const wt = join(d, "wt")
+  git(root, "worktree", "add", "-q", "-b", `m-${n}`, wt)
+  writeFileSync(join(wt, ".git"), `gitdir: ${join(pointer(d), "main", ".git", "worktrees", "wt")}\n`)
+  await settle()
+  await warm(wt)
+  const second = await warm(wt)
+  expect(kept(second.ran)).toEqual([])
+  expect(second.fp).toBe(cold(wt))
+  return { d, wt, clean: second.fp! }
+}
+
+test("T381: from a linked worktree whose .git points through a symlink, retargeting it to a renamed main is seen, and so is an edit in main", async () => {
+  const { d, wt } = await moved("real1", (d) => {
+    symlinkSync("real1", join(d, "link"))
+    return join(d, "link")
+  })
+  renameSync(join(d, "real1"), join(d, "real2"))
+  unlinkSync(join(d, "link"))
+  symlinkSync("real2", join(d, "link"))
+  await settle()
+  const after = await warm(wt)
+  expect(after.fp).toBe(cold(wt))
+  writeFileSync(join(d, "real2", "main", "a.txt"), "EDITED\n")
+  await settle()
+  const edited = await warm(wt)
+  expect(edited.fp).toBe(cold(wt))
+  expect(edited.fp).not.toBe(after.fp)
+})
+
+test("T381: from a linked worktree, moving main's parent behind a compat symlink at the old path is seen, and so is an edit in main", async () => {
+  const { d, wt } = await moved("par", (d) => join(d, "par"))
+  renameSync(join(d, "par"), join(d, "par2"))
+  symlinkSync("par2", join(d, "par"))
+  await settle()
+  const after = await warm(wt)
+  expect(after.fp).toBe(cold(wt))
+  writeFileSync(join(d, "par2", "main", "a.txt"), "EDITED\n")
+  await settle()
+  const edited = await warm(wt)
+  expect(edited.fp).toBe(cold(wt))
+  expect(edited.fp).not.toBe(after.fp)
 })
