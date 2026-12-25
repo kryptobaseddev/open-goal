@@ -1,38 +1,37 @@
 // T389: a filesystem whose stat line does not move on a write that restores mtime (FAT and exFAT keep ctime == mtime).
-// node:fs is mocked so statSync reports ctime as mtime, as such a filesystem does, so these tests fail on a memo that
-// keeps such a file or that serves the stale-write guard from memory.
-import { expect, mock, test } from "bun:test"
-import * as fsNamespace from "node:fs"
+// The store's stat seam (runStat) is swapped for one that reports times as FAT does, and restored after each test, so
+// nothing leaks into other test files.
+import { afterEach, beforeEach, expect, test } from "bun:test"
+import * as realFs from "node:fs"
+import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { parseContract } from "../../src/contract/parse"
+import { initialRun } from "../../src/engine/state"
+import { runStat, Store } from "../../src/engine/store"
 
-// A snapshot taken before the mock: the mock rebinds the live namespace, and statSync must call the real one.
-const realFs = { ...fsNamespace }
-
-const fatStat = ((path: fsNamespace.PathLike, options?: fsNamespace.StatSyncOptions) => {
-  const st = realFs.statSync(path, options as never) as fsNamespace.Stats | fsNamespace.BigIntStats | undefined
-  if (!st) return st
-  // FAT and exFAT keep times at 10 ms or coarser, and report ctime as mtime.
-  const big = typeof (st as fsNamespace.BigIntStats).mtimeNs === "bigint"
-  const ns = big ? ((st as fsNamespace.BigIntStats).mtimeNs / 10_000_000n) * 10_000_000n : undefined
-  const ms = Math.floor(Number(st.mtimeMs) / 10) * 10
+/** As FAT and exFAT report a file: times at 10 ms, ctime the same as mtime. */
+const fatStat = (path: string): realFs.BigIntStats => {
+  const st = realFs.statSync(path, { bigint: true })
+  const ns = (st.mtimeNs / 10_000_000n) * 10_000_000n
+  const ms = ns / 1_000_000n
   return Object.assign(Object.create(Object.getPrototypeOf(st)), st, {
-    mtime: new Date(ms),
-    ctime: new Date(ms),
-    mtimeMs: big ? BigInt(ms) : ms,
-    ctimeMs: big ? BigInt(ms) : ms,
-    ...(big ? { mtimeNs: ns, ctimeNs: ns } : {}),
+    mtime: new Date(Number(ms)),
+    ctime: new Date(Number(ms)),
+    mtimeMs: ms,
+    ctimeMs: ms,
+    mtimeNs: ns,
+    ctimeNs: ns,
     isFile: () => st.isFile(),
-    isDirectory: () => st.isDirectory(),
-    isSymbolicLink: () => st.isSymbolicLink(),
   })
-}) as typeof fsNamespace.statSync
-mock.module("node:fs", () => ({ ...realFs, statSync: fatStat, default: { ...realFs, statSync: fatStat } }))
-
-const { mkdirSync, mkdtempSync, utimesSync, writeFileSync } = realFs
-const { tmpdir } = await import("node:os")
-const { join } = await import("node:path")
-const { parseContract } = await import("../../src/contract/parse")
-const { initialRun } = await import("../../src/engine/state")
-const { Store } = await import("../../src/engine/store")
+}
+const realStat = runStat.stat
+beforeEach(() => {
+  runStat.stat = fatStat
+})
+afterEach(() => {
+  runStat.stat = realStat
+})
 
 const CONTRACT = (slug: string) =>
   `schema: goal/v1\nid: ${slug}\ntitle: Goal ${slug}\nintent:\n  verbatim: "x"\noutcome: y\nnon_goals: [z]\ncriteria:\n  - id: C1\n    statement: the file exists\n    check: {kind: file, path: f}\nbudget: {turns: 100}\n`

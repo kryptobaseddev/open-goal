@@ -107,6 +107,8 @@ const contractParses = new Map<string, { text: string; adr: string | undefined; 
  *  file's ctime is older than RUN_SETTLED_NS, so a same-size rewrite inside one timestamp tick can never match). */
 const runScans = new Map<string, { text: string; duplicates: string[]; line?: string }>()
 const RUN_SETTLED_NS = 2_000_000_000n
+/** T389: the stat the run-read memo keys on; tests swap it to model a filesystem (FAT reports ctime as mtime). */
+export const runStat: { stat: (path: string) => import("node:fs").BigIntStats } = { stat: (path) => statSync(path, { bigint: true }) }
 
 /** A file's text, or undefined when it cannot be read. */
 function readText(path: string): string | undefined {
@@ -294,7 +296,7 @@ export class Store {
     let line: string | undefined
     let settledAt = false
     try {
-      const st = statSync(path, { bigint: true })
+      const st = runStat.stat(path)
       if (st.isFile()) {
         line = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`
         // A filesystem whose ctime only mirrors mtime (FAT, exFAT) cannot show a write that put mtime back, so such a file is
