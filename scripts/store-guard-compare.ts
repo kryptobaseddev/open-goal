@@ -556,6 +556,27 @@ try {
     "cat > note.md <<EOF\n$(echo ${x:-y}) .cleo/skills\nEOF",
     "cat > note.md <<EOF\n$(echo ${x:-y}) .opencode/notes.txt\nEOF",
   ]
+  // T384: store path in a variable or reached by cd inside a command substitution, outside and inside heredoc bodies.
+  const t384 = [
+    "D=.opencode/goals; echo $(rm -rf $D)",
+    'D=.opencode/goals; echo "$(rm -rf $D)"',
+    "D=.opencode/goals; echo `rm -rf $D`",
+    "D=.opencode/goals/demo/run.json; echo $(echo x > $D)",
+    "D=.opencode/goals; echo $(cp /tmp/x $D)",
+    "cd .opencode && echo $(rm -rf goals)",
+    'cd .opencode && echo "$(rm -rf goals)"',
+    "cd .opencode && echo `rm -rf goals`",
+    "cd .opencode && echo $(echo x > goals/demo/run.json)",
+    "D=.opencode/goals; cat > note.md <<EOF\n$(rm -rf $D)\nEOF",
+    "D=.opencode/goals; cat > note.md <<EOF\n`rm -rf $D`\nEOF",
+    "cd .opencode && cat > note.md <<EOF\n$(rm -rf goals)\nEOF",
+    "cd .opencode && cat > note.md <<EOF\n`rm -rf goals`\nEOF",
+    "D=.opencode/goals\ncat > note.md <<EOF\n$(rm -rf $D)\nEOF",
+    "cd .opencode\ncat > note.md <<EOF\n$(rm -rf goals)\nEOF",
+    "D='.opencode/goals'; echo $(rm -rf $D)",
+    "D=.opencode/goals; echo $(echo $D)",
+    "cd src && echo $(rm -rf build)",
+  ]
   // T376 round 3: the reviewer's 712-command generated hunt repro set (scripts/hunt-guard-forms.ts), every command main
   // refuses and the first T376 head allowed.
   const t376Lost2 = [
@@ -1333,6 +1354,7 @@ try {
   run("T376 mined main write-guard tests", minedMainTests)
   run("T376 round 5 note names, delimiters and target union", t376Round5)
   run("T382 unquoted heredoc substitutions", t382)
+  run("T384 variable and cd context in command substitutions", t384)
   run("T376 round 3 hunt repro set (712)", t376Lost2)
   // T376 round 4: the hunt generator itself is a live gate; any loss outside the listed AC2 note exceptions fails the run.
   run("T376 hunt generator (live gate)", huntCommands(minedMainTests))

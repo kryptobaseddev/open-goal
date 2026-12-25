@@ -1012,3 +1012,30 @@ test("T382 round 3: backslash parity, complex bodies fail closed, quote rules an
     ["unclosed backtick in quoted read pattern", "rg -n \"\\.opencode/goals`\" test/host/x"],
   ] as const) expect(live(command), tag).toEqual([])
 })
+
+test("T384: a store path held in a variable or reached by cd is refused inside command substitutions", () => {
+  const live = (command: string) => t360(command).filter((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
+  for (const [tag, command] of [
+    ["variable rm outside heredoc", "D=.opencode/goals; echo $(rm -rf $D)"],
+    ["variable rm in double quotes", 'D=.opencode/goals; echo "$(rm -rf $D)"'],
+    ["variable rm in backticks", "D=.opencode/goals; echo `rm -rf $D`"],
+    ["variable redirect write", "D=.opencode/goals/demo/run.json; echo $(echo x > $D)"],
+    ["variable cp write", "D=.opencode/goals; echo $(cp /tmp/x $D)"],
+    ["cd relative rm outside heredoc", "cd .opencode && echo $(rm -rf goals)"],
+    ["cd relative rm in double quotes", 'cd .opencode && echo "$(rm -rf goals)"'],
+    ["cd relative rm in backticks", "cd .opencode && echo `rm -rf goals`"],
+    ["cd relative redirect write", "cd .opencode && echo $(echo x > goals/demo/run.json)"],
+    ["variable rm inside heredoc", "D=.opencode/goals; cat > note.md <<EOF\n$(rm -rf $D)\nEOF"],
+    ["variable backtick inside heredoc", "D=.opencode/goals; cat > note.md <<EOF\n`rm -rf $D`\nEOF"],
+    ["cd relative rm inside heredoc", "cd .opencode && cat > note.md <<EOF\n$(rm -rf goals)\nEOF"],
+    ["cd relative backtick inside heredoc", "cd .opencode && cat > note.md <<EOF\n`rm -rf goals`\nEOF"],
+    ["variable set on previous line", "D=.opencode/goals\ncat > note.md <<EOF\n$(rm -rf $D)\nEOF"],
+    ["cd on previous line", "cd .opencode\ncat > note.md <<EOF\n$(rm -rf goals)\nEOF"],
+    ["quoted variable value", "D='.opencode/goals'; echo $(rm -rf $D)"],
+  ] as const) expect(live(command).length, tag).toBeGreaterThan(0)
+  // Reading the variable, or cd with no store write, stays allowed.
+  for (const [tag, command] of [
+    ["variable read", "D=.opencode/goals; echo $(echo $D)"],
+    ["cd elsewhere", "cd src && echo $(rm -rf build)"],
+  ] as const) expect(live(command), tag).toEqual([])
+})

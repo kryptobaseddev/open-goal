@@ -18,7 +18,7 @@ export function targetPaths(tool: string, input: any, goalsRel: readonly string[
  * in-place edit, mv/cp/rm, truncating fd, inline interpreter). `goalsRel` names every store covered, active and legacy. `archives`
  * (T247), among them, are guarded for writes alone: a cp out of one is a read, so only a cp into it counts.
  */
-export function shellWriteTargets(input: string, goalsRel: readonly string[] = [LEGACY_GOALS_REL], engineFiles: readonly string[] = [], cwd = "", archives: readonly string[] = [], projectRoot = "", depth = 0): string[] {
+export function shellWriteTargets(input: string, goalsRel: readonly string[] = [LEGACY_GOALS_REL], engineFiles: readonly string[] = [], cwd = "", archives: readonly string[] = [], projectRoot = "", depth = 0, inherited?: ReadonlyMap<string, ShellVar>): string[] {
   // T380 round 3: a whole safe find expression (safe predicates and read-only -exec readers) is the only allowance.
   if (findAllowanceCommand(input, goalsRel, archives)) return []
   // T360: comments and a note's heredoc body are text, not commands; a body fed to an interpreter or a shell is still read.
@@ -27,8 +27,11 @@ export function shellWriteTargets(input: string, goalsRel: readonly string[] = [
   const bodiesAreData = ac2NoteShape(input)
   const commands = bodiesAreData ? [withoutText(input, false)] : [withoutText(input, true, true), withoutText(input, true, false)]
   const found = new Set<string>()
-  // T382: an unquoted heredoc body runs its $(...) and backtick substitutions; check each as a command (quoted delimiters are literal).
-  if (depth < 4) for (const sub of unquotedHeredocSubstitutions(input, goalsRel, archives)) for (const path of shellWriteTargets(sub, goalsRel, engineFiles, cwd, archives, projectRoot, depth + 1)) found.add(path)
+  // T382/T384: $(...) and backtick substitutions (shell code and unquoted heredoc bodies) run as commands with the variables
+  // and cwd at that point; check each recursively (quoted heredoc bodies are literal).
+  if (depth < 4) for (const event of commandSubstitutionEvents(input, goalsRel, archives, cwd, inherited)) {
+    for (const path of shellWriteTargets(event.content, goalsRel, engineFiles, event.cwd, archives, projectRoot, depth + 1, event.vars)) found.add(path)
+  }
   for (const command of new Set(commands)) {
   // Engine-only files outside the project (lineage store): matched by name wherever the command puts it, write-shaped uses only; returned as real path.
   for (const file of new Set(engineFiles)) {
@@ -79,8 +82,8 @@ export function shellWriteTargets(input: string, goalsRel: readonly string[] = [
   }
   // T380 round 3: main's decision runs through the unmodified main parser; the enhanced parse is a separate pass whose
   // findings are unioned with it, so new parsing can only add refusals (the safe-find allowance returned above).
-  for (const path of resolvedWriteTargets(input, goalsRel, cwd, archives, 0, projectRoot)) found.add(path)
-  for (const path of resolvedWriteTargets(input, goalsRel, cwd, archives, 0, projectRoot, undefined, true)) found.add(path)
+  for (const path of resolvedWriteTargets(input, goalsRel, cwd, archives, 0, projectRoot, inherited)) found.add(path)
+  for (const path of resolvedWriteTargets(input, goalsRel, cwd, archives, 0, projectRoot, inherited, true)) found.add(path)
   return [...found]
 }
 
@@ -941,16 +944,27 @@ const extractSubstitutions = (text: string, bodyText: boolean): string[] => {
   }
   return out
 }
-/** T382 round 3: substitutions in unquoted heredoc bodies. Complex bodies ($', ${, or a nested << in a substitution) that
- *  mention a store path (or a static variable assigned one) fail closed; ambiguous quotes at a line end do the same.
- *  Known limits shared with main: rm -rf inside <(...), escaped nested backticks, and echo "$(...)" outside a heredoc. */
-const unquotedHeredocSubstitutions = (command: string, goalsRel: readonly string[], archives: readonly string[]): string[] => {
-  const subs: string[] = []
+type ShellVar = { value?: string; raw: string }
+type SubEvent = { content: string; cwd: string; vars: Map<string, ShellVar> }
+/** T382/T384: command substitutions in shell code and in unquoted heredoc bodies, with the shell variables and cwd at
+ *  that point (a static assignment before it, or a cd before it, carries into the substitution). */
+const commandSubstitutionEvents = (command: string, goalsRel: readonly string[], archives: readonly string[], initialCwd: string, inherited?: ReadonlyMap<string, ShellVar>): SubEvent[] => {
   const stores = [...new Set([...goalsRel, ...archives])]
-  const mayRun = command.includes("$(") || command.includes("<<") || command.includes("`")
+  const mayRun = command.includes("$(") || command.includes("`") || command.includes("<<") || (command.includes("$") && /\\\r?\n/.test(command))
   if (!mayRun && !stores.some((dir) => command.includes(dir))) return []
+  const events: SubEvent[] = []
+  const vars = new Map<string, ShellVar>(inherited ? [...inherited] : [])
+  let cwd = initialCwd
+  let i = 0
+  let pending: { delim: string; quoted: boolean; stripTabs: boolean; cwd: string; vars: Map<string, ShellVar> }[] = []
+  let tokens: string[] = []
+  let token = ""
+  let tokenStarted = false
+  const pushToken = () => { if (tokenStarted) { tokens.push(token); token = ""; tokenStarted = false } }
+  const snapshot = () => new Map(vars)
+  const addSub = (content: string) => { events.push({ content, cwd, vars: snapshot() }) }
   const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-  const storeIn = (text: string): string[] => {
+  const storeIn = (text: string, _ctxCwd: string): string[] => {
     const out: string[] = []
     for (const dir of stores) {
       // Fail-closed "mentions a store path" is the store folder itself, never its parent folder (which would match
@@ -959,21 +973,15 @@ const unquotedHeredocSubstitutions = (command: string, goalsRel: readonly string
     }
     return out
   }
-  const varStores = new Map<string, string[]>()
-  for (const m of command.matchAll(/(?:^|[;\n&|]\s*)(?:export\s+|local\s+|readonly\s+|declare\s+)?([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|[^\s;&|()<>]+)/g)) {
-    const value = m[2]!.replace(/^(['"])([\s\S]*)\1$/, "$2")
-    const hits = storeIn(value)
-    if (hits.length) varStores.set(m[1]!, hits)
-  }
-  const matchedStores = (text: string): string[] => {
-    const hits = new Set(storeIn(text))
-    for (const [name, dirs] of varStores) {
-      if (text.includes("$" + name) || text.includes("${" + name)) for (const dir of dirs) hits.add(dir)
+  const matchedStores = (text: string, ctxCwd: string, ctxVars: Map<string, ShellVar>): string[] => {
+    const hits = new Set(storeIn(text, ctxCwd))
+    for (const [name, v] of ctxVars) {
+      if (v.value && (text.includes("$" + name) || text.includes("${" + name))) for (const dir of storeIn(v.value, ctxCwd)) hits.add(dir)
     }
     return [...hits]
   }
-  const forceRefuse = (text: string) => {
-    for (const dir of matchedStores(text)) subs.push(`rm -rf ${dir}`)
+  const forceRefuse = (text: string, ctxCwd = cwd, ctxVars = snapshot()) => {
+    for (const dir of matchedStores(text, ctxCwd, ctxVars)) events.push({ content: `rm -rf ${dir}`, cwd: ctxCwd, vars: new Map(ctxVars) })
   }
   const scanQuoted = (start: number, kind: "single" | "double" | "ansi"): { end: number; ambiguous: boolean } => {
     let j = kind === "ansi" ? start + 2 : start + 1
@@ -995,6 +1003,7 @@ const unquotedHeredocSubstitutions = (command: string, goalsRel: readonly string
       if (ch === "$" && command[j + 1] === "(") {
         const r = readCommandSub(command, j + 1)
         if (command[r.end] !== ")") return { end: command.length, ambiguous: true }
+        addSub(r.content)
         j = r.end + 1
         continue
       }
@@ -1008,6 +1017,7 @@ const unquotedHeredocSubstitutions = (command: string, goalsRel: readonly string
         const r = readBacktick(command, j)
         // An unclosed backtick is a shell syntax error (nothing runs); treat it literally rather than fail closed on text.
         if (command[r.end] !== "`") { j++; continue }
+        addSub(r.content)
         j = r.end + 1
         continue
       }
@@ -1015,37 +1025,110 @@ const unquotedHeredocSubstitutions = (command: string, goalsRel: readonly string
     }
     return { end: command.length, ambiguous: true }
   }
-  let i = 0
-  let pending: { delim: string; quoted: boolean; stripTabs: boolean }[] = []
+  const expandSimple = (s: string): string | undefined => {
+    let out = ""
+    for (let k = 0; k < s.length; k++) {
+      if (s[k] !== "$") { out += s[k]!; continue }
+      const m = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/.exec(s.slice(k))
+      if (!m) { out += "$"; continue }
+      const v = vars.get(m[1]!)
+      if (v?.value === undefined) return undefined
+      out += v.value
+      k += m[0].length - 1
+    }
+    return out
+  }
+  const finalizeCommand = () => {
+    pushToken()
+    let t = tokens
+    tokens = []
+    while (t.length && NAME_KEYWORDS.test(t[0]!)) t = t.slice(1)
+    const assignments: string[] = []
+    while (t.length && NAME_VALUE.test(t[0]!)) assignments.push(t.shift()!)
+    if (/^(?:export|local|readonly|declare)$/.test(t[0] ?? "")) { t.shift(); while (t.length && NAME_VALUE.test(t[0]!)) assignments.push(t.shift()!) }
+    if (!t.length) {
+      for (const a of assignments) {
+        const [, name, rawVal] = NAME_VALUE.exec(a)!
+        vars.set(name!, { value: expandSimple(rawVal!), raw: rawVal! })
+      }
+      return
+    }
+    const cmd = t[0]!
+    if (cmd === "cd" || cmd === "pushd") {
+      const arg = t.slice(1).find((a) => a === "-" || !a.startsWith("-"))
+      if (arg && arg !== "-") {
+        const value = expandSimple(arg)
+        if (value) cwd = value.startsWith("/") ? normalize(value) : normalize(cwd ? join(cwd, value) : value)
+      }
+    }
+  }
+  const eventsFromBody = (body: string, ctx: { cwd: string; vars: Map<string, ShellVar> }) => {
+    for (const content of extractSubstitutions(body, true)) events.push({ content, cwd: ctx.cwd, vars: new Map(ctx.vars) })
+  }
+  const readHeredoc = (at: number) => {
+    let j = at + 2
+    let stripTabs = false
+    if (command[j] === "-") { stripTabs = true; j++ }
+    while (command[j] === " " || command[j] === "\t") j++
+    let k = j
+    let raw = ""
+    while (k < command.length && !/[\s;&|<>()]/.test(command[k]!)) {
+      const ch = command[k]!
+      if (ch === "'" || ch === '"') {
+        const end = command.indexOf(ch, k + 1)
+        if (end < 0) { k = command.length; break }
+        raw += command.slice(k, end + 1)
+        k = end + 1
+      } else if (ch === "\\" && k + 1 < command.length) { raw += command.slice(k, k + 2); k += 2 }
+      else { raw += ch; k++ }
+    }
+    const delim = raw.replace(/['"\\]/g, "")
+    if (delim) pending.push({ delim, quoted: /['"\\]/.test(raw), stripTabs, cwd, vars: snapshot() })
+    i = k
+  }
   while (i < command.length) {
     const c = command[i]!
-    if (c === "\\") { i += 2; continue }
+    if (c === "\\") {
+      if (command[i + 1] === "\n") { i += 2; continue }
+      if (command[i + 1] === "\r" && command[i + 2] === "\n") { i += 3; continue }
+      token += command[i + 1] ?? ""
+      tokenStarted = true
+      i += 2
+      continue
+    }
     if (c === "$" && command[i + 1] === "'") {
       const q = scanQuoted(i, "ansi")
       if (q.ambiguous) forceRefuse(command.slice(i))
+      token += command.slice(i + 2, q.end - 1)
+      tokenStarted = true
       i = q.end
       continue
     }
     if (c === "'") {
       const q = scanQuoted(i, "single")
       if (q.ambiguous) forceRefuse(command.slice(i))
+      token += command.slice(i + 1, q.end - 1)
+      tokenStarted = true
       i = q.end
       continue
     }
     if (c === '"') {
       const q = scanQuoted(i, "double")
       if (q.ambiguous) forceRefuse(command.slice(i))
+      token += command.slice(i + 1, q.end - 1)
+      tokenStarted = true
       i = q.end
       continue
     }
     if (c === "$" && command[i + 1] === "{") {
       const end = skipBrace(command, i + 1)
       if (end >= command.length && command[end - 1] !== "}") forceRefuse(command.slice(i))
+      token += "\x05"
+      tokenStarted = true
       i = end
       continue
     }
-    if (c === "#" && (i === 0 || /[\s;&|()]/.test(command[i - 1]!))) { const end = command.indexOf("\n", i); i = end < 0 ? command.length : end; continue }
-    // T382 round 2/3: arithmetic ((...)) / $((...)) and obsolete $[...] shifts are never heredocs.
+    if (c === "#" && !tokenStarted && (i === 0 || /[\s;&|()<>]/.test(command[i - 1]!))) { const end = command.indexOf("\n", i); i = end < 0 ? command.length : end; continue }
     if ((c === "$" && command.startsWith("$((", i)) || (c === "(" && command.startsWith("((", i))) {
       let depth = 0
       let j = c === "$" ? i + 1 : i
@@ -1064,40 +1147,28 @@ const unquotedHeredocSubstitutions = (command: string, goalsRel: readonly string
     if (c === "$" && command[i + 1] === "(") {
       const r = readCommandSub(command, i + 1)
       if (command[r.end] !== ")") forceRefuse(command.slice(i))
+      else addSub(r.content)
+      token += "\x05"
+      tokenStarted = true
       i = r.end + 1
       continue
     }
     if (c === "`") {
       const r = readBacktick(command, i)
       if (command[r.end] !== "`") { i++; continue }
+      addSub(r.content)
+      token += "\x05"
+      tokenStarted = true
       i = r.end + 1
       continue
     }
-    // T382 round 2: <<< is a here-string, never a heredoc (also do not match the last two of three '<').
     if (c === "<" && command.startsWith("<<", i) && command[i + 2] !== "<" && command[i - 1] !== "<") {
-      let j = i + 2
-      let stripTabs = false
-      if (command[j] === "-") { stripTabs = true; j++ }
-      while (command[j] === " " || command[j] === "\t") j++
-      let k = j
-      let raw = ""
-      while (k < command.length && !/[\s;&|<>()]/.test(command[k]!)) {
-        const ch = command[k]!
-        if (ch === "'" || ch === '"') {
-          const end = command.indexOf(ch, k + 1)
-          if (end < 0) { k = command.length; break }
-          raw += command.slice(k, end + 1)
-          k = end + 1
-        } else if (ch === "\\" && k + 1 < command.length) { raw += command.slice(k, k + 2); k += 2 }
-        else { raw += ch; k++ }
-      }
-      const delim = raw.replace(/['"\\]/g, "")
-      if (delim) pending.push({ delim, quoted: /['"\\]/.test(raw), stripTabs })
-      i = k
+      readHeredoc(i)
       continue
     }
     if (c === "\n") {
       i++
+      finalizeCommand()
       for (const h of pending) {
         const body: string[] = []
         while (i <= command.length) {
@@ -1105,7 +1176,6 @@ const unquotedHeredocSubstitutions = (command: string, goalsRel: readonly string
           const line = command.slice(i, nl < 0 ? command.length : nl)
           const compared = h.stripTabs ? line.replace(/^\t+/, "") : line
           if (compared === h.delim) { i = nl < 0 ? command.length : nl + 1; break }
-          // T382 round 2: with no closing delimiter line, the body runs to end of input; check its last line too.
           if (nl < 0) { body.push(line); i = command.length; break }
           body.push(line)
           i = nl + 1
@@ -1113,16 +1183,29 @@ const unquotedHeredocSubstitutions = (command: string, goalsRel: readonly string
         if (!h.quoted) {
           const bodyText = body.join("\n")
           const complex = /\$'|\$\{/.test(bodyText) || /(?:\$\((?!\()|`)[\s\S]*<</.test(bodyText)
-          if (complex) forceRefuse(bodyText)
-          else subs.push(...extractSubstitutions(bodyText, true))
+          if (complex) forceRefuse(bodyText, h.cwd, h.vars)
+          else eventsFromBody(bodyText, h)
         }
       }
       pending = []
       continue
     }
+    if (c === ";" || c === "&" || c === "|" || c === "(" || c === ")") {
+      if (c === "&" && (command[i + 1] === ">" || command[i - 1] === ">" || command[i - 1] === "<")) { i++; continue }
+      if (c === "|" && command[i + 1] === "|") i += 2
+      else if (c === "&" && command[i + 1] === "&") i += 2
+      else if (c === ";" && command[i + 1] === ";") i += 2
+      else i++
+      finalizeCommand()
+      continue
+    }
+    if (c === " " || c === "\t" || c === "\r" || c === "<" || c === ">") { pushToken(); i++; continue }
+    token += c
+    tokenStarted = true
     i++
   }
-  return subs
+  finalizeCommand()
+  return events
 }
 
 /**
