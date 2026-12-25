@@ -210,13 +210,13 @@ Note that 0.13.1 ticked another session's goal as its own: it returned a continu
 
 `bun scripts/bench-bin-startup.ts` measures the cut. On each node binary it finds, it interleaves spawns of three things: an empty script, the previous bin (`dist/cli.js` and its siblings at `--old-ref`, by default the fixed pre-T385 commit `1e71c865b2c1`, so the script keeps working after the merge) and this build's bin. Each bin runs `tick` with a Stop JSON on stdin, in a project with no goal store. The binaries are the `PATH` node, `/opt/homebrew/bin/node`, an official build of the same version from mise or nvm, and any `--node <path>`. A bin's own cost is its median minus the empty script's median on the same binary. The script fails unless both bins give identical stdout, stderr and exit code, and unless every binary's cut is at least `--threshold` percent (default 20).
 
-This run used 25 rounds, Node 26.12.1, Apple silicon and a loaded machine, with the previous bin from `1e71c865b2c1`:
+This run used the default 41 rotating rounds, Node 26.12.1, Apple silicon and a loaded machine. The previous bin came from `1e71c86` (`1e71c865b2c1`), the last main commit before T385:
 
 | `node` | empty script | old bin | new bin | own cost, old → new | cut |
 |---|---|---|---|---|---|
-| `PATH` node (mise shim → Homebrew, the Stop bench's `node`) | 100.2 ms | 117.9 ms | 113.3 ms | 17.7 → 13.0 ms | 26.4% |
-| Homebrew `/opt/homebrew/bin/node` | 87.2 ms | 104.4 ms | 98.5 ms | 17.2 → 11.3 ms | 34.5% |
-| official build (mise install) | 26.8 ms | 44.5 ms | 38.1 ms | 17.7 → 11.3 ms | 36.3% |
+| `PATH` node (mise shim → Homebrew, the Stop bench's `node`) | 103.1 ms | 119.6 ms | 114.0 ms | 16.5 → 10.8 ms | 34.3% |
+| Homebrew `/opt/homebrew/bin/node` | 88.8 ms | 104.2 ms | 99.7 ms | 15.4 → 10.9 ms | 29.3% |
+| official build (mise install) | 26.9 ms | 43.4 ms | 38.5 ms | 16.5 → 11.6 ms | 29.5% |
 
 The bench is load-sensitive, because it compares differences of a few milliseconds between spawns of about 25 to 125 ms. Across the runs so far, here and in review, typical cuts were about 25 to 55%. One run on a heavily loaded machine gave 15.6% on Homebrew and printed FAIL; a rerun on a quieter machine is the check. The spawn order rotates each round, and the default is 41 rounds.
 
