@@ -114,12 +114,17 @@ test("a paused run of the same work is refused as repair, naming the stopped goa
   } finally { await host.stop() }
 }, 90000)
 
-test("a blocked run of the same work is refused as repair, naming the stopped goal/run/lock", async () => {
-  const host = await goalHost(worker("block"), { ".opencode/goals/existing/goal.yaml": goal("existing") })
+test("a blocked run of the same work is refused as repair, naming the stopped goal/run/lock (legacy blocked status)", async () => {
+  const host = await goalHost(worker(), { ".opencode/goals/existing/goal.yaml": goal("existing") })
   try {
     const owner = await newSession(host)
     await host.client.session.command({ sessionID: owner, name: "goal", text: "start existing" } as never)
-    const existing = await waitStatus(host, ["blocked"], 90000, "existing")
+    const existing = await waitStatus(host, ["waiting"], 30000, "existing")
+    // T407: the loop no longer stops a run as blocked; seed a legacy blocked run.json so triage's blocked path stays covered.
+    await host.client.session.command({ sessionID: owner, name: "goal", text: "pause" } as never)
+    await waitStatus(host, ["paused"], 20000, "existing")
+    const disk = JSON.parse(await host.readProject(".opencode/goals/existing/run.json"))
+    await Bun.write(join(host.project, ".opencode/goals/existing/run.json"), JSON.stringify({ ...disk, status: "blocked", reason: "missing-ledger-token: the ledger export token is absent", updatedAt: Date.now() + 5000 }, null, 2))
     await writeCandidate(host)
 
     const text = await refusal(host, "repair")
@@ -130,7 +135,7 @@ test("a blocked run of the same work is refused as repair, naming the stopped go
     expect((await triageLedger(host))[0]).toMatchObject({ decision: "repair", targets: [{ slug: "existing", runId: existing.runId, lock: existing.lock, status: "blocked" }] })
     await noCandidateLaunch(host)
   } finally { await host.stop() }
-}, 150000)
+}, 90000)
 
 test("an existing draft of the same work is refused as continue, naming the draft and its lock (no invented run)", async () => {
   const host = await goalHost(worker(), {
