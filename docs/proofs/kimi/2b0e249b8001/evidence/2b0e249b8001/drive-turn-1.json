@@ -1,0 +1,5 @@
+{
+  "turn": 1,
+  "tail": "verdict",
+  "prompt": "<goal_status turn=\"1\" run=\"2b0e249b8001\">\nThe host checked your completion claim and it did not pass. Fix what the verdict below names, then run `ocg claim --summary \"<what changed>\" --evidence C1=\"<note>\"` again with fresh evidence.\nBudget: turns 1/40 · wall 0m/3h\nCriteria: ✓ C1 (host)  ✓ C2 (host)  ✗ C3 (host)  ✗ C4 (host)\nHOST VERDICT (turn 1):\n  C3 FAILED [host] second.txt exists after the first verification and states turn: 2\n    second.txt does not exist\n  C4 FAILED [host] second.txt exists after the first verification and states turn: 2\n    second.txt not found\n</goal_status>"
+}
