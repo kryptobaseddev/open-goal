@@ -52,15 +52,36 @@ export function recordClaim(host: WorkerToolHost, state: RunState, args: any) {
   return "Claim recorded. End your turn now; the host will verify it and either complete the goal or return a verdict."
 }
 
-/** goal_block on a run `modelCan(state, "block")` allows. */
+/** goal_block on a run `modelCan(state, "block")` allows. T407: a blocker never stops the run; the loop schedules an
+ *  unblock turn and the host asks the lead/peers for help once the repeat threshold is crossed. */
 export function reportBlocker(host: WorkerToolHost, state: RunState, args: any) {
   const key = String(args.key).toLowerCase().replace(/[^a-z0-9-]+/g, "-").slice(0, 80)
-  const same = state.blocker?.key === key && state.blocker.lastTurn >= state.turn - 1
-  state.blocker = { key, count: same ? state.blocker!.count + (state.blocker!.lastTurn === state.turn ? 0 : 1) : 1, reason: String(args.reason).slice(0, 500), ...(args.needs ? { needs: String(args.needs) } : {}), lastTurn: state.turn }
+  // T407 review HIGH: the same blocker key keeps its count and unblock attempts across every report, including
+  // repeated calls in one turn and reports on non-consecutive turns; only a different key starts a new blocker.
+  const same = state.blocker?.key === key
+  const count = same ? state.blocker!.count + (state.blocker!.lastTurn === state.turn ? 0 : 1) : 1
+  state.blocker = {
+    key,
+    count,
+    reason: String(args.reason).slice(0, 500),
+    ...(args.needs ? { needs: String(args.needs) } : {}),
+    lastTurn: state.turn,
+    unblocks: same ? (state.blocker!.unblocks ?? 0) : 0,
+  }
   host.persist(state, { announce: [{ type: "block", key, count: state.blocker.count, reason: state.blocker.reason }] })
   return state.blocker.count >= host.blockerRepeats
-    ? "Blocker confirmed. The goal will stop and ask the owner when this turn ends."
+    ? `Blocker recorded (${state.blocker.count}/${host.blockerRepeats}): the goal stays live. The host will schedule an unblock turn and ask the lead/peer agents for help. Keep independent work moving, try a workaround, and call goal_unblock when it is resolved.`
     : `Blocker noted (${state.blocker.count}/${host.blockerRepeats}). Continue with any work that does not depend on it.`
+}
+
+/** goal_unblock on a run `modelCan(state, "unblock")` allows: clear the reported blocker and its unblock counter. */
+export function clearBlocker(host: WorkerToolHost, state: RunState) {
+  if (!state.blocker) return "No blocker was recorded on this goal; nothing to clear."
+  const key = state.blocker.key
+  state.blocker = undefined
+  state.turnFacts.goalCalls += 1
+  host.persist(state, { announce: [{ type: "unblocked", key, turn: state.turn }] })
+  return `Blocker "${key}" cleared. The goal continues toward the outcome; no unblock turns will be scheduled unless a blocker is reported again.`
 }
 
 /** goal_flag on a run `modelCan(state, "flag")` allows. */

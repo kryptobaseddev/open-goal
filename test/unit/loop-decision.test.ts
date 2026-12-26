@@ -65,13 +65,21 @@ describe("the pure loop decision (v0.6.0)", () => {
     })
   })
 
-  test("a repeated blocker stops the run for the owner", () => {
+  test("a repeated blocker schedules an unblock turn with backoff and NEVER stops the run (T407)", () => {
     const blocker = { key: "missing-key", count: 3, reason: "no stripe key", needs: "credential" as const, lastTurn: 4 }
-    const action = decide(state({ turn: 5, blocker }), signals(), limits)
-    expect(action).toMatchObject({ kind: "stop", status: "blocked", code: "blocked" })
-    expect((action as { reason: string }).reason).toContain("missing-key")
-    // below the threshold it keeps going
+    expect(decide(state({ turn: 5, blocker }), signals(), limits)).toEqual({ kind: "schedule", tail: "unblock", delayMs: 3_000 })
+    // below the threshold it keeps going normally
     expect(decide(state({ turn: 5, blocker: { ...blocker, count: 2 } }), signals(), limits)).toMatchObject({ kind: "schedule", tail: "continue" })
+    // each scheduled attempt doubles the delay, capped at one hour
+    expect(decide(state({ turn: 5, blocker: { ...blocker, unblocks: 1 } }), signals(), limits)).toEqual({ kind: "schedule", tail: "unblock", delayMs: 6_000 })
+    expect(decide(state({ turn: 5, blocker: { ...blocker, unblocks: 3 } }), signals(), limits)).toEqual({ kind: "schedule", tail: "unblock", delayMs: 24_000 })
+    expect(decide(state({ turn: 5, blocker: { ...blocker, unblocks: 20 } }), signals(), limits)).toEqual({ kind: "schedule", tail: "unblock", delayMs: 60 * 60_000 })
+    // an explicit wait is honoured ahead of unblock
+    expect(decide(state({ turn: 5, blocker, wait: { until: 50_000, reason: "waiting for an answer" } }), signals({ now: 40_000 }), limits)).toEqual({
+      kind: "schedule", tail: "continue", delayMs: 10_000, waiting: { reason: "waiting for an answer" },
+    })
+    // an exhausted budget still wraps up and stops (a separate owner-set safety, not the blocker)
+    expect(decide(state({ turn: 5, blocker }), signals({ budgetRatio: 1 }), limits)).toEqual({ kind: "admit", tail: "wrapup" })
   })
 
   test("the budget admits ONE wrap-up turn, then stops", () => {

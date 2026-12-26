@@ -135,27 +135,25 @@ autonomy: {level: standard}
   } finally { await host.stop() }
 }, 120000)
 
-test("level: standard still stops for a real blocker and asks the owner", async () => {
-  const asked = new Set<string>()
-  const worker = script((req, turn) => {
-    const answer = decisionAnswer(req, asked)
-    if (answer) return answer
+test("level: standard keeps a real blocker live and schedules an unblock turn instead of stopping (T407)", async () => {
+  const worker = script((_req, turn) => {
     if (turn.results === 0)
       return { toolCalls: [{ name: "goal_block", args: { key: "missing-deploy-credential", reason: "the deploy needs an owner credential", needs: "credential" } }] }
-    return { text: "Blocked on the owner." }
+    return { text: "Working around the missing deploy credential." }
   })
   const host = await goalHost(worker, { ".opencode/goals/demo/goal.yaml": LEVEL("standard") })
   try {
     const sid = await newSession(host)
     await host.client.session.command({ sessionID: sid, name: "goal", text: "start demo" } as never)
-    const blocked = await waitStatus(host, ["blocked"], 60000)
-    expect(blocked.blocker?.key).toBe("missing-deploy-credential")
-    const form = await until(async () => {
-      const forms: any[] = await (host.client.session.form as any).list({ sessionID: sid })
-      return forms.find((f) => JSON.stringify(f).includes("Goal blocked"))
-    }, 20000)
-    expect(form).toBeDefined()
-    expect((await ledger(host)).some((e) => e.type === "blocked" && e.blocker?.key === "missing-deploy-credential")).toBe(true)
+    const unblock = await until(async () => (await ledger(host)).find((e) => e.type === "unblock"), 60000, 250)
+    expect(unblock).toMatchObject({ key: "missing-deploy-credential", count: 3, attempt: 1 })
+    const current = await run(host)
+    expect(current.status).toBe("running")
+    expect(current.blocker?.key).toBe("missing-deploy-credential")
+    // No owner "blocked" form or decision was raised; the goal stays live and unblock turns continue.
+    const forms: any[] = await (host.client.session.form as any).list({ sessionID: sid })
+    expect(forms.some((form) => JSON.stringify(form).includes("Goal blocked"))).toBe(false)
+    expect((await ledger(host)).some((e) => e.type === "blocked" || e.type === "decision")).toBe(false)
   } finally { await host.stop() }
 }, 120000)
 

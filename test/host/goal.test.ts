@@ -115,19 +115,25 @@ describe("goal loop on a real OpenCode 2 host", () => {
     }
   }, 90000)
 
-  test("the same blocker three turns in a row blocks the goal", async () => {
+  test("the same blocker three turns in a row keeps the goal live and schedules an unblock turn (T407)", async () => {
     const host = await goalHost(
       script((_req, turn) => {
         if (turn.results === 0) return { toolCalls: [{ name: "goal_block", args: { key: "missing-token", reason: "need the API token", needs: "credential" } }] }
-        return { text: "Blocked." }
+        return { text: "Working around the missing token." }
       }),
     )
     try {
       const sessionID = await newSession(host)
       await host.client.session.command({ sessionID, name: "goal", text: "start demo" } as any)
-      const blocked = await waitStatus(host, ["blocked", "paused"], 60000)
-      expect(blocked.status).toBe("blocked")
-      expect(blocked.blocker).toMatchObject({ key: "missing-token", count: 3 })
+      const unblock = await until(async () => (await ledger(host)).find((e) => e.type === "unblock"), 60000, 250)
+      expect(unblock).toMatchObject({ key: "missing-token", count: 3, attempt: 1 })
+      const current = await run(host)
+      expect(current.status).toBe("running")
+      expect(current.blocker).toMatchObject({ key: "missing-token", count: 3, unblocks: 1 })
+      expect((await ledger(host)).some((e) => e.type === "blocked")).toBe(false)
+      // the next turn the agent receives is the unblock prompt, not a stop
+      const prompt = await until(() => host.fixture.requests.find((r) => JSON.stringify(r.messages).includes("The goal is NOT stopped")), 30000)
+      expect(prompt).toBeDefined()
     } finally {
       await host.stop()
     }

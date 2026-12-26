@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { until } from "./harness"
-import { goalHost, newSession, run, script, waitStatus } from "./goal.helpers"
+import { goalHost, ledger, newSession, run, script, waitStatus } from "./goal.helpers"
 import { GoalRpc } from "../../src/rpc"
 
 // T050 — decision dialogs at every decision point. The engine emits a
@@ -59,7 +59,7 @@ plan:
   - {id: S1, title: Write done.txt, proves: [C1]}
 `
 
-/** Blocks once per turn; the third block trip sets status blocked. */
+/** Blocks once per turn; T407 keeps the goal live and schedules unblock turns. */
 const blockerWorker = () => (req: any, turn: { trigger: string; results: number }) => {
   if (turn.results === 0) return { toolCalls: [{ name: "goal_block", args: { key: "missing-credential", reason: "the deploy token (DEPLOY_TOKEN) is absent", needs: "credential" } }] }
   return { text: "Still blocked; nothing else to do." }
@@ -177,7 +177,7 @@ plan:
     }
   }, 200000)
 
-  test("blocked emits its decision with the blocker key and needs; a failed owner verify on a stopped goal emits paused-after-verdict", async () => {
+  test("a repeated blocker emits no blocked decision (it stays live, T407); a failed owner verify on a stopped goal emits paused-after-verdict", async () => {
     const host = await goalHost(script(blockerWorker(), verifierProven), { ".opencode/goals/blocky/goal.yaml": BLOCK_GOAL })
     try {
       const goalRpc = (host.client as any).rpc(GoalRpc)
@@ -185,16 +185,16 @@ plan:
       const off = goalRpc.events.on("decision", (event: any) => decisions.push(event.data))
       const sessionID = await newSession(host)
       await host.client.session.command({ sessionID, name: "goal", text: "start blocky" } as any)
-      await waitStatus(host, ["blocked", "paused"], 90000, "blocky")
-      const blocked = await until(() => decisions.find((d) => d.kind === "blocked"), 10000)
-      expect(blocked.message).toContain("missing-credential")
-      expect(blocked.message).toContain("DEPLOY_TOKEN")
-      expect(blocked.choices.some((c: any) => c.act === "resume")).toBe(true)
-      expect(blocked.choices.some((c: any) => c.act === "abort")).toBe(true)
+      const unblock = await until(async () => (await ledger(host, "blocky")).find((e) => e.type === "unblock"), 90000, 250)
+      expect(unblock).toMatchObject({ key: "missing-credential", attempt: 1 })
+      expect((await run(host, "blocky")).status).toBe("running")
+      expect(decisions.some((d) => d.kind === "blocked")).toBe(false)
 
-      // paused-after-verdict: the owner verifies the stopped goal; C1's file is absent
+      // paused-after-verdict: the owner pauses the live goal, then verifies it; C1's file is absent
+      await host.client.session.command({ sessionID, name: "goal", text: "pause" } as any)
+      await waitStatus(host, ["paused"], 20000, "blocky")
       await host.client.session.command({ sessionID, name: "goal", text: "verify" } as any)
-      const verdict = await until(() => decisions.find((d) => d.kind === "paused-after-verdict"), 15000)
+      const verdict = await until(() => decisions.find((d) => d.kind === "paused-after-verdict"), 20000)
       expect(verdict.message).toContain("Verification did not pass")
       expect(verdict.choices.some((c: any) => c.act === "resume")).toBe(true)
       expect(verdict.choices.some((c: any) => c.act === "amend")).toBe(true)

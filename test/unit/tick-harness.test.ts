@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
@@ -58,6 +58,40 @@ describe("the dispatcher names the harness (C3)", () => {
     expect(h.runs.get(SLUG)!.harness).toEqual({ name: "claude", version: null, capabilities: null })
     expect(harnessEvent(h.events)).toEqual({ type: "harness", name: "claude", version: null, capabilities: null, source: "tick" })
     expect(result.log.join(" ")).toContain("recorded harness claude")
+  })
+
+  test("T407: a repeated blocker in a Stop tick schedules an unblock continuation and keeps the run live", async () => {
+    const state = run({ turn: 4, blocker: { key: "missing-token", count: 3, reason: "need the token", needs: "credential", lastTurn: 3 } })
+    const h = storeOf(state)
+    const result = await tick({ root: project(), store: h.store, payload: stop, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "claude-code" } })
+    const live = h.runs.get(SLUG)!
+    expect(live.status).toBe("running")
+    expect(live.blocker).toMatchObject({ key: "missing-token", count: 3, unblocks: 1 })
+    expect(h.events.find((e) => e.type === "unblock")).toMatchObject({ key: "missing-token", count: 3, attempt: 1 })
+    expect(h.events.some((e) => e.type === "blocked")).toBe(false)
+    expect(result.stdout).toContain('"decision":"block"')
+    expect(result.stdout).toContain("The goal is NOT stopped")
+    expect(result.stdout).not.toContain("goal_block")
+  })
+
+  test("T407: a Stop tick asks the lead once over AgentMBX when its first unblock turn is scheduled", async () => {
+    const binDir = mkdtempSync(join(tmpdir(), "ocg-tick-peer-"))
+    dirs.push(binDir)
+    const sentLog = join(binDir, "sent.log")
+    const agentmbx = join(binDir, "agentmbx")
+    writeFileSync(agentmbx, `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(sentLog)}\necho '{"id":"01TESTTICKUNBLOCK000000000001"}'\n`, { mode: 0o755 })
+    const state = run({ turn: 4, blocker: { key: "missing-token", count: 3, reason: "need the token", needs: "credential", lastTurn: 3 } })
+    const h = storeOf(state)
+    const result = await tick({
+      root: project(), store: h.store, payload: stop, fingerprint: () => undefined, now: 10,
+      env: { CLEO_HOOK_PROVIDER: "claude-code", OCGOAL_PEER_BIN: agentmbx, OCGOAL_PEER_IDENTITY: "builder@test", PATH: `${binDir}:${process.env.PATH ?? ""}` },
+    })
+    expect(result.stdout).toContain('"decision":"block"')
+    expect(h.events.find((e) => e.type === "unblock")).toMatchObject({ key: "missing-token", count: 3, attempt: 1 })
+    expect(h.events.find((e) => e.type === "unblock-peer-requested")).toMatchObject({ key: "missing-token", to: "lead", messageId: "01TESTTICKUNBLOCK000000000001" })
+    const sent = readFileSync(sentLog, "utf8")
+    expect(sent).toContain("--to lead")
+    expect(sent).toContain("BLOCKED goal")
   })
 
   test("CLEO_HOOK_PROVIDER=codex records harness codex", async () => {

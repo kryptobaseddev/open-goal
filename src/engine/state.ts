@@ -52,7 +52,7 @@ export type CriterionState = {
 export const decidedNote = (c: { status?: string; by?: string; detail?: string }): string | undefined =>
   c?.status === "pass" && c?.by === "decider" ? c.detail?.trim() || "decided internally" : undefined
 
-export type PendingKind = "kickoff" | "continue" | "verdict" | "recovery" | "wrapup" | "resume"
+export type PendingKind = "kickoff" | "continue" | "verdict" | "recovery" | "wrapup" | "resume" | "unblock"
 
 /** The exact process that produced a run.json generation; the start wall clock makes a reused PID a different writer. */
 export type RunWriter = { pid: number; startedAt: number; sessionID: string }
@@ -109,7 +109,8 @@ export type RunState = {
   fingerprint?: string
   counters: { noProgress: number; failures: number }
   wrapup: boolean
-  blocker?: { key: string; count: number; reason: string; needs?: string; lastTurn: number }
+  /** T407: `unblocks` counts the unblock turns already scheduled for this blocker key (drives backoff and the one-time peer request). */
+  blocker?: { key: string; count: number; reason: string; needs?: string; lastTurn: number; unblocks?: number }
   criteria: Record<string, CriterionState>
   steps: Record<string, "pending" | "active" | "done">
   progress?: { note: string; next?: string; at: number; turn: number }
@@ -265,7 +266,7 @@ export function ownerCan(state: RunState, action: OwnerAction): string | undefin
   }
 }
 
-export type ModelAction = "progress" | "claim" | "block" | "flag" | "wait" | "amend"
+export type ModelAction = "progress" | "claim" | "block" | "unblock" | "flag" | "wait" | "amend"
 
 /** The worker may only act on a goal that is running in its own session. */
 export function modelCan(state: RunState | undefined, action: ModelAction): string | undefined {
