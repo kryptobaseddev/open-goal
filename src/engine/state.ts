@@ -5,6 +5,7 @@ import type { Contract } from "../contract/types"
 import type { HarnessIdentity } from "./harness-identity"
 import type { LockSkew } from "../contract/provider"
 import type { LedgerInput } from "./store"
+import type { GoalExternalWait } from "../contract/goal-wait"
 
 export type Status =
   | "running"
@@ -127,7 +128,10 @@ export type RunState = {
    */
   environment?: { at: number; packageVersion?: string; head?: string; tagCommit?: string; tagOnHead?: boolean }
   claim?: { at: number; turn: number; summary: string; evidence: Record<string, string> }
-  wait?: { until: number; reason: string }
+  /** T408: the CLEO T15869 descriptor (goal_wait writes a timer one); a run.json from before T408 may hold the legacy {until, reason}. */
+  wait?: GoalExternalWait | { until: number; reason: string }
+  /** T408: the run's wait generation fence: set to a registered wait's generation, bumped by the resume that wins. */
+  waitGeneration?: number
   pending?: { messageID: string; turn: number; at: number; kind: PendingKind }
   turnFacts: { tools: number; goalCalls: number; stepsChanged: boolean; progressRecorded: boolean }
   /** The tick's transcript cursor; a run without one (or missing totals or anchor) gets a full read that writes it. */

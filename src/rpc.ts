@@ -150,7 +150,8 @@ export type GoalView = {
   progress?: { note: string; next?: string; at: number; turn: number }
   verdict?: { passed: boolean; lines: string[]; at: number; turn: number }
   blocker?: { key: string; count: number; reason: string; needs?: string }
-  wait?: { until: number; reason: string }
+  /** T408: `until` is the timer's instant, or a descriptor wait's next check; `kind` names a descriptor wait. */
+  wait?: { until: number; reason: string; kind?: string }
   awaitingUser: boolean
   /** T052: persistent owner-action-required state — stays until the status resolves. */
   actionRequired?: string

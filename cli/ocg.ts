@@ -69,6 +69,7 @@ import { lockedContract } from "../src/engine/locked-contract"
 import { AmendmentStore, stagedAmendmentRefusal } from "../src/engine/amendments"
 import { ownerStatePath, ownerStateReadPaths } from "../src/engine/owner-state"
 import { clearBlocker, recordProgress, reportBlocker } from "../src/engine/worker-tools"
+import { applyWait, awaitWait, cancelWaitMirror, continueAfterResume, mirrorEvent, mirrorFromEnv, resumeWait, spawnAwait, storePorts, validateDescriptor, waitBins, waitGeneration, waitLine } from "../src/engine/goal-wait"
 import { runMcpStdio } from "../src/cli/mcp"
 import { harnessSessionFromEnv } from "../src/cli/worker-session"
 import { why } from "../src/util/why"
@@ -208,6 +209,9 @@ const USAGE = [
   "       cleo-goal rebind-driver <slug> [--terminal <term_...>]   (T401: from the run's own session; default ORCA_TERMINAL_HANDLE)",
   "       cleo-goal drive <slug> --run <runId> --turn <N> --terminal <term_...> --prompt-file <path>   (T401: started by the tick for an Orca continuation driver)",
   "usage: ocg tick   (alias; same contract)",
+  "       cleo-goal wait <slug> --descriptor <json|@file> [--session <id>] [--no-await]   (T408: register a CLEO goal-wait v1 descriptor; starts the detached evaluator unless --no-await)",
+  "       cleo-goal await <slug> --wait <waitId> --generation <N>   (T408: the detached evaluator: polls the wait, journals each check, resumes the run on a terminal outcome)",
+  "       cleo-goal resume <slug> --wait <waitId> --generation <N> [--outcome <json> | --outcome-file <f>]   (T408: generation-checked resume from a terminal outcome; continues the goal once)",
   "       cleo-goal claim --summary <text> [--evidence C1=<note> ...] [--session <harness session id>]",
   `       ${PROGRESS_USAGE}`,
   "       cleo-goal mcp   (T405: stdio MCP server exposing the worker/read goal tools to any MCP-capable harness: Kimi, Claude Code, Codex, Antigravity, OpenCode; owner acts stay on owner surfaces)",
@@ -242,7 +246,9 @@ if (sub === "--version" || sub === "-v" || sub === "version") {
 // T239: the goal/v1 contract runtime is @cleocode/core/goal when installed, else bundled.
 // T272 (owner decision D002): the Stop-hook tick and `status` are hot paths, so
 // they keep the bundled copy and never import @cleocode/core.
-if (sub !== "tick" && sub !== "status" && sub !== "active" && sub !== "drive" && sub !== "mcp")
+// T408: wait, await and a wait's resume read no contract.
+const waitResume = sub === "resume" && argv.includes("--wait")
+if (sub !== "tick" && sub !== "status" && sub !== "active" && sub !== "drive" && sub !== "wait" && sub !== "await" && sub !== "mcp" && !waitResume)
   await loadContractProvider().catch((error: unknown) => {
     if (jsonOnce) answer(startRefusal("E_INTERNAL", why(error)).body, 1)
     throw error
@@ -647,6 +653,95 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
   process.exit(0)
 }
 
+// T408: durable external waits (src/engine/goal-wait.ts). Each answers one JSON line: {ok: true, ...} or {ok: false, code, reason}.
+const WAIT_VALUE_FLAGS = new Set(["--descriptor", "--wait", "--generation", "--outcome", "--outcome-file", "--session"])
+function waitSlug(): string | undefined {
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i]!
+    if (WAIT_VALUE_FLAGS.has(arg)) i++
+    else if (!arg.startsWith("-")) return arg
+  }
+  return undefined
+}
+function waitFail(code: string, reason: string, extra: Record<string, unknown> = {}, exit = 1): never {
+  console.error(`ocg ${sub}: ${reason}`)
+  return answer({ ok: false, code, reason, ...extra }, exit)
+}
+/** The fenced resume of (waitId, generation), then the one continuation (the drive reporter, or OpenCode's engine). */
+async function resumeAndContinue(slug: string, waitId: string, generation: number, outcome?: unknown) {
+  const result = await resumeWait(storePorts(store, slug), { waitId, generation, mirror: mirrorFromEnv(process.env), ...(outcome !== undefined ? { outcome } : {}) })
+  if (!result.ok) return result
+  const continuation = continueAfterResume({ store, root, run: result.run, wait: result.wait, outcome: result.outcome, env: process.env })
+  return { ok: true as const, slug, runId: result.run.runId, waitId, generation, status: result.run.status, outcome: result.outcome, continuation }
+}
+const waitTarget = () => {
+  const slug = waitSlug()
+  const waitId = flag("--wait")
+  const generation = Number(flag("--generation"))
+  if (!slug || !SLUG_SHAPE.test(slug) || !waitId || waitId.startsWith("-") || !Number.isInteger(generation) || generation < 1)
+    waitFail("E_USAGE", `usage: cleo-goal ${sub} <slug> --wait <waitId> --generation <N>${sub === "resume" ? " [--outcome <json> | --outcome-file <f>]" : ""}`, {}, 2)
+  return { slug: slug!, waitId: waitId!, generation }
+}
+
+if (sub === "wait") {
+  const slug = waitSlug()
+  const raw = flag("--descriptor")
+  if (!slug || !SLUG_SHAPE.test(slug) || !raw) waitFail("E_USAGE", "usage: cleo-goal wait <slug> --descriptor <json|@file> [--session <id>] [--no-await]", {}, 2)
+  let descriptor: unknown
+  try {
+    descriptor = JSON.parse(raw!.startsWith("@") ? readFileSync(raw!.slice(1), "utf8") : raw!)
+  } catch (error) {
+    waitFail("E_WAIT_INVALID", `the descriptor is not readable JSON (${why(error)})`)
+  }
+  const run = store.readRun(slug!)
+  if (!run) waitFail("E_WAIT_NO_RUN", `no readable run for "${slug}" here`)
+  const runId = run!.runId
+  const refusal = modelCan(run, "wait") ?? (run!.status === "verifying" ? "the goal is verifying; wait for its verdict" : undefined)
+  if (refusal) waitFail("E_WAIT_STATE", refusal, { runId })
+  // OpenCode's engine holds its run in memory, so a write from here would be refused at its next persist: it registers the
+  // same descriptor in-process through goal_wait.
+  if (opencodeDriven(run!, run!.harness ? [] : store.recent(slug!, 500)))
+    waitFail("E_WAIT_OPENCODE", `goal "${slug}" is driven by OpenCode, whose engine holds the run; register the wait in its session with goal_wait {descriptor}`, { runId })
+  // Session-bound like claim and progress: an explicit --session wins; otherwise the declared harness's own session variable.
+  const explicit = flag("--session")?.trim() || undefined
+  const picked = harnessSessionFromEnv(tickAdapter(process.env).identity().name)
+  if (!explicit && picked.ambiguous) waitFail("E_WAIT_SESSION", `ambiguous harness session: ${picked.ambiguous} are all set and CLEO_HOOK_PROVIDER names no harness; pass --session <harness session id>`, { runId })
+  const caller = explicit ?? picked.session
+  const own = run!.bound?.sessionID ?? run!.sessionID
+  if (caller && caller !== own) waitFail("E_WAIT_SESSION", `goal "${slug}" belongs to harness session ${own}; this shell names ${caller}`, { runId })
+  const checked = validateDescriptor(descriptor, run!)
+  if (!checked.ok) waitFail(checked.code, checked.reason, { runId, currentGeneration: waitGeneration(run!) })
+  const wait = (checked as Extract<typeof checked, { ok: true }>).wait
+  applyWait(run!, wait)
+  if (!storePorts(store, slug!).write(run!, [waitLine(wait, { source: "ocg-wait", ...(caller ? { sessionID: caller } : {}) })]))
+    waitFail("E_WAIT_STALE", "run.json changed underneath this wait; nothing was registered, read status and try again", { runId })
+  await mirrorEvent(storePorts(store, slug!), mirrorFromEnv(process.env), wait, (mirror) => mirror.record(wait))
+  const evaluator = argv.includes("--no-await") ? null : spawnAwait(root, slug!, wait, process.env)
+  if (evaluator && !evaluator.ok) store.ledger(slug!, { type: "wait-evaluator-failed", waitId: wait.waitId, generation: wait.generation, error: evaluator.error, source: "ocg-wait" })
+  answer({ ok: true, slug, runId, waitId: wait.waitId, generation: wait.generation, kind: wait.kind, evaluator: evaluator ? (evaluator.ok ? { pid: evaluator.pid } : { error: evaluator.error }) : null }, 0)
+}
+
+if (sub === "await") {
+  const { slug, waitId, generation } = waitTarget()
+  const result = await awaitWait({ ports: storePorts(store, slug), waitId, generation, bins: waitBins(process.env), mirror: mirrorFromEnv(process.env), resume: (outcome) => resumeAndContinue(slug, outcome.waitId, outcome.generation, outcome) })
+  if (result.result === "stopped") waitFail("E_WAIT_STALE_GENERATION", result.reason, { slug, waitId: result.waitId, generation: result.generation })
+  answer({ ok: true, slug, ...result }, 0)
+}
+
+if (waitResume) {
+  const { slug, waitId, generation } = waitTarget()
+  let outcome: unknown
+  try {
+    const text = flag("--outcome") ?? (flag("--outcome-file") ? readFileSync(flag("--outcome-file")!, "utf8") : undefined)
+    outcome = text === undefined ? undefined : JSON.parse(text)
+  } catch (error) {
+    waitFail("E_WAIT_NOT_TERMINAL", `the outcome is not readable JSON (${why(error)})`)
+  }
+  const result = await resumeAndContinue(slug, waitId, generation, outcome)
+  if (!result.ok) waitFail(result.code, result.reason, { slug, waitId, generation, currentGeneration: result.currentGeneration })
+  answer(result, 0)
+}
+
 // T367: the owner's CLI resume for a held tick-harness run. It lifts ONLY a budget_limited/backstop_limited hold
 // whose locked contract (a confirmed amendment) already raised the limit; OpenCode-driven runs, owner pauses and every
 // other stopped run are refused naming /goal resume, and a staged amendment blocks it exactly as /goal resume does.
@@ -797,6 +892,8 @@ if (sub === "archive") {
   if (!isTerminal(run.status) && !abort) refuseArchive(`goal "${slug}" is ${run.status}; abort it before archiving: cleo-goal archive ${slug} --abort`)
   if (archivedRun || existsSync(store.archivedPath(slug))) refuseArchive(`an archived goal "${slug}" (another run) already exists in goals-archive; nothing was changed`)
   const from = run.status
+  // T408: a wait held for a CLEO task is cancelled in CLEO's record (only when the mirror is enabled; never blocks).
+  await cancelWaitMirror({ ledger: (event) => store.ledger(slug, event) }, mirrorFromEnv(process.env), run, `goal ${slug} archived with cleo-goal archive`)
   if (!isTerminal(run.status)) {
     setStatus(run, "aborted", `aborted by the owner before archiving (was ${from})`)
     const written = store.writeRun(run)

@@ -44,19 +44,23 @@ export function driveArgs(request: DriveRequest): string[] {
 /** The real driver: `<this runtime> <cleo-goal bin> drive ...`, detached, its output going nowhere; a start that yields no
  *  process is reported, never swallowed. `execPath` and `entry` are for tests. */
 export function spawnDrive(env: Record<string, string | undefined>, options: { execPath?: string; entry?: string } = {}): Drive {
-  return (request) => {
-    const entry = options.entry ?? ocgEntry()
-    const command = [options.execPath ?? process.execPath, ...(entry ? [entry] : []), ...driveArgs(request)]
-    if (!entry) return { ok: false, error: "the cleo-goal bin (dist/cli.js) was not found beside this module", command }
-    try {
-      const child = spawn(command[0]!, command.slice(1), { cwd: request.root, detached: true, stdio: "ignore", env: { ...process.env, ...env } as NodeJS.ProcessEnv })
-      child.on("error", () => {})
-      if (!child.pid) return { ok: false, error: `${command[0]} did not start (missing or not executable)`, command }
-      child.unref()
-      return { ok: true, pid: child.pid, command }
-    } catch (error) {
-      return { ok: false, error: why(error), command }
-    }
+  return (request) => spawnOcg(driveArgs(request), request.root, env, options)
+}
+
+/** T408: start `<this runtime> <cleo-goal bin> ...args` detached in `cwd`, its output going nowhere (the drive reporter and the
+ *  wait evaluator); a start that yields no process is reported, never swallowed. */
+export function spawnOcg(args: string[], cwd: string, env: Record<string, string | undefined>, options: { execPath?: string; entry?: string } = {}): DriveStart {
+  const entry = options.entry ?? ocgEntry()
+  const command = [options.execPath ?? process.execPath, ...(entry ? [entry] : []), ...args]
+  if (!entry) return { ok: false, error: "the cleo-goal bin (dist/cli.js) was not found beside this module", command }
+  try {
+    const child = spawn(command[0]!, command.slice(1), { cwd, detached: true, stdio: "ignore", env: { ...process.env, ...env } as NodeJS.ProcessEnv })
+    child.on("error", () => {})
+    if (!child.pid) return { ok: false, error: `${command[0]} did not start (missing or not executable)`, command }
+    child.unref()
+    return { ok: true, pid: child.pid, command }
+  } catch (error) {
+    return { ok: false, error: why(error), command }
   }
 }
 
