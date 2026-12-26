@@ -4016,7 +4016,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       const v = (expand(raw).value ?? raw).trim()
       const abs = v.startsWith("/") ? canonicalAbs(v) : ""
       // T388 round 10: every temp root is unbounded (symlinks and temp scratch trees can point at the store), not only /tmp.
-      const TEMP_ROOTS = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/var/tmp", "/private/var/tmp", "/dev/shm", "/run/shm"]
+      const TEMP_ROOTS = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/var/tmp", "/private/var/tmp", "/dev/shm", "/run/shm", "/run/user", "/var/run/user"]
       for (const t of TEMP_ROOTS) if (abs === t || abs.startsWith(`${t}/`)) return false
       return true
     }
