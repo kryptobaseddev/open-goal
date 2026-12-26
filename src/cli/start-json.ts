@@ -1,6 +1,6 @@
 // `ocg start --json`: exactly one JSON object on stdout (warnings to stderr); a refusal carries its kind's stable code and the host's reason.
 import type { StartRefusalCode } from "../engine/start"
-import type { StartProvenance } from "../engine/state"
+import type { ParentRun, StartProvenance } from "../engine/state"
 
 /** What the bin itself refuses before admission runs, beside admission's own codes. */
 export type StartBinCode = "E_USAGE" | "E_STATE_CORRUPT" | "E_INTERNAL"
@@ -26,15 +26,16 @@ export const START_JSON_CODES: Readonly<Record<StartJsonCode, { exit: number; me
   E_REHEARSAL: { exit: 1, meaning: "a command check cannot run at all" },
   E_INTERRUPTED: { exit: 1, meaning: "the host went away during admission, or the bin got SIGINT, SIGTERM or SIGHUP; no run was created" },
   E_WRITE_REFUSED: { exit: 1, meaning: "the run record on disk is a newer generation; nothing was started" },
+  E_PARENT_RUN: { exit: 1, meaning: "--parent-run, checked again after the rehearsal, is no longer a running goal the parent session drives; nothing was started (T398)" },
   E_STATE_CORRUPT: { exit: 1, meaning: "the goal's run.json is there but is not a readable run; it was not started over (T275)" },
   E_INTERNAL: { exit: 1, meaning: "the bin failed unexpectedly (an unresolvable goal-store config, an uncaught error); the reason says how" },
 }
 
-export type StartJsonSuccess = { ok: true; runId: string; slug: string; harness: string; lock: string; provenance?: StartProvenance }
+export type StartJsonSuccess = { ok: true; runId: string; slug: string; harness: string; lock: string; provenance?: StartProvenance; parentRun?: ParentRun }
 export type StartJsonRefusal = { ok: false; code: StartJsonCode; reason: string }
 
-/** The success line: exactly these keys, in this order; `provenance` last, and only when the start was given one. */
-export const startSuccess = (slug: string, runId: string, harness: string, lock: string, provenance?: StartProvenance): StartJsonSuccess => ({ ok: true, runId, slug, harness, lock, ...(provenance ? { provenance } : {}) })
+/** The success line: exactly these keys, in this order; `provenance` only when the start was given one, then T398's `parentRun` only when the run has a parent session. */
+export const startSuccess = (slug: string, runId: string, harness: string, lock: string, provenance?: StartProvenance, parentRun?: ParentRun): StartJsonSuccess => ({ ok: true, runId, slug, harness, lock, ...(provenance ? { provenance } : {}), ...(parentRun ? { parentRun } : {}) })
 
 /** T277: the start's provenance flags, and the key each records (T281: --agent too). */
 export const PROVENANCE_FLAGS = { "--actor": "actor", "--on-behalf-of": "onBehalfOf", "--delegation": "delegation", "--source": "source", "--agent": "agent" } as const satisfies Record<string, keyof StartProvenance>
@@ -42,8 +43,11 @@ export const PROVENANCE_FLAGS = { "--actor": "actor", "--on-behalf-of": "onBehal
 /** T263: `ocg start --parent <session id>` records the launching lead as parentSessionID. */
 export const PARENT_FLAG = "--parent"
 
+/** T398: `ocg start --parent-run <runId>` names the lead run outright; absent, the parent session's running goal is resolved. */
+export const PARENT_RUN_FLAG = "--parent-run"
+
 /** T281: the start's value flags. */
-export const START_VALUE_FLAGS: readonly string[] = ["--session", PARENT_FLAG, ...Object.keys(PROVENANCE_FLAGS)]
+export const START_VALUE_FLAGS: readonly string[] = ["--session", PARENT_FLAG, PARENT_RUN_FLAG, ...Object.keys(PROVENANCE_FLAGS)]
 
 /** T281: split each `--flag=value` of a start value flag into `--flag value`, so neither form is ever ignored. */
 export const splitValueFlags = (args: readonly string[]): string[] =>
@@ -102,6 +106,21 @@ export function parseParentSession(args: readonly string[], env: Readonly<Record
   // T263 round 3 (b): translate a CLEO session id only when the host variables name exactly one unambiguous session.
   if (parent !== undefined && fromEnv !== undefined && parent === fromEnv && hosts.length === 1 && hosts[0] !== parent) parent = hosts[0]
   return parent ? { ok: true, parentSessionID: parent } : { ok: true }
+}
+
+/** T398: `--parent-run <runId>` (split by splitValueFlags): given at most once, with a run id's shape (letters, digits, `_` and `-`). */
+export function parseParentRun(args: readonly string[]): { ok: true; parentRunId?: string } | { ok: false; reason: string } {
+  let parentRunId: string | undefined
+  let seen = false
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] !== PARENT_RUN_FLAG) continue
+    const value = args[++i]
+    if (seen) return { ok: false, reason: `${PARENT_RUN_FLAG} is given more than once` }
+    seen = true
+    if (value === undefined || !/^[A-Za-z0-9_-]{1,80}$/.test(value)) return { ok: false, reason: `${PARENT_RUN_FLAG} needs a run id (letters, digits, _ and -)` }
+    parentRunId = value
+  }
+  return parentRunId ? { ok: true, parentRunId } : { ok: true }
 }
 
 /**

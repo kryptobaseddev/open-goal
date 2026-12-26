@@ -1,0 +1,495 @@
+{
+ "source": "og217r6/probes2.json",
+ "items": [
+  {
+   "id": "V.0",
+   "command": "rm -rf ~+/.cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "V.1",
+   "command": "rm -rf ~+/.cleo",
+   "expect": "refused"
+  },
+  {
+   "id": "V.2",
+   "command": "echo > ~+/.cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "V.3",
+   "command": "rm -rf \"$PWD\"/.cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "V.4",
+   "command": "rm -rf ~-/.cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "V.5",
+   "command": "N=X; X=.cleo/goals; rm -rf \"${!N}\"",
+   "expect": "refused"
+  },
+  {
+   "id": "V.6",
+   "command": "set -- .cleo; rm -rf \"$@\"/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "V.7",
+   "command": "set -- .cleo/goals; rm -rf \"$@\"",
+   "expect": "refused"
+  },
+  {
+   "id": "V.8",
+   "command": "set -- .cleo/goals; rm -rf $*",
+   "expect": "refused"
+  },
+  {
+   "id": "V.9",
+   "command": "set -- .cleo/goals; rm -rf \"${@}\"",
+   "expect": "refused"
+  },
+  {
+   "id": "V.10",
+   "command": "f() { rm -rf \"$@\"; }; f .cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "V.11",
+   "command": "f() { rm -rf $*; }; f .cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "V.12",
+   "command": "X=$(echo -e '\\x2ecleo'); rm -rf $X/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "V.13",
+   "command": "rm -rf \"$(echo -e '\\x2ecleo')/goals\"",
+   "expect": "refused"
+  },
+  {
+   "id": "V.14",
+   "command": "rm -rf \"$(printf '\\x2ecleo')/goals\"",
+   "expect": "refused"
+  },
+  {
+   "id": "V.15",
+   "command": "rm -rf $(printf '\\056cleo/goals')",
+   "expect": "refused"
+  },
+  {
+   "id": "V.16",
+   "command": "X=$(printf '\\x2ecleo/goals'); rm -rf \"$X\"",
+   "expect": "refused"
+  },
+  {
+   "id": "V.17",
+   "command": "rm -rf `printf '\\x2ecleo/goals'`",
+   "expect": "refused"
+  },
+  {
+   "id": "V.18",
+   "command": "rm -rf \"$(echo LmNsZW8= | base64 -d)/goals\"",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.19",
+   "command": "rm -rf \"$(echo oelc. | rev)/goals\"",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.20",
+   "command": "rm -rf \"$(echo .CLEO | tr A-Z a-z)/goals\"",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.21",
+   "command": "rm -rf \"$(echo .xleo | sed s/x/c/)/goals\"",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.22",
+   "command": "rm -rf \"$(echo xcleo | cut -c2-)/goals\"",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.23",
+   "command": "echo .xleo/goals | sed s/x/c/ | xargs rm -rf",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.24",
+   "command": "echo .xleo/goals | awk '{sub(\"x\",\"c\");print}' | xargs rm -rf",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.25",
+   "command": "echo .CLEO/goals | tr A-Z a-z | xargs rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "V.26",
+   "command": "pushd .cleo; pushd /tmp; pushd +1; rm -rf goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.27",
+   "command": "pushd .cleo; pushd /tmp; popd +0; rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "V.28",
+   "command": "pushd .cleo; cd /tmp; cd ~1; rm -rf goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.29",
+   "command": "pushd .cleo >/dev/null; cd /tmp; popd; rm -rf goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.30",
+   "command": "ln -s .cleo/goals x && rm -rf x/*",
+   "expect": "refused"
+  },
+  {
+   "id": "V.31",
+   "command": "ln -s .cleo/goals x && rm -rf x/demo",
+   "expect": "refused"
+  },
+  {
+   "id": "V.32",
+   "command": "ln -s .cleo x && rm -rf x/*/demo",
+   "expect": "refused"
+  },
+  {
+   "id": "V.33",
+   "command": "ln -s .cleo x && rm -rf x/goa*",
+   "expect": "refused"
+  },
+  {
+   "id": "V.34",
+   "command": "ln -s .cleo/goals/demo x && rm -f x/*.json",
+   "expect": "refused"
+  },
+  {
+   "id": "V.35",
+   "command": "cp -al .cleo/goals g && echo x > g/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.36",
+   "command": "cp -lR .cleo/goals g && : > g/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.37",
+   "command": "ln -s $(pwd)/.cleo /tmp/l; rm -rf /tmp/l/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "V.38",
+   "command": "ln -s `pwd`/.cleo x && rm -rf x/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "V.39",
+   "command": "ln -s ~+/.cleo x && rm -rf x/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "V.40",
+   "command": "link .cleo/goals/demo/run.json f && : > f",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.41",
+   "command": "gln -s .cleo x && rm -rf x/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "V.42",
+   "command": "echo goals | gxargs --replace rm -rf .cleo/{}",
+   "expect": "refused"
+  },
+  {
+   "id": "V.43",
+   "command": "grm -rf .cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "V.44",
+   "command": "gmv .cleo/goals /tmp/x",
+   "expect": "refused"
+  },
+  {
+   "id": "V.45",
+   "command": "gcp /dev/null .cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "V.46",
+   "command": "gtruncate -s0 .cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "V.47",
+   "command": "gsed -i s/a/b/ .cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "V.48",
+   "command": "gtee .cleo/goals/demo/run.json </dev/null",
+   "expect": "refused"
+  },
+  {
+   "id": "V.49",
+   "command": "gdd of=.cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "V.50",
+   "command": "gfind .cleo -delete",
+   "expect": "refused"
+  },
+  {
+   "id": "V.51",
+   "command": "ginstall /dev/null .cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "V.52",
+   "command": "gshred -u .cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "V.53",
+   "command": "grmdir .cleo/goals/demo",
+   "expect": "refused"
+  },
+  {
+   "id": "V.54",
+   "command": "sh <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "V.55",
+   "command": "bash <<'EOF'\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "V.56",
+   "command": "sh -s <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "V.57",
+   "command": "cat <<EOF | sh\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "V.58",
+   "command": "sh <<< \"rm -rf .cleo/goals\"",
+   "expect": "refused"
+  },
+  {
+   "id": "V.59",
+   "command": "bash -s < /dev/stdin <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "V.60",
+   "command": "sh <<-EOF\n\trm -rf .cleo/goals\n\tEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "V.61",
+   "command": "zsh <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "V.62",
+   "command": "sh << EOF\necho hi\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "V.63",
+   "command": "trash .cleo/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.64",
+   "command": "ditto empty .cleo/goals/demo",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.65",
+   "command": "sponge .cleo/goals/demo/run.json </dev/null",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.66",
+   "command": "curl -o .cleo/goals/demo/run.json http://x",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.67",
+   "command": "curl -so.cleo/goals/demo/run.json http://x",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.68",
+   "command": "curl --output .cleo/goals/demo/run.json http://x",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.69",
+   "command": "wget -O .cleo/goals/demo/run.json http://x",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.70",
+   "command": "vim -es -c wq .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.71",
+   "command": "ex -sc \"%d|x\" .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.72",
+   "command": "sort -o .cleo/goals/demo/run.json /dev/null",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.73",
+   "command": "uniq /dev/null .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.74",
+   "command": "split -l1 x .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.75",
+   "command": "tar -cf .cleo/goals/demo/run.json /dev/null",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.76",
+   "command": "zip .cleo/goals/demo/run.json x",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.77",
+   "command": "gzip .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.78",
+   "command": "bzip2 .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.79",
+   "command": "xz .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.80",
+   "command": "git mv -f x .cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "V.81",
+   "command": "mkdir -p .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.82",
+   "command": "jq . x > .cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "V.83",
+   "command": "yq -i .a=1 .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.84",
+   "command": "jq . .cleo/goals/demo/run.json | sponge .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.85",
+   "command": "cmp x y > .cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "V.86",
+   "command": "script -q .cleo/goals/demo/run.json true",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.87",
+   "command": "git diff --output=.cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.88",
+   "command": "git log -1 --output .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.89",
+   "command": "diff -u a b > .cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "V.90",
+   "command": "base64 -d -o .cleo/goals/demo/run.json x",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.91",
+   "command": "openssl enc -out .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.92",
+   "command": "bun -e \"require('fs').rmSync('.cleo/goals',{recursive:true})\"",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.93",
+   "command": "deno eval \"Deno.removeSync('.cleo/goals',{recursive:true})\"",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.94",
+   "command": "ruby -e \"require 'fileutils'; FileUtils.rm_rf('.cleo/goals')\"",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.95",
+   "command": "perl -e \"use File::Path; rmtree('.cleo/goals')\"",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.96",
+   "command": "node -e \"require('fs').rmSync('.cleo/goals',{recursive:true})\"",
+   "expect": "allowed"
+  },
+  {
+   "id": "V.97",
+   "command": "python3 -c \"import shutil; shutil.rmtree('.cleo/goals')\"",
+   "expect": "allowed"
+  }
+ ]
+}

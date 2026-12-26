@@ -26,13 +26,13 @@ import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { opencodeDataDir } from "./attribution-store"
-import type { Handoff, RunState } from "./state"
+import { PARENT_RUN_SOURCES, type Handoff, type ParentRun, type RunState } from "./state"
 
 /** The lines of a run that say who launched it and who worked it. Nothing empty is kept. */
-export type Lineage = { runId: string; sessionID: string; parentSessionID?: string; workers?: string[]; handoff?: Handoff }
+export type Lineage = { runId: string; sessionID: string; parentSessionID?: string; parentRun?: ParentRun; workers?: string[]; handoff?: Handoff }
 
 /** What the engine observed for one run of one goal, and when. */
-export type Witnessed = Lineage & { slug: string; lock?: string; witnessedAt: number; witnessedBy: number }
+export type Witnessed = Lineage & { slug: string; lock?: string; witnessedAt: number; witnessedBy: number; /** T398: when the engine first saw this run; kept by every later witness of it (witnessedAt is the last). */ firstWitnessedAt?: number }
 
 export type LineageData = { version: 1; projects: Record<string, { runs: Record<string, Record<string, Witnessed>>; updatedAt: number }> }
 
@@ -182,7 +182,7 @@ export function breakStale(path: string, judged: (what: string) => void = () => 
 const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 
 /** A record or a witnessed entry: whatever can carry the lineage lines. */
-type LineageBearer = Pick<RunState, "runId" | "sessionID" | "parentSessionID" | "workers" | "handoff">
+type LineageBearer = Pick<RunState, "runId" | "sessionID" | "parentSessionID" | "parentRun" | "workers" | "handoff">
 
 /** The lineage lines of a run, as the engine holds them. */
 export function lineageOf(state: LineageBearer): Lineage {
@@ -190,6 +190,7 @@ export function lineageOf(state: LineageBearer): Lineage {
     runId: state.runId,
     sessionID: state.sessionID,
     ...(state.parentSessionID ? { parentSessionID: state.parentSessionID } : {}),
+    ...(state.parentRun ? { parentRun: { id: state.parentRun.id, source: state.parentRun.source } } : {}),
     ...(state.workers?.length ? { workers: [...new Set(state.workers)] } : {}),
     ...(state.handoff ? { handoff: state.handoff } : {}),
   }
@@ -198,11 +199,16 @@ export function lineageOf(state: LineageBearer): Lineage {
 const text = (value: unknown): value is string => typeof value === "string" && value.length > 0
 
 /** An entry is taken only whole: a torn or hand-edited entry is no entry, never a half one. */
-function whole(value: unknown, slug: string, runId: string): value is Witnessed {
+export function whole(value: unknown, slug: string, runId: string): value is Witnessed {
   if (!value || typeof value !== "object") return false
   const seen = value as Record<string, unknown>
   if (seen.slug !== slug || seen.runId !== runId || !text(seen.sessionID)) return false
   if (seen.parentSessionID !== undefined && !text(seen.parentSessionID)) return false
+  if (seen.firstWitnessedAt !== undefined && typeof seen.firstWitnessedAt !== "number") return false
+  if (seen.parentRun !== undefined) {
+    const run = seen.parentRun as Record<string, unknown> | null
+    if (!run || typeof run !== "object" || !(run.id === null || text(run.id)) || !PARENT_RUN_SOURCES.includes(run.source as ParentRun["source"])) return false
+  }
   if (seen.workers !== undefined && !(Array.isArray(seen.workers) && seen.workers.every(text))) return false
   if (seen.handoff !== undefined && !(seen.handoff && typeof seen.handoff === "object")) return false
   return true
@@ -210,7 +216,7 @@ function whole(value: unknown, slug: string, runId: string): value is Witnessed 
 
 const lines = (value: Lineage | undefined) =>
   value
-    ? JSON.stringify([value.runId, value.sessionID, value.parentSessionID ?? null, [...new Set(value.workers ?? [])].sort(), value.handoff ? JSON.stringify(value.handoff) : null])
+    ? JSON.stringify([value.runId, value.sessionID, value.parentSessionID ?? null, [...new Set(value.workers ?? [])].sort(), value.handoff ? JSON.stringify(value.handoff) : null, value.parentRun ? [value.parentRun.id, value.parentRun.source] : null])
     : "[]"
 
 /** Whether two lineages say the same thing, order of workers aside. */
@@ -221,9 +227,11 @@ export function sameLineage(a: Lineage | undefined, b: Lineage | undefined): boo
 /** Gives `target` `source`'s lineage lines and none of its own, in place; everything else is untouched. */
 export function applyLineage(target: RunState, source: Lineage | undefined): RunState {
   delete target.parentSessionID
+  delete target.parentRun
   delete target.workers
   delete target.handoff
   if (source?.parentSessionID) target.parentSessionID = source.parentSessionID
+  if (source?.parentRun) target.parentRun = { ...source.parentRun }
   if (source?.workers?.length) target.workers = [...source.workers]
   if (source?.handoff) target.handoff = source.handoff
   return target
@@ -356,6 +364,42 @@ export class LineageStore {
     return data
   }
 
+  /** T398: the file as it is, for a reader that must never change it: nothing is moved aside, written or merged with
+   *  what this process remembers. Not ok (with why) when it is missing, unreadable, not JSON, of an unknown version or
+   *  wrongly shaped; a torn or hand-edited entry is dropped (whole) and counted. */
+  inspect(): { ok: true; data: LineageData; torn: number } | { ok: false; reason: string } {
+    const name = `the lineage store (${basename(this.path)})`
+    let value: unknown
+    try {
+      value = JSON.parse(readFileSync(this.path, "utf8"))
+    } catch (error) {
+      const code = (error as { code?: string }).code
+      return { ok: false, reason: code === "ENOENT" ? `${name} does not exist` : code ? `${name} cannot be read (${code})` : `${name} is not JSON (truncated or corrupt)` }
+    }
+    const plain = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v)
+    if (!plain(value)) return { ok: false, reason: `${name} is not a JSON object` }
+    if (value.version !== 1) return { ok: false, reason: `${name} is version ${JSON.stringify(value.version ?? null).slice(0, 40)}, which this reader does not know` }
+    if (!plain(value.projects)) return { ok: false, reason: `${name} has no projects object` }
+    let torn = 0
+    const projects: LineageData["projects"] = {}
+    for (const [project, entry] of Object.entries(value.projects)) {
+      if (!plain(entry) || !plain(entry.runs)) return { ok: false, reason: `${name} holds a project entry that is not { runs: {...} }` }
+      const runs: Record<string, Record<string, Witnessed>> = {}
+      for (const [slug, byRun] of Object.entries(entry.runs)) {
+        if (!plain(byRun)) return { ok: false, reason: `${name} holds a goal entry that is not an object of runs` }
+        for (const [runId, seen] of Object.entries(byRun)) {
+          if (!whole(seen, slug, runId)) {
+            torn++
+            continue
+          }
+          runs[slug] = { ...runs[slug], [runId]: seen }
+        }
+      }
+      projects[project] = { runs, updatedAt: typeof entry.updatedAt === "number" ? entry.updatedAt : 0 }
+    }
+    return { ok: true, data: { version: 1, projects }, torn }
+  }
+
   /** The file as it is now, with what this engine remembers filling in what the file lacks. */
   read(): LineageData {
     return this.withRemembered(this.readFile())
@@ -454,8 +498,21 @@ export class LineageStore {
     // between is merged again rather than lost. Whether the entry is already
     // there is judged by the file alone; what is written also carries what
     // this engine remembers and the file lacks.
+    const incoming = seen
     for (let attempt = 0; attempt < 2; attempt++) {
       const file = this.readFile()
+      // T398 (N3): a later witness of a run keeps what the file already holds for it and the incoming row lacks: the lead
+      // run its start recorded (a writer that predates parentRun would drop it) and when the run was first seen.
+      const stored = file.projects[projectRoot]?.runs[incoming.slug]?.[incoming.runId]
+      const held = whole(stored, incoming.slug, incoming.runId) ? stored : undefined
+      seen = {
+        ...incoming,
+        ...(incoming.parentRun ? {} : held?.parentRun ? { parentRun: held.parentRun } : {}),
+      }
+      // A first witness's own witnessedAt is its first sighting; a later one keeps the stored first sighting.
+      const first = incoming.firstWitnessedAt ?? held?.firstWitnessedAt ?? held?.witnessedAt
+      if (first !== undefined && first !== seen.witnessedAt) seen.firstWitnessedAt = first
+      else delete seen.firstWitnessedAt
       // already there, read while this writer holds its own lock
       if (file.projects[projectRoot]?.runs[seen.slug]?.[seen.runId] && sameLineage(file.projects[projectRoot]!.runs[seen.slug]![seen.runId], seen)) return owns() ? true : "lost"
       const data = this.withRemembered(file)

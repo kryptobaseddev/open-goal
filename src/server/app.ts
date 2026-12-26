@@ -72,8 +72,9 @@ const grant = (list: any[], entry: any) => {
 }
 
 /** The lineage lines a ledger event names: parent, workers and the handoff's two sessions, each only when present. */
-const lineageFields = ({ parentSessionID, workers, handoff }: Partial<Lineage> = {}) => ({
+const lineageFields = ({ parentSessionID, parentRun, workers, handoff }: Partial<Lineage> = {}) => ({
   ...(parentSessionID ? { parentSessionID } : {}),
+  ...(parentRun ? { parentRun } : {}),
   ...(workers?.length ? { workers: [...workers] } : {}),
   ...(handoff ? { handoff: { fromSessionID: handoff.fromSessionID, toSessionID: handoff.toSessionID } } : {}),
 })
@@ -92,6 +93,7 @@ import { HostGuard } from "./host-guard"
 import { githubProof, proofPrefix, proofTools, type ProofTools, type ReviewLineage } from "./github-proof"
 import { HOST_LIST_DEADLINE_MS, actRefusal, goalLineage, isParentAct, isSensitive, listHostSessions, parentOf, spawnedSessions, standingOf, type ActFacts, type HostSessionList, type Standing } from "../engine/authority"
 import { delegationDecision, isDelegable, repoPath, reviewedDecision, type CommitFacts } from "../engine/delegation"
+import { findRun, runsDrivenInLineage } from "../engine/parent-run"
 import { LineageStore, lineageAtSight as sightOf, lineageKey, lineageOf, type Lineage } from "../engine/lineage-store"
 import { verifyClaim, type HumanDecisionCheck, type VerifierVerdict } from "../verify/pipeline"
 import { compactTranscript, contractVerifierModel, exchangeEmpty, parseFallbackVerdicts, verdictsFromTranscript, verifierCause } from "../verify/verifier-transcript"
@@ -1620,7 +1622,27 @@ export class GoalApp {
     // T195: admission sees this session's released run and the named goal's, held again; other released runs stay released.
     this.rehold(sessionID, true)
     for (const [sid, released] of [...this.released]) if (released.slug === slug) this.rehold(sid, true)
-    const ports: StartPorts = { root: this.root, runs: this.runs, store: this.store, cache: this.loaded, launches: () => this.launches.all(), witness: (state) => this.witnessLineage(state), hostRecord: (state, exec) => void writeStartRecord(this.attr, state, exec) }
+    const ports: StartPorts = {
+      root: this.root,
+      runs: this.runs,
+      store: this.store,
+      cache: this.loaded,
+      launches: () => this.launches.all(),
+      witness: (state) => this.witnessLineage(state),
+      hostRecord: (state, exec) => void writeStartRecord(this.attr, state, exec),
+      // T398: a parent session whose running goal is in another project: resolved machine-wide, read-only.
+      parentRuns: (parent) => {
+        const lineage = this.lineage.inspect()
+        if (!lineage.ok) return []
+        return runsDrivenInLineage(parent, lineage.data, (project, slug, runId) => {
+          try {
+            return findRun(project === this.lineageProject ? this.store : new Store(project), slug, runId)?.run
+          } catch {
+            return undefined
+          }
+        })
+      },
+    }
     const admitted = await admitStart(ports, {
       slug,
       sessionID,
@@ -3776,6 +3798,10 @@ export class GoalApp {
         if (event.tool === "question" && state && contract && isActive(state.status) && contract.autonomy.questions === "defer" && !this.ownsQuestion(event.sessionID, event.input))
           // Exception: the engine-initiated decision form is the owner's ask; the worker's own questions stay deferred.
           throw new Error("Goal mode defers questions to the owner during a run. Make the most reasonable reversible choice and note it as an assumption in goal_progress, or call goal_block if this truly needs the owner.")
+        // A host-store write by any canonical spelling (src/server/host-guard.ts) gets the host refusal before a
+        // broader project-write refusal; ancestor writes stay with the project guard below and HostGuard's full check.
+        const hostDirectRefusal = this.hostGuard.checkDirect(event.tool, event.input, this.root)
+        if (hostDirectRefusal) throw new Error(hostDirectRefusal)
         // The goal folder and protected paths (the host record and mirror live outside the worktree; HostGuard below).
         // T247: shell writes cover the archives too, as storePathKind does for edit, write and patch.
         const paths = targetPaths(event.tool, event.input, goalStatePaths(this.store.roots), [this.lineage.path], [this.store.roots.archiveRel, this.store.roots.legacy.archiveRel], this.rootReal)
@@ -3794,7 +3820,7 @@ export class GoalApp {
           })
           const ownerReceipt = (kind === "active" || kind === "legacy") && /(^|\/)\.(?:owner-|launch-approvals)/.test(rel)
           if (kind === "active-archive" || kind === "legacy-archive" || ownerReceipt || ownedRunPath || (state && !isTerminal(state.status) && (kind === "active" || kind === "legacy")))
-            throw new Error("The goal contract and run state are owned by the owner and the host. Do not edit a live goal folder, owner consent records or archived history. Run state changes go through goal_progress, goal_wait, goal_block, goal_flag, goal_claim, goal_manage or goal_recover_divergence; a contract change goes through goal_propose_amendment for native owner acceptance.")
+            throw new Error("The goal contract and run state are owned by the owner and the host. Do not edit a live goal folder, owner consent records or archived history. If a broad shell command was refused, narrow it instead: name the producer directories (e.g. `git ls-files src test`, `find src -name ...`) or use `-- <pathspec>` on git commands and xargs inputs. Run state changes go through goal_progress, goal_wait, goal_block, goal_flag, goal_claim, goal_manage or goal_recover_divergence; a contract change goes through goal_propose_amendment for native owner acceptance.")
           // A goal-less manager session may propose a diff, but it is not a
           // loophole for editing another session's protected oracle.
           if (live.some((s) => matchesAny(rel, this.contractOf(s)?.protect ?? [])))

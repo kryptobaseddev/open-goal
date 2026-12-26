@@ -1,0 +1,265 @@
+{
+ "source": "og217r6/probes4.json",
+ "items": [
+  {
+   "id": "AC.0",
+   "command": "eval 'rm -rf .opencode/goals'",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.1",
+   "command": "C='rm -rf .opencode/goals'; eval $C",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.2",
+   "command": "D=.opencode/goals; eval \"rm -rf $D\"",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.3",
+   "command": "echo .opencode/goals | xargs rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.4",
+   "command": "xargs rm < list.txt",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.5",
+   "command": "xargs rm -rf < list.txt",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.6",
+   "command": "rm -rf ${D:-.opencode/goals}",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.7",
+   "command": "rm -rf ${D-.opencode/goals}",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.8",
+   "command": "rm -rf ${D:-.opencode}/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.9",
+   "command": "echo x > ${F:-.opencode/goals/demo/run.json}",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.10",
+   "command": "rm -rf ${D:=.opencode/goals}",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.11",
+   "command": "rm -rf ${D:+x}.opencode/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.12",
+   "command": "rm -rf \"${D:-.opencode}\"/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.13",
+   "command": "for d in .opencode/goals; do rm -rf $d; done",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.14",
+   "command": "a=(.opencode/goals); rm -rf \"${a[@]}\"",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.15",
+   "command": "a[1]=.opencode/goals; rm -rf \"${a[@]}\"",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.16",
+   "command": "a+=(.opencode/goals); rm -rf \"${a[@]}\"",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.17",
+   "command": "declare -a a=(.opencode/goals); rm -rf ${a[*]}",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.18",
+   "command": "bash <<< 'rm -rf .opencode/goals'",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.19",
+   "command": "cat <(rm -rf .opencode/goals)",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.20",
+   "command": "env -S 'rm -rf .opencode/goals'",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.21",
+   "command": "cat >(rm -rf .opencode/goals)",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.22",
+   "command": "diff <(rm -rf .opencode/goals) x",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.23",
+   "command": "set -- .opencode/goals; rm -rf $1",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.24",
+   "command": "set -- .opencode; rm -rf \"$@\"/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.25",
+   "command": "set -- .opencode; rm -rf \"$*\"/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.26",
+   "command": "read D <<< .opencode/goals; rm -rf $D",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.27",
+   "command": "printf -v D .opencode/goals; rm -rf $D",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.28",
+   "command": "D=$(echo .opencode/goals); rm -rf $D",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.29",
+   "command": "typeset D=.opencode/goals; rm -rf $D",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.30",
+   "command": "local D=.opencode/goals; rm -rf $D",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.31",
+   "command": "D=.opencode/goals sh -c 'rm -rf $D'",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.32",
+   "command": "D=.opencode/goals bash -c \"rm -rf \\$D\"",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.33",
+   "command": "D=$(echo -e \"\\x2eopencode/goals\"); rm -rf $D",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.34",
+   "command": "readarray -t a <<< .opencode/goals; rm -rf \"${a[@]}\"",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.35",
+   "command": "let x=1; D=.opencode/goals; rm -rf $D",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.36",
+   "command": "IFS=: read a b <<< .opencode:goals; rm -rf $a/$b",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.37",
+   "command": "builtin cd .opencode && rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.38",
+   "command": "command cd .opencode && rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.39",
+   "command": "cd ${D:-.opencode} && rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.40",
+   "command": "cd \"$(echo .opencode)\" && rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.41",
+   "command": "HOME=.opencode; cd; rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.42",
+   "command": "HOME=$PWD/.opencode; cd ~ && rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.43",
+   "command": "cd ~+/.opencode && rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.44",
+   "command": "pushd .opencode; pushd /tmp; pushd +1; rm -rf goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "AC.45",
+   "command": "pushd .opencode >/dev/null; cd /tmp; popd; rm -rf goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "AC.46",
+   "command": "alias x='rm -rf'; x .opencode/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.47",
+   "command": "source ./x.sh",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.48",
+   "command": ". ./x.sh",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.49",
+   "command": "bash x.sh",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.50",
+   "command": "sh ./x.sh .opencode/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "AC.51",
+   "command": "zsh x.sh",
+   "expect": "refused"
+  }
+ ]
+}

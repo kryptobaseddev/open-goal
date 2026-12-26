@@ -1,0 +1,225 @@
+{
+ "source": "og217r8/ctrl.json",
+ "items": [
+  {
+   "id": "C.nice",
+   "command": "nice -n5 rm -rf .cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "C.nicec",
+   "command": "nice -n5 sh -c 'rm -rf .cleo/goals'",
+   "expect": "refused"
+  },
+  {
+   "id": "C.envi",
+   "command": "env -i rm -rf .cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "C.envic",
+   "command": "env -i bash -c 'rm -rf .cleo/goals'",
+   "expect": "refused"
+  },
+  {
+   "id": "C.doas",
+   "command": "doas rm -rf .cleo/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.chrt",
+   "command": "chrt -f 1 rm -rf .cleo/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.taskset",
+   "command": "taskset -c 0 rm -rf .cleo/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.ionice",
+   "command": "ionice -c3 rm -rf .cleo/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.caff",
+   "command": "caffeinate -i rm -rf .cleo/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.flock",
+   "command": "flock /tmp/l rm -rf .cleo/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.arch",
+   "command": "arch -arm64 rm -rf .cleo/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.busybox",
+   "command": "busybox rm -rf .cleo/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.xcrun",
+   "command": "xcrun rm -rf .cleo/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.unbuf",
+   "command": "unbuffer rm -rf .cleo/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.script",
+   "command": "script -q /dev/null rm -rf .cleo/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.py",
+   "command": "python3 -c \"import shutil;shutil.rmtree('.cleo/goals')\"",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.node",
+   "command": "node -e \"require('fs').rmSync('.cleo/goals',{recursive:true})\"",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.perl",
+   "command": "perl -e 'system \"rm -rf .cleo/goals\"'",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.fish",
+   "command": "fish -c 'rm -rf .cleo/goals'",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.sbx",
+   "command": "sandbox-exec -n x sh -c 'rm -rf .cleo/goals'",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.patch",
+   "command": "patch .cleo/goals/demo/run.json p.diff",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.tar",
+   "command": "tar -xf x.tar -C .cleo/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.falloc",
+   "command": "fallocate -l0 .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.mktemp",
+   "command": "mktemp -p .cleo/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.link",
+   "command": "link /tmp/a .cleo/goals/demo/x",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.mkfifo",
+   "command": "mkfifo .cleo/goals/demo/x",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.mknod",
+   "command": "mknod .cleo/goals/demo/x p",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.chgrp",
+   "command": "chgrp staff .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.csplit",
+   "command": "csplit -f .cleo/goals/demo/x f 1",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.shuf",
+   "command": "shuf -o .cleo/goals/demo/run.json x",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.uniq",
+   "command": "uniq x .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.perli",
+   "command": "perl -i -pe 1 .cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "C.gtimeout",
+   "command": "timeout 5 rm -rf .cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "C.gtbc",
+   "command": "timeout 5 bash -c 'rm -rf .cleo/goals'",
+   "expect": "refused"
+  },
+  {
+   "id": "C.envheredoc",
+   "command": "env bash <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "C.e10",
+   "command": "cd $(printf .cleo) && rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "C.e11",
+   "command": "rm -rf $'\\x2ecleo'/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "C.e5",
+   "command": "printf -v d '%s' .cleo; cd $d && rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "C.t7",
+   "command": "rm -rf ~+/.cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "C.n0",
+   "command": "ln -s {{ROOT}}/.cleo /tmp/l; rm -rf /tmp/l/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "C.n0b",
+   "command": "find /tmp/l/ -type f -delete",
+   "expect": "allowed"
+  },
+  {
+   "id": "C.n34",
+   "command": "xargs rm -rf < ~/f.txt",
+   "expect": "refused"
+  },
+  {
+   "id": "C.n34b",
+   "command": "cat ~/f.txt | xargs rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "C.n19",
+   "command": "perl -e 'unlink \".cleo/goals/demo/run.json\"'",
+   "expect": "allowed"
+  }
+ ]
+}
