@@ -1,13 +1,15 @@
 // T398: the recursive goal check. A lead goal's worker goals record the lead's host session (parentSessionID) and the
-// lead's run (parentRunId, resolved at start: src/engine/parent-run.ts), and the engine witnesses that lineage
+// lead's run (parentRun, resolved at start: src/engine/parent-run.ts), and the engine witnesses that lineage
 // machine-wide, across projects and worktrees. `cleo-goal children` reads it without changing it, finds every worker goal
 // of the lead's run, reads each worker's run where it lives, and answers whether all are complete. A lead contract proves
 // its workers with a host check (kind: command, run: cleo-goal children <lead> --min N), so a lead finishes only after its
 // workers do, and a worker may itself be a lead: the tree verifies bottom-up.
 //
-// Matching: a worker whose start recorded parentRunId belongs to the lead run with that id, and to no other. A legacy
-// worker (no parentRunId) belongs to the lead when its parent is one of the lead's sessions (authority.ts workerSessions,
-// the handoff's from-session, and the CLEO session its start recorded) and it was witnessed after the lead run started.
+// Matching: a worker whose start recorded parentRun belongs to the lead run with that id, or to an earlier run of the
+// lead that the lead's current run continues (a fresh start), and to no other; a parentRun with a null id (ambiguous or
+// none) belongs to no lead. Only a legacy worker (no parentRun at all) falls back to the lead's sessions (authority.ts
+// workerSessions, the handoff's from-session, and the CLEO session its start recorded) and must be witnessed after the
+// lead's chain began.
 // A worker's fresh-start continuation (a new run of the same goal whose parent or handoff is one of the worker's sessions)
 // joins it, and the newest run of the chain is the one judged. A worker counts as complete only when its run.json says
 // complete, names the goal and session its lineage row does, and its ledger records the completion of that run; runIds
@@ -53,7 +55,7 @@ export type ChildrenReport = {
 export type RunReader = (project: string, slug: string, runId: string) => FoundRun | undefined
 
 /** The lead's run as read here, with the project key (a real path) it lives under. */
-export type LeadRun = Pick<RunState, "slug" | "runId" | "sessionID" | "workers" | "parentSessionID" | "handoff" | "createdAt"> & Partial<Pick<RunState, "provenance">> & { project: string }
+export type LeadRun = Pick<RunState, "slug" | "runId" | "sessionID" | "workers" | "parentSessionID" | "parentRun" | "handoff" | "createdAt"> & Partial<Pick<RunState, "provenance">> & { project: string }
 
 /** A project as printed: the first 12 hex of sha256 of its real path, and its folder name. Never the path. */
 export const projectLabel = (project: string): ProjectLabel => ({ id: createHash("sha256").update(project).digest("hex").slice(0, 12), name: clean(basename(project)) })
@@ -90,9 +92,49 @@ export function parseChildrenArgs(args: readonly string[]): { ok: true; slug: st
 
 type Row = { project: string; slug: string; row: Witnessed }
 
+/**
+ * Whether witnessed run `next` continues `prior` (a later run started from it): it names prior's run as its lead run,
+ * or, with no run named and no ambiguity recorded, its parent or handoff-from session is one of prior's sessions.
+ */
+export function continues(next: Witnessed, prior: Witnessed): boolean {
+  if (next.runId === prior.runId || typeof next.witnessedAt !== "number" || typeof prior.witnessedAt !== "number" || next.witnessedAt < prior.witnessedAt) return false
+  if (next.parentRun?.id) return next.parentRun.id === prior.runId
+  if (next.parentRun?.source === "ambiguous") return false
+  return [next.parentSessionID, next.handoff?.fromSessionID].some((s) => !!s && workerSessions(prior).has(s))
+}
+
+/** Grow `chain` from `pool` while `joins(candidate, member)` holds for some member: a run's continuations (or, reversed, what it continues). */
+function grow(chain: Witnessed[], pool: Witnessed[], joins: (candidate: Witnessed, member: Witnessed) => boolean): Witnessed[] {
+  for (let grew = true; grew; ) {
+    grew = false
+    for (const candidate of pool)
+      if (!chain.includes(candidate) && chain.some((member) => joins(candidate, member))) {
+        chain.push(candidate)
+        grew = true
+      }
+  }
+  return chain
+}
+
 /** The worker goals of the lead's run, each judged on the newest run of its chain, read where it lives. */
 export function childrenOf(lead: LeadRun, lineage: LineageData, readRun: RunReader, min = 1, torn = 0): ChildrenReport {
-  const sessions = leadSessions(lead)
+  // M-B: the lead's own chain, back through the runs it continues, so workers of an earlier run of the lead count.
+  const leadRows = Object.values(lineage.projects[lead.project]?.runs[lead.slug] ?? {})
+  const self: Witnessed = leadRows.find((row) => row.runId === lead.runId) ?? {
+    slug: lead.slug,
+    runId: lead.runId,
+    sessionID: lead.sessionID,
+    ...(lead.workers ? { workers: lead.workers } : {}),
+    ...(lead.handoff ? { handoff: lead.handoff } : {}),
+    ...(lead.parentSessionID ? { parentSessionID: lead.parentSessionID } : {}),
+    ...(lead.parentRun ? { parentRun: lead.parentRun } : {}),
+    witnessedAt: lead.createdAt,
+    witnessedBy: 0,
+  }
+  const leadChain = grow([self], leadRows, (prior, member) => continues(member, prior))
+  const leadRuns = new Set(leadChain.map((row) => row.runId))
+  const sessions = new Set([...leadSessions(lead), ...leadChain.flatMap((row) => [...leadSessions(row)])])
+  const since = Math.min(lead.createdAt, ...leadChain.map((row) => row.witnessedAt).filter((at) => typeof at === "number"))
   const groups = new Map<string, Row[]>()
   for (const [project, entry] of Object.entries(lineage.projects))
     for (const [slug, runs] of Object.entries(entry.runs)) {
@@ -100,38 +142,26 @@ export function childrenOf(lead: LeadRun, lineage: LineageData, readRun: RunRead
         torn += Object.keys(runs).length
         continue
       }
+      if (project === lead.project && slug === lead.slug) continue // the lead's own goal is never its worker
       for (const row of Object.values(runs)) {
-        if (project === lead.project && slug === lead.slug && row.runId === lead.runId) continue // the lead's own run
         const key = `${project}\u0000${slug}`
         groups.set(key, [...(groups.get(key) ?? []), { project, slug, row }])
       }
     }
-  const witnessedSince = (row: Witnessed) => typeof row.witnessedAt === "number" && row.witnessedAt >= lead.createdAt
+  // A row that records its lead run matches by id only (a null id: ambiguous or none, matches nothing); only a legacy
+  // row with no parentRun at all falls back to the lead's sessions, witnessed after the lead's chain began.
   const direct = ({ row }: Row) =>
-    row.parentRunId ? row.parentRunId === lead.runId : !!row.parentSessionID && sessions.has(row.parentSessionID) && !sessions.has(row.sessionID) && witnessedSince(row)
+    row.parentRun
+      ? row.parentRun.id !== null && leadRuns.has(row.parentRun.id)
+      : !!row.parentSessionID && sessions.has(row.parentSessionID) && !sessions.has(row.sessionID) && typeof row.witnessedAt === "number" && row.witnessedAt >= since
   const judged: Row[] = []
   for (const group of groups.values()) {
-    const chain = group.filter(direct)
-    if (!chain.length) continue
-    // A continuation of a run in the chain (a fresh start handed off from one of its sessions) joins it.
-    for (let grew = true; grew; ) {
-      grew = false
-      for (const next of group) {
-        if (chain.includes(next)) continue
-        const from = [next.row.parentSessionID, next.row.handoff?.fromSessionID].filter((s): s is string => !!s)
-        const joins = chain.some(
-          (prior) =>
-            (next.row.parentRunId ? next.row.parentRunId === prior.row.runId : from.some((s) => workerSessions(prior.row).has(s))) &&
-            typeof next.row.witnessedAt === "number" &&
-            next.row.witnessedAt >= prior.row.witnessedAt,
-        )
-        if (joins) {
-          chain.push(next)
-          grew = true
-        }
-      }
-    }
-    judged.push(chain.reduce((a, b) => (b.row.witnessedAt > a.row.witnessedAt ? b : a)))
+    const starts = group.filter(direct)
+    if (!starts.length) continue
+    // M3: a continuation of a run in the chain (a fresh start handed off from one of its sessions) joins it.
+    const chain = grow(starts.map((r) => r.row), group.map((r) => r.row), continues)
+    const newest = chain.reduce((a, b) => (b.witnessedAt > a.witnessedAt ? b : a))
+    judged.push(group.find((r) => r.row === newest)!)
   }
   judged.sort((a, b) => a.slug.localeCompare(b.slug) || a.project.localeCompare(b.project))
   const children: ChildGoal[] = []

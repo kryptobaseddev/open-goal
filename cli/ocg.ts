@@ -57,7 +57,7 @@ import { cleoReader, cleoRollupReport, readRollup } from "../src/engine/cleo-rol
 import { tickAdapter } from "../src/engine/harness"
 import { announceAfterWrite, Store } from "../src/engine/store"
 import { Registry } from "../src/engine/registry"
-import { budgetHoldRefusal, isTerminal, modelCan, newestRun, opencodeDriven, ownerCan, resumeRunState, setStatus, type RunState } from "../src/engine/state"
+import { budgetHoldRefusal, isTerminal, modelCan, newestRun, opencodeDriven, ownerCan, resumeRunState, setStatus, type ParentRun, type RunState } from "../src/engine/state"
 import { lockedContract } from "../src/engine/locked-contract"
 import { AmendmentStore, stagedAmendmentRefusal } from "../src/engine/amendments"
 import { ownerStatePath, ownerStateReadPaths } from "../src/engine/owner-state"
@@ -74,7 +74,7 @@ import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
 import { loadContractProvider } from "../src/contract/provider"
 import { type LineageData, LineageStore, lineageKey, lineageOf, withLineage, witnessStart } from "../src/engine/lineage-store"
 import { CHILDREN_USAGE, type ChildrenCode, childrenOf, clean, parseChildrenArgs } from "../src/cli/children"
-import { type FoundRun, findRun, parentRunInLineage } from "../src/engine/parent-run"
+import { type FoundRun, findRun, resolveParentRun, runsDrivenInLineage } from "../src/engine/parent-run"
 import { AttributionStore, opencodeDataDir, writeStartRecord } from "../src/engine/attribution-store"
 import { admitStart, commitStart, SLUG_SHAPE, type StartPorts } from "../src/engine/start"
 import { parseParentRun, parseParentSession, parseProvenance, splitValueFlags, START_VALUE_FLAGS, startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
@@ -163,7 +163,7 @@ const root = (() => {
     const reason = `the working directory cannot be read (${why(error)}); run from an existing project directory`
     if (jsonOnce) answer(startRefusal("E_WORKSPACE", reason).body, 1)
     if (liveStatus) answer({ schemaVersion: 1, error: reason }, 1)
-    if (sub === "children") answer({ ok: false, code: "E_INTERNAL", reason }, 1)
+    if (sub === "children") answer({ ok: false, code: "E_INTERNAL", reason: clean(reason) }, 1)
     // T355: the probe never fails; a working directory it cannot read is "unknown", so CLEO runs the tick.
     if (sub === "active") answer({ state: "unknown", active: false, runId: null, budgetRatio: null, reason }, 0)
     throw error
@@ -175,7 +175,7 @@ const store = (() => {
   } catch (error) {
     if (jsonOnce) answer(startRefusal("E_INTERNAL", why(error)).body, 1)
     if (liveStatus) answer({ schemaVersion: 1, error: why(error) }, 1)
-    if (sub === "children") answer({ ok: false, code: "E_INTERNAL", reason: why(error) }, 1)
+    if (sub === "children") answer({ ok: false, code: "E_INTERNAL", reason: clean(why(error)) }, 1)
     // T307: the tick never reads this store; runTick holds the session and says why, as the export does.
     if (sub === "tick" || sub === "active") return undefined as never
     throw error
@@ -408,14 +408,24 @@ if (sub === "start") {
     cache: new Map(),
     witness: (state) => void witnessStart(root, state),
     hostRecord: (state, exec) => void writeStartRecord(new AttributionStore(root, opencodeDataDir(process.env)), state, exec),
-    parentRun: (parent) => {
+    parentRuns: (parent) => {
       const lineage = new LineageStore().inspect()
-      return lineage.ok ? parentRunInLineage(parent, lineage.data, (project, child, runId) => runAt(project, child, runId)?.run) : undefined
+      return lineage.ok ? runsDrivenInLineage(parent, lineage.data, (project, child, runId) => runAt(project, child, runId)?.run) : []
     },
   }
-  const parentRunId = parentRunParsed.parentRunId
+  // T398: --parent-run names the lead run outright; it needs --parent, and must be a running goal that parent drives,
+  // here or on the machine. Without it, admission resolves the parent session's running goal (or records none).
+  const named = parentRunParsed.parentRunId
+  let parentRun: ParentRun | undefined
+  if (named !== undefined) {
+    if (!argv.slice(1).includes("--parent")) refuse("E_USAGE", "--parent-run needs --parent <lead session id>")
+    if (!parentSessionID || parentSessionID === sessionID) refuse("E_USAGE", "--parent-run needs a parent session other than the session starting the goal")
+    const checked = resolveParentRun(parentSessionID!, store.slugs().flatMap((other) => store.readRun(other) ?? []), () => ports.parentRuns!(parentSessionID!), slug, named)
+    if (!checked.ok) refuse("E_USAGE", checked.reason)
+    parentRun = (checked as { parentRun: ParentRun }).parentRun
+  }
   const started = await (async () => {
-    const admitted = await admitStart(ports, { slug, sessionID, parentSessionID, ...(parentRunId ? { parentRunId } : {}), source: "command", adapter, actor, interrupted: () => interrupted })
+    const admitted = await admitStart(ports, { slug, sessionID, parentSessionID, ...(parentRun ? { parentRun } : {}), source: "command", adapter, actor, interrupted: () => interrupted })
     if (!admitted.ok) return admitted
     const committed = commitStart(ports, admitted, { sessionID, source: "command", actor, provenance })
     return committed.ok ? admitted : committed
@@ -423,7 +433,9 @@ if (sub === "start") {
   if (!started.ok) refuse(started.code, started.reason)
   const harness = adapter.identity().name
   console.error(`ocg start: started ${slug} (run ${started.state.runId}) for session ${sessionID} on ${harness}`)
-  answer(json ? startSuccess(slug, started.state.runId, harness, started.lock, provenance) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock, ...(provenance ? { provenance } : {}) }, 0)
+  // T398: the lead run recorded, and how it was found, so a launcher can check it (absent without a parent session).
+  const recorded = started.state.parentRun
+  answer(json ? startSuccess(slug, started.state.runId, harness, started.lock, provenance, recorded) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock, ...(provenance ? { provenance } : {}), ...(recorded ? { parentRun: recorded } : {}) }, 0)
 }
 
 /** T212/T345/T372/T373: the harness session the calling shell runs in, read for the declared harness only (shared by claim, progress and archive). */

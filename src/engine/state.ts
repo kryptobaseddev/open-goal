@@ -56,6 +56,12 @@ export type PendingKind = "kickoff" | "continue" | "verdict" | "recovery" | "wra
 /** The exact process that produced a run.json generation; the start wall clock makes a reused PID a different writer. */
 export type RunWriter = { pid: number; startedAt: number; sessionID: string }
 
+/** T398: which lead run launched a run, and how start found it: named by --parent-run (flag), the parent session's one
+ *  running goal in the project (local) or on the machine (lineage), several such goals (ambiguous), or none. A run whose
+ *  id is null is never matched to a lead by its session alone (src/cli/children.ts). */
+export type ParentRun = { id: string | null; source: "flag" | "local" | "lineage" | "ambiguous" | "none" }
+export const PARENT_RUN_SOURCES: readonly ParentRun["source"][] = ["flag", "local", "lineage", "ambiguous", "none"]
+
 export type Handoff = { fromSessionID: string; toSessionID: string; agent?: string; model?: { providerID: string; id: string; variant?: string }; fallback?: string; /** v0.8.0: the generated handoff document, relative to the goal folder. */ file?: string }
 
 /** How far a tick has parsed the transcript, with totals; `anchor` is sha256 of the first 4 KB and the 4 KB before `offset` (none: one full read). */
@@ -136,8 +142,8 @@ export type RunState = {
   handoff?: Handoff
   /** The session that launched this run, as the host observed it; never taken from a tool argument or the contract. */
   parentSessionID?: string
-  /** T398: the lead run that launched this run (resolved at start from the parent session's running goal, or --parent-run), so a lead's workers are its run's, not its session's. */
-  parentRunId?: string
+  /** T398: the lead run that launched this run, and how start found it (parent-run.ts ParentRun): set whenever the run has a parent session, with id null when no single running goal of that session could be named. */
+  parentRun?: ParentRun
   /** T207: sessions this run was attached away from; they stay its workers. */
   workers?: string[]
   /** T277: the start's provenance. Optional and additive: a run started without it has none. */

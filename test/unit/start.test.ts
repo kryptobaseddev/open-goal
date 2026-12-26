@@ -456,28 +456,34 @@ describe("both callers use this path (T213)", () => {
 })
 
 describe("the lead run a start records (T398)", () => {
-  test("a parent session resolves to its running goal's runId, an explicit one overrides, a machine-wide fallback is asked last, and the start line names it", async () => {
+  test("a parent session resolves to its running goal (local), the machine-wide port is asked last (lineage), several are ambiguous, none is none, and the start line names it", async () => {
+    const p = project("g", goal(FILE))
+    const askedNone: string[] = []
+    const none = await ask({ ...p.ports(), parentRuns: (parent) => { askedNone.push(parent); return [] } }, { parentSessionID: "ses_lead" })
+    expect(none.ok && none.state.parentRun).toEqual({ id: null, source: "none" })
+    expect(askedNone).toEqual(["ses_lead"])
+    const far = await ask({ ...p.ports(), parentRuns: () => [{ ...(none.ok ? none.state : ({} as RunState)), slug: "far", runId: "run_far", sessionID: "ses_lead" }] }, { parentSessionID: "ses_lead" })
+    expect(far.ok && far.state.parentRun).toEqual({ id: "run_far", source: "lineage" })
+    p.writeGoal("lead", goal(FILE, "", "host", { intent: "coordinate the release workers", outcome: "every worker merged" }).replace("id: g", "id: lead").replace("title: probe", "title: release lead"))
+    p.runOnDisk("lead", { sessionID: "ses_lead", runId: "run_lead" })
+    const resolved = await ask(p.ports(), { parentSessionID: "ses_lead" })
+    expect(resolved.ok && resolved.state.parentRun).toEqual({ id: "run_lead", source: "local" })
+    const given = await ask(p.ports(), { parentSessionID: "ses_lead", parentRun: { id: "run_lead", source: "flag" } })
+    expect(given.ok && given.state.parentRun).toEqual({ id: "run_lead", source: "flag" })
+    const orphan = await ask(p.ports(), { parentRun: { id: "run_lead", source: "flag" } })
+    expect(orphan.ok && orphan.state.parentRun).toBeUndefined()
+    if (!resolved.ok) return
+    expect(commitStart(p.ports(), resolved, { sessionID: "ses_worker", source: "command" }).ok).toBe(true)
+    expect(p.ledger("g").find((e) => e.type === "start")).toMatchObject({ parentSessionID: "ses_lead", parentRun: { id: "run_lead", source: "local" } })
+  })
+
+  test("two running goals driven by the parent session record ambiguous, with no id", async () => {
     const p = project("g", goal(FILE))
     p.writeGoal("lead", goal(FILE, "", "host", { intent: "coordinate the release workers", outcome: "every worker merged" }).replace("id: g", "id: lead").replace("title: probe", "title: release lead"))
-    const leadRun = p.runOnDisk("lead", { sessionID: "ses_lead", runId: "run_lead" })
-    expect(leadRun.status).toBe("running")
-    const resolved = await ask(p.ports(), { parentSessionID: "ses_lead" })
-    expect(resolved.ok && resolved.state.parentRunId).toBe("run_lead")
-    const named = await ask(p.ports(), { parentSessionID: "ses_lead", parentRunId: "run_named" })
-    expect(named.ok && named.state.parentRunId).toBe("run_named")
-    const asked: string[] = []
-    const elsewhere = await ask({ ...p.ports(), parentRun: (parent) => {
-          asked.push(parent)
-          return "run_far"
-        },
-      }, { parentSessionID: "ses_far" })
-    expect(elsewhere.ok && elsewhere.state.parentRunId).toBe("run_far")
-    expect(asked).toEqual(["ses_far"])
-    const none = await ask(p.ports(), { parentRunId: "run_named" })
-    expect(none.ok && none.state.parentRunId).toBeUndefined()
-    if (!resolved.ok) return
-    const ports = p.ports()
-    expect(commitStart(ports, resolved, { sessionID: "ses_worker", source: "command" }).ok).toBe(true)
-    expect(p.ledger("g").find((e) => e.type === "start")).toMatchObject({ parentSessionID: "ses_lead", parentRunId: "run_lead" })
+    p.writeGoal("lead2", goal(FILE, "", "host", { intent: "audit the billing exports", outcome: "every export audited" }).replace("id: g", "id: lead2").replace("title: probe", "title: billing audit"))
+    p.runOnDisk("lead", { sessionID: "ses_lead", runId: "run_lead" })
+    p.runOnDisk("lead2", { sessionID: "ses_other2", runId: "run_lead2", workers: ["ses_lead"] })
+    const admitted = await ask(p.ports(), { parentSessionID: "ses_lead" })
+    expect(admitted.ok && admitted.state.parentRun).toEqual({ id: null, source: "ambiguous" })
   })
 })

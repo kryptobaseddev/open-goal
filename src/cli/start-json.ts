@@ -1,6 +1,6 @@
 // `ocg start --json`: exactly one JSON object on stdout (warnings to stderr); a refusal carries its kind's stable code and the host's reason.
 import type { StartRefusalCode } from "../engine/start"
-import type { StartProvenance } from "../engine/state"
+import type { ParentRun, StartProvenance } from "../engine/state"
 
 /** What the bin itself refuses before admission runs, beside admission's own codes. */
 export type StartBinCode = "E_USAGE" | "E_STATE_CORRUPT" | "E_INTERNAL"
@@ -30,11 +30,11 @@ export const START_JSON_CODES: Readonly<Record<StartJsonCode, { exit: number; me
   E_INTERNAL: { exit: 1, meaning: "the bin failed unexpectedly (an unresolvable goal-store config, an uncaught error); the reason says how" },
 }
 
-export type StartJsonSuccess = { ok: true; runId: string; slug: string; harness: string; lock: string; provenance?: StartProvenance }
+export type StartJsonSuccess = { ok: true; runId: string; slug: string; harness: string; lock: string; provenance?: StartProvenance; parentRun?: ParentRun }
 export type StartJsonRefusal = { ok: false; code: StartJsonCode; reason: string }
 
-/** The success line: exactly these keys, in this order; `provenance` last, and only when the start was given one. */
-export const startSuccess = (slug: string, runId: string, harness: string, lock: string, provenance?: StartProvenance): StartJsonSuccess => ({ ok: true, runId, slug, harness, lock, ...(provenance ? { provenance } : {}) })
+/** The success line: exactly these keys, in this order; `provenance` only when the start was given one, then T398's `parentRun` only when the run has a parent session. */
+export const startSuccess = (slug: string, runId: string, harness: string, lock: string, provenance?: StartProvenance, parentRun?: ParentRun): StartJsonSuccess => ({ ok: true, runId, slug, harness, lock, ...(provenance ? { provenance } : {}), ...(parentRun ? { parentRun } : {}) })
 
 /** T277: the start's provenance flags, and the key each records (T281: --agent too). */
 export const PROVENANCE_FLAGS = { "--actor": "actor", "--on-behalf-of": "onBehalfOf", "--delegation": "delegation", "--source": "source", "--agent": "agent" } as const satisfies Record<string, keyof StartProvenance>

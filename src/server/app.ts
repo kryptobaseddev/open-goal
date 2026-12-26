@@ -70,9 +70,9 @@ const grant = (list: any[], entry: any) => {
 }
 
 /** The lineage lines a ledger event names: parent, workers and the handoff's two sessions, each only when present. */
-const lineageFields = ({ parentSessionID, parentRunId, workers, handoff }: Partial<Lineage> = {}) => ({
+const lineageFields = ({ parentSessionID, parentRun, workers, handoff }: Partial<Lineage> = {}) => ({
   ...(parentSessionID ? { parentSessionID } : {}),
-  ...(parentRunId ? { parentRunId } : {}),
+  ...(parentRun ? { parentRun } : {}),
   ...(workers?.length ? { workers: [...workers] } : {}),
   ...(handoff ? { handoff: { fromSessionID: handoff.fromSessionID, toSessionID: handoff.toSessionID } } : {}),
 })
@@ -91,7 +91,7 @@ import { HostGuard } from "./host-guard"
 import { githubProof, proofPrefix, proofTools, type ProofTools, type ReviewLineage } from "./github-proof"
 import { HOST_LIST_DEADLINE_MS, actRefusal, goalLineage, isParentAct, isSensitive, listHostSessions, parentOf, spawnedSessions, standingOf, type ActFacts, type HostSessionList, type Standing } from "../engine/authority"
 import { delegationDecision, isDelegable, repoPath, reviewedDecision, type CommitFacts } from "../engine/delegation"
-import { findRun, parentRunInLineage } from "../engine/parent-run"
+import { findRun, runsDrivenInLineage } from "../engine/parent-run"
 import { LineageStore, lineageAtSight as sightOf, lineageKey, lineageOf, type Lineage } from "../engine/lineage-store"
 import { verifyClaim, type HumanDecisionCheck, type VerifierVerdict } from "../verify/pipeline"
 import { compactTranscript, contractVerifierModel, exchangeEmpty, parseFallbackVerdicts, verdictsFromTranscript, verifierCause } from "../verify/verifier-transcript"
@@ -1620,10 +1620,10 @@ export class GoalApp {
       witness: (state) => this.witnessLineage(state),
       hostRecord: (state, exec) => void writeStartRecord(this.attr, state, exec),
       // T398: a parent session whose running goal is in another project: resolved machine-wide, read-only.
-      parentRun: (parent) => {
+      parentRuns: (parent) => {
         const lineage = this.lineage.inspect()
-        if (!lineage.ok) return undefined
-        return parentRunInLineage(parent, lineage.data, (project, slug, runId) => {
+        if (!lineage.ok) return []
+        return runsDrivenInLineage(parent, lineage.data, (project, slug, runId) => {
           try {
             return findRun(project === this.lineageProject ? this.store : new Store(project), slug, runId)?.run
           } catch {

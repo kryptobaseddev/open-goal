@@ -26,10 +26,10 @@ import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { opencodeDataDir } from "./attribution-store"
-import type { Handoff, RunState } from "./state"
+import { PARENT_RUN_SOURCES, type Handoff, type ParentRun, type RunState } from "./state"
 
 /** The lines of a run that say who launched it and who worked it. Nothing empty is kept. */
-export type Lineage = { runId: string; sessionID: string; parentSessionID?: string; parentRunId?: string; workers?: string[]; handoff?: Handoff }
+export type Lineage = { runId: string; sessionID: string; parentSessionID?: string; parentRun?: ParentRun; workers?: string[]; handoff?: Handoff }
 
 /** What the engine observed for one run of one goal, and when. */
 export type Witnessed = Lineage & { slug: string; lock?: string; witnessedAt: number; witnessedBy: number }
@@ -182,7 +182,7 @@ export function breakStale(path: string, judged: (what: string) => void = () => 
 const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 
 /** A record or a witnessed entry: whatever can carry the lineage lines. */
-type LineageBearer = Pick<RunState, "runId" | "sessionID" | "parentSessionID" | "parentRunId" | "workers" | "handoff">
+type LineageBearer = Pick<RunState, "runId" | "sessionID" | "parentSessionID" | "parentRun" | "workers" | "handoff">
 
 /** The lineage lines of a run, as the engine holds them. */
 export function lineageOf(state: LineageBearer): Lineage {
@@ -190,7 +190,7 @@ export function lineageOf(state: LineageBearer): Lineage {
     runId: state.runId,
     sessionID: state.sessionID,
     ...(state.parentSessionID ? { parentSessionID: state.parentSessionID } : {}),
-    ...(state.parentRunId ? { parentRunId: state.parentRunId } : {}),
+    ...(state.parentRun ? { parentRun: { id: state.parentRun.id, source: state.parentRun.source } } : {}),
     ...(state.workers?.length ? { workers: [...new Set(state.workers)] } : {}),
     ...(state.handoff ? { handoff: state.handoff } : {}),
   }
@@ -204,7 +204,10 @@ export function whole(value: unknown, slug: string, runId: string): value is Wit
   const seen = value as Record<string, unknown>
   if (seen.slug !== slug || seen.runId !== runId || !text(seen.sessionID)) return false
   if (seen.parentSessionID !== undefined && !text(seen.parentSessionID)) return false
-  if (seen.parentRunId !== undefined && !text(seen.parentRunId)) return false
+  if (seen.parentRun !== undefined) {
+    const run = seen.parentRun as Record<string, unknown> | null
+    if (!run || typeof run !== "object" || !(run.id === null || text(run.id)) || !PARENT_RUN_SOURCES.includes(run.source as ParentRun["source"])) return false
+  }
   if (seen.workers !== undefined && !(Array.isArray(seen.workers) && seen.workers.every(text))) return false
   if (seen.handoff !== undefined && !(seen.handoff && typeof seen.handoff === "object")) return false
   return true
@@ -212,7 +215,7 @@ export function whole(value: unknown, slug: string, runId: string): value is Wit
 
 const lines = (value: Lineage | undefined) =>
   value
-    ? JSON.stringify([value.runId, value.sessionID, value.parentSessionID ?? null, [...new Set(value.workers ?? [])].sort(), value.handoff ? JSON.stringify(value.handoff) : null, value.parentRunId ?? null])
+    ? JSON.stringify([value.runId, value.sessionID, value.parentSessionID ?? null, [...new Set(value.workers ?? [])].sort(), value.handoff ? JSON.stringify(value.handoff) : null, value.parentRun ? [value.parentRun.id, value.parentRun.source] : null])
     : "[]"
 
 /** Whether two lineages say the same thing, order of workers aside. */
@@ -223,11 +226,11 @@ export function sameLineage(a: Lineage | undefined, b: Lineage | undefined): boo
 /** Gives `target` `source`'s lineage lines and none of its own, in place; everything else is untouched. */
 export function applyLineage(target: RunState, source: Lineage | undefined): RunState {
   delete target.parentSessionID
-  delete target.parentRunId
+  delete target.parentRun
   delete target.workers
   delete target.handoff
   if (source?.parentSessionID) target.parentSessionID = source.parentSessionID
-  if (source?.parentRunId) target.parentRunId = source.parentRunId
+  if (source?.parentRun) target.parentRun = { ...source.parentRun }
   if (source?.workers?.length) target.workers = [...source.workers]
   if (source?.handoff) target.handoff = source.handoff
   return target

@@ -52,9 +52,9 @@ test("T398: two complete workers in two projects pass; --min=5 does not silently
   const a = project()
   const b = project()
   seed(a.store, "lead", "rL", "L", "running")
-  seed(a.store, "w1", "r1", "S1", "complete", { parentSessionID: "L", parentRunId: "rL" })
-  seed(b.store, "w2", "r2", "S2", "complete", { parentSessionID: "L", parentRunId: "rL" })
-  const lineage = lineageFile({ [a.root]: [row("lead", "rL", "L"), row("w1", "r1", "S1", { parentSessionID: "L", parentRunId: "rL" })], [b.root]: [row("w2", "r2", "S2", { parentSessionID: "L", parentRunId: "rL" })] })
+  seed(a.store, "w1", "r1", "S1", "complete", { parentSessionID: "L", parentRun: { id: "rL", source: "local" } })
+  seed(b.store, "w2", "r2", "S2", "complete", { parentSessionID: "L", parentRun: { id: "rL", source: "local" } })
+  const lineage = lineageFile({ [a.root]: [row("lead", "rL", "L"), row("w1", "r1", "S1", { parentSessionID: "L", parentRun: { id: "rL", source: "local" } })], [b.root]: [row("w2", "r2", "S2", { parentSessionID: "L", parentRun: { id: "rL", source: "local" } })] })
   const ok = children(a.root, lineage, ["lead", "--min", "2"])
   expect(ok.code).toBe(0)
   expect(ok.body).toMatchObject({ ok: true, lead: "lead", runId: "rL", total: 2, complete: 2 })
@@ -68,6 +68,24 @@ test("T398: two complete workers in two projects pass; --min=5 does not silently
   expect(bad.body).toMatchObject({ ok: false, code: "E_USAGE" })
   expect(children(a.root, lineage, ["lead", "extra"]).body.code).toBe("E_USAGE")
   expect(children(a.root, lineage, ["nosuch"]).body).toMatchObject({ ok: false, code: "E_LEAD_NOT_FOUND" })
+})
+
+test("T398 M-A: ocg start refuses --parent-run without --parent, or naming a run the parent does not drive; a real one passes the check", () => {
+  const a = project()
+  seed(a.store, "lead", "rL", "L", "running")
+  seed(a.store, "done", "rD", "L", "complete")
+  const lineage = lineageFile({ [a.root]: [row("lead", "rL", "L"), row("done", "rD", "L")] })
+  const start = (args: string[]) => {
+    const r = spawnSync("bun", [BIN, "start", "w", "--session", "S-w", "--json", ...args], { cwd: a.root, encoding: "utf8", env: { ...clean, OCGOAL_LINEAGE: lineage, CLEO_HOOK_PROVIDER: "claude" } })
+    return { code: r.status, body: JSON.parse(r.stdout.trim().split("\n").at(-1) || "{}") as Record<string, any> }
+  }
+  for (const args of [["--parent-run", "rL"], ["--parent", "L", "--parent-run", "nope"], ["--parent", "L", "--parent-run", "rD"], ["--parent", "X", "--parent-run=rL"]]) {
+    const r = start(args)
+    expect(r.code).toBe(2)
+    expect(r.body).toMatchObject({ ok: false, code: "E_USAGE" })
+  }
+  // A running goal the parent drives passes the check; this start then stops at admission (w has no contract).
+  expect(start(["--parent", "L", "--parent-run", "rL"]).body.code).toBe("E_CONTRACT")
 })
 
 test("T398 M1/M2: a corrupt, missing or unknown-version store answers E_LINEAGE_UNREADABLE even with --min 0, and is never moved aside", () => {
@@ -90,9 +108,9 @@ test("T398 H1: one session that ran lead A then lead B: B does not inherit A's w
   const a = project()
   seed(a.store, "leada", "rA", "L", "complete")
   seed(a.store, "leadb", "rB", "L", "running", { createdAt: 3000 })
-  seed(a.store, "w1", "r1", "S1", "complete", { parentSessionID: "L", parentRunId: "rA" })
-  seed(a.store, "w2", "r2", "S2", "complete", { parentSessionID: "L", parentRunId: "rA" })
-  const lineage = lineageFile({ [a.root]: [row("leada", "rA", "L"), row("leadb", "rB", "L"), row("w1", "r1", "S1", { parentSessionID: "L", parentRunId: "rA" }), row("w2", "r2", "S2", { parentSessionID: "L", parentRunId: "rA" })] })
+  seed(a.store, "w1", "r1", "S1", "complete", { parentSessionID: "L", parentRun: { id: "rA", source: "local" } })
+  seed(a.store, "w2", "r2", "S2", "complete", { parentSessionID: "L", parentRun: { id: "rA", source: "local" } })
+  const lineage = lineageFile({ [a.root]: [row("leada", "rA", "L"), row("leadb", "rB", "L"), row("w1", "r1", "S1", { parentSessionID: "L", parentRun: { id: "rA", source: "local" } }), row("w2", "r2", "S2", { parentSessionID: "L", parentRun: { id: "rA", source: "local" } })] })
   expect(children(a.root, lineage, ["leada", "--min", "2"]).code).toBe(0)
   const b = children(a.root, lineage, ["leadb", "--min", "2"])
   expect(b.code).toBe(1)
@@ -114,15 +132,15 @@ test("T398 H2: a lead handed off from L to L2 still sees the running worker L la
 test("T398 H3: a copied run folder and a complete status with no completion in the ledger both fail", () => {
   const a = project()
   seed(a.store, "lead", "rL", "L", "running")
-  seed(a.store, "w1", "r1", "S1", "complete", { parentRunId: "rL", parentSessionID: "L" })
+  seed(a.store, "w1", "r1", "S1", "complete", { parentRun: { id: "rL", source: "local" }, parentSessionID: "L" })
   mkdirSync(a.store.dir("w3"), { recursive: true })
   cpSync(a.store.dir("w1"), a.store.dir("w3"), { recursive: true })
-  const copied = lineageFile({ [a.root]: [row("w1", "r1", "S1", { parentSessionID: "L", parentRunId: "rL" }), row("w3", "r1", "S1", { parentSessionID: "L", parentRunId: "rL" })] })
+  const copied = lineageFile({ [a.root]: [row("w1", "r1", "S1", { parentSessionID: "L", parentRun: { id: "rL", source: "local" } }), row("w3", "r1", "S1", { parentSessionID: "L", parentRun: { id: "rL", source: "local" } })] })
   const r = children(a.root, copied, ["lead", "--min", "2"])
   expect(r.code).toBe(1)
   expect(r.body.total).toBe(1)
-  seed(a.store, "w4", "r4", "S4", "complete", { parentRunId: "rL", parentSessionID: "L" }, false)
-  const noEvent = children(a.root, lineageFile({ [a.root]: [row("w4", "r4", "S4", { parentSessionID: "L", parentRunId: "rL" })] }), ["lead"])
+  seed(a.store, "w4", "r4", "S4", "complete", { parentRun: { id: "rL", source: "local" }, parentSessionID: "L" }, false)
+  const noEvent = children(a.root, lineageFile({ [a.root]: [row("w4", "r4", "S4", { parentSessionID: "L", parentRun: { id: "rL", source: "local" } })] }), ["lead"])
   expect(noEvent.code).toBe(1)
   expect(noEvent.body.missing.join("\n")).toContain("ledger records no completion")
 })
@@ -135,7 +153,7 @@ test("T398 M3: a worker's fresh-start continuation counts, read where its run li
   seed(a.store, "wz", "r9", "X", "running", { parentSessionID: "OTHER" })
   const lineage = lineageFile({
     [a.root]: [
-      row("wz", "r1", "W1", { parentSessionID: "L", parentRunId: "rL", witnessedAt: 2000 }),
+      row("wz", "r1", "W1", { parentSessionID: "L", parentRun: { id: "rL", source: "local" }, witnessedAt: 2000 }),
       row("wz", "r2", "W2", { parentSessionID: "W1", handoff: { fromSessionID: "W1", toSessionID: "W2" }, witnessedAt: 2100 }),
       row("wz", "r9", "X", { parentSessionID: "OTHER", witnessedAt: 2200 }),
     ],

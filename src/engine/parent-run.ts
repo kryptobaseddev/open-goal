@@ -1,13 +1,13 @@
 // T398: which lead RUN launched a goal. A worker goal records its lead's host session (parentSessionID, T263), but one
 // session can run one lead goal and then another, so the session alone cannot say which lead's workers a goal belongs
-// to. At start, the parent session's running goal is resolved to its runId (parentRunId), first among the project's own
-// runs, then machine-wide through the lineage store; `ocg start --parent-run <runId>` names it outright.
+// to. At start, the parent session's running goal is resolved to its runId (parentRun), first among the project's own
+// runs, then machine-wide through the lineage store; `ocg start --parent-run <runId>` names it, checked the same way.
 // `cleo-goal children` matches workers to the lead run by this id (src/cli/children.ts).
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { workerSessions } from "./authority"
 import type { LineageData } from "./lineage-store"
-import { isTerminal, type RunState } from "./state"
+import { isTerminal, type ParentRun, type RunState } from "./state"
 import type { Store } from "./store"
 
 type SessionBearer = Pick<RunState, "slug" | "runId" | "sessionID" | "workers" | "parentSessionID" | "handoff"> & Partial<Pick<RunState, "provenance">>
@@ -28,31 +28,44 @@ export function leadSessions(run: SessionBearer): Set<string> {
   return sessions
 }
 
-/** Whether `parent` is a session that works this run, or the CLEO session its start recorded. */
-export const drivenBy = (run: SessionBearer, parent: string): boolean => workerSessions(run).has(parent) || (isCleoSession(parent) && run.provenance?.actor === parent)
+/** Whether `parent` speaks for this run as a lead (leadSessions). */
+export const drivenBy = (run: SessionBearer, parent: string): boolean => leadSessions(run).has(parent)
 
-/** The single runId among `candidates`, or undefined when there is none or more than one (never a guess). */
-const single = (candidates: Iterable<string>): string | undefined => {
-  const ids = [...new Set(candidates)]
-  return ids.length === 1 ? ids[0] : undefined
-}
+const unique = (ids: Iterable<string>): string[] => [...new Set(ids)]
 
-/** The running goal `parent` drives among `runs` (the starting goal's own slug excluded): its runId, when exactly one. */
-export function parentRunAmong(parent: string, runs: Iterable<RunState>, startingSlug: string): string | undefined {
-  return single([...runs].filter((run) => run.slug !== startingSlug && !isTerminal(run.status) && drivenBy(run, parent)).map((run) => run.runId))
-}
-
-/** Machine-wide: the running goal whose witnessed sessions include `parent`, in any project, read where it lives; when exactly one. */
-export function parentRunInLineage(parent: string, lineage: LineageData, readRun: (project: string, slug: string, runId: string) => RunState | undefined): string | undefined {
-  const found: string[] = []
+/**
+ * Machine-wide: every running goal `parent` drives, read where it lives (the lineage rows hold no actor, so a CLEO
+ * `ses_` parent reads every witnessed run; a host session reads only the rows that name it).
+ */
+export function runsDrivenInLineage(parent: string, lineage: LineageData, readRun: (project: string, slug: string, runId: string) => RunState | undefined): RunState[] {
+  const found: RunState[] = []
   for (const [project, entry] of Object.entries(lineage.projects))
     for (const [slug, runs] of Object.entries(entry.runs))
       for (const row of Object.values(runs)) {
-        if (!workerSessions(row).has(parent)) continue
+        if (!isCleoSession(parent) && !leadSessions(row).has(parent)) continue
         const run = readRun(project, slug, row.runId)
-        if (run && !isTerminal(run.status)) found.push(run.runId)
+        if (run && run.runId === row.runId && !isTerminal(run.status) && drivenBy(run, parent)) found.push(run)
       }
-  return single(found)
+  return found
+}
+
+/**
+ * The lead run a start with parent session `parent` records. `--parent-run` (`named`) must be a running goal that
+ * session drives, here or on the machine, else it is refused. Otherwise: the one such goal in the project (local), else
+ * the one on the machine (lineage); several is `ambiguous` and none is `none`, both with a null id, never a guess.
+ * `machine` is read only when the project names no goal (or a named one is not here).
+ */
+export function resolveParentRun(parent: string, local: Iterable<RunState>, machine: () => RunState[], startingSlug: string, named?: string): { ok: true; parentRun: ParentRun } | { ok: false; reason: string } {
+  const here = unique([...local].filter((run) => run.slug !== startingSlug && !isTerminal(run.status) && drivenBy(run, parent)).map((run) => run.runId))
+  if (named !== undefined) {
+    if (here.includes(named) || machine().some((run) => run.runId === named && !isTerminal(run.status) && drivenBy(run, parent))) return { ok: true, parentRun: { id: named, source: "flag" } }
+    return { ok: false, reason: `--parent-run ${named} is not a running goal driven by the parent session ${parent}` }
+  }
+  if (here.length === 1) return { ok: true, parentRun: { id: here[0]!, source: "local" } }
+  if (here.length > 1) return { ok: true, parentRun: { id: null, source: "ambiguous" } }
+  const elsewhere = unique(machine().filter((run) => !isTerminal(run.status) && drivenBy(run, parent)).map((run) => run.runId))
+  if (elsewhere.length === 1) return { ok: true, parentRun: { id: elsewhere[0]!, source: "lineage" } }
+  return { ok: true, parentRun: { id: null, source: elsewhere.length ? "ambiguous" : "none" } }
 }
 
 /** One run of a goal where it lives: the live folder or the archive, whichever holds `runId`, with that folder's ledger. */
