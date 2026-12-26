@@ -2405,6 +2405,10 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       pre = pre.replace(/^~(?=\/|$)/, home)
       pre = pre.replace(/\$\{HOME\}|\$HOME(?![A-Za-z0-9_])/g, (m) => (vars.has("HOME") ? m : home))
     }
+    if (previous.base?.startsWith("/")) {
+      pre = pre.replace(/^~-(?=\/|$)/, previous.base)
+      pre = pre.replace(/\$\{OLDPWD\}|\$OLDPWD(?![A-Za-z0-9_])/g, (m) => (vars.has("OLDPWD") ? m : previous.base!))
+    }
     if (here.base !== undefined && here.base.startsWith("/")) {
       pre = pre.replace(/\$\{PWD\}|\$PWD(?![A-Za-z0-9_])/g, (m) => (vars.has("PWD") ? m : here.base!))
       pre = pre.replace(/\$\(\s*pwd\s*\)|`\s*pwd\s*`/g, here.base)
@@ -2585,11 +2589,49 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   }
   // Shell options that make a wildcard match dotfiles (shopt -s dotglob, set -o dotglob/setopt globdots, GLOBIGNORE) or zsh glob qualifiers *(D)/^.git(D).
   let dotGlob = /(?:^|\s)\S*\([^)]*\bD\b[^)]*\)/.test(command)
+  // Unresolved parameter expansions outside command substitutions are unbounded when they lead the path or sit in a directory component.
+  const unprotectedParamExpansion = (word: string): boolean => {
+    let outside = ""
+    for (let i = 0; i < word.length; ) {
+      if (word[i] === "\\") { outside += word.slice(i, i + 2); i += 2; continue }
+      if (word[i] === "$" && word[i + 1] === "(") { const r = readCommandSub(word, i + 1); i = r.end + 1; continue }
+      if (word[i] === "`") { const r = readBacktick(word, i); i = r.end + 1; continue }
+      outside += word[i++]
+    }
+    const re = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+)[^}]*\}|([A-Za-z_][A-Za-z0-9_]*|[0-9]+))/g
+    let m: RegExpExecArray | null
+    while ((m = re.exec(outside))) {
+      const name = m[1] ?? m[2]!
+      const token = m[0]
+      const simpleNamed = /^\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$/.test(token)
+      const exactWhole = m.index === 0 && token.length === outside.length
+      // A whole simple named variable keeps main's unset-variable semantics; positional $1 and modified expansions are unbounded.
+      if (exactWhole && simpleNamed) continue
+      // Exact $PWD/$HOME/$OLDPWD are resolved by substituteKnown when possible; modified ${PWD:-x} is not simple and stays unbounded.
+      if (simpleNamed && (name === "PWD" || name === "OLDPWD" || name === "HOME")) continue
+      const v = vars.get(name)
+      let unresolved = !v
+      if (v && v.value === undefined) {
+        if (!v.raw) unresolved = true
+        else if (/[$`]/.test(v.raw)) {
+          const subs = substitutionContentsOfWord(v.raw)
+          unresolved = !(subs.length > 0 && subs.every((s) => !substitutionContentCouldNameStore(s)))
+        } else unresolved = false
+      }
+      if (unresolved && (m.index === 0 || outside.slice(0, m.index).includes("/"))) return true
+    }
+    return false
+  }
   const write = (word: string, reach: 0 | 1 | 2 = 0, baseDir: Dir = here, skipArchives = false, ancestorRemoval = false) => {
     if (!word || word === "-" || /^&?[0-9]+$/.test(word) || /^\/dev\//.test(word)) return
     if (temporary(word)) return
     // Outside-project targets are safe, but keep literal store-named paths (.opencode/.cleo) fail-closed rather than letting an outside cwd hide a store-looking write.
     if (/[$`*?[{\x01\x02\x05\x06]/.test(word) && !/(?:^|[^\w.-])\.(?:opencode|cleo)(?:\/|$)/.test(word) && wordOutsideProject(word, baseDir)) return
+    // M4: any parameter expansion we cannot resolve is unbounded (unless the spelling itself already names a store, handled below).
+    if (unprotectedParamExpansion(word) && !wordInNonStoreSubdir(word, baseDir) && !goalsRel.some((d) => word.includes(d)) && !/(?:^|[^\w.-])\.(?:opencode|cleo)(?:\/|$)/.test(word)) {
+      addLiveFailClosed()
+      return
+    }
     // T388 re-review (b): an argument list produced by an unbounded command substitution/backtick feeding a write is unseen.
     if (/\$\(|`/.test(word)) {
       const subs = substitutionContentsOfWord(word)
@@ -2636,6 +2678,20 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       // T388 review: a write target built from an unseen read/set/readarray/array value (even with a suffix like $a[0] or $D/x) fails closed.
       if (value === undefined && unknownVar) {
         if (!wordInNonStoreSubdir(word, baseDir)) addLiveFailClosed()
+        return
+      }
+      // Any parameter expansion we cannot resolve is unbounded (it can name the project root or a parent).
+      // Ignore expressions inside command substitutions (already analysed above) and targets whose spelling names a store.
+      let paramOutsideSubs = ""
+      for (let wi = 0; wi < word.length; ) {
+        if (word[wi] === "\\") { paramOutsideSubs += word.slice(wi, wi + 2); wi += 2; continue }
+        if (word[wi] === "$" && word[wi + 1] === "(") { const r = readCommandSub(word, wi + 1); wi = r.end + 1; continue }
+        if (word[wi] === "`") { const r = readBacktick(word, wi); wi = r.end + 1; continue }
+        paramOutsideSubs += word[wi++]
+      }
+      const paramHit = /\$(?:\{[^}]*\}|[A-Za-z_][A-Za-z0-9_]*|[0-9]+)/.exec(paramOutsideSubs)
+      if (value === undefined && paramHit && (paramHit.index === 0 || paramOutsideSubs.slice(0, paramHit.index).includes("/")) && !wordInNonStoreSubdir(word, baseDir) && !goalsRel.some((d) => word.includes(d)) && !/(?:^|[^\w.-])\.(?:opencode|cleo)(?:\/|$)/.test(word)) {
+        addLiveFailClosed()
         return
       }
       const spelling = value ?? raw
@@ -2705,16 +2761,47 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   const findStarts = (args: string[]) => { const starts: string[] = []; for (const a of args) { if (/^[-(!\x01]/.test(a)) break; starts.push(a) } return starts.length ? starts : ["."] }
   // T388 lead ruling: an xargs stdin source counts only when its text says the store, or it is find/ls over . or a store parent,
   // or git ls-files without a pathspec outside the store, or an unseen direct stdin file. A pipeline of plain text filters does not.
+  const hasUnresolvedParamRef = (raw: string): boolean => {
+    const re = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+)[^}]*\}|([A-Za-z_][A-Za-z0-9_]*|[0-9]+))/g
+    let m: RegExpExecArray | null
+    while ((m = re.exec(raw))) {
+      const v = vars.get(m[1] ?? m[2]!)
+      if (!v || v.value === undefined) return true
+    }
+    return false
+  }
   const pathIsUnbounded = (raw: string): boolean => {
-    const v = (expand(raw).value ?? raw).replace(/^\.\//, "")
-    return v.startsWith("/") || v === "~+" || v === "~-" || v.startsWith("~+/") || v.startsWith("~-/") || v.split("/").includes("..")
+    const ex = expand(raw)
+    const v = (ex.value ?? raw).replace(/^\.\//, "")
+    // Any parameter expansion we could not resolve is unbounded (it can name the project root or a parent).
+    if (hasUnresolvedParamRef(raw)) return true
+    if (ex.value === undefined && /[$`]/.test(raw)) return true
+    if (v.startsWith("/") || v === "~+" || v === "~-" || v.startsWith("~+/") || v.startsWith("~-/") || v.split("/").includes("..")) return true
+    if (v && v !== "." && here.base?.startsWith("/") && rootAbs) {
+      const abs = canonicalAbs(join(here.base, v))
+      if (abs === rootAbs || rootAbs.startsWith(`${abs}/`)) return true
+    }
+    return false
   }
   const pathCanNameStore = (raw: string): boolean => {
-    const v = (expand(raw).value ?? raw).replace(/^\.\//, "")
+    const ex = expand(raw)
+    const v = (ex.value ?? raw).replace(/^\.\//, "")
+    if (hasUnresolvedParamRef(raw)) return true
+    if (ex.value === undefined && /[$`]/.test(raw)) return true
     // Absolute producers and any .. path can print paths outside a scoped subtree (including the store root); treat as unbounded.
     if (v.startsWith("/") || v === "~+" || v === "~-" || v.startsWith("~+/") || v.startsWith("~-/") || v.split("/").includes("..")) return true
     if (!v || v === "." || v === ".." || v.startsWith("../") || v === "/") return true
     if (v === ".opencode" || v === ".cleo" || v.startsWith(".opencode/") || v.startsWith(".cleo/")) return true
+    if (rootAbs && here.base?.startsWith("/") && !v.startsWith("/")) {
+      const abs = canonicalAbs(join(here.base, v))
+      if (abs === rootAbs) return true
+      if (abs.startsWith(`${rootAbs}/`)) {
+        const rel = abs.slice(rootAbs.length + 1)
+        return rel === ".opencode" || rel === ".cleo" || rel.startsWith(".opencode/") || rel.startsWith(".cleo/")
+      }
+      if (rootAbs.startsWith(`${abs}/`)) return true
+      return false
+    }
     if (rootAbs && (v === rootAbs || v.startsWith(`${rootAbs}/`))) {
       const rel = v === rootAbs ? "." : v.slice(rootAbs.length + 1)
       return rel === "." || rel === ".opencode" || rel === ".cleo" || rel.startsWith(".opencode/") || rel.startsWith(".cleo/")
@@ -2743,7 +2830,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   // cannot match any known store path/file shape (e.g. `*.tmp`; `*` and `*.json` still reach the store).
   const gitPathspecOutsideStore = (ps: string): boolean => {
     const p = ps.replace(/^\.\//, "")
-    if (!p || p === "." || p === ".." || p.startsWith("../") || p.startsWith("/") || p.startsWith("~") || p.startsWith(":") || p.startsWith("^") || p.startsWith("!")) return false
+    if (!p || p === "." || p === ".." || p.startsWith("../") || p.split("/").includes("..") || p.startsWith("/") || p.startsWith("~") || p.startsWith(":") || p.startsWith("^") || p.startsWith("!")) return false
     const first = p.split("/")[0]!
     if (first === ".opencode" || first === ".cleo") return false
     if (/[*?\[]/.test(p)) {
@@ -2952,6 +3039,23 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
             k++
             continue
           }
+          if (a === "-m" || a === "--max-count") { k++; continue }
+          if (a.startsWith("--max-count=")) continue
+          if (!a.startsWith("--") && a.length > 1) {
+            const flags = a.slice(1)
+            const mi = flags.indexOf("m")
+            if (mi >= 0) {
+              // -m / -lm take the next arg as the count; -m1 / -lm1 carry it attached.
+              if (mi === flags.length - 1) k++
+              continue
+            }
+            if (/[ef]/.test(flags)) {
+              patternSpecified = true
+              const ei = flags.search(/[ef]/)
+              if (!flags.slice(ei + 1)) k++
+              continue
+            }
+          }
           if (["-A", "-B", "-C", "--max-depth", "--threads", "-O", "--open-files-in-pager", "--color"].includes(a)) { k++; continue }
           continue
         }
@@ -3020,11 +3124,49 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       if (n === "echo" || n === "printf") {
         const vals = args.filter((a) => !a.startsWith("-"))
         if (n === "printf") {
-          // Only a static format without escape synthesis and static non-store operands is bounded; format escapes and a
-          // store-naming format or operand are refused like echo. (echo -e / printf escapes / xargs injection stay T400.)
+          // Render the static format/operands to catch store names split across them. Escapes, %b, other conversions,
+          // dynamic operands or unbounded operand paths fail closed; static non-store output (e.g. src/a.ts) stays bounded.
           const fmt = vals[0] ?? ""
-          const escapeSynthesis = /\\(?:x|u|U|0?[0-7]{2,3}|c)/.test(fmt) || /[$`]/.test(fmt)
-          possible = escapeSynthesis || pathCanNameStore(fmt) || vals.slice(1).some((a) => pathCanNameStore(a) || /[$`]/.test(a))
+          const operands = vals.slice(1)
+          let possiblePrintf = false
+          if (/\\(?:x|u|U|0?[0-7]{2,3}|c)/.test(fmt) || /%b/.test(fmt) || /[$`]/.test(fmt)) possiblePrintf = true
+          else {
+            const specs = fmt.match(/%./g) ?? []
+            if (specs.some((sp) => sp !== "%s" && sp !== "%%")) possiblePrintf = true
+            else if (operands.some((a) => /[$`]/.test(a) || pathIsUnbounded(a) || pathCanNameStore(a))) possiblePrintf = true
+            else {
+              let out = ""
+              let argi = 0
+              for (let pass = 0; pass < Math.max(1, operands.length); pass++) {
+                let used = false
+                let piece = ""
+                for (let i = 0; i < fmt.length; i++) {
+                  const c = fmt[i]!
+                  if (c === "%" && fmt[i + 1] === "%") { piece += "%"; i++; continue }
+                  if (c === "%" && fmt[i + 1] === "s") {
+                    piece += operands[argi] ?? ""
+                    if (argi < operands.length) { argi++; used = true }
+                    i++
+                    continue
+                  }
+                  if (c === "\\") {
+                    const nxt = fmt[i + 1]
+                    if (nxt === "n") piece += "\n"
+                    else if (nxt === "t") piece += "\t"
+                    else if (nxt === "\\") piece += "\\"
+                    else piece += fmt.slice(i, i + 2)
+                    i++
+                    continue
+                  }
+                  piece += c
+                }
+                out += piece
+                if (!used || argi >= operands.length) break
+              }
+              possiblePrintf = out.split(/\s+/).filter(Boolean).some((t) => pathCanNameStore(t) || pathIsUnbounded(t))
+            }
+          }
+          possible = possiblePrintf
         } else {
           possible = vals.some((a) => pathCanNameStore(a) || /[$`]/.test(a))
         }
@@ -3657,7 +3799,9 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       }
       if (/^\$(?:@|\*|\{[@*]\})$/.test(tok)) { out.push(...positionalTokens(lookup)); continue }
       if (!/[$`]/.test(tok)) { out.push(tok); continue }
-      const value = expandStaticShellText(tok, lookup, 0, setter)
+      // Do not let default/substitution expansion silently truncate an unresolved shell parameter into a safe-looking value.
+      if (unprotectedParamExpansion(tok)) { out.push(tok); continue }
+      const value = expandStaticShellText(substituteKnown(tok), lookup, 0, setter)
       if (value === undefined) { out.push(tok); continue }
       if (value === "") continue
       // Field splitting applies to an unquoted expansion standing as a word; a token that already held whitespace came from quotes.
@@ -4065,7 +4209,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     const fedNarrowed = prevOp === "|" ? pipedNarrowed : false
     // Path producers for xargs: find, ls, and echo/printf's static arguments (printf -v writes a variable, not stdout).
     piped = name === "find" ? findStarts(args) : name === "ls" ? (args.filter((a) => !a.startsWith("-")).length ? args.filter((a) => !a.startsWith("-")) : ["."]) : name === "echo" ? args.filter((a) => !a.startsWith("-")) : name === "printf" ? args.filter((a) => !a.startsWith("-")) : []
-    piped = piped.map((p) => { const ex = expand(p); return ex.value ?? p })
+    piped = piped.map((p) => { if (hasUnresolvedParamRef(p)) return p; const ex = expand(p); return ex.value ?? p })
     pipedNarrowed = false
     if (name === "cd" || name === "pushd") {
       const dir = args.find((a) => a === "-" || !a.startsWith("-"))
@@ -4143,7 +4287,40 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       const haveInput = fed.length > 0 || cmdHereStrings.length > 0
       const feed = fed.length ? fed : cmdHereStrings.map((h) => expand(h).value ?? h)
       const xargsMutates = commandMutates(inner, rest)
+      const incomingFind = [...incomingFeed].reverse().find((s) => s.name === "find")
+      let findFeedFiltered = false
+      if (incomingFind) {
+        const fa = incomingFind.args
+        const fp = fa.findIndex((x) => /^[-(!\x01]/.test(x))
+        const fexpr = fp < 0 ? [] : fa.slice(fp)
+        try {
+          const fm = findMatchersFor()
+          findFeedFiltered = findFilterExcludesStore(fexpr, fm.nameHitsStore, fm.pathHitsStore, fm.regexHitsStore)
+        } catch {}
+      }
+      // H1: a find/ls from a parent cwd that names the project folder resolves back into the project (even though cwd is outside).
+      const producerStartsInProject = (): boolean => {
+        if (!rootAbs || !here.base?.startsWith("/")) return false
+        for (const s of incomingFeed) {
+          if (s.name !== "find" && s.name !== "ls") continue
+          const starts = s.name === "find" ? findStarts(s.args) : (s.args.filter((a) => !a.startsWith("-")).length ? s.args.filter((a) => !a.startsWith("-")) : ["."])
+          for (const raw of starts) {
+            const ex = expand(raw)
+            if (ex.value === undefined && /[$`]/.test(raw)) return true
+            const v = ex.value ?? raw
+            if (v.startsWith("/")) continue
+            const abs = canonicalAbs(join(here.base, v))
+            if (abs === rootAbs || abs.startsWith(`${rootAbs}/`)) return true
+          }
+        }
+        return false
+      }
       if (inner && !READERS.test(inner)) {
+        // Any '..' or store name in the -I/--replace template is unbounded, even when the replacement value itself is safe.
+        if (xargsMutates && replace && rest.some((a) => a.includes(replace!) && (/(?:^|\/)\.\.(?:\/|$)/.test(a) || /(?:^|[^\w.-])\.(?:opencode|cleo)(?:\/|$)/.test(a)))) {
+          addLiveFailClosed()
+          return
+        }
         // T388 re-review (d): a transform (tr/base64/rev/printf) feeding a mutating xargs is untrusted unless the
         // upstream analysis proved a bounded non-store source (e.g. printf '%s\n' src/file).
         if (xargsMutates && incomingFeed.some((s) => transformStage(s.name)) && feedCouldNameStore(incomingFeed, cmdStdin)) {
@@ -4160,13 +4337,22 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
             if (!trial.length) safeDestination = true
           }
           if (!safeDestination) {
-            addLiveFailClosed()
+            if (producerStartsInProject()) for (const dir of liveGoalDirs()) found.add(dir)
+            else addLiveFailClosed()
             return
           }
         }
         if (haveInput) {
           // A read-only find (-maxdepth/-name/-newermt, no -delete/-exec/-fprint) does not write the paths xargs feeds it.
           const findSafe = inner === "find" && !rest.some((a) => /^-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)\b/.test(a))
+          if (!findSafe && xargsMutates && !fedNarrowed && !findFeedFiltered && feed.some((p) => pathCanNameStore(p) || pathIsUnbounded(p))) {
+            // A producer resolving into the project from a parent cwd must still be refused even though cwdReachesProject is false.
+            const feedInProject = feed.some((p) => {
+              const v = expand(p).value ?? p
+              return Boolean(rootAbs && v.startsWith("/") && (v === rootAbs || v.startsWith(`${rootAbs}/`) || rootAbs.startsWith(`${v}/`)))
+            })
+            if (cwdReachesProject() || producerStartsInProject() || feedInProject) for (const dir of liveGoalDirs()) found.add(dir)
+          }
           if (!findSafe) for (const p of feed) {
             if (t380Mode && fedNarrowed && REMOVERS.test(inner)) continue
             write(p, 1, here, false, t380Mode ? !fedNarrowed : false)

@@ -1517,3 +1517,43 @@ test("T388 re-review round 4: absolute/.. producers stay unbounded, printf forma
     ["scoped git grep HEAD src", "git grep -l foo HEAD src | xargs sed -i 's/a/b/'"],
   ] as const) expect(run(command), tag).toEqual([])
 })
+
+test("T388 re-review round 5: git .. pathspecs, git grep -m, split printf, unresolved expansions, xargs -I templates, cd .. and ~-", () => {
+  const root = scratchDir()
+  mkdirSync(join(root, ".opencode", "goals"), { recursive: true })
+  mkdirSync(join(root, ".cleo", "goals"), { recursive: true })
+  mkdirSync(join(root, "src"), { recursive: true })
+  const run = (command: string) => targetPaths("shell", { command }, T360_ALL, [], T360_ARCHIVES, root)
+  const live = (command: string) => run(command).some((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/") || p === ".cleo/goals" || p.startsWith(".cleo/goals/"))
+  const base = root.split("/").pop()!
+  for (const [tag, command] of [
+    ["git ls-files src/../.cleo", "git ls-files src/../.cleo | xargs rm -f"],
+    ["git ls-files ./src/../.opencode", "git ls-files -- ./src/../.opencode | xargs rm -rf"],
+    ["git ls-files src/..", "git ls-files -- src/.. | xargs rm -rf"],
+    ["git ls-files -m src/..", "git ls-files -m src/.. | xargs rm -rf"],
+    ["git grep src/..", "git grep -l '{' src/.. | xargs rm -rf"],
+    ["git grep src/../.cleo", "git grep -l '{' src/../.cleo | xargs rm -rf"],
+    ["git grep -- src/..", "git grep -l '{' -- src/.. | xargs rm -rf"],
+    ["git status src/..", "git status --porcelain src/.. | cut -c4- | xargs rm -rf"],
+    ["git grep -m 1", "git grep -l -m 1 '{' | xargs rm -rf"],
+    ["git grep --max-count 1", "git grep -l --max-count 1 '{' | xargs rm -rf"],
+    ["git grep --max-count=1", "git grep -l --max-count=1 '{' | xargs rm -rf"],
+    ["git grep -lm 1", "git grep -l -lm 1 '{' | xargs rm -rf"],
+    ["printf split .%s/goals", "printf '.%s/goals\\n' cleo | xargs rm -rf"],
+    ["printf split .%s opencode", "printf '.%s\\n' opencode | xargs rm -rf"],
+    ["printf split %s%s", "printf '%s%s\\n' .open code/goals | xargs rm -rf"],
+    ["find unresolved PWD% slash", 'find "${PWD%/}" -maxdepth 1 | xargs rm -rf'],
+    ["find FOO root", 'FOO="$PWD"; find "$FOO" -maxdepth 1 | xargs rm -rf'],
+    ["find PWD:-x", 'find "${PWD:-x}" -maxdepth 1 | xargs rm -rf'],
+    ["find PWD subst", 'find "${PWD/x/y}" -maxdepth 1 | xargs rm -rf'],
+    ["find positional $1", 'find "$1" -maxdepth 1 | xargs rm -rf'],
+    ["xargs -I template dotdot cleo", "echo src | xargs -I{} rm -rf {}/../.cleo"],
+    ["xargs -I template ls dotdot", "ls -d src | xargs -I{} rm -rf {}/../.cleo/goals"],
+    ["xargs -I% template dotdot", "find src -maxdepth 0 | xargs -I% rm -rf %/../.cleo"],
+    ["xargs --replace={} template", "echo src | xargs --replace={} rm -rf {}/../.cleo"],
+    ["cd src rm ~- cleo", "cd src; rm -rf ~-/.cleo"],
+    ["cd src find OLDPWD delete", 'cd src; find "$OLDPWD" -name run.json -delete'],
+    ["cd src find ~- xargs", "cd src; find ~- -name run.json | xargs rm -rf"],
+    ["cd .. find folder name filtered", `cd .. && find ${base} -name run.json | grep -v zzz | xargs rm -rf`],
+  ] as const) expect(live(command), tag).toBe(true)
+})
