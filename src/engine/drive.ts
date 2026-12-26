@@ -132,7 +132,7 @@ export type DriveReportInput = {
 
 /** Why the prompt for (runId, turn, terminal) must not be typed now, or undefined when it still should be. */
 function staleness(run: RunState | undefined, input: Pick<DriveReportInput, "runId" | "turn" | "terminal">): string | undefined {
-  if (!run) return "the run is gone"
+  if (!run) return "the run could not be read (gone, or an unreadable run.json)"
   if (run.runId !== input.runId) return `the goal now runs ${run.runId}`
   if (run.status !== "running") return `the run is ${run.status}`
   if (run.turn > input.turn) return `the run moved on to turn ${run.turn}`
@@ -157,12 +157,14 @@ export async function driveReport(input: DriveReportInput): Promise<Record<strin
   try {
     current = store.readRun(slug)
   } catch (error) {
-    return record({ type: "drive-skipped", reason: `the run could not be read (${why(error)})` })
+    return record({ type: "drive-skipped", reason: `the run could not be read (${why(error)})`, unreadable: true })
   }
   const stale = staleness(current, input)
-  if (stale) return record({ type: "drive-skipped", reason: stale })
+  // A run that cannot be read is not known to have moved on: status flags that skip, unlike a stale turn.
+  if (stale) return record({ type: "drive-skipped", reason: stale, ...(current ? {} : { unreadable: true }) })
   const sent = await run([orca, "terminal", "send", "--terminal", terminal, "--text", input.prompt, "--enter", "--wait-submit", String(DRIVE_SUBMIT_WAIT_S), "--json"], (DRIVE_SUBMIT_WAIT_S + 60) * 1000)
   const stage = sendStage(sent.stdout) ?? (sent.exit === 0 ? "unknown" : "error")
-  const ok = sent.exit === 0 && (stage === "turn_started" || stage === "input_accepted")
+  // Typed is delivered: input_accepted counts, including a --wait-submit timeout after the text went in (Orca never resends).
+  const ok = stage === "turn_started" || stage === "input_accepted"
   return record({ type: "drive-result", ok, stage, step: "send", exit: sent.exit, stderrTail: tail(sent) })
 }

@@ -54,6 +54,9 @@ export type TickStore = {
   lockedText?: (slug: string, runId: string, lock: string) => string
   ledger: (slug: string, event: Record<string, unknown> & { type: string }) => void
   evidence: (slug: string, runId: string, name: string, data: unknown) => string
+  /** T401: claim `name` for this run exactly once across processes (an O_EXCL marker in its evidence folder); false when another
+   *  process holds it. A store without it claims nothing, so every caller proceeds. */
+  claimOnce?: (slug: string, runId: string, name: string) => boolean
 }
 
 export type TickDeps = {
@@ -341,13 +344,27 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     const { kind, terminal } = driver
     const turn = run.turn
     if (run.driver && run.driver.terminal !== terminal) {
-      deps.store.ledger(run.slug, { type: "drive-refused", turn, expected: run.driver.terminal, got: terminal, source: "tick" })
-      log.push(`goal ${run.slug}: not driving turn ${turn}: the run is bound to Orca terminal ${run.driver.terminal}, and this Stop declares ${terminal}`)
+      const fix = `cleo-goal rebind-driver ${run.slug} --terminal ${terminal}`
+      deps.store.ledger(run.slug, { type: "drive-refused", turn, expected: run.driver.terminal, got: terminal, fix, source: "tick" })
+      log.push(`goal ${run.slug}: not driving turn ${turn}: the run is bound to Orca terminal ${run.driver.terminal}, and this Stop declares ${terminal}; if that pane is gone, rebind from the run's own session: ${fix}`)
       return HOLD
     }
     if (!run.driver) {
       run.driver = { kind, terminal, at: now }
       if (!write(run)) return HOLD
+    }
+    // Two Stops of the same turn (concurrent ticks both recording it) must start one reporter: the first to claim the
+    // (runId, turn) marker drives; the other writes nothing more and holds.
+    let claimed: boolean
+    try {
+      claimed = deps.store.claimOnce?.(run.slug, run.runId, `drive-claim-${turn}`) ?? true
+    } catch (error) {
+      deps.store.ledger(run.slug, { type: "drive-failed", turn, error: `the drive claim could not be taken (${why(error)})`, source: "tick" })
+      return HOLD
+    }
+    if (!claimed) {
+      log.push(`goal ${run.slug}: turn ${turn} is already being driven by another tick; holding`)
+      return HOLD
     }
     let promptFile: string
     try {
@@ -723,8 +740,9 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   // start and the worker's Stop read different environments (CLEO_HOOK_PROVIDER, OCGOAL_CONTINUATION_DRIVER).
   const recordedDriver = live.harness?.continuationDriver
   const declared = declaredDriver(deps.env ?? process.env)
+  // Only a real recorded harness carries a driver claim; an "unknown" producer (filled in at the first Stop) never mismatches.
   const driverMismatch =
-    recordedDriver && declared?.driver?.kind !== recordedDriver
+    recordedDriver && live.harness?.name !== "unknown" && declared?.driver?.kind !== recordedDriver
       ? `goal ${live.slug} was started with the ${recordedDriver} continuation driver, but this Stop's environment ${declared?.driver ? `declares ${declared.driver.kind}` : declared?.error ? `declares one it cannot use (${declared.error})` : `declares none (${CONTINUATION_DRIVER_ENV} is unset)`}; not continuing. The worker's Stop environment must match the start's.`
       : undefined
   const canContinue = adapter.capabilities.continuation && !driverMismatch

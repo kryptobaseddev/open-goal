@@ -142,7 +142,9 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
   let bound: BoundRunStatus | undefined
   let recovery: StrandedVerification | undefined
   let driveStall: DriveStall | undefined
-  if (run.bound || run.status === "verifying" || run.driver) {
+  // T401: a run started with a driver can stall before any drive binds a terminal (a first-Stop driver-mismatch).
+  const driven = Boolean(run.driver || run.harness?.continuationDriver)
+  if (run.bound || run.status === "verifying" || driven) {
     let events: ReturnType<Store["recent"]> = []
     try {
       events = store.recent(run.slug, 5000)
@@ -151,7 +153,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     }
     if (run.bound) bound = boundStatusOf(run, events)
     if (run.status === "verifying") recovery = strandedVerification(run, events)
-    if (run.driver) driveStall = driveStallOf(run, events, now)
+    if (driven) driveStall = driveStallOf(run, events, now)
   }
   return {
     schemaVersion: STATUS_SCHEMA_VERSION,

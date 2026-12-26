@@ -23,6 +23,9 @@
 //   ocg drive <slug> --run <runId> --turn <N> --terminal <term_...> --prompt-file <path>
 //               T401: the detached continuation reporter the tick starts for a declared Orca driver: waits until the
 //               terminal is idle, re-checks the run, types the prompt (orca terminal send) and records the outcome.
+//   ocg rebind-driver <slug> [--terminal <term_...>]
+//               T401: move a run's continuation driver to another Orca terminal (default ORCA_TERMINAL_HANDLE), from
+//               the run's own harness session only, after its bound pane is gone.
 //   ocg claim   The agent-side claim surface for a harness that has no OCG tools:
 //               it records a claim on the live run through OCG's own store, so the
 //               next tick can verify it. (OpenCode agents use the goal_claim tool.)
@@ -193,6 +196,7 @@ const USAGE = [
   "       cleo-goal export --verify <bundle>   (exit 1 on any mismatch with the disk)",
   "       cleo-goal migrate [--confirm]   (dry run by default; copies legacy goals into the active store)",
   "       cleo-goal tick   (reads the harness Stop JSON on stdin; writes JSON on stdout)",
+  "       cleo-goal rebind-driver <slug> [--terminal <term_...>]   (T401: from the run's own session; default ORCA_TERMINAL_HANDLE)",
   "       cleo-goal drive <slug> --run <runId> --turn <N> --terminal <term_...> --prompt-file <path>   (T401: started by the tick for an Orca continuation driver)",
   "usage: ocg tick   (alias; same contract)",
   "       cleo-goal claim --summary <text> [--evidence C1=<note> ...] [--session <harness session id>]",
@@ -734,6 +738,33 @@ if (sub === "archive") {
   console.error(`ocg archive: archived ${slug} (${from === run.status ? `was ${from}` : `was ${from}, aborted`}); history is intact in the archive`)
   writeStdout(`${JSON.stringify({ ok: true, slug, from, status: run.status, runId: run.runId })}\n`)
   process.exit(0)
+}
+
+// T401: rebind a run's continuation driver to another Orca terminal (the bound pane died, a new pane resumes the session).
+// Only the run's own harness session may do it, read from the environment as claim reads it; one JSON line on stdout.
+if (sub === "rebind-driver") {
+  const slug = positionals((a) => !a.startsWith("-"))[0]
+  const fail = (reason: string, exit = 1): never => {
+    console.error(`ocg rebind-driver: ${reason}`)
+    writeStdout(`${JSON.stringify({ ok: false, slug: slug ?? null, reason })}\n`)
+    process.exit(exit)
+  }
+  if (!slug || !SLUG_SHAPE.test(slug)) fail("usage: cleo-goal rebind-driver <slug> [--terminal <term_...>]", 2)
+  const terminal = (flag("--terminal") ?? process.env.ORCA_TERMINAL_HANDLE ?? "").trim()
+  if (!TERMINAL_HANDLE.test(terminal)) fail(terminal ? `${JSON.stringify(terminal)} is not an Orca terminal handle (term_...)` : "name the terminal with --terminal <term_...>, or run this in the Orca terminal (ORCA_TERMINAL_HANDLE is unset)")
+  const picked = harnessSessionFromEnv(tickAdapter(process.env).identity().name)
+  if (picked.ambiguous) fail(`ambiguous harness session: ${picked.ambiguous} are all set and CLEO_HOOK_PROVIDER names no harness; set CLEO_HOOK_PROVIDER to the harness running this rebind`)
+  const run = store.readRun(slug!)
+  if (!run || isTerminal(run.status)) fail(`no live goal run "${slug}" here`)
+  const own = run!.bound?.sessionID ?? run!.sessionID
+  if (!picked.session || picked.session !== own) fail(`only the run's own harness session (${own}) may rebind its driver; this shell names ${picked.session ?? "no harness session"}`)
+  const from = run!.driver?.terminal ?? null
+  if (from === terminal) answer({ ok: true, slug, runId: run!.runId, terminal, already: true }, 0)
+  run!.driver = { kind: "orca", terminal, at: Date.now() }
+  const written = store.writeRun(run!)
+  if (!written.written) fail(`run.json changed underneath this rebind (${written.reason ?? "stale"}); nothing was rebound, try again`)
+  store.ledger(slug!, { type: "driver-rebound", runId: run!.runId, from, to: terminal, sessionID: picked.session, source: "ocg-rebind-driver" })
+  answer({ ok: true, slug, runId: run!.runId, from, to: terminal }, 0)
 }
 
 // T278: a kind:human criterion decided through CLEO (src/cli/human-decisions.ts).

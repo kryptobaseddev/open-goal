@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { spawnSync } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { parseContract } from "../../src/contract/parse"
 import { initialRun, type RunState } from "../../src/engine/state"
 import { declaredDriver, tickAdapter } from "../../src/engine/harness"
@@ -11,6 +11,7 @@ import { missingCapabilities, unsupportedCapability } from "../../src/engine/cap
 import { CONTINUATION_REMEDY, tick, type TickStore } from "../../src/engine/tick"
 import { DRIVE_STALL_MS, driveStallOf } from "../../src/cli/goal-state"
 import { Store, type LedgerEvent } from "../../src/engine/store"
+import { goalStatus } from "../../src/cli/status"
 
 // T401: a harness whose Stop hook cannot keep its agent working (Kimi) runs a goal when its launcher declares an external
 // driver. The tick records a driving intent, starts the detached reporter (cleo-goal drive) and holds the session; the
@@ -39,7 +40,14 @@ function storeOf(state: RunState, evidenceDir = temp()) {
   const runs = new Map<string, RunState>([[state.slug, state]])
   const events: Array<Record<string, unknown> & { type: string }> = []
   const files = new Map<string, unknown>()
+  const claims = new Set<string>()
   const store: TickStore = {
+    claimOnce: (slug, runId, name) => {
+      const key = `${slug}/${runId}/${name}`
+      if (claims.has(key)) return false
+      claims.add(key)
+      return true
+    },
     slugs: () => [...runs.keys()],
     readRun: (slug) => runs.get(slug),
     writeRun: (s) => void runs.set(s.slug, { ...s }),
@@ -167,7 +175,8 @@ describe("T401: the tick's driver path", () => {
     })
     expect(result.stdout).toBe(HOLD)
     expect(started).toBe(0)
-    expect(h.events.find((e) => e.type === "drive-refused")).toMatchObject({ expected: "term_lead", got: "term_abc123", turn: h.runs.get(SLUG)!.turn })
+    expect(h.events.find((e) => e.type === "drive-refused")).toMatchObject({ expected: "term_lead", got: "term_abc123", turn: h.runs.get(SLUG)!.turn, fix: `cleo-goal rebind-driver ${SLUG} --terminal term_abc123` })
+    expect(result.log.join("\n")).toContain("cleo-goal rebind-driver")
     expect(h.events.some((e) => e.type === "driving")).toBe(false)
     expect(h.runs.get(SLUG)!.driver!.terminal).toBe("term_lead")
   })
@@ -296,11 +305,175 @@ describe("T401: status flags a stalled drive", () => {
     expect(driveStallOf(run, [start, ev("driving", old, { turn: 4 }), ev("drive-result", old, { turn: 4, ok: false, stage: "error", exit: 1 })], now)).toMatchObject({ reason: "drive-result" })
   })
 
+  test("a skip on a run the reporter could not read is flagged; the note names the turn, not a driven turn", () => {
+    const stall = driveStallOf(run, [start, ev("driving", old, { turn: 4 }), ev("drive-skipped", old, { turn: 4, unreadable: true, reason: "the run could not be read" })], now)!
+    expect(stall).toMatchObject({ reason: "drive-skipped", turn: 4 })
+    expect(stall.note).toContain("after turn 4")
+    expect(driveStallOf(run, [start, ev("driving", now - 12 * 60_000, { turn: 4 })], now)).toBeUndefined()
+    expect(DRIVE_STALL_MS).toBe(15 * 60_000)
+  })
+
+  test("ocg status flags a first-Stop driver-mismatch on a run that never bound a terminal", () => {
+    const root = project()
+    writeFileSync(join(root, ".opencode", "goals", SLUG, "goal.yaml"), GOAL)
+    const store = new Store(root)
+    store.writeRun(running({ harness: KIMI_IDENTITY }))
+    store.ledger(SLUG, { type: "start", runId: "r1" })
+    store.ledger(SLUG, { type: "turn", turn: 4, kind: "tick" })
+    store.ledger(SLUG, { type: "driver-mismatch", turn: 4, recorded: "orca", declared: null, text: "declares none" })
+    expect(goalStatus(store, Date.now() + DRIVE_STALL_MS + 1000).driveStall).toMatchObject({ reason: "driver-mismatch", turn: 4 })
+    expect(goalStatus(store, Date.now()).driveStall).toBeUndefined()
+  })
+
   test("a delivered prompt, a newer turn, a recent drive, a skip or a stopped run is not flagged", () => {
     expect(driveStallOf(run, [start, ev("driving", old, { turn: 4 }), ev("drive-result", old, { turn: 4, ok: true })], now)).toBeUndefined()
     expect(driveStallOf(run, [start, ev("driving", old, { turn: 4 }), ev("turn", now - 1, { turn: 5 })], now)).toBeUndefined()
     expect(driveStallOf(run, [start, ev("driving", now - 60_000, { turn: 4 })], now)).toBeUndefined()
     expect(driveStallOf(run, [start, ev("driving", old, { turn: 4 }), ev("drive-skipped", old, { turn: 4 })], now)).toBeUndefined()
     expect(driveStallOf({ ...run, status: "paused" as never }, [start, ev("driving", old, { turn: 4 })], now)).toBeUndefined()
+  })
+})
+
+describe("T401 round 3: one reporter per turn, rebinding, start binding", () => {
+  const SRC = join(import.meta.dir, "..", "..", "src")
+  const CLI = join(import.meta.dir, "..", "..", "cli", "ocg.ts")
+  /** The environment with every harness, Orca and CLEO variable of this machine removed, plus `extra`. */
+  const cleanEnv = (extra: Record<string, string> = {}) => {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(ORCA_|CLAUDE|CODEX_|KIMI_|CLEO_|OPENCODE_|OCGOAL_)/.test(key))) as Record<string, string>
+    return { ...env, ...extra }
+  }
+  /** A goal project on disk with a running run bound to term_abc123 for the Kimi session ses_k. */
+  const diskProject = (extra: Partial<RunState> = {}) => {
+    const root = project()
+    writeFileSync(join(root, ".opencode", "goals", SLUG, "goal.yaml"), GOAL)
+    const store = new Store(root)
+    const lock = store.readContract(SLUG)?.lock ?? "a".repeat(64)
+    const run: RunState = {
+      ...initialRun(contract, { sessionID: "ses_k", runId: "r1", lock, now: 1 }),
+      turn: 3,
+      status: "running",
+      harness: KIMI_IDENTITY,
+      bound: { harness: "kimi", sessionID: "ses_k", at: 1 },
+      driver: { kind: "orca", terminal: "term_abc123", at: 1 },
+      ...extra,
+    }
+    store.writeRun(run)
+    return { root, store }
+  }
+
+  test("the store claims a (runId, turn) marker exactly once", () => {
+    const { store } = diskProject()
+    expect(store.claimOnce(SLUG, "r1", "drive-claim-4")).toBe(true)
+    expect(store.claimOnce(SLUG, "r1", "drive-claim-4")).toBe(false)
+  })
+
+  test("a second tick that recorded the same turn from a stale read loses the claim, writes nothing more and holds", async () => {
+    const { root, store } = diskProject()
+    const snapshot = store.readRun(SLUG)!
+    const started: number[] = []
+    const drive = (request: DriveRequest) => {
+      started.push(request.turn)
+      return { ok: true as const, pid: 1, command: [] }
+    }
+    const first = await tick({ root, store, fingerprint: () => undefined, now: 10, env: KIMI_ORCA, drive })
+    // The racing tick read run.json before the first one wrote it, and its unlocked revision check passed too.
+    const stale: TickStore = { slugs: () => store.slugs(), readRun: () => structuredClone(snapshot), writeRun: () => ({ written: true, revision: 1 }), readContract: (s) => store.readContract(s), ledger: (s, e) => store.ledger(s, e), evidence: (s, r, n, d) => store.evidence(s, r, n, d), claimOnce: (s, r, n) => store.claimOnce(s, r, n) }
+    const second = await tick({ root, store: stale, fingerprint: () => undefined, now: 11, env: KIMI_ORCA, drive })
+    expect(first.stdout).toBe(HOLD)
+    expect(second.stdout).toBe(HOLD)
+    expect(started).toEqual([4])
+    expect(store.recent(SLUG, 100).filter((e) => e.type === "driving")).toHaveLength(1)
+    expect(second.log.join("\n")).toContain("already being driven")
+  })
+
+  test("two processes ticking the same run at the same moment start one reporter per turn", async () => {
+    const child = join(temp("ocg-race-"), "tick-child.ts")
+    writeFileSync(
+      child,
+      `import { appendFileSync } from "node:fs"
+import { Store } from ${JSON.stringify(join(SRC, "engine", "store"))}
+import { tick } from ${JSON.stringify(join(SRC, "engine", "tick"))}
+const [root, at, out] = process.argv.slice(2)
+const store = new Store(root)
+while (Date.now() < Number(at)) {}
+const result = await tick({ root, store, fingerprint: () => undefined, env: ${JSON.stringify(KIMI_ORCA)}, drive: (request) => {
+  appendFileSync(out, request.turn + "\\n")
+  return { ok: true, pid: process.pid, command: [] }
+} })
+process.stdout.write(result.stdout)
+`,
+    )
+    let collisions = 0
+    for (let trial = 0; trial < 4; trial++) {
+      const { root, store } = diskProject()
+      const out = join(root, "reporters.txt")
+      const at = String(Date.now() + 2500)
+      const run = () =>
+        new Promise<string>((resolve) => {
+          const proc = spawn(process.execPath, [child, root, at, out], { cwd: root, env: cleanEnv(), stdio: ["ignore", "pipe", "ignore"] })
+          let stdout = ""
+          proc.stdout.on("data", (chunk) => {
+            stdout += chunk
+          })
+          proc.on("close", () => resolve(stdout))
+        })
+      const outs = await Promise.all([run(), run()])
+      expect(outs).toEqual([HOLD, HOLD])
+      const reporters = existsSync(out) ? readFileSync(out, "utf8").split("\n").filter(Boolean) : []
+      const turns = store.recent(SLUG, 200).filter((e) => e.type === "turn").map((e) => Number(e.turn))
+      if (new Set(turns).size < turns.length) collisions++
+      // Never two reporters for one turn, and one driving line per reporter.
+      expect(new Set(reporters).size).toBe(reporters.length)
+      expect(reporters.length).toBeGreaterThanOrEqual(1)
+      expect(store.recent(SLUG, 200).filter((e) => e.type === "driving")).toHaveLength(reporters.length)
+    }
+    console.error(`two-process race: both ticks recorded the same turn in ${collisions} of 4 trials`)
+  }, 60_000)
+
+  test("rebind-driver moves the terminal from the run's own session only, with a driver-rebound line", () => {
+    const { root, store } = diskProject()
+    const rebind = (env: Record<string, string>, args: string[] = []) => spawnSync(process.execPath, [CLI, "rebind-driver", SLUG, ...args], { cwd: root, env: cleanEnv(env), encoding: "utf8" })
+    const foreign = rebind({ CLEO_HOOK_PROVIDER: "kimi", KIMI_CODE_SESSION_ID: "ses_other", ORCA_TERMINAL_HANDLE: "term_new1" })
+    expect(foreign.status).toBe(1)
+    expect(JSON.parse(foreign.stdout)).toMatchObject({ ok: false })
+    expect(store.readRun(SLUG)!.driver!.terminal).toBe("term_abc123")
+    const malformed = rebind({ CLEO_HOOK_PROVIDER: "kimi", KIMI_CODE_SESSION_ID: "ses_k" }, ["--terminal", "--to"])
+    expect(malformed.status).not.toBe(0)
+    const own = rebind({ CLEO_HOOK_PROVIDER: "kimi", KIMI_CODE_SESSION_ID: "ses_k", ORCA_TERMINAL_HANDLE: "term_new1" })
+    expect(own.status).toBe(0)
+    expect(JSON.parse(own.stdout)).toMatchObject({ ok: true, from: "term_abc123", to: "term_new1" })
+    expect(store.readRun(SLUG)!.driver!.terminal).toBe("term_new1")
+    expect(store.recent(SLUG, 20).find((e) => e.type === "driver-rebound")).toMatchObject({ from: "term_abc123", to: "term_new1", sessionID: "ses_k" })
+    const explicit = rebind({ CLEO_HOOK_PROVIDER: "kimi", KIMI_CODE_SESSION_ID: "ses_k" }, ["--terminal", "term_new2"])
+    expect(explicit.status).toBe(0)
+    expect(store.readRun(SLUG)!.driver!.terminal).toBe("term_new2")
+  })
+
+  test("a start under a declared driver records the terminal on the run", () => {
+    const root = project()
+    writeFileSync(join(root, ".opencode", "goals", SLUG, "goal.yaml"), GOAL)
+    const gitEnv = { ...cleanEnv(), GIT_AUTHOR_NAME: "h", GIT_AUTHOR_EMAIL: "h@test.invalid", GIT_COMMITTER_NAME: "h", GIT_COMMITTER_EMAIL: "h@test.invalid" }
+    for (const args of [["init", "-q", "-b", "main"], ["add", "."], ["commit", "-q", "-m", "seed"]]) spawnSync("git", args, { cwd: root, env: gitEnv })
+    const out = spawnSync(process.execPath, [CLI, "start", SLUG, "--session", "ses_k", "--json"], { cwd: root, env: cleanEnv(KIMI_ORCA), encoding: "utf8" })
+    expect(JSON.parse(out.stdout)).toMatchObject({ ok: true, harness: "kimi" })
+    const run = new Store(root).readRun(SLUG)!
+    expect(run.driver).toMatchObject({ kind: "orca", terminal: "term_abc123" })
+    expect(run.harness).toMatchObject({ name: "kimi", continuationDriver: "orca" })
+    expect(tickAdapter(KIMI_ORCA).driver).toEqual({ kind: "orca", terminal: "term_abc123" })
+  }, 30_000)
+
+  test("an unknown recorded producer never raises driver-mismatch", async () => {
+    const h = storeOf(running({ harness: { name: "unknown", version: null, capabilities: null, continuationDriver: "orca" } }))
+    await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "claude-code" } })
+    expect(h.events.some((e) => e.type === "driver-mismatch")).toBe(false)
+  })
+
+  test("input_accepted counts as delivered even when --wait-submit timed out; an unreadable run is a flagged skip", async () => {
+    const orca = stubOrca({ stdout: '{"result":{"stage":"input_accepted","warning":"wait-submit timed out"}}', exit: 1 })
+    const events: Array<Record<string, unknown> & { type: string }> = []
+    const store = { readRun: () => running({ turn: 4, driver: { kind: "orca", terminal: "term_abc123", at: 1 } }), ledger: (_s: string, e: Record<string, unknown> & { type: string }) => void events.push(e) }
+    expect(await driveReport({ store, slug: SLUG, runId: "r1", turn: 4, terminal: "term_abc123", prompt: "p", env: orca.env })).toMatchObject({ ok: true, stage: "input_accepted", exit: 1 })
+    const gone = { readRun: () => undefined, ledger: store.ledger }
+    expect(await driveReport({ store: gone, slug: SLUG, runId: "r1", turn: 4, terminal: "term_abc123", prompt: "p", env: orca.env })).toMatchObject({ type: "drive-skipped", unreadable: true })
   })
 })

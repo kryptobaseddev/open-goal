@@ -141,6 +141,8 @@ export interface HarnessAdapter {
   readonly verification: VerificationSurface
   /** T401: why a declared continuation driver cannot be used here; carried into the capability refusal and its remedy. */
   readonly continuationError?: string
+  /** T401: the external driver that continues this adapter's agent, when one does; a start records its terminal on the run. */
+  readonly driver?: ContinuationDriver
 }
 
 // ── the CLEO dispatcher signal
@@ -349,6 +351,7 @@ export function withDriver(adapter: HarnessAdapter, driver: ContinuationDriver):
   return {
     ...adapter,
     capabilities,
+    driver,
     identity: (input) => ({ ...adapter.identity(input), capabilities: capabilityList(capabilities), continuationDriver: driver.kind }),
     continuation: (tail, reason) => ({ kind: "driver", tail, reason, driver }),
   }
