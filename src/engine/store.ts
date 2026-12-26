@@ -2,8 +2,8 @@
 // and the plugin's run.json, ledger.jsonl and evidence/. Where <goals> lives is
 // a project setting resolved once in store-root.ts; today, with nothing
 // configured, it is still `.opencode/goals`, so existing projects are untouched.
-import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
+import { basename, dirname, join } from "node:path"
 import type { ParseOptions, ParseResult } from "../contract/parse"
 import { checkLockSettled, contractProvider, parseContract } from "../contract/provider"
 import type { RunState, RunWriter } from "./state"
@@ -359,18 +359,8 @@ export class Store {
     // T396: an archived run is never written back into the live store (an engine still holding it in memory would
     // resurrect the folder). Checked only when no live run.json exists, so the hot path pays nothing.
     if (!raw && !options.replace) {
-      const archivedRaw = this.readRunRaw(slug, { archived: true })
-      const archived = archivedRaw && !archivedRaw.duplicates.length ? parseRunText(archivedRaw.text) : undefined
-      if (archived?.runId === state.runId) {
-        this.logLine(`open-goal: refused a run.json write for "${slug}" (run ${state.runId}): the run was archived; the archive was left untouched.`)
-        const key = `archived|${slug}|${state.runId}|${mine.revision}`
-        const journalled = !this.refused.has(key)
-        if (journalled) {
-          this.refused.add(key)
-          this.ledger(slug, { type: "stale-write", slug, runId: state.runId, reason: "archived", pid: process.pid, writerStartedAt: this.writerStartedAt, sessionID: state.sessionID, mine, action: "archive-left-untouched" }, { archived: true })
-        }
-        return { written: false, journalled, reason: "archived", mine, disk: runGeneration(archived) }
-      }
+      const archived = this.archivedRunOf(state)
+      if (archived) return this.refuseArchived(state, mine, archived)
     }
     if (disk && !options.replace) {
       if (disk.runId !== state.runId) return this.refuseStale(state, mine, runGeneration(disk), "superseded")
@@ -384,6 +374,9 @@ export class Store {
     const now = Date.now()
     const writtenBy: RunWriter = { pid: process.pid, startedAt: this.writerStartedAt, sessionID: state.sessionID }
     const dir = this.locate(slug)
+    // T410: remember whether this write created the live folder so an archive landing before the rename can be
+    // cleaned up without leaving an empty resurrected directory behind.
+    const createdDir = !existsSync(dir)
     mkdirSync(dir, { recursive: true })
     const path = join(dir, "run.json")
     const tmp = `${path}.${process.pid}.${now}.tmp`
@@ -403,12 +396,46 @@ export class Store {
       try { unlinkSync(tmp) } catch { /* already gone */ }
       return this.refuseStale(state, mine, runGeneration(again), again.runId !== state.runId ? "superseded" : "stale")
     }
+    // T410: an archive can land between the disk read and mkdirSync (or before this rename). Re-check the archive
+    // after mkdir and the temp write, before the rename; refuse, journal archived, drop the temp file and remove the
+    // folder this write created, so an archived goal is never resurrected as a stray live folder.
+    if (!options.replace && !again) {
+      const archived = this.archivedRunOf(state)
+      if (archived) {
+        try { unlinkSync(tmp) } catch { /* already gone */ }
+        // If the archive moved this folder with the temp file inside, remove that temp beside the archived run too.
+        try { unlinkSync(join(this.archivedPath(slug), basename(tmp))) } catch { /* not there */ }
+        if (createdDir) {
+          try { rmdirSync(dir) } catch { /* not empty or already gone */ }
+        }
+        return this.refuseArchived(state, mine, archived)
+      }
+    }
     renameSync(tmp, path)
     state.revision = next
     state.writtenAt = now
     state.writtenBy = writtenBy
     this.lastRunWrite.set(path, { bytes, state: JSON.stringify(state) })
     return { written: true, revision: next }
+  }
+
+  /** T410/T396: the archived generation matching this run, if the run was moved into the archive. */
+  private archivedRunOf(state: RunState): RunState | undefined {
+    const archivedRaw = this.readRunRaw(state.slug, { archived: true, fresh: true })
+    const archived = archivedRaw && !archivedRaw.duplicates.length ? parseRunText(archivedRaw.text) : undefined
+    return archived?.runId === state.runId ? archived : undefined
+  }
+
+  /** T396/T410: refuse a write of an archived run and journal the archived stale-write receipt beside the archive. */
+  private refuseArchived(state: RunState, mine: RunGeneration, archived: RunState): RunWriteOutcome {
+    this.logLine(`open-goal: refused a run.json write for "${state.slug}" (run ${state.runId}): the run was archived; the archive was left untouched.`)
+    const key = `archived|${state.slug}|${state.runId}|${mine.revision}`
+    const journalled = !this.refused.has(key)
+    if (journalled) {
+      this.refused.add(key)
+      this.ledger(state.slug, { type: "stale-write", slug: state.slug, runId: state.runId, reason: "archived", pid: process.pid, writerStartedAt: this.writerStartedAt, sessionID: state.sessionID, mine, action: "archive-left-untouched" }, { archived: true })
+    }
+    return { written: false, journalled, reason: "archived", mine, disk: runGeneration(archived) }
   }
 
   /** Journal (once per pair per process), log and name both generations. */
