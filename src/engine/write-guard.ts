@@ -2635,6 +2635,21 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     return false
   }
+  const wordWalksCreatedArchive = (raw: string, baseDir: Dir = here, linkSelfSafe = false): boolean => {
+    if (!createdLinks.size || !archives.length) return false
+    const abs = wordAbsPath(raw, baseDir)
+    if (!abs) return false
+    for (const [link, target] of createdLinks) {
+      if (!(abs === link || abs.startsWith(`${link}/`))) continue
+      if (abs === link && linkSelfSafe && !raw.endsWith("/")) continue
+      if (!target || !rootAbs) return true
+      for (const dir of archives) {
+        const archiveAbs = canonicalAbs(join(rootAbs, dir))
+        if (target === archiveAbs || target === "/" || target.startsWith(`${archiveAbs}/`) || archiveAbs.startsWith(`${target}/`)) return true
+      }
+    }
+    return false
+  }
   // Unresolved parameter expansions outside command substitutions are unbounded when they lead the path or sit in a directory component.
   const unprotectedParamExpansion = (word: string): boolean => {
     let outside = ""
@@ -2679,7 +2694,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       return
     }
     if (wordWalksCreatedLink(word, baseDir, linkSelfSafe)) {
-      for (const dir of goalsRel) found.add(dir)
+      for (const dir of liveGoalDirs()) found.add(dir)
+      if (wordWalksCreatedArchive(word, baseDir, linkSelfSafe)) for (const dir of archives) found.add(dir)
       return
     }
     if (temporary(word)) return
