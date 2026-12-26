@@ -7,6 +7,7 @@ import { initialRun, type RunState } from "../../src/engine/state"
 import { parseContract } from "../../src/contract/parse"
 import { verifyClaim } from "../../src/verify/pipeline"
 import {
+  ANTIGRAVITY_CONVERSATION_ENV,
   CLEO_HOOK_PROVIDER,
   HARNESS_NAMES,
   KIMI_STOP_RETRIGGER_LIMIT,
@@ -35,7 +36,7 @@ const MATRIX: Record<HarnessName, HarnessCapabilities> = {
   codex: { start: false, continuation: true, events: false, tools: false, forms: false, verifier: true, tui: false, steering: false, transcript: true, version: false, humanApproval: false },
   hermes: { start: false, continuation: true, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: true, version: false, humanApproval: false },
   kimi: { start: false, continuation: false, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: true, version: false, humanApproval: false },
-  antigravity: { start: false, continuation: false, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: false, version: false, humanApproval: false },
+  antigravity: { start: false, continuation: true, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: false, version: false, humanApproval: false },
   unknown: { start: false, continuation: true, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: true, version: false, humanApproval: false },
 }
 
@@ -85,21 +86,36 @@ describe("the harness capability matrix (C5)", () => {
     expect(tickAdapter({}).verification.kind).toBe("host-only")
   })
 
-  test("Antigravity is named, declares only what the tick can deliver there (nothing), each absence with its surface, and no Stop dispatcher value names it (T210, review of #164)", () => {
+  test("Antigravity is detected from its hook environment marker, continues with its native continue decision, and keeps no verifier or transcript (T397, T210 review of #164)", () => {
     expect(HARNESS_NAMES).toContain("antigravity")
     const antigravity = adapterFor("antigravity")
     expect(antigravity.name).toBe("antigravity")
     expect(antigravity.capabilities).toEqual(MATRIX.antigravity)
-    expect(Object.values(antigravity.capabilities).every((value) => value === false)).toBe(true)
-    // what it cannot do is said, each with its surface, never guessed
-    expect(antigravity.continuation("continue", "keep going")).toEqual({ kind: "none", reason: expect.stringContaining('"decision":"continue"') })
+    // its Stop hook answers {"decision":"continue","reason":…}; the adapter emits exactly that from the tick
+    const continuation = antigravity.continuation("continue", "keep going")
+    expect(continuation).toEqual({
+      kind: "stop-block",
+      tail: "continue",
+      reason: "keep going",
+      payload: JSON.stringify({ decision: "continue", reason: "keep going" }),
+    })
     expect(antigravity.verification).toEqual({ kind: "host-only", reason: expect.stringContaining("no headless agy -p runner is built for the independent verifier") })
     expect(antigravity.forms).toBeNull()
     expect(antigravity.identity()).toEqual({ name: "antigravity", version: null, capabilities: null })
     expect(antigravity.admission().kind).toBe("cleo-start")
-    // CLEO's STOP_DISPATCH_PROVIDERS is ['claude-code', 'codex', 'kimi']: nothing a dispatcher can send names Antigravity
+    // CLEO's STOP_DISPATCH_PROVIDERS is still ['claude-code', 'codex', 'kimi']: no dispatcher value names Antigravity, but the
+    // hook process the real AGY CLI runs carries ANTIGRAVITY_CONVERSATION_ID (observed in `.agents/hooks.json`).
     for (const value of ["antigravity", "agy", "google-antigravity", "Antigravity"]) expect(harnessFromHookProvider(value), value).toBe("unknown")
     expect(tickAdapter({ CLEO_HOOK_PROVIDER: "antigravity" }).name).toBe("unknown")
+    for (const [env, name] of [
+      [{ [ANTIGRAVITY_CONVERSATION_ENV]: "conv-1" }, "antigravity"],
+      [{ [ANTIGRAVITY_CONVERSATION_ENV]: "  " }, "unknown"],
+      [{ [CLEO_HOOK_PROVIDER]: "claude-code", [ANTIGRAVITY_CONVERSATION_ENV]: "conv-1" }, "claude"],
+    ] as const) {
+      const adapter = tickAdapter(env)
+      expect(adapter.name, JSON.stringify(env)).toBe(name)
+      expect(adapter.identity().name, JSON.stringify(env)).toBe(name)
+    }
   })
 
   test("CLEO_HOOK_PROVIDER is the only signal, and an unknown value stays unknown", () => {
@@ -128,7 +144,7 @@ describe("the harness capability matrix (C5)", () => {
       else process.env[CLEO_HOOK_PROVIDER] = provider
       try {
         const { store, runs } = storeOf(liveRun())
-        const run = await tick({ root: project(), store })
+        const run = await tick({ root: project(), store, payload: JSON.stringify({ hook_event_name: "Stop", session_id: "ses_x" }) })
         expect(run.harness).toBe(expected)
         expect(run.log.join(" ")).toContain(`harness ${expected}`)
         // The run SHALL record it: the identity on run.json is the declaration,
@@ -148,6 +164,60 @@ describe("the harness capability matrix (C5)", () => {
     // The capability set the profile with no runner declares (T210: Claude Code and Codex add the verifier on top of it).
     expect(TICK_CAPABILITIES.forms).toBe(false)
     expect(TICK_CAPABILITIES.verifier).toBe(false)
+  })
+
+  test("T397: an Antigravity hook environment is recorded as antigravity and continued with its native continue decision", async () => {
+    const saved = process.env[ANTIGRAVITY_CONVERSATION_ENV]
+    process.env[ANTIGRAVITY_CONVERSATION_ENV] = "conv-1"
+    delete process.env[CLEO_HOOK_PROVIDER]
+    try {
+      const h = storeOf(liveRun())
+      const result = await tick({ root: project(), store: h.store, payload: JSON.stringify({ hook_event_name: "Stop", session_id: "ses_x" }) })
+      expect(result.harness).toBe("antigravity")
+      expect(JSON.parse(result.stdout)).toMatchObject({ decision: "continue", reason: expect.any(String) })
+      expect(h.runs.get(SLUG)!.harness).toEqual({ name: "antigravity", version: null, capabilities: null })
+    } finally {
+      if (saved === undefined) delete process.env[ANTIGRAVITY_CONVERSATION_ENV]
+      else process.env[ANTIGRAVITY_CONVERSATION_ENV] = saved
+    }
+  })
+
+  test("T397: a run started without a hook producer is named by the first Stop hook that declares one, only for its own session, and only once", async () => {
+    const state: RunState = {
+      ...liveRun(),
+      harness: { name: "unknown", version: null, capabilities: null },
+      bound: { harness: "unknown", sessionID: "ses_x", at: 1 },
+    }
+    const stopFor = (sessionID: string) => JSON.stringify({ hook_event_name: "Stop", session_id: sessionID })
+    // A sessionless Stop never renames a run bound to a session.
+    const sessionless = storeOf({ ...state })
+    await tick({ root: project(), store: sessionless.store, harness: tickAdapter({ [CLEO_HOOK_PROVIDER]: "codex" }) })
+    expect(sessionless.runs.get(SLUG)!.harness).toEqual({ name: "unknown", version: null, capabilities: null })
+    expect(sessionless.runs.get(SLUG)!.bound).toMatchObject({ harness: "unknown", sessionID: "ses_x" })
+    expect(sessionless.events.some((e) => e.type === "harness")).toBe(false)
+    // A Stop from another session is not this run's goal and changes nothing.
+    const foreign = storeOf({ ...state })
+    const foreignResult = await tick({ root: project(), store: foreign.store, harness: tickAdapter({ [CLEO_HOOK_PROVIDER]: "codex" }), payload: stopFor("ses_y") })
+    expect(foreign.runs.get(SLUG)!.harness).toEqual({ name: "unknown", version: null, capabilities: null })
+    expect(foreign.runs.get(SLUG)!.bound).toMatchObject({ harness: "unknown", sessionID: "ses_x" })
+    expect(foreign.events.some((e) => e.type === "harness" || e.type === "turn" || e.type === "bound")).toBe(false)
+    expect(foreignResult.log.join(" ")).toContain("bound to another session")
+    // The first Stop from the run's own session upgrades it once.
+    const h = storeOf({ ...state })
+    await tick({ root: project(), store: h.store, harness: tickAdapter({ [CLEO_HOOK_PROVIDER]: "claude-code" }), payload: stopFor("ses_x") })
+    expect(h.runs.get(SLUG)!.harness).toEqual({ name: "claude", version: null, capabilities: null })
+    expect(h.runs.get(SLUG)!.bound).toMatchObject({ harness: "claude", sessionID: "ses_x" })
+    expect(h.events.find((e) => e.type === "harness")).toMatchObject({ name: "claude", version: null, capabilities: null, source: "tick", previous: "unknown" })
+    // A later tick declaring another provider never re-upgrades it.
+    const again = await tick({ root: project(), store: h.store, harness: tickAdapter({ [CLEO_HOOK_PROVIDER]: "codex" }), payload: stopFor("ses_x") })
+    expect(h.runs.get(SLUG)!.harness).toEqual({ name: "claude", version: null, capabilities: null })
+    expect(h.events.filter((e) => e.type === "harness")).toHaveLength(1)
+    expect(again.log.join(" ")).toContain("keeping the producer")
+    // An unbound unknown run binds to the payload's session now and is named by the same first hook.
+    const unbound = storeOf({ ...state, bound: undefined })
+    await tick({ root: project(), store: unbound.store, harness: tickAdapter({ [CLEO_HOOK_PROVIDER]: "codex" }), payload: stopFor("ses_x") })
+    expect(unbound.runs.get(SLUG)!.harness).toEqual({ name: "codex", version: null, capabilities: null })
+    expect(unbound.runs.get(SLUG)!.bound).toMatchObject({ harness: "codex", sessionID: "ses_x" })
   })
 
   test("a verify that supplies no verifier port still fails a verifier criterion closed instead of pretending to verify (T147)", async () => {
@@ -193,7 +263,7 @@ describe("the harness capability matrix (C5)", () => {
     expect(capabilityList(kimi.capabilities)).not.toContain("continuation")
     // The identity a Kimi run records is the adapter's own: `continuation` is not in it.
     const { store, runs } = storeOf(liveRun())
-    await tick({ root: project(), store, harness: kimi })
+    await tick({ root: project(), store, harness: kimi, payload: JSON.stringify({ hook_event_name: "Stop", session_id: "ses_x" }) })
     expect(runs.get(SLUG)!.harness).toEqual(KIMI_IDENTITY)
     expect(runs.get(SLUG)!.harness?.capabilities).not.toContain("continuation")
     // Hermes and unknown keep the shared profile and their name-only identity; Claude Code and Codex keep the identity and add the verifier (T210).
@@ -214,7 +284,7 @@ describe("the harness capability matrix (C5)", () => {
 
   test("under a harness without continuation the tick refuses the goal by name and never sends a Stop block (T211)", async () => {
     const { store, runs, events } = storeOf(liveRun())
-    const result = await tick({ root: project(), store, harness: adapterFor("kimi") })
+    const result = await tick({ root: project(), store, harness: adapterFor("kimi"), payload: JSON.stringify({ hook_event_name: "Stop", session_id: "ses_x" }) })
     // Held, never blocked: a block is the one thing Kimi cannot honour turn after turn.
     expect(result.stdout).toBe(JSON.stringify({ final: false }))
     expect(result.stdout).not.toContain("block")
@@ -232,7 +302,7 @@ describe("the harness capability matrix (C5)", () => {
 
   test("the same run under Claude still gets its continuation (T211)", async () => {
     const h = storeOf(liveRun())
-    const result = await tick({ root: project(), store: h.store, harness: adapterFor("claude") })
+    const result = await tick({ root: project(), store: h.store, harness: adapterFor("claude"), payload: JSON.stringify({ hook_event_name: "Stop", session_id: "ses_x" }) })
     expect(JSON.parse(result.stdout).decision).toBe("block")
     expect(result.refusal).toBeUndefined()
     expect(h.events.map((e) => e.type)).not.toContain("continuation-unsupported")

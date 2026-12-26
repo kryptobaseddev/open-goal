@@ -121,7 +121,7 @@ drift apart silently.
 | **Codex** (`CLEO_HOOK_PROVIDER=codex`) | — | ✅ | — | — | — | ✅ detached (T210) | — | — | ✅ | — |
 | **Hermes** | — | ✅ | — | — | — | — | — | — | ✅ | — |
 | **Kimi** (`CLEO_HOOK_PROVIDER=kimi`; T211: no continuation) | — | — | — | — | — | — | — | — | ✅ | — |
-| **Antigravity** (named; no dispatcher value) | — | — | — | — | — | — | — | — | — | — |
+| **Antigravity** (hook env `ANTIGRAVITY_CONVERSATION_ID`; no dispatcher value) | — | ✅ | — | — | — | — | — | — | — | — |
 | **unknown** (no signal / any other value) | — | ✅ | — | — | — | — | — | — | ✅ | — |
 
 Notes that keep the table honest:
@@ -136,22 +136,25 @@ Notes that keep the table honest:
   whole difference from the shared profile: nothing else is claimed.
 - **Hermes / Kimi / Antigravity** are install-and-tick smoke cases (assumption
   A3), not parity claims. CLEO's dispatcher has no value for Hermes or
-  Antigravity, so a Stop under either records `unknown` as the executing harness
+  Antigravity, so a Stop under Hermes records `unknown` as the executing harness
   rather than guessing the name. The Hermes row is the tick mechanism the
   harnesses share; the Kimi and Antigravity rows each differ from it, below.
   None of the three has a verifier runner (T210): none of their CLIs has a run
   known to be kept read-only by the host, the way "The detached verifier" states
   for the two that do, while taking its prompt off the command line.
-- **Antigravity is named and declares nothing (review of #164).** It is in
-  `HARNESS_NAMES`, and `adapterFor("antigravity")` declares only what the tick
-  can deliver there today, each absence with its surface. Its Stop hook answers
-  `{"decision":"continue","reason":…}`, which the dispatcher's Stop block cannot
-  speak, so `continuation` is false and the surface is `{kind:"none"}`. No
-  transcript is read. The headless `agy -p` is not built here, so the verifier is
-  `{kind:"host-only"}` and the reason says so. `harnessFromHookProvider` is not
-  extended for it: CLEO's `STOP_DISPATCH_PROVIDERS` is `['claude-code', 'codex',
-  'kimi']`, so no Stop can name it. A run recorded for Antigravity is reported
-  under that name (see "unknown", below).
+- **Antigravity is detected from its hook environment and continues with its
+  native decision (T397).** CLEO's `STOP_DISPATCH_PROVIDERS` is still
+  `['claude-code', 'codex', 'kimi']`, so `harnessFromHookProvider` is not
+  extended for it and no dispatcher value names it. The real AGY CLI's
+  `.agents/hooks.json` hook process carries `ANTIGRAVITY_CONVERSATION_ID=<id>`
+  (observed 2026-12-25, with cwd `<project>/.agents`); `tickAdapter` reads that
+  marker when no recognised provider is declared and returns the Antigravity
+  adapter, so the run records `antigravity`. Its Stop hook answers
+  `{"decision":"continue","reason":…}`, so the continuation surface is a
+  `stop-block` carrying exactly that payload and `continuation` is true; a CLEO
+  dispatcher value for Antigravity (cleocode T15744) must relay that decision
+  rather than the `block` shape. No transcript is read. The headless `agy -p` is
+  not built here, so the verifier is `{kind:"host-only"}` and the reason says so.
 - **Kimi declares no continuation (T211).** Kimi Code's documentation says
   "Stop hooks can only re-trigger once to prevent infinite loops" (Kimi Code
   CLI, Hooks (Beta), "Stop Hook Anti-Loop":
@@ -216,11 +219,13 @@ does not tell the dispatcher either (harness-identity assumption A1).
 
 The mapping is exactly CLEO's `STOP_DISPATCH_PROVIDERS`
 (`packages/cleo/src/cli/stop-dispatch-entry.ts`), which is `['claude-code',
-'codex', 'kimi']`. Hermes and Antigravity have no value there, so this function
-is not extended for them (review of #164): a Stop can never declare either, and
-naming them in the mapping would be a guess. They are reached only by name,
-`adapterFor("hermes")` and `adapterFor("antigravity")`, and a run recorded for
-one is reported under that recorded name.
+'codex', 'kimi']`. Hermes and Antigravity have no dispatcher value there, so
+this function is not extended for them (review of #164): a Stop can never
+declare either through it, and naming them in the mapping would be a guess.
+`adapterFor("hermes")` and `adapterFor("antigravity")` reach them by name.
+Separately, T397 makes `tickAdapter` detect Antigravity from the environment its
+real `.agents/hooks.json` hook process carries (`ANTIGRAVITY_CONVERSATION_ID`)
+and returns the `adapterFor("antigravity")` adapter, recording `antigravity`.
 
 ## What the tick cannot do
 

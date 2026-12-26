@@ -627,10 +627,35 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   // renamed by a later tick. The identity comes from the same adapter that
   // produced the continuation, so the seam owns both.
   const recorded: LedgerInput[] = []
-  if (!live.harness) {
+  // T397: a goal started through a command before any hook ran records `unknown`; the first Stop whose hook
+  // declares a real harness (CLEO_HOOK_PROVIDER or AGY's ANTIGRAVITY_CONVERSATION_ID) names that producer, but
+  // ONLY when the Stop payload names the run's session (present and equal to its binding, or binding it now). A
+  // sessionless stop, or one from another session, never renames the producer. A run already carrying a real
+  // producer is never renamed by a later tick.
+  const sessionMatchesBinding = Boolean(session) && (!live.bound || live.bound.sessionID === session)
+  const unknownProducer = live.harness?.name === "unknown"
+  if (unknownProducer && identity.name !== "unknown" && sessionMatchesBinding) {
+    const previous = live.harness?.name
     live.harness = identity
-    recorded.push({ type: "harness", name: identity.name, version: identity.version, capabilities: identity.capabilities, source: "tick" })
-    log.push(`recorded harness ${identity.name}${identity.name === "unknown" ? " (no CLEO_HOOK_PROVIDER declared)" : ""}`)
+    if (live.bound && live.bound.harness === "unknown") live.bound = { ...live.bound, harness: identity.name }
+    recorded.push({ type: "harness", name: identity.name, version: identity.version, capabilities: identity.capabilities, source: "tick", ...(previous ? { previous } : {}) })
+    log.push(`recorded harness ${identity.name} from the Stop hook`)
+  } else if (unknownProducer && identity.name !== "unknown") {
+    log.push(`harness is recorded as unknown; not renaming it to ${identity.name} without this run's session in the Stop payload`)
+  } else if (!live.harness) {
+    // A legacy run has no producer recorded yet. A Stop with no session cannot take a harness name from the
+    // environment (it may be another process's hook); it records `unknown`, and a later Stop that carries a
+    // session can still name the producer through the unknown-producer upgrade above.
+    const named: HarnessIdentity = session ? identity : { name: "unknown", version: null, capabilities: null }
+    live.harness = named
+    recorded.push({ type: "harness", name: named.name, version: named.version, capabilities: named.capabilities, source: "tick" })
+    const detail =
+      named.name !== "unknown"
+        ? ""
+        : identity.name !== "unknown"
+          ? ` (no session in the Stop payload; did not take ${identity.name})`
+          : " (no CLEO_HOOK_PROVIDER declared)"
+    log.push(`recorded harness ${named.name}${detail}`)
   } else if (live.harness.name !== identity.name && identity.name !== "unknown") {
     log.push(`harness is already recorded as ${live.harness.name}; the dispatcher declared ${identity.name} - keeping the producer`)
   }

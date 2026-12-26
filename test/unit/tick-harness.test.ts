@@ -50,10 +50,11 @@ function storeOf(state: RunState) {
 const harnessEvent = (events: Array<Record<string, unknown> & { type: string }>) => events.find((e) => e.type === "harness")
 
 describe("the dispatcher names the harness (C3)", () => {
+  const stop = JSON.stringify({ hook_event_name: "Stop", session_id: "ses_x" })
   test("CLEO_HOOK_PROVIDER=claude-code records harness claude, name-only", async () => {
     const state = run()
     const h = storeOf(state)
-    const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "claude-code" } })
+    const result = await tick({ root: project(), store: h.store, payload: stop, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "claude-code" } })
     expect(h.runs.get(SLUG)!.harness).toEqual({ name: "claude", version: null, capabilities: null })
     expect(harnessEvent(h.events)).toEqual({ type: "harness", name: "claude", version: null, capabilities: null, source: "tick" })
     expect(result.log.join(" ")).toContain("recorded harness claude")
@@ -61,14 +62,14 @@ describe("the dispatcher names the harness (C3)", () => {
 
   test("CLEO_HOOK_PROVIDER=codex records harness codex", async () => {
     const h = storeOf(run())
-    await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "codex" } })
+    await tick({ root: project(), store: h.store, payload: stop, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "codex" } })
     expect(h.runs.get(SLUG)!.harness).toEqual({ name: "codex", version: null, capabilities: null })
     expect(harnessEvent(h.events)).toMatchObject({ name: "codex", source: "tick" })
   })
 
   test("CLEO_HOOK_PROVIDER=kimi records harness kimi and refuses the continuation (T251, T211)", async () => {
     const h = storeOf(run())
-    const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "kimi" } })
+    const result = await tick({ root: project(), store: h.store, payload: stop, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "kimi" } })
     expect(result.harness).toBe("kimi")
     expect(h.runs.get(SLUG)!.harness).toEqual({ name: "kimi", version: null, capabilities: ["transcript"], continuationLimit: 1 })
     expect(harnessEvent(h.events)).toMatchObject({ name: "kimi", source: "tick" })
@@ -78,6 +79,20 @@ describe("the dispatcher names the harness (C3)", () => {
     expect(result.refusal).toEqual({ harness: "kimi", goal: SLUG, limit: 1, remedy: "Run the goal on a harness that can continue it, or drive it with CLEO-issued prompts." })
     expect(h.events.filter((e) => e.type === "continuation-unsupported")).toHaveLength(1)
     expect(h.runs.get(SLUG)!.status).toBe("running")
+  })
+
+  test("T397 round 4: a sessionless Stop cannot name a legacy run with no harness field either", async () => {
+    const h = storeOf(run({ harness: undefined }))
+    const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "codex" } })
+    expect(h.runs.get(SLUG)!.harness).toEqual({ name: "unknown", version: null, capabilities: null })
+    expect(h.runs.get(SLUG)!.bound).toBeUndefined()
+    expect(harnessEvent(h.events)).toMatchObject({ name: "unknown", source: "tick" })
+    expect(result.log.join(" ")).toContain("did not take codex")
+    // Once a Stop carries its own session, the declared producer is recorded and bound.
+    const later = storeOf(run({ harness: undefined }))
+    await tick({ root: project(), store: later.store, payload: stop, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "codex" } })
+    expect(later.runs.get(SLUG)!.harness).toEqual({ name: "codex", version: null, capabilities: null })
+    expect(later.runs.get(SLUG)!.bound).toMatchObject({ harness: "codex", sessionID: "ses_x" })
   })
 
   test("no signal records unknown, and a transcript that says otherwise is not believed", async () => {
@@ -102,6 +117,39 @@ describe("the dispatcher names the harness (C3)", () => {
     expect(harnessFromHookProvider(undefined)).toBe("unknown")
     expect(harnessFromHookProvider("")).toBe("unknown")
     expect(harnessFromHookProvider("claude")).toBe("unknown")
+  })
+
+  test("T397: an unknown producer is upgraded only by a Stop from the run's own session, never by a sessionless or foreign Stop", async () => {
+    const stop = (sessionID: string) => JSON.stringify({ hook_event_name: "Stop", session_id: sessionID })
+    const unknown = { name: "unknown" as const, version: null, capabilities: null }
+    const bound = (): RunState => ({ ...run({ harness: unknown }), bound: { harness: "unknown", sessionID: "ses_x", at: 1 } })
+    // sessionless payload: no rename
+    const a = storeOf(bound())
+    await tick({ root: project(), store: a.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "codex" } })
+    expect(a.runs.get(SLUG)!.harness).toEqual(unknown)
+    expect(harnessEvent(a.events)).toBeUndefined()
+    // foreign session: liveRun does not select the bound run at all
+    const b = storeOf(bound())
+    await tick({ root: project(), store: b.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "codex" }, payload: stop("ses_other") })
+    expect(b.runs.get(SLUG)!.harness).toEqual(unknown)
+    expect(b.runs.get(SLUG)!.bound).toMatchObject({ harness: "unknown", sessionID: "ses_x" })
+    expect(b.events.some((e) => e.type === "harness" || e.type === "turn" || e.type === "bound")).toBe(false)
+    // own session: upgraded once to the declared producer
+    const c = storeOf(bound())
+    await tick({ root: project(), store: c.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "codex" }, payload: stop("ses_x") })
+    expect(c.runs.get(SLUG)!.harness).toEqual({ name: "codex", version: null, capabilities: null })
+    expect(c.runs.get(SLUG)!.bound).toMatchObject({ harness: "codex", sessionID: "ses_x" })
+    expect(harnessEvent(c.events)).toMatchObject({ name: "codex", previous: "unknown", source: "tick" })
+    // no re-upgrade after the first
+    const d = storeOf({ ...bound(), harness: { name: "claude", version: null, capabilities: null }, bound: { harness: "claude", sessionID: "ses_x", at: 1 } })
+    await tick({ root: project(), store: d.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "codex" }, payload: stop("ses_x") })
+    expect(d.runs.get(SLUG)!.harness).toEqual({ name: "claude", version: null, capabilities: null })
+    expect(harnessEvent(d.events)).toBeUndefined()
+    // unbound unknown run: the payload session binds it now and names the producer
+    const e = storeOf(run({ harness: unknown }))
+    await tick({ root: project(), store: e.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "codex" }, payload: stop("ses_x") })
+    expect(e.runs.get(SLUG)!.harness).toEqual({ name: "codex", version: null, capabilities: null })
+    expect(e.runs.get(SLUG)!.bound).toMatchObject({ harness: "codex", sessionID: "ses_x" })
   })
 
   test("a run that already carries its producer is never renamed by a later tick", async () => {
