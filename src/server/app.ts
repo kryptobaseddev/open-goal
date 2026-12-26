@@ -578,11 +578,11 @@ export class GoalApp {
     return true
   }
 
-  /** A released run read back from disk while it is still that run in that session; the record is dropped once the generation moved on. */
+  /** A released run read back from disk while it is still that run in that session; the record is dropped once the generation moved on. T406: only a live run.json re-holds it; an archived run is retired history. */
   private releasedRun(sessionID: string): RunState | undefined {
     const released = this.released.get(sessionID)
     if (!released) return undefined
-    const disk = currentRunOf(this.reads, released.slug)
+    const disk = diskRun(this.store, released.slug)
     if (disk?.runId === released.runId && disk.sessionID === sessionID) return disk
     this.released.delete(sessionID)
     return undefined
@@ -1893,7 +1893,8 @@ export class GoalApp {
         }
         this.bindLegacyLaunchForm(data.form)
         // This form answers the session's pending decision: remember the id so only its reply dispatches the act.
-        const state = this.runs.get(sid)
+        // T406: resolve disk truth, so an archived run's old heap copy is never reported live.
+        const state = this.stateFor(sid)
         if (state && isActive(state.status)) {
           this.noticeM(sid, M.awaitingAnswer(String(data.form?.question ?? "a question from the worker")))
           this.emitUpdate(state)
@@ -1977,7 +1978,8 @@ export class GoalApp {
       // T313: a withdrawal names only the interrupt of the turn it closed, never a later turn's.
       facts.withdrawn = undefined
       // A turn belongs to the run only if the run was active when it started; an owner chat in a paused session is not the run's.
-      const run = this.runs.get(sid)
+      // T406: read disk truth, so a run archived externally never drives a new goal turn from its old heap copy.
+      const run = this.stateFor(sid)
       facts.drives = run ? isActive(run.status) : undefined
       // Serialized like turnEnded so a start never interleaves an end; its starting commit set is read now (beginTurn).
       const begun = this.beginTurn(sid, true)
@@ -1995,7 +1997,8 @@ export class GoalApp {
       this.turnBegins.delete(sid)
       void this.serial(async () => { await this.turnEnded(sid); this.rearmReheld(sid) })
     }
-    const state = this.runs.get(sid)
+    // T406: a session event must never drive an archived run held only in memory; resolve the live store.
+    const state = this.stateFor(sid)
     if (!state) return
     // T348: an OpenCode session event never drives, continues or pauses a run belonging to a Stop-tick harness.
     if (!this.drivesRun(state)) return
@@ -3933,7 +3936,8 @@ export class GoalApp {
         return typeof out === "string" ? { content: out } : { content: json(out), metadata: out }
       },
     })
-    const forSession = (context: any) => { this.rehold(context.sessionID); return this.runs.get(context.sessionID) }
+    // T406: a held run with no live run.json (archived externally) is not this session's goal; read disk truth, never the stale heap copy.
+    const forSession = (context: any) => { this.rehold(context.sessionID); return this.stateFor(context.sessionID) }
     const guard = (context: any, action: Parameters<typeof modelCan>[1]) => {
       const state = forSession(context)
       const why = modelCan(state, action)

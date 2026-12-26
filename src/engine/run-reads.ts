@@ -18,12 +18,14 @@ export function diskRun(store: RunStoreReader, slug: string, options: { archived
 /** True when the in-memory copy is current: the same generation the disk
  *  holds and not older than it. A changed runId or lock means memory is a
  *  stale generation; a newer disk write within one generation means memory
- *  missed it. Otherwise memory wins (it may carry a mid-turn field that has
- *  not been persisted yet). */
+ *  missed it. A memory copy whose live run.json is gone (the goal was archived,
+ *  aborted and moved, or the folder was removed) is stale, never fresh: the
+ *  live store, not the engine's old heap, is the source of truth. Otherwise
+ *  memory wins (it may carry a mid-turn field that has not been persisted yet). */
 export function runIsFresh(store: RunStoreReader, state: RunState | undefined): boolean {
   if (!state) return false
   const disk = diskRun(store, state.slug)
-  if (!disk) return true
+  if (!disk) return false
   if (disk.runId !== state.runId || disk.lock !== state.lock) return false
   return recency(disk) <= recency(state)
 }
@@ -73,16 +75,24 @@ export function runOf(reads: RunReads, slug: string, runId: string | undefined):
   const held = [...reads.runs.values()].find((s) => s.slug === slug && s.runId === runId)
   if (held && runIsFresh(reads.store, held)) return held
   const disk = diskRun(reads.store, slug)
-  return disk?.runId === runId ? disk : held
+  if (disk?.runId === runId) return disk
+  // T406: with no live run.json a held copy is retired history, never the current run; the archived copy may answer.
+  if (!disk) {
+    const archived = diskRun(reads.store, slug, { archived: true })
+    return archived?.runId === runId ? archived : undefined
+  }
+  return held
 }
 
 /** The project's live run for a slug, from memory when it is current and
- *  from disk otherwise. */
+ *  from disk otherwise. T406: a memory copy with no live run.json is not a
+ *  live goal, however current it once was. */
 export function liveRunOf(reads: RunReads, slug: string): RunState | undefined {
   const held = [...reads.runs.values()].find((s) => s.slug === slug && !isTerminal(s.status))
   const disk = diskRun(reads.store, slug)
   const diskLive = disk && !isTerminal(disk.status) ? disk : undefined
   if (!held) return diskLive
+  if (!disk) return undefined
   if (!diskLive) return held
   if (diskLive.runId !== held.runId || diskLive.lock !== held.lock) return diskLive
   // T249 round 3: a newer disk write of the same generation wins over an older memory snapshot (the server may have
@@ -108,7 +118,11 @@ export function currentRunOf(reads: RunReads, slug: string): RunState | undefine
     const held = [...reads.runs.values()].find((s) => s.slug === slug && s.runId === disk.runId && s.lock === disk.lock)
     if (held && diskAhead(disk, held)) return disk
   }
-  return liveRunOf(reads, slug) ?? (disk ? runOf(reads, slug, disk.runId) : undefined) ?? [...reads.runs.values()].find((s) => s.slug === slug)
+  const live = liveRunOf(reads, slug)
+  if (live) return live
+  if (disk) return runOf(reads, slug, disk.runId)
+  // T406: no live run.json: answer with the archived copy when one exists (retired history), never the engine's old heap.
+  return diskRun(reads.store, slug, { archived: true })
 }
 
 /** A write path resolved this run from disk and its guards passed; mirror it
