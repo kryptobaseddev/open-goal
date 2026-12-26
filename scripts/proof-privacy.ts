@@ -78,9 +78,9 @@ export function sanitizeText(text: string, home: string = homedir(), profileIds:
   // Any remaining slash temp path (for example another user's resolved form) is reduced wholesale.
   out = out.replace(/\/private\/var\/folders\/[A-Za-z0-9._/-]+/g, TMPDIR_PLACEHOLDER)
   out = out.replace(/\/var\/folders\/[A-Za-z0-9._/-]+/g, TMPDIR_PLACEHOLDER)
-  // Orca claude profile root + UUID, in slash form or Claude's dash-encoded form.
-  out = out.replace(/(?:~\/)?Library\/Application Support\/orca\/claude-profiles\/[0-9a-fA-F-]{36}/g, ORCA_PROFILE_PLACEHOLDER)
-  out = out.replace(/(?:[A-Za-z0-9_-]*-)?Library-Application-Support-orca-claude-profiles-[0-9a-fA-F-]{36}/g, ORCA_PROFILE_PLACEHOLDER)
+  // Orca claude profile root + UUID (and its home/projects segment), in slash form or Claude's dash-encoded form.
+  out = out.replace(/(?:~\/)?Library\/Application Support\/orca\/claude-profiles\/[0-9a-fA-F-]{36}(?:\/home\/projects)?/g, ORCA_PROFILE_PLACEHOLDER)
+  out = out.replace(/(?:[A-Za-z0-9_-]*-)?Library-Application-Support-orca-claude-profiles-[0-9a-fA-F-]{36}(?:\/home\/projects|-home-projects)?/g, ORCA_PROFILE_PLACEHOLDER)
   // A bare profile UUID (no claude-profiles path context) is still private.
   for (const id of profileIds) {
     if (!id) continue

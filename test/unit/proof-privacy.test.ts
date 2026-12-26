@@ -19,8 +19,9 @@ describe("T397 proof privacy (slash, dash-encoded, Linux home, Orca profile and 
       [`${dashTmp}-ocg-prove-claude-abc-project`, `${TMPDIR_PLACEHOLDER}-ocg-prove-claude-abc-project`],
       ["/home/alice/work", "~/work"],
       ["-home-alice-work", HOME_PLACEHOLDER],
-      [`~/Library/Application Support/orca/claude-profiles/${PROFILE_UUID}/home/projects/x.jsonl`, `${ORCA_PROFILE_PLACEHOLDER}/home/projects/x.jsonl`],
-      [`-Users-example-Library-Application-Support-orca-claude-profiles-${PROFILE_UUID}/home/projects/x`, `${HOME_PLACEHOLDER}${ORCA_PROFILE_PLACEHOLDER}/home/projects/x`],
+      [`~/Library/Application Support/orca/claude-profiles/${PROFILE_UUID}/home/projects/x.jsonl`, `${ORCA_PROFILE_PLACEHOLDER}/x.jsonl`],
+      [`-Users-example-Library-Application-Support-orca-claude-profiles-${PROFILE_UUID}/home/projects/x`, `${HOME_PLACEHOLDER}${ORCA_PROFILE_PLACEHOLDER}/x`],
+      [`-Users-example-Library-Application-Support-orca-claude-profiles-${PROFILE_UUID}-home-projects-x`, `${HOME_PLACEHOLDER}${ORCA_PROFILE_PLACEHOLDER}-x`],
       [`bare ${PROFILE_UUID} value`, `bare ${ORCA_PROFILE_PLACEHOLDER} value`],
     ]
     for (const [input, expected] of cases) expect(sanitizeText(input, home, [PROFILE_UUID]), input).toBe(expected)
@@ -52,6 +53,7 @@ describe("T397 proof privacy (slash, dash-encoded, Linux home, Orca profile and 
       "~/.config/git/config",
       `${TMPDIR_PLACEHOLDER}/ocg-prove-claude-abc/project`,
       `${ORCA_PROFILE_PLACEHOLDER}/home/projects/x.jsonl`,
+      `${ORCA_PROFILE_PLACEHOLDER}/x.jsonl`,
       "ANTIGRAVITY_CONVERSATION_ID",
       "CLEO_HEAVY_COMMAND_HOOK",
       "CLAUDE_CODE_SESSION_ID",
