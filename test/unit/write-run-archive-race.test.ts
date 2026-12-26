@@ -36,6 +36,7 @@ test("T410: an archive landing between writeRun's run.json read and mkdirSync re
 
   const result = store.writeRun(live)
   expect(result.written).toBe(false)
+  if (result.written) throw new Error("an archived run must not be written")
   expect(result.reason).toBe("archived")
   expect(result.journalled).toBe(true)
 
