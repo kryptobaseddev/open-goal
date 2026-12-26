@@ -1525,6 +1525,8 @@ test("T388 re-review round 6: unresolved expansions at any depth, ANSI-C/echo es
   mkdirSync(join(root, "src"), { recursive: true })
   const run = (command: string) => targetPaths("shell", { command }, T360_ALL, [], T360_ARCHIVES, root)
   const live = (command: string) => run(command).some((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/") || p === ".cleo/goals" || p.startsWith(".cleo/goals/"))
+  writeFileSync(join(root, "positional.sh"), 'rm -rf "$1"\n')
+  const positionalScript = (arg: string) => `bash positional.sh ${arg}`
   for (const [tag, command] of [
     ["whole unresolved ls glob", "X=$(ls -ad .c*); rm -rf $X"],
     ["whole unresolved grep cle", 'X=$(ls -a | grep cle); rm -rf "$X"'],
@@ -1575,12 +1577,17 @@ test("T388 re-review round 6: unresolved expansions at any depth, ANSI-C/echo es
     ["mutating find unresolved path filter", 'X=$(ls -a | grep cle); find . -path "./$X/*" -delete'],
     ["mutating find unresolved name filter", 'find . -name "$X" -delete'],
     ["echo without -E escape xargs", "echo '\\056cleo/goals' | xargs rm -rf"],
+    ["script positional with unresolved argument", positionalScript('"$(ls -ad .c*)"')],
+    ["script positional with store argument", positionalScript(".cleo/goals")],
+    ["function positional with unresolved argument", 'f() { rm -rf "$1"; }; f "$(ls -ad .c*)"'],
   ] as const) expect(live(command), tag).toBe(true)
   for (const [tag, command] of [
     ["symlink creation itself is not a store write", "ln -s src/a.ts link"],
     ["symlink to directory creation itself is not a store write", "ln -s src linkdir"],
     ["read-only find with unresolved filter", 'find . -name "$X" -print'],
     ["echo -E literal escapes xargs", "echo -E '\\056cleo/goals' | xargs rm -rf"],
+    ["script positional with safe argument", positionalScript("src/ok")],
+    ["function positional with safe argument", 'f() { rm -rf "$1"; }; f src/ok'],
   ] as const) expect(live(command), tag).toBe(false)
 })
 

@@ -1219,6 +1219,11 @@ const staticCommandSubValue = (content: string, lookup: ReadonlyMap<string, Shel
     const slash = clean.lastIndexOf("/")
     return slash <= 0 ? "/" : clean.slice(0, slash)
   }
+  if (name === "eval" && w.length > 1) {
+    const parts = w.slice(1).map((a) => expandStaticShellText(a, lookup, depth + 1))
+    if (parts.some((v) => v === undefined)) return undefined
+    return staticCommandSubValue(parts.join(" "), lookup, depth + 1)
+  }
   return undefined
 }
 const expandBraceParam = (inner: string, lookup: ReadonlyMap<string, ShellVar>, depth: number, setter?: (name: string, value: ShellVar) => void): string | undefined => {
@@ -1394,6 +1399,8 @@ const expandStaticShellText = (text: string, lookup: ReadonlyMap<string, ShellVa
       continue
     }
     if (ch === "$") {
+      // $$, $?, $#, $! are always numeric; a safe digit placeholder preserves path structure.
+      if (text[i + 1] === "$" || text[i + 1] === "?" || text[i + 1] === "#" || text[i + 1] === "!") { out += "0"; i += 2; continue }
       if (text[i + 1] === "(") {
         if (text[i + 2] === "(") return undefined
         const r = readCommandSub(text, i + 1)
@@ -2631,7 +2638,13 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       // Removing or moving the symlink itself never writes its target; a child path or a following write still does.
       if (abs === link && linkSelfSafe && !raw.endsWith("/")) continue
       if (!target || !rootAbs) return true
-      if (target === rootAbs || target === "/" || target.startsWith(`${rootAbs}/`) || rootAbs.startsWith(`${target}/`)) return true
+      if (target === rootAbs || target === "/" || rootAbs.startsWith(`${target}/`)) return true
+      for (const dir of [...goalsRel, ...archives]) {
+        const storeAbs = canonicalAbs(join(rootAbs, dir))
+        if (target === storeAbs || target.startsWith(`${storeAbs}/`) || storeAbs.startsWith(`${target}/`)) return true
+      }
+      // A link into a non-store project subdirectory is bounded unless its write can traverse or target an unseen path.
+      if (target.startsWith(`${rootAbs}/`) && (/(?:^|\/)\.\.(?:\/|$)/.test(raw) || /[$`*?[{\x01\x02\x05\x06]/.test(raw))) return true
     }
     return false
   }
@@ -2682,6 +2695,22 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     return false
   }
+  // Substitute only variables whose values are already known, leaving unresolved expansions as written. This lets a target
+  // with a known safe absolute prefix outside the project stay bounded even when a suffix is unresolved (e.g. $SP/smoke-$sha.log).
+  const resolveKnownVars = (word: string): string => {
+    let pre = substituteKnown(word)
+    for (let pass = 0; pass < 4; pass++) {
+      const next = pre.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+)\}|\$([A-Za-z_][A-Za-z0-9_]*|[0-9]+)/g, (m, a, b) => {
+        const v = vars.get(a ?? b)
+        if (!v) return m
+        if (v.value !== undefined) return v.value
+        return v.raw && v.raw !== m ? v.raw : m
+      })
+      if (next === pre) break
+      pre = next
+    }
+    return pre
+  }
   // A mutating find whose filter or -exec word holds an unresolved expansion selects unseen paths (fail closed).
   const findExprUnresolved = (expr: readonly string[]): boolean =>
     expr.some((a) => unprotectedParamExpansion(a) || (/\$\(|`/.test(a) && substitutionContentsOfWord(a).some(substitutionContentCouldNameStore)))
@@ -2690,8 +2719,21 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     // Unknown cwd (conditional/bare cd, CDPATH, env -C) makes any write reach a live store; a symlink created earlier in this
     // command makes a write through its link name unbounded.
     if (cwdUnknown) {
-      for (const dir of liveGoalDirs()) found.add(dir)
-      return
+      // A known absolute target (or a dynamic target under a literal absolute prefix outside the project) does not
+      // depend on the unknown cwd; only relative/unresolved targets are unbounded.
+      const ex = expand(word)
+      const absoluteKnown = ex.value !== undefined && ex.value.startsWith("/")
+      const dynamicOutside = /[$`*?[{\x01\x02\x05\x06]/.test(word) && !/(?:^|[^\w.-])\.(?:opencode|cleo)(?:\/|$)/.test(word) &&
+        (wordOutsideProject(word, baseDir) || wordOutsideProject(resolveKnownVars(word), baseDir))
+      // Inside a conditional branch that explicitly cd'd to a known directory outside the project, a static relative
+      // path without `..` stays outside the project as well.
+      const hereBase = baseDir.base && baseDir.base.startsWith("/") ? canonicalAbs(baseDir.base) : undefined
+      const hereOutsideSafe = Boolean(hereBase && rootAbs && hereBase !== rootAbs && !hereBase.startsWith(`${rootAbs}/`) && !rootAbs.startsWith(`${hereBase}/`) &&
+        !(ex.value !== undefined && ex.value.startsWith("/")) && !/(?:^|\/)\.\.(?:\/|$)/.test(word) && !/[$`*?[{\x01\x02\x05\x06]/.test(word))
+      if (!absoluteKnown && !dynamicOutside && !hereOutsideSafe) {
+        for (const dir of liveGoalDirs()) found.add(dir)
+        return
+      }
     }
     if (wordWalksCreatedLink(word, baseDir, linkSelfSafe)) {
       for (const dir of liveGoalDirs()) found.add(dir)
@@ -2700,7 +2742,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     if (temporary(word)) return
     // Outside-project targets are safe, but keep literal store-named paths (.opencode/.cleo) fail-closed rather than letting an outside cwd hide a store-looking write.
-    if (/[$`*?[{\x01\x02\x05\x06]/.test(word) && !/(?:^|[^\w.-])\.(?:opencode|cleo)(?:\/|$)/.test(word) && wordOutsideProject(word, baseDir)) return
+    if (/[$`*?[{\x01\x02\x05\x06]/.test(word) && !/(?:^|[^\w.-])\.(?:opencode|cleo)(?:\/|$)/.test(word) &&
+      (wordOutsideProject(word, baseDir) || wordOutsideProject(resolveKnownVars(word), baseDir))) return
     // L1: any mutating write whose target word holds an unresolved expansion is unbounded at any depth (unless the spelling itself names a store, handled below).
     if (unprotectedParamExpansion(word) && !goalsRel.some((d) => word.includes(d)) && !/(?:^|[^\w.-])\.(?:opencode|cleo)(?:\/|$)/.test(word)) {
       addLiveFailClosed()
@@ -3756,7 +3799,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   }
   // A defined shell function that names a store is checked even if it is never called; bodies that only operate on
   // arguments or variables are checked when called (inlined above) with the call's cwd and variables.
-  for (const body of shellPre.bodies) if (/\.(?:opencode|cleo)(?:\/|$)/.test(body) || goalsRel.some((d) => body.includes(d)) || /\$\{?[A-Za-z_]/.test(body)) recurseWithSubs(body, vars, 2)
+  for (const body of shellPre.bodies) if (/\.(?:opencode|cleo)(?:\/|$)/.test(body) || goalsRel.some((d) => body.includes(d))) recurseWithSubs(body, vars, 2)
   const assignmentParts = (a: string): { name: string; index?: string; append: boolean; rawValue: string } | undefined => {
     const m = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]*)\])?(\+?=)([\s\S]*)$/.exec(a)
     if (!m) return undefined
@@ -3942,10 +3985,15 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       }
       takeAssignments()
       if (/^(?:export|local|readonly|declare|typeset)$/.test(w[0] ?? "")) {
-        w.shift()
+        const decl = w.shift()!
         // T388 review: declare -r D=..., declare -x D=... (flags before the assignments).
         while (w.length && /^[-+]/.test(w[0]!) && w[0] !== "--") w.shift()
         if (w[0] === "--") w.shift()
+        // A declaration may list bare names before assignments (`local sha project="x"`).
+        while (w.length && /^[A-Za-z_][A-Za-z0-9_]*$/.test(w[0]!)) {
+          const bare = w.shift()!
+          if (decl === "local" || !vars.has(bare)) vars.set(bare, { value: "", raw: "" })
+        }
         takeAssignments()
       }
       // Only an assignment standing alone sets a shell variable; one before a command is that command's environment.
@@ -4122,9 +4170,18 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
           if (ex.value === undefined && !subSafe) unseen = true
           if (chosen === undefined || storeText) { chosen = raw; chosenValue = ex.value ?? raw; chosenStore = storeText }
         }
+        const absOutside = (v: string) => {
+          if (!v.startsWith("/") || !rootAbs) return false
+          const abs = canonicalAbs(v)
+          return abs !== rootAbs && !abs.startsWith(`${rootAbs}/`) && !rootAbs.startsWith(`${abs}/`)
+        }
+        const allAbsOutside = values.length > 0 && !unseen && values.every((v) => {
+          const ex = expand(v)
+          return ex.value !== undefined && absOutside(ex.value)
+        })
         if (chosen !== undefined) {
           if (unseen) vars.set(varName, { value: undefined, raw: chosen, unknown: true })
-          else if (chosenStore || /[*?[]/.test(chosen)) vars.set(varName, { value: chosenValue ?? chosen, raw: chosen })
+          else if (chosenStore || /[*?[]/.test(chosen) || allAbsOutside) vars.set(varName, { value: chosenValue ?? chosen, raw: chosen })
           else vars.set(varName, { value: undefined, raw: chosen })
         }
       }
@@ -4206,6 +4263,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
           const ex = expand(vals[k]!)
           vars.set(String(k + 1), ex.value === undefined ? { value: undefined, raw: ex.raw, unknown: true } : { value: ex.value, raw: ex.raw })
         }
+        for (let k = vals.length + 1; k <= Math.max(9, vals.length + 1); k++) vars.set(String(k), { value: "", raw: "" })
       }
       return
     }
@@ -4614,7 +4672,10 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         }
         const scriptVars = (): VarOverlay => {
           const child = new VarOverlay(env)
-          if (scriptArg !== undefined) child.set("0", { value: scriptArg, raw: scriptArg })
+          if (scriptArg !== undefined) {
+            const ex = expand(scriptArg)
+            child.set("0", ex.value === undefined ? { value: undefined, raw: ex.raw, unknown: true } : { value: ex.value, raw: scriptArg })
+          }
           if (scriptAt >= 0) {
             const extra = args.slice(scriptAt + 1)
             for (let p = 0; p < extra.length; p++) {
@@ -4622,6 +4683,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
               const ex = expand(raw)
               child.set(String(p + 1), ex.value === undefined ? { value: undefined, raw: ex.raw, unknown: true } : { value: ex.value, raw: ex.raw })
             }
+            // Positional parameters past the supplied arguments are unset (empty) in the child shell.
+            for (let p = extra.length + 1; p <= Math.max(9, extra.length + 1); p++) child.set(String(p), { value: "", raw: "" })
           }
           return child
         }
@@ -4832,12 +4895,17 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         const cached = rest.some((a) => a === "--cached" || a === "--staged")
         const worktree = rest.some((a) => a === "--worktree" || a === "-W")
         const indexOnly = (sub === "rm" && cached) || (sub === "restore" && cached && !worktree)
+        const detach = sub === "checkout" && rest.some((a) => a === "--detach" || a === "-d")
+        let pathsOnly = false
         if (!indexOnly) for (let j = 0; j < rest.length; j++) {
           const a = rest[j]!
+          if (a === "--") { pathsOnly = true; continue }
           if (a.startsWith("-")) {
             if ((a === "-b" || a === "-B" || a === "--orphan" || a === "--conflict" || a === "--pathspec-from-file") && rest[j + 1] !== undefined) j++
             continue
           }
+          // git checkout --detach <commit> names a commit, not a worktree path to rewrite.
+          if (detach && !pathsOnly) continue
           write(a, 1, gitHere)
         }
       }
@@ -4862,6 +4930,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
           continue
         }
         if (a.startsWith("-") && a !== "-") {
+          // After perl's -e/-E/-f script, remaining dash words are the script's @ARGV (e.g. -localPlaceFile), not perl options.
+          if (name === "perl" && explicitScript) { positionalSeen = true; files.push(a); continue }
           const flags = a.slice(1)
           if (flags.includes("i")) inPlace = true
           const ef = flags.search(/[ef]/)
@@ -4944,11 +5014,32 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   const nextCommandWord = (from: number): string | undefined => {
     for (let j = from; j < words.length; j++) {
       const t = words[j]!
+      if (t === "(" || t === ")") return t
       if (OPERATORS.has(t) || REDIRECTS.test(t) || t === "<" || t === "<<<" || t === "<<" || t === "<&") continue
       if (NAME_KEYWORDS.test(t) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) continue
       return t
     }
     return undefined
+  }
+  // Whether the command after || is (or is a block that contains, as a command) exit/return: then continuing implies cd succeeded.
+  const rhsExits = (from: number): boolean => {
+    let depth = 0
+    let atStart = true
+    for (let j = from; j < words.length; j++) {
+      const t = words[j]!
+      if (t === "(" || t === "{") { depth++; atStart = true; continue }
+      if (t === ")" || t === "}") { if (depth === 0) return false; depth--; if (depth === 0) return false; atStart = false; continue }
+      if (OPERATORS.has(t)) {
+        if (depth === 0) return false
+        atStart = true
+        continue
+      }
+      if (t === "<" || t === ">" || t === ">>" || t === "<<<" || t === "<<" || REDIRECTS.test(t)) continue
+      if (atStart && (t === "exit" || t === "return")) return true
+      if (NAME_KEYWORDS.test(t)) continue
+      atStart = false
+    }
+    return false
   }
   for (let i = 0; i < words.length; i++) {
     const w = words[i]!
@@ -4962,7 +5053,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       // A cd on either side of || is conditional unless the right side exits (cd X || exit 1 keeps X on continuation).
       if (w === "||") {
         const next = nextCommandWord(i + 1)
-        const guardedExit = next === "exit" || next === "return"
+        const guardedExit = next === "exit" || next === "return" || (lastFlushedWasCd && rhsExits(i + 1))
         if (lastFlushedWasCd && !guardedExit) cwdUnknown = true
         if (!lastFlushedWasCd && (next === "cd" || next === "pushd")) cwdUnknown = true
       }
@@ -5008,5 +5099,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     cmd.push(w)
   }
   flush()
+  // Re-check defined function bodies with variables assigned during this command (call-site variables inlined earlier).
+  for (const body of shellPre.bodies) if (/\$\{?[A-Za-z_]/.test(body)) recurseWithSubs(body, vars, 2)
   return [...found]
 }

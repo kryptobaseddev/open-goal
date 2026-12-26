@@ -133,6 +133,24 @@ export function shellWords(command: string): string[] | undefined {
       cur += s; quoted = true; i = j + 1; continue
     }
     if (c === "\\") { cur += command[i + 1] ?? ""; i += 2; continue }
+    // ${...} is one shell word even when an operator message inside it has spaces (${V:?message here}).
+    if (c === "$" && command[i + 1] === "{") {
+      let j = i + 2
+      let depth = 1
+      while (j < command.length && depth > 0) {
+        const d = command[j]!
+        if (d === "\\") { j += 2; continue }
+        if (d === "'") { const e = command.indexOf("'", j + 1); if (e < 0) return undefined; j = e + 1; continue }
+        if (d === '"') { let e = j + 1; for (; e < command.length && command[e] !== '"'; e++) if (command[e] === "\\") e++; if (e >= command.length) return undefined; j = e + 1; continue }
+        if (d === "{") depth++
+        else if (d === "}") depth--
+        j++
+      }
+      if (depth !== 0) return undefined
+      cur += command.slice(i, j)
+      i = j
+      continue
+    }
     if (/\s/.test(c)) { if (c === "\n") { push(); out.push(";") } else push(); i++; continue }
     // Every redirection form (round 8): &>>, &>, N>>, N>|, N<>, N>&, N<&, N>, <<<, <<, <.
     const op = /^(?:&&|\|\||;;|&>>|&>|[0-9]*>>|[0-9]*>\||[0-9]*<>|[0-9]*>&|[0-9]*<&|[0-9]*>|<<<|<<|<|\||;|&|\(|\))/.exec(command.slice(i))
