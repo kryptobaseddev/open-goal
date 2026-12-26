@@ -69,6 +69,7 @@ import { lockedContract } from "../src/engine/locked-contract"
 import { AmendmentStore, stagedAmendmentRefusal } from "../src/engine/amendments"
 import { ownerStatePath, ownerStateReadPaths } from "../src/engine/owner-state"
 import { recordProgress } from "../src/engine/worker-tools"
+import { runMcpStdio } from "../src/cli/mcp"
 import { why } from "../src/util/why"
 import { runTick } from "../src/cli/tick"
 // T210 (review of #164 round 2): the bin alone ties the verifier rounds it starts to its own stop signals.
@@ -201,6 +202,7 @@ const USAGE = [
   "usage: ocg tick   (alias; same contract)",
   "       cleo-goal claim --summary <text> [--evidence C1=<note> ...] [--session <harness session id>]",
   `       ${PROGRESS_USAGE}`,
+  "       cleo-goal mcp   (T405: stdio MCP server exposing the worker/read goal tools to any MCP-capable harness: Kimi, Claude Code, Codex, Antigravity, OpenCode; owner acts stay on owner surfaces)",
   "       cleo-goal resume <slug>   (lift a budget/backstop hold whose confirmed amendment raised the limit; the next Stop drives it; other stops and OpenCode runs use /goal resume)",
   "       cleo-goal archive <slug> [--abort]   (T396: move a finished goal into goals-archive, history intact; --abort first aborts a stopped one; refuses a moving run, the goal's own worker and a goal with live children)",
   "       cleo-goal pending --json   (every kind:human criterion a live run still waits for, with the question to route; read-only)",
@@ -230,7 +232,7 @@ if (sub === "--version" || sub === "-v" || sub === "version") {
 // T239: the goal/v1 contract runtime is @cleocode/core/goal when installed, else bundled.
 // T272 (owner decision D002): the Stop-hook tick and `status` are hot paths, so
 // they keep the bundled copy and never import @cleocode/core.
-if (sub !== "tick" && sub !== "status" && sub !== "active" && sub !== "drive")
+if (sub !== "tick" && sub !== "status" && sub !== "active" && sub !== "drive" && sub !== "mcp")
   await loadContractProvider().catch((error: unknown) => {
     if (jsonOnce) answer(startRefusal("E_INTERNAL", why(error)).body, 1)
     throw error
@@ -431,6 +433,13 @@ function harnessSessionFromEnv(declaredHarness: string): { session?: string; amb
   if (named.some((x) => x.key === "KIMI_CODE_SESSION_ID") && named.length > 1) return { ambiguous: named.map((x) => x.key).join(", ") }
   if (new Set(named.map((x) => x.value)).size > 1) return { ambiguous: named.map((x) => x.key).join(", ") }
   return { session: named[0]?.value }
+}
+
+// T405: stdio MCP server for any MCP-capable harness. Worker/read tools only; nothing printed but JSON-RPC.
+if (sub === "mcp") {
+  if (argv.length > 1) usage()
+  await runMcpStdio({ root, store, version: pkg.version })
+  process.exit(0)
 }
 
 if (sub === "claim" || sub === "progress") {
