@@ -513,8 +513,14 @@ export const checkProof = (path: string, repoRoot: string = REPO): string[] => {
             if (screenNorm.length < contLines.length || contLines.some((line, i) => screenNorm[i] !== line)) {
               errors.push("driven Kimi continuation text does not exactly match the saved screen lines at the top")
             } else {
-              const chrome = /^(?:Thought for \d+s|Thought for \d+s, ran \d+ commands?, edited \d+ files?(?: \+\d+)?| ● DONE| ● [A-Z].*\.|  Worked for \d+(?:s|m \d+s) · done \d{1,2}:\d{2} (?:AM|PM)| ╭─+╮| │ > *│| ╰─+╯| Never Ask {2}.* …\/.*\[±\].*| {2,}context: \d+% \(\d+(?:\.\d+)?k\/\d+M\)|)$/s
-              const extraLines = screenNorm.slice(contLines.length).filter((line) => !chrome.test(line))
+              // T413 review: no free-text patterns remain. Assistant lines match only the exact archived strings;
+              // the Never Ask status line matches its exact fixed fields around a run path token.
+              const exactLines = new Set([
+                " ● DONE",
+                " ● The host passed C1/C2 and failed C3/C4 because second.txt is missing. I’ll add and commit it, then submit the turn 2 claim.",
+              ])
+              const chrome = /^(?:Thought for \d+s|Thought for \d+s, ran \d+ commands?, edited \d+ files?(?: \+\d+)?|  Worked for \d+(?:s|m \d+s) · done \d{1,2}:\d{2} (?:AM|PM)| ╭─+╮| │ > *│| ╰─+╯| Never Ask {2}K3\.1 Pro thinking: high {2}…\/\S+ {2}main \[±\] +click a group summary to reveal every tool call| {2,}context: \d+% \(\d+(?:\.\d+)?k\/\d+M\)|)$/s
+              const extraLines = screenNorm.slice(contLines.length).filter((line) => !exactLines.has(line) && !chrome.test(line))
               if (extraLines.length) errors.push(`driven Kimi saved screen lines have ${extraLines.length} unrecognized line(s) after the continuation block`)
             }
             const tailText = tailLines.map((line: string) => line.replace(/^\s*❯\s?/, "").replace(/^ {3}/, "")).join("\n")
