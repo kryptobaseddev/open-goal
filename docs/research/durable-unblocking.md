@@ -45,6 +45,14 @@ A human criterion, an exhausted owner-set budget or backstop, an outward/destruc
 a stall with no blocker and no on-stall continuation policy are unchanged safety stops. A `blocked` status can still
 exist on runs written by older versions, and its decision dialogs stay readable.
 
+## Residual risk: owner identity-forward aliases (T414)
+
+`unblockPeerTarget` refuses `owner`, `owner@…`, `role:owner`, `role:*` and broadcasts (`*`, `all`) in every
+comma/whitespace-separated token, so the unblock path never addresses the owner by name. An owner-signed
+identity-forward alias in AgentMBX could still route a peer or lead name to the owner's mailbox; only the owner can
+create such an alias, so this is accepted, and the token guard cannot detect it. Owner verbs stay on the owner surfaces
+regardless.
+
 ## Deferred: owner-only waiting state (T408)
 
 An owner-only blocker currently stays live by scheduling `unblock` turns with hourly backoff until the agent resolves

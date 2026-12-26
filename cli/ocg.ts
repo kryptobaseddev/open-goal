@@ -69,7 +69,9 @@ import { lockedContract } from "../src/engine/locked-contract"
 import { AmendmentStore, stagedAmendmentRefusal } from "../src/engine/amendments"
 import { ownerStatePath, ownerStateReadPaths } from "../src/engine/owner-state"
 import { clearBlocker, recordProgress, reportBlocker } from "../src/engine/worker-tools"
-import { applyWait, awaitWait, continueAfterResume, mirrorEvent, mirrorFromEnv, resumeWait, spawnAwait, storePorts, validateDescriptor, waitBins, waitGeneration, waitLine } from "../src/engine/goal-wait"
+import { applyWait, awaitWait, cancelWaitMirror, continueAfterResume, mirrorEvent, mirrorFromEnv, resumeWait, spawnAwait, storePorts, validateDescriptor, waitBins, waitGeneration, waitLine } from "../src/engine/goal-wait"
+import { runMcpStdio } from "../src/cli/mcp"
+import { harnessSessionFromEnv } from "../src/cli/worker-session"
 import { why } from "../src/util/why"
 import { runTick } from "../src/cli/tick"
 // T210 (review of #164 round 2): the bin alone ties the verifier rounds it starts to its own stop signals.
@@ -212,6 +214,7 @@ const USAGE = [
   "       cleo-goal resume <slug> --wait <waitId> --generation <N> [--outcome <json> | --outcome-file <f>]   (T408: generation-checked resume from a terminal outcome; continues the goal once)",
   "       cleo-goal claim --summary <text> [--evidence C1=<note> ...] [--session <harness session id>]",
   `       ${PROGRESS_USAGE}`,
+  "       cleo-goal mcp   (T405: stdio MCP server exposing the worker/read goal tools to any MCP-capable harness: Kimi, Claude Code, Codex, Antigravity, OpenCode; owner acts stay on owner surfaces)",
   `       ${BLOCK_USAGE}`,
   `       ${UNBLOCK_USAGE}`,
   "       cleo-goal resume <slug>   (lift a budget/backstop hold whose confirmed amendment raised the limit; the next Stop drives it; other stops and OpenCode runs use /goal resume)",
@@ -245,7 +248,7 @@ if (sub === "--version" || sub === "-v" || sub === "version") {
 // they keep the bundled copy and never import @cleocode/core.
 // T408: wait, await and a wait's resume read no contract.
 const waitResume = sub === "resume" && argv.includes("--wait")
-if (sub !== "tick" && sub !== "status" && sub !== "active" && sub !== "drive" && sub !== "wait" && sub !== "await" && !waitResume)
+if (sub !== "tick" && sub !== "status" && sub !== "active" && sub !== "drive" && sub !== "wait" && sub !== "await" && sub !== "mcp" && !waitResume)
   await loadContractProvider().catch((error: unknown) => {
     if (jsonOnce) answer(startRefusal("E_INTERNAL", why(error)).body, 1)
     throw error
@@ -456,21 +459,11 @@ if (sub === "start") {
   answer(json ? startSuccess(slug, started.state.runId, harness, started.lock, provenance, recorded) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock, ...(provenance ? { provenance } : {}), ...(recorded ? { parentRun: recorded } : {}) }, 0)
 }
 
-/** T212/T345/T372/T373: the harness session the calling shell runs in, read for the declared harness only (shared by claim, progress and archive). */
-function harnessSessionFromEnv(declaredHarness: string): { session?: string; ambiguous?: string } {
-  const first = (...keys: string[]) => keys.map((key) => process.env[key]?.trim()).find(Boolean)
-  if (declaredHarness === "claude") return { session: first("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID") }
-  if (declaredHarness === "codex") return { session: first("CODEX_THREAD_ID") }
-  // T372: Kimi Code injects KIMI_CODE_SESSION_ID into Bash tool child processes (kimi-code 2.10.1); read it for Kimi
-  // only, never borrow another harness's session id, and still treat it as absent when unset.
-  if (declaredHarness === "kimi") return { session: first("KIMI_CODE_SESSION_ID") }
-  const named = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID"]
-    .map((key) => ({ key, value: process.env[key]?.trim() ?? "" }))
-    .filter((x) => x.value)
-  // T373: a Kimi shell that inherited a Claude or Codex session variable is never resolved by blind precedence.
-  if (named.some((x) => x.key === "KIMI_CODE_SESSION_ID") && named.length > 1) return { ambiguous: named.map((x) => x.key).join(", ") }
-  if (new Set(named.map((x) => x.value)).size > 1) return { ambiguous: named.map((x) => x.key).join(", ") }
-  return { session: named[0]?.value }
+// T405: stdio MCP server for any MCP-capable harness. Worker/read tools only; nothing printed but JSON-RPC.
+if (sub === "mcp") {
+  if (argv.length > 1) usage()
+  await runMcpStdio({ root, store, version: pkg.version })
+  process.exit(0)
 }
 
 if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock") {
@@ -899,6 +892,8 @@ if (sub === "archive") {
   if (!isTerminal(run.status) && !abort) refuseArchive(`goal "${slug}" is ${run.status}; abort it before archiving: cleo-goal archive ${slug} --abort`)
   if (archivedRun || existsSync(store.archivedPath(slug))) refuseArchive(`an archived goal "${slug}" (another run) already exists in goals-archive; nothing was changed`)
   const from = run.status
+  // T408: a wait held for a CLEO task is cancelled in CLEO's record (only when the mirror is enabled; never blocks).
+  await cancelWaitMirror({ ledger: (event) => store.ledger(slug, event) }, mirrorFromEnv(process.env), run)
   if (!isTerminal(run.status)) {
     setStatus(run, "aborted", `aborted by the owner before archiving (was ${from})`)
     const written = store.writeRun(run)

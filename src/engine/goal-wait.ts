@@ -380,18 +380,20 @@ const outcomeOf = (wait: GoalExternalWait, at: number, evaluation: Exclude<Evalu
 export type MirrorAnswer = { ok: true; authoritative: boolean } | { ok: false; code: string; reason: string; currentGeneration?: number }
 
 /**
- * The seam to CLEO's own wait record (`cleo goal wait record|outcome|resume`, not released yet). Consulted only for a wait
+ * The seam to CLEO's own wait record (`cleo goal wait record|outcome|resume|cancel`, CLEO T15869). Consulted only for a wait
  * whose holder names a CLEO task: record on registration, outcome on a terminal (or superseded) observation, and resume
- * before the local compare-and-swap, whose E_WAIT_* refusal wins. wait-checked lines stay local. Inert by default.
+ * before the local compare-and-swap, whose E_WAIT_* refusal wins, and cancel when the goal is archived while it waits.
+ * wait-checked lines stay local. Inert by default.
  */
 export interface CleoWaitMirror {
   record(wait: GoalExternalWait): MirrorAnswer | Promise<MirrorAnswer>
   outcome(outcome: GoalWaitOutcome): MirrorAnswer | Promise<MirrorAnswer>
   resume(request: GoalWaitResumeRequest): MirrorAnswer | Promise<MirrorAnswer>
+  cancel(request: GoalWaitResumeRequest): MirrorAnswer | Promise<MirrorAnswer>
 }
 
 const INERT: MirrorAnswer = { ok: true, authoritative: false }
-export const noopMirror: CleoWaitMirror = { record: () => INERT, outcome: () => INERT, resume: () => INERT }
+export const noopMirror: CleoWaitMirror = { record: () => INERT, outcome: () => INERT, resume: () => INERT, cancel: () => INERT }
 
 /** The CLI mirror: one `cleo goal wait ...` call per event, read from its LAFS envelope. */
 export function cleoCliMirror(exec: WaitExec = runOrca, bin = "cleo"): CleoWaitMirror {
@@ -406,7 +408,16 @@ export function cleoCliMirror(exec: WaitExec = runOrca, bin = "cleo"): CleoWaitM
     record: (wait) => call(["record", "--descriptor", JSON.stringify(wait)]),
     outcome: (outcome) => call(["outcome", "--outcome", JSON.stringify(outcome)]),
     resume: (request) => call(["resume", "--wait", request.waitId, "--generation", String(request.generation)]),
+    cancel: (request) => call(["cancel", "--wait", request.waitId, "--generation", String(request.generation)]),
   }
+}
+
+/** The goal is archived (or closed) while it waits: tell CLEO's record its wait is cancelled. Only for a descriptor wait
+ *  held for a CLEO task; a mirror failure is journalled, never fatal, and never blocks the archive. */
+export async function cancelWaitMirror(ports: Pick<WaitPorts, "ledger">, mirror: CleoWaitMirror | undefined, run: Pick<RunState, "wait">): Promise<void> {
+  if (!isExternalWait(run.wait)) return
+  const { waitId, generation } = run.wait
+  await mirrorEvent(ports, mirror, run.wait, (m) => m.cancel({ version: 1, waitId, generation }))
 }
 
 /** The mirror for this environment: the CLI one only under OCGOAL_CLEO_WAIT_MIRROR=1 and when this cleo has `goal wait`

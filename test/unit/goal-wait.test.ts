@@ -8,7 +8,7 @@ import { initialRun, type RunState } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
 import { decide } from "../../src/engine/loop"
 import { scheduleWait } from "../../src/engine/worker-tools"
-import { applyWait, awaitWait, claimMarker, cleoCliMirror, markerStaleMs, type WaitPorts, continueAfterResume, evaluateWait, mirrorFromEnv, nextDelay, noopMirror, resumeWait, storePorts, validateDescriptor, waitLine, waitStallOf, type CleoWaitMirror, type WaitExec } from "../../src/engine/goal-wait"
+import { applyWait, awaitWait, cancelWaitMirror, claimMarker, cleoCliMirror, markerStaleMs, type WaitPorts, continueAfterResume, evaluateWait, mirrorFromEnv, nextDelay, noopMirror, resumeWait, storePorts, validateDescriptor, waitLine, waitStallOf, type CleoWaitMirror, type WaitExec } from "../../src/engine/goal-wait"
 import { goalState } from "../../src/cli/goal-state"
 
 const CONTRACT = "schema: goal/v1\nid: demo\ntitle: Demo\nintent:\n  verbatim: \"x\"\noutcome: y\nnon_goals: [z]\ncriteria:\n  - id: C1\n    statement: the file exists\n    check: {kind: file, path: f}\nbudget: {turns: 100}\n"
@@ -283,7 +283,7 @@ test("T408: a CLEO mirror's refusal wins over the local resume; its acceptance l
   const outcome = { version: 1, waitId: "w1", generation: 1, observedAt: 1, outcome: "resolved" }
   const mirror = (answer: Awaited<ReturnType<CleoWaitMirror["resume"]>>) => {
     const seen: unknown[] = []
-    return { seen, mirror: { record: () => ({ ok: true as const, authoritative: true }), outcome: () => ({ ok: true as const, authoritative: true }), resume: (r: unknown) => {
+    return { seen, mirror: { record: () => ({ ok: true as const, authoritative: true }), outcome: () => ({ ok: true as const, authoritative: true }), cancel: () => ({ ok: true as const, authoritative: true }), resume: (r: unknown) => {
       seen.push(r)
       return answer
     } } satisfies CleoWaitMirror }
@@ -370,7 +370,7 @@ test("T408: a real race: resume with an outcome while the await loop writes wait
     release = resolve
   })
   // The mirror's answer yields until the loop has journalled a check, so the resume writes over a moved revision.
-  const mirror: CleoWaitMirror = { record: () => ({ ok: true, authoritative: false }), outcome: () => ({ ok: true, authoritative: false }), resume: async () => {
+  const mirror: CleoWaitMirror = { record: () => ({ ok: true, authoritative: false }), outcome: () => ({ ok: true, authoritative: false }), cancel: () => ({ ok: true, authoritative: false }), resume: async () => {
       await firstCheck
       return { ok: true, authoritative: true }
     } }
@@ -415,7 +415,9 @@ test("T408: concurrent takeovers of one dead marker (separate processes) have ex
   const script = join(dir, "..", `claim-${Date.now()}.ts`)
   writeFileSync(script, `import { claimMarker } from ${JSON.stringify(join(import.meta.dir, "../../src/engine/goal-wait"))}
 const at = Number(process.argv[3]); while (Date.now() < at) {}
-console.log(claimMarker(process.argv[2]!, "m", process.pid, 600_000) ? "won" : "lost")`)
+console.log(claimMarker(process.argv[2]!, "m", process.pid, 600_000) ? "won" : "lost")
+// Stay alive (a live holder) until every taker has tried.
+await Bun.sleep(at + 2000 - Date.now())`)
   const at = Date.now() + 1500
   const outs = await Promise.all(Array.from({ length: 8 }, () => new Response(Bun.spawn([process.execPath, script, dir, String(at)], { stdout: "pipe" }).stdout).text()))
   expect(outs.map((o) => o.trim()).filter((o) => o === "won")).toHaveLength(1)
@@ -430,11 +432,38 @@ test("T408: the CLI mirror speaks CLEO's cleo goal wait record|outcome|resume ar
   expect(await mirror.record(wait)).toEqual({ ok: true, authoritative: true })
   await mirror.outcome(OUTCOME as GoalWaitOutcome)
   await mirror.resume({ version: 1, waitId: "w1", generation: 1 })
+  await mirror.cancel({ version: 1, waitId: "w1", generation: 1 })
   expect(seen.calls).toEqual([
     ["cleo", "goal", "wait", "record", "--descriptor", JSON.stringify(wait)],
     ["cleo", "goal", "wait", "outcome", "--outcome", JSON.stringify(OUTCOME)],
     ["cleo", "goal", "wait", "resume", "--wait", "w1", "--generation", "1"],
+    ["cleo", "goal", "wait", "cancel", "--wait", "w1", "--generation", "1"],
   ])
   const refusing = stub([["goal wait", { exit: 1, stdout: { success: false, error: { code: "E_WAIT_ALREADY_RESUMED", message: "Goal wait resume refused", details: { currentGeneration: 2 } } } }]])
   expect(await cleoCliMirror(refusing.exec).resume({ version: 1, waitId: "w1", generation: 1 })).toMatchObject({ ok: false, code: "E_WAIT_ALREADY_RESUMED", currentGeneration: 2 })
+})
+
+test("T408: archiving a goal that waits cancels the wait in CLEO's record, only for a wait held for a CLEO task; a refusal is journalled", async () => {
+  const cancels: unknown[] = []
+  const answer = { current: { ok: true, authoritative: true } as Awaited<ReturnType<CleoWaitMirror["cancel"]>> }
+  const mirror: CleoWaitMirror = { ...noopMirror, cancel: (r) => {
+      cancels.push(r)
+      return answer.current
+    } }
+  const p = project()
+  register(p, { ...KINDS.pr, holder: { goalSlug: "demo", runId: "r1", taskId: "T408" } })
+  const ports = storePorts(p.store, "demo")
+  await cancelWaitMirror(ports, mirror, p.store.readRun("demo")!)
+  expect(cancels).toEqual([{ version: 1, waitId: "w1", generation: 1 }])
+  answer.current = { ok: false, code: "E_WAIT_NOT_FOUND", reason: "no such wait" }
+  await cancelWaitMirror(ports, mirror, p.store.readRun("demo")!)
+  expect(p.store.all("demo").find((e) => e.type === "wait-mirror-refused")).toMatchObject({ waitId: "w1", code: "E_WAIT_NOT_FOUND" })
+  // No task holder, a legacy wait, no wait, or no mirror: nothing is sent.
+  const q = project()
+  register(q, KINDS.pr!)
+  await cancelWaitMirror(storePorts(q.store, "demo"), mirror, q.store.readRun("demo")!)
+  await cancelWaitMirror(ports, mirror, { wait: { until: 1, reason: "old" } })
+  await cancelWaitMirror(ports, mirror, {})
+  await cancelWaitMirror(ports, undefined, p.store.readRun("demo")!)
+  expect(cancels).toHaveLength(2)
 })
