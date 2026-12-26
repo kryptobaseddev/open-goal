@@ -1,6 +1,8 @@
 # Proactive continuation — what the loop does after a goal completes
 
-Status: **shipped in v0.8.0** (git tag only; nothing published to npm).
+Status: **shipped in v0.8.0** (git tag only; nothing published to npm). Note (T407, 2026-12-26): a blocker reported by a
+running goal no longer stops that goal — see [durable-unblocking.md](durable-unblocking.md). The `loopStop` blocker rule
+below still applies to the after-goal next-work selection.
 This note is the design of record for C7. It states the sources and their order,
 the announcement rate limit, the stop rules, what is never automatic, and the
 handoff the next session receives. It also records the measured evidence and the

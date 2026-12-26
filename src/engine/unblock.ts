@@ -1,0 +1,41 @@
+// T407: durable, autonomous unblocking. A blocked goal is never stopped for the owner: the loop schedules an unblock
+// turn (with exponential backoff), the host asks the project lead / peer agents for help over AgentMBX when an identity
+// is configured, and the agent keeps working around the blocker. Pure: no host, no filesystem, no network.
+import type { Contract } from "../contract/types"
+import type { RunState } from "./state"
+
+/** The longest wait between unblock turns: one hour. */
+export const UNBLOCK_MAX_DELAY_MS = 60 * 60_000
+
+/** Exponential backoff from the loop's cooldown: attempt 0 → cooldown, then 2x, 4x, … capped at one hour. */
+export function unblockDelay(cooldownMs: number, attempts: number): number {
+  return Math.min(Math.max(0, cooldownMs) * 2 ** Math.min(Math.max(0, attempts), 16), UNBLOCK_MAX_DELAY_MS)
+}
+
+/** Whether a blocker has crossed the repeat threshold and the run should schedule an unblock turn. */
+export function blockerEscalated(state: Pick<RunState, "blocker">, blockerRepeats: number): boolean {
+  return !!state.blocker && state.blocker.count >= blockerRepeats
+}
+
+/** The AgentMBX target the unblock path may ask: the lead (default) or an explicit peer, never the owner, a role owner,
+ *  or a broadcast. A blocked goal never messages the owner or decides an owner-reserved item. Pure. */
+export function unblockPeerTarget(raw: string | undefined): { ok: true; to: string } | { ok: false; reason: string } {
+  const to = (raw ?? "").trim() || "lead"
+  if (to === "*" || /^owner(?:@|$)/i.test(to) || /^role:owner$/i.test(to) || to === "all") {
+    return { ok: false, reason: "the unblock path never messages the owner or a broadcast; owner verbs stay on the owner surfaces" }
+  }
+  return { ok: true, to }
+}
+
+/** The bounded AgentMBX brief asking another agent (the lead or a peer) to help unblock the goal. No secrets, no task invention. */
+export function unblockRequestText(input: { state: RunState; contract: Contract; blocker: NonNullable<RunState["blocker"]> }): string {
+  const { state, contract, blocker } = input
+  const needs = blocker.needs ? ` Needs: ${blocker.needs}.` : ""
+  return [
+    `BLOCKED goal "${state.slug}": ${contract.title}`,
+    `Outcome: ${contract.outcome}`,
+    `Blocker "${blocker.key}" (reported ${blocker.count} times): ${blocker.reason}.${needs}`,
+    `Run ${state.runId}, turn ${state.turn}. The goal stays live: I keep working on independent parts and trying workarounds.`,
+    "Please help: reply with a concrete way around it (path, credential holder, tool, or decision), or take a bounded task that removes it. Do not ask me for owner consent you do not hold.",
+  ].join("\n").slice(0, 1_200)
+}

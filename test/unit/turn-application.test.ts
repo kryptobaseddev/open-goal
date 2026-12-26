@@ -9,17 +9,15 @@ import { liveChecks, onTurnEnd, type LoopHost, type SessionFacts } from "../../s
 import { DEFAULTS } from "../../src/server/app"
 import { M } from "../../src/server/messages"
 
-// Pins one onTurnEnd stop branch as it runs today: a repeated blocker stops the
-// run as blocked after the turn line, with the decision, the transcript and a
-// second persist, in that order. Written from the code moved out of
-// src/server/app.ts in T224 (slice 8 of docs/research/app-split-plan.md).
+// T407: a repeated blocker never stops the run. onTurnEnd keeps it running, schedules an unblock turn with backoff, and
+// asks the lead/peers for help on the first escalation. Written from the T224 move of this branch out of src/server/app.ts.
 
 const contract = parseContract(readFileSync(join(import.meta.dir, "..", "fixtures", "valid.goal.yaml"), "utf8")).contract!
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
 
 describe("turn application (T224)", () => {
-  test("onTurnEnd stops a run whose blocker reached the repeat limit", async () => {
+  test("onTurnEnd keeps a blocked run live, schedules an unblock turn, and asks peers once on the first escalation", async () => {
     const root = mkdtempSync(join(tmpdir(), "ocgoal-turn-application-"))
     roots.push(root)
     const state = initialRun(contract, { sessionID: "ses", runId: "r1", lock: "x".repeat(64) })
@@ -46,21 +44,31 @@ describe("turn application (T224)", () => {
       admit: async (_s, kind) => { effects.push(["admit", kind]) },
       schedule: (_s, delayMs, kind) => { effects.push(["schedule", delayMs, kind]) },
       verify: async () => { effects.push(["verify"]) },
+      requestUnblock: async (s) => { effects.push(["requestUnblock", s.slug, s.blocker?.key]) },
     }
     await onTurnEnd(host, state)
-    const blocker = { key: "missing-stripe-key", count: 3, reason: "no key", needs: "credential", lastTurn: 4 }
     const turn: LedgerInput = { type: "turn", turn: 4, kind: "continue", tools: 2, activity: true, changed: false, progress: false, noProgress: 1 }
-    expect(state.status).toBe("blocked")
-    expect(state.reason).toBe("missing-stripe-key: no key")
+    expect(state.status).toBe("running")
+    expect(state.reason).toBeUndefined()
     expect(state.pending).toBeUndefined()
     expect(notes.has("ses")).toBe(false)
     expect(state.turnFacts).toEqual({ tools: 0, goalCalls: 0, stepsChanged: false, progressRecorded: false })
+    expect(state.blocker).toEqual({ key: "missing-stripe-key", count: 3, reason: "no key", needs: "credential", lastTurn: 4, unblocks: 1 })
     expect(effects).toEqual([
       ["persist", "running", [turn]],
-      ["persist", "blocked", [{ type: "blocked", blocker }]],
-      ["decide", "ses", state.slug, "blocked", M.blocked("missing-stripe-key", "no key", "credential"), { blocker }],
-      ["transcript", "ses", "◎ blocked on missing-stripe-key: no key (needs credential). Only the owner can resolve this; stop working around it and wait."],
-      ["persist", "blocked", undefined],
+      ["persist", "running", [{ type: "unblock", turn: 4, key: "missing-stripe-key", count: 3, attempt: 1, delayMs: 1500 }]],
+      ["requestUnblock", "checkout-latency", "missing-stripe-key"],
+      ["schedule", 1500, "unblock"],
+    ])
+
+    // A second escalation doubles the delay and does not ask peers again.
+    effects.length = 0
+    state.turn = 5
+    await onTurnEnd(host, state)
+    expect(effects).toEqual([
+      ["persist", "running", [{ type: "turn", turn: 5, kind: undefined, tools: 0, activity: false, changed: false, progress: false, noProgress: 2 }]],
+      ["persist", "running", [{ type: "unblock", turn: 5, key: "missing-stripe-key", count: 3, attempt: 2, delayMs: 3000 }]],
+      ["schedule", 3000, "unblock"],
     ])
   })
 

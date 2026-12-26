@@ -52,7 +52,7 @@ import { WorkstreamsFlow } from "../engine/workstreams-flow"
 import { AmendmentFlow } from "../engine/amendment-flow"
 import { applyOwnerAction, ownerActionGuard, type OwnerActionHost } from "../engine/owner-actions"
 import { onEnqueued, onFailed, onInterrupted, onTurnEnd, type LoopHost, type SessionFacts } from "../engine/turn-application"
-import { flagCriterion, recordClaim, recordProgress, reportBlocker, scheduleWait, type WorkerToolHost } from "../engine/worker-tools"
+import { clearBlocker, flagCriterion, recordClaim, recordProgress, reportBlocker, scheduleWait, type WorkerToolHost } from "../engine/worker-tools"
 import { deciderChain, systemOneDecider, type Decider } from "../engine/decider"
 import { criterionDecidedEvent, decidableFlag, decidedDetail, deciderFinding, decideFlag, flagFallbackEvent, flagStateText, gateFlagDecision, readHostReceipts, retireDecidedEvent, retireReason } from "../engine/flag-decision"
 import { RETIRE_QUESTION, decidableRetire, decideRetire, isRetireAction, retireDecidedEvent as retireActDecidedEvent, retireDecidedMessage, retireFallbackEvent, retireFallbackWhy, retireNotice, retireStateText, type DeciderAct, type RetireAction, type RetireEventFacts, type RetireFallback } from "../engine/retire-decision"
@@ -2064,6 +2064,7 @@ export class GoalApp {
       admit: (state, kind) => this.admit(state, kind),
       schedule: (state, delayMs, kind) => this.schedule(state, delayMs, kind),
       verify: (state, contract, source) => this.verify(state, contract, source),
+      requestUnblock: (state, contract) => this.workstreams.requestUnblock(state, contract),
     }
   }
 
@@ -4051,7 +4052,7 @@ export class GoalApp {
       ),
       tool(
         "block",
-        "Report a blocker that only the owner can resolve (a missing credential, an access grant, a product decision). Use a short stable key so repeats are counted; after 3 consecutive reports the goal stops and asks the owner. Hard or slow work is not a blocker.",
+        "Report a blocker and keep going: the goal is never stopped for it. Use a short stable key so repeats are counted. Once the same blocker crosses the repeat threshold the host schedules an unblock turn (with backoff) and asks the lead/peer agents for help. Try a workaround, keep independent work moving, ask other agents, and call goal_unblock when it clears. Only a block that truly needs a credential, access, external state or a decision belongs here; hard or slow work is not a blocker.",
         {
           properties: {
             key: { type: "string", maxLength: 80, description: "Stable key, e.g. missing-stripe-key" },
@@ -4081,6 +4082,16 @@ export class GoalApp {
           this.serial(async () => {
             const state = guard(context, "flag")
             return this.flagGoal(workerHost, state, args)
+          }),
+      ),
+      tool(
+        "unblock",
+        "Clear the active goal's reported blocker once it is resolved or worked around. The goal keeps running throughout; clearing stops the unblock turns.",
+        { properties: {} },
+        async (_args, context) =>
+          this.serial(() => {
+            const state = guard(context, "unblock")
+            return clearBlocker(workerHost, state)
           }),
       ),
       tool(

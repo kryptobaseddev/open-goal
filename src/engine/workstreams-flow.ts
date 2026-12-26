@@ -14,6 +14,7 @@ import { buildHandoff } from "./handoff"
 import { nextWork, type WorkCandidate } from "./next-work"
 import { announcementText, candidateFromReply, type PeerChannel, type PeerReply } from "./peer-announce"
 import { createPeerChannel, type PeerSpawn } from "./peer-transport"
+import { unblockPeerTarget, unblockRequestText } from "./unblock"
 import { budgetUse, isTerminal, type Handoff, type RunState } from "./state"
 import type { LedgerInput, Store } from "./store"
 import { dispatchBrief, planWorkstreams, validateReturn, type WorkstreamState } from "./workstreams"
@@ -83,6 +84,38 @@ export class WorkstreamsFlow {
     return this.host.list()
       .filter((goal) => goal.slug !== state.slug && active.has(goal.status))
       .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0]
+  }
+
+  /**
+   * T407: when a blocker crosses its repeat threshold, ask the project lead (or the address in OCGOAL_UNBLOCK_TO) for
+   * help once, through the same opt-in AgentMBX channel the peer announcements use. Without an identity or a send
+   * failure the ledger records why; the goal keeps running either way.
+   */
+  async requestUnblock(state: RunState, contract: Contract): Promise<void> {
+    const blocker = state.blocker
+    if (!blocker) return
+    const channel = this.peerChannel()
+    if (!channel) {
+      this.host.store.ledger(state.slug, { type: "unblock-peer-skipped", key: blocker.key, reason: "no peer identity configured (set OCGOAL_PEER_IDENTITY)" })
+      return
+    }
+    const target = unblockPeerTarget(process.env.OCGOAL_UNBLOCK_TO)
+    if (!target.ok) {
+      this.host.store.ledger(state.slug, { type: "unblock-peer-skipped", key: blocker.key, reason: target.reason })
+      return
+    }
+    const sent = await channel
+      .send({
+        to: target.to,
+        subject: `unblock ${state.slug}: ${blocker.key}`.slice(0, 200),
+        text: unblockRequestText({ state, contract, blocker }),
+        sessionID: state.sessionID,
+        kind: "request",
+      })
+      .catch(() => undefined)
+    this.host.store.ledger(state.slug, sent
+      ? { type: "unblock-peer-requested", key: blocker.key, to: target.to, messageId: sent.id }
+      : { type: "unblock-peer-failed", key: blocker.key, to: target.to })
   }
 
   // ───────────────────────────── declared workstreams (T169)

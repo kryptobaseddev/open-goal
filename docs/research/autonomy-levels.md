@@ -48,7 +48,7 @@ policy flags. A level cannot reach them:
 | Stop | Where it is enforced | Test |
 |---|---|---|
 | a human criterion | `verify()` → `needs_review` + native sign-off form | `test/host/autonomy-level.test.ts` ("human criterion"), `test/host/criterion-approval.test.ts` |
-| a real blocker | `goal_block` × `blockerRepeats` → `blocked` + decision | `test/host/autonomy-level.test.ts` ("real blocker") |
+| a real blocker | T407: `goal_block` never stops the goal; at `blockerRepeats` the loop schedules unblock turns with backoff and the host asks the lead/peers once — the run stays live | `test/host/autonomy-level.test.ts` ("real blocker"), `test/host/unblock.test.ts` |
 | a contract change outside the policy | `classifyChange`/`policyAllows` → owner review | `test/host/autonomy-level.test.ts` ("out-of-policy contract change"), `test/host/autonomy-policy.test.ts` |
 | a protected oracle / contract edit | tool hook refuses `protect` globs and `.opencode/goals/**` | `test/host/conversational-amend.test.ts`, `test/host/autonomy-policy.test.ts` |
 | an outward/destructive act | `loopStop()` → `outward`; the harness's own permission prompts are never overridden by the plugin | `test/unit/autonomy-level.test.ts` (every level), `test/unit/loop-stop-rules.test.ts` |
