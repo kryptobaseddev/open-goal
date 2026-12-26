@@ -162,6 +162,17 @@ test("T398: a parent session resolves to its one running goal, here or machine-w
   // and a run pointing at a candidate by parentRun (or at its session) is a child, wherever its parentSessionID points
   expect(resolveParentRun("ses_L", [ses, run("n", "rN", "hN", "running", { parentRun: { id: "rL", source: "flag" }, provenance: { actor: "ses_L" } })], none, "w4")).toEqual({ ok: true, parentRun: { id: "rL", source: "local" } })
   expect(resolveParentRun("ses_L", [ses, run("n", "rN", "hN", "running", { parentSessionID: "hL", provenance: { actor: "ses_L" } })], none, "w4")).toEqual({ ok: true, parentRun: { id: "rL", source: "local" } })
+  // R2: a worker's inherited ses_ actor never makes it a later worker's lead (lead H started in-process, no actor)
+  const hostLead = run("lead", "rL", "H", "running")
+  const earlier = run("w1", "rW", "C1", "running", { parentSessionID: "H", parentRun: { id: "rL", source: "local" }, provenance: { actor: "ses_X" } })
+  expect(resolveParentRun("ses_X", [hostLead, earlier], none, "w2")).toEqual({ ok: true, parentRun: { id: null, source: "none" } })
+  // recursion: a mid-level lead L1, itself a child of L0, still leads the workers its host session H1 starts
+  const l0 = run("l0", "rL0", "H0", "running")
+  const l1 = run("l1", "rL1", "H1", "running", { parentSessionID: "H0", parentRun: { id: "rL0", source: "local" }, provenance: { actor: "ses_X" } })
+  expect(resolveParentRun("H1", [l0, l1], none, "w")).toEqual({ ok: true, parentRun: { id: "rL1", source: "local" } })
+  const kids1 = lineage({ "/b": [seen("l1", "rL1", "H1", { parentSessionID: "H0", parentRun: { id: "rL0", source: "local" } })] })
+  expect(runsDrivenInLineage("H1", kids1, () => l1).map((r) => r.runId)).toEqual(["rL1"])
+  expect(runsDrivenInLineage("ses_X", kids1, () => l1).map((r) => r.runId)).toEqual([])
   expect(resolveParentRun("L", [], none, "w1")).toEqual({ ok: true, parentRun: { id: null, source: "none" } })
   expect(resolveParentRun("ses_c", [run("lead", "rL", "L", "running", { provenance: { actor: "ses_c" } })], none, "w1")).toMatchObject({ parentRun: { id: "rL" } })
   expect(resolveParentRun("L", [], () => [run("far", "rF", "L", "running")], "w1")).toEqual({ ok: true, parentRun: { id: "rF", source: "lineage" } })

@@ -29,11 +29,16 @@ export function leadSessions(run: SessionBearer): Set<string> {
 }
 
 /**
- * T398 (R2): whether `parent` drives this run as its lead, so a start naming `parent` may record it: `parent` is one
- * of its leadSessions (its session, `workers[]`, handoff from or to, or its CLEO `ses_` actor) and the run is not
- * itself a child of `parent` (its parentSessionID is not `parent`).
+ * T398 (R2): whether `parent` drives this run as its lead, so a start naming `parent` may record it. The run is never a
+ * child of `parent` (its parentSessionID is not `parent`), and `parent` is its session, one of its `workers[]`, its
+ * handoff from or to, or its CLEO `ses_` actor, the last only for a run with no recorded parent (no parentRun id and no
+ * parentSessionID): a worker's actor is the shell that launched it, not a session that drives it.
  */
-export const drivenBy = (run: SessionBearer, parent: string): boolean => run.parentSessionID !== parent && leadSessions(run).has(parent)
+export function drivenBy(run: SessionBearer & Partial<Pick<RunState, "parentRun">>, parent: string): boolean {
+  if (run.parentSessionID === parent) return false
+  if (workerSessions(run).has(parent) || run.handoff?.fromSessionID === parent) return true
+  return isCleoSession(parent) && run.provenance?.actor === parent && !run.parentRun?.id && !run.parentSessionID
+}
 
 const unique = (ids: Iterable<string>): string[] => [...new Set(ids)]
 
@@ -46,7 +51,7 @@ export function runsDrivenInLineage(parent: string, lineage: LineageData, readRu
   for (const [project, entry] of Object.entries(lineage.projects))
     for (const [slug, runs] of Object.entries(entry.runs))
       for (const row of Object.values(runs)) {
-        if (!isCleoSession(parent) && (row.parentSessionID === parent || !leadSessions(row).has(parent))) continue
+        if (!isCleoSession(parent) && !drivenBy(row, parent)) continue
         const run = readRun(project, slug, row.runId)
         if (run && run.runId === row.runId && !isTerminal(run.status) && drivenBy(run, parent)) found.push(run)
       }
