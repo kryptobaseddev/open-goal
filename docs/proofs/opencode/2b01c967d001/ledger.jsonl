@@ -1,0 +1,13 @@
+{"t":1798250993260,"type":"kickoff-triage","surface":"start:command","decision":"new","mode":"new","sessionID":"ses_d4fe369b6ffeYNGRfgTB9Jk2SD"}
+{"t":1798250994505,"type":"start","runId":"2b01c967d001","sessionID":"ses_d4fe369b6ffeYNGRfgTB9Jk2SD","source":"command","lock":"ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425","commit":"af0d41fc288bbc3eae5dffb5f09740355c6ddc1d","harness":{"name":"opencode","version":"0.14.7","capabilities":["start","continuation","events","tools","forms","verifier","tui","steering","version","humanApproval"]},"authority":"guardrail","contractProvider":"cleocode-core@2026.12.18"}
+{"t":1798250994505,"type":"cleo-linked","via":"cli"}
+{"t":1798250994505,"type":"cleo-health","state":"initialized","version":"2026.12.19","projectId":"af49505b-73c2-420e-979f-4f1f75a6c046"}
+{"t":1798250994508,"type":"admit","kind":"kickoff","turn":1,"messageID":"msg_2b01c9b4b001r6BwO6fL2kQ5xK"}
+{"t":1798250995462,"type":"claim","turn":1,"summary":"turn 1: wrote proof.txt"}
+{"t":1798250995562,"type":"verify-start","source":"claim","turn":1,"by":"engine"}
+{"t":1798250995615,"type":"verdict","passed":false,"lines":["C3 FAILED [host] second.txt exists after the first verification and states turn: 2\n    second.txt does not exist","C4 FAILED [host] second.txt exists after the first verification and states turn: 2\n    second.txt not found"]}
+{"t":1798250995618,"type":"admit","kind":"verdict","turn":2,"messageID":"msg_2b01c9fa1001IkjoiQLKxVUlKZ"}
+{"t":1798250996445,"type":"claim","turn":2,"summary":"turn 2: wrote second.txt"}
+{"t":1798250996545,"type":"verify-start","source":"claim","turn":2,"by":"engine"}
+{"t":1798250996594,"type":"verdict","passed":true,"lines":["ENVIRONMENT changed since the last verdict: HEAD 451bc31 → b8fc68d"]}
+{"t":1798250996595,"type":"complete","turn":2}

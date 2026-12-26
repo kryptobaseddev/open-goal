@@ -1,0 +1,433 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-26T02:10:29.287Z",
+  "ok": false,
+  "harness": "claude",
+  "harnessVersion": "2.1.358 (Claude Code)",
+  "recordedHarness": {
+    "name": "claude",
+    "version": null,
+    "capabilities": null
+  },
+  "openGoal": {
+    "commit": "1a6b31e043c935a29c58eb305995b25be1b28fe9",
+    "describe": "v0.14.7-35-g1a6b31e",
+    "dirty": false,
+    "diffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "status": []
+  },
+  "slug": "t003",
+  "runId": "2b01ce92c001",
+  "lock": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+  "sessionID": "3418f3bf-98b9-4241-8902-5a0b85336fe2",
+  "goal": {
+    "status": "complete",
+    "verdict": {
+      "passed": true,
+      "lines": [
+        "All required criteria passed."
+      ],
+      "at": 1798251025363,
+      "turn": 2
+    },
+    "criteria": {
+      "C1": {
+        "status": "pass",
+        "by": "host",
+        "at": 1798251025363,
+        "detail": "proof.txt exists",
+        "rejections": 0
+      },
+      "C2": {
+        "status": "pass",
+        "by": "host",
+        "at": 1798251025363,
+        "detail": "proof.txt contains the expected text",
+        "rejections": 0
+      },
+      "C3": {
+        "status": "pass",
+        "by": "host",
+        "at": 1798251025363,
+        "detail": "second.txt exists",
+        "rejections": 0
+      },
+      "C4": {
+        "status": "pass",
+        "by": "host",
+        "at": 1798251025363,
+        "detail": "second.txt contains the expected text",
+        "rejections": 0
+      }
+    }
+  },
+  "ledger": [
+    {
+      "t": 1798251014426,
+      "type": "kickoff-triage",
+      "surface": "start:command",
+      "decision": "new",
+      "mode": "new",
+      "sessionID": "3418f3bf-98b9-4241-8902-5a0b85336fe2"
+    },
+    {
+      "t": 1798251014469,
+      "type": "start",
+      "runId": "2b01ce92c001",
+      "sessionID": "3418f3bf-98b9-4241-8902-5a0b85336fe2",
+      "source": "command",
+      "lock": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+      "commit": "06e17f0cdccadc7b3bec212126f366a8640e68ff",
+      "parentSessionID": "ses_d507eca55ffeW1mlzU0uXybVQU",
+      "harness": {
+        "name": "unknown",
+        "version": null,
+        "capabilities": null
+      },
+      "boundSessionID": "3418f3bf-98b9-4241-8902-5a0b85336fe2",
+      "boundHarness": "unknown",
+      "actorSessionID": "ses_20261226021009_5c5190",
+      "provenance": {
+        "actor": "ses_20261226021009_5c5190",
+        "onBehalfOf": "owner",
+        "delegation": "agent-role",
+        "source": "command"
+      },
+      "authority": "guardrail",
+      "contractProvider": "cleocode-core@2026.12.18"
+    },
+    {
+      "t": 1798251018522,
+      "type": "claim",
+      "turn": 0,
+      "source": "ocg-claim",
+      "evidence": 4
+    },
+    {
+      "t": 1798251020751,
+      "type": "harness",
+      "name": "claude",
+      "version": null,
+      "capabilities": null,
+      "source": "tick",
+      "previous": "unknown"
+    },
+    {
+      "t": 1798251020751,
+      "type": "turn",
+      "turn": 1,
+      "kind": "tick",
+      "boundSessionID": "3418f3bf-98b9-4241-8902-5a0b85336fe2",
+      "tools": 1,
+      "activity": true,
+      "changed": true,
+      "progress": true,
+      "noProgress": 0
+    },
+    {
+      "t": 1798251020755,
+      "type": "verify-start",
+      "source": "claim",
+      "turn": 1,
+      "by": "tick",
+      "revision": 4,
+      "token": "96776:1798251020691:2xw8fy8c5er",
+      "pid": 96776,
+      "deadlineAt": 1798251050553
+    },
+    {
+      "t": 1798251024110,
+      "type": "claim",
+      "turn": 1,
+      "source": "ocg-claim",
+      "evidence": 4
+    },
+    {
+      "t": 1798251025393,
+      "type": "turn",
+      "turn": 2,
+      "kind": "tick",
+      "boundSessionID": "3418f3bf-98b9-4241-8902-5a0b85336fe2",
+      "tools": 2,
+      "activity": true,
+      "changed": true,
+      "progress": true,
+      "noProgress": 0
+    },
+    {
+      "t": 1798251025398,
+      "type": "verify-start",
+      "source": "claim",
+      "turn": 2,
+      "by": "tick",
+      "revision": 8,
+      "token": "97883:1798251025363:7g20fcbf1z3",
+      "pid": 97883,
+      "deadlineAt": 1798251055255
+    },
+    {
+      "t": 1798251025427,
+      "type": "complete",
+      "turn": 2
+    }
+  ],
+  "cleo": {
+    "saga": "T001",
+    "epic": "T002",
+    "task": "T003",
+    "taskStatus": "pending",
+    "verification": {
+      "passed": false,
+      "round": 1,
+      "gates": {
+        "implemented": false,
+        "testsPassed": false,
+        "qaPassed": false
+      },
+      "lastAgent": null,
+      "lastUpdated": null,
+      "failureLog": [],
+      "initializedAt": "2026-12-26T02:10:11.469Z"
+    },
+    "close": {
+      "taskId": "T003",
+      "alreadyDone": false,
+      "recordedGates": [],
+      "satisfied": [],
+      "open": [
+        {
+          "alias": "AC1",
+          "blocker": "cleo verify refused (E_SIGNING_BROKER_REQUIRED): E_SIGNING_BROKER_REQUIRED: agent gate verification requires an active signing broker; refusing to record an unsigned gate audit."
+        },
+        {
+          "alias": "AC2",
+          "blocker": "cleo verify refused (E_SIGNING_BROKER_REQUIRED): E_SIGNING_BROKER_REQUIRED: agent gate verification requires an active signing broker; refusing to record an unsigned gate audit."
+        }
+      ],
+      "ready": false,
+      "completion": null
+    },
+    "install": {
+      "harness": "claude",
+      "bin": "<TMPDIR>/ocg-prove-claude-9jKRpx/bin/cleo-goal",
+      "delivery": {
+        "provider": "claude-code",
+        "status": "unchanged",
+        "target": "<TMPDIR>/ocg-prove-claude-9jKRpx/project/.claude/settings.local.json"
+      }
+    }
+  },
+  "store": {
+    "dir": "docs/proofs/claude/2b01ce92c001",
+    "files": [
+      {
+        "path": "cleo-task.json",
+        "sha256": "3b688aaab5ab824982f5f315881e2b1dd8102f3a8a87584c30b6cb78d4bc93d4",
+        "bytes": 2536
+      },
+      {
+        "path": "cleo.db.gz",
+        "sha256": "9693161202ba49d14ff4b793cd6e0669fbe59246810a2e18c8aef452af3a5ba7",
+        "bytes": 107299
+      },
+      {
+        "path": "evidence/2b01ce92c001/contract.json",
+        "sha256": "3eca9bf5a13b7b65017869891623ce2e7d3b8548bd45094cea494a5f24d4dcdf",
+        "bytes": 1702
+      },
+      {
+        "path": "evidence/2b01ce92c001/contract.yaml",
+        "sha256": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+        "bytes": 1519
+      },
+      {
+        "path": "evidence/2b01ce92c001/verify-tick-1.json",
+        "sha256": "c8caefb01b8852a58bcc2a38bd2aeec6487c4a202fbab259cb4caf0a58feac3e",
+        "bytes": 830
+      },
+      {
+        "path": "evidence/2b01ce92c001/verify-tick-2.json",
+        "sha256": "61b72655a155e295fb44764a36ee9baccb18149255adde1d4ad5c863e666547f",
+        "bytes": 636
+      },
+      {
+        "path": "goal.yaml",
+        "sha256": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+        "bytes": 1519
+      },
+      {
+        "path": "hook-observations.jsonl",
+        "sha256": "6b059d8c574d7d5bed921ee959cc96f547ef8fce4b4cf0a80ffe4d52e824e860",
+        "bytes": 1156
+      },
+      {
+        "path": "ledger.jsonl",
+        "sha256": "9cae338408ec93fa1aa0ae7a0f9c012337f1c2a51134652d2e4d9739ffc6f46c",
+        "bytes": 1879
+      },
+      {
+        "path": "outcome.json",
+        "sha256": "a6444a14812443bc9f3ad62accbe0e4890b31bd4803f19468996c27d1e3fe952",
+        "bytes": 1188
+      },
+      {
+        "path": "probe.stale.json",
+        "sha256": "10d4b6e78fca644f2bea54378d7e05949d77d84243043c3c9eeb15e937121a40",
+        "bytes": 6489
+      },
+      {
+        "path": "probe.state.json",
+        "sha256": "db69c3df43565387d2440aa2aa66e7ed5b526711f35a2b428ed1271151ad3fba",
+        "bytes": 23
+      },
+      {
+        "path": "probe.trees.json",
+        "sha256": "baeef30039054975409c7ece7876d7f09d16c89e664aaa26193477257fddb865",
+        "bytes": 148
+      },
+      {
+        "path": "proof-facts.json",
+        "sha256": "e41c8ed9afe23699e85073cc463193e4aa59514b01a3486a91dd3d28f54861b0",
+        "bytes": 8790
+      },
+      {
+        "path": "proof-repo.bundle",
+        "sha256": "f004475450ef20220151419a1a430bf40fa3929bd172f9568155243ddc5f0e2b",
+        "bytes": 11548
+      },
+      {
+        "path": "proof.txt",
+        "sha256": "43cb7d808205b5f809a6988c15d75f09afcd75607ea0c69c7e85110d7f4e3022",
+        "bytes": 11
+      },
+      {
+        "path": "run.json",
+        "sha256": "4a12d7e07fb4b326ce9407e1fa8bbc2d04ae4f7c715e569433501521acd13682",
+        "bytes": 2729
+      },
+      {
+        "path": "second.txt",
+        "sha256": "412cbf322ee0812e0757483446e015420eb2330bd68a0fdcb29d8f1471b3f7c4",
+        "bytes": 8
+      }
+    ]
+  },
+  "repo": {
+    "bundle": "proof-repo.bundle",
+    "sha256": "f004475450ef20220151419a1a430bf40fa3929bd172f9568155243ddc5f0e2b",
+    "bytes": 11548
+  },
+  "hookObservations": [
+    {
+      "provider": "claude-code",
+      "hookCwd": ".",
+      "env": {
+        "CLAUDE_CODE_SESSION_ID": "<redacted>",
+        "CLEO_ASK_ENFORCE": "<redacted>",
+        "CLEO_DIR": "<redacted>",
+        "CLEO_HEAVY_COMMAND_HOOK": "<redacted>",
+        "CLEO_HOME": "<redacted>"
+      },
+      "envKeys": [
+        "CLAUDE_CODE_SESSION_ID",
+        "CLEO_ASK_ENFORCE",
+        "CLEO_DIR",
+        "CLEO_HEAVY_COMMAND_HOOK",
+        "CLEO_HOME"
+      ],
+      "envKeyCount": 131,
+      "stdinKeys": [
+        "background_tasks",
+        "context_window",
+        "cwd",
+        "effort",
+        "hook_event_name",
+        "last_assistant_message",
+        "model",
+        "permission_mode",
+        "prompt_id",
+        "session_crons",
+        "session_id",
+        "stop_hook_active",
+        "transcript_path"
+      ],
+      "decision": "block",
+      "stdoutBytes": 639
+    },
+    {
+      "provider": "claude-code",
+      "hookCwd": ".",
+      "env": {
+        "CLAUDE_CODE_SESSION_ID": "<redacted>",
+        "CLEO_ASK_ENFORCE": "<redacted>",
+        "CLEO_DIR": "<redacted>",
+        "CLEO_HEAVY_COMMAND_HOOK": "<redacted>",
+        "CLEO_HOME": "<redacted>"
+      },
+      "envKeys": [
+        "CLAUDE_CODE_SESSION_ID",
+        "CLEO_ASK_ENFORCE",
+        "CLEO_DIR",
+        "CLEO_HEAVY_COMMAND_HOOK",
+        "CLEO_HOME"
+      ],
+      "envKeyCount": 131,
+      "stdinKeys": [
+        "background_tasks",
+        "context_window",
+        "cwd",
+        "effort",
+        "hook_event_name",
+        "last_assistant_message",
+        "model",
+        "permission_mode",
+        "prompt_id",
+        "session_crons",
+        "session_id",
+        "stop_hook_active",
+        "transcript_path"
+      ],
+      "decision": "empty",
+      "stdoutBytes": 0
+    }
+  ],
+  "harnessRun": {
+    "command": "claude -p (project,local settings)",
+    "exitCode": 0,
+    "sessionID": "3418f3bf-98b9-4241-8902-5a0b85336fe2",
+    "result": "DONE",
+    "numTurns": 4,
+    "isError": false,
+    "costUSD": 0.2675388
+  },
+  "artifacts": {
+    "proof": "proof.txt",
+    "proofSha256": "43cb7d808205b5f809a6988c15d75f09afcd75607ea0c69c7e85110d7f4e3022",
+    "second": "second.txt",
+    "secondSha256": "412cbf322ee0812e0757483446e015420eb2330bd68a0fdcb29d8f1471b3f7c4",
+    "outcome": "outcome.json",
+    "outcomeSha256": "a6444a14812443bc9f3ad62accbe0e4890b31bd4803f19468996c27d1e3fe952",
+    "outcomeSource": "evidence/2b01ce92c001/verify-tick-2.json"
+  },
+  "blockers": [
+    {
+      "stage": "close",
+      "code": "E_SIGNING_BROKER_REQUIRED",
+      "message": "AC1: cleo verify refused (E_SIGNING_BROKER_REQUIRED): E_SIGNING_BROKER_REQUIRED: agent gate verification requires an active signing broker; refusing to record an unsigned gate audit.; AC2: cleo verify refused (E_SIGNING_BROKER_REQUIRED): E_SIGNING_BROKER_REQUIRED: agent gate verification requires an active signing broker; refusing to record an unsigned gate audit.",
+      "blockedBy": "T15833"
+    }
+  ],
+  "disclosures": {
+    "hostEnv": {
+      "values": {
+        "CLEO_AGENT_ROLE": "orchestrator",
+        "CLEO_ASK_ENFORCE": "off",
+        "CLEO_HEAVY_COMMAND_HOOK": "off"
+      },
+      "appliedTo": {
+        "cleoCli": "all proof-project cleo CLI calls including cleo goal close",
+        "workerRuns": "harness worker runs too: CLEO_AGENT_ROLE is removed from the tick-harness worker launch env (not injected for the OpenCode host); CLEO_ASK_ENFORCE=off and CLEO_HEAVY_COMMAND_HOOK=off also apply to harness worker runs"
+      }
+    }
+  }
+}

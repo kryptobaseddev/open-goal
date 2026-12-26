@@ -1,0 +1,10 @@
+{"t":1798251014426,"type":"kickoff-triage","surface":"start:command","decision":"new","mode":"new","sessionID":"3418f3bf-98b9-4241-8902-5a0b85336fe2"}
+{"t":1798251014469,"type":"start","runId":"2b01ce92c001","sessionID":"3418f3bf-98b9-4241-8902-5a0b85336fe2","source":"command","lock":"ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425","commit":"06e17f0cdccadc7b3bec212126f366a8640e68ff","parentSessionID":"ses_d507eca55ffeW1mlzU0uXybVQU","harness":{"name":"unknown","version":null,"capabilities":null},"boundSessionID":"3418f3bf-98b9-4241-8902-5a0b85336fe2","boundHarness":"unknown","actorSessionID":"ses_20261226021009_5c5190","provenance":{"actor":"ses_20261226021009_5c5190","onBehalfOf":"owner","delegation":"agent-role","source":"command"},"authority":"guardrail","contractProvider":"cleocode-core@2026.12.18"}
+{"t":1798251018522,"type":"claim","turn":0,"source":"ocg-claim","evidence":4}
+{"t":1798251020751,"type":"harness","name":"claude","version":null,"capabilities":null,"source":"tick","previous":"unknown"}
+{"t":1798251020751,"type":"turn","turn":1,"kind":"tick","boundSessionID":"3418f3bf-98b9-4241-8902-5a0b85336fe2","tools":1,"activity":true,"changed":true,"progress":true,"noProgress":0}
+{"t":1798251020755,"type":"verify-start","source":"claim","turn":1,"by":"tick","revision":4,"token":"96776:1798251020691:2xw8fy8c5er","pid":96776,"deadlineAt":1798251050553}
+{"t":1798251024110,"type":"claim","turn":1,"source":"ocg-claim","evidence":4}
+{"t":1798251025393,"type":"turn","turn":2,"kind":"tick","boundSessionID":"3418f3bf-98b9-4241-8902-5a0b85336fe2","tools":2,"activity":true,"changed":true,"progress":true,"noProgress":0}
+{"t":1798251025398,"type":"verify-start","source":"claim","turn":2,"by":"tick","revision":8,"token":"97883:1798251025363:7g20fcbf1z3","pid":97883,"deadlineAt":1798251055255}
+{"t":1798251025427,"type":"complete","turn":2}
