@@ -70,6 +70,7 @@ import { AmendmentStore, stagedAmendmentRefusal } from "../src/engine/amendments
 import { ownerStatePath, ownerStateReadPaths } from "../src/engine/owner-state"
 import { recordProgress } from "../src/engine/worker-tools"
 import { runMcpStdio } from "../src/cli/mcp"
+import { harnessSessionFromEnv } from "../src/cli/worker-session"
 import { why } from "../src/util/why"
 import { runTick } from "../src/cli/tick"
 // T210 (review of #164 round 2): the bin alone ties the verifier rounds it starts to its own stop signals.
@@ -416,23 +417,6 @@ if (sub === "start") {
   const harness = adapter.identity().name
   console.error(`ocg start: started ${slug} (run ${started.state.runId}) for session ${sessionID} on ${harness}`)
   answer(json ? startSuccess(slug, started.state.runId, harness, started.lock, provenance) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock, ...(provenance ? { provenance } : {}) }, 0)
-}
-
-/** T212/T345/T372/T373: the harness session the calling shell runs in, read for the declared harness only (shared by claim, progress and archive). */
-function harnessSessionFromEnv(declaredHarness: string): { session?: string; ambiguous?: string } {
-  const first = (...keys: string[]) => keys.map((key) => process.env[key]?.trim()).find(Boolean)
-  if (declaredHarness === "claude") return { session: first("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID") }
-  if (declaredHarness === "codex") return { session: first("CODEX_THREAD_ID") }
-  // T372: Kimi Code injects KIMI_CODE_SESSION_ID into Bash tool child processes (kimi-code 2.10.1); read it for Kimi
-  // only, never borrow another harness's session id, and still treat it as absent when unset.
-  if (declaredHarness === "kimi") return { session: first("KIMI_CODE_SESSION_ID") }
-  const named = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID"]
-    .map((key) => ({ key, value: process.env[key]?.trim() ?? "" }))
-    .filter((x) => x.value)
-  // T373: a Kimi shell that inherited a Claude or Codex session variable is never resolved by blind precedence.
-  if (named.some((x) => x.key === "KIMI_CODE_SESSION_ID") && named.length > 1) return { ambiguous: named.map((x) => x.key).join(", ") }
-  if (new Set(named.map((x) => x.value)).size > 1) return { ambiguous: named.map((x) => x.key).join(", ") }
-  return { session: named[0]?.value }
 }
 
 // T405: stdio MCP server for any MCP-capable harness. Worker/read tools only; nothing printed but JSON-RPC.

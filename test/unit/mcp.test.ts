@@ -41,10 +41,11 @@ function fixture() {
   const run = initialRun(parsed.contract!, { sessionID: "ses_kimi", runId: "r1", lock: parsed.lock, now: 1000 })
   run.turn = 1
   run.status = "running"
+  run.bound = { harness: "kimi", sessionID: "ses_kimi", at: 1000 }
   expect(store.writeRun(run).written).toBe(true)
   store.ledger("demo", { type: "start", runId: "r1", sessionID: "ses_kimi", lock: parsed.lock })
-  const ctx: McpContext = { root, store, version: "test" }
-  return { root, store, ctx }
+  const ctx: McpContext = { root, store, version: "test", env: { CLEO_HOOK_PROVIDER: "kimi", KIMI_CODE_SESSION_ID: "ses_kimi" } }
+  return { root, store, ctx, lock: parsed.lock }
 }
 
 const call = async (name: string, args: Record<string, unknown>, ctx: McpContext) => {
@@ -55,8 +56,11 @@ const call = async (name: string, args: Record<string, unknown>, ctx: McpContext
 describe("cleo-goal mcp (T405)", () => {
   test("initialize and tools/list describe the worker/read surface only (no owner acts)", async () => {
     const { ctx } = fixture()
-    const init: any = await handleMcpMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }, ctx)
-    expect(init.result.protocolVersion).toBe("2025-03-26")
+    const init: any = await handleMcpMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } }, ctx)
+    expect(init.result.protocolVersion).toBe("2024-11-05")
+    // T405 review LOW: an unsupported version is never echoed; the server answers with one it implements.
+    const older: any = await handleMcpMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }, ctx)
+    expect(older.result.protocolVersion).toBe("2024-11-05")
     expect(init.result.serverInfo).toEqual({ name: "cleo-goal", version: "test" })
     expect(init.result.capabilities.tools).toEqual({ listChanged: false })
     const listed: any = await handleMcpMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" }, ctx)
@@ -111,13 +115,13 @@ describe("cleo-goal mcp (T405)", () => {
     expect(store.readRun("demo")!.blocker).toBeUndefined()
     expect(store.recent("demo", 50).some((e) => e.type === "unblocked")).toBe(true)
 
-    const wait = await call("goal_wait", { slug: "demo", seconds: 5, reason: "CI running" }, ctx)
+    const wait = await call("goal_wait", { slug: "demo", seconds: 10, reason: "CI running" }, ctx)
     expect(wait.isError).toBe(false)
     expect(store.readRun("demo")!.wait?.reason).toBe("CI running")
 
     const missing = await call("goal_progress", { slug: "nope", summary: "x" }, ctx)
     expect(missing.isError).toBe(true)
-    expect(missing.text).toContain('no live goal "nope"')
+    expect(missing.text).toContain('goal "nope" is not the live goal of this harness session')
   })
 
   test("goal_claim needs evidence for every essential criterion and records the claim", async () => {
@@ -131,6 +135,77 @@ describe("cleo-goal mcp (T405)", () => {
     const run = store.readRun("demo")!
     expect(run.claim).toMatchObject({ summary: "done", evidence: { C1: "file exists", C2: "grep ok" } })
     expect(store.recent("demo", 50).some((e) => e.type === "claim")).toBe(true)
+  })
+
+  test("T405 review HIGH: mutating tools are bound to the calling harness session and refuse another session's goal by slug", async () => {
+    const { ctx, store } = fixture()
+    const before = JSON.stringify(store.readRun("demo"))
+    const other = { ...ctx, env: { CLEO_HOOK_PROVIDER: "kimi", KIMI_CODE_SESSION_ID: "ses_other" } }
+    for (const [name, args] of [
+      ["goal_progress", { slug: "demo", summary: "x" }],
+      ["goal_claim", { slug: "demo", summary: "done", evidence: { C1: "trust me", C2: "trust me" } }],
+      ["goal_block", { slug: "demo", key: "k", reason: "r" }],
+      ["goal_unblock", { slug: "demo" }],
+      ["goal_wait", { slug: "demo", seconds: 10, reason: "r" }],
+    ] as const) {
+      const res = await call(name, { ...args }, other)
+      expect(res.isError).toBe(true)
+      expect(res.text).toContain("bound to another session")
+    }
+    // No session env at all: a goal bound to another session is still refused (never falls back by slug).
+    const none = { ...ctx, env: {} }
+    const refused = await call("goal_claim", { slug: "demo", summary: "done", evidence: { C1: "x", C2: "y" } }, none)
+    expect(refused.isError).toBe(true)
+    expect(refused.text).toContain("bound to another session")
+    // The right session cannot act on a slug that is not its own live goal.
+    const wrongSlug = await call("goal_progress", { slug: "other-goal", summary: "x" }, ctx)
+    expect(wrongSlug.isError).toBe(true)
+    expect(wrongSlug.text).toContain("is not the live goal of this harness session")
+    expect(JSON.stringify(store.readRun("demo"))).toBe(before)
+    // The right session still writes its own goal.
+    const ok = await call("goal_progress", { slug: "demo", summary: "mine" }, ctx)
+    expect(ok.isError).toBe(false)
+  })
+
+  test("T405 review MEDIUM: inputs are validated against the declared schema before any write", async () => {
+    const { ctx, store } = fixture()
+    const before = JSON.stringify(store.readRun("demo"))
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ["goal_block", { slug: "demo", key: "", reason: "r" }, '"key" must be a non-empty string'],
+      ["goal_block", { slug: "demo", key: "k", reason: "r", needs: "owner-approval-of-merge" }, '"needs" must be one of'],
+      ["goal_wait", { slug: "demo", seconds: "abc", reason: "r" }, '"seconds" must be a number'],
+      ["goal_wait", { slug: "demo", seconds: 5, reason: "r" }, '"seconds" must be >= 10'],
+      ["goal_wait", { slug: "demo", seconds: 4000, reason: "r" }, '"seconds" must be <= 3000'],
+      ["goal_progress", { slug: "demo", summary: "x", extra: 1 }, 'unexpected argument "extra"'],
+      ["goal_claim", { slug: "demo", summary: "done", evidence: { C1: 1, C2: "y" } }, '"evidence.C1" must be a string'],
+      ["goal_claim", { slug: "demo", summary: "done", evidence: { C1: " ", C2: "y" } }, '"evidence.C1" must be a non-empty string'],
+      ["goal_progress", { summary: "x" }, 'missing required argument "slug"'],
+      ["goal_inventory", { terminal: "yes" }, '"terminal" must be a boolean'],
+    ]
+    for (const [name, args, needle] of cases) {
+      const res = await call(name, args, ctx)
+      expect(res.isError).toBe(true)
+      expect(res.text).toContain(needle)
+    }
+    expect(JSON.stringify(store.readRun("demo"))).toBe(before)
+  })
+
+  test("T405 review LOW: claim evidence is checked against the run's locked contract, not the current goal.yaml", async () => {
+    const { ctx, store, lock } = fixture()
+    const ALT = CONTRACT.replace(/  - id: C2\n[\s\S]*?\nplan:/, "plan:")
+    expect(ALT).not.toContain("id: C2")
+    writeFileSync(store.contractPath("demo"), ALT)
+    const ev = join(store.locate("demo"), "evidence", "r1")
+    mkdirSync(ev, { recursive: true })
+    writeFileSync(join(ev, `contract-${lock}.yaml`), CONTRACT)
+    // Current goal.yaml lacks C2, but the locked contract (the evidence snapshot) requires it.
+    const missing = await call("goal_claim", { slug: "demo", summary: "done", evidence: { C1: "file exists" } }, ctx)
+    expect(missing.isError).toBe(true)
+    expect(missing.text).toContain("missing: C2")
+    const ok = await call("goal_claim", { slug: "demo", summary: "done", evidence: { C1: "file exists", C2: "grep ok" } }, ctx)
+    expect(ok.isError).toBe(false)
+    const status = await call("goal_status", { slug: "demo" }, ctx)
+    expect(JSON.parse(status.text).criteria.map((c: any) => c.id)).toEqual(["C1", "C2"])
   })
 
   test("runMcpStdio answers JSON-RPC lines and keeps stdout pure", async () => {

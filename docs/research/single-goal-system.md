@@ -59,17 +59,29 @@ From `docs/research/multi-harness-surface.md` (facts retrieved 2026-12-21; re-ve
 
 ## T405 first implementation: `cleo-goal mcp`
 
-`cleo-goal mcp` is a dependency-free stdio MCP (JSON-RPC 2.0, protocol `2024-11-05`) server in
-`src/cli/mcp.ts`, bundled into `dist/cli.js`. It exposes **worker/read tools only**, addressed to the project's
-`.cleo/goals` store, so an agent on Kimi, Claude Code, Codex or Antigravity can call the same operations as the
-OpenCode plugin's worker tools without shelling out:
+`cleo-goal mcp` is a dependency-free stdio MCP (JSON-RPC 2.0) server in `src/cli/mcp.ts`, bundled into
+`dist/cli.js`. It implements protocol revision `2024-11-05`; `initialize` echoes a client's requested revision
+only when it is in `MCP_SUPPORTED_PROTOCOL_VERSIONS` and otherwise answers `2024-11-05`. It exposes **worker/read
+tools only**, addressed to the project's `.cleo/goals` store, so an agent on Kimi, Claude Code, Codex or
+Antigravity can call the same operations as the OpenCode plugin's worker tools without shelling out:
 
 - `goal_status` (live or named finished/archived goal: status, criteria, plan, progress, blocker, verdict)
 - `goal_inventory` (compact live-first rows; terminal/archived with `terminal:true`)
-- `goal_progress` (note/next/step; same rules as `goal_progress`/`ocg progress`, refused while verifying)
-- `goal_claim` (requires evidence for every essential criterion; records the claim for the next Stop)
-- `goal_block` / `goal_unblock` (T407 semantics: the goal stays live, unblock turns scheduled)
-- `goal_wait` (schedule the wait; the next Stop honours it)
+- `goal_progress` (note/next/step; refused while verifying)
+- `goal_claim` (requires evidence for every essential criterion of the run's **locked** contract; records the claim for the next Stop)
+- `goal_block` / `goal_unblock` (records/clears the blocker on the run; once T407 / #224 is merged the goal stays live and the host schedules unblock turns)
+- `goal_wait` (schedule the wait, 10–3000 s; the next Stop honours it)
+
+**Session binding.** Every mutating tool (`goal_progress`, `goal_claim`, `goal_block`, `goal_unblock`,
+`goal_wait`) resolves the calling harness session first, with the same `harnessSessionFromEnv` + `liveRun`
+resolution as `ocg claim` / `ocg progress` (shared in `src/cli/worker-session.ts`). It acts only on the live
+goal bound to that session; a goal bound to another session, or a `slug` that is not that session's live goal,
+is refused with nothing written. A shell that names no session never falls back to a bound goal. Read-only
+tools (`goal_status`, `goal_inventory`) are not session-bound.
+
+**Input validation.** Arguments are validated against each tool's declared `inputSchema` before any write:
+required non-empty strings, the `needs` enum (`decision|credential|access|external`), finite numeric `seconds`
+within 10–3000, object-valued `evidence` with non-empty string values, booleans, and no extra properties.
 
 Owner acts (`goal_manage`, approve/reject/resume/pause/abort/archive, amendments, start consent) are **not**
 exposed; they stay on the owner surfaces (`/goal …`, TUI/RPC, native forms, the guarded `cleo goal` CLI, and
@@ -84,14 +96,18 @@ Register it in the harness's project config (CLEO's `cleo goal install --harness
   auto-loaded)
 - OpenCode — already has the in-process plugin tools; MCP is optional
 
-Tests: `test/unit/mcp.test.ts` covers initialize/tools/list, read-only status/inventory, progress/block/unblock/wait
-writes + ledger lines, claim evidence validation, owner-tool refusal, and the line-delimited stdio transport.
+Tests: `test/unit/mcp.test.ts` covers initialize negotiation/tools/list, read-only status/inventory,
+progress/block/unblock/wait writes + ledger lines, claim evidence validation against the locked contract,
+session binding (another session's goal and a foreign slug refused), schema validation of bad inputs,
+owner-tool refusal, and the line-delimited stdio transport.
 
 ## Remaining gaps (next tasks)
 
-1. **T405 owner/agent verbs on tick harnesses**: agent-facing launch is `cleo-goal start` + `cleo goal start`; pause/
-   abort/resume outside budget holds and the amendment/optimize flow still have no tick-harness command. CLEO owns
-   the `cleo goal` verbs; open-goal must keep the same guards (owner consent, lineage, locks) when they call it.
+1. **T405 owner/agent verbs on tick harnesses (split out — open-goal T409)**: agent-facing launch is
+   `cleo-goal start` + `cleo goal start`; pause/abort/resume outside budget holds and the amendment/optimize flow
+   still have no tick-harness command, and `cleo-goal mcp` deliberately exposes no launch/resume/amend tools.
+   CLEO owns the `cleo goal` verbs; open-goal must keep the same guards (owner consent, lineage, locks) when they
+   call it.
 2. **Native `/goal` precedence**: in a CLEO project on Kimi, a user typing Kimi's `/goal` creates a Kimi-native goal
    that CLEO Goal cannot see or close. CLEO `goal install --harness kimi` should install a project instruction/skill
    and the MCP server and tell the agent to use CLEO Goal (`cleo goal` / `cleo-goal`) instead of Kimi's native
