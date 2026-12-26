@@ -1465,16 +1465,55 @@ test("T388 re-review round 3: bare store filters, grep non-filters, absolute pro
     ["GLOBIGNORE then *", "GLOBIGNORE=x; rm -rf *"],
     ["setopt globdots then *", "setopt globdots; rm -rf *"],
     ["zsh *(D) qualifier", "rm -rf *(D)"],
+    ["unscoped git grep list", "git grep -l foo | xargs rm"],
+    ["unscoped git grep to sed", "git grep -l foo | xargs sed -i 's/a/b/'"],
+    ["unscoped git grep -lz", "git grep -lz foo | xargs rm"],
+    ["unscoped git grep name-only", "git grep --name-only foo | xargs rm"],
+    ["git grep dot pathspec", "git grep -l foo -- . | xargs rm"],
+    ["git grep HEAD tree", "git grep -l foo HEAD | xargs rm"],
   ] as const) expect(live(command), tag).toBe(true)
   for (const [tag, command] of [
     ["new hint find .", "find . -maxdepth 1 | grep -Ev '^(\\./)?\\.(opencode|cleo)(/|$)' | xargs rm -rf"],
     ["new hint ls -A", "ls -A | grep -Ev '^(\\./)?\\.(opencode|cleo)(/|$)' | xargs rm -rf"],
     ["printf static non-store path to xargs", "printf '%s\\n' src/a.ts | xargs rm"],
     ["git ls-files grep .ts suffix to sed", "git ls-files | grep '\\.ts$' | xargs sed -i 's/a/b/'"],
-    ["git grep list to sed", "git grep -l foo | xargs sed -i 's/a/b/'"],
+    ["git grep scoped list to sed", "git grep -l foo src | xargs sed -i 's/a/b/'"],
     ["git diff names to bun biome format", "git diff --name-only | xargs bun x biome format --write"],
     ["dirname non-store substitution", "rm -rf $(dirname src/a/b.ts)"],
     ["normal glob loop without dotglob", 'for f in src/*.ts; do rm -rf "$f"; done'],
     ["normal star removal without dotglob", "rm -rf *"],
+  ] as const) expect(run(command), tag).toEqual([])
+})
+
+test("T388 re-review round 4: absolute/.. producers stay unbounded, printf formats, git grep scope, sem --id and zsh globdots", () => {
+  const root = scratchDir()
+  mkdirSync(join(root, ".opencode", "goals"), { recursive: true })
+  mkdirSync(join(root, ".cleo", "goals"), { recursive: true })
+  mkdirSync(join(root, "src"), { recursive: true })
+  const run = (command: string) => targetPaths("shell", { command }, T360_ALL, [], T360_ARCHIVES, root)
+  const live = (command: string) => run(command).some((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/") || p === ".cleo/goals")
+  const hint = "grep -Ev '^(\\./)?\\.(opencode|cleo)(/|$)'"
+  for (const [tag, command] of [
+    ["find PWD + hint", `find "$PWD" -maxdepth 1 | ${hint} | xargs rm -rf`],
+    ["find $(pwd) + hint", `find $(pwd) -maxdepth 1 | ${hint} | xargs rm -rf`],
+    ["find ~+ + hint", `find ~+ -maxdepth 1 | ${hint} | xargs rm -rf`],
+    ["find src/.. + hint", `find src/.. | ${hint} | xargs rm -rf`],
+    ["cd src find .. + hint", `cd src && find .. | ${hint} | xargs rm -rf`],
+    ["git -C src ls-files .. + hint", `git -C src ls-files -o .. | ${hint} | xargs rm -rf`],
+    ["rg PWD + hint", `rg -l --hidden foo "$PWD" | ${hint} | xargs rm -rf`],
+    ["ls PWD dotfiles + hint", `ls -d "$PWD"/.* | ${hint} | xargs rm -rf`],
+    ["fd PWD + hint", `fd -H -d1 . "$PWD" | ${hint} | xargs rm -rf`],
+    ["printf format .opencode/goals", "printf '.opencode/goals\\n' | xargs rm -rf"],
+    ["printf format .cleo/goals", "printf '.cleo/goals\\n' | xargs rm -rf"],
+    ["printf format store prefix", "printf '.opencode/%s\\n' goals | xargs rm -rf"],
+    ["printf format xargs -I sh", "printf '.opencode/goals\\n' | xargs -I{} sh -c '{}'"],
+    ["printf format store + operand", "printf '%s\\n' .opencode/goals | xargs rm -rf"],
+    ["sem --id hides command", "sem --id x rm -rf .opencode/goals"],
+    ["zsh set -o globdots", "set -o globdots; rm -rf *"],
+    ["zsh exclusion glob qualifier", "rm -rf ^.git(D)"],
+  ] as const) expect(live(command), tag).toBe(true)
+  for (const [tag, command] of [
+    ["scoped git grep src", "git grep -l foo src | xargs sed -i 's/a/b/'"],
+    ["scoped git grep HEAD src", "git grep -l foo HEAD src | xargs sed -i 's/a/b/'"],
   ] as const) expect(run(command), tag).toEqual([])
 })

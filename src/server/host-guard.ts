@@ -573,7 +573,7 @@ export class HostGuard {
       // Read the words as the shell will (quotes and escapes gone), so a split
       // spelling like open''-goal still counts.
       if (found.unresolved.length && this.sensitive.test((shellWords(command) ?? [command]).join(" ")))
-        return `${refuse(this.roots[0]!)} This command writes a target the host cannot resolve before it runs (${found.unresolved.slice(0, 2).join(", ").slice(0, 120)}); write it with a plain path. For a broad shell command, narrow the paths with \`-- <pathspec>\` or filter them with \`grep -Ev '^(\\./)?\\.(opencode|cleo)(/|$)'\`.`
+        return `${refuse(this.roots[0]!)} This command writes a target the host cannot resolve before it runs (${found.unresolved.slice(0, 2).join(", ").slice(0, 120)}); write it with a plain path. For a broad shell command, narrow the producer or paths instead: name directories (e.g. \`git ls-files src test\`, \`find src -name ...\`) or use \`-- <pathspec>\`.`
       // Refuse-only pass: a zsh or extglob group parses as a subshell, so its static directory is judged here; an unreadable one fails closed on a guarded spelling.
       const trustEnv = !/(?:^|[\s;&|(])(?:export\s+)?(?:HOME|XDG_DATA_HOME)=/.test(command)
       for (const prefix of globGroups(command)) {

@@ -2583,8 +2583,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     return [word]
   }
-  // Shell options that make a wildcard match dotfiles (shopt -s dotglob, setopt globdots, GLOBIGNORE) or zsh *(D).
-  let dotGlob = /\*\([^)]*D[^)]*\)/.test(command)
+  // Shell options that make a wildcard match dotfiles (shopt -s dotglob, set -o dotglob/setopt globdots, GLOBIGNORE) or zsh glob qualifiers *(D)/^.git(D).
+  let dotGlob = /(?:^|\s)\S*\([^)]*\bD\b[^)]*\)/.test(command)
   const write = (word: string, reach: 0 | 1 | 2 = 0, baseDir: Dir = here, skipArchives = false, ancestorRemoval = false) => {
     if (!word || word === "-" || /^&?[0-9]+$/.test(word) || /^\/dev\//.test(word)) return
     if (temporary(word)) return
@@ -2656,13 +2656,14 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       return
     }
     // T363 round 4: a shell glob remover target matched against the root, its ancestors and the stores.
-    if (reach > 0 && /[*?[]/.test(value!)) {
+    const zshExcludeGlob = dotGlob && value!.startsWith("^")
+    if (reach > 0 && (/[*?[]/.test(value!) || zshExcludeGlob)) {
       const patternAbs = value!.startsWith("/")
         ? canonicalAbs(value!)
         : baseDir.base?.startsWith("/")
           ? canonicalAbs(join(baseDir.base === "" ? "." : baseDir.base, value!))
           : undefined
-      if (patternAbs && shellGlobHitsProject(patternAbs, dotGlob)) {
+      if (zshExcludeGlob || (patternAbs && shellGlobHitsProject(patternAbs, dotGlob))) {
         for (const dir of existingLiveStores()) found.add(dir)
       }
     }
@@ -2704,10 +2705,14 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   const findStarts = (args: string[]) => { const starts: string[] = []; for (const a of args) { if (/^[-(!\x01]/.test(a)) break; starts.push(a) } return starts.length ? starts : ["."] }
   // T388 lead ruling: an xargs stdin source counts only when its text says the store, or it is find/ls over . or a store parent,
   // or git ls-files without a pathspec outside the store, or an unseen direct stdin file. A pipeline of plain text filters does not.
+  const pathIsUnbounded = (raw: string): boolean => {
+    const v = (expand(raw).value ?? raw).replace(/^\.\//, "")
+    return v.startsWith("/") || v === "~+" || v === "~-" || v.startsWith("~+/") || v.startsWith("~-/") || v.split("/").includes("..")
+  }
   const pathCanNameStore = (raw: string): boolean => {
     const v = (expand(raw).value ?? raw).replace(/^\.\//, "")
     // Absolute producers and any .. path can print paths outside a scoped subtree (including the store root); treat as unbounded.
-    if (v.startsWith("/") || v.split("/").includes("..")) return true
+    if (v.startsWith("/") || v === "~+" || v === "~-" || v.startsWith("~+/") || v.startsWith("~-/") || v.split("/").includes("..")) return true
     if (!v || v === "." || v === ".." || v.startsWith("../") || v === "/") return true
     if (v === ".opencode" || v === ".cleo" || v.startsWith(".opencode/") || v.startsWith(".cleo/")) return true
     if (rootAbs && (v === rootAbs || v.startsWith(`${rootAbs}/`))) {
@@ -2932,8 +2937,31 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     // merge-base prints only commit object names, never file paths.
     if (sub === "merge-base") return false
     const rest = args.slice(i + 1)
-    // git grep searches tracked files and prints matched paths; allow the common scoped producer unless a path names a store.
-    if (sub === "grep") return rest.some((a) => /(?:^|[^\w.-])\.(?:opencode|cleo)(?:\/|$)|(?:^|\/)goals(?:\/|$)/.test(a))
+    // Unscoped git grep lists tracked files like git ls-files (goal folders can be tracked); only explicit non-store pathspecs bound it.
+    if (sub === "grep") {
+      const pathArgs: string[] = []
+      let afterDash = false
+      let patternSeen = false
+      let patternSpecified = false
+      for (let k = 0; k < rest.length; k++) {
+        const a = rest[k]!
+        if (!afterDash && a === "--") { afterDash = true; continue }
+        if (!afterDash && a.startsWith("-") && a !== "-") {
+          if (a === "-e" || a === "--regexp" || a === "-f" || a === "--file") {
+            patternSpecified = true
+            k++
+            continue
+          }
+          if (["-A", "-B", "-C", "--max-depth", "--threads", "-O", "--open-files-in-pager", "--color"].includes(a)) { k++; continue }
+          continue
+        }
+        if (!afterDash && !patternSeen && !patternSpecified) { patternSeen = true; continue }
+        pathArgs.push(a)
+      }
+      const paths = pathArgs.filter((a) => !/^(?:HEAD|@|[0-9a-f]{7,40}|refs\/.*|origin\/.*)$/.test(a))
+      if (!paths.length) return true
+      return !paths.every(outsideStorePath)
+    }
     const dash = rest.indexOf("--")
     const after = dash >= 0 ? rest.slice(dash + 1) : []
     const pathProducers = new Set(["ls-files", "status", "diff", "show", "log", "diff-tree", "whatchanged", "stash", "grep", "ls-tree"])
@@ -2979,6 +3007,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (!stages.length) return true
     let possible = false
     let started = false
+    let unboundedProducer = false
     for (const s of stages) {
       if (s.stdin !== undefined) {
         // Only /dev/null and a safely produced list are proven inputs; any other redirect/file can contain arbitrary paths.
@@ -2991,19 +3020,21 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       if (n === "echo" || n === "printf") {
         const vals = args.filter((a) => !a.startsWith("-"))
         if (n === "printf") {
-          // Only a static format without escape synthesis and static non-store operands is bounded; format escapes can
-          // synthesize any path. (echo -e / printf escapes / xargs injection remain T400 adversarial gaps.)
+          // Only a static format without escape synthesis and static non-store operands is bounded; format escapes and a
+          // store-naming format or operand are refused like echo. (echo -e / printf escapes / xargs injection stay T400.)
           const fmt = vals[0] ?? ""
           const escapeSynthesis = /\\(?:x|u|U|0?[0-7]{2,3}|c)/.test(fmt) || /[$`]/.test(fmt)
-          possible = escapeSynthesis || vals.slice(1).some((a) => pathCanNameStore(a) || /[$`]/.test(a))
+          possible = escapeSynthesis || pathCanNameStore(fmt) || vals.slice(1).some((a) => pathCanNameStore(a) || /[$`]/.test(a))
         } else {
           possible = vals.some((a) => pathCanNameStore(a) || /[$`]/.test(a))
         }
+        if (vals.some(pathIsUnbounded)) unboundedProducer = true
         started = true
         continue
       }
       if (n === "find") {
         const starts = findStarts(args)
+        if (starts.some(pathIsUnbounded)) unboundedProducer = true
         const firstPred = args.findIndex((a) => /^[-(!\x01]/.test(a))
         const expr = firstPred < 0 ? [] : args.slice(firstPred)
         let filterSafe = false
@@ -3017,38 +3048,47 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       }
       if (n === "ls") {
         const operands = args.filter((a) => !a.startsWith("-"))
+        if (operands.some(pathIsUnbounded)) unboundedProducer = true
         possible = (operands.length ? operands : ["."]).some(pathCanNameStore)
         started = true
         continue
       }
       if (n === "git") {
         possible = gitStageCouldNameStore(args)
+        if (args.some(pathIsUnbounded)) unboundedProducer = true
         started = true
         continue
       }
       if (n === "grep" || n === "egrep" || n === "fgrep") {
         const info = grepStageInfo(args, n === "egrep", n === "fgrep")
+        if (info.files.some(pathIsUnbounded)) unboundedProducer = true
         const recursiveGrep = args.some((a) => a === "--recursive" || a === "--dereference-recursive" || (!a.startsWith("--") && a.startsWith("-") && /[rR]/.test(a.slice(1))))
         const patternsSafe = !info.nonFilter && !info.invert && info.patterns.length > 0 && !info.patternUnknown && info.patterns.every((p) => grepPatternExcludesStores(p, false, info.extended, info.fixed))
         if (recursiveGrep) {
           // Recursive grep matches file CONTENTS and prints paths under its search roots; the pattern does not filter paths.
           possible = (info.files.length ? info.files : ["."]).some(pathCanNameStore)
         } else if (info.listOnly) {
-          possible = info.files.length > 0 ? info.files.some(pathCanNameStore) : !started
-        } else if (patternsSafe) possible = false
-        else if (info.invert && !info.nonFilter && !info.patternUnknown && grepExcludesStores(info.patterns, false, info.extended, info.fixed)) possible = false
+          if (!unboundedProducer) possible = info.files.length > 0 ? info.files.some(pathCanNameStore) : !started
+        } else if (!unboundedProducer && patternsSafe) possible = false
+        else if (!unboundedProducer && info.invert && !info.nonFilter && !info.patternUnknown && grepExcludesStores(info.patterns, false, info.extended, info.fixed)) possible = false
         else if (info.files.length > 0) possible = true
         else if (!started) possible = true
+        // A producer that can emit absolute or ../ paths stays unbounded whatever filter follows it.
+        if (unboundedProducer) possible = true
       } else if (n === "rg") {
         const info = rgStageInfo(args)
         // ripgrep matches file CONTENTS; its pattern does not filter the paths it prints. Only the search roots bound them.
         const paths = info.files.length ? info.files : ["."]
+        if (paths.some(pathIsUnbounded)) unboundedProducer = true
         if (info.files.length > 0) possible = paths.some(pathCanNameStore)
         else if (!started || paths.some(pathCanNameStore)) possible = true
+        if (unboundedProducer) possible = true
       } else if (n === "fd" || n === "fdfind") {
         const pos = args.filter((a) => !a.startsWith("-"))
         const paths = pos.length > 1 ? pos.slice(1) : ["."]
+        if (paths.some(pathIsUnbounded)) unboundedProducer = true
         if (pos.length > 0 || !started) possible = paths.some(pathCanNameStore)
+        if (unboundedProducer) possible = true
         if (!started) started = true
       } else if (transformStage(n)) {
         possible = true
@@ -3933,6 +3973,9 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       return
     }
     if (name === "set") {
+      for (let i = 0; i + 1 < args.length; i++) {
+        if ((args[i] === "-o" || args[i] === "+o") && /^(?:glob_?dots|dotglob)$/i.test(args[i + 1]!)) dotGlob = args[i] === "-o"
+      }
       const at = args.indexOf("--")
       if (at >= 0) {
         const vals = args.slice(at + 1)
@@ -4142,7 +4185,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       let i = 0
       let replace: string | undefined
       const inputFiles: string[] = []
-      const valueOpts = new Set(["-j", "--jobs", "-n", "--max-args", "-L", "--max-lines", "--colsep", "-C", "--sshlogin", "-S", "--sshloginfile", "--delay", "--joblog", "--results", "--tagstring", "-P", "--max-procs", "--timeout", "--retries", "--load"])
+      const valueOpts = new Set(["-j", "--jobs", "-n", "--max-args", "-L", "--max-lines", "--colsep", "-C", "--sshlogin", "-S", "--sshloginfile", "--delay", "--joblog", "--results", "--tagstring", "-P", "--max-procs", "--timeout", "--retries", "--load", "--id", "--joblog", "--results"])
       while (i < args.length) {
         const a = args[i]!
         if (a === ":::" || a === "::::") break
