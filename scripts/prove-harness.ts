@@ -1164,6 +1164,7 @@ async function proveTick(name: Exclude<HarnessName, "opencode">): Promise<Proof>
             try { terminalScreen = parse(String(screenResult.stdout ?? ""), "orca terminal screen")?.result?.terminal ?? null } catch {}
             const tail = Array.isArray(terminalRead?.tail) ? terminalRead.tail.map(String) : []
             const screenTail = Array.isArray(terminalScreen?.tail) ? terminalScreen.tail.map(String) : []
+            const savedScreenLines = screenTail.slice(-20)
             const observed = [...tail, ...screenTail].join("\n")
             const bracketed = /\[Pasted|Pasted text|pasted/i.test(observed)
             const events = readLedger(root, setup.draft.slug) as any[]
@@ -1204,7 +1205,8 @@ async function proveTick(name: Exclude<HarnessName, "opencode">): Promise<Proof>
                 evidence: {
                   marker: bracketed ? "pasted-marker-present" : "no-pasted-marker",
                   tailLines: tail.slice(-40),
-                  screenLines: screenTail.slice(-20),
+                  screenLines: savedScreenLines,
+                  screenSha256: sha256(savedScreenLines.join("\n")),
                 },
               },
               driver: driveEvents,

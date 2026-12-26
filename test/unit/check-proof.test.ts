@@ -183,6 +183,11 @@ test("T413 review: injected chrome-like screen lines are refused even when scree
   }
 })
 
+test("T413 review: screenSha256 pins the whole saved screen", () => {
+  const errors = forgedCheck(({ proof }) => { proof.harnessRun.delivery.evidence.screenSha256 = "0".repeat(64) })
+  expect(errors.join("\n")).toContain("screenLines hash does not match evidence.screenSha256")
+})
+
 test("T413 review: --allow-blocked accepts only T15833/T15846 close signing blockers", () => {
   const known = [{ stage: "close", code: "E_SIGNING_UNAUTHORIZED", blockedBy: "T15833" }, { stage: "close", code: "E_SIGNING_BROKER_REQUIRED", blockedBy: "T15846" }]
   expect(isKnownExternalBlocker(known)).toBe(true)
