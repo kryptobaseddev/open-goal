@@ -1,0 +1,654 @@
+// T408: the durable external wait (CLEO T15869 contract, src/contract/goal-wait.ts). A run waits on a typed descriptor
+// (timer, CI, a PR, a check, an issue, a release, a CLEO task, ...) written under the run.json revision fence with a
+// ledger 'wait' line. The host evaluates it without model turns: the detached evaluator (`cleo-goal await`) on a Stop
+// harness, the engine itself on OpenCode, both through awaitWait below. A terminal outcome is journalled ('wait-resolved')
+// and resumes the run once through a compare-and-swap on (runId, turn, waitId, generation) (resumeWait): the winner bumps
+// the run's wait generation, sets it running and writes 'wait-resumed'; every replay or competitor is refused by code.
+// Every external read goes through an injectable exec seam (argv, never a shell), so tests never call gh or cleo.
+import { spawnSync } from "node:child_process"
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs"
+import { join } from "node:path"
+import type { GoalExternalWait, GoalExternalWaitKind, GoalTimerWait, GoalWaitCadence, GoalWaitOutcome, GoalWaitResumeRefusal, GoalWaitResumeRequest, TaskStatus } from "../contract/goal-wait"
+import { type Drive, runOrca, type OrcaRun, spawnDrive, spawnOcg } from "./drive"
+import { opencodeDriven, setStatus, type RunState } from "./state"
+import { announceAfterWrite, type LedgerEvent, type LedgerInput, type Store } from "./store"
+import { why } from "../util/why"
+
+/** The pre-T408 wait (goal_wait before the descriptor); still read wherever a run.json carries one. */
+export type LegacyWait = { until: number; reason: string }
+export type RunWait = GoalExternalWait | LegacyWait
+
+export const WAIT_KINDS: readonly GoalExternalWaitKind[] = ["timer", "ci", "pr", "review", "issue", "mbx", "release", "decision", "check", "task"]
+export const TASK_STATUSES: readonly TaskStatus[] = ["pending", "active", "blocked", "done", "cancelled", "archived", "proposed"]
+/** goal_wait's timer cadence (and the default the design agreed for host-written descriptors). */
+export const DEFAULT_CADENCE: GoalWaitCadence = { minIntervalMs: 10_000, maxIntervalMs: 3_000_000, factor: 2 }
+const TERMINAL_OUTCOMES = new Set(["resolved", "expired", "cancelled", "failed", "error"])
+
+export const isExternalWait = (wait: unknown): wait is GoalExternalWait => {
+  const w = wait as Partial<GoalExternalWait> | undefined
+  return !!w && typeof w === "object" && w.version === 1 && typeof w.waitId === "string" && typeof w.kind === "string"
+}
+/** A wait the host evaluates by polling an external system (every kind but a timer). */
+export const hostEvaluated = (wait: unknown): wait is GoalExternalWait => isExternalWait(wait) && wait.kind !== "timer"
+/** The instant a timer (or legacy) wait resumes; undefined for an external condition. */
+export const waitUntil = (wait: RunWait | undefined): number | undefined => (wait && typeof (wait as { until?: unknown }).until === "number" ? (wait as { until: number }).until : undefined)
+/** The run's current wait generation: the last registered or resumed fence (0 before any). */
+export const waitGeneration = (run: Pick<RunState, "waitGeneration">): number => run.waitGeneration ?? 0
+export const newWaitId = (now = Date.now()) => `w-${now.toString(36)}-${crypto.randomUUID().slice(0, 8)}`
+
+/** Delay before the next check after `checks` evaluations: min × factor^(checks-1), clamped to [min, max]. */
+export function nextDelay(cadence: GoalWaitCadence, checks: number): number {
+  const raw = cadence.minIntervalMs * cadence.factor ** Math.max(0, checks - 1)
+  return Math.min(cadence.maxIntervalMs, Math.max(cadence.minIntervalMs, Number.isFinite(raw) ? raw : cadence.maxIntervalMs))
+}
+
+/** goal_wait's timer, as a descriptor: generation = the run's previous + 1, held by this run, evaluated by the host. */
+export function timerWait(run: Pick<RunState, "slug" | "runId" | "waitGeneration">, until: number, reason: string, now = Date.now()): GoalTimerWait {
+  return {
+    version: 1, kind: "timer", waitId: newWaitId(now), generation: waitGeneration(run) + 1,
+    holder: { goalSlug: run.slug, runId: run.runId }, createdAt: now, checks: 0, nextCheckAt: until, until,
+    cadence: { ...DEFAULT_CADENCE }, evaluation: "host", wake: "poll", onIdentityChange: "fail", reason,
+  }
+}
+
+export type WaitValidation = { ok: true; wait: GoalExternalWait } | { ok: false; code: "E_WAIT_INVALID"; reason: string }
+
+/** Strictly validate a registration: version 1, a known kind with its fields, the live run as holder, generation = current+1,
+ *  a sane cadence. Bookkeeping the host owns (createdAt, checks, nextCheckAt) defaults when absent. */
+export function validateDescriptor(input: unknown, run: RunState, now = Date.now()): WaitValidation {
+  const bad = (reason: string): WaitValidation => ({ ok: false, code: "E_WAIT_INVALID", reason })
+  if (!input || typeof input !== "object" || Array.isArray(input)) return bad("the descriptor is not a JSON object")
+  const d = input as Record<string, any>
+  const text = (key: string, max = 300) => typeof d[key] === "string" && d[key].trim() !== "" && d[key].length <= max && !d[key].startsWith("-")
+  const num = (key: string) => typeof d[key] === "number" && Number.isFinite(d[key])
+  const oneOf = (key: string, values: readonly string[]) => values.includes(d[key])
+  if (d.version !== 1) return bad("version must be 1")
+  if (!oneOf("kind", WAIT_KINDS)) return bad(`kind must be one of ${WAIT_KINDS.join(", ")}`)
+  if (!text("waitId", 128) || !/^[A-Za-z0-9._:-]+$/.test(d.waitId)) return bad("waitId must be 1-128 characters of A-Z a-z 0-9 . _ : -")
+  const expected = waitGeneration(run) + 1
+  if (!Number.isInteger(d.generation) || d.generation !== expected) return bad(`generation must be ${expected} (the run's current generation ${expected - 1} + 1)`)
+  if (!d.holder || typeof d.holder !== "object" || d.holder.goalSlug !== run.slug || d.holder.runId !== run.runId) return bad(`holder must be {goalSlug: "${run.slug}", runId: "${run.runId}"} (the live run)`)
+  if (!text("reason")) return bad("reason must be a non-empty string of at most 300 characters")
+  const c = d.cadence
+  if (!c || typeof c !== "object" || !(c.minIntervalMs >= 1000) || !(c.maxIntervalMs >= c.minIntervalMs) || !(c.maxIntervalMs <= 86_400_000) || !(c.factor >= 1 && c.factor <= 10))
+    return bad("cadence must be {minIntervalMs >= 1000, maxIntervalMs between min and 86400000, factor between 1 and 10}")
+  if (d.maxChecks !== undefined && !(Number.isInteger(d.maxChecks) && d.maxChecks >= 1)) return bad("maxChecks must be a positive integer")
+  if (d.expiresAt !== undefined && !(num("expiresAt") && d.expiresAt > now)) return bad("expiresAt must be a future epoch-millisecond instant")
+  if (!oneOf("evaluation", ["host", "model"])) return bad("evaluation must be host or model")
+  if (!oneOf("wake", ["poll", "event"])) return bad("wake must be poll or event")
+  if (!oneOf("onIdentityChange", ["supersede", "fail"])) return bad("onIdentityChange must be supersede or fail")
+  for (const key of ["createdAt", "nextCheckAt", "lastCheckedAt"]) if (d[key] !== undefined && !num(key)) return bad(`${key} must be an epoch-millisecond number`)
+  if (d.checks !== undefined && !(Number.isInteger(d.checks) && d.checks >= 0)) return bad("checks must be a non-negative integer")
+  if (d.supersedesWaitId !== undefined && !text("supersedesWaitId", 128)) return bad("supersedesWaitId must be a wait id")
+  const repo = () => text("repository", 200) && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(d.repository)
+  const need = (ok: boolean, what: string) => (ok ? undefined : `a ${d.kind} wait needs ${what}`)
+  const missing = (() => {
+    switch (d.kind as GoalExternalWaitKind) {
+      case "timer": return need(num("until"), "until (epoch ms)")
+      case "ci": return need(text("ref") && repo() && text("workflow") && text("headSha", 80) && oneOf("awaits", ["success", "completed"]) && (d.runId === undefined || text("runId", 40)) && (d.containsCommit === undefined || text("containsCommit", 80)), "ref, repository (owner/name), workflow, headSha, awaits success|completed (runId and containsCommit optional)")
+      case "pr": return need(text("ref") && repo() && oneOf("awaits", ["merged", "closed", "checks-green"]) && (d.headSha === undefined || text("headSha", 80)) && (d.containsCommit === undefined || text("containsCommit", 80)), "ref, repository (owner/name), awaits merged|closed|checks-green (headSha and containsCommit optional)")
+      case "review": return need(text("ref") && repo() && text("acceptanceCriterion", 80) && oneOf("awaits", ["approved", "any-verdict"]) && (d.headSha === undefined || text("headSha", 80)), "ref, repository, acceptanceCriterion, awaits approved|any-verdict")
+      case "issue": return need(text("ref") && repo() && oneOf("awaits", ["closed", "reopened"]), "ref, repository, awaits closed|reopened")
+      case "mbx": return need(text("ref") && oneOf("refKind", ["thread", "message"]) && oneOf("awaits", ["reply", "ack"]), "ref, refKind thread|message, awaits reply|ack")
+      case "release": return need(repo() && text("tag", 200), "repository and tag")
+      case "decision": return need(text("decisionId", 128), "decisionId")
+      case "check": return need(repo() && text("checkName", 200) && text("headSha", 80) && oneOf("awaits", ["success", "completed"]), "repository, checkName, headSha, awaits success|completed")
+      case "task": return need(text("ref", 64) && Array.isArray(d.awaits) && d.awaits.length > 0 && d.awaits.every((s: unknown) => TASK_STATUSES.includes(s as TaskStatus)), `ref and a non-empty awaits of ${TASK_STATUSES.join("|")}`)
+    }
+  })()
+  if (missing) return bad(missing)
+  return { ok: true, wait: { ...d, createdAt: d.createdAt ?? now, checks: d.checks ?? 0, nextCheckAt: d.nextCheckAt ?? now } as GoalExternalWait }
+}
+
+/** The ledger line that registers a wait (the descriptor travels whole). */
+export const waitLine = (wait: GoalExternalWait, extra: Record<string, unknown> = {}): LedgerInput => ({ type: "wait", waitId: wait.waitId, generation: wait.generation, kind: wait.kind, reason: wait.reason, descriptor: wait, ...extra })
+
+/** Put the run into waiting on `wait` (the caller persists it with waitLine). */
+export function applyWait(run: RunState, wait: GoalExternalWait, now = Date.now()): RunState {
+  run.wait = wait
+  run.waitGeneration = wait.generation
+  setStatus(run, "waiting", wait.reason, now)
+  run.activity = { kind: "waiting", since: now, until: waitUntil(wait) ?? wait.nextCheckAt, detail: wait.reason }
+  return run
+}
+
+/** What the evaluator and the resume read and write: run.json and the ledger of one goal (disk for the bin, the engine's
+ *  live run on OpenCode), and the O_EXCL markers in its evidence folder. */
+export type WaitPorts = {
+  read(): RunState | undefined
+  /** A revision-fenced write; `announce` lands only after the write did. */
+  write(run: RunState, announce?: LedgerInput[]): boolean
+  ledger(event: LedgerInput): void
+  lines(): readonly LedgerEvent[]
+  /** The run's evidence folder, where the single-flight markers live. */
+  evidenceDir(runId: string): string
+}
+
+export function storePorts(store: Store, slug: string): WaitPorts {
+  return {
+    read: () => store.readRun(slug, { fresh: true }),
+    write: (run, announce = []) => {
+      run.updatedAt = Date.now()
+      const outcome = store.writeRun(run)
+      announceAfterWrite((event) => store.ledger(slug, event), outcome.written, announce)
+      return outcome.written
+    },
+    ledger: (event) => store.ledger(slug, event),
+    lines: () => store.recent(slug, 5000),
+    evidenceDir: (runId) => join(store.locate(slug), "evidence", runId),
+  }
+}
+
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "EPERM"
+  }
+}
+
+/** Single-flight: create `name` in `dir` with O_EXCL, holding this pid. A marker whose holder process is gone is
+ *  taken over (an evaluator killed with its host must not block the next one forever); a live holder keeps it. */
+export function claimMarker(dir: string, name: string, pid = process.pid): boolean {
+  mkdirSync(dir, { recursive: true })
+  const path = join(dir, name)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(path, "wx", 0o600)
+      try {
+        writeSync(fd, JSON.stringify({ pid, at: Date.now() }))
+      } finally {
+        closeSync(fd)
+      }
+      return true
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error
+      let holder: number | undefined
+      try {
+        holder = Number(JSON.parse(readFileSync(path, "utf8")).pid)
+      } catch {
+        holder = undefined
+      }
+      if (attempt > 0 || !holder || holder === pid || alive(holder)) return false
+      try {
+        unlinkSync(path)
+      } catch {
+        return false
+      }
+    }
+  }
+  return false
+}
+
+/** One external read: argv only (no shell), killed at `timeoutMs`. drive.ts's runner is generic and is the default. */
+export type WaitExec = OrcaRun
+export type WaitBins = { gh: string; cleo: string }
+export const waitBins = (env: Record<string, string | undefined>): WaitBins => ({ gh: env.OCGOAL_GH_BIN?.trim() || "gh", cleo: env.OCGOAL_CLEO_BIN?.trim() || "cleo" })
+const EXEC_TIMEOUT_MS = 60_000
+
+/** One evaluation: still pending (with a transient error), terminal, or the observed target identity moved. */
+export type Evaluation =
+  | { state: "pending"; error?: string }
+  | { state: "terminal"; outcome: "resolved" | "failed" | "cancelled" | "error"; error?: string; evidence?: string[] }
+  | { state: "identity"; headSha: string; was: string }
+
+const json = (text: string): any => {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return undefined
+  }
+}
+const tailOf = (r: { stderr: string; stdout: string; exit: number | null }) => (r.stderr.trim() || r.stdout.trim() || `exit ${r.exit}`).slice(-300)
+const unsupported = (what: string): Evaluation => ({ state: "terminal", outcome: "error", error: `unsupported: ${what}` })
+const OK_CONCLUSIONS = new Set(["success", "neutral", "skipped"])
+
+/** Evaluate one wait once. Never throws: a failed read is a pending evaluation carrying its error. */
+export async function evaluateWait(wait: GoalExternalWait, exec: WaitExec = runOrca, bins: WaitBins = waitBins({}), now = Date.now()): Promise<Evaluation> {
+  try {
+    const run = async (argv: string[]) => exec(argv, EXEC_TIMEOUT_MS)
+    const gh = async (args: string[]) => {
+      const r = await run([bins.gh, ...args])
+      return { r, body: r.exit === 0 ? json(r.stdout) : undefined }
+    }
+    switch (wait.kind) {
+      case "timer":
+        return now >= wait.until ? { state: "terminal", outcome: "resolved" } : { state: "pending" }
+      case "ci": {
+        const fields = "databaseId,status,conclusion,headSha,url"
+        let found: any
+        if (wait.runId) {
+          const { r, body } = await gh(["run", "view", wait.runId, "--repo", wait.repository, "--json", fields])
+          if (!body) return { state: "pending", error: tailOf(r) }
+          found = body
+        } else {
+          const { r, body } = await gh(["run", "list", "--repo", wait.repository, "--workflow", wait.workflow, "--commit", wait.headSha, "--limit", "20", "--json", fields])
+          if (!Array.isArray(body)) return { state: "pending", error: tailOf(r) }
+          found = body.find((x) => x?.headSha === wait.headSha)
+          if (!found) {
+            // No run at the recorded revision: has the ref moved on to another one?
+            const latest = await gh(["run", "list", "--repo", wait.repository, "--workflow", wait.workflow, "--branch", wait.ref, "--limit", "1", "--json", fields])
+            const head = Array.isArray(latest.body) ? latest.body[0]?.headSha : undefined
+            if (typeof head === "string" && head && head !== wait.headSha) return { state: "identity", headSha: head, was: wait.headSha }
+            return { state: "pending" }
+          }
+        }
+        if (found.headSha && found.headSha !== wait.headSha) return { state: "identity", headSha: String(found.headSha), was: wait.headSha }
+        if (String(found.status).toLowerCase() !== "completed") return { state: "pending" }
+        if (wait.containsCommit) {
+          const { r, body } = await gh(["api", `repos/${wait.repository}/compare/${wait.containsCommit}...${wait.headSha}`])
+          if (!body) return { state: "pending", error: tailOf(r) }
+          if (!["ahead", "identical"].includes(body.status)) return { state: "terminal", outcome: "failed", evidence: [`containsCommit ${wait.containsCommit} is not in ${wait.headSha} (${body.status})`] }
+        }
+        const evidence = [String(found.url ?? `gh-run:${found.databaseId}`)]
+        const conclusion = String(found.conclusion ?? "").toLowerCase()
+        if (conclusion === "success" || wait.awaits === "completed") return { state: "terminal", outcome: "resolved", evidence }
+        return { state: "terminal", outcome: "failed", evidence: [...evidence, `conclusion ${conclusion || "none"}`] }
+      }
+      case "check": {
+        const { r, body } = await gh(["api", `repos/${wait.repository}/commits/${wait.headSha}/check-runs?check_name=${encodeURIComponent(wait.checkName)}`])
+        if (!body) return { state: "pending", error: tailOf(r) }
+        const check = (Array.isArray(body.check_runs) ? body.check_runs : []).find((c: any) => c?.name === wait.checkName)
+        if (!check || String(check.status).toLowerCase() !== "completed") return { state: "pending" }
+        const conclusion = String(check.conclusion ?? "").toLowerCase()
+        const evidence = [String(check.html_url ?? `check:${wait.checkName}@${wait.headSha}`)]
+        if (OK_CONCLUSIONS.has(conclusion) || wait.awaits === "completed") return { state: "terminal", outcome: "resolved", evidence }
+        return { state: "terminal", outcome: "failed", evidence: [...evidence, `conclusion ${conclusion || "none"}`] }
+      }
+      case "pr": {
+        const { r, body } = await gh(["pr", "view", wait.ref, "--repo", wait.repository, "--json", "state,mergedAt,headRefOid,statusCheckRollup,url"])
+        if (!body) return { state: "pending", error: tailOf(r) }
+        const state = String(body.state ?? "").toUpperCase()
+        const evidence = [String(body.url ?? `${wait.repository}#${wait.ref}`)]
+        if (state === "OPEN" && wait.headSha && body.headRefOid && body.headRefOid !== wait.headSha) return { state: "identity", headSha: String(body.headRefOid), was: wait.headSha }
+        if (wait.awaits === "closed") return state === "CLOSED" || state === "MERGED" ? { state: "terminal", outcome: "resolved", evidence } : { state: "pending" }
+        if (wait.awaits === "merged") return state === "MERGED" ? { state: "terminal", outcome: "resolved", evidence } : state === "CLOSED" ? { state: "terminal", outcome: "cancelled", evidence } : { state: "pending" }
+        if (state === "CLOSED") return { state: "terminal", outcome: "cancelled", evidence }
+        const rollup: any[] = Array.isArray(body.statusCheckRollup) ? body.statusCheckRollup : []
+        const verdict = (c: any) => String(c?.conclusion || c?.state || "").toUpperCase()
+        const red = rollup.filter((c) => ["FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"].includes(verdict(c)))
+        if (red.length) return { state: "terminal", outcome: "failed", evidence: [...evidence, ...red.map((c) => `${c?.name ?? c?.context ?? "check"}: ${verdict(c)}`)] }
+        const green = rollup.length > 0 && rollup.every((c) => ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(verdict(c)))
+        return green ? { state: "terminal", outcome: "resolved", evidence } : { state: "pending" }
+      }
+      case "issue": {
+        const { r, body } = await gh(["issue", "view", wait.ref, "--repo", wait.repository, "--json", "state,stateReason,url"])
+        if (!body) return { state: "pending", error: tailOf(r) }
+        const state = String(body.state ?? "").toUpperCase()
+        const done = wait.awaits === "closed" ? state === "CLOSED" : state === "OPEN" && String(body.stateReason ?? "").toUpperCase() === "REOPENED"
+        return done ? { state: "terminal", outcome: "resolved", evidence: [String(body.url ?? `${wait.repository}#${wait.ref}`)] } : { state: "pending" }
+      }
+      case "release": {
+        const { r, body } = await gh(["release", "view", wait.tag, "--repo", wait.repository, "--json", "isDraft,publishedAt,url"])
+        if (!body) return /not found/i.test(r.stderr + r.stdout) ? { state: "pending" } : { state: "pending", error: tailOf(r) }
+        return body.isDraft === false ? { state: "terminal", outcome: "resolved", evidence: [String(body.url ?? wait.tag)] } : { state: "pending" }
+      }
+      case "task": {
+        const r = await run([bins.cleo, "show", wait.ref, "--field", "/data/task/status"])
+        if (r.exit !== 0) return { state: "pending", error: tailOf(r) }
+        const raw = r.stdout.trim()
+        const status = String(json(raw) ?? raw).trim() as TaskStatus
+        if (wait.awaits.includes(status)) return { state: "terminal", outcome: "resolved", evidence: [`task:${wait.ref}:${status}`] }
+        if (status === "cancelled" || status === "archived") return { state: "terminal", outcome: "cancelled", evidence: [`task:${wait.ref}:${status}`] }
+        return { state: "pending" }
+      }
+      case "review": {
+        // CLEO reads a verdict per task criterion; the descriptor names the criterion as <task>#<AC>.
+        const named = /^(T\d+)[#:./](AC\d+)$/i.exec(wait.acceptanceCriterion)
+        if (!named) return unsupported(`review waits need acceptanceCriterion as <task>#<AC> (got ${wait.acceptanceCriterion})`)
+        const r = await run([bins.cleo, "review", "check", wait.ref, "--task", named[1]!.toUpperCase(), "--ac", named[2]!.toUpperCase()])
+        const evidence = [`review:${wait.repository}#${wait.ref}:${named[1]}#${named[2]}`]
+        if (r.exit === 0) return { state: "terminal", outcome: "resolved", evidence }
+        if (r.exit === 1 && /"unmet"|\bunmet\b/.test(r.stdout)) return wait.awaits === "any-verdict" ? { state: "terminal", outcome: "resolved", evidence } : { state: "terminal", outcome: "failed", evidence }
+        return r.exit === 1 ? { state: "pending" } : { state: "pending", error: tailOf(r) }
+      }
+      case "decision":
+        return unsupported("this cleo has no decision lookup to read a decision wait")
+      case "mbx":
+        return unsupported("AgentMBX waits are not evaluated by this host yet")
+      default:
+        return unsupported(`unknown wait kind ${String((wait as { kind?: unknown }).kind)}`)
+    }
+  } catch (error) {
+    return { state: "pending", error: why(error).slice(0, 300) }
+  }
+}
+
+/** Why the run no longer waits on (waitId, generation), or undefined when it still does. */
+export function staleWait(run: RunState | undefined, waitId: string, generation: number, runId?: string): string | undefined {
+  if (!run) return "the run could not be read"
+  if (runId && run.runId !== runId) return `the goal now runs ${run.runId}`
+  if (run.status !== "waiting") return `the run is ${run.status}`
+  if (!isExternalWait(run.wait)) return "the run has no descriptor wait"
+  if (run.wait.waitId !== waitId) return `the run waits on ${run.wait.waitId}`
+  if (run.wait.generation !== generation) return `the wait is at generation ${run.wait.generation}`
+  return undefined
+}
+
+const outcomeOf = (wait: GoalExternalWait, at: number, evaluation: Exclude<Evaluation, { state: "pending" | "identity" }> | { outcome: "expired" }): GoalWaitOutcome => {
+  const base = { version: 1 as const, waitId: wait.waitId, generation: wait.generation, observedAt: at }
+  const evidence = "evidence" in evaluation && evaluation.evidence?.length ? { evidence: evaluation.evidence } : {}
+  if (evaluation.outcome === "failed") return { ...base, outcome: "failed", evidence: ("evidence" in evaluation && evaluation.evidence) || [] }
+  if (evaluation.outcome === "error") return { ...base, ...evidence, outcome: "error", error: ("error" in evaluation && evaluation.error) || "error" }
+  return { ...base, ...evidence, outcome: evaluation.outcome }
+}
+
+/** What a CLEO wait mirror answered: accepted (authoritative when CLEO really holds the wait), or refused by code. */
+export type MirrorAnswer = { ok: true; authoritative: boolean } | { ok: false; code: string; reason: string; currentGeneration?: number }
+
+/**
+ * The seam to CLEO's own wait record (`cleo goal wait record|outcome|resume`, not released yet). Consulted only for a wait
+ * whose holder names a CLEO task: record on registration, outcome on a terminal (or superseded) observation, and resume
+ * before the local compare-and-swap, whose E_WAIT_* refusal wins. wait-checked lines stay local. Inert by default.
+ */
+export interface CleoWaitMirror {
+  record(wait: GoalExternalWait): MirrorAnswer | Promise<MirrorAnswer>
+  outcome(outcome: GoalWaitOutcome): MirrorAnswer | Promise<MirrorAnswer>
+  resume(request: GoalWaitResumeRequest): MirrorAnswer | Promise<MirrorAnswer>
+}
+
+const INERT: MirrorAnswer = { ok: true, authoritative: false }
+export const noopMirror: CleoWaitMirror = { record: () => INERT, outcome: () => INERT, resume: () => INERT }
+
+/** The CLI mirror: one `cleo goal wait ...` call per event, read from its LAFS envelope. */
+export function cleoCliMirror(exec: WaitExec = runOrca, bin = "cleo"): CleoWaitMirror {
+  const call = async (args: string[]): Promise<MirrorAnswer> => {
+    const r = await exec([bin, "goal", "wait", ...args], EXEC_TIMEOUT_MS)
+    const envelope = json(r.stdout.trim())
+    if (r.exit === 0 && envelope?.success !== false) return { ok: true, authoritative: true }
+    const error = envelope?.error ?? {}
+    return { ok: false, code: String(error.code ?? "E_MIRROR"), reason: String(error.message ?? tailOf(r)), ...(Number.isInteger(error.details?.currentGeneration) ? { currentGeneration: error.details.currentGeneration } : {}) }
+  }
+  return {
+    record: (wait) => call(["record", "--descriptor", JSON.stringify(wait)]),
+    outcome: (outcome) => call(["outcome", "--outcome", JSON.stringify(outcome)]),
+    resume: (request) => call(["resume", request.waitId, "--generation", String(request.generation)]),
+  }
+}
+
+/** The mirror for this environment: the CLI one only under OCGOAL_CLEO_WAIT_MIRROR=1 and when this cleo has `goal wait`
+ *  (its --help exits 0); otherwise the no-op. `probe` is for tests. */
+export function mirrorFromEnv(env: Record<string, string | undefined>, probe: (argv: string[]) => number | null = (argv) => spawnSync(argv[0]!, argv.slice(1), { stdio: "ignore", timeout: 15_000 }).status): CleoWaitMirror {
+  if (env.OCGOAL_CLEO_WAIT_MIRROR !== "1") return noopMirror
+  const bin = waitBins(env).cleo
+  return probe([bin, "goal", "wait", "--help"]) === 0 ? cleoCliMirror(runOrca, bin) : noopMirror
+}
+
+/** Tell the mirror, for a wait held for a CLEO task only; a mirror failure is journalled, never fatal. */
+export async function mirrorEvent(ports: Pick<WaitPorts, "ledger">, mirror: CleoWaitMirror | undefined, wait: Pick<GoalExternalWait, "holder" | "waitId" | "generation">, send: (mirror: CleoWaitMirror) => MirrorAnswer | Promise<MirrorAnswer>): Promise<void> {
+  if (!mirror || !wait.holder?.taskId) return
+  try {
+    const answer = await send(mirror)
+    if (!answer.ok) ports.ledger({ type: "wait-mirror-refused", waitId: wait.waitId, generation: wait.generation, code: answer.code, reason: answer.reason })
+  } catch (error) {
+    ports.ledger({ type: "wait-mirror-refused", waitId: wait.waitId, generation: wait.generation, code: "E_MIRROR", reason: why(error).slice(0, 300) })
+  }
+}
+
+export type AwaitOptions = {
+  ports: WaitPorts
+  waitId: string
+  generation: number
+  exec?: WaitExec
+  bins?: WaitBins
+  now?: () => number
+  sleep?: (ms: number) => Promise<void>
+  /** Called once with the terminal outcome after its wait-resolved line. */
+  resume?: (outcome: GoalWaitOutcome) => unknown
+  pid?: number
+  mirror?: CleoWaitMirror
+}
+export type AwaitResult =
+  | { result: "resolved"; outcome: GoalWaitOutcome; waitId: string; generation: number; resumed?: unknown }
+  | { result: "stopped"; reason: string; waitId: string; generation: number }
+  | { result: "busy"; waitId: string; generation: number }
+
+/** The detached evaluator (and the OpenCode engine's): single-flight per (waitId, generation), polls with the cadence, journals
+ *  each check, follows an identity change, and on a terminal outcome journals it and resumes once. Stops when the run or
+ *  its wait changes. */
+export async function awaitWait(options: AwaitOptions): Promise<AwaitResult> {
+  const { ports } = options
+  const now = options.now ?? Date.now
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+  let { waitId, generation } = options
+  const first = ports.read()
+  const runId = first?.runId
+  const initial = staleWait(first, waitId, generation)
+  if (initial || !runId) return { result: "stopped", reason: initial ?? "the run could not be read", waitId, generation }
+  const claim = () => claimMarker(ports.evidenceDir(runId), `await-claim-${waitId}-${generation}`, options.pid)
+  if (!claim()) return { result: "busy", waitId, generation }
+  for (;;) {
+    const run = ports.read()
+    const stale = staleWait(run, waitId, generation, runId)
+    if (stale) return { result: "stopped", reason: stale, waitId, generation }
+    const wait = run!.wait as GoalExternalWait
+    let t = now()
+    let terminal: GoalWaitOutcome | undefined
+    if (wait.expiresAt !== undefined && t >= wait.expiresAt) terminal = outcomeOf(wait, t, { outcome: "expired" })
+    else if (wait.nextCheckAt > t) {
+      await sleep(Math.min(wait.nextCheckAt, wait.expiresAt ?? Number.POSITIVE_INFINITY) - t)
+      continue
+    }
+    const evaluation = terminal ? undefined : await evaluateWait(wait, options.exec, options.bins, t)
+    const fresh = ports.read()
+    const moved = staleWait(fresh, waitId, generation, runId)
+    if (moved) return { result: "stopped", reason: moved, waitId, generation }
+    const live = fresh!.wait as GoalExternalWait
+    t = now()
+    if (evaluation) {
+      live.checks += 1
+      live.lastCheckedAt = t
+    }
+    if (evaluation?.state === "terminal") terminal = outcomeOf(live, t, evaluation)
+    else if (evaluation?.state === "identity") {
+      if (live.onIdentityChange === "fail") terminal = outcomeOf(live, t, { state: "terminal", outcome: "error", error: `target identity changed: headSha ${evaluation.was} -> ${evaluation.headSha}` })
+      else {
+        const successor = { ...live, waitId: newWaitId(t), generation: live.generation + 1, headSha: evaluation.headSha, supersedesWaitId: live.waitId, createdAt: t, checks: 0, nextCheckAt: t } as GoalExternalWait
+        for (const key of ["lastCheckedAt", "lastError", ...(successor.kind === "ci" ? ["runId"] : [])]) delete (successor as unknown as Record<string, unknown>)[key]
+        const superseded: GoalWaitOutcome = { version: 1, waitId: live.waitId, generation: live.generation, observedAt: t, outcome: "superseded", successorWaitId: successor.waitId, evidence: [`headSha ${evaluation.was} -> ${evaluation.headSha}`] }
+        fresh!.wait = successor
+        fresh!.waitGeneration = successor.generation
+        if (!ports.write(fresh!, [{ type: "wait-resolved", waitId: live.waitId, generation: live.generation, outcome: superseded }, waitLine(successor, { supersedes: live.waitId })])) continue
+        await mirrorEvent(ports, options.mirror, live, (m) => m.outcome(superseded))
+        await mirrorEvent(ports, options.mirror, successor, (m) => m.record(successor))
+        waitId = successor.waitId
+        generation = successor.generation
+        if (!claim()) return { result: "busy", waitId, generation }
+        continue
+      }
+    } else if (evaluation) {
+      if (evaluation.error) live.lastError = evaluation.error
+      else delete live.lastError
+      if (live.maxChecks !== undefined && live.checks >= live.maxChecks) terminal = outcomeOf(live, t, { outcome: "expired" })
+      else live.nextCheckAt = t + nextDelay(live.cadence, live.checks)
+    }
+    if (!terminal) {
+      ports.write(fresh!, [{ type: "wait-checked", waitId, generation, checks: live.checks, lastCheckedAt: live.lastCheckedAt, nextCheckAt: live.nextCheckAt, ...(live.lastError ? { lastError: live.lastError } : {}) }])
+      continue
+    }
+    if (!ports.write(fresh!, [{ type: "wait-resolved", waitId, generation, outcome: terminal }])) continue
+    await mirrorEvent(ports, options.mirror, live, (m) => m.outcome(terminal!))
+    const resumed = options.resume ? await options.resume(terminal) : undefined
+    return { result: "resolved", outcome: terminal, waitId, generation, ...(options.resume ? { resumed } : {}) }
+  }
+}
+
+/** The latest journalled terminal outcome of (waitId, generation), if any. */
+export function resolvedOutcome(lines: readonly LedgerEvent[], waitId: string, generation: number): GoalWaitOutcome | undefined {
+  const line = lines.findLast((e) => e.type === "wait-resolved" && e.waitId === waitId && e.generation === generation)
+  return line?.outcome as GoalWaitOutcome | undefined
+}
+
+/** Whether `outcome` is a terminal outcome of (waitId, generation) a resume may act on. */
+export function isTerminalOutcome(outcome: unknown, waitId: string, generation: number): outcome is GoalWaitOutcome {
+  const o = outcome as Partial<GoalWaitOutcome> | undefined
+  return !!o && typeof o === "object" && o.version === 1 && o.waitId === waitId && o.generation === generation && TERMINAL_OUTCOMES.has(String(o.outcome))
+}
+
+export type ResumeResult =
+  | { ok: true; run: RunState; wait: GoalExternalWait; outcome: GoalWaitOutcome }
+  | ({ ok: false; reason: string } & GoalWaitResumeRefusal)
+
+/** The compare-and-swap resume. Refused with E_WAIT_ALREADY_RESUMED once a resume of (runId, turn, waitId, generation) was
+ *  claimed, E_WAIT_STALE_GENERATION when the run does not wait on that wait at that generation, E_WAIT_NOT_TERMINAL without
+ *  a terminal outcome (given, or journalled by the evaluator). The winner bumps the generation, clears the wait, sets the
+ *  run running and writes wait-resumed. A wait held for a CLEO task asks the mirror first: its E_WAIT_* refusal wins. */
+export async function resumeWait(ports: WaitPorts, request: { waitId: string; generation: number; outcome?: unknown; mirror?: CleoWaitMirror }, now = Date.now()): Promise<ResumeResult> {
+  const { waitId, generation } = request
+  const run = ports.read()
+  const current = run ? waitGeneration(run) : 0
+  const refuse = (code: GoalWaitResumeRefusal["code"], reason: string, currentGeneration = current): ResumeResult => ({ ok: false, code, currentGeneration, reason })
+  const lines = ports.lines()
+  const marker = run ? `wait-resume-${run.turn}-${waitId}-${generation}` : ""
+  if (lines.some((e) => e.type === "wait-resumed" && e.waitId === waitId && e.generation === generation) || (run && existsSync(join(ports.evidenceDir(run.runId), marker))))
+    return refuse("E_WAIT_ALREADY_RESUMED", `wait ${waitId} generation ${generation} was already resumed`)
+  const stale = staleWait(run, waitId, generation)
+  if (stale) return refuse("E_WAIT_STALE_GENERATION", stale)
+  if (request.mirror && (run!.wait as GoalExternalWait).holder?.taskId) {
+    let answer: MirrorAnswer
+    try {
+      answer = await request.mirror.resume({ version: 1, waitId, generation })
+    } catch (error) {
+      answer = { ok: false, code: "E_MIRROR", reason: why(error) }
+    }
+    if (!answer.ok && answer.code.startsWith("E_WAIT_")) return refuse(answer.code as GoalWaitResumeRefusal["code"], `CLEO refused the resume: ${answer.reason}`, answer.currentGeneration ?? current)
+    if (!answer.ok) ports.ledger({ type: "wait-mirror-refused", waitId, generation, code: answer.code, reason: answer.reason })
+    // The mirror's await yielded: the run may have moved meanwhile.
+    const moved = staleWait(ports.read(), waitId, generation, run!.runId)
+    if (moved) return refuse("E_WAIT_STALE_GENERATION", moved)
+  }
+  const outcome = request.outcome ?? resolvedOutcome(lines, waitId, generation)
+  if (!isTerminalOutcome(outcome, waitId, generation))
+    return refuse("E_WAIT_NOT_TERMINAL", outcome ? `the outcome is not a terminal outcome of ${waitId} generation ${generation}` : `no terminal outcome is recorded for ${waitId} generation ${generation}`)
+  if (!claimOnceIn(ports.evidenceDir(run!.runId), marker)) return refuse("E_WAIT_ALREADY_RESUMED", `another process is resuming wait ${waitId} generation ${generation}`, generation + 1)
+  const wait = run!.wait as GoalExternalWait
+  run!.waitGeneration = generation + 1
+  run!.wait = undefined
+  setStatus(run!, "running", `wait ${waitId} ${outcome.outcome}`, now)
+  run!.activity = undefined
+  if (!ports.write(run!, [{ type: "wait-resumed", waitId, generation, outcome }])) {
+    ports.ledger({ type: "wait-resume-refused", waitId, generation, reason: "run.json changed underneath the resume" })
+    return refuse("E_WAIT_STALE_GENERATION", "run.json changed underneath the resume; nothing was resumed")
+  }
+  return { ok: true, run: run!, wait, outcome }
+}
+
+/** A permanent O_EXCL marker (no takeover): a resume is claimed once, ever. */
+function claimOnceIn(dir: string, name: string): boolean {
+  mkdirSync(dir, { recursive: true })
+  try {
+    closeSync(openSync(join(dir, name), "wx", 0o600))
+    return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "EEXIST") return false
+    throw error
+  }
+}
+
+/** A short name for what a wait observes. */
+export function waitTarget(wait: GoalExternalWait): string {
+  switch (wait.kind) {
+    case "timer": return `until ${new Date(wait.until).toISOString()}`
+    case "ci": return `${wait.repository} ${wait.workflow} @ ${wait.headSha.slice(0, 12)}`
+    case "check": return `${wait.repository} ${wait.checkName} @ ${wait.headSha.slice(0, 12)}`
+    case "pr": case "issue": return `${wait.repository}#${wait.ref}`
+    case "review": return `${wait.repository}#${wait.ref} ${wait.acceptanceCriterion}`
+    case "release": return `${wait.repository} ${wait.tag}`
+    case "decision": return wait.decisionId
+    case "task": case "mbx": return wait.ref
+    default: return "?"
+  }
+}
+
+/** The continuation text a resumed run is given: what it waited on and how it ended. */
+export function resumeNote(wait: GoalExternalWait, outcome: GoalWaitOutcome): string {
+  const detail = outcome.outcome === "error" ? `: ${outcome.error}` : outcome.evidence?.length ? ` (${outcome.evidence.slice(0, 3).join("; ")})` : ""
+  return `◎ The goal's ${wait.kind} wait on ${waitTarget(wait)} ended: ${outcome.outcome}${detail}. The wait is cleared; continue the goal from here${outcome.outcome === "resolved" ? "" : " and handle this outcome"}.`
+}
+
+/** Continue a resumed run once: through its Orca driver terminal (the drive reporter types the note), or by the OpenCode
+ *  engine (in-process, or when it next loads the run); a Stop harness without a driver continues on its next prompt. */
+export function continueAfterResume(input: { store: Store; root: string; run: RunState; wait: GoalExternalWait; outcome: GoalWaitOutcome; env?: Record<string, string | undefined>; drive?: Drive }): { via: "drive"; pid?: number; error?: string } | { via: "opencode" | "none" } {
+  const { store, run, wait, outcome } = input
+  if (run.driver) {
+    const prompt = resumeNote(wait, outcome)
+    let promptFile: string
+    try {
+      promptFile = store.evidence(run.slug, run.runId, `wait-resume-${wait.waitId}-${wait.generation}`, { turn: run.turn, tail: "continue", prompt })
+    } catch (error) {
+      store.ledger(run.slug, { type: "drive-failed", turn: run.turn, error: `the wait-resume prompt could not be written (${why(error)})`, source: "wait-resume" })
+      return { via: "drive", error: why(error) }
+    }
+    store.ledger(run.slug, { type: "driving", driver: run.driver.kind, terminal: run.driver.terminal, turn: run.turn, tail: "continue", chars: prompt.length, waitId: wait.waitId, source: "wait-resume" })
+    const started = (input.drive ?? spawnDrive(input.env ?? process.env))({ root: input.root, slug: run.slug, runId: run.runId, turn: run.turn, terminal: run.driver.terminal, promptFile })
+    if (!started.ok) {
+      store.ledger(run.slug, { type: "drive-failed", turn: run.turn, error: started.error, source: "wait-resume" })
+      return { via: "drive", error: started.error }
+    }
+    return { via: "drive", pid: started.pid }
+  }
+  return { via: opencodeDriven(run, run.harness ? [] : store.recent(run.slug, 500)) ? "opencode" : "none" }
+}
+
+/** `cleo-goal await <slug> --wait <id> --generation <n>` started detached. */
+export const spawnAwait = (root: string, slug: string, wait: Pick<GoalExternalWait, "waitId" | "generation">, env: Record<string, string | undefined>, options: { execPath?: string; entry?: string } = {}) =>
+  spawnOcg(["await", slug, "--wait", wait.waitId, "--generation", String(wait.generation)], root, env, options)
+
+/** What status shows of a descriptor wait. */
+export type WaitSummary = {
+  waitId: string
+  generation: number
+  kind: string
+  target: string
+  awaits: string | null
+  reason: string
+  evaluation: "host" | "model"
+  createdAt: number
+  nextCheckAt: number
+  checks: number
+  lastCheckedAt: number | null
+  lastError: string | null
+  expiresAt: number | null
+}
+
+export function waitSummary(wait: GoalExternalWait): WaitSummary {
+  const awaits = (wait as { awaits?: unknown }).awaits
+  return {
+    waitId: wait.waitId,
+    generation: wait.generation,
+    kind: wait.kind,
+    target: waitTarget(wait),
+    awaits: Array.isArray(awaits) ? awaits.join(",") : typeof awaits === "string" ? awaits : null,
+    reason: wait.reason,
+    evaluation: wait.evaluation,
+    createdAt: wait.createdAt,
+    nextCheckAt: wait.nextCheckAt,
+    checks: wait.checks,
+    lastCheckedAt: wait.lastCheckedAt ?? null,
+    lastError: wait.lastError ?? null,
+    expiresAt: wait.expiresAt ?? null,
+  }
+}
+
+/** A host-evaluated wait nobody is checking: its last check is older than 2 × maxIntervalMs, or (never checked) it is
+ *  2 × minIntervalMs past its first due check (for a timer, past its instant). */
+export type WaitStall = { waitId: string; generation: number; since: number; note: string; remedy: string }
+
+export function waitStallOf(run: Pick<RunState, "slug" | "status" | "wait">, now = Date.now()): WaitStall | undefined {
+  const wait = run.wait
+  if (run.status !== "waiting" || !isExternalWait(wait) || wait.evaluation !== "host") return undefined
+  const due = wait.lastCheckedAt !== undefined
+    ? wait.lastCheckedAt + 2 * wait.cadence.maxIntervalMs
+    : Math.max(wait.createdAt, wait.nextCheckAt, waitUntil(wait) ?? 0) + 2 * wait.cadence.minIntervalMs
+  if (now <= due) return undefined
+  const since = wait.lastCheckedAt ?? wait.createdAt
+  const remedy = `cleo-goal await ${run.slug} --wait ${wait.waitId} --generation ${wait.generation}`
+  return {
+    waitId: wait.waitId,
+    generation: wait.generation,
+    since,
+    note: `no evaluator has checked the ${wait.kind} wait on ${waitTarget(wait)} ${wait.lastCheckedAt !== undefined ? `since ${Math.floor((now - wait.lastCheckedAt) / 60_000)} min ago` : "yet"}; restart one: ${remedy}`,
+    remedy,
+  }
+}

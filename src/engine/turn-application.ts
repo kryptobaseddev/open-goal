@@ -8,6 +8,7 @@ import { unseenFingerprint } from "./tick-record"
 import { runHostCheck } from "../verify/pipeline"
 import type { DecisionKind } from "./decisions"
 import { decide } from "./loop"
+import { waitUntil } from "./goal-wait"
 import { budgetUse, isActive, setStatus, type PendingKind, type RunState } from "./state"
 import type { LedgerInput, RunWriteOutcome, Store } from "./store"
 
@@ -139,7 +140,7 @@ export async function onTurnEnd(host: LoopHost, state: RunState) {
     case "schedule": {
       if (action.waiting) {
         setStatus(state, "waiting", action.waiting.reason)
-        state.activity = { kind: "waiting", since: Date.now(), until: state.wait!.until, detail: action.waiting.reason }
+        state.activity = { kind: "waiting", since: Date.now(), until: waitUntil(state.wait) ?? Date.now() + action.delayMs, detail: action.waiting.reason }
         host.persist(state)
         return host.schedule(state, action.delayMs, action.tail)
       }

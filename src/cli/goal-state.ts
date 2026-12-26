@@ -1,5 +1,6 @@
 // `ocg status --json <slug>`: one goal's state as `open-goal.status/v1`, read-only; every case answers the same shape, inapplicable fields null, never absent.
 import { isTerminal, type RunState, type StartProvenance, type Status } from "../engine/state"
+import { isExternalWait, waitStallOf, waitSummary, waitUntil, type WaitStall, type WaitSummary } from "../engine/goal-wait"
 import type { LedgerEvent, Store } from "../engine/store"
 import { SLUG_SHAPE } from "../engine/start"
 import { checkLockSettled, parseContract } from "../contract/provider"
@@ -279,6 +280,10 @@ export type GoalStateJson = {
   recovery?: StrandedVerification
   /** T401: additive and optional: set only for a running run whose continuation driver has stalled. */
   driveStall?: DriveStall
+  /** T408: additive and optional: the run's descriptor wait (kind, awaits, nextCheckAt, checks, lastError). */
+  wait?: WaitSummary
+  /** T408: additive and optional: set only for a waiting run whose host-evaluated wait nobody is checking, with the remedy. */
+  waitStall?: WaitStall
 }
 
 /** The goal's ledger, from wherever its folder is (active or archived); tolerant of a torn line, and (T275) of one that is not an object. */
@@ -302,7 +307,7 @@ function holdsOf(run: RunState, finished: boolean): GoalHold[] {
   if (finished) return []
   const holds: GoalHold[] = []
   if (run.blocker) holds.push({ kind: "blocker", reason: run.blocker.reason, count: run.blocker.count, needs: run.blocker.needs ?? null })
-  if (run.wait) holds.push({ kind: "wait", reason: run.wait.reason, until: run.wait.until })
+  if (run.wait) holds.push({ kind: "wait", reason: run.wait.reason, until: waitUntil(run.wait) ?? (run.wait as { nextCheckAt: number }).nextCheckAt })
   if (run.pending) holds.push({ kind: "pending", reason: run.pending.kind, since: run.pending.at })
   return holds
 }
@@ -335,6 +340,7 @@ export function goalState(store: Store, slug: string): GoalStateJson {
   const finished = isTerminal(run.status) || archived !== undefined
   const recovery = finished ? undefined : strandedVerification(run, ledger)
   const driveStall = finished ? undefined : driveStallOf(run, ledger, Date.now(), driveClaimTime(dir, run.runId))
+  const waitStall = finished ? undefined : waitStallOf(run)
   return {
     schema: GOAL_STATE_SCHEMA,
     slug,
@@ -354,5 +360,7 @@ export function goalState(store: Store, slug: string): GoalStateJson {
     ...(run.bound ? { bound: boundStatusOf(run, ledger) } : {}),
     ...(recovery ? { recovery } : {}),
     ...(driveStall ? { driveStall } : {}),
+    ...(!finished && isExternalWait(run.wait) ? { wait: waitSummary(run.wait) } : {}),
+    ...(waitStall ? { waitStall } : {}),
   }
 }

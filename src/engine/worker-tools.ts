@@ -3,6 +3,7 @@ import type { Contract } from "../contract/types"
 import { M, type EngineMessage } from "../server/messages"
 import { setStatus, type RunState } from "./state"
 import type { LedgerInput, RunWriteOutcome } from "./store"
+import { applyWait, hostEvaluated, timerWait, validateDescriptor, waitLine, waitTarget } from "./goal-wait"
 
 export type WorkerToolHost = {
   contractOf(state: RunState): Contract | undefined
@@ -10,6 +11,8 @@ export type WorkerToolHost = {
   notice(sessionID: string | undefined, message: EngineMessage): void
   /** Consecutive reports of one blocker before the goal stops (Options.blockerRepeats). */
   blockerRepeats: number
+  /** T408: start the host's evaluation of a just-registered descriptor wait (the OpenCode engine evaluates in-process). */
+  hostWait?(state: RunState): void
 }
 
 type ProgressArgs = Pick<NonNullable<RunState["progress"]>, "note" | "next"> & { step?: string; step_done?: boolean }
@@ -71,10 +74,26 @@ export function flagCriterion(host: WorkerToolHost, state: RunState, args: any) 
 
 /** goal_wait on a run `modelCan(state, "wait")` allows. */
 export function scheduleWait(host: WorkerToolHost, state: RunState, args: any) {
+  // T408: a CLEO T15869 descriptor (CI, a PR, a task, ...) is registered as given, validated strictly; the host evaluates it
+  // without model turns and resumes the goal on its terminal outcome.
+  if (args.descriptor !== undefined) {
+    const parsed = typeof args.descriptor === "string" ? JSON.parse(args.descriptor) : args.descriptor
+    const checked = validateDescriptor(parsed, state)
+    if (!checked.ok) throw new Error(`${checked.code}: ${checked.reason}`)
+    applyWait(state, checked.wait)
+    const outcome = host.persist(state, { announce: [waitLine(checked.wait, { source: "goal_wait" })] })
+    if (!outcome.written) return `Wait not recorded: ${outcome.reason} run. Check the current goal status.`
+    if (hostEvaluated(checked.wait)) host.hostWait?.(state)
+    return `Waiting on the ${checked.wait.kind} wait ${waitTarget(checked.wait)} (${checked.wait.waitId}, generation ${checked.wait.generation}); the host checks it without model turns and resumes the goal when it settles. End your turn now.`
+  }
   const seconds = Math.max(10, Math.min(3000, Number(args.seconds) || 60))
-  state.wait = { until: Date.now() + seconds * 1000, reason: String(args.reason).slice(0, 300) }
-  state.activity = { kind: "waiting", since: Date.now(), until: state.wait.until, detail: state.wait.reason }
-  host.persist(state, { announce: [{ type: "wait", seconds, reason: state.wait.reason }] })
+  const now = Date.now()
+  // T408: the timer is a descriptor too (generation = previous + 1); readers of wait.until still see its instant.
+  const wait = timerWait(state, now + seconds * 1000, String(args.reason).slice(0, 300), now)
+  state.wait = wait
+  state.waitGeneration = wait.generation
+  state.activity = { kind: "waiting", since: now, until: wait.until, detail: wait.reason }
+  host.persist(state, { announce: [{ type: "wait", seconds, reason: wait.reason, waitId: wait.waitId, generation: wait.generation, kind: "timer" }] })
   host.notice(state.sessionID, M.goalWait(seconds, state.wait.reason))
   return `The goal will resume in ${seconds}s. End your turn now.`
 }

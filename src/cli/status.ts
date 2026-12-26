@@ -11,8 +11,10 @@ import { Store } from "../engine/store"
 import { liveRun } from "../engine/tick"
 import { why } from "../util/why"
 import { cleoRunner } from "./cleo-runner"
+import { isExternalWait, waitStallOf, waitSummary, type WaitStall, type WaitSummary } from "../engine/goal-wait"
 import { boundStatusOf, driveClaimTime, driveStallOf, goalState, planStepsOf, progressOf, readLockedContract, strandedVerification, type BoundRunStatus, type DriveStall, type GoalPlanStep, type GoalProgress, type GoalStateJson, type StrandedVerification } from "./goal-state"
 
+export type { WaitStall, WaitSummary } from "../engine/goal-wait"
 export { GoalStateError, GOAL_STATE_SCHEMA, type BoundRunStatus, type DriveStall, type GoalPlanStep, type GoalProgress, type GoalStateJson, type GoalHold, type StrandedVerification } from "./goal-state"
 export type { CleoReader, CleoTaskRecord, CleoEvidenceAtom, CleoSagaMember, CleoSagaCounts, CleoRollup } from "../engine/cleo-rollup"
 
@@ -43,6 +45,10 @@ export type GoalStatusJson = {
   recovery?: StrandedVerification
   /** T401: optional and additive; present only for a running run whose continuation driver has stalled. */
   driveStall?: DriveStall
+  /** T408: optional and additive; the run's descriptor wait (kind, awaits, nextCheckAt, checks, lastError). */
+  wait?: WaitSummary
+  /** T408: optional and additive; present only for a waiting run whose host-evaluated wait nobody is checking. */
+  waitStall?: WaitStall
   turn: number
   reason: string | null
   criteria: StatusCriterion[]
@@ -155,6 +161,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     if (run.status === "verifying") recovery = strandedVerification(run, events)
     if (driven) driveStall = driveStallOf(run, events, now, driveClaimTime(store.locate(run.slug), run.runId))
   }
+  const waitStall = waitStallOf(run, now)
   return {
     schemaVersion: STATUS_SCHEMA_VERSION,
     goal: run.slug,
@@ -166,6 +173,8 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     ...(bound ? { bound } : {}),
     ...(recovery ? { recovery } : {}),
     ...(driveStall ? { driveStall } : {}),
+    ...(isExternalWait(run.wait) && run.status === "waiting" ? { wait: waitSummary(run.wait) } : {}),
+    ...(waitStall ? { waitStall } : {}),
     turn: run.turn,
     reason: run.reason ?? null,
     criteria,

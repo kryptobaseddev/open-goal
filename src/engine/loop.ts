@@ -13,6 +13,7 @@
 
 import type { TailKind } from "../contract/render"
 import type { RunState, Status } from "./state"
+import { hostEvaluated, waitUntil } from "./goal-wait"
 
 /** How the harness reported the turn ending. */
 export type LoopTurn = "succeeded" | "failed" | "interrupted"
@@ -93,8 +94,12 @@ export function decide(state: RunState, signals: LoopSignals, limits: LoopLimits
     return { kind: "stop", status: "paused", code: "stalled", reason: signals.stallReason }
   }
   const now = signals.now ?? Date.now()
-  if (state.wait && state.wait.until > now)
-    return { kind: "schedule", tail: "continue", delayMs: state.wait.until - now, waiting: { reason: state.wait.reason } }
+  // T408: a host-evaluated wait never starts a model turn: the host evaluates it and resumes the run on a terminal outcome.
+  if (hostEvaluated(state.wait))
+    return { kind: "schedule", tail: "continue", delayMs: Math.max(0, state.wait.nextCheckAt - now), waiting: { reason: state.wait.reason } }
+  const until = waitUntil(state.wait)
+  if (state.wait && until !== undefined && until > now)
+    return { kind: "schedule", tail: "continue", delayMs: until - now, waiting: { reason: state.wait.reason } }
   return { kind: "schedule", tail: state.counters.noProgress >= limits.recoveryAt ? "recovery" : "continue", delayMs: signals.cooldownMs }
 }
 
