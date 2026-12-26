@@ -8,9 +8,9 @@
 import { createHash } from "node:crypto"
 import { spawnSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
-import { dirname, join, relative, resolve } from "node:path"
+import { basename, dirname, join, relative, resolve } from "node:path"
 import { parseContract } from "../src/contract/parse"
 import { goalHost, newSession, script, waitStatus } from "../test/host/goal.helpers"
 import { PROOF_ENV_ALLOWLIST, REDACTED, privacyLeaks, sanitizeText, sanitizeValue } from "./proof-privacy"
@@ -386,6 +386,19 @@ const setupProject = async (name: HarnessName, root: string, scratchRoot: string
         const target = join(home, dir)
         if (!existsSync(target) && existsSync(join(homedir(), ".kimi-code", dir))) symlinkSync(join(homedir(), ".kimi-code", dir), target)
       }
+      // A fresh KIMI_CODE_HOME opens the interactive TUI on an onboarding / kimi-cli migration wizard before the prompt;
+      // copy the user's settled markers (not credentials or sessions) so the live TUI starts at its prompt.
+      for (const name of ["migration-report.json", "tui-mode-prompt.json", "feedback-survey-state.json"]) {
+        const source = join(homedir(), ".kimi-code", name)
+        if (existsSync(source) && !existsSync(join(home, name))) copyFileSync(source, join(home, name))
+      }
+      // Kimi's own skip marker for the legacy kimi-cli migration wizard (the isolated home has no legacy data to migrate).
+      writeFileSync(join(home, ".skip-migration-from-kimi-cli"), "")
+      // Pre-trust the scratch workspace in the isolated Kimi home so the interactive TUI never stops on a trust prompt
+      // (Kimi keys workspace-trust/<wd>_<sha256(path)[:12]> by the real project path).
+      const trustDir = join(home, "workspace-trust")
+      mkdirSync(trustDir, { recursive: true })
+      writeFileSync(join(trustDir, `wd_${basename(root)}_${sha256(root).slice(0, 12)}`), JSON.stringify({ root, trustedAt: Date.now() }))
       // Kimi's `-p` mode exits before a slow Stop hook child finishes (observed live: a 300ms tick is killed with it).
       // This hook reads the real payload/env and spawns CLEO's Stop hook in a new session, so the tick completes after
       // Kimi exits; the proof waits for the tick's recorded verdict before inspecting/archiving the store.
@@ -961,6 +974,8 @@ async function proveTick(name: Exclude<HarnessName, "opencode">): Promise<Proof>
   let harnessRun: unknown = null
   let recordedHarness: unknown = null
   let harnessVersion: string | null = null
+  let createdTerminal: string | undefined
+  const orca = process.env.ORCA_CLI_COMMAND?.trim() || (process.env.ORCA_CLI_BIN_DIR && existsSync(join(process.env.ORCA_CLI_BIN_DIR, "orca")) ? join(process.env.ORCA_CLI_BIN_DIR, "orca") : "orca")
   try {
     const env = cleanEnv()
     if (name === "codex") {
@@ -1061,6 +1076,8 @@ async function proveTick(name: Exclude<HarnessName, "opencode">): Promise<Proof>
         }
       }
     } else if (name === "kimi") {
+      // T401 AC2: the worker runs INSIDE a new Orca terminal we create, with the external continuation driver declared.
+      // A short headless prompt only obtains a Kimi session id; the goal itself is worked in the interactive TUI terminal.
       const first = runSync("kimi", ["--output-format", "stream-json", "-p", "Reply with exactly OK and nothing else. Do not use tools."], root, noSessionEnv, undefined, 120000)
       let kimiSession: string | undefined
       for (const line of String(first.stdout || "").trim().split("\n")) {
@@ -1071,22 +1088,135 @@ async function proveTick(name: Exclude<HarnessName, "opencode">): Promise<Proof>
       }
       if (!kimiSession) blockers.push({ stage: "start", code: "KIMI_NO_SESSION", message: `kimi did not emit session.resume_hint: ${(String(first.stderr) || String(first.stdout)).slice(0, 1000)}` })
       else {
-        const started = startGoal(kimiSession)
-        if (!started.ok) blockers.push({ stage: "start", code: started.code, message: `${started.message}${started.code === "E_CAPABILITY" ? " (blocked by T401: external continuation driver)" : ""}`, ...(started.code === "E_CAPABILITY" ? { blockedBy: "T401" } : {}) })
-        else {
-          resetObservations()
-          const second = runSync("kimi", ["-S", kimiSession, "--output-format", "stream-json", "-p", prompt], root, noSessionEnv, undefined, 360000)
-          let finalText: string | null = null
-          for (const line of String(second.stdout || "").trim().split("\n")) {
+        const q = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`
+        const driverEnv: Record<string, string | undefined> = { ...noSessionEnv, CLEO_HOOK_PROVIDER: "kimi", OCGOAL_CONTINUATION_DRIVER: "orca" }
+        const envPairs: Array<[string, string]> = [
+          ["PATH", String(driverEnv.PATH ?? process.env.PATH ?? "")],
+          ...(driverEnv.KIMI_CODE_HOME ? ([["KIMI_CODE_HOME", driverEnv.KIMI_CODE_HOME]] as Array<[string, string]>) : []),
+          ...(driverEnv.CLEO_DIR ? ([["CLEO_DIR", driverEnv.CLEO_DIR]] as Array<[string, string]>) : []),
+          ...(driverEnv.CLEO_HOME ? ([["CLEO_HOME", driverEnv.CLEO_HOME]] as Array<[string, string]>) : []),
+          ["CLEO_ASK_ENFORCE", String(driverEnv.CLEO_ASK_ENFORCE ?? "off")],
+          ["CLEO_HEAVY_COMMAND_HOOK", String(driverEnv.CLEO_HEAVY_COMMAND_HOOK ?? "off")],
+          ["CLEO_HOOK_PROVIDER", "kimi"],
+          ["OCGOAL_CONTINUATION_DRIVER", "orca"],
+          ["GIT_AUTHOR_NAME", "prove-harness"],
+          ["GIT_AUTHOR_EMAIL", "prove@example.invalid"],
+          ["GIT_AUTHOR_DATE", PROOF_COMMIT_DATE],
+          ["GIT_COMMITTER_NAME", "prove-harness"],
+          ["GIT_COMMITTER_EMAIL", "prove@example.invalid"],
+          ["GIT_COMMITTER_DATE", PROOF_COMMIT_DATE],
+        ]
+        const unset = "unset CLEO_SESSION_ID CLEO_AGENT_ID CLEO_AGENT_ROLE CLAUDE_CODE_SESSION_ID CLAUDE_SESSION_ID CODEX_THREAD_ID KIMI_CODE_SESSION_ID ANTIGRAVITY_CONVERSATION_ID;"
+        // ORCA_TERMINAL_HANDLE is set by Orca for the terminal itself; never inherited or typed by the command.
+        const command = `${unset} cd ${q(root)} && exec env ${envPairs.map(([k, v]) => `${k}=${q(v)}`).join(" ")} kimi --auto -S ${q(kimiSession)}`
+        const created = runSync(orca, ["terminal", "create", "--worktree", process.env.OCGOAL_PROOF_ORCA_WORKTREE?.trim() || "current", "--title", `ocg-T401-kimi-${setup.draft.slug}`, "--command", command, "--keep-open", "--json"], root, cleanEnv(), undefined, 60000)
+        let createdJson: any = null
+        try { createdJson = parse(String(created.stdout ?? ""), "orca terminal create") } catch {}
+        const terminal = createdJson?.result?.terminal?.handle as string | undefined
+        if (created.status !== 0 || createdJson?.ok !== true || !terminal) {
+          blockers.push({ stage: "start", code: "ORCA_TERMINAL_CREATE_FAILED", message: `orca terminal create failed (exit ${created.status}): ${(String(created.stderr) || String(created.stdout)).slice(0, 800)}` })
+        } else {
+          createdTerminal = terminal
+          // Wait for the interactive Kimi TUI to reach its prompt before sending anything.
+          const ready = runSync(orca, ["terminal", "wait", "--terminal", terminal, "--for", "tui-idle", "--timeout-ms", "120000", "--json"], root, cleanEnv(), undefined, 150000)
+          await Bun.sleep(700)
+          const startEnv = { ...setup.env, CLEO_HOOK_PROVIDER: "kimi", OCGOAL_CONTINUATION_DRIVER: "orca", ORCA_TERMINAL_HANDLE: terminal }
+          const started = setup.cleo(["goal", "start", setup.draft.slug, "--session", kimiSession], startEnv)
+          let startCode = "START_FAILED"
+          let startMessage = String(started.stderr || started.stdout).trim()
+          if (started.status !== 0) {
             try {
-              const j = JSON.parse(line)
-              if (j?.role === "assistant" && typeof j.content === "string") finalText = j.content
+              const j = JSON.parse(String(started.stdout))
+              startCode = j?.error?.code ?? startCode
+              startMessage = j?.error?.message ?? startMessage
             } catch {}
+            blockers.push({ stage: "start", code: startCode, message: startMessage.slice(0, 1200) })
+          } else {
+            resetObservations()
+            const before = runSync(orca, ["terminal", "wait", "--terminal", terminal, "--for", "tui-idle", "--timeout-ms", "120000", "--json"], root, cleanEnv(), undefined, 150000)
+            const sent = runSync(orca, ["terminal", "send", "--terminal", terminal, "--text", prompt, "--enter", "--wait-submit", "60", "--json"], root, cleanEnv(), undefined, 120000)
+            let sendJson: any = null
+            try { sendJson = parse(String(sent.stdout ?? ""), "orca terminal send") } catch {}
+            const send = sendJson?.result?.send ?? null
+            const sendOk = sent.status === 0 && sendJson?.ok === true && send?.accepted !== false
+            // The driver reporter waits for tui-idle and types the turn-2 continuation; wait for the hosted verdict.
+            const deadline = Date.now() + 600000
+            let current = readRun(root, setup.draft.slug)
+            while (Date.now() < deadline) {
+              current = readRun(root, setup.draft.slug) ?? current
+              if (current?.status === "complete" && current?.verdict?.passed === true) break
+              const ev = readLedger(root, setup.draft.slug) as any[]
+              const failedDrive = ev.some((e) => e?.type === "drive-result" && e?.ok === false) || ev.some((e) => ["drive-skipped", "drive-failed", "drive-refused", "driver-mismatch"].includes(String(e?.type)))
+              if (failedDrive) {
+                await Bun.sleep(1500)
+                current = readRun(root, setup.draft.slug) ?? current
+                if (current?.status !== "complete") break
+              }
+              await Bun.sleep(500)
+            }
+            state = current
+            recordedHarness = state?.harness ?? null
+            const readResult = runSync(orca, ["terminal", "read", "--terminal", terminal, "--json", "--limit", "400"], root, cleanEnv(), undefined, 30000)
+            let terminalRead: any = null
+            try { terminalRead = parse(String(readResult.stdout ?? ""), "orca terminal read")?.result?.terminal ?? null } catch {}
+            const screenResult = runSync(orca, ["terminal", "read", "--terminal", terminal, "--screen", "--json"], root, cleanEnv(), undefined, 30000)
+            let terminalScreen: any = null
+            try { terminalScreen = parse(String(screenResult.stdout ?? ""), "orca terminal screen")?.result?.terminal ?? null } catch {}
+            const tail = Array.isArray(terminalRead?.tail) ? terminalRead.tail.map(String) : []
+            const screenTail = Array.isArray(terminalScreen?.tail) ? terminalScreen.tail.map(String) : []
+            const observed = [...tail, ...screenTail].join("\n")
+            const bracketed = /\[Pasted|Pasted text|pasted/i.test(observed)
+            const events = readLedger(root, setup.draft.slug) as any[]
+            const driveEvents = events.filter((e) => ["driving", "drive-result", "drive-skipped", "drive-failed", "drive-refused", "driver-mismatch"].includes(String(e?.type)))
+            const waitStatus = (() => {
+              try { return parse(String(ready.stdout ?? ""), "orca terminal wait")?.result?.wait?.status ?? null } catch { return null }
+            })()
+            // Exact turn-1→2 continuation the driver typed (the host wrote it to evidence/<runId>/drive-turn-1.json).
+            const continuationText = (() => {
+              try {
+                const base = findGoalBase(root, setup.draft.slug)
+                const file = base && state?.runId ? join(base, "evidence", String(state.runId), "drive-turn-1.json") : null
+                if (!file || !existsSync(file)) return null
+                const parsed = JSON.parse(readFileSync(file, "utf8"))
+                return typeof parsed?.prompt === "string" ? parsed.prompt : null
+              } catch {
+                return null
+              }
+            })()
+            harnessRun = {
+              command: "kimi --auto -S <session> (interactive in a new Orca terminal; T401 continuation driver)",
+              exitCode: sent.status,
+              sessionID: kimiSession,
+              terminal,
+              delivery: {
+                adapter: "orca",
+                method: "orca terminal send --enter --wait-submit 60",
+                // The proof harness typed this turn-1 task prompt through the same Orca terminal send path.
+                textDelivered: prompt,
+                // The T401 driver typed this exact continuation (turn 1 -> turn 2) through orca terminal send.
+                driverContinuation: { turn: 1, textDelivered: continuationText },
+                enter: true,
+                accepted: send?.accepted ?? null,
+                stages: send?.prompt?.stages ?? null,
+                observation: send?.prompt?.observation ?? null,
+                requestId: send?.prompt?.requestId ?? null,
+                sawRawOrBracketed: bracketed ? "bracketed-pasted" : "raw-or-rendered",
+                evidence: {
+                  marker: bracketed ? "pasted-marker-present" : "no-pasted-marker",
+                  tailLines: tail.slice(-40),
+                  screenLines: screenTail.slice(-20),
+                },
+              },
+              driver: driveEvents,
+              terminalWait: {
+                readyStatus: waitStatus,
+                beforeSendStatus: (() => {
+                  try { return parse(String(before.stdout ?? ""), "orca terminal wait")?.result?.wait?.status ?? null } catch { return null }
+                })(),
+              },
+            }
+            if (!sendOk) blockers.push({ stage: "run", code: "HARNESS_RUN_FAILED", message: `orca terminal send did not accept the turn-1 prompt (exit ${sent.status}): ${(String(sent.stderr) || String(sent.stdout)).slice(0, 800)}` })
           }
-          harnessRun = { command: "kimi -S <session> --output-format stream-json -p", exitCode: second.status, sessionID: kimiSession, finalMessage: finalText }
-          if (second.status !== 0) blockers.push({ stage: "run", code: "HARNESS_RUN_FAILED", message: `kimi exited ${second.status}: ${(String(second.stderr) || String(second.stdout)).slice(0, 1000)}` })
-          state = await waitForHook()
-          recordedHarness = state?.harness ?? null
         }
       }
     } else if (name === "agy") {
@@ -1128,9 +1258,8 @@ async function proveTick(name: Exclude<HarnessName, "opencode">): Promise<Proof>
         if (name === "kimi") {
           blockers.push({
             stage: "continuation",
-            code: "CONTINUATION_UNSUPPORTED",
-            message: `Kimi has no native continuation; the first turn verified partial failure (${JSON.stringify(state.verdict ?? null)}), so the tick held instead of continuing. Blocked by T401 (external continuation driver).`,
-            blockedBy: "T401",
+            code: "CONTINUATION_DRIVER_INCOMPLETE",
+            message: `Kimi's driven run did not complete (status ${state.status}; verdict ${JSON.stringify(state.verdict ?? null)}; drive events ${JSON.stringify((harnessRun as any)?.driver ?? [])}).`,
           })
         } else {
           blockers.push({ stage: "goal", code: "GOAL_NOT_COMPLETE", message: `goal ${setup.draft.slug} ended ${state.status}: ${JSON.stringify(state.verdict ?? state.reason ?? "").slice(0, 1000)}` })
@@ -1143,11 +1272,15 @@ async function proveTick(name: Exclude<HarnessName, "opencode">): Promise<Proof>
       if (existsSync(join(root, "second.txt"))) {
         secondText = readFileSync(join(root, "second.txt"), "utf8")
         if (!secondText.includes("turn: 2")) blockers.push({ stage: "run", code: "SECOND_MARKER_MISSING", message: "second.txt does not contain turn: 2" })
-      } else if (name !== "kimi") blockers.push({ stage: "run", code: "SECOND_FILE_MISSING", message: "second.txt was not created" })
+      } else blockers.push({ stage: "run", code: "SECOND_FILE_MISSING", message: "second.txt was not created" })
     }
     const proof = finishProof(setup, state, harnessRun, blockers, recordedHarness, proofText, secondText, harnessVersion)
     return proof
   } finally {
+    // Never leave the terminal this proof created running, even on a thrown error.
+    if (createdTerminal) {
+      try { runSync(orca, ["terminal", "close", "--terminal", createdTerminal, "--json"], root, cleanEnv(), undefined, 30000) } catch {}
+    }
     if (keep) console.error(`prove-harness: kept ${scratchRoot}`)
     else {
       // The proof store was copied and hashed before this point; remove the scratch tree (including the Kimi credential symlinks).
