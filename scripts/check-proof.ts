@@ -399,6 +399,25 @@ const checkProof = (path: string): string[] => {
       const completeIdx = events.findIndex((e) => e?.type === "complete")
       const lastVerify = verifyIdx.length ? verifyIdx[verifyIdx.length - 1]! : -1
       if (completeIdx !== -1 && lastVerify !== -1 && completeIdx <= lastVerify) errors.push("complete does not follow the last verify-start")
+      // T401 AC2: a driven Kimi proof is the external-driver sequence: driving -> drive-result ok -> turn 2 -> complete.
+      if (harness === "kimi") {
+        const drivingIdx = events.findIndex((e) => e?.type === "driving")
+        if (drivingIdx === -1) errors.push("driven Kimi proof has no driving event")
+        const driveResultIdx = drivingIdx === -1 ? -1 : events.findIndex((e, i) => i > drivingIdx && e?.type === "drive-result" && e?.ok === true)
+        if (driveResultIdx === -1) errors.push("driven Kimi proof has no successful drive-result after driving")
+        else {
+          const result = events[driveResultIdx] as any
+          const stages: string[] = Array.isArray(result?.stages) ? result.stages.map(String) : []
+          if (!stages.includes("input_accepted") && !stages.includes("turn_started")) errors.push("driven Kimi drive-result stages do not show input_accepted or turn_started")
+          const turn2Idx = events.findIndex((e, i) => i > driveResultIdx && e?.type === "turn" && Number(e?.turn) >= 2)
+          if (turn2Idx === -1) errors.push("driven Kimi proof has no turn 2 after its successful drive-result")
+          if (completeIdx !== -1 && !(driveResultIdx < completeIdx)) errors.push("complete does not follow the successful drive-result")
+        }
+        const hr: any = proof.harnessRun
+        const delivery = hr && typeof hr === "object" ? hr.delivery : null
+        if (!delivery || typeof delivery.textDelivered !== "string" || !delivery.textDelivered.trim()) errors.push("driven Kimi proof has no harnessRun.delivery.textDelivered")
+        if (!delivery || !["raw-or-rendered", "bracketed-pasted"].includes(String(delivery.sawRawOrBracketed))) errors.push("driven Kimi proof does not record whether Kimi saw the text raw or bracketed-pasted")
+      }
     } else if (continuationStage) {
       if (progressTurns < 1) errors.push(`continuation-blocked proof expected at least one turn/admit, found ${progressTurns}`)
       if (claims < 1) errors.push(`continuation-blocked proof expected at least one claim, found ${claims}`)
