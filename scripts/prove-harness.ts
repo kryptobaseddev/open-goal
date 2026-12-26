@@ -905,7 +905,8 @@ async function proveOpenCode(): Promise<Proof> {
       GIT_COMMITTER_DATE: PROOF_COMMIT_DATE,
     }
     mustRun("git", ["add", "opencode.json"], root, amendEnv)
-    mustRun("git", ["commit", "--amend", "--no-edit", "-q"], root, amendEnv)
+    // --amend keeps the original author date unless --date is given explicitly; pin both dates to UTC.
+    mustRun("git", ["commit", "--amend", "--no-edit", `--date=${PROOF_COMMIT_DATE}`, "-q"], root, amendEnv)
   }
   let setup: Setup | null = null
   const blockers: Blocker[] = []
