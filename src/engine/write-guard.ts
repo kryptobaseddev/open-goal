@@ -271,7 +271,7 @@ const shellHeredocBodies = (command: string): string[] => {
   const out: string[] = []
   const lines = command.split("\n")
   const feedsShell = (line: string): boolean => {
-    const words = shellWords(line)
+    let words = shellWords(line)
     // bash -c "$(cat <<EOF — the quote stays open across the heredoc; the shell word reader rejects the line, so fall back to a shell name before the heredoc.
     if (!words) return /(?:^|[|;&(]\s*)(?:[^\s]*\/)?(?:bash|sh|zsh|dash|ksh)(?=\s)/.test(line)
     if (!words.length) return false
@@ -283,7 +283,7 @@ const shellHeredocBodies = (command: string): string[] => {
           if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[k]!)) { k++; continue }
           const prefix = GNU_G_BASE(words[k]!)
           if (!PREFIX_WORDS.has(prefix)) break
-          // T388 round 8/9: wrappers with options and arguments (g-prefixed too) are skipped before the command word.
+          // T388 round 8/9/10: wrappers with options and arguments (g-prefixed too) are skipped before the command word.
           if (prefix === "timeout") {
             k++
             while (k < words.length && words[k]!.startsWith("-")) {
@@ -312,16 +312,33 @@ const shellHeredocBodies = (command: string): string[] => {
           }
           if (prefix === "env") {
             k++
-            let more = true
-            while (more && k < words.length) {
-              more = false
-              while (k < words.length && words[k]!.startsWith("-") && words[k] !== "-") {
+            while (k < words.length) {
+              if (words[k]!.startsWith("-") && words[k] !== "-") {
                 const opt = words[k++]!
                 if (opt === "--") break
-                if (opt === "-u" || opt === "-C" || opt === "--unset" || opt === "--chdir" || opt === "--split-string") k++
-                else if (opt === "-S") { more = true; k++ }
+                if (opt === "-u" || opt === "-C" || opt === "--unset" || opt === "--chdir") { k++; continue }
+                if (opt === "-S" || opt === "--split-string") {
+                  const str = words[k]
+                  if (str === undefined) break
+                  const split = shellWords(str) ?? [str]
+                  words.splice(k, 1, ...split)
+                  continue
+                }
+                if (opt.startsWith("--split-string=")) {
+                  const split = shellWords(opt.slice("--split-string=".length)) ?? [opt.slice("--split-string=".length)]
+                  words.splice(k, 0, ...split)
+                  continue
+                }
+                if (opt.startsWith("-S") && opt.length > 2) {
+                  const split = shellWords(opt.slice(2)) ?? [opt.slice(2)]
+                  words.splice(k, 0, ...split)
+                  continue
+                }
+                if (opt.startsWith("--chdir=") || opt.startsWith("--unset=")) continue
+                continue
               }
-              while (k < words.length && /^[^=\s]+=[\s\S]*$/.test(words[k]!)) k++
+              if (/^[^=\s]+=[\s\S]*$/.test(words[k]!)) { k++; continue }
+              break
             }
             continue
           }
@@ -1967,7 +1984,7 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
       const value = expanded === "~" || expanded === undefined ? (rawDir === "~" || arg === undefined ? vars.get("HOME")?.value : expanded) : expanded
       const dirUnknownVar = [...rawDir.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*|[0-9]+)\}?/g)].some((m) => vars.get(m[1]!)?.unknown)
       if (value && value !== "~") cwd = value.startsWith("/") ? normalize(value) : normalize(cwd ? join(cwd, value) : value)
-      else if (rawDir && (dirUnknownVar || (/^[$`]/.test(rawDir) && (/\$'/.test(rawDir) || /\\(?:x|u|U|0?[0-7]{2,3}|c)/.test(rawDir) || /\b(?:echo|printf)\b[^)]*(?:-[A-Za-z]*e|%[bc])/.test(rawDir)))))
+      else if (rawDir && (dirUnknownVar || (/^[$`]/.test(rawDir) && (/\$\(|`|\$'/.test(rawDir) || /\\(?:x|u|U|0?[0-7]{2,3}|c)/.test(rawDir) || /\b(?:echo|printf)\b[^)]*(?:-[A-Za-z]*e|%[bc])/.test(rawDir)))))
         cwd = "\x00unknown"
       return
     }
@@ -3998,7 +4015,9 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       if (wordWalksCreatedLink(raw, here)) return false
       const v = (expand(raw).value ?? raw).trim()
       const abs = v.startsWith("/") ? canonicalAbs(v) : ""
-      if (abs === "/private/tmp" || abs.startsWith("/private/tmp/") || abs === "/tmp" || abs.startsWith("/tmp/")) return false
+      // T388 round 10: every temp root is unbounded (symlinks and temp scratch trees can point at the store), not only /tmp.
+      const TEMP_ROOTS = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/var/tmp", "/private/var/tmp", "/dev/shm", "/run/shm"]
+      for (const t of TEMP_ROOTS) if (abs === t || abs.startsWith(`${t}/`)) return false
       return true
     }
     for (const s of stages) {
@@ -4048,6 +4067,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   // A single xargs feed word that is provably outside the project: a whole variable holding an outside-bounded
   // substitution (grep -rl ~/.codex) or a literal/expanded absolute outside path; a non-path token is not "unsafe".
   const wordBoundedOutside = (raw: string): boolean => {
+    if (wordWalksCreatedLink(raw, here)) return false
     const m = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(raw)
     if (m) {
       const v = vars.get(m[1]!)
@@ -4719,7 +4739,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         // spelling-based judgment so existing safe cd substitutions stay allowed.
         const dirUnknownVar = [...dir.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*|[0-9]+)\}?/g)].some((m) => vars.get(m[1]!)?.unknown)
         if (next.base === undefined && !next.outside && (dirUnknownVar || (/[$`]/.test(next.spell) &&
-          (/\$'/.test(dir) || /\\(?:x|u|U|0?[0-7]{2,3}|c)/.test(dir) || /\b(?:echo|printf)\b[^)]*(?:-[A-Za-z]*e|%[bc])/.test(dir))))) cwdUnknown = true
+          (/\$\(|`|\$'/.test(dir) || /\\(?:x|u|U|0?[0-7]{2,3}|c)/.test(dir) || /\b(?:echo|printf)\b[^)]*(?:-[A-Za-z]*e|%[bc])/.test(dir))))) cwdUnknown = true
       }
       if (name === "pushd") stack.push(here)
       previous = here
@@ -5390,9 +5410,14 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
                 const rk = resolveKnownVars(srcWord)
                 if (!/[$`]/.test(rk)) v = rk
               }
+              // T388 round 10: resolve a relative target against the link's directory; a target resolving outside the
+              // project (or any unresolved/../outside relative target) stays "" and fails closed when a later write
+              // walks this link, including after a cd with a relative link name.
               if (v !== undefined && !/[$`]/.test(v)) {
-                if (v.startsWith("/")) targetAbs = canonicalAbs(v)
-                else targetAbs = canonicalAbs(join(dirname(abs), v))
+                const resolved = v.startsWith("/") ? canonicalAbs(v) : canonicalAbs(join(dirname(abs), v))
+                if (v.startsWith("/")) targetAbs = resolved
+                else if (rootAbs && (resolved === rootAbs || resolved.startsWith(`${rootAbs}/`))) targetAbs = resolved
+                else targetAbs = ""
               }
             }
             createdLinks.set(abs, targetAbs)

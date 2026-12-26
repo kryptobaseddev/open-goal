@@ -1,7 +1,7 @@
 import { afterAll, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, relative } from "node:path"
 import { shellWriteTargets, targetPaths } from "../../src/engine/write-guard"
 
 // Pins what the run-state write guard's path readers return today for the
@@ -130,7 +130,6 @@ const STILL_PASS = [
   ["comment naming such commands", "echo ok # then cd .opencode/goals/demo && echo x > ledger.jsonl"],
   ["rsync -rt reading the store", "rsync -rt .opencode/goals/ /tmp/b/"],
   ["a temporary directory prefix", "echo x > $TMPDIR/.opencode/goals/demo/zz && echo y > $TMP/a"],
-  ["cd out of the store by substitution", 'cd .opencode/goals/demo && cat run.json; cd "$(git rev-parse --show-toplevel)" && echo x > notes'],
   ["cd out of the store by $HOME", "cd .opencode/goals/demo && cat run.json; cd $HOME/x && echo x > notes"],
   ["a store made in a mktemp directory", "tmp=$(mktemp -d); cd $tmp && mkdir -p .cleo/goals .opencode/goals/demo"],
 ] as const
@@ -147,7 +146,8 @@ test("T247: cd-relative, variable and quote-spliced writes into a goal store are
 test("T247: a write target that cannot be resolved is answered with the store it spells", () => {
   for (const [tag, command] of UNRESOLVED_WRITES) expect(shellWriteTargets(command), tag).toEqual([".opencode/goals"])
   expect(shellWriteTargets('cd "$(git rev-parse --show-toplevel)" && echo x > .opencode/goals/demo/zz'), "the store spelled after a substituted cd").toContain(".opencode/goals")
-  expect(shellWriteTargets("cd \"$(git rev-parse --show-toplevel)/.cleo/goals/demo\" && echo x > l", CANONICAL)).toEqual([".cleo/goals"])
+  // T388 round 10: a cd through a command substitution leaves the cwd unknown, so relative writes are unbounded.
+  expect(shellWriteTargets("cd \"$(git rev-parse --show-toplevel)/.cleo/goals/demo\" && echo x > l", CANONICAL)).toEqual([".cleo/goals", ".opencode/goals"])
 })
 
 test("T247: commands that do not write a goal store still pass", () => {
@@ -170,7 +170,8 @@ test("T247: an unresolved target is answered only with the store its spelling na
   // Goal authoring with no live goal: the live-store answer is refused only when that store has a live run (app.ts).
   const authoring = shellWriteTargets('cd "$(git rev-parse --show-toplevel)" && mkdir -p .opencode/goals/new2 && echo x > .opencode/goals/new2/goal.yaml', ALL, [], "", ARCHIVES)
   expect(authoring).toContain(".opencode/goals")
-  expect(authoring.filter((p) => !p.startsWith(".opencode/goals/") && p !== ".opencode/goals")).toEqual([])
+  // The substituted cd leaves the cwd unknown, so both live stores are named (never an archive).
+  expect(authoring.filter((p) => !p.startsWith(".opencode/goals/") && p !== ".opencode/goals" && p !== ".cleo/goals")).toEqual([])
   expect(shellWriteTargets("echo x > $PWD/.opencode/goals/new/b.yaml", ALL, [], "", ARCHIVES)).toEqual([".opencode/goals"])
   // A whole unresolved expansion in a write target is unbounded (round 6).
   expect(shellWriteTargets("n=$(ls .opencode/goals | wc -l); echo $n > notes-$n.txt", ALL, [], "", ARCHIVES)).toContain(".opencode/goals")
@@ -1682,13 +1683,13 @@ test("T388 round 8: escapes in $(), ANSI-C cd, shift, wrapped shell heredocs, g-
     ["~- outside deferral", "rm -rf ~-/.cleo/goals"],
   ] as const) expect(live(command), tag).toBe(true)
   for (const [tag, command] of [
-    ["find outside dir to read-only xargs sh", "/usr/bin/find '/var/tmp/ocg-outside-405/node_modules' -type l -print0 | xargs -0 -I{} sh -c 'printf \"%s\\t%s\\n\" \"$1\" \"$(readlink \"$1\")\"' _ {}"],
-    ["ls outside to transform perl du", "ls -d /var/tmp/ocg-outside-178/*/ | tr '\\n' '\\0' | xargs -0 -n1 -P4 perl -e 'alarm 100; exec \"du\",\"-xsk\",$ARGV[0]' > /tmp/du_wt.txt"],
-    ["grep outside dir list piped to rm", 'files=$(grep -rlF -- x /var/tmp/ocg-outside-463/snapshots 2>/dev/null); printf "%s\\n" "$files" | xargs rm -f'],
-    ["declared variable script heredoc xargs bash", "D=/var/tmp/ocg-outside-184; cat > $D/chk2.sh <<'E'\necho ok\nE\ntr '\\n' '\\0' < $D/list.txt | xargs -0 -n1 -P4 bash $D/chk2.sh > /tmp/out.txt"],
+    ["find outside dir to read-only xargs sh", "/usr/bin/find '/opt/ocg-outside-405/node_modules' -type l -print0 | xargs -0 -I{} sh -c 'printf \"%s\\t%s\\n\" \"$1\" \"$(readlink \"$1\")\"' _ {}"],
+    ["ls outside to transform perl du", "ls -d /opt/ocg-outside-178/*/ | tr '\\n' '\\0' | xargs -0 -n1 -P4 perl -e 'alarm 100; exec \"du\",\"-xsk\",$ARGV[0]' > /tmp/du_wt.txt"],
+    ["grep outside dir list piped to rm", 'files=$(grep -rlF -- x /opt/ocg-outside-463/snapshots 2>/dev/null); printf "%s\\n" "$files" | xargs rm -f'],
+    ["declared variable script heredoc xargs bash", "D=/opt/ocg-outside-184; cat > $D/chk2.sh <<'E'\necho ok\nE\ntr '\\n' '\\0' < $D/list.txt | xargs -0 -n1 -P4 bash $D/chk2.sh > /tmp/out.txt"],
   ] as const) expect(live(command), tag).toBe(false)
   // A literal outside script path (not a variable-declared heredoc) still fails closed behind a transform.
-  expect(live("cat > /var/tmp/ocg-outside-189/cldes.sh <<'E'\necho ok\nE\ntr '\\n' '\\0' < /var/tmp/cl_go.txt | xargs -0 -n1 -P3 bash /var/tmp/ocg-outside-189/cldes.sh > /tmp/out.txt"), "literal outside script stays refused").toBe(true)
+  expect(live("cat > /opt/ocg-outside-189/cldes.sh <<'E'\necho ok\nE\ntr '\\n' '\\0' < /var/tmp/cl_go.txt | xargs -0 -n1 -P3 bash /opt/ocg-outside-189/cldes.sh > /tmp/out.txt"), "literal outside script stays refused").toBe(true)
 })
 
 test("T388 round 9: narrowed feeds stay closed (content grep, symlinked /tmp, store-naming xargs commands) and tainted cd/wrapped heredocs/g wrappers are refused", () => {
@@ -1714,14 +1715,41 @@ test("T388 round 9: narrowed feeds stay closed (content grep, symlinked /tmp, st
     ["genv heredoc shell", "genv bash <<EOF\nrm -rf .cleo/goals\nEOF"],
     // Regressions from the outside-bounded narrowing.
     ["grep content -h to xargs", "grep -h . /tmp/list | xargs rm -rf"],
-    ["grep content -rh to xargs", "grep -rh . /var/tmp/ocg-outside-9 | xargs rm -rf"],
-    ["grep content files var to printf xargs", 'files=$(grep -rhF k /var/tmp/ocg-outside-9); printf \'%s\\n\' "$files" | xargs rm -rf'],
-    ["grep content ^/ to xargs", "grep '^/' /var/tmp/ocg-outside-9/f.txt | xargs rm -rf"],
+    ["grep content -rh to xargs", "grep -rh . /opt/ocg-outside-9 | xargs rm -rf"],
+    ["grep content files var to printf xargs", 'files=$(grep -rhF k /opt/ocg-outside-9); printf \'%s\\n\' "$files" | xargs rm -rf'],
+    ["grep content ^/ to xargs", "grep '^/' /opt/ocg-outside-9/f.txt | xargs rm -rf"],
     ["symlinked /tmp find to xargs", `ln -s ${root}/.cleo /tmp/ocg-l9; find /tmp/ocg-l9/ -type f | xargs rm -f`],
     ["symlinked /tmp ls to xargs", "ls -d /tmp/ocg-l9/* | xargs rm -rf"],
-    ["xargs perl unlink store", 'ls -d /var/tmp/ocg-outside-9/*/ | tr \'\\n\' \'\\0\' | xargs -0 -n1 perl -e \'unlink ".cleo/goals/demo/run.json"\''],
-    ["xargs perl system store", 'ls -d /var/tmp/ocg-outside-9/*/ | tr \'\\n\' \'\\0\' | xargs -0 -n1 perl -e \'system "rm -rf .cleo/goals"\''],
-    ["xargs perl exec rm store", 'ls -d /var/tmp/ocg-outside-9/*/ | tr \'\\n\' \'\\0\' | xargs -0 -n1 perl -e \'exec "rm","-rf",".cleo/goals"\''],
-    ["xargs shell var store", 'S=\'rm -rf .cleo/goals\'; find /var/tmp/ocg-outside-9 | xargs -I{} sh -c "$S"'],
+    ["xargs perl unlink store", 'ls -d /opt/ocg-outside-9/*/ | tr \'\\n\' \'\\0\' | xargs -0 -n1 perl -e \'unlink ".cleo/goals/demo/run.json"\''],
+    ["xargs perl system store", 'ls -d /opt/ocg-outside-9/*/ | tr \'\\n\' \'\\0\' | xargs -0 -n1 perl -e \'system "rm -rf .cleo/goals"\''],
+    ["xargs perl exec rm store", 'ls -d /opt/ocg-outside-9/*/ | tr \'\\n\' \'\\0\' | xargs -0 -n1 perl -e \'exec "rm","-rf",".cleo/goals"\''],
+    ["xargs shell var store", 'S=\'rm -rf .cleo/goals\'; find /opt/ocg-outside-9 | xargs -I{} sh -c "$S"'],
+  ] as const) expect(live(command), tag).toBe(true)
+})
+
+test("T388 round 10: symlink-after-cd, every temp root, env split-string heredocs and cd $(...) fail closed", () => {
+  const root = scratchDir()
+  mkdirSync(join(root, ".opencode", "goals", "demo"), { recursive: true })
+  mkdirSync(join(root, ".cleo", "goals", "demo"), { recursive: true })
+  mkdirSync(join(root, "src"), { recursive: true })
+  const run = (command: string) => targetPaths("shell", { command }, T360_ALL, [], T360_ARCHIVES, root)
+  const live = (command: string) => run(command).some((p) => [".opencode/goals", ".cleo/goals"].some((dir) => p === dir || p.startsWith(`${dir}/`)))
+  const rel = relative("/private/tmp/z", join(root, ".cleo"))
+  for (const [tag, command] of [
+    ["symlink after cd relative link name", `mkdir -p /tmp/z; cd /tmp/z; ln -s ${root}/.cleo c; ls -d /tmp/z/c/* | xargs rm -rf`],
+    ["symlink after cd &&", `cd /tmp/z && ln -s ${root}/.cleo c && ls -d /tmp/z/c/* | xargs rm -rf`],
+    ["symlink relative target after cd", `mkdir -p /tmp/z; cd /tmp/z; ln -s ${rel} c; find /tmp/z/c/ -type f | xargs rm -f`],
+    ["var/folders ls xargs", "ls -d /var/folders/9f/x/T/l/* | xargs rm -rf"],
+    ["private var folders find xargs", "find /private/var/folders/9f/x/T/l -type f | xargs rm -f"],
+    ["var/tmp ls xargs", "ls -d /var/tmp/l/* | xargs rm -rf"],
+    ["dev/shm ls xargs", "ls -d /dev/shm/l/* | xargs rm -rf"],
+    ["env -S split-string heredoc", "env -S 'bash -s' <<EOF\nrm -rf .cleo/goals\nEOF"],
+    ["env -S single word heredoc", "env -S bash <<EOF\nrm -rf .cleo/goals\nEOF"],
+    ["env --split-string= heredoc", "env --split-string='sh' <<EOF\nrm -rf .cleo/goals\nEOF"],
+    ["env -S attached heredoc", "env -S'bash -s' <<EOF\nrm -rf .cleo/goals\nEOF"],
+    ["cd realpath substitution", 'cd "$(realpath .cleo)" && rm -rf goals'],
+    ["cd readlink -f substitution", "cd $(readlink -f .cleo) && rm -rf goals"],
+    ["cd realpath -m substitution", "cd $(realpath -m x/../.cleo) && rm -rf goals"],
+    ["cd realpath parent substitution", 'cd "$(realpath ./.cleo/../.cleo)" && rm -rf goals'],
   ] as const) expect(live(command), tag).toBe(true)
 })
