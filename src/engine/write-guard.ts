@@ -108,6 +108,12 @@ export function shellWriteTargets(input: string, goalsRel: readonly string[] = [
 
 /** T247: the commands whose operands are written (dd only through of=; cp, install and rsync only through the destination or -t). */
 const WRITERS = /^(?:mv|cp|install|rsync|rm|rmdir|truncate|touch|chmod|chown|ln|dd|shred|unlink|tee)$/
+/** T388 round 8: GNU coreutils that Homebrew may install with a leading g; the strip applies to these known names. */
+const GNU_G_COREUTILS = new Set([
+  "mv", "cp", "install", "rsync", "rm", "rmdir", "truncate", "touch", "chmod", "chown", "ln", "dd", "shred", "unlink", "tee",
+  "find", "xargs", "sed", "mkdir", "rmdir", "mktemp", "ls", "cat", "head", "tail", "grep", "awk", "gawk", "sort", "split",
+  "stat", "readlink", "realpath", "date", "printf", "echo", "env", "timeout", "stdbuf", "nice", "nohup", "base64", "shasum",
+])
 /** T363: shells whose -c string is read recursively like the outer command. */
 const SHELLS = /^(?:bash|sh|zsh|dash|ksh)$/
 /** T360: the commands that also reach a store through a parent of it (rm -rf .opencode, find . -delete): removes, moves, recursive modes. */
@@ -255,12 +261,35 @@ const shellHeredocBodies = (command: string): string[] => {
   const lines = command.split("\n")
   const feedsShell = (line: string): boolean => {
     const words = shellWords(line)
-    if (!words) return false
+    // bash -c "$(cat <<EOF — the quote stays open across the heredoc; the shell word reader rejects the line, so fall back to a shell name before the heredoc.
+    if (!words) return /(?:^|[|;&(]\s*)(?:[^\s]*\/)?(?:bash|sh|zsh|dash|ksh)(?=\s)/.test(line)
+    if (!words.length) return false
     for (let i = 0; i < words.length; i++) {
       const w = words[i]!
       if (i === 0 || w === "|" || w === ";" || w === "&&" || w === "||" || w === "&") {
         let k = i === 0 ? 0 : i + 1
-        while (k < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[k]!) || PREFIX_WORDS.has(words[k]!))) k++
+        while (k < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[k]!) || PREFIX_WORDS.has(words[k]!))) {
+          // T388 round 8: timeout skips its options and duration, stdbuf its -i/-o/-e options, before the command word.
+          const prefix = words[k]!
+          if (prefix === "timeout") {
+            k++
+            while (k < words.length && words[k]!.startsWith("-")) {
+              const opt = words[k++]!
+              if (opt === "-s" || opt === "-k" || opt === "--signal" || opt === "--kill-after") k++
+            }
+            if (k < words.length) k++
+            continue
+          }
+          if (prefix === "stdbuf") {
+            k++
+            while (k < words.length && words[k]!.startsWith("-")) {
+              const opt = words[k++]!
+              if (opt === "-i" || opt === "-o" || opt === "-e") k++
+            }
+            continue
+          }
+          k++
+        }
         const base = (words[k] ?? "").split("/").pop() ?? ""
         if (SHELLS.test(base)) return true
       }
@@ -271,9 +300,23 @@ const shellHeredocBodies = (command: string): string[] => {
   while (i < lines.length) {
     const line = lines[i]!
     let op = -1, quote: string | undefined
+    // T388 round 8: a heredoc inside $(...) within double quotes (bash -c "$(cat <<EOF ...)") is still a heredoc.
+    const subQuotes: string[] = []
+    let subDepth = 0
     for (let j = 0; j < line.length; j++) {
       const c = line[j]!
-      if (quote) { if (c === quote) quote = undefined; else if (c === "\\" && quote === '"') j++; continue }
+      if (quote) {
+        if (quote === '"' && c === "$" && line[j + 1] === "(") { subQuotes.push(quote); quote = undefined; subDepth++; j++; continue }
+        if (c === quote) quote = undefined
+        else if (c === "\\" && quote === '"') j++
+        continue
+      }
+      if (c === "$" && line[j + 1] === "(") { subDepth++; j++; continue }
+      if (c === ")" && subDepth > 0) {
+        subDepth--
+        if (subQuotes.length && subDepth === subQuotes.length - 1) quote = subQuotes.pop()
+        continue
+      }
       if (c === "\\") { j++; continue }
       if (c === "'" || c === '"') { quote = c; continue }
       if (line.startsWith("<<<", j)) { j += 2; continue }
@@ -1226,11 +1269,14 @@ const staticCommandSubValue = (content: string, lookup: ReadonlyMap<string, Shel
     const fmtRaw = args.shift()
     if (fmtRaw === undefined) return undefined
     // Escapes/other conversions (%b, %c, octal/hex) are not decoded here: check the raw format too (expandStaticShellText drops backslashes).
-    if (/\\(?:x|u|U|0?[0-7]{2,3}|c|[abefrtv\\])/.test(fmtRaw)) return undefined
+    // T388 round 8: escapes in any operand (printf %b '\056cleo') fail closed too, never resolve to a wrong spelling.
+    if (/\\(?:x|u|U|0?[0-7]{2,3}|c|[abefrtv\\])/.test(fmtRaw) || args.some((a) => /\\(?:x|u|U|0?[0-7]{2,3}|c|[abefrtv\\])/.test(a))) return undefined
+    if (/%(?:[-+0 #]*\d*(?:\.\d+)?)[bc]/.test(fmtRaw)) return undefined
     const fmt = expandStaticShellText(fmtRaw, lookup, depth + 1)
     const vals = args.map((a) => expandStaticShellText(a, lookup, depth + 1))
     if (fmt === undefined || vals.some((v) => v === undefined)) return undefined
     if (/\\(?:x|u|U|0?[0-7]{2,3}|c|[abefrtv\\])/.test(fmt)) return undefined
+    if (/%(?:[-+0 #]*\d*(?:\.\d+)?)[bc]/.test(fmt)) return undefined
     let out = ""
     let at = 0
     for (let i = 0; i < fmt.length; i++) {
@@ -1481,12 +1527,14 @@ const expandStaticShellText = (text: string, lookup: ReadonlyMap<string, ShellVa
       }
       if (text[i + 1] === "[") return undefined
       if (text[i + 1] === "'") {
-        // ANSI-C simple escapes (no nested expansion).
+        // ANSI-C simple escapes (no nested expansion). T388 round 8: hex/octal/unicode/control escapes fail closed
+        // instead of decoding to a wrong spelling (cd $'\x2ecleo' must never resolve to a safe-looking directory).
         let j = i + 2
         let val = ""
         for (; j < text.length; j++) {
           if (text[j] === "\\" && j + 1 < text.length) {
             const e = text[j + 1]!
+            if (e === "x" || e === "u" || e === "U" || e === "c" || /[0-7]/.test(e)) return undefined
             val += e === "n" ? "\n" : e === "t" ? "\t" : e === "r" ? "\r" : e
             j++
             continue
@@ -1706,6 +1754,8 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
   }
   const staticPrintf = (args: string[]): string | undefined => {
     if (!args.length) return undefined
+    // T388 round 8: escapes in any operand fail closed, as in printf -v X '%b' '\056cleo'.
+    if (/\\(?:x|u|U|0?[0-7]{2,3}|c|[abefrtv\\])/.test(args.join(" "))) return undefined
     const fmt = expandSimple(args[0]!)
     if (fmt === undefined) return undefined
     const vals = args.slice(1).map((a) => expandSimple(a))
@@ -1879,6 +1929,7 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
       const expanded = expandSimple(rawDir)
       const value = expanded === "~" || expanded === undefined ? (rawDir === "~" || arg === undefined ? vars.get("HOME")?.value : expanded) : expanded
       if (value && value !== "~") cwd = value.startsWith("/") ? normalize(value) : normalize(cwd ? join(cwd, value) : value)
+      else if (rawDir && /^[$`]/.test(rawDir) && (/\$'/.test(rawDir) || /\\(?:x|u|U|0?[0-7]{2,3}|c)/.test(rawDir) || /\b(?:echo|printf)\b[^)]*(?:-[A-Za-z]*e|%b)/.test(rawDir))) cwd = "\x00unknown"
       return
     }
     if (cmd === "set") {
@@ -1886,6 +1937,20 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
       if (at >= 0) {
         const vals = args.slice(at + 1)
         for (let k = 0; k < vals.length; k++) { const value = expandSimple(vals[k]!); vars = vars.set(String(k + 1), value === undefined ? { value: undefined, raw: vals[k]!, unknown: true } : { value, raw: vals[k]! }) }
+      }
+      return
+    }
+    if (cmd === "shift") {
+      // T388 round 8: model shift and shift N so positional parameters move as the shell moves them.
+      const n = args[0] === undefined ? 1 : /^[0-9]+$/.test(args[0]!) ? Number(args[0]) : -1
+      let maxK = 0
+      for (const key of vars.keys()) if (/^[1-9][0-9]*$/.test(key)) maxK = Math.max(maxK, Number(key))
+      if (n < 0) { for (let k = 1; k <= Math.max(9, maxK); k++) vars = vars.set(String(k), { value: undefined, raw: "", unknown: true }) }
+      else {
+        for (let k = 1; k <= Math.max(9, maxK); k++) {
+          const src = vars.get(String(k + n))
+          vars = vars.set(String(k), src ?? { value: "", raw: "" })
+        }
       }
       return
     }
@@ -2162,6 +2227,10 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
  */
 function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd: string, archives: readonly string[] = [], depth = 0, projectRoot = "", inherited?: ReadonlyMap<string, { value?: string; raw: string }>, t380Mode = false): string[] {
   const found = new Set<string>()
+  // T388 round 8: script files written by a heredoc in THIS command (`cat > $D/chk2.sh <<'E'`): a later xargs shell
+  // running that exact declared script is checked through the normal script recursion, not the blanket transform rule.
+  const heredocScriptTargets: string[] = []
+  for (const m of command.matchAll(/\b(?:cat|tee)\b[^\n;|&]*?(?:>>?|\btee\b)\s*(['"]?)([^\s'";|&<>()]+)\1[^\n;|&]*?<</g)) heredocScriptTargets.push(m[2]!)
   const tidy = (p: string) => normalize(p).replace(/(.)\/+$/, "$1") || "."
   // A real absolute path: canonicalise the existing prefix so /var/... and /private/var/... (or /tmp and /private/tmp) compare equal.
   const canonicalAbs = (p: string): string => {
@@ -2811,6 +2880,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     expr.some((a) => unprotectedParamExpansion(a) || (/\$\(|`/.test(a) && substitutionContentsOfWord(a).some(substitutionContentCouldNameStore)))
   const write = (word: string, reach: 0 | 1 | 2 = 0, baseDir: Dir = here, skipArchives = false, ancestorRemoval = false, linkSelfSafe = false) => {
     if (!word || word === "-" || /^&?[0-9]+$/.test(word) || /^\/dev\//.test(word)) return
+    // T388 round 8: an unresolved ~- (OLDPWD unknown) can be anywhere, the project included; judge it fail-closed.
+    if (/^~-(?:\/|$)/.test(word) && !previous.base?.startsWith("/")) { refuse(word); return }
     // Unknown cwd (conditional/bare cd, CDPATH, env -C) makes any write reach a live store; a symlink created earlier in this
     // command makes a write through its link name unbounded.
     if (cwdUnknown) {
@@ -3336,8 +3407,24 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
           else if (/\\(?:x|u|U|0?[0-7]{2,3}|c)/.test(fmt) || /%b/.test(fmt) || /[$`]/.test(fmt)) possiblePrintf = true
           else {
             const specs = fmt.match(/%./g) ?? []
+            const boundedVar = (a: string): boolean => {
+              const m = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(a)
+              if (!m) return false
+              const v = vars.get(m[1]!)
+              if (!v || v.value !== undefined) return false
+              const subs = substitutionContentsOfWord(v.raw)
+              if (!subs.length) return false
+              return subs.every((sub) => {
+                const st = stagesOfSubstitution(sub)
+                if (!st || !st.length) return !substitutionContentCouldNameStore(sub)
+                // Inside the project, a bounded-outside producer cannot name the store whatever stageCouldNameStore's
+                // absolute-producer conservatism says; everything else still uses the normal check.
+                if (feedBoundedOutsideStore(st)) return true
+                return (substitutionOutputNoSlash(st) || substitutionOutputSafePath(st)) && !stageCouldNameStore(st)
+              })
+            }
             if (specs.some((sp) => sp !== "%s" && sp !== "%%")) possiblePrintf = true
-            else if (operands.some((a) => /[$`]/.test(a) || pathIsUnbounded(a) || pathCanNameStore(a))) possiblePrintf = true
+            else if (operands.some((a) => !boundedVar(a) && (/[$`]/.test(a) || pathIsUnbounded(a) || pathCanNameStore(a)))) possiblePrintf = true
             else {
               let out = ""
               let argi = 0
@@ -3348,7 +3435,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
                   const c = fmt[i]!
                   if (c === "%" && fmt[i + 1] === "%") { piece += "%"; i++; continue }
                   if (c === "%" && fmt[i + 1] === "s") {
-                    piece += operands[argi] ?? ""
+                    const operand = operands[argi] ?? ""
+                    piece += boundedVar(operand) ? "src/bounded-outside-placeholder" : operand
                     if (argi < operands.length) { argi++; used = true }
                     i++
                     continue
@@ -3854,6 +3942,79 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     return targets.some((target) => shellGlobMatchesAbs(patternAbs, target, dot))
   }
+  // T388 round 8: a pipeline whose only path source enumerates explicit directories/files outside the project root
+  // (find/ls/grep/rg/fd with every start outside, never a relative or store-naming root) can only feed xargs paths
+  // outside the store, so its transform/xargs fail-closed rule is not needed. A plain list file redirected to a
+  // transform stays untrusted (it can hold any path).
+  const feedBoundedOutsideStore = (stages: readonly PipeStage[], directStdin?: string): boolean => {
+    if (directStdin !== undefined) return directStdin === "/dev/null" || safeProducedFiles.has(directStdin)
+    if (!stages.length) return false
+    let bounded = false
+    for (const s of stages) {
+      if (s.text.includes(".opencode") || s.text.includes(".cleo")) return false
+      const n = s.name
+      const args = s.args
+      const outside = (raw: string) => !hasUnresolvedParamRef(raw) && !/[$`]/.test(raw) && wordOutsideProject(raw, here)
+      if (n === "ls") {
+        const operands = args.filter((a) => !a.startsWith("-"))
+        if (!operands.length || !operands.every(outside)) return false
+        bounded = true
+        continue
+      }
+      if (n === "find") {
+        const starts = findStarts(args)
+        if (!starts.every(outside)) return false
+        bounded = true
+        continue
+      }
+      if (n === "grep" || n === "egrep" || n === "fgrep") {
+        const info = grepStageInfo(args, n === "egrep", n === "fgrep")
+        if (!info.files.length || !info.files.every(outside)) return false
+        bounded = true
+        continue
+      }
+      if (n === "rg") {
+        const info = rgStageInfo(args)
+        if (!info.files.length || !info.files.every(outside)) return false
+        bounded = true
+        continue
+      }
+      if (n === "fd" || n === "fdfind") {
+        const pos = args.filter((a) => !a.startsWith("-"))
+        const paths = pos.length > 1 ? pos.slice(1) : ["."]
+        if (pos.length <= 1 || !paths.every(outside)) return false
+        bounded = true
+        continue
+      }
+      if (transformStage(n) || filterStage(n)) {
+        if (s.stdin !== undefined && !(s.stdin === "/dev/null" || safeProducedFiles.has(s.stdin))) return false
+        if (!bounded) return false
+        continue
+      }
+      return false
+    }
+    return bounded
+  }
+  // A single xargs feed word that is provably outside the project: a whole variable holding an outside-bounded
+  // substitution (grep -rl ~/.codex) or a literal/expanded absolute outside path; a non-path token is not "unsafe".
+  const wordBoundedOutside = (raw: string): boolean => {
+    const m = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(raw)
+    if (m) {
+      const v = vars.get(m[1]!)
+      if (v && v.value === undefined) {
+        const subs = substitutionContentsOfWord(v.raw)
+        if (subs.length && subs.every((sub) => { const st = stagesOfSubstitution(sub); return Boolean(st && st.length && feedBoundedOutsideStore(st)) })) return true
+      }
+    }
+    const ex = expand(raw)
+    const v = (ex.value ?? raw).trim()
+    if (!v) return true
+    if (v.startsWith("/") && rootAbs) {
+      const abs = canonicalAbs(v)
+      return abs !== rootAbs && !abs.startsWith(`${rootAbs}/`) && !rootAbs.startsWith(`${abs}/`)
+    }
+    return !/[$`*?[{\x01\x02\x05\x06]/.test(v) && !v.includes("/") && !v.includes("\\")
+  }
   let cmd: string[] = []
   let hereStrings: string[] = []
   let stdinFile: string | undefined
@@ -4217,8 +4378,9 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         continue
       }
       name = (w[0] ?? "").split("/").pop() ?? ""
-      // Homebrew GNU coreutils on macOS prefix a leading g (grm, gmv, gln, gxargs, gfind, ...).
-      if (/^g(?:rm|mv|cp|tee|dd|find|install|shred|ln|truncate|xargs|sed|rmdir)$/.test(name)) name = name.slice(1)
+      // Homebrew GNU coreutils on macOS prefix a leading g (grm, gmv, gln, gxargs, gfind, gchmod, gunlink, ...):
+      // strip it for any coreutil name the guard knows, not a fixed shortlist.
+      if (name.startsWith("g") && name.length > 1 && GNU_G_COREUTILS.has(name.slice(1))) name = name.slice(1)
       args = w.slice(1)
       break
     }
@@ -4376,6 +4538,20 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       }
       return
     }
+    if (name === "shift") {
+      // T388 round 8: model shift and shift N over positional parameters; a bad count fails closed.
+      const n = args[0] === undefined ? 1 : /^[0-9]+$/.test(args[0]!) ? Number(args[0]) : -1
+      let maxK = 0
+      for (const key of vars.keys()) if (/^[1-9][0-9]*$/.test(key)) maxK = Math.max(maxK, Number(key))
+      if (n < 0) { for (let k = 1; k <= Math.max(9, maxK); k++) vars.set(String(k), { value: undefined, raw: "", unknown: true }) }
+      else {
+        for (let k = 1; k <= Math.max(9, maxK); k++) {
+          const src = vars.get(String(k + n))
+          vars.set(String(k), src ?? { value: "", raw: "" })
+        }
+      }
+      return
+    }
     if (name === "readarray" || name === "mapfile") {
       // T388 review: readarray/mapfile fills an array from lines; unknown input leaves the array unknown and fails closed on use.
       let k = 0
@@ -4468,6 +4644,11 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       } else {
         if (controlDepth > 0) cwdUnknown = true
         next = enter(dir)
+        // T388 round 8: a cd whose target carries an ANSI-C/escape spelling that cannot be decoded (cd $'\x2ecleo',
+        // cd "$(printf '\x2ecleo')", cd "$(echo -e '\x2ecleo')") leaves the cwd unknown; an ordinary unresolved
+        // dynamic cd keeps its spelling-based judgment so existing safe cd substitutions stay allowed.
+        if (next.base === undefined && !next.outside && /[$`]/.test(next.spell) &&
+          (/\$'/.test(dir) || /\\(?:x|u|U|0?[0-7]{2,3}|c)/.test(dir) || /\b(?:echo|printf)\b[^)]*(?:-[A-Za-z]*e|%b)/.test(dir))) cwdUnknown = true
       }
       if (name === "pushd") stack.push(here)
       previous = here
@@ -4541,7 +4722,25 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       const rest = args.slice(k + 1)
       const haveInput = fed.length > 0 || cmdHereStrings.length > 0
       const feed = fed.length ? fed : cmdHereStrings.map((h) => expand(h).value ?? h)
-      const xargsMutates = commandMutates(inner, rest)
+      // T388 round 8: `xargs ... bash /outside/script.sh` (a script FILE outside the project, not -c) is analyzed by the
+      // ordinary script recursion (readUnseenScript), like a direct `bash /outside/script.sh`; it is not a blanket mutator.
+      const safeScriptRunner =
+        SHELLS.test(inner) &&
+        !rest.some((a) => a === "-c" || /^-[A-Za-z]*c[A-Za-z]*$/.test(a)) &&
+        rest.some((a) => {
+          if (a.startsWith("-")) return false
+          const v = (expand(a).value ?? "").trim()
+          if (!(v.startsWith("/") && Boolean(rootAbs) && v !== rootAbs && !v.startsWith(`${rootAbs}/`))) return false
+          // Only a script path written through a variable in this command's heredoc ($D/chk2.sh); a literal outside
+          // script keeps the conservative fail-closed transform rule.
+          return heredocScriptTargets.some((raw) => {
+            if (!/[$`]/.test(raw)) return false
+            const ex = expand(raw)
+            return ((ex.value ?? ex.raw) ?? "").trim() === v
+          })
+        })
+      const xargsMutates = commandMutates(inner, rest) && !safeScriptRunner
+      const outsideBounded = feedBoundedOutsideStore(incomingFeed, cmdStdin)
       const incomingFind = [...incomingFeed].reverse().find((s) => s.name === "find")
       let findFeedFiltered = false
       if (incomingFind) {
@@ -4587,11 +4786,11 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         }
         // T388 re-review (d): a transform (tr/base64/rev/printf) feeding a mutating xargs is untrusted unless the
         // upstream analysis proved a bounded non-store source (e.g. printf '%s\n' src/file).
-        if (xargsMutates && incomingFeed.some((s) => transformStage(s.name)) && feedCouldNameStore(incomingFeed, cmdStdin)) {
+        if (xargsMutates && incomingFeed.some((s) => transformStage(s.name)) && feedCouldNameStore(incomingFeed, cmdStdin) && !outsideBounded) {
           addLiveFailClosed()
           return
         }
-        if (!haveInput && xargsMutates && feedCouldNameStore(incomingFeed, cmdStdin)) {
+        if (!haveInput && xargsMutates && feedCouldNameStore(incomingFeed, cmdStdin) && !outsideBounded) {
           // With -I, substitute a store path for the placeholder: allow when it only feeds reads or a destination outside the root.
           let safeDestination = false
           if (replace && rest.some((a) => a.includes(replace))) {
@@ -4609,7 +4808,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         if (haveInput) {
           // A read-only find (-maxdepth/-name/-newermt, no -delete/-exec/-fprint) does not write the paths xargs feeds it.
           const findSafe = inner === "find" && !rest.some((a) => /^-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)\b/.test(a))
-          if (!findSafe && xargsMutates && !fedNarrowed && !findFeedFiltered && (feed.some((p) => pathCanNameStore(p) || pathIsUnbounded(p)) || feedCouldNameStore(incomingFeed, cmdStdin))) {
+          const feedUnsafe = feed.some((p) => !wordBoundedOutside(p) && (pathCanNameStore(p) || pathIsUnbounded(p)))
+          if (!findSafe && xargsMutates && !fedNarrowed && !findFeedFiltered && !outsideBounded && (feedUnsafe || feedCouldNameStore(incomingFeed, cmdStdin))) {
             // A producer resolving into the project from a parent cwd must still be refused even though cwdReachesProject is false.
             const feedInProject = feed.some((p) => {
               const v = expand(p).value ?? p
@@ -4619,6 +4819,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
           }
           if (!findSafe) for (const p of feed) {
             if (t380Mode && fedNarrowed && REMOVERS.test(inner)) continue
+            // T388 round 8: a feed word proven outside the project (whole var from an outside-bounded producer) is not unbounded.
+            if (wordBoundedOutside(p)) continue
             write(p, 1, here, false, t380Mode ? !fedNarrowed : false)
           }
         }

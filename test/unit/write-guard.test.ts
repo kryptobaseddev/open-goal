@@ -1654,3 +1654,39 @@ test("T388 re-review round 5: git .. pathspecs, git grep -m, split printf, unres
     ["cd .. find folder name filtered", `cd .. && find ${base} -name run.json | grep -v zzz | xargs rm -rf`],
   ] as const) expect(live(command), tag).toBe(true)
 })
+
+test("T388 round 8: escapes in $(), ANSI-C cd, shift, wrapped shell heredocs, g-prefixed writers and ~- fail closed; outside lists stay allowed", () => {
+  const root = scratchDir()
+  mkdirSync(join(root, ".opencode", "goals", "demo"), { recursive: true })
+  mkdirSync(join(root, ".cleo", "goals", "demo"), { recursive: true })
+  mkdirSync(join(root, "src"), { recursive: true })
+  const run = (command: string) => targetPaths("shell", { command }, T360_ALL, [], T360_ARCHIVES, root)
+  const live = (command: string) => run(command).some((p) => [".opencode/goals", ".cleo/goals"].some((dir) => p === dir || p.startsWith(`${dir}/`)))
+  for (const [tag, command] of [
+    ["printf %b escape in substitution", "rm -rf $(printf %b '\\x2ecleo')/goals"],
+    ["printf quoted %b escape in substitution", "rm -rf $(printf '%b' '\\056cleo')/goals"],
+    ["cd printf escape substitution", "cd $(printf '\\x2ecleo') && rm -rf goals"],
+    ["cd ANSI-C", "cd $'\\x2ecleo' && rm -rf goals"],
+    ["cd quoted echo -e escape", "cd \"$(echo -e '\\x2ecleo')\" && rm -rf goals"],
+    ["shift then positional", 'set -- a .cleo; shift; rm -rf "$1"/goals'],
+    ["shift then unquoted positional", "set -- a .cleo; shift; rm -rf $1/goals"],
+    ["shift N then positional", 'set -- a .cleo/goals; shift 1; rm -rf "$1"'],
+    ["timeout heredoc shell", "timeout 5 sh <<EOF\nrm -rf .cleo/goals\nEOF"],
+    ["timeout -s9 heredoc bash", "timeout -s9 5 bash <<'EOF'\nrm -rf .opencode/goals\nEOF"],
+    ["stdbuf heredoc sh", "stdbuf -o0 sh <<EOF\nrm -rf .cleo/goals\nEOF"],
+    ["bash -c command-sub heredoc", 'bash -c "$(cat <<EOF\nrm -rf .cleo/goals\nEOF\n)"'],
+    ["gunlink", "gunlink .cleo/goals/demo/run.json"],
+    ["gchmod", "gchmod 000 .cleo/goals/demo/run.json"],
+    ["gtouch", "gtouch .cleo/goals/demo/run.json"],
+    ["gchown", "gchown x .cleo/goals/demo/run.json"],
+    ["~- outside deferral", "rm -rf ~-/.cleo/goals"],
+  ] as const) expect(live(command), tag).toBe(true)
+  for (const [tag, command] of [
+    ["find outside dir to read-only xargs sh", "/usr/bin/find '/var/tmp/ocg-outside-405/node_modules' -type l -print0 | xargs -0 -I{} sh -c 'printf \"%s\\t%s\\n\" \"$1\" \"$(readlink \"$1\")\"' _ {}"],
+    ["ls outside to transform perl du", "ls -d /var/tmp/ocg-outside-178/*/ | tr '\\n' '\\0' | xargs -0 -n1 -P4 perl -e 'alarm 100; exec \"du\",\"-xsk\",$ARGV[0]' > /tmp/du_wt.txt"],
+    ["grep outside dir list piped to rm", 'files=$(grep -rlF -- x /var/tmp/ocg-outside-463/snapshots 2>/dev/null); printf "%s\\n" "$files" | xargs rm -f'],
+    ["declared variable script heredoc xargs bash", "D=/var/tmp/ocg-outside-184; cat > $D/chk2.sh <<'E'\necho ok\nE\ntr '\\n' '\\0' < $D/list.txt | xargs -0 -n1 -P4 bash $D/chk2.sh > /tmp/out.txt"],
+  ] as const) expect(live(command), tag).toBe(false)
+  // A literal outside script path (not a variable-declared heredoc) still fails closed behind a transform.
+  expect(live("cat > /var/tmp/ocg-outside-189/cldes.sh <<'E'\necho ok\nE\ntr '\\n' '\\0' < /var/tmp/cl_go.txt | xargs -0 -n1 -P3 bash /var/tmp/ocg-outside-189/cldes.sh > /tmp/out.txt"), "literal outside script stays refused").toBe(true)
+})
