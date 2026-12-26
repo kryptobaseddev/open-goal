@@ -2591,6 +2591,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   let dotGlob = /(?:^|\s)\S*\([^)]*\bD\b[^)]*\)/.test(command)
   // Unresolved parameter expansions outside command substitutions are unbounded when they lead the path or sit in a directory component.
   const unprotectedParamExpansion = (word: string): boolean => {
+    // Inside parsed script/function bodies positional/unresolved args are runtime inputs; M4 applies to the command line itself.
+    if (depth > 0) return false
     let outside = ""
     for (let i = 0; i < word.length; ) {
       if (word[i] === "\\") { outside += word.slice(i, i + 2); i += 2; continue }
@@ -2628,7 +2630,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     // Outside-project targets are safe, but keep literal store-named paths (.opencode/.cleo) fail-closed rather than letting an outside cwd hide a store-looking write.
     if (/[$`*?[{\x01\x02\x05\x06]/.test(word) && !/(?:^|[^\w.-])\.(?:opencode|cleo)(?:\/|$)/.test(word) && wordOutsideProject(word, baseDir)) return
     // M4: any parameter expansion we cannot resolve is unbounded (unless the spelling itself already names a store, handled below).
-    if (unprotectedParamExpansion(word) && !wordInNonStoreSubdir(word, baseDir) && !goalsRel.some((d) => word.includes(d)) && !/(?:^|[^\w.-])\.(?:opencode|cleo)(?:\/|$)/.test(word)) {
+    if (reach > 0 && unprotectedParamExpansion(word) && !wordInNonStoreSubdir(word, baseDir) && !goalsRel.some((d) => word.includes(d)) && !/(?:^|[^\w.-])\.(?:opencode|cleo)(?:\/|$)/.test(word)) {
       addLiveFailClosed()
       return
     }
@@ -2678,20 +2680,6 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       // T388 review: a write target built from an unseen read/set/readarray/array value (even with a suffix like $a[0] or $D/x) fails closed.
       if (value === undefined && unknownVar) {
         if (!wordInNonStoreSubdir(word, baseDir)) addLiveFailClosed()
-        return
-      }
-      // Any parameter expansion we cannot resolve is unbounded (it can name the project root or a parent).
-      // Ignore expressions inside command substitutions (already analysed above) and targets whose spelling names a store.
-      let paramOutsideSubs = ""
-      for (let wi = 0; wi < word.length; ) {
-        if (word[wi] === "\\") { paramOutsideSubs += word.slice(wi, wi + 2); wi += 2; continue }
-        if (word[wi] === "$" && word[wi + 1] === "(") { const r = readCommandSub(word, wi + 1); wi = r.end + 1; continue }
-        if (word[wi] === "`") { const r = readBacktick(word, wi); wi = r.end + 1; continue }
-        paramOutsideSubs += word[wi++]
-      }
-      const paramHit = /\$(?:\{[^}]*\}|[A-Za-z_][A-Za-z0-9_]*|[0-9]+)/.exec(paramOutsideSubs)
-      if (value === undefined && paramHit && (paramHit.index === 0 || paramOutsideSubs.slice(0, paramHit.index).includes("/")) && !wordInNonStoreSubdir(word, baseDir) && !goalsRel.some((d) => word.includes(d)) && !/(?:^|[^\w.-])\.(?:opencode|cleo)(?:\/|$)/.test(word)) {
-        addLiveFailClosed()
         return
       }
       const spelling = value ?? raw
@@ -2762,6 +2750,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   // T388 lead ruling: an xargs stdin source counts only when its text says the store, or it is find/ls over . or a store parent,
   // or git ls-files without a pathspec outside the store, or an unseen direct stdin file. A pipeline of plain text filters does not.
   const hasUnresolvedParamRef = (raw: string): boolean => {
+    if (depth > 0) return false
     const re = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+)[^}]*\}|([A-Za-z_][A-Za-z0-9_]*|[0-9]+))/g
     let m: RegExpExecArray | null
     while ((m = re.exec(raw))) {
@@ -2775,7 +2764,6 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     const v = (ex.value ?? raw).replace(/^\.\//, "")
     // Any parameter expansion we could not resolve is unbounded (it can name the project root or a parent).
     if (hasUnresolvedParamRef(raw)) return true
-    if (ex.value === undefined && /[$`]/.test(raw)) return true
     if (v.startsWith("/") || v === "~+" || v === "~-" || v.startsWith("~+/") || v.startsWith("~-/") || v.split("/").includes("..")) return true
     if (v && v !== "." && here.base?.startsWith("/") && rootAbs) {
       const abs = canonicalAbs(join(here.base, v))
@@ -2787,7 +2775,6 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     const ex = expand(raw)
     const v = (ex.value ?? raw).replace(/^\.\//, "")
     if (hasUnresolvedParamRef(raw)) return true
-    if (ex.value === undefined && /[$`]/.test(raw)) return true
     // Absolute producers and any .. path can print paths outside a scoped subtree (including the store root); treat as unbounded.
     if (v.startsWith("/") || v === "~+" || v === "~-" || v.startsWith("~+/") || v.startsWith("~-/") || v.split("/").includes("..")) return true
     if (!v || v === "." || v === ".." || v.startsWith("../") || v === "/") return true
