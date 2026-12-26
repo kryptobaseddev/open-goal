@@ -94,9 +94,11 @@ function countLines(text: string, totals: Totals): void {
       continue // a transcript line we cannot parse is skipped, not counted
     }
     const parts: any[] = Array.isArray(entry?.content) ? entry.content : Array.isArray(entry?.message?.content) ? entry.message.content : []
-    if (String(entry?.type ?? entry?.role ?? entry?.message?.role ?? "") === "user") totals.ownerMessages += 1
+    const kind = String(entry?.type ?? entry?.role ?? entry?.message?.role ?? "")
+    // T399: a Pi session line is {"type":"message","message":{"role":...}}; its tool calls are `toolCall` blocks.
+    if (kind === "user" || (kind === "message" && entry?.message?.role === "user")) totals.ownerMessages += 1
     for (const part of parts) {
-      if (part?.type !== "tool_use" && part?.type !== "tool") continue
+      if (part?.type !== "tool_use" && part?.type !== "tool" && part?.type !== "toolCall") continue
       totals.toolCalls += 1
       if (PROGRESS_TOOLS.test(String(part?.name ?? ""))) totals.progressCall = true
     }

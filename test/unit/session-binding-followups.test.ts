@@ -41,7 +41,7 @@ function project(slugs: string[], entry: "source" | "built" = "source") {
     writeFileSync(join(root, ".opencode", "goals", id, "goal.yaml"), goalText(id))
   }
   const env = { ...(process.env as Record<string, string | undefined>) }
-  for (const key of ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID", "CLEO_GOAL_TICK_DEADLINE_MS", "CLEO_GOAL_TICK_TIMEOUT_MS"]) delete env[key]
+  for (const key of ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID", "PI_CODING_AGENT", "PI_SESSION_ID", "T3CODE_THREAD_ID", "CLEO_GOAL_TICK_DEADLINE_MS", "CLEO_GOAL_TICK_TIMEOUT_MS"]) delete env[key]
   env.CLEO_HOOK_PROVIDER = "claude-code"
   env.GIT_AUTHOR_NAME = env.GIT_AUTHOR_NAME ?? "test"
   env.GIT_AUTHOR_EMAIL = env.GIT_AUTHOR_EMAIL ?? "test@test.invalid"
@@ -71,6 +71,23 @@ function project(slugs: string[], entry: "source" | "built" = "source") {
 }
 
 describe("ocg claim picks the harness actually running, never another run's session (T345 AC2)", () => {
+  test.skipIf(!BUN)("a Pi shell (PI_CODING_AGENT=true) claims its Pi run by PI_SESSION_ID, even beside an inherited Claude session id (T399)", () => {
+    const f = project(["alpha", "beta"])
+    f.start("alpha", "ses_A")
+    f.start("beta", "ses_B")
+    const pi = { CLEO_HOOK_PROVIDER: "", PI_CODING_AGENT: "true", PI_SESSION_ID: "ses_B", CLAUDE_CODE_SESSION_ID: "ses_A" }
+    const r = f.bin(["claim", "--summary", "pi did it", "--evidence", "C1=ok"], pi)
+    expect(r.code).toBe(0)
+    expect(f.ledger("beta").some((l) => l.type === "claim")).toBe(true)
+    expect(f.ledger("alpha").some((l) => l.type === "claim")).toBe(false)
+    // A Pi shell with no PI_SESSION_ID borrows no other harness's session: the only-live-run fallback refuses a run bound elsewhere.
+    const g = project(["gamma"])
+    g.start("gamma", "ses_A")
+    const none = g.bin(["claim", "--summary", "pi?", "--evidence", "C1=ok"], { CLEO_HOOK_PROVIDER: "", PI_CODING_AGENT: "true", CLAUDE_CODE_SESSION_ID: "ses_A" })
+    expect(none.code).toBe(1)
+    expect(g.ledger("gamma").some((l) => l.type === "claim")).toBe(false)
+  })
+
   test.skipIf(!BUN)("both CLAUDE_CODE_SESSION_ID and CODEX_THREAD_ID set: the declared Codex claim lands on its Codex run, the declared Claude claim on its Claude run, and an undeclared environment refuses with the fix", () => {
     const f = project(["alpha", "beta"])
     f.start("alpha", "ses_A")

@@ -159,7 +159,7 @@ export type RunState = {
 
 /** T348: the in-process engine drives only a run recorded for the OpenCode harness (or an older run with no recorded
  *  harness whose latest turn line is not a tick's); a run recorded for a Stop-tick harness (claude, codex, kimi,
- *  hermes, antigravity, unknown) is driven by its tick, and the OpenCode engine must never admit, continue or pause
+ *  hermes, antigravity, pi, t3code, unknown) is driven by its tick, and the OpenCode engine must never admit, continue or pause
  *  it. T348 round 3: a harnessless run ticked by v0.9.4 or earlier is recognised by its latest turn line (type turn,
  *  kind tick) and treated as tick-driven. */
 export const opencodeDriven = (state: Pick<RunState, "harness">, events: readonly { type?: unknown; kind?: unknown }[] = []): boolean => {

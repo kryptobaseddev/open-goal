@@ -117,5 +117,10 @@
     "@aws-sdk/types": "3.974.6",
     "@aws-sdk/util-locate-window": "3.965.10",
     "@aws-sdk/xml-builder": "3.972.41"
+  },
+  "pi": {
+    "extensions": [
+      "./cli/pi-extension.js"
+    ]
   }
 }

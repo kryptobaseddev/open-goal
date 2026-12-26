@@ -7,6 +7,8 @@ import {
   KIMI_NO_CONTINUATION,
   KIMI_STOP_RETRIGGER_LIMIT,
   OPENCODE_ADAPTER,
+  PI_NO_VERIFIER,
+  T3CODE_NO_CONTINUATION,
   TICK_CAPABILITIES,
   adapterFor,
   capabilityList,
@@ -119,8 +121,9 @@ describe("the HarnessAdapter seam (C1)", () => {
       expect(adapter.capabilities.steering).toBe(name === "opencode")
       expect(adapter.capabilities.tools).toBe(name === "opencode")
       expect(adapter.capabilities.version).toBe(name === "opencode")
-      // OpenCode sees session events instead; Antigravity's Stop names no transcript (review of #164).
-      expect(adapter.capabilities.transcript).toBe(name !== "opencode" && name !== "antigravity")
+      // OpenCode sees session events instead; Antigravity's Stop names no transcript (review of #164); T3 Code keeps its
+      // thread in its own store (T399).
+      expect(adapter.capabilities.transcript).toBe(name !== "opencode" && name !== "antigravity" && name !== "t3code")
     }
   })
 
@@ -204,8 +207,16 @@ describe("the HarnessAdapter seam (C1)", () => {
     expect(antigravity.capabilities.verifier).toBe(false)
     expect(surfaces(antigravity).verification.kind).toBe("host-only")
     // every other tick harness can loop
-    for (const name of HARNESS_NAMES.filter((n) => n !== "opencode" && n !== "kimi" && n !== "antigravity")) expect(surfaces(adapterFor(name)).continuation.kind).not.toBe("none")
+    // T399: T3 Code has no turn-end hook of its own; the agent it runs continues through that agent's own Stop hook.
+    const t3code = adapterFor("t3code")
+    expect(surfaces(t3code).continuation).toEqual({ kind: "none", reason: T3CODE_NO_CONTINUATION })
+    expect(t3code.identity()).toEqual({ name: "t3code", version: null, capabilities: [] })
+    // T399: Pi continues through its extension's agent_before_settle answer, which reads the tick's block decision.
+    const pi = adapterFor("pi")
+    expect(surfaces(pi).continuation).toEqual({ kind: "stop-block", tail: "continue", reason: "keep going", payload: JSON.stringify({ decision: "block", reason: "keep going" }) })
+    expect(surfaces(pi).verification).toEqual({ kind: "host-only", reason: expect.stringContaining(PI_NO_VERIFIER) })
+    for (const name of HARNESS_NAMES.filter((n) => n !== "opencode" && n !== "kimi" && n !== "antigravity" && n !== "t3code")) expect(surfaces(adapterFor(name)).continuation.kind).not.toBe("none")
     // and claims a transcript, being the ones whose Stop payload names one
-    for (const name of ["claude", "codex", "hermes", "kimi", "unknown"] as const) expect(adapterFor(name).capabilities.transcript, name).toBe(true)
+    for (const name of ["claude", "codex", "hermes", "kimi", "pi", "unknown"] as const) expect(adapterFor(name).capabilities.transcript, name).toBe(true)
   })
 })

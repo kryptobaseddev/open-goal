@@ -7,7 +7,7 @@
 export type Status = "running" | "waiting" | "verifying" | "paused" | "blocked" | "needs_review" | "budget_limited" | "backstop_limited" | "complete" | "failed" | "aborted" | "superseded"
 export type CriterionStatus = "unknown" | "pass" | "fail" | "claimed" | "stale" | "disputed"
 export type StartProvenance = { actor?: string; onBehalfOf?: string; delegation?: string; source?: string; agent?: string }
-export type HarnessName = "opencode" | "claude" | "codex" | "hermes" | "kimi" | "antigravity" | "unknown"
+export type HarnessName = "opencode" | "claude" | "codex" | "hermes" | "kimi" | "antigravity" | "pi" | "t3code" | "unknown"
 export type HarnessIdentity = { name: HarnessName; version: string | null; capabilities: string[] | null; continuationLimit?: number; continuationDriver?: "orca" }
 export type CleoGate = "implemented" | "testsPassed" | "qaPassed"
 

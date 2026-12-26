@@ -10,9 +10,9 @@ import type { TailKind } from "../contract/render"
 import { CLAUDE_RUNNER, CODEX_RUNNER, claudeVerifierRun, codexVerifierRun, type ReadOnlyAgentRun } from "../verify/runner"
 
 /** The harnesses this seam names. `unknown` is a real answer, not a fallback. */
-export type HarnessName = "opencode" | "claude" | "codex" | "hermes" | "kimi" | "antigravity" | "unknown"
+export type HarnessName = "opencode" | "claude" | "codex" | "hermes" | "kimi" | "antigravity" | "pi" | "t3code" | "unknown"
 
-export const HARNESS_NAMES: readonly HarnessName[] = ["opencode", "claude", "codex", "hermes", "kimi", "antigravity", "unknown"]
+export const HARNESS_NAMES: readonly HarnessName[] = ["opencode", "claude", "codex", "hermes", "kimi", "antigravity", "pi", "t3code", "unknown"]
 
 /**
  * What a harness can deliver. Every key is a claim the adapter must be able to
@@ -318,6 +318,15 @@ function tickAdapterFor(name: DispatchedHarness): HarnessAdapter {
       continuation: (tail, reason) => ({ kind: "stop-block", tail, reason, payload: antigravityContinuation(reason) }),
       verification: { kind: "host-only", reason: `the tick has no session to spawn the independent verifier child in, and ${ANTIGRAVITY_NO_VERIFIER}` },
     }
+  if (name === "pi")
+    return { ...tick, capabilities: PI_CAPABILITIES, verification: { kind: "host-only", reason: `the tick has no session to spawn the independent verifier child in, and ${PI_NO_VERIFIER}` } }
+  if (name === "t3code")
+    return {
+      ...tick,
+      capabilities: T3CODE_CAPABILITIES,
+      identity: () => ({ name, version: null, capabilities: capabilityList(T3CODE_CAPABILITIES) }),
+      continuation: () => ({ kind: "none", reason: T3CODE_NO_CONTINUATION }),
+    }
   if (name !== "kimi") return tick
   // Declared, not accidental: no continuation capability or surface, and the identity records the limit for a reader of the run.
   return {
@@ -333,15 +342,60 @@ function tickAdapterFor(name: DispatchedHarness): HarnessAdapter {
   }
 }
 
+/**
+ * T399: Pi (@earendil-works/pi-coding-agent). Pi has no shell hooks; its turn-end surface is an extension event, and this
+ * package ships the extension (cli/pi-extension.js, loaded through the package's `pi` manifest). At
+ * `agent_before_settle`, "the final actionable boundary" where a handler "can append session entries and request one
+ * continuation" (Pi docs/extensions.md, 1.12.0), it runs this tick and, on a block, returns the reason as a message with
+ * `continue: true`: Pi sends it to the model as the next user turn (observed with a local fake provider). The tick knows
+ * it runs under Pi from PI_CODING_AGENT=true, which Pi's CLI and RPC entry points set and children inherit (Pi
+ * docs/environment-variables.md, "Process Marker"). The payload names Pi's session id and its JSONL session file, whose
+ * `toolCall` blocks and user messages the tick mines (src/engine/tick-record.ts). Pi can register tools and show dialogs
+ * from an extension, but neither is built here, and no read-only `pi -p` verifier runner is, so those stay undeclared.
+ */
+export const PI_AGENT_ENV = "PI_CODING_AGENT"
+
+export const PI_CAPABILITIES: HarnessCapabilities = { ...TICK_CAPABILITIES }
+
+/** Why the Pi adapter has no verifier here. */
+export const PI_NO_VERIFIER = "no read-only pi -p runner is built for the independent verifier"
+
+/**
+ * T399: T3 Code is a host for other agents (Codex, Claude Code, Cursor, ACP agents, Pi). It sets T3CODE_THREAD_ID in the
+ * environment of the agent processes it launches: its Pi adapter, its Muse adapter and its ACP agents' MCP processes (the
+ * t3 0.1.17 binary's launchers, `{...environment, T3CODE_THREAD_ID: threadId}`). It has no
+ * turn-end hook of its own: a goal is continued by the Stop hook of the agent T3 runs, and that hook names its own harness
+ * (CLEO_HOOK_PROVIDER, or Pi's marker), which wins over this one. What is left (an agent inside T3 with no Stop hook) is
+ * named t3code, with no continuation unless a driver is declared (OCGOAL_CONTINUATION_DRIVER), and no transcript: T3 keeps
+ * the thread in its own store, readable over its MCP server (t3_thread_read), not as a file a Stop payload names.
+ */
+export const T3CODE_THREAD_ENV = "T3CODE_THREAD_ID"
+
+export const T3CODE_CAPABILITIES: HarnessCapabilities = { ...TICK_CAPABILITIES, continuation: false, transcript: false }
+
+/** Why the T3 Code adapter has no continuation surface of its own. */
+export const T3CODE_NO_CONTINUATION =
+  "T3 Code has no turn-end hook of its own: the agent it runs continues a goal through that agent's own Stop hook (Claude Code, Codex, Kimi, Pi), which names that harness instead"
+
+const marked = (env: Record<string, string | undefined>, key: string): boolean => typeof env[key] === "string" && env[key]!.trim() !== ""
+
 /** The tick adapter for the harness the dispatcher or hook environment declared (default: the real env). T401: a harness
  *  that cannot continue itself gains continuation through a declared external driver; one that can keeps its own surface. */
 export function tickAdapter(env: Record<string, string | undefined> = process.env): HarnessAdapter {
   const named = harnessFromHookProvider(env[CLEO_HOOK_PROVIDER])
   // T397: Antigravity's hook process carries ANTIGRAVITY_CONVERSATION_ID (CLEO has no Stop provider value for it yet).
+  // T399: Pi's extension-spawned tick carries PI_CODING_AGENT=true; T3 Code's agents carry T3CODE_THREAD_ID. The agent's own
+  // marker wins over the host's: Pi inside T3 Code is Pi, whose extension continues it.
   const base =
-    named === "unknown" && typeof env[ANTIGRAVITY_CONVERSATION_ENV] === "string" && env[ANTIGRAVITY_CONVERSATION_ENV]!.trim()
-      ? tickAdapterFor("antigravity")
-      : tickAdapterFor(named)
+    named !== "unknown"
+      ? tickAdapterFor(named)
+      : marked(env, ANTIGRAVITY_CONVERSATION_ENV)
+        ? tickAdapterFor("antigravity")
+        : env[PI_AGENT_ENV]?.trim() === "true"
+          ? tickAdapterFor("pi")
+          : marked(env, T3CODE_THREAD_ENV)
+            ? tickAdapterFor("t3code")
+            : tickAdapterFor("unknown")
   const declared = declaredDriver(env)
   if (base.capabilities.continuation || !declared) return base
   return declared.driver ? withDriver(base, declared.driver) : { ...base, continuationError: declared.error }

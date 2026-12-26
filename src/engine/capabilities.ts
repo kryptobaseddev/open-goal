@@ -20,6 +20,8 @@ export const HARNESS_LABEL: Record<HarnessName, string> = {
   kimi: "Kimi Code",
   hermes: "Hermes",
   antigravity: "Antigravity",
+  pi: "Pi",
+  t3code: "T3 Code",
   unknown: "An unnamed harness (CLEO's Stop dispatcher declared none)",
 }
 

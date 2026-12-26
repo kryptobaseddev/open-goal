@@ -424,6 +424,10 @@ function harnessSessionFromEnv(declaredHarness: string): { session?: string; amb
   // T372: Kimi Code injects KIMI_CODE_SESSION_ID into Bash tool child processes (kimi-code 2.10.1); read it for Kimi
   // only, never borrow another harness's session id, and still treat it as absent when unset.
   if (declaredHarness === "kimi") return { session: first("KIMI_CODE_SESSION_ID") }
+  // T399: Pi injects PI_SESSION_ID into its bash tool's commands (Pi docs/environment-variables.md); T3 Code sets
+  // T3CODE_THREAD_ID for the agents it runs.
+  if (declaredHarness === "pi") return { session: first("PI_SESSION_ID") }
+  if (declaredHarness === "t3code") return { session: first("T3CODE_THREAD_ID") }
   const named = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID"]
     .map((key) => ({ key, value: process.env[key]?.trim() ?? "" }))
     .filter((x) => x.value)
@@ -643,7 +647,7 @@ if (sub === "archive") {
   if (picked.ambiguous) refuseArchive(`ambiguous harness session: ${picked.ambiguous} are all set and CLEO_HOOK_PROVIDER names no harness; set CLEO_HOOK_PROVIDER to the harness running this archive`)
   const callers = [picked.session, process.env.OPENCODE_SESSION_ID?.trim()].filter((s): s is string => Boolean(s))
   // The own-session guard reads every session variable a harness may export, not only the declared harness's.
-  const anySession = ["OPENCODE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID"]
+  const anySession = ["OPENCODE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "PI_SESSION_ID", "T3CODE_THREAD_ID"]
     .map((key) => process.env[key]?.trim())
     .filter((s): s is string => Boolean(s))
   const actor = { by: callers.length ? "owner-cli" : "unknown", ...(callers.length ? { actorSessionID: callers[0] } : {}), source: "ocg-archive" }
