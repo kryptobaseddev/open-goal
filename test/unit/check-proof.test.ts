@@ -53,7 +53,9 @@ test("unchanged committed Kimi proof passes checkProof", () => {
   // that single history error is a checkout artifact, not a proof failure. Every other check must be clean.
   const commitProbe = Bun.spawnSync(["git", "rev-parse", "--verify", "89a8fd63b2989876e2e648cd5a16736608ddb8a3^{commit}"], { cwd: REPO, stdout: "pipe", stderr: "pipe" })
   const shallow = commitProbe.exitCode !== 0
-  const errors = forgedCheck(() => {}).filter((e) => !(shallow && /^openGoal\.commit [0-9a-f]+ is not a commit/.test(e)))
+  // T413: only the proof's historical commit (sha 89a8fd6...) is tolerated when the clone lacks history.
+  const historical = "openGoal.commit 89a8fd63b2989876e2e648cd5a16736608ddb8a3 is not a commit in this repository"
+  const errors = forgedCheck(() => {}).filter((e) => !(shallow && e === historical))
   expect(errors).toEqual([])
 })
 
@@ -124,10 +126,49 @@ test("forgery: continuation textDelivered set to hello is refused", () => {
   const errors = forgedCheck(({ proof }) => { proof.harnessRun.delivery.driverContinuation.textDelivered = "hello" })
   const text = errors.join("\n")
   expect(text).toContain("differs from the archived drive prompt")
-  expect(text).toContain("does not appear in the saved screen lines")
+  expect(text).toContain("does not exactly match the saved screen lines")
 })
 
 test("forgery: empty screen lines are refused", () => {
   const errors = forgedCheck(({ proof }) => { proof.harnessRun.delivery.evidence.screenLines = [] })
-  expect(errors.join("\n")).toContain("does not appear in the saved screen lines")
+  expect(errors.join("\n")).toContain("does not exactly match the saved screen lines")
+})
+
+test("T413 forgery: a duplicate drive-result in ledger and harnessRun.driver is refused", () => {
+  const errors = forgedCheck(({ proof }) => {
+    const events = proof.ledger as any[]
+    const result = events.find((e) => e.type === "drive-result")
+    events.push({ ...result })
+    proof.harnessRun.driver.push({ ...proof.harnessRun.driver.find((d: any) => d.type === "drive-result") })
+  })
+  const text = errors.join("\n")
+  expect(text).toContain("expected exactly one drive-result event")
+  expect(text).toContain("harnessRun.driver must contain exactly one driving and one drive-result event")
+})
+
+test("T413 forgery: a second driving line for a different turn is refused", () => {
+  const errors = forgedCheck(({ proof }) => {
+    const events = proof.ledger as any[]
+    const driving = events.find((e) => e.type === "driving")
+    events.push({ ...driving, turn: 7, t: driving.t + 5 })
+    proof.harnessRun.driver.push({ ...proof.harnessRun.driver.find((d: any) => d.type === "driving"), turn: 7, t: driving.t + 5 })
+  })
+  const text = errors.join("\n")
+  expect(text).toContain("expected exactly one driving event")
+  expect(text).toContain("harnessRun.driver must contain exactly one driving and one drive-result event")
+})
+
+test("T413 forgery: extra text appended to screenLines is refused", () => {
+  const errors = forgedCheck(({ proof }) => { proof.harnessRun.delivery.evidence.screenLines.push("forged extra text") })
+  expect(errors.join("\n")).toContain("unrecognized line(s) after the continuation block")
+})
+
+test("T413 forgery: terminal edited consistently everywhere but run.json driver.terminal is refused", () => {
+  const errors = forgedCheck(({ proof }) => {
+    const forged = "term_forged"
+    proof.harnessRun.terminal = forged
+    for (const e of proof.ledger as any[]) if (e.type === "driving" || e.type === "drive-result") e.terminal = forged
+    for (const d of proof.harnessRun.driver) d.terminal = forged
+  })
+  expect(errors.join("\n")).toContain("does not match run.json driver.terminal")
 })
