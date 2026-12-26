@@ -190,10 +190,16 @@ describe("the HarnessAdapter seam (C1)", () => {
     expect(KIMI_NO_CONTINUATION).toContain("re-trigger once")
     expect(kimi.identity()).toEqual({ name: "kimi", version: null, capabilities: ["transcript"], continuationLimit: KIMI_STOP_RETRIGGER_LIMIT })
     expect(KIMI_STOP_RETRIGGER_LIMIT).toBe(1)
-    // Review of #164: Antigravity is the other one. Its Stop answers `{"decision":"continue"}`, which the dispatcher's block
-    // cannot speak, so it claims no continuation; and it claims no transcript.
+    // Review of #164 + T397: Antigravity's Stop answers `{"decision":"continue"}`, and the adapter emits that exact
+    // decision from the tick; it still claims no transcript and no verifier.
     const antigravity = adapterFor("antigravity")
-    expect(surfaces(antigravity).continuation).toEqual({ kind: "none", reason: expect.stringContaining('"decision":"continue"') })
+    expect(surfaces(antigravity).continuation).toEqual({
+      kind: "stop-block",
+      tail: "continue",
+      reason: "keep going",
+      payload: JSON.stringify({ decision: "continue", reason: "keep going" }),
+    })
+    expect(antigravity.capabilities.continuation).toBe(true)
     expect(antigravity.capabilities.transcript).toBe(false)
     expect(antigravity.capabilities.verifier).toBe(false)
     expect(surfaces(antigravity).verification.kind).toBe("host-only")

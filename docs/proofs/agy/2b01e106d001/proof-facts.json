@@ -1,0 +1,324 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-26T02:12:25.434Z",
+  "ok": false,
+  "openGoal": {
+    "commit": "1a6b31e043c935a29c58eb305995b25be1b28fe9",
+    "describe": "v0.14.7-35-g1a6b31e",
+    "dirty": false,
+    "diffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "status": []
+  },
+  "harness": "agy",
+  "harnessVersion": "1.6.4",
+  "slug": "t003",
+  "runId": "2b01e106d001",
+  "lock": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+  "sessionID": "d3e0428b-1124-4a27-a6ee-2c3611595072",
+  "recordedHarness": {
+    "name": "antigravity",
+    "version": null,
+    "capabilities": null
+  },
+  "goal": {
+    "status": "complete",
+    "verdict": {
+      "passed": true,
+      "lines": [
+        "All required criteria passed."
+      ],
+      "at": 1798251141933,
+      "turn": 2
+    },
+    "criteria": {
+      "C1": {
+        "status": "pass",
+        "by": "host",
+        "at": 1798251141933,
+        "detail": "proof.txt exists",
+        "rejections": 0
+      },
+      "C2": {
+        "status": "pass",
+        "by": "host",
+        "at": 1798251141933,
+        "detail": "proof.txt contains the expected text",
+        "rejections": 0
+      },
+      "C3": {
+        "status": "pass",
+        "by": "host",
+        "at": 1798251141933,
+        "detail": "second.txt exists",
+        "rejections": 0
+      },
+      "C4": {
+        "status": "pass",
+        "by": "host",
+        "at": 1798251141933,
+        "detail": "second.txt contains the expected text",
+        "rejections": 0
+      }
+    }
+  },
+  "ledger": [
+    {
+      "t": 1798251090012,
+      "type": "kickoff-triage",
+      "surface": "start:command",
+      "decision": "new",
+      "mode": "new",
+      "sessionID": "d3e0428b-1124-4a27-a6ee-2c3611595072"
+    },
+    {
+      "t": 1798251090061,
+      "type": "start",
+      "runId": "2b01e106d001",
+      "sessionID": "d3e0428b-1124-4a27-a6ee-2c3611595072",
+      "source": "command",
+      "lock": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+      "commit": "ce5f2c3629c87a2078cbfd2c7d1043acf5acff8f",
+      "parentSessionID": "ses_d507eca55ffeW1mlzU0uXybVQU",
+      "harness": {
+        "name": "unknown",
+        "version": null,
+        "capabilities": null
+      },
+      "boundSessionID": "d3e0428b-1124-4a27-a6ee-2c3611595072",
+      "boundHarness": "unknown",
+      "actorSessionID": "ses_20261226021114_4a68c9",
+      "provenance": {
+        "actor": "ses_20261226021114_4a68c9",
+        "onBehalfOf": "owner",
+        "delegation": "agent-role",
+        "source": "command"
+      },
+      "authority": "guardrail",
+      "contractProvider": "cleocode-core@2026.12.18"
+    },
+    {
+      "t": 1798251110502,
+      "type": "claim",
+      "turn": 0,
+      "source": "ocg-claim",
+      "evidence": 4
+    },
+    {
+      "t": 1798251118857,
+      "type": "harness",
+      "name": "antigravity",
+      "version": null,
+      "capabilities": null,
+      "source": "tick",
+      "previous": "unknown"
+    },
+    {
+      "t": 1798251118857,
+      "type": "turn",
+      "turn": 1,
+      "kind": "tick",
+      "boundSessionID": "d3e0428b-1124-4a27-a6ee-2c3611595072",
+      "tools": 0,
+      "activity": false,
+      "changed": true,
+      "progress": true,
+      "noProgress": 0
+    },
+    {
+      "t": 1798251118863,
+      "type": "verify-start",
+      "source": "claim",
+      "turn": 1,
+      "by": "tick",
+      "revision": 4,
+      "token": "25627:1798251118806:vex090lt2wn",
+      "pid": 25627,
+      "deadlineAt": 1798251148784.049
+    },
+    {
+      "t": 1798251133990,
+      "type": "claim",
+      "turn": 1,
+      "source": "ocg-claim",
+      "evidence": 4
+    },
+    {
+      "t": 1798251141966,
+      "type": "turn",
+      "turn": 2,
+      "kind": "tick",
+      "boundSessionID": "d3e0428b-1124-4a27-a6ee-2c3611595072",
+      "tools": 0,
+      "activity": false,
+      "changed": true,
+      "progress": true,
+      "noProgress": 0
+    },
+    {
+      "t": 1798251141972,
+      "type": "verify-start",
+      "source": "claim",
+      "turn": 2,
+      "by": "tick",
+      "revision": 8,
+      "token": "31802:1798251141933:3z7zov260ss",
+      "pid": 31802,
+      "deadlineAt": 1798251171908.607
+    },
+    {
+      "t": 1798251142007,
+      "type": "complete",
+      "turn": 2
+    }
+  ],
+  "cleo": {
+    "saga": "T001",
+    "epic": "T002",
+    "task": "T003",
+    "taskStatus": "pending",
+    "verification": {
+      "passed": false,
+      "round": 1,
+      "gates": {
+        "implemented": false,
+        "testsPassed": false,
+        "qaPassed": false
+      },
+      "lastAgent": null,
+      "lastUpdated": null,
+      "failureLog": [],
+      "initializedAt": "2026-12-26T02:11:16.377Z"
+    },
+    "close": {
+      "taskId": "T003",
+      "alreadyDone": false,
+      "recordedGates": [],
+      "satisfied": [],
+      "open": [
+        {
+          "alias": "AC1",
+          "blocker": "cleo verify refused (E_SIGNING_UNAUTHORIZED): E_SIGNING_UNAUTHORIZED: caller pid=32141 has no registered ancestor root on this signing broker."
+        },
+        {
+          "alias": "AC2",
+          "blocker": "cleo verify refused (E_SIGNING_UNAUTHORIZED): E_SIGNING_UNAUTHORIZED: caller pid=32141 has no registered ancestor root on this signing broker."
+        }
+      ],
+      "ready": false,
+      "completion": null
+    },
+    "install": {
+      "harness": "agy",
+      "delivery": {
+        "provider": "manual-workspace-hook",
+        "target": "<TMPDIR>/ocg-prove-agy-RexqWh/project/.agents/hooks.json",
+        "status": "installed",
+        "note": "CLEO has no antigravity Stop provider yet (cleocode T15744); the hook observes env and runs `ocg tick` with AGY's native continue decision passed through unchanged"
+      }
+    }
+  },
+  "hookObservations": [
+    {
+      "provider": "antigravity",
+      "hookCwd": ".agents",
+      "env": {
+        "ANTIGRAVITY_CONVERSATION_ID": "<redacted>",
+        "CLEO_ASK_ENFORCE": "<redacted>",
+        "CLEO_DIR": "<redacted>",
+        "CLEO_HEAVY_COMMAND_HOOK": "<redacted>",
+        "CLEO_HOME": "<redacted>"
+      },
+      "envKeys": [
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "CLEO_ASK_ENFORCE",
+        "CLEO_DIR",
+        "CLEO_HEAVY_COMMAND_HOOK",
+        "CLEO_HOME"
+      ],
+      "envKeyCount": 118,
+      "stdinKeys": [
+        "artifactDirectoryPath",
+        "continuationActive",
+        "conversationId",
+        "cwd",
+        "error",
+        "executionNum",
+        "fullyIdle",
+        "hookEventName",
+        "lastUserInput",
+        "modelName",
+        "rootConversationId",
+        "terminationReason",
+        "transcriptPath",
+        "workspacePaths"
+      ],
+      "decision": "continue",
+      "stdoutBytes": 642
+    },
+    {
+      "provider": "antigravity",
+      "hookCwd": ".agents",
+      "env": {
+        "ANTIGRAVITY_CONVERSATION_ID": "<redacted>",
+        "CLEO_ASK_ENFORCE": "<redacted>",
+        "CLEO_DIR": "<redacted>",
+        "CLEO_HEAVY_COMMAND_HOOK": "<redacted>",
+        "CLEO_HOME": "<redacted>"
+      },
+      "envKeys": [
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "CLEO_ASK_ENFORCE",
+        "CLEO_DIR",
+        "CLEO_HEAVY_COMMAND_HOOK",
+        "CLEO_HOME"
+      ],
+      "envKeyCount": 118,
+      "stdinKeys": [
+        "artifactDirectoryPath",
+        "continuationActive",
+        "conversationId",
+        "cwd",
+        "error",
+        "executionNum",
+        "fullyIdle",
+        "hookEventName",
+        "lastUserInput",
+        "modelName",
+        "rootConversationId",
+        "terminationReason",
+        "transcriptPath",
+        "workspacePaths"
+      ],
+      "decision": "empty",
+      "stdoutBytes": 0
+    }
+  ],
+  "harnessRun": {
+    "command": "agy -p ... --conversation <id> --output-format json",
+    "exitCode": 0,
+    "conversationID": "d3e0428b-1124-4a27-a6ee-2c3611595072",
+    "status": "SUCCESS",
+    "response": "Turn 1 complete: created [proof.txt](file://<TMPDIR>/ocg-prove-agy-RexqWh/project/proof.txt), committed (`b97dd97`), and submitted the `ocg claim` for `t003`. Waiting for host verification.\nDONE\n"
+  },
+  "blockers": [
+    {
+      "stage": "close",
+      "code": "E_SIGNING_UNAUTHORIZED",
+      "message": "AC1: cleo verify refused (E_SIGNING_UNAUTHORIZED): E_SIGNING_UNAUTHORIZED: caller pid=32141 has no registered ancestor root on this signing broker.; AC2: cleo verify refused (E_SIGNING_UNAUTHORIZED): E_SIGNING_UNAUTHORIZED: caller pid=32141 has no registered ancestor root on this signing broker.",
+      "blockedBy": "T15833"
+    }
+  ],
+  "disclosures": {
+    "hostEnv": {
+      "values": {
+        "CLEO_AGENT_ROLE": "orchestrator",
+        "CLEO_ASK_ENFORCE": "off",
+        "CLEO_HEAVY_COMMAND_HOOK": "off"
+      },
+      "appliedTo": {
+        "cleoCli": "all proof-project cleo CLI calls including cleo goal close",
+        "workerRuns": "harness worker runs too: CLEO_AGENT_ROLE is removed from the tick-harness worker launch env (not injected for the OpenCode host); CLEO_ASK_ENFORCE=off and CLEO_HEAVY_COMMAND_HOOK=off also apply to harness worker runs"
+      }
+    }
+  }
+}

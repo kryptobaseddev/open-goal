@@ -1,0 +1,418 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-26T02:11:08.204Z",
+  "ok": false,
+  "harness": "codex",
+  "harnessVersion": "codex-cli 0.180.0",
+  "recordedHarness": {
+    "name": "codex",
+    "version": null,
+    "capabilities": null
+  },
+  "openGoal": {
+    "commit": "1a6b31e043c935a29c58eb305995b25be1b28fe9",
+    "describe": "v0.14.7-35-g1a6b31e",
+    "dirty": false,
+    "diffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "status": []
+  },
+  "slug": "t003",
+  "runId": "2b01d5d35001",
+  "lock": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+  "sessionID": "01a2b01d-47ad-74f0-8956-63c16d152157",
+  "goal": {
+    "status": "complete",
+    "verdict": {
+      "passed": true,
+      "lines": [
+        "All required criteria passed."
+      ],
+      "at": 1798251064400,
+      "turn": 2
+    },
+    "criteria": {
+      "C1": {
+        "status": "pass",
+        "by": "host",
+        "at": 1798251064400,
+        "detail": "proof.txt exists",
+        "rejections": 0
+      },
+      "C2": {
+        "status": "pass",
+        "by": "host",
+        "at": 1798251064400,
+        "detail": "proof.txt contains the expected text",
+        "rejections": 0
+      },
+      "C3": {
+        "status": "pass",
+        "by": "host",
+        "at": 1798251064400,
+        "detail": "second.txt exists",
+        "rejections": 0
+      },
+      "C4": {
+        "status": "pass",
+        "by": "host",
+        "at": 1798251064400,
+        "detail": "second.txt contains the expected text",
+        "rejections": 0
+      }
+    }
+  },
+  "ledger": [
+    {
+      "t": 1798251044130,
+      "type": "kickoff-triage",
+      "surface": "start:command",
+      "decision": "new",
+      "mode": "new",
+      "sessionID": "01a2b01d-47ad-74f0-8956-63c16d152157"
+    },
+    {
+      "t": 1798251044185,
+      "type": "start",
+      "runId": "2b01d5d35001",
+      "sessionID": "01a2b01d-47ad-74f0-8956-63c16d152157",
+      "source": "command",
+      "lock": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+      "commit": "7af5453da4a1cf116b301f3e5638f5acf0d89d2d",
+      "parentSessionID": "ses_d507eca55ffeW1mlzU0uXybVQU",
+      "harness": {
+        "name": "unknown",
+        "version": null,
+        "capabilities": null
+      },
+      "boundSessionID": "01a2b01d-47ad-74f0-8956-63c16d152157",
+      "boundHarness": "unknown",
+      "actorSessionID": "ses_20261226021034_f482bf",
+      "provenance": {
+        "actor": "ses_20261226021034_f482bf",
+        "onBehalfOf": "owner",
+        "delegation": "agent-role",
+        "source": "command"
+      },
+      "authority": "guardrail",
+      "contractProvider": "cleocode-core@2026.12.18"
+    },
+    {
+      "t": 1798251052191,
+      "type": "claim",
+      "turn": 0,
+      "source": "ocg-claim",
+      "evidence": 4
+    },
+    {
+      "t": 1798251056106,
+      "type": "harness",
+      "name": "codex",
+      "version": null,
+      "capabilities": null,
+      "source": "tick",
+      "previous": "unknown"
+    },
+    {
+      "t": 1798251056106,
+      "type": "turn",
+      "turn": 1,
+      "kind": "tick",
+      "boundSessionID": "01a2b01d-47ad-74f0-8956-63c16d152157",
+      "tools": 0,
+      "activity": false,
+      "changed": true,
+      "progress": true,
+      "noProgress": 0
+    },
+    {
+      "t": 1798251056111,
+      "type": "verify-start",
+      "source": "claim",
+      "turn": 1,
+      "by": "tick",
+      "revision": 4,
+      "token": "8229:1798251056049:gsieohww9d5",
+      "pid": 8229,
+      "deadlineAt": 1798251085932
+    },
+    {
+      "t": 1798251062120,
+      "type": "claim",
+      "turn": 1,
+      "source": "ocg-claim",
+      "evidence": 4
+    },
+    {
+      "t": 1798251064440,
+      "type": "turn",
+      "turn": 2,
+      "kind": "tick",
+      "boundSessionID": "01a2b01d-47ad-74f0-8956-63c16d152157",
+      "tools": 0,
+      "activity": false,
+      "changed": true,
+      "progress": true,
+      "noProgress": 0
+    },
+    {
+      "t": 1798251064446,
+      "type": "verify-start",
+      "source": "claim",
+      "turn": 2,
+      "by": "tick",
+      "revision": 8,
+      "token": "10443:1798251064400:c5nrqmoxnsi",
+      "pid": 10443,
+      "deadlineAt": 1798251094278
+    },
+    {
+      "t": 1798251064493,
+      "type": "complete",
+      "turn": 2
+    }
+  ],
+  "cleo": {
+    "saga": "T001",
+    "epic": "T002",
+    "task": "T003",
+    "taskStatus": "pending",
+    "verification": {
+      "passed": false,
+      "round": 1,
+      "gates": {
+        "implemented": false,
+        "testsPassed": false,
+        "qaPassed": false
+      },
+      "lastAgent": null,
+      "lastUpdated": null,
+      "failureLog": [],
+      "initializedAt": "2026-12-26T02:10:36.711Z"
+    },
+    "close": {
+      "taskId": "T003",
+      "alreadyDone": false,
+      "recordedGates": [],
+      "satisfied": [],
+      "open": [
+        {
+          "alias": "AC1",
+          "blocker": "cleo verify refused (E_SIGNING_UNAUTHORIZED): E_SIGNING_UNAUTHORIZED: caller pid=10707 has no registered ancestor root on this signing broker."
+        },
+        {
+          "alias": "AC2",
+          "blocker": "cleo verify refused (E_SIGNING_UNAUTHORIZED): E_SIGNING_UNAUTHORIZED: caller pid=10707 has no registered ancestor root on this signing broker."
+        }
+      ],
+      "ready": false,
+      "completion": null
+    },
+    "install": {
+      "harness": "codex",
+      "bin": "<TMPDIR>/ocg-prove-codex-e20U1u/bin/cleo-goal",
+      "delivery": {
+        "provider": "codex",
+        "status": "installed",
+        "target": "<TMPDIR>/ocg-prove-codex-e20U1u/codex-home/hooks.json"
+      }
+    }
+  },
+  "store": {
+    "dir": "docs/proofs/codex/2b01d5d35001",
+    "files": [
+      {
+        "path": "cleo-task.json",
+        "sha256": "5658a37e272207a016e93ba40dfc2e48b89bada766a1c1b673b14258b3061021",
+        "bytes": 2535
+      },
+      {
+        "path": "cleo.db.gz",
+        "sha256": "0d866b0e11e5d1979bc8e22c16cd262ea9181476ac17fc3d473dcf84c6faff46",
+        "bytes": 105870
+      },
+      {
+        "path": "evidence/2b01d5d35001/contract.json",
+        "sha256": "3eca9bf5a13b7b65017869891623ce2e7d3b8548bd45094cea494a5f24d4dcdf",
+        "bytes": 1702
+      },
+      {
+        "path": "evidence/2b01d5d35001/contract.yaml",
+        "sha256": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+        "bytes": 1519
+      },
+      {
+        "path": "evidence/2b01d5d35001/verify-tick-1.json",
+        "sha256": "c8caefb01b8852a58bcc2a38bd2aeec6487c4a202fbab259cb4caf0a58feac3e",
+        "bytes": 830
+      },
+      {
+        "path": "evidence/2b01d5d35001/verify-tick-2.json",
+        "sha256": "61b72655a155e295fb44764a36ee9baccb18149255adde1d4ad5c863e666547f",
+        "bytes": 636
+      },
+      {
+        "path": "goal.yaml",
+        "sha256": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+        "bytes": 1519
+      },
+      {
+        "path": "hook-observations.jsonl",
+        "sha256": "fc64ca849f83a8afc9eea5a905d51dd164307215b6b0e65c66f1f2f6ba0b1f44",
+        "bytes": 892
+      },
+      {
+        "path": "ledger.jsonl",
+        "sha256": "75b23c617a9b45cf303f7351a40c340720e4e5ab89e1ae6782845dcda239291e",
+        "bytes": 1878
+      },
+      {
+        "path": "outcome.json",
+        "sha256": "63ec77100e8a06f92de067f7373b6439d9fe84a671b43332c38a2b87bf7ca84c",
+        "bytes": 1188
+      },
+      {
+        "path": "probe.stale.json",
+        "sha256": "4fab56b766f9544716c1f57d1b63536d77ecf6366b8b484744a5450b2dbb9828",
+        "bytes": 6482
+      },
+      {
+        "path": "probe.state.json",
+        "sha256": "db69c3df43565387d2440aa2aa66e7ed5b526711f35a2b428ed1271151ad3fba",
+        "bytes": 23
+      },
+      {
+        "path": "probe.trees.json",
+        "sha256": "0aafb658c28213e57c46309f2516b07738a46bd575238b4a0e11360bfd908d00",
+        "bytes": 147
+      },
+      {
+        "path": "proof-facts.json",
+        "sha256": "6ed564ef026f1dcdf976e16f4ab1aee4bc6cfa34f6c5cee7e1e2ab024d5e8471",
+        "bytes": 8173
+      },
+      {
+        "path": "proof-repo.bundle",
+        "sha256": "86c917c440c88789c16d028d6e43e95adf98e90cdbd1a2618d29b4e48de1cacd",
+        "bytes": 11566
+      },
+      {
+        "path": "proof.txt",
+        "sha256": "43cb7d808205b5f809a6988c15d75f09afcd75607ea0c69c7e85110d7f4e3022",
+        "bytes": 11
+      },
+      {
+        "path": "run.json",
+        "sha256": "4958f57950a8ec4ff417e2d2dec0d536d64319141d4efecb2533be239278133f",
+        "bytes": 2762
+      },
+      {
+        "path": "second.txt",
+        "sha256": "412cbf322ee0812e0757483446e015420eb2330bd68a0fdcb29d8f1471b3f7c4",
+        "bytes": 8
+      }
+    ]
+  },
+  "repo": {
+    "bundle": "proof-repo.bundle",
+    "sha256": "86c917c440c88789c16d028d6e43e95adf98e90cdbd1a2618d29b4e48de1cacd",
+    "bytes": 11566
+  },
+  "hookObservations": [
+    {
+      "provider": "codex",
+      "hookCwd": ".",
+      "env": {
+        "CLEO_ASK_ENFORCE": "<redacted>",
+        "CLEO_DIR": "<redacted>",
+        "CLEO_HEAVY_COMMAND_HOOK": "<redacted>",
+        "CLEO_HOME": "<redacted>"
+      },
+      "envKeys": [
+        "CLEO_ASK_ENFORCE",
+        "CLEO_DIR",
+        "CLEO_HEAVY_COMMAND_HOOK",
+        "CLEO_HOME"
+      ],
+      "envKeyCount": 118,
+      "stdinKeys": [
+        "cwd",
+        "hook_event_name",
+        "last_assistant_message",
+        "model",
+        "permission_mode",
+        "session_id",
+        "stop_hook_active",
+        "transcript_path",
+        "turn_id"
+      ],
+      "decision": "block",
+      "stdoutBytes": 639
+    },
+    {
+      "provider": "codex",
+      "hookCwd": ".",
+      "env": {
+        "CLEO_ASK_ENFORCE": "<redacted>",
+        "CLEO_DIR": "<redacted>",
+        "CLEO_HEAVY_COMMAND_HOOK": "<redacted>",
+        "CLEO_HOME": "<redacted>"
+      },
+      "envKeys": [
+        "CLEO_ASK_ENFORCE",
+        "CLEO_DIR",
+        "CLEO_HEAVY_COMMAND_HOOK",
+        "CLEO_HOME"
+      ],
+      "envKeyCount": 118,
+      "stdinKeys": [
+        "cwd",
+        "hook_event_name",
+        "last_assistant_message",
+        "model",
+        "permission_mode",
+        "session_id",
+        "stop_hook_active",
+        "transcript_path",
+        "turn_id"
+      ],
+      "decision": "empty",
+      "stdoutBytes": 0
+    }
+  ],
+  "harnessRun": {
+    "command": "codex exec --json / resume",
+    "exitCode": 0,
+    "threadID": "01a2b01d-47ad-74f0-8956-63c16d152157",
+    "finalMessage": "DONE"
+  },
+  "artifacts": {
+    "proof": "proof.txt",
+    "proofSha256": "43cb7d808205b5f809a6988c15d75f09afcd75607ea0c69c7e85110d7f4e3022",
+    "second": "second.txt",
+    "secondSha256": "412cbf322ee0812e0757483446e015420eb2330bd68a0fdcb29d8f1471b3f7c4",
+    "outcome": "outcome.json",
+    "outcomeSha256": "63ec77100e8a06f92de067f7373b6439d9fe84a671b43332c38a2b87bf7ca84c",
+    "outcomeSource": "evidence/2b01d5d35001/verify-tick-2.json"
+  },
+  "blockers": [
+    {
+      "stage": "close",
+      "code": "E_SIGNING_UNAUTHORIZED",
+      "message": "AC1: cleo verify refused (E_SIGNING_UNAUTHORIZED): E_SIGNING_UNAUTHORIZED: caller pid=10707 has no registered ancestor root on this signing broker.; AC2: cleo verify refused (E_SIGNING_UNAUTHORIZED): E_SIGNING_UNAUTHORIZED: caller pid=10707 has no registered ancestor root on this signing broker.",
+      "blockedBy": "T15833"
+    }
+  ],
+  "disclosures": {
+    "hostEnv": {
+      "values": {
+        "CLEO_AGENT_ROLE": "orchestrator",
+        "CLEO_ASK_ENFORCE": "off",
+        "CLEO_HEAVY_COMMAND_HOOK": "off"
+      },
+      "appliedTo": {
+        "cleoCli": "all proof-project cleo CLI calls including cleo goal close",
+        "workerRuns": "harness worker runs too: CLEO_AGENT_ROLE is removed from the tick-harness worker launch env (not injected for the OpenCode host); CLEO_ASK_ENFORCE=off and CLEO_HEAVY_COMMAND_HOOK=off also apply to harness worker runs"
+      }
+    }
+  }
+}

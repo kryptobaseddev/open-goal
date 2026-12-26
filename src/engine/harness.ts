@@ -263,27 +263,24 @@ export const KIMI_TICK_CAPABILITIES: HarnessCapabilities = { ...TICK_CAPABILITIE
 export const KIMI_NO_CONTINUATION = "Kimi Code's Stop hook can only re-trigger once, so it cannot keep an agent working turn after turn"
 
 /**
- * T210 (review of #164): Antigravity, by name. No Stop dispatcher value names it, so a tick reaches this adapter only by
- * name, and it declares only what the tick can deliver there today: nothing, each with its surface. Its Stop hook answers
- * `{"decision":"continue","reason":…}`, which the dispatcher's Stop block cannot speak, so there is no continuation; its
- * headless `agy -p` is not built here, so there is no verifier; no transcript is read.
+ * T397: the environment marker Antigravity's Stop hook process carries (`ANTIGRAVITY_CONVERSATION_ID=<conversation id>`,
+ * observed in the real `.agents/hooks.json` hook process; its cwd is `<project>/.agents`). The tick detects this marker
+ * even though CLEO's Stop dispatcher has no Antigravity provider value yet (cleocode T15744).
  */
-export const ANTIGRAVITY_CAPABILITIES: HarnessCapabilities = {
-  start: false,
-  continuation: false,
-  events: false,
-  tools: false,
-  forms: false,
-  verifier: false,
-  tui: false,
-  steering: false,
-  transcript: false,
-  version: false,
-  humanApproval: false,
-}
+export const ANTIGRAVITY_CONVERSATION_ENV = "ANTIGRAVITY_CONVERSATION_ID"
 
-/** Why the Antigravity adapter has no continuation surface. */
-export const ANTIGRAVITY_NO_CONTINUATION = "Antigravity's Stop hook answers {\"decision\":\"continue\"}, which the Stop dispatcher's block cannot speak, so the tick cannot keep an agent working there"
+/**
+ * T210 (review of #164) / T397: Antigravity, by name. Its Stop hook answers `{"decision":"continue","reason":…}`, so the
+ * tick can keep it working when the hook calls the tick directly; CLEO's Stop dispatcher does not relay that decision yet,
+ * so this is not a `CLEO_HOOK_PROVIDER` value. The headless `agy -p` is not built here, so there is no verifier; no
+ * transcript is read.
+ */
+export const ANTIGRAVITY_CAPABILITIES: HarnessCapabilities = { ...TICK_CAPABILITIES, transcript: false }
+
+/** The Antigravity Stop answer that keeps the agent working; `tick` emits it from the adapter's continuation surface. */
+export function antigravityContinuation(reason: string): string {
+  return JSON.stringify({ decision: "continue", reason })
+}
 
 /** Why the Antigravity adapter has no verifier here. */
 export const ANTIGRAVITY_NO_VERIFIER = "no headless agy -p runner is built for the independent verifier"
@@ -318,7 +315,7 @@ function tickAdapterFor(name: DispatchedHarness): HarnessAdapter {
     return {
       ...tick,
       capabilities: ANTIGRAVITY_CAPABILITIES,
-      continuation: () => ({ kind: "none", reason: ANTIGRAVITY_NO_CONTINUATION }),
+      continuation: (tail, reason) => ({ kind: "stop-block", tail, reason, payload: antigravityContinuation(reason) }),
       verification: { kind: "host-only", reason: `the tick has no session to spawn the independent verifier child in, and ${ANTIGRAVITY_NO_VERIFIER}` },
     }
   if (name !== "kimi") return tick
@@ -336,10 +333,15 @@ function tickAdapterFor(name: DispatchedHarness): HarnessAdapter {
   }
 }
 
-/** The tick adapter for the harness the dispatcher declared (default: the real env). T401: a harness that cannot continue
- *  itself gains continuation through a declared external driver; one that can keeps its own surface. */
+/** The tick adapter for the harness the dispatcher or hook environment declared (default: the real env). T401: a harness
+ *  that cannot continue itself gains continuation through a declared external driver; one that can keeps its own surface. */
 export function tickAdapter(env: Record<string, string | undefined> = process.env): HarnessAdapter {
-  const base = tickAdapterFor(harnessFromHookProvider(env[CLEO_HOOK_PROVIDER]))
+  const named = harnessFromHookProvider(env[CLEO_HOOK_PROVIDER])
+  // T397: Antigravity's hook process carries ANTIGRAVITY_CONVERSATION_ID (CLEO has no Stop provider value for it yet).
+  const base =
+    named === "unknown" && typeof env[ANTIGRAVITY_CONVERSATION_ENV] === "string" && env[ANTIGRAVITY_CONVERSATION_ENV]!.trim()
+      ? tickAdapterFor("antigravity")
+      : tickAdapterFor(named)
   const declared = declaredDriver(env)
   if (base.capabilities.continuation || !declared) return base
   return declared.driver ? withDriver(base, declared.driver) : { ...base, continuationError: declared.error }

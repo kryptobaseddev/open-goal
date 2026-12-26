@@ -462,6 +462,23 @@ process.stdout.write(result.stdout)
     expect(tickAdapter(KIMI_ORCA).driver).toEqual({ kind: "orca", terminal: "term_abc123" })
   }, 30_000)
 
+  test("T397 merge: a Kimi Stop from the run's own session upgrades an unknown producer to kimi and gets the driver surface", async () => {
+    const h = storeOf(running({ harness: { name: "unknown", version: null, capabilities: null }, bound: { harness: "unknown", sessionID: "ses_k", at: 1 } }))
+    let started = 0
+    const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: KIMI_ORCA, payload: JSON.stringify({ session_id: "ses_k" }), drive: () => {
+      started++
+      return { ok: true, pid: 1, command: [] }
+    } })
+    const run = h.runs.get(SLUG)!
+    expect(result.stdout).toBe(HOLD)
+    expect(run.harness).toMatchObject({ name: "kimi", continuationDriver: "orca" })
+    expect(run.bound!.harness).toBe("kimi")
+    expect(run.driver).toMatchObject({ terminal: "term_abc123" })
+    expect(started).toBe(1)
+    expect(h.events.find((e) => e.type === "harness")).toMatchObject({ name: "kimi", previous: "unknown" })
+    expect(h.events.some((e) => e.type === "driver-mismatch" || e.type === "continuation-unsupported")).toBe(false)
+  })
+
   test("an unknown recorded producer never raises driver-mismatch", async () => {
     const h = storeOf(running({ harness: { name: "unknown", version: null, capabilities: null, continuationDriver: "orca" } }))
     await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "claude-code" } })
