@@ -4,7 +4,7 @@ import type { LedgerEvent, Store } from "../engine/store"
 import { SLUG_SHAPE } from "../engine/start"
 import { checkLockSettled, parseContract } from "../contract/provider"
 import type { Contract } from "../contract/types"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 
 export const GOAL_STATE_SCHEMA = "open-goal.status/v1"
@@ -136,6 +136,82 @@ export function boundStatusOf(run: Pick<RunState, "bound" | "turn" | "runId">, l
   }
 }
 
+/** T401: a running run whose continuation driver has not started its next turn: the newest drive line, how long ago, and why. */
+export type DriveStall = {
+  reason: "driving" | "drive-failed" | "drive-result" | "drive-skipped" | "drive-refused" | "driver-mismatch" | "drive-claim"
+  turn: number | null
+  since: number
+  note: string
+}
+
+/** T401: how long a drive may go without a newer turn before status flags it (past the reporter's 10-minute idle wait and its send). */
+export const DRIVE_STALL_MS = 15 * 60_000
+
+const DRIVE_LINES = new Set(["driving", "drive-failed", "drive-result", "drive-skipped", "drive-refused", "driver-mismatch"])
+
+/**
+ * T401: the stall of a running run whose newest drive line is an intent, a failed start, a failed send, a skip the worker
+ * was left unprompted by (an unreadable run, a rebind mid-drive), a refused terminal or a driver mismatch, with no turn after
+ * it for more than DRIVE_STALL_MS. Also a turn whose drive claim (`claimedAt`: the drive-claim-<turn> marker's time) was
+ * taken with no drive line after it: the tick died between the claim and its intent line.
+ */
+export function driveStallOf(run: Pick<RunState, "status" | "runId"> & { slug?: string }, ledger: readonly LedgerEvent[], now: number, claimedAt?: (turn: number) => number | undefined): DriveStall | undefined {
+  if (run.status !== "running") return undefined
+  const started = ledger.findLastIndex((e) => e.type === "start" && e.runId === run.runId)
+  const since = started === -1 ? ledger : ledger.slice(started + 1)
+  const lastTurn = since.findLastIndex((e) => e.type === "turn")
+  const at = since.findLastIndex((e) => DRIVE_LINES.has(e.type))
+  const old = (t: number) => Number.isFinite(t) && now - t > DRIVE_STALL_MS
+  const rebind = `cleo-goal rebind-driver ${run.slug ?? "<slug>"} --terminal <the worker's term_...>`
+  if (lastTurn !== -1 && claimedAt) {
+    const turn = Number(since[lastTurn]!.turn)
+    const claimed = Number.isFinite(turn) ? claimedAt(turn) : undefined
+    const drivenAfter = since.slice(lastTurn + 1).some((e) => DRIVE_LINES.has(e.type) && Number(e.turn) === turn)
+    if (claimed !== undefined && !drivenAfter && old(claimed))
+      return {
+        reason: "drive-claim",
+        turn,
+        since: claimed,
+        note: `no turn for ${Math.floor((now - claimed) / 60_000)} min after turn ${turn}: its drive was claimed but no reporter was recorded (the tick stopped between the claim and its intent line), so nothing will prompt the worker. Retry by prompting the worker once in its terminal (the next Stop drives as usual); if its pane is gone, first ${rebind}`,
+      }
+  }
+  if (at === -1 || at < lastTurn) return undefined
+  const line = since[at]!
+  const unprompted = line.type === "drive-skipped" && (line.unreadable === true || line.rebound === true)
+  if ((line.type === "drive-skipped" && !unprompted) || (line.type === "drive-result" && line.ok === true)) return undefined
+  if (!old(line.t)) return undefined
+  const turn = Number.isFinite(Number(line.turn)) ? Number(line.turn) : null
+  const minutes = Math.floor((now - line.t) / 60_000)
+  const what =
+    line.type === "driving"
+      ? "the continuation reporter recorded no outcome"
+      : line.type === "drive-failed"
+        ? `the continuation reporter did not start (${String(line.error ?? "no reason recorded")})`
+        : line.type === "drive-result"
+          ? `the prompt was not delivered (stage ${String(line.stage ?? "unknown")}, exit ${String(line.exit ?? "none")}${line.stderrTail ? `: ${String(line.stderrTail).slice(-200)}` : ""})`
+          : line.type === "drive-skipped"
+            ? line.rebound === true
+              ? `the driver was rebound while this drive waited, so its prompt was not typed (${String(line.reason ?? "")}); prompt the worker once in its new terminal`
+              : `the reporter could not read the run and typed nothing (${String(line.reason ?? "no reason recorded")})`
+            : line.type === "drive-refused"
+              ? line.expected === null || line.expected === undefined
+                ? `the Stop named no session of the run, so it could not bind terminal ${String(line.got)}; from the run's own session, ${String(line.fix ?? rebind)}`
+                : `the Stop's terminal ${String(line.got)} is not the run's ${String(line.expected)}; if that pane is gone, rebind from the run's own session: ${String(line.fix ?? rebind)}`
+              : String(line.text ?? "the Stop's continuation driver does not match the start's")
+  return { reason: line.type as DriveStall["reason"], turn, since: line.t, note: `no turn for ${minutes} min after turn ${turn ?? "?"}: ${what}` }
+}
+
+/** T401: when the drive claim for a turn of `run` was taken (its marker's mtime), for driveStallOf. */
+export function driveClaimTime(dir: string, runId: string): (turn: number) => number | undefined {
+  return (turn) => {
+    try {
+      return statSync(join(dir, "evidence", runId, `drive-claim-${turn}`)).mtimeMs
+    } catch {
+      return undefined
+    }
+  }
+}
+
 /**
  * T249: a run left `verifying` by a verify-start from before T212 (the event carries no producer `by`) or by a tick
  * verify-start from released v0.14.3 (by "tick", no run revision recorded), so no tick recovers it. Status surfaces it
@@ -201,6 +277,8 @@ export type GoalStateJson = {
   bound?: BoundRunStatus
   /** T249: additive and optional: set only for a run left verifying by a legacy stranded verify-start. */
   recovery?: StrandedVerification
+  /** T401: additive and optional: set only for a running run whose continuation driver has stalled. */
+  driveStall?: DriveStall
 }
 
 /** The goal's ledger, from wherever its folder is (active or archived); tolerant of a torn line, and (T275) of one that is not an object. */
@@ -256,6 +334,7 @@ export function goalState(store: Store, slug: string): GoalStateJson {
   // An archived run is finished whatever its last status said.
   const finished = isTerminal(run.status) || archived !== undefined
   const recovery = finished ? undefined : strandedVerification(run, ledger)
+  const driveStall = finished ? undefined : driveStallOf(run, ledger, Date.now(), driveClaimTime(dir, run.runId))
   return {
     schema: GOAL_STATE_SCHEMA,
     slug,
@@ -274,5 +353,6 @@ export function goalState(store: Store, slug: string): GoalStateJson {
     ...(run.provenance ? { provenance: run.provenance } : {}),
     ...(run.bound ? { bound: boundStatusOf(run, ledger) } : {}),
     ...(recovery ? { recovery } : {}),
+    ...(driveStall ? { driveStall } : {}),
   }
 }

@@ -11,9 +11,9 @@ import { Store } from "../engine/store"
 import { liveRun } from "../engine/tick"
 import { why } from "../util/why"
 import { cleoRunner } from "./cleo-runner"
-import { boundStatusOf, goalState, planStepsOf, progressOf, readLockedContract, strandedVerification, type BoundRunStatus, type GoalPlanStep, type GoalProgress, type GoalStateJson, type StrandedVerification } from "./goal-state"
+import { boundStatusOf, driveClaimTime, driveStallOf, goalState, planStepsOf, progressOf, readLockedContract, strandedVerification, type BoundRunStatus, type DriveStall, type GoalPlanStep, type GoalProgress, type GoalStateJson, type StrandedVerification } from "./goal-state"
 
-export { GoalStateError, GOAL_STATE_SCHEMA, type BoundRunStatus, type GoalPlanStep, type GoalProgress, type GoalStateJson, type GoalHold, type StrandedVerification } from "./goal-state"
+export { GoalStateError, GOAL_STATE_SCHEMA, type BoundRunStatus, type DriveStall, type GoalPlanStep, type GoalProgress, type GoalStateJson, type GoalHold, type StrandedVerification } from "./goal-state"
 export type { CleoReader, CleoTaskRecord, CleoEvidenceAtom, CleoSagaMember, CleoSagaCounts, CleoRollup } from "../engine/cleo-rollup"
 
 export const STATUS_SCHEMA_VERSION = 1
@@ -41,6 +41,8 @@ export type GoalStatusJson = {
   bound?: BoundRunStatus
   /** T249: optional and additive; present only for a run left verifying by a legacy stranded verify-start. */
   recovery?: StrandedVerification
+  /** T401: optional and additive; present only for a running run whose continuation driver has stalled. */
+  driveStall?: DriveStall
   turn: number
   reason: string | null
   criteria: StatusCriterion[]
@@ -139,7 +141,10 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
   const workstreams = contract ? workstreamRows(contract, run.workstreams) : []
   let bound: BoundRunStatus | undefined
   let recovery: StrandedVerification | undefined
-  if (run.bound || run.status === "verifying") {
+  let driveStall: DriveStall | undefined
+  // T401: a run started with a driver can stall before any drive binds a terminal (a first-Stop driver-mismatch).
+  const driven = Boolean(run.driver || run.harness?.continuationDriver)
+  if (run.bound || run.status === "verifying" || driven) {
     let events: ReturnType<Store["recent"]> = []
     try {
       events = store.recent(run.slug, 5000)
@@ -148,6 +153,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     }
     if (run.bound) bound = boundStatusOf(run, events)
     if (run.status === "verifying") recovery = strandedVerification(run, events)
+    if (driven) driveStall = driveStallOf(run, events, now, driveClaimTime(store.locate(run.slug), run.runId))
   }
   return {
     schemaVersion: STATUS_SCHEMA_VERSION,
@@ -159,6 +165,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     ...(run.harness ? { harness: run.harness } : {}),
     ...(bound ? { bound } : {}),
     ...(recovery ? { recovery } : {}),
+    ...(driveStall ? { driveStall } : {}),
     turn: run.turn,
     reason: run.reason ?? null,
     criteria,

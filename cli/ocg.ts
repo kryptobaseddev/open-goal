@@ -20,6 +20,12 @@
 //               stdin. JSON ONLY on stdout, logs on stderr, nothing when no goal
 //               is live. It records the turn, decides, and runs the verification
 //               of a claim.
+//   ocg drive <slug> --run <runId> --turn <N> --terminal <term_...> --prompt-file <path>
+//               T401: the detached continuation reporter the tick starts for a declared Orca driver: waits until the
+//               terminal is idle, re-checks the run, types the prompt (orca terminal send) and records the outcome.
+//   ocg rebind-driver <slug> [--terminal <term_...>]
+//               T401: move a run's continuation driver to another Orca terminal (default ORCA_TERMINAL_HANDLE), from
+//               the run's own harness session only, after its bound pane is gone.
 //   ocg claim   The agent-side claim surface for a harness that has no OCG tools:
 //               it records a claim on the live run through OCG's own store, so the
 //               next tick can verify it. (OpenCode agents use the goal_claim tool.)
@@ -54,7 +60,8 @@ import { cleoRunner } from "../src/cli/cleo-runner"
 import { assertOutsideStores, canonicalJson, exportGoals, verifyBundle } from "../src/cli/export"
 import { activeGoalForSession, readStatus, statusRollupInput, statusSummary } from "../src/cli/status"
 import { cleoReader, cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
-import { tickAdapter } from "../src/engine/harness"
+import { TERMINAL_HANDLE, tickAdapter } from "../src/engine/harness"
+import { driveReport } from "../src/engine/drive"
 import { announceAfterWrite, Store } from "../src/engine/store"
 import { Registry } from "../src/engine/registry"
 import { budgetHoldRefusal, isTerminal, modelCan, newestRun, opencodeDriven, ownerCan, resumeRunState, setStatus, type RunState } from "../src/engine/state"
@@ -194,6 +201,8 @@ const USAGE = [
   "       cleo-goal children <lead slug> [--min N]   (T398: exit 0 only when every worker goal of the lead's run is complete, at least N of them; read-only; one JSON line {ok, code?})",
   "       cleo-goal migrate [--confirm]   (dry run by default; copies legacy goals into the active store)",
   "       cleo-goal tick   (reads the harness Stop JSON on stdin; writes JSON on stdout)",
+  "       cleo-goal rebind-driver <slug> [--terminal <term_...>]   (T401: from the run's own session; default ORCA_TERMINAL_HANDLE)",
+  "       cleo-goal drive <slug> --run <runId> --turn <N> --terminal <term_...> --prompt-file <path>   (T401: started by the tick for an Orca continuation driver)",
   "usage: ocg tick   (alias; same contract)",
   "       cleo-goal claim --summary <text> [--evidence C1=<note> ...] [--session <harness session id>]",
   `       ${PROGRESS_USAGE}`,
@@ -226,7 +235,7 @@ if (sub === "--version" || sub === "-v" || sub === "version") {
 // T239: the goal/v1 contract runtime is @cleocode/core/goal when installed, else bundled.
 // T272 (owner decision D002): the Stop-hook tick and `status` are hot paths, so
 // they keep the bundled copy and never import @cleocode/core.
-if (sub !== "tick" && sub !== "status" && sub !== "active")
+if (sub !== "tick" && sub !== "status" && sub !== "active" && sub !== "drive")
   await loadContractProvider().catch((error: unknown) => {
     if (jsonOnce) answer(startRefusal("E_INTERNAL", why(error)).body, 1)
     throw error
@@ -803,6 +812,33 @@ function runAt(project: string, slug: string, runId: string): FoundRun | undefin
   }
 }
 
+// T401: rebind a run's continuation driver to another Orca terminal (the bound pane died, a new pane resumes the session).
+// Only the run's own harness session may do it, read from the environment as claim reads it; one JSON line on stdout.
+if (sub === "rebind-driver") {
+  const slug = positionals((a) => !a.startsWith("-"))[0]
+  const fail = (reason: string, exit = 1): never => {
+    console.error(`ocg rebind-driver: ${reason}`)
+    writeStdout(`${JSON.stringify({ ok: false, slug: slug ?? null, reason })}\n`)
+    process.exit(exit)
+  }
+  if (!slug || !SLUG_SHAPE.test(slug)) fail("usage: cleo-goal rebind-driver <slug> [--terminal <term_...>]", 2)
+  const terminal = (flag("--terminal") ?? process.env.ORCA_TERMINAL_HANDLE ?? "").trim()
+  if (!TERMINAL_HANDLE.test(terminal)) fail(terminal ? `${JSON.stringify(terminal)} is not an Orca terminal handle (term_...)` : "name the terminal with --terminal <term_...>, or run this in the Orca terminal (ORCA_TERMINAL_HANDLE is unset)")
+  const picked = harnessSessionFromEnv(tickAdapter(process.env).identity().name)
+  if (picked.ambiguous) fail(`ambiguous harness session: ${picked.ambiguous} are all set and CLEO_HOOK_PROVIDER names no harness; set CLEO_HOOK_PROVIDER to the harness running this rebind`)
+  const run = store.readRun(slug!)
+  if (!run || isTerminal(run.status)) fail(`no live goal run "${slug}" here`)
+  const own = run!.bound?.sessionID ?? run!.sessionID
+  if (!picked.session || picked.session !== own) fail(`only the run's own harness session (${own}) may rebind its driver; this shell names ${picked.session ?? "no harness session"}`)
+  const from = run!.driver?.terminal ?? null
+  if (from === terminal) answer({ ok: true, slug, runId: run!.runId, terminal, already: true }, 0)
+  run!.driver = { kind: "orca", terminal, at: Date.now() }
+  const written = store.writeRun(run!)
+  if (!written.written) fail(`run.json changed underneath this rebind (${written.reason ?? "stale"}); nothing was rebound, try again`)
+  store.ledger(slug!, { type: "driver-rebound", runId: run!.runId, from, to: terminal, sessionID: picked.session, source: "ocg-rebind-driver" })
+  answer({ ok: true, slug, runId: run!.runId, from, to: terminal }, 0)
+}
+
 // T278: a kind:human criterion decided through CLEO (src/cli/human-decisions.ts).
 // `pending` reads; `approve|reject` prove the decision through the cleo CLI
 // and write the receipt only when it is proven. One JSON line on stdout for
@@ -833,6 +869,28 @@ if (sub === "approve" || sub === "reject") {
     console.error(`ocg ${sub}: ${refusal.reason}`)
     answer(refusal, 1)
   }
+}
+
+// T401: the continuation reporter. It answers nothing on stdout: every outcome is a ledger line (drive-result, drive-skipped).
+if (sub === "drive") {
+  const slug = positionals((a) => !a.startsWith("-"))[0]
+  const runId = flag("--run")
+  const turn = Number(flag("--turn"))
+  const terminal = flag("--terminal")
+  const promptFile = flag("--prompt-file")
+  if (!slug || !SLUG_SHAPE.test(slug) || !runId || !Number.isInteger(turn) || turn < 0 || !terminal || !TERMINAL_HANDLE.test(terminal) || !promptFile) usage()
+  let prompt: string
+  try {
+    const parsed = JSON.parse(readFileSync(promptFile!, "utf8")) as { prompt?: unknown }
+    if (typeof parsed?.prompt !== "string" || !parsed.prompt) throw new Error("it holds no prompt")
+    prompt = parsed.prompt
+  } catch (error) {
+    store.ledger(slug!, { type: "drive-result", ok: false, stage: "error", step: "prompt", exit: null, stderrTail: `the prompt file could not be read (${why(error)})`.slice(-500), turn, terminal, source: "drive" })
+    process.exit(1)
+  }
+  const line = await driveReport({ store, slug: slug!, runId: runId!, turn, terminal: terminal!, prompt: prompt!, env: process.env })
+  console.error(`ocg drive: ${JSON.stringify(line)}`)
+  process.exit(line.type === "drive-result" && line.ok !== true ? 1 : 0)
 }
 
 if (sub !== "tick") usage()

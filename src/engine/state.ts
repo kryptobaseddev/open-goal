@@ -96,6 +96,8 @@ export type RunState = {
    * verdict or owner verify begins. A legacy verifying run has none.
    */
   verifyTick?: { token: string; at: number; pid?: number; deadlineAt?: number }
+  /** T401: the continuation driver and terminal the first driven Stop recorded; a later Stop naming another terminal is refused. */
+  driver?: { kind: "orca"; terminal: string; at: number }
   /** T172: the process that wrote the bytes this snapshot carries. */
   writtenBy?: RunWriter
   /** T172: wall clock of the accepted write that produced these bytes. */
