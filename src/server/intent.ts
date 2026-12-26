@@ -2,7 +2,7 @@
 // conversational remains the owner's text for the agent to interpret; this
 // is deliberately NOT a host-side NLP-to-shell parser.
 /** T350 round 2: the Stop-tick harnesses a /goal rebind third word may name. */
-const STOP_HARNESSES = ["claude", "codex", "kimi", "hermes", "antigravity", "unknown"] as const
+const STOP_HARNESSES = ["claude", "codex", "kimi", "hermes", "antigravity", "pi", "t3code", "unknown"] as const
 
 export function directGoalCommand(text: string, slugs: readonly string[]): boolean {
   const [head = "", ...rest] = text.trim().split(/\s+/)

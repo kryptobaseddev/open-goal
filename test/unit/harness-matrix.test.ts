@@ -9,6 +9,8 @@ import { verifyClaim } from "../../src/verify/pipeline"
 import {
   ANTIGRAVITY_CONVERSATION_ENV,
   CLEO_HOOK_PROVIDER,
+  PI_AGENT_ENV,
+  T3CODE_THREAD_ENV,
   HARNESS_NAMES,
   KIMI_STOP_RETRIGGER_LIMIT,
   TICK_CAPABILITIES,
@@ -37,6 +39,8 @@ const MATRIX: Record<HarnessName, HarnessCapabilities> = {
   hermes: { start: false, continuation: true, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: true, version: false, humanApproval: false },
   kimi: { start: false, continuation: false, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: true, version: false, humanApproval: false },
   antigravity: { start: false, continuation: true, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: false, version: false, humanApproval: false },
+  pi: { start: false, continuation: true, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: true, version: false, humanApproval: false },
+  t3code: { start: false, continuation: false, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: false, version: false, humanApproval: false },
   unknown: { start: false, continuation: true, events: false, tools: false, forms: false, verifier: false, tui: false, steering: false, transcript: true, version: false, humanApproval: false },
 }
 
@@ -116,6 +120,39 @@ describe("the harness capability matrix (C5)", () => {
       expect(adapter.name, JSON.stringify(env)).toBe(name)
       expect(adapter.identity().name, JSON.stringify(env)).toBe(name)
     }
+  })
+
+  test("Pi and T3 Code are detected from their own process markers; the dispatcher's name and the agent's marker win over the host's (T399)", () => {
+    expect(HARNESS_NAMES).toContain("pi")
+    expect(HARNESS_NAMES).toContain("t3code")
+    for (const value of ["pi", "t3code", "t3", "pi-coding-agent"]) expect(harnessFromHookProvider(value), value).toBe("unknown")
+    for (const [env, name] of [
+      [{ [PI_AGENT_ENV]: "true" }, "pi"],
+      [{ [PI_AGENT_ENV]: "1" }, "unknown"],
+      [{ [PI_AGENT_ENV]: "" }, "unknown"],
+      [{ [T3CODE_THREAD_ENV]: "thread-1" }, "t3code"],
+      [{ [T3CODE_THREAD_ENV]: "  " }, "unknown"],
+      // Pi inside T3 Code is Pi: its extension continues it
+      [{ [T3CODE_THREAD_ENV]: "thread-1", [PI_AGENT_ENV]: "true" }, "pi"],
+      // Claude Code or Codex inside T3 Code: their own Stop hook, named by CLEO's dispatcher, continues it
+      [{ [T3CODE_THREAD_ENV]: "thread-1", [CLEO_HOOK_PROVIDER]: "claude-code" }, "claude"],
+      [{ [T3CODE_THREAD_ENV]: "thread-1", [CLEO_HOOK_PROVIDER]: "codex" }, "codex"],
+      [{ [PI_AGENT_ENV]: "true", [CLEO_HOOK_PROVIDER]: "kimi" }, "kimi"],
+      [{ [ANTIGRAVITY_CONVERSATION_ENV]: "conv-1", [PI_AGENT_ENV]: "true" }, "antigravity"],
+      // another agent's own session variable: the marker is inherited, so it names nothing
+      [{ [T3CODE_THREAD_ENV]: "thread-1", CLAUDE_CODE_SESSION_ID: "s" }, "unknown"],
+      [{ [T3CODE_THREAD_ENV]: "thread-1", CODEX_THREAD_ID: "s" }, "unknown"],
+      [{ [PI_AGENT_ENV]: "true", PI_SESSION_ID: "p", CLAUDE_CODE_SESSION_ID: "s" }, "unknown"],
+    ] as const) {
+      const adapter = tickAdapter(env)
+      expect(adapter.name, JSON.stringify(env)).toBe(name)
+      expect(adapter.capabilities, JSON.stringify(env)).toEqual(MATRIX[name])
+    }
+    // T3 Code with no continuation of its own still takes a declared external driver (T401)
+    const driven = tickAdapter({ [T3CODE_THREAD_ENV]: "thread-1", OCGOAL_CONTINUATION_DRIVER: "orca:term_abc" })
+    expect(driven.name).toBe("t3code")
+    expect(driven.capabilities.continuation).toBe(true)
+    expect(driven.continuation("continue", "go").kind).toBe("driver")
   })
 
   test("CLEO_HOOK_PROVIDER is the only signal, and an unknown value stays unknown", () => {

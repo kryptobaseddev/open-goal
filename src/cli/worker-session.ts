@@ -1,7 +1,7 @@
 // T405: shared harness-session resolution for worker writes (ocg claim/progress/archive/rebind and the MCP server).
 // A worker tool acts only on the live goal bound to the harness session this process runs in; a goal owned by
 // another session is refused, never claimed by slug.
-import { tickAdapter } from "../engine/harness"
+import { AGENT_SESSION_ENV, PI_AGENT_ENV, T3CODE_THREAD_ENV, tickAdapter } from "../engine/harness"
 import { isTerminal, newestRun, type RunState } from "../engine/state"
 import { liveRun } from "../engine/tick"
 import type { Store } from "../engine/store"
@@ -16,6 +16,15 @@ export function harnessSessionFromEnv(declaredHarness: string, env: Env = proces
   // T372: Kimi Code injects KIMI_CODE_SESSION_ID into Bash tool child processes (kimi-code 2.10.1); read it for Kimi
   // only, never borrow another harness's session id, and still treat it as absent when unset.
   if (declaredHarness === "kimi") return { session: first("KIMI_CODE_SESSION_ID") }
+  // T399: Pi exports PI_SESSION_ID to its bash tool; T3 Code sets T3CODE_THREAD_ID for the agents it runs. tickAdapter
+  // names either only when no other agent's session variable is set.
+  if (declaredHarness === "pi") return { session: first("PI_SESSION_ID") }
+  if (declaredHarness === "t3code") return { session: first(T3CODE_THREAD_ENV) }
+  // Claude Code started from a Pi shell and Pi started from a Claude Code shell carry the same variables: refuse.
+  if (declaredHarness === "unknown" && env[PI_AGENT_ENV]?.trim() === "true") {
+    const others = AGENT_SESSION_ENV.filter((key) => env[key]?.trim())
+    if (others.length) return { ambiguous: [env.PI_SESSION_ID?.trim() ? "PI_SESSION_ID" : PI_AGENT_ENV, ...others].join(", ") }
+  }
   const named = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID"]
     .map((key) => ({ key, value: env[key]?.trim() ?? "" }))
     .filter((x) => x.value)

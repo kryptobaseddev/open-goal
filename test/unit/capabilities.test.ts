@@ -116,7 +116,7 @@ describe("the refusal names the harness, what asks for it, and the way out (T213
     const unknown = missingCapabilities(adapterFor("unknown"), contract(COMMAND + HUMAN)).find((n) => n.capability === "humanApproval")
     expect(unsupportedCapability(adapterFor("unknown"), unknown!)).toContain("An unnamed harness (CLEO's Stop dispatcher declared none) cannot run this goal: criterion C2 needs")
     expect(HARNESS_LABEL.unknown).not.toMatch(/\b[Tt]his harness\b/)
-    expect(Object.keys(HARNESS_LABEL).sort()).toEqual(["antigravity", "claude", "codex", "hermes", "kimi", "opencode", "unknown"])
+    expect(Object.keys(HARNESS_LABEL).sort()).toEqual(["antigravity", "claude", "codex", "hermes", "kimi", "opencode", "pi", "t3code", "unknown"])
     expect(Object.keys(HARNESS_LABEL).every((name) => HARNESS_LABEL[name as keyof typeof HARNESS_LABEL].length > 0)).toBe(true)
   })
 })

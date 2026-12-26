@@ -122,6 +122,8 @@ drift apart silently.
 | **Hermes** | — | ✅ | — | — | — | — | — | — | ✅ | — |
 | **Kimi** (`CLEO_HOOK_PROVIDER=kimi`; T211: no continuation) | — | — | — | — | — | — | — | — | ✅ | — |
 | **Antigravity** (hook env `ANTIGRAVITY_CONVERSATION_ID`; no dispatcher value) | — | ✅ | — | — | — | — | — | — | — | — |
+| **Pi** (env `PI_CODING_AGENT=true`; T399: the `agent_before_settle` extension) | — | ✅ | — | — | — | — | — | — | ✅ | — |
+| **T3 Code** (env `T3CODE_THREAD_ID`; T399: no turn-end hook) | — | — | — | — | — | — | — | — | — | — |
 | **unknown** (no signal / any other value) | — | ✅ | — | — | — | — | — | — | ✅ | — |
 
 Notes that keep the table honest:
@@ -155,6 +157,48 @@ Notes that keep the table honest:
   dispatcher value for Antigravity (cleocode T15744) must relay that decision
   rather than the `block` shape. No transcript is read. The headless `agy -p` is
   not built here, so the verifier is `{kind:"host-only"}` and the reason says so.
+- **Pi continues through its extension API (T399).** Pi (pi-coding-agent 1.12)
+  has no shell hooks; it loads TypeScript or JavaScript extensions. The package
+  manifest's `"pi": {"extensions": ["./cli/pi-extension.js"]}` makes
+  `pi install npm:@cleocode/goal` (or `pi -e <path>`) load
+  `cli/pi-extension.js`, which handles `agent_before_settle`: it runs
+  `ocg tick` with a Stop payload (`session_id` from
+  `ctx.sessionManager.getSessionId()`, `transcript_path` from
+  `getSessionFile()` when the session is on disk, `cwd`), and on a
+  `{"decision":"block","reason":…}` answer returns the event's entries plus a
+  `custom_message` carrying the reason with `continue: true`, so Pi runs
+  another turn with the reason as its next user message. An aborted turn, a
+  failed tick or any other answer lets Pi settle. Pi sets
+  `PI_CODING_AGENT=true` in its own process, so every child (the tick, its
+  bash tool) inherits it, and `tickAdapter` reads it when no recognised
+  provider is declared. The tick mines Pi's session JSONL (`{"type":"message",
+  "message":{"role":…}}` lines, `toolCall` blocks). `ocg claim` and `ocg
+  progress` read `PI_SESSION_ID`, which Pi's bash tool exports. No read-only
+  `pi -p` runner is built, so the verifier is `{kind:"host-only"}`. Pi documents no
+  re-trigger limit for `agent_before_settle` (its docs leave stopping to the
+  handler), so no `continuationLimit` is declared, and the tick's own budget,
+  stall and backstop stops bound the loop. `bun scripts/prove-pi-offline.ts`
+  runs the real Pi against a fake model on loopback, with other network denied
+  on macOS, and takes a seeded goal to `complete`; it is not a live proof.
+- **Pi's and T3 Code's markers are inherited, so an agent's own session variable
+  outranks them (T399).** With `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`,
+  `KIMI_CODE_SESSION_ID` or `OPENCODE_SESSION_ID` set and no
+  `CLEO_HOOK_PROVIDER`, `tickAdapter` names neither. Inside T3 Code the inner
+  agent then starts and claims by its own session. Beside a Pi marker the claim
+  is refused as ambiguous, since Claude Code started from Pi and Pi started from
+  Claude Code look the same; `--session` names the right one. The Pi extension
+  drops those variables from the tick it spawns, which is always Pi's.
+- **T3 Code declares nothing of its own (T399).** T3 Code (t3 0.1.17) is a host
+  for other agents (Codex, Claude Code, Cursor, ACP agents, Pi); it sets
+  `T3CODE_THREAD_ID` in the environment of the agents it launches and has no
+  turn-end hook. A goal run in T3 continues through the inner agent's own Stop
+  hook or extension, which names that harness (precedence: a declared
+  `CLEO_HOOK_PROVIDER`, then Antigravity's marker, then Pi's, then
+  `T3CODE_THREAD_ID`). The `t3code` row is what remains for an inner agent
+  with no hook: continuation `{kind:"none"}` with the reason, no transcript, so
+  a start is refused there unless a continuation driver (T401) is declared.
+  Driving a T3 thread through its MCP server (`t3_thread_wait` /
+  `t3_thread_send`) is a possible follow-up, not built.
 - **Kimi declares no continuation (T211).** Kimi Code's documentation says
   "Stop hooks can only re-trigger once to prevent infinite loops" (Kimi Code
   CLI, Hooks (Beta), "Stop Hook Anti-Loop":

@@ -557,7 +557,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
     // CLAUDE_CODE_SESSION_ID; Claude Code with only CODEX_THREAD_ID; or any other declared harness with a foreign session
     // variable in the environment) must never fall back to the only live run when that run is bound to another session;
     // refuse it and name the fix. With no session variable set at all the single-run fallback stays as main had it.
-    const foreignSessionEnv = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID"].some((key) => (process.env[key] ?? "").trim())
+    const foreignSessionEnv = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "PI_SESSION_ID", "T3CODE_THREAD_ID"].some((key) => (process.env[key] ?? "").trim())
     if (states.length === 1 && states[0]!.bound && (declaredHarness === "kimi" || (declaredHarness !== "unknown" && foreignSessionEnv))) {
       const bound = states[0]!
       const fix =
@@ -812,7 +812,7 @@ if (sub === "archive") {
   if (picked.ambiguous) refuseArchive(`ambiguous harness session: ${picked.ambiguous} are all set and CLEO_HOOK_PROVIDER names no harness; set CLEO_HOOK_PROVIDER to the harness running this archive`)
   const callers = [picked.session, process.env.OPENCODE_SESSION_ID?.trim()].filter((s): s is string => Boolean(s))
   // The own-session guard reads every session variable a harness may export, not only the declared harness's.
-  const anySession = ["OPENCODE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID"]
+  const anySession = ["OPENCODE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "PI_SESSION_ID", "T3CODE_THREAD_ID"]
     .map((key) => process.env[key]?.trim())
     .filter((s): s is string => Boolean(s))
   const actor = { by: callers.length ? "owner-cli" : "unknown", ...(callers.length ? { actorSessionID: callers[0] } : {}), source: "ocg-archive" }

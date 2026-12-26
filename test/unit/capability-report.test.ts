@@ -108,8 +108,8 @@ describe("the report of an unsupported capability is structured, and its text is
 
   test("the report's shape holds for every harness and every need, and each text names its harness", () => {
     const asking = contract(COMMAND + HUMAN + VERIFIER)
-    const label = { opencode: "OpenCode", claude: "Claude Code", codex: "Codex", hermes: "Hermes", kimi: "Kimi Code", antigravity: "Antigravity" } as const
-    for (const name of ["opencode", "claude", "codex", "hermes", "kimi", "antigravity", "unknown"] as const) {
+    const label = { opencode: "OpenCode", claude: "Claude Code", codex: "Codex", hermes: "Hermes", kimi: "Kimi Code", antigravity: "Antigravity", pi: "Pi", t3code: "T3 Code" } as const
+    for (const name of ["opencode", "claude", "codex", "hermes", "kimi", "antigravity", "pi", "t3code", "unknown"] as const) {
       const adapter = adapterFor(name)
       for (const need of missingCapabilities(adapter, asking)) {
         const report = capabilityReport(adapter, need)
