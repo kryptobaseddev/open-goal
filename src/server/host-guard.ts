@@ -552,10 +552,17 @@ export class HostGuard {
     return this.guarded(p, cwd, above) !== undefined
   }
 
+  /** Direct in-store write refusal only (never an ancestor of the store). Use before a broader project
+   *  guard so a host-store spelling is answered by the host guard while a project-parent write stays
+   *  with the project guard. */
+  checkDirect(tool: string, input: any, cwd: string): string | undefined {
+    return this.check(tool, input, cwd, undefined, true)
+  }
+
   /** The refusal for one tool call, or undefined. `nest` is internal: the process-substitution
    *  depth reached, the (directory, command) pairs already judged harmless in this call, and the
    *  count of (directory, body) checks made in this call (shared across every level). */
-  check(tool: string, input: any, cwd: string, nest: { depth: number; seen: Set<string>; checks: { n: number } } = { depth: 0, seen: new Set(), checks: { n: 0 } }): string | undefined {
+  check(tool: string, input: any, cwd: string, nest: { depth: number; seen: Set<string>; checks: { n: number } } = { depth: 0, seen: new Set(), checks: { n: 0 } }, directOnly = false): string | undefined {
     const refuse = (root: Root) => `That path belongs to ${root.what}. No agent may write it, by any spelling.`
     if (tool === "shell" || tool === "bash" || tool === "execute") {
       const command = typeof input?.command === "string" ? input.command : ""
@@ -564,10 +571,10 @@ export class HostGuard {
       const inside = this.guarded(workdir, cwd, false)
       if (inside) return `${refuse(inside)} (the command would run inside it)`
       const found = shellTargets(command, workdir, this.env, 0, (dir, pattern) => this.reach(realOrParent(dir), pattern))
-      const hit = found.targets.map((t) => this.guarded(t, cwd, true)).find(Boolean) ?? found.points!.map((t) => this.guarded(t, cwd, false)).find(Boolean)
+      const hit = found.targets.map((t) => this.guarded(t, cwd, !directOnly)).find(Boolean) ?? found.points!.map((t) => this.guarded(t, cwd, false)).find(Boolean)
       if (hit) return refuse(hit)
       // What a copy creates, or the parent a copy form only names.
-      const copied = found.copies!.find((t) => this.guarded(t, cwd, true))
+      const copied = found.copies!.find((t) => this.guarded(t, cwd, !directOnly))
       const copy = copied === undefined ? undefined : this.guarded(copied, cwd, true)!
       if (copy) return copy.file ? (this.guarded(copied!, cwd, false) ? `${refuse(copy)} (the copy would replace it)` : `${refuse(copy)} (a copy into its directory: use a plain file copy)`) : `${refuse(copy)} (copy into a parent of the goal store: use a plain file copy or a path outside it)`
       // Read the words as the shell will (quotes and escapes gone), so a split
@@ -596,11 +603,11 @@ export class HostGuard {
           const key = `${dir}\0${inner}`
           if (nest.seen.has(key)) continue
           if (++nest.checks.n > MAX_SUBSTITUTION_CHECKS) return `${refuse(this.roots[0]!)} (process substitutions too many to read, over ${MAX_SUBSTITUTION_CHECKS} checks; simplify them)`
-          const r = this.check(tool, { command: inner, workdir: dir }, cwd, deeper)
+          const r = this.check(tool, { command: inner, workdir: dir }, cwd, deeper, directOnly)
           if (r) return r
           nest.seen.add(key)
         }
-        return this.check(tool, { command: subs.outer, workdir }, cwd, nest)
+        return this.check(tool, { command: subs.outer, workdir }, cwd, nest, directOnly)
       }
       return undefined
     }

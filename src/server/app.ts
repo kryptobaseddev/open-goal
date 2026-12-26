@@ -3661,11 +3661,11 @@ export class GoalApp {
         if (event.tool === "question" && state && contract && isActive(state.status) && contract.autonomy.questions === "defer" && !this.ownsQuestion(event.sessionID, event.input))
           // Exception: the engine-initiated decision form is the owner's ask; the worker's own questions stay deferred.
           throw new Error("Goal mode defers questions to the owner during a run. Make the most reasonable reversible choice and note it as an assumption in goal_progress, or call goal_block if this truly needs the owner.")
-        // The host store (record, pinned remote, mirror), by every canonical spelling (src/server/host-guard.ts), is
-        // checked first so a host-store spelling that also looks like an unresolved project write gets the host refusal.
-        const hostRefusal = this.hostGuard.check(event.tool, event.input, this.root)
-        if (hostRefusal) throw new Error(hostRefusal)
-        // The goal folder and protected paths (the host record and mirror live outside the worktree; HostGuard above).
+        // A host-store write by any canonical spelling (src/server/host-guard.ts) gets the host refusal before a
+        // broader project-write refusal; ancestor writes stay with the project guard below and HostGuard's full check.
+        const hostDirectRefusal = this.hostGuard.checkDirect(event.tool, event.input, this.root)
+        if (hostDirectRefusal) throw new Error(hostDirectRefusal)
+        // The goal folder and protected paths (the host record and mirror live outside the worktree; HostGuard below).
         // T247: shell writes cover the archives too, as storePathKind does for edit, write and patch.
         const paths = targetPaths(event.tool, event.input, goalStatePaths(this.store.roots), [this.lineage.path], [this.store.roots.archiveRel, this.store.roots.legacy.archiveRel], this.rootReal)
         for (const p of paths) {
@@ -3689,6 +3689,9 @@ export class GoalApp {
           if (live.some((s) => matchesAny(rel, this.contractOf(s)?.protect ?? [])))
             throw new Error(`${rel} is protected by the goal contract (an oracle the worker may not change). If it is wrong, call goal_flag.`)
         }
+        // The host store (record, pinned remote, mirror), by every canonical spelling (src/server/host-guard.ts).
+        const hostRefusal = this.hostGuard.check(event.tool, event.input, this.root)
+        if (hostRefusal) throw new Error(hostRefusal)
       }),
     )
   }
