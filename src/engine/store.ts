@@ -65,8 +65,8 @@ export type RunWriteOutcome =
       written: false
       /** True the first time this process refuses this (writer, disk) pair. */
       journalled: boolean
-      /** `stale`: same run, disk generation ahead. `superseded`: another run owns the row. */
-      reason: "stale" | "superseded"
+      /** `stale`: same run, disk generation ahead. `superseded`: another run owns the row. `archived`: this run was archived (T396). */
+      reason: "stale" | "superseded" | "archived"
       mine: RunGeneration
       disk: RunGeneration
     }
@@ -356,6 +356,22 @@ export class Store {
     const raw = this.readRunRaw(slug, { fresh: true })
     const disk = raw && !raw.duplicates.length ? parseRunText(raw.text) : undefined
     const mine = runGeneration(state)
+    // T396: an archived run is never written back into the live store (an engine still holding it in memory would
+    // resurrect the folder). Checked only when no live run.json exists, so the hot path pays nothing.
+    if (!raw && !options.replace) {
+      const archivedRaw = this.readRunRaw(slug, { archived: true })
+      const archived = archivedRaw && !archivedRaw.duplicates.length ? parseRunText(archivedRaw.text) : undefined
+      if (archived?.runId === state.runId) {
+        this.logLine(`open-goal: refused a run.json write for "${slug}" (run ${state.runId}): the run was archived; the archive was left untouched.`)
+        const key = `archived|${slug}|${state.runId}|${mine.revision}`
+        const journalled = !this.refused.has(key)
+        if (journalled) {
+          this.refused.add(key)
+          this.ledger(slug, { type: "stale-write", slug, runId: state.runId, reason: "archived", pid: process.pid, writerStartedAt: this.writerStartedAt, sessionID: state.sessionID, mine, action: "archive-left-untouched" }, { archived: true })
+        }
+        return { written: false, journalled, reason: "archived", mine, disk: runGeneration(archived) }
+      }
+    }
     if (disk && !options.replace) {
       if (disk.runId !== state.runId) return this.refuseStale(state, mine, runGeneration(disk), "superseded")
       if ((disk.revision ?? 0) > (state.revision ?? 0)) return this.refuseStale(state, mine, runGeneration(disk), "stale")
@@ -509,8 +525,17 @@ export class Store {
     return this.recent(slug, Number.MAX_SAFE_INTEGER)
   }
 
+  /** T396: the archive folder of a goal that has no live folder left, so a held engine's late ledger line or evidence goes
+   *  beside the archived run instead of recreating a stray live folder; undefined while the goal is live. */
+  private archivedOnly(slug: string): string | undefined {
+    const live = this.locate(slug)
+    if (existsSync(join(live, "run.json")) || existsSync(join(live, "goal.yaml"))) return undefined
+    const archived = this.archivedPath(slug)
+    return existsSync(join(archived, "run.json")) ? archived : undefined
+  }
+
   ledger(slug: string, event: LedgerInput, options: { archived?: boolean } = {}) {
-    const dir = options.archived ? this.archivedPath(slug) : this.locate(slug)
+    const dir = options.archived ? this.archivedPath(slug) : (this.archivedOnly(slug) ?? this.locate(slug))
     mkdirSync(dir, { recursive: true })
     const path = join(dir, "ledger.jsonl")
     // T370 round 2: a crash can leave a half-written final line. Start a new line before appending, so the next
@@ -551,7 +576,7 @@ export class Store {
   }
 
   evidence(slug: string, runId: string, name: string, data: unknown): string {
-    const dir = join(this.locate(slug), "evidence", runId)
+    const dir = join(this.archivedOnly(slug) ?? this.locate(slug), "evidence", runId)
     mkdirSync(dir, { recursive: true })
     const file = join(dir, `${name}.json`)
     const fd = openSync(file, "w", 0o600)

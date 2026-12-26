@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Tests
+- **A held engine's late ledger line or evidence for an archived goal is pinned to the archive (T402).** `test/unit/archived-late-write.test.ts` covers a compaction `compacted` line and an evidence file written after archive. Both go beside the archived run, and no live folder is recreated. This holds in the default `.cleo/goals` store, and when the archive sits in the legacy `.opencode` tier beside a `.cleo/goals` store. The stray folder found on this checkout came from an engine running the published 0.14.7 plugin, which predates #218's routing. The routing ships in the next release.
+
+### Added
+
+- **`cleo-goal archive <slug> [--abort]` archives a goal from any harness (T396).** Only OpenCode's `/goal archive` could retire a goal, so a Claude Code, Codex, Kimi or AGY session could not clean up one waiting on the owner. The bin uses the same state machine: a finished goal archives; a stopped one (needs_review, paused, blocked, held) archives only with `--abort`, which aborts it first as one audited transition (an `aborted` then an `archived` receipt). A running, waiting or verifying run is refused, as are the goal's own worker session, a goal with live child goals and a slug whose archive already exists; a repeat is a no-op. `writeRun` now refuses to write an archived run back into the live store, so an engine still holding it cannot resurrect the folder.
 ### Changed
 
 - **A warm process answers a settled `run.json` from its stat line instead of reading it again (T389).** `Store.readRunRaw` keeps, per path, the bytes it last read with the file's device, inode, size, mtime and ctime in nanoseconds, and serves them while the stat line reads the same. A line is kept only once the file's ctime is more than 2 s old, so a same-size rewrite inside one timestamp tick is always read; any write moves ctime, so the next read sees it. A file whose ctime equals its mtime (as FAT and exFAT report every file) is never kept, and `writeRun`'s stale-write guard always reads disk. Limit: on NFS or SMB, stat answers from the client's attribute cache (3 to 60 s), so a warm reader there may see another host's write that late. On a settled store of 20 finished goals the warm no-goal Stop tick drops from about 0.6 ms to a median of about 0.26 to 0.28 ms (`scripts/bench-no-goal-tick.ts`, which fails above 0.4 ms), about 400x over 0.13.1's 120 ms. The T374 bench rewrites every `run.json` right before its warm samples, so its no-goal column measures fresh files, which this memo never answers.
