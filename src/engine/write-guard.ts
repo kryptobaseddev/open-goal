@@ -96,11 +96,11 @@ export function shellWriteTargets(input: string, goalsRel: readonly string[] = [
       if (writeish) found.add(relative)
     }
   }
+  }
   // T380 round 3: main's decision runs through the unmodified main parser; the enhanced parse is a separate pass whose
   // findings are unioned with it, so new parsing can only add refusals (the safe-find allowance returned above).
-  for (const path of resolvedWriteTargets(command, goalsRel, atCwd, archives, 0, projectRoot, vars, false, true)) found.add(path)
-  for (const path of resolvedWriteTargets(command, goalsRel, atCwd, archives, 0, projectRoot, vars, true, true)) found.add(path)
-  }
+  for (const path of resolvedWriteTargets(text, goalsRel, atCwd, archives, 0, projectRoot, vars)) found.add(path)
+  for (const path of resolvedWriteTargets(text, goalsRel, atCwd, archives, 0, projectRoot, vars, true)) found.add(path)
   }
   scan(input, cwd, inherited, depth)
   return [...found]
@@ -249,6 +249,60 @@ const SUDO_ARG_OPTIONS = new Set(["-u", "-g", "-p", "-C", "-D", "-R", "-T", "-r"
 const OPERATORS = new Set([";", "&&", "||", "|", "&", "(", ")", ";;"])
 const REDIRECTS = /^(?:>>|>\||>|&>|&>>|<>|>&)$/
 const NAME_VALUE = /^(?:export\s+|local\s+|readonly\s+|declare\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s
+/** Heredoc bodies fed straight to a shell (bash/sh/zsh <<EOF, sh -s <<EOF, cat <<EOF | sh): the body is script code. */
+const shellHeredocBodies = (command: string): string[] => {
+  const out: string[] = []
+  const lines = command.split("\n")
+  const feedsShell = (line: string): boolean => {
+    const words = shellWords(line)
+    if (!words) return false
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i]!
+      if (i === 0 || w === "|" || w === ";" || w === "&&" || w === "||" || w === "&") {
+        let k = i === 0 ? 0 : i + 1
+        while (k < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[k]!) || PREFIX_WORDS.has(words[k]!))) k++
+        const base = (words[k] ?? "").split("/").pop() ?? ""
+        if (SHELLS.test(base)) return true
+      }
+    }
+    return false
+  }
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]!
+    let op = -1, quote: string | undefined
+    for (let j = 0; j < line.length; j++) {
+      const c = line[j]!
+      if (quote) { if (c === quote) quote = undefined; else if (c === "\\" && quote === '"') j++; continue }
+      if (c === "\\") { j++; continue }
+      if (c === "'" || c === '"') { quote = c; continue }
+      if (line.startsWith("<<<", j)) { j += 2; continue }
+      if (line.startsWith("<<", j)) { op = j; break }
+    }
+    if (op < 0) { i++; continue }
+    let k = op + 2
+    const stripTabs = line[k] === "-"
+    if (stripTabs) k++
+    while (k < line.length && (line[k] === " " || line[k] === "\t")) k++
+    let delim = ""
+    for (; k < line.length && !/[\s;&|<>()]/.test(line[k]!); k++) {
+      const c = line[k]!
+      if (c === "'" || c === '"') { const e = line.indexOf(c, k + 1); if (e < 0) return out; delim += line.slice(k + 1, e); k = e; continue }
+      if (c === "\\") { k++; if (k < line.length) delim += line[k]!; continue }
+      delim += c
+    }
+    if (!delim) { i++; continue }
+    let end = -1
+    for (let j = i + 1; j < lines.length; j++) {
+      const candidate = stripTabs ? lines[j]!.replace(/^\t+/, "") : lines[j]!
+      if (candidate === delim) { end = j; break }
+    }
+    if (end < 0) break
+    if (feedsShell(line)) out.push(lines.slice(i + 1, end).join("\n"))
+    i = end + 1
+  }
+  return out
+}
 
 /** The command without its comments and heredoc bodies (text, never run here); quotes and escapes are kept as written. With
  *  `keepRun`, a heredoc on a line that names an interpreter, a shell, eval, source or xargs, or a variable command such as
@@ -2106,7 +2160,7 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
  * Limits (an accident guard, not a sandbox): symlinks are not followed, inline interpreters and eval are left to the pattern pass
  * above, and an unresolvable target that never spells the store (a variable from the environment) passes.
  */
-function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd: string, archives: readonly string[] = [], depth = 0, projectRoot = "", inherited?: ReadonlyMap<string, { value?: string; raw: string }>, t380Mode = false, textPrepared = false): string[] {
+function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd: string, archives: readonly string[] = [], depth = 0, projectRoot = "", inherited?: ReadonlyMap<string, { value?: string; raw: string }>, t380Mode = false): string[] {
   const found = new Set<string>()
   const tidy = (p: string) => normalize(p).replace(/(.)\/+$/, "$1") || "."
   // A real absolute path: canonicalise the existing prefix so /var/... and /private/var/... (or /tmp and /private/tmp) compare equal.
@@ -2370,7 +2424,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     return out
   }
-  const shellPre = preprocessShellDefs(convertBackticks(textPrepared ? command : withoutText(command)))
+  const shellPre = preprocessShellDefs(convertBackticks(withoutText(command)))
   // find's grouping parentheses, escaped or quoted and standing as whole words, become words of their own (\x01 and \x02), never a subshell.
   // T371: the closing paren may touch a following separator (\)|xargs rm, \); , \)&).
   const baseText = shellPre.text
@@ -5162,5 +5216,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   flush()
   // Re-check defined function bodies with variables assigned during this command (call-site variables inlined earlier).
   for (const body of shellPre.bodies) if (/\$\{?[A-Za-z_]/.test(body)) recurseWithSubs(body, vars, 2)
+  // A heredoc fed straight to a shell is script text; parse its body (not heredocs written to files or notes).
+  for (const body of shellHeredocBodies(command)) if (depth < 6) recurseWithSubs(body, vars)
   return [...found]
 }
