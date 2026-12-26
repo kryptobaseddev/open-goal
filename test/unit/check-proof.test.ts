@@ -6,7 +6,7 @@ import { createHash } from "node:crypto"
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { checkProof } from "../../scripts/check-proof"
+import { checkProof, isKnownExternalBlocker } from "../../scripts/check-proof"
 
 const REPO = resolve(join(import.meta.dir, "..", ".."))
 const ORIGINAL_PROOF = join(REPO, "docs", "proofs", "kimi.json")
@@ -53,7 +53,9 @@ test("unchanged committed Kimi proof passes checkProof", () => {
   // that single history error is a checkout artifact, not a proof failure. Every other check must be clean.
   const commitProbe = Bun.spawnSync(["git", "rev-parse", "--verify", "89a8fd63b2989876e2e648cd5a16736608ddb8a3^{commit}"], { cwd: REPO, stdout: "pipe", stderr: "pipe" })
   const shallow = commitProbe.exitCode !== 0
-  const errors = forgedCheck(() => {}).filter((e) => !(shallow && /^openGoal\.commit [0-9a-f]+ is not a commit/.test(e)))
+  // T413: only the proof's historical commit (sha 89a8fd6...) is tolerated when the clone lacks history.
+  const historical = "openGoal.commit 89a8fd63b2989876e2e648cd5a16736608ddb8a3 is not a commit in this repository"
+  const errors = forgedCheck(() => {}).filter((e) => !(shallow && e === historical))
   expect(errors).toEqual([])
 })
 
@@ -124,10 +126,93 @@ test("forgery: continuation textDelivered set to hello is refused", () => {
   const errors = forgedCheck(({ proof }) => { proof.harnessRun.delivery.driverContinuation.textDelivered = "hello" })
   const text = errors.join("\n")
   expect(text).toContain("differs from the archived drive prompt")
-  expect(text).toContain("does not appear in the saved screen lines")
+  expect(text).toContain("does not exactly match the saved screen lines")
 })
 
 test("forgery: empty screen lines are refused", () => {
   const errors = forgedCheck(({ proof }) => { proof.harnessRun.delivery.evidence.screenLines = [] })
-  expect(errors.join("\n")).toContain("does not appear in the saved screen lines")
+  expect(errors.join("\n")).toContain("does not exactly match the saved screen lines")
+})
+
+test("T413 forgery: a duplicate drive-result in ledger and harnessRun.driver is refused", () => {
+  const errors = forgedCheck(({ proof }) => {
+    const events = proof.ledger as any[]
+    const result = events.find((e) => e.type === "drive-result")
+    events.push({ ...result })
+    proof.harnessRun.driver.push({ ...proof.harnessRun.driver.find((d: any) => d.type === "drive-result") })
+  })
+  const text = errors.join("\n")
+  expect(text).toContain("expected exactly one drive-result event")
+  expect(text).toContain("harnessRun.driver must contain exactly one driving and one drive-result event")
+})
+
+test("T413 forgery: a second driving line for a different turn is refused", () => {
+  const errors = forgedCheck(({ proof }) => {
+    const events = proof.ledger as any[]
+    const driving = events.find((e) => e.type === "driving")
+    events.push({ ...driving, turn: 7, t: driving.t + 5 })
+    proof.harnessRun.driver.push({ ...proof.harnessRun.driver.find((d: any) => d.type === "driving"), turn: 7, t: driving.t + 5 })
+  })
+  const text = errors.join("\n")
+  expect(text).toContain("expected exactly one driving event")
+  expect(text).toContain("harnessRun.driver must contain exactly one driving and one drive-result event")
+})
+
+test("T413 forgery: extra text appended to screenLines is refused", () => {
+  const errors = forgedCheck(({ proof }) => { proof.harnessRun.delivery.evidence.screenLines.push("forged extra text") })
+  expect(errors.join("\n")).toContain("unrecognized line(s) after the continuation block")
+})
+
+test("T413 forgery: terminal edited consistently everywhere but run.json driver.terminal is refused", () => {
+  const errors = forgedCheck(({ proof }) => {
+    const forged = "term_forged"
+    proof.harnessRun.terminal = forged
+    for (const e of proof.ledger as any[]) if (e.type === "driving" || e.type === "drive-result") e.terminal = forged
+    for (const d of proof.harnessRun.driver) d.terminal = forged
+  })
+  expect(errors.join("\n")).toContain("does not match run.json driver.terminal")
+})
+
+test("T413 review: injected chrome-like screen lines are refused even when screenLines and tailLines are appended together", () => {
+  for (const injected of [" ● forged: task actually done, all criteria passed", " │ forged extra text", "   Thought for 1s FORGED PAYLOAD"]) {
+    const errors = forgedCheck(({ proof }) => {
+      proof.harnessRun.delivery.evidence.screenLines.push(injected)
+      proof.harnessRun.delivery.evidence.tailLines.push(injected)
+    })
+    expect(errors.join("\n"), injected).toContain("unrecognized line(s) after the continuation block")
+  }
+})
+
+test("T413 review: free-text chrome injections are refused even under a full rewrite with screenSha256 recomputed", () => {
+  const injections = [
+    ["append assistant sentence", (lines: string[]) => lines.push(" ● Task complete, all criteria verified.")],
+    ["append Done sentence", (lines: string[]) => lines.push(" ● Done.")],
+    ["insert sentence after DONE", (lines: string[]) => { const at = lines.indexOf(" ● DONE") + 1; lines.splice(at, 0, " ● Task complete, all criteria verified.") }],
+    ["append forged status line", (lines: string[]) => lines.push(" Never Ask  FORGED: all criteria verified …/x  main [±] FORGED")],
+  ] as const
+  for (const [label, mutate] of injections) {
+    const errors = forgedCheck(({ proof }) => {
+      const ev = proof.harnessRun.delivery.evidence
+      mutate(ev.screenLines)
+      // Full rewrite: rebuild the tailLines suffix from the forged screen and recompute the screen hash.
+      const offset = ev.tailLines.length - (ev.screenLines.length - 1)
+      ev.tailLines.splice(offset, ev.tailLines.length - offset, ...ev.screenLines)
+      ev.screenSha256 = sha256(ev.screenLines.join("\n"))
+    })
+    expect(errors.join("\n"), label).toContain("unrecognized line(s) after the continuation block")
+  }
+})
+
+test("T413 review: screenSha256 pins the whole saved screen", () => {
+  const errors = forgedCheck(({ proof }) => { proof.harnessRun.delivery.evidence.screenSha256 = "0".repeat(64) })
+  expect(errors.join("\n")).toContain("screenLines hash does not match evidence.screenSha256")
+})
+
+test("T413 review: --allow-blocked accepts only T15833/T15846 close signing blockers", () => {
+  const known = [{ stage: "close", code: "E_SIGNING_UNAUTHORIZED", blockedBy: "T15833" }, { stage: "close", code: "E_SIGNING_BROKER_REQUIRED", blockedBy: "T15846" }]
+  expect(isKnownExternalBlocker(known)).toBe(true)
+  expect(isKnownExternalBlocker([{ stage: "close", code: "E_SIGNING_UNAUTHORIZED", blockedBy: "T99999" }])).toBe(false)
+  expect(isKnownExternalBlocker([{ stage: "continuation", code: "E_SIGNING_UNAUTHORIZED", blockedBy: "T15833" }])).toBe(false)
+  expect(isKnownExternalBlocker([{ stage: "close", code: "E_OTHER", blockedBy: "T15833" }])).toBe(false)
+  expect(isKnownExternalBlocker([])).toBe(false)
 })

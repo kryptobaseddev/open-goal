@@ -418,6 +418,11 @@ export const checkProof = (path: string, repoRoot: string = REPO): string[] => {
         const evidence = delivery && typeof delivery.evidence === "object" ? delivery.evidence : null
         if (!delivery || typeof delivery.textDelivered !== "string" || !delivery.textDelivered.trim()) errors.push("driven Kimi proof has no harnessRun.delivery.textDelivered")
         if (!delivery || !["raw-or-rendered", "bracketed-pasted"].includes(String(delivery.sawRawOrBracketed))) errors.push("driven Kimi proof does not record whether Kimi saw the text raw or bracketed-pasted")
+        // T413: exactly one driving and one drive-result line; a duplicate or a second driving line for another turn is a forgery.
+        const allDriving = events.filter((e) => e?.type === "driving")
+        const allDriveResults = events.filter((e) => e?.type === "drive-result")
+        if (allDriving.length !== 1) errors.push(`driven Kimi proof expected exactly one driving event, found ${allDriving.length}`)
+        if (allDriveResults.length !== 1) errors.push(`driven Kimi proof expected exactly one drive-result event, found ${allDriveResults.length}`)
         const drivingIdx = events.findIndex((e) => e?.type === "driving")
         if (drivingIdx === -1) errors.push("driven Kimi proof has no driving event")
         const driveResultIdx = drivingIdx === -1 ? -1 : events.findIndex((e, i) => i > drivingIdx && e?.type === "drive-result" && e?.ok === true)
@@ -443,6 +448,8 @@ export const checkProof = (path: string, repoRoot: string = REPO): string[] => {
           if (result.accepted !== true) errors.push("driven Kimi drive-result accepted is not true")
           const terminal = typeof hr?.terminal === "string" ? hr.terminal : ""
           if (!terminal || driving?.terminal !== terminal || result?.terminal !== terminal) errors.push("driven Kimi drive terminal does not match harnessRun.terminal")
+          const runTerminal = typeof run?.driver?.terminal === "string" ? run.driver.terminal : ""
+          if (!runTerminal || runTerminal !== terminal) errors.push("driven Kimi drive terminal does not match run.json driver.terminal")
           const driveTurn = Number(driving?.turn)
           if (!Number.isInteger(driveTurn) || driveTurn < 1) errors.push("driven Kimi driving turn is not a positive integer")
           if (Number(result?.turn) !== driveTurn) errors.push("driven Kimi drive-result turn differs from the driving turn")
@@ -454,6 +461,10 @@ export const checkProof = (path: string, repoRoot: string = REPO): string[] => {
           const driverEvents = Array.isArray(hr?.driver) ? hr.driver : null
           if (!driverEvents || !driverEvents.length) errors.push("driven Kimi proof has no harnessRun.driver events")
           else {
+            // T413: the driver copy must hold exactly one driving and one drive-result (no duplicate event).
+            const driverDriving = driverEvents.filter((d: any) => d?.type === "driving").length
+            const driverResults = driverEvents.filter((d: any) => d?.type === "drive-result").length
+            if (driverEvents.length !== 2 || driverDriving !== 1 || driverResults !== 1) errors.push("harnessRun.driver must contain exactly one driving and one drive-result event")
             let prevDriverT = -Infinity
             for (const d of driverEvents) {
               const t = Number(d?.t)
@@ -469,7 +480,7 @@ export const checkProof = (path: string, repoRoot: string = REPO): string[] => {
           }
           // Continuation text: archived drive prompt and saved screen must equal it.
           const cont = delivery?.driverContinuation
-          const contText = typeof cont?.textDelivered === "string" ? cont.textDelivered : ""
+          const contText: string = typeof cont?.textDelivered === "string" ? cont.textDelivered : ""
           if (!contText.trim()) errors.push("driven Kimi proof has no harnessRun.delivery.driverContinuation.textDelivered")
           else {
             if (Number(cont?.turn) !== driveTurn) errors.push("driven Kimi driver continuation turn differs from the drive turn")
@@ -484,10 +495,34 @@ export const checkProof = (path: string, repoRoot: string = REPO): string[] => {
               }
             }
             const compact = (s: string) => s.replace(/\s+/g, "")
-            const screenLines = Array.isArray(evidence?.screenLines) ? evidence.screenLines.map(String) : []
-            const screenText = screenLines.map((line: string, i: number) => (i === 0 ? line.replace(/^\s*❯\s?/, "") : line.replace(/^ {3}/, ""))).join("\n")
-            if (!compact(screenText).includes(compact(contText))) errors.push("driven Kimi continuation text does not appear in the saved screen lines")
-            const tailLines = Array.isArray(evidence?.tailLines) ? evidence.tailLines.map(String) : []
+            const screenLines: string[] = Array.isArray(evidence?.screenLines) ? evidence.screenLines.map(String) : []
+            const tailLines: string[] = Array.isArray(evidence?.tailLines) ? evidence.tailLines.map(String) : []
+            // T413 review: pin the whole saved screen by hash (generated by prove-harness) and to the archived tail's
+            // exact suffix; no appended screen text can pass.
+            const screenSha = sha256(screenLines.join("\n"))
+            if (typeof evidence?.screenSha256 !== "string" || !/^[0-9a-f]{64}$/.test(evidence.screenSha256) || evidence.screenSha256 !== screenSha) {
+              errors.push("driven Kimi saved screenLines hash does not match evidence.screenSha256")
+            }
+            if (screenLines.length > tailLines.length || screenLines.some((line, i) => line !== tailLines[tailLines.length - screenLines.length + i])) {
+              errors.push("driven Kimi screenLines is not the exact saved tailLines suffix")
+            }
+            const screenNorm: string[] = screenLines.map((line: string, i: number) => (i === 0 ? line.replace(/^\s*❯\s?/, "") : line.replace(/^ {3}/, "")))
+            const contLines = contText.split("\n")
+            // T413: exact/anchored match: the saved screen starts with the continuation block line-for-line, and any
+            // trailing terminal chrome must be one of the exact archived forms (not arbitrary text after a marker).
+            if (screenNorm.length < contLines.length || contLines.some((line, i) => screenNorm[i] !== line)) {
+              errors.push("driven Kimi continuation text does not exactly match the saved screen lines at the top")
+            } else {
+              // T413 review: no free-text patterns remain. Assistant lines match only the exact archived strings;
+              // the Never Ask status line matches its exact fixed fields around a run path token.
+              const exactLines = new Set([
+                " ● DONE",
+                " ● The host passed C1/C2 and failed C3/C4 because second.txt is missing. I’ll add and commit it, then submit the turn 2 claim.",
+              ])
+              const chrome = /^(?:Thought for \d+s|Thought for \d+s, ran \d+ commands?, edited \d+ files?(?: \+\d+)?|  Worked for \d+(?:s|m \d+s) · done \d{1,2}:\d{2} (?:AM|PM)| ╭─+╮| │ > *│| ╰─+╯| Never Ask {2}K3\.1 Pro thinking: high {2}…\/\S+ {2}main \[±\] +click a group summary to reveal every tool call| {2,}context: \d+% \(\d+(?:\.\d+)?k\/\d+M\)|)$/s
+              const extraLines = screenNorm.slice(contLines.length).filter((line) => !exactLines.has(line) && !chrome.test(line))
+              if (extraLines.length) errors.push(`driven Kimi saved screen lines have ${extraLines.length} unrecognized line(s) after the continuation block`)
+            }
             const tailText = tailLines.map((line: string) => line.replace(/^\s*❯\s?/, "").replace(/^ {3}/, "")).join("\n")
             if (!compact(tailText).includes(compact(delivery.textDelivered))) errors.push("driven Kimi delivery.textDelivered does not appear in the saved tail lines")
             const gsTurn = /<goal_status\s+turn="(\d+)"/.exec(contText)
@@ -676,8 +711,21 @@ export const checkProof = (path: string, repoRoot: string = REPO): string[] => {
   return errors
 }
 
+// T413 review: --allow-blocked tolerates only the named known external signing blockers (T15833/T15846), never any
+// other blocker stage/code/task.
+export const isKnownExternalBlocker = (blockers: unknown): boolean => {
+  const list = Array.isArray(blockers) ? blockers : []
+  const knownTasks = new Set(["T15833", "T15846"])
+  const knownCodes = new Set(["E_SIGNING_UNAUTHORIZED", "E_SIGNING_BROKER_REQUIRED"])
+  return list.length > 0 && list.every((b: any) => b?.stage === "close" && knownTasks.has(String(b?.blockedBy)) && knownCodes.has(String(b?.code)))
+}
+
 if (import.meta.main) {
-  const args = process.argv.slice(2)
+  // T413: --allow-blocked runs every semantic check (including openGoal.commit) in CI while the known external close
+  // blockers stay red; an unrecognized blocker is a failure. Without it, blocked proofs still exit 1.
+  const argv = process.argv.slice(2)
+  const allowBlocked = argv.includes("--allow-blocked")
+  const args = argv.filter((a) => a !== "--allow-blocked")
   const files = args.length ? args.map((a) => resolve(a)) : readdirSync(join(REPO, "docs", "proofs")).filter((f) => f.endsWith(".json")).sort().map((f) => join(REPO, "docs", "proofs", f))
   let failed = 0
   let red = 0
@@ -689,6 +737,9 @@ if (import.meta.main) {
     if (errors.length) {
       failed++
       console.log(`FAIL ${label}: ${errors.join("; ")}`)
+    } else if (!proof.ok && allowBlocked && !isKnownExternalBlocker(proof.blockers)) {
+      failed++
+      console.log(`FAIL ${label}: blocked by an unknown/non-allow-listed blocker: ${JSON.stringify(proof.blockers)}`)
     } else if (!proof.ok) {
       red++
       console.log(`BLOCKED ${proof.harness}: ${proof.blockers.map((b: any) => `${b.stage}/${b.code}${b.blockedBy ? ` (${b.blockedBy})` : ""}`).join(", ")} — store/hashes/bundle+history/db/ledger sequence/proof-facts/outcome+observations verified`)
@@ -696,6 +747,6 @@ if (import.meta.main) {
       console.log(`PASS ${proof.harness}: store/hashes/bundle+history/db/ledger sequence/proof-facts/outcome+observations verified; close completed the task; hooks valid`)
     }
   }
-  console.log(`${files.length} proof(s): ${files.length - failed - red} pass, ${red} blocked, ${failed} fail`)
-  if (failed || red) process.exitCode = 1
+  console.log(`${files.length} proof(s): ${files.length - failed - red} pass, ${red} blocked, ${failed} fail${allowBlocked ? " (--allow-blocked: only T15833/T15846 close blockers tolerated)" : ""}`)
+  if (failed || (red && !allowBlocked)) process.exitCode = 1
 }

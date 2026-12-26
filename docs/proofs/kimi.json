@@ -327,8 +327,8 @@
       },
       {
         "path": "proof-facts.json",
-        "sha256": "11619e8bac9555a0e3ba7ec07f4cde352da2799427aeafa03855f957d08fd57a",
-        "bytes": 21032
+        "sha256": "48b22bb080fec73eb3c56523b1c364a15a3fb2f7f899e7b5f79b310478d38e7c",
+        "bytes": 21124
       },
       {
         "path": "proof-repo.bundle",
@@ -519,7 +519,8 @@
           " ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
           " Never Ask  K3.1 Pro thinking: high  …/T/ocg-prove-kimi-kQGT58/project  main [±]                                                                        click a group summary to reveal every tool call",
           "                                                                                                                                                                                 context: 3% (28.4k/1M)"
-        ]
+        ],
+        "screenSha256": "5f7e6c7a02c532626945209619c7b0bd0299a50683aa8229a8e2f9b295929546"
       }
     },
     "driver": [
