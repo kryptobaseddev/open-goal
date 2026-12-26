@@ -79,6 +79,8 @@ try {
     // Allowed on both: reads, copies out, writes elsewhere.
     "cat " + W, "ls .opencode/goals", "cp -r .opencode/goals-archive/old /tmp/x", "git log -- .opencode/goals", "rm -rf build/* node_modules",
     "find .opencode/goals -name '*.json' -exec cat {} \\;", "find . -name '*.pyc' -delete", "git checkout main", "echo x > /tmp/out", "rm -rf *",
+    // T388 round 6 regressions: whole-word unresolved expansion write and ANSI-C echo payload.
+    'X=$(ls -a | grep cle); echo hi > "$X/goals/demo/run.json"', "echo $'\\x2ecleo' | xargs rm -rf",
   ]
   // Removals of each store, its parents and the root, spelled with and without trailing slashes, ./ and a cd.
   const removers = ["rm -rf X", "rm -r X", "rmdir X", "mv X /tmp/y", "find X -delete", "find X -exec rm {} +", "chmod -R u+w X", "chown -R me X", "git rm -r X", "git checkout -- X", "find X | xargs rm", "ls X | xargs rm -rf"]

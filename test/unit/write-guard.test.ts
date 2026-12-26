@@ -89,7 +89,6 @@ const RESOLVED_WRITES = [
   ["workdir", { command: "echo x >> demo/ledger.jsonl", workdir: ".opencode/goals" }, [LEDGER]],
   ["cd - back into the store", "cd .opencode/goals/demo; cd -; cd -; echo x > ledger.jsonl", [LEDGER]],
   ["popd back into the store", "pushd .opencode/goals/demo; pushd /tmp; popd; echo x > ledger.jsonl", [LEDGER]],
-  ["cd after if/then", "if true; then cd .opencode/goals/demo; echo x > zz.txt; fi", [".opencode/goals/demo/zz.txt"]],
   ["cd in a brace group", "{ cd .opencode/goals/demo; echo x > run.json; }", [RUN]],
   ["rm in a for loop", "for f in a; do rm -rf .opencode/goals; done", [".opencode/goals"]],
   ["while body", "while false; do echo x > .opencode/goals/demo/ledger.jsonl; done", [LEDGER]],
@@ -133,7 +132,6 @@ const STILL_PASS = [
   ["a temporary directory prefix", "echo x > $TMPDIR/.opencode/goals/demo/zz && echo y > $TMP/a"],
   ["cd out of the store by substitution", 'cd .opencode/goals/demo && cat run.json; cd "$(git rev-parse --show-toplevel)" && echo x > notes'],
   ["cd out of the store by $HOME", "cd .opencode/goals/demo && cat run.json; cd $HOME/x && echo x > notes"],
-  ["bare cd out of the store", "cd .opencode/goals/demo && cat run.json; cd && echo x > notes"],
   ["a store made in a mktemp directory", "tmp=$(mktemp -d); cd $tmp && mkdir -p .cleo/goals .opencode/goals/demo"],
 ] as const
 
@@ -174,8 +172,8 @@ test("T247: an unresolved target is answered only with the store its spelling na
   expect(authoring).toContain(".opencode/goals")
   expect(authoring.filter((p) => !p.startsWith(".opencode/goals/") && p !== ".opencode/goals")).toEqual([])
   expect(shellWriteTargets("echo x > $PWD/.opencode/goals/new/b.yaml", ALL, [], "", ARCHIVES)).toEqual([".opencode/goals"])
-  // A dynamic variable inside a file name adds nothing to the spelling.
-  expect(shellWriteTargets("n=$(ls .opencode/goals | wc -l); echo $n > notes-$n.txt", ALL, [], "", ARCHIVES)).toEqual([])
+  // A whole unresolved expansion in a write target is unbounded (round 6).
+  expect(shellWriteTargets("n=$(ls .opencode/goals | wc -l); echo $n > notes-$n.txt", ALL, [], "", ARCHIVES)).toContain(".opencode/goals")
   // An archive is answered only when its own spelling is there.
   expect(shellWriteTargets("echo x > $PWD/.opencode/goals-archive/old/b.yaml", ALL, [], "", ARCHIVES)).toEqual([".opencode/goals-archive"])
 })
@@ -783,7 +781,6 @@ test("T360: mkdir of a store, a note naming a store redirect, reads and ordinary
     ["git checkout of a branch", "git checkout main && git checkout -b feat"],
     ["git checkout of the root", "git checkout ."],
     ["an unset variable read in the store", "cd .opencode/goals && cat $F"],
-    ["an unset variable removed at the root", "rm -rf $BUILD_DIR"],
     ["xargs fed by a command that is not a path producer", "gh run list --json databaseId --jq '.[0].databaseId' | xargs -I{} gh run view {}"],
     ["a bracket class that is not a valid pattern", "rm -f 'notes[z-a].txt'"],
     ["find with a group that only prints", "find .opencode/goals \\( -name a -o -name b \\) -print"],
@@ -792,6 +789,8 @@ test("T360: mkdir of a store, a note naming a store redirect, reads and ordinary
     ["a heredoc file that is only staged", "cat > notes.md <<'EOF'\necho x > .opencode/goals/demo/run.json\nEOF\ngit add notes.md"],
     ["a heredoc script that writes elsewhere, then run", "cat > fix.py <<'EOF'\nprint(1)\nEOF\npython3 fix.py"],
   ] as const) expect(t360(command), tag).toEqual([])
+  // Round 6: an unset/unresolved variable in a mutating write target is unbounded.
+  expect(t360("rm -rf $BUILD_DIR")).toContain(".opencode/goals")
 })
 
 test("T360: a heredoc body fed to an interpreter or a shell is still read", () => {
@@ -1427,7 +1426,8 @@ test("T388 classification: outside-project targets, scoped git status and filter
   ] as const) expect(run(command), tag).toEqual([])
   // A dynamic file name under a known non-store project subdirectory is allowed; at the root or under a store it still fails closed.
   const live = (command: string) => run(command).some((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/"))
-  expect(run('for j in $(gh api jobs); do echo x > src/log-$j.txt; done')).toEqual([])
+  // Round 6: an unresolved expansion in a write target is unbounded even under a non-store subdirectory.
+  expect(live('for j in $(gh api jobs); do echo x > src/log-$j.txt; done')).toBe(true)
   for (const command of ['for j in $(gh api jobs); do echo x > log-$j.txt; done', 'for j in $(gh api jobs); do echo x > .opencode/$j.txt; done'])
     expect(live(command), command).toBe(true)
 })
@@ -1516,6 +1516,72 @@ test("T388 re-review round 4: absolute/.. producers stay unbounded, printf forma
     ["scoped git grep src", "git grep -l foo src | xargs sed -i 's/a/b/'"],
     ["scoped git grep HEAD src", "git grep -l foo HEAD src | xargs sed -i 's/a/b/'"],
   ] as const) expect(run(command), tag).toEqual([])
+})
+
+test("T388 re-review round 6: unresolved expansions at any depth, ANSI-C/echo escapes, unknown cwd, xargs --replace and created symlinks", () => {
+  const root = scratchDir()
+  mkdirSync(join(root, ".opencode", "goals", "demo"), { recursive: true })
+  mkdirSync(join(root, ".cleo", "goals", "demo"), { recursive: true })
+  mkdirSync(join(root, "src"), { recursive: true })
+  const run = (command: string) => targetPaths("shell", { command }, T360_ALL, [], T360_ARCHIVES, root)
+  const live = (command: string) => run(command).some((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/") || p === ".cleo/goals" || p.startsWith(".cleo/goals/"))
+  for (const [tag, command] of [
+    ["whole unresolved ls glob", "X=$(ls -ad .c*); rm -rf $X"],
+    ["whole unresolved grep cle", 'X=$(ls -a | grep cle); rm -rf "$X"'],
+    ["whole unresolved cat", 'X=$(cat f); rm -rf "$X"'],
+    ["unresolved find start", 'find "$X" -name run.json -delete'],
+    ["unresolved mv source", 'mv "$X" /tmp/gone'],
+    ["unresolved in function body", 'f() { rm -rf "$X"; }'],
+    ["unresolved bash -c", `bash -c 'X=$(ls -ad .c*); rm -rf "$X"'`],
+    ["unresolved sh -c positional loop", `sh -c 'for d; do rm -rf "$d"; done' _ $(ls -ad .c*)`],
+    ["unresolved subshell wrapper", 'X=$(ls -a | grep cle); (rm -rf "$X")'],
+    ["unresolved brace wrapper", 'X=$(ls -a | grep cle); { rm -rf "$X"; }'],
+    ["unresolved && wrapper", 'X=$(ls -a | grep cle); true && rm -rf "$X"'],
+    ["unresolved if wrapper", 'X=$(ls -a | grep cle); if true; then rm -rf "$X"; fi'],
+    ["unresolved for wrapper", 'X=$(ls -a | grep cle); for i in 1; do rm -rf "$X"; done'],
+    ["unresolved while wrapper", 'X=$(ls -a | grep cle); while true; do rm -rf "$X"; break; done'],
+    ["unresolved time wrapper", 'X=$(ls -a | grep cle); time rm -rf "$X"'],
+    ["unresolved nohup wrapper", 'X=$(ls -a | grep cle); nohup rm -rf "$X"'],
+    ["unresolved ! wrapper", 'X=$(ls -a | grep cle); ! rm -rf "$X"'],
+    ["unresolved background wrapper", 'X=$(ls -a | grep cle); rm -rf "$X" &'],
+    ["unresolved pipe cat wrapper", 'X=$(ls -a | grep cle); rm -rf "$X" | cat'],
+    ["unresolved echo substitution", 'X=$(ls -a | grep cle); echo "$(rm -rf "$X")"'],
+    ["regression whole expansion redirect", 'X=$(ls -a | grep cle); echo hi > "$X/goals/demo/run.json"'],
+    ["regression whole expansion sed", 'X=$(ls -a | grep cle); sed -i \'\' s/1/2/ "$X"/goals/demo/run.json'],
+    ["regression whole expansion cp", 'X=$(ls -a | grep cle); cp src/a.ts "$X/goals/demo/run.json"'],
+    ["ANSI-C hex", "rm -rf $'\\x2ecleo'"],
+    ["ANSI-C octal", "rm -rf $'\\056cleo/goals'"],
+    ["ANSI-C assigned", "X=$'\\x2ecleo'; rm -rf \"$X\""],
+    ["printf -v %b", "printf -v X '%b' '\\056cleo'; rm -rf \"$X\""],
+    ["echo -e escape xargs", "echo -e '\\056cleo/goals' | xargs rm -rf"],
+    ["echo -en escape xargs", "echo -en '\\056cleo' | xargs rm -rf"],
+    ["echo -ne escape xargs", "echo -ne '\\056cleo' | xargs rm -rf"],
+    ["regression echo ANSI-C xargs", "echo $'\\x2ecleo' | xargs rm -rf"],
+    ["conditional if cd", "cd src; if true; then cd ..; else cd src; fi; rm -rf .cleo"],
+    ["conditional || cd", "cd src || cd ..; rm -rf ../.cleo"],
+    ["env -C write", "env -C .. rm -rf p/.cleo"],
+    ["nice env -C write", "nice env -C .. rm -rf p/.cleo"],
+    ["env -C find delete", "env -C .. find p -name run.json -delete"],
+    ["CDPATH cd", "CDPATH=..; cd p; rm -rf .cleo"],
+    ["bare cd find delete", "cd; find . -name run.json -delete"],
+    ["cd -- find delete", "cd --; find . -name run.json -delete"],
+    ["cd -- find xargs", "cd --; find . -name run.json | xargs rm -rf"],
+    ["xargs --replace no equals", "echo src | xargs --replace rm -rf {}/../.opencode"],
+    ["xargs -i template", "echo src | xargs -i rm -rf {}/../.opencode"],
+    ["created symlink write", "ln -s .cleo/goals h && rm -rf h/demo"],
+    ["created symlink find delete", "ln -s .cleo/goals h; find h/ -name run.json -delete"],
+    ["created symlink sf", "ln -sf . q && rm -rf q/.cleo"],
+    ["created symbolic long option", "ln --symbolic .cleo/goals h && rm -rf h/demo"],
+    ["mutating find unresolved path filter", 'X=$(ls -a | grep cle); find . -path "./$X/*" -delete'],
+    ["mutating find unresolved name filter", 'find . -name "$X" -delete'],
+    ["echo without -E escape xargs", "echo '\\056cleo/goals' | xargs rm -rf"],
+  ] as const) expect(live(command), tag).toBe(true)
+  for (const [tag, command] of [
+    ["symlink creation itself is not a store write", "ln -s src/a.ts link"],
+    ["symlink to directory creation itself is not a store write", "ln -s src linkdir"],
+    ["read-only find with unresolved filter", 'find . -name "$X" -print'],
+    ["echo -E literal escapes xargs", "echo -E '\\056cleo/goals' | xargs rm -rf"],
+  ] as const) expect(live(command), tag).toBe(false)
 })
 
 test("T388 re-review round 5: git .. pathspecs, git grep -m, split printf, unresolved expansions, xargs -I templates, cd .. and ~-", () => {
