@@ -20,6 +20,7 @@ import { kickoffTriage, triageRefusal } from "./kickoff-admission"
 import type { LaunchRequest } from "./launches"
 import { projectInventory } from "./inventory"
 import { loadContract, type ContractCache } from "./locked-contract"
+import { parentRunAmong } from "./parent-run"
 import { initialRun, isTerminal, setStatus, type RunState, type StartProvenance } from "./state"
 import type { LedgerInput, Store } from "./store"
 
@@ -53,6 +54,8 @@ export type StartPorts = {
   witness?: (state: RunState) => void
   /** T264: writes the run's delegation host record (start commit, origin, prefix; src/engine/attribution-store.ts writeStartRecord) once its row is written, so a delegated act can be judged on a run either caller started. */
   hostRecord?: (state: RunState, exec: string) => void
+  /** T398: the machine-wide fallback for a parent session whose running goal is not in this project (parent-run.ts parentRunInLineage); absent: none. */
+  parentRun?: (parentSessionID: string) => string | undefined
 }
 
 export type StartRequest = {
@@ -61,6 +64,8 @@ export type StartRequest = {
   sessionID: string
   /** T263: the launching lead's session, when CLEO_SESSION_ID or --parent names one, so the lead keeps parent standing. */
   parentSessionID?: string
+  /** T398: the lead run that launched this one (--parent-run); absent: resolved from the parent session's running goal. Kept only with a parent session. */
+  parentRunId?: string
   source: StartSurface
   adapter: Pick<HarnessAdapter, "capabilities" | "identity">
   actor?: StartActor
@@ -237,6 +242,12 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
   const state = initialRun(contract, { sessionID, runId: runId(), lock, commit: headCommit(exec), harness: request.adapter.identity() })
   // T263 round 2: one self-parent guard shared by the bin and the in-process start: a session is never its own parent.
   if (request.parentSessionID && request.parentSessionID !== sessionID) state.parentSessionID = request.parentSessionID
+  // T398: and which run of the parent it was: named, else the parent session's one running goal here, else machine-wide.
+  if (state.parentSessionID) {
+    const parent = state.parentSessionID
+    const parentRunId = request.parentRunId ?? parentRunAmong(parent, [...runs.values(), ...store.slugs().flatMap((other) => store.readRun(other) ?? [])], slug) ?? ports.parentRun?.(parent)
+    if (parentRunId) state.parentRunId = parentRunId
+  }
   state.fingerprint = startFingerprint
   // Supersede the predecessor (terminal, archived, ledgered) after re-reading and re-checking it with no await before the write; if it changed meanwhile, refuse and leave it.
   if (supersession) {
@@ -313,6 +324,7 @@ export function commitStart(ports: StartPorts, admitted: StartAdmitted, request:
     lock,
     commit: state.base.commit,
     ...(state.parentSessionID ? { parentSessionID: state.parentSessionID } : {}),
+    ...(state.parentRunId ? { parentRunId: state.parentRunId } : {}),
     ...(state.harness ? { harness: state.harness } : {}),
     // T345: when the run was sealed to its harness session at start, the start line names that bound session too.
     ...(state.bound ? { boundSessionID: state.bound.sessionID, boundHarness: state.bound.harness } : {}),

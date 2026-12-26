@@ -136,6 +136,8 @@ export type RunState = {
   handoff?: Handoff
   /** The session that launched this run, as the host observed it; never taken from a tool argument or the contract. */
   parentSessionID?: string
+  /** T398: the lead run that launched this run (resolved at start from the parent session's running goal, or --parent-run), so a lead's workers are its run's, not its session's. */
+  parentRunId?: string
   /** T207: sessions this run was attached away from; they stay its workers. */
   workers?: string[]
   /** T277: the start's provenance. Optional and additive: a run started without it has none. */

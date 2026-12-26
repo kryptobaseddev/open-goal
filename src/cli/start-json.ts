@@ -42,8 +42,11 @@ export const PROVENANCE_FLAGS = { "--actor": "actor", "--on-behalf-of": "onBehal
 /** T263: `ocg start --parent <session id>` records the launching lead as parentSessionID. */
 export const PARENT_FLAG = "--parent"
 
+/** T398: `ocg start --parent-run <runId>` names the lead run outright; absent, the parent session's running goal is resolved. */
+export const PARENT_RUN_FLAG = "--parent-run"
+
 /** T281: the start's value flags. */
-export const START_VALUE_FLAGS: readonly string[] = ["--session", PARENT_FLAG, ...Object.keys(PROVENANCE_FLAGS)]
+export const START_VALUE_FLAGS: readonly string[] = ["--session", PARENT_FLAG, PARENT_RUN_FLAG, ...Object.keys(PROVENANCE_FLAGS)]
 
 /** T281: split each `--flag=value` of a start value flag into `--flag value`, so neither form is ever ignored. */
 export const splitValueFlags = (args: readonly string[]): string[] =>
@@ -102,6 +105,21 @@ export function parseParentSession(args: readonly string[], env: Readonly<Record
   // T263 round 3 (b): translate a CLEO session id only when the host variables name exactly one unambiguous session.
   if (parent !== undefined && fromEnv !== undefined && parent === fromEnv && hosts.length === 1 && hosts[0] !== parent) parent = hosts[0]
   return parent ? { ok: true, parentSessionID: parent } : { ok: true }
+}
+
+/** T398: `--parent-run <runId>` (split by splitValueFlags): given at most once, with a run id's shape (letters, digits, `_` and `-`). */
+export function parseParentRun(args: readonly string[]): { ok: true; parentRunId?: string } | { ok: false; reason: string } {
+  let parentRunId: string | undefined
+  let seen = false
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] !== PARENT_RUN_FLAG) continue
+    const value = args[++i]
+    if (seen) return { ok: false, reason: `${PARENT_RUN_FLAG} is given more than once` }
+    seen = true
+    if (value === undefined || !/^[A-Za-z0-9_-]{1,80}$/.test(value)) return { ok: false, reason: `${PARENT_RUN_FLAG} needs a run id (letters, digits, _ and -)` }
+    parentRunId = value
+  }
+  return parentRunId ? { ok: true, parentRunId } : { ok: true }
 }
 
 /**

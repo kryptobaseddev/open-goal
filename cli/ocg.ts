@@ -7,7 +7,7 @@
 //   cleo-goal status --json --summary  the live goal in a few hundred bytes: status, turn, proven/total, active step, blocker
 //   cleo-goal active --session <id> --json  T355: {state, active, runId, budgetRatio, reason}; CLEO may skip the tick only on state "none"
 //   cleo-goal status --json <slug>  one goal, live, finished or missing (open-goal.status/v1, read-only)
-//   cleo-goal start <slug> --session <id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--parent <lead session id>] [--json]
+//   cleo-goal start <slug> --session <id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--parent <lead session id>] [--parent-run <lead runId>] [--json]
 //                                   start a validated goal; --json prints one object, {ok, code, reason} on refusal
 //   cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]
 //                                   register the plugin in .opencode/opencode.json
@@ -72,11 +72,12 @@ import { killRunningShells } from "../src/util/shell"
 import { executeStoreMigration, planStoreMigration } from "../src/engine/store-migration"
 import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
 import { loadContractProvider } from "../src/contract/provider"
-import { LineageStore, witnessStart } from "../src/engine/lineage-store"
-import { childrenOf } from "../src/cli/children"
+import { type LineageData, LineageStore, lineageKey, lineageOf, withLineage, witnessStart } from "../src/engine/lineage-store"
+import { CHILDREN_USAGE, type ChildrenCode, childrenOf, clean, parseChildrenArgs } from "../src/cli/children"
+import { type FoundRun, findRun, parentRunInLineage } from "../src/engine/parent-run"
 import { AttributionStore, opencodeDataDir, writeStartRecord } from "../src/engine/attribution-store"
 import { admitStart, commitStart, SLUG_SHAPE, type StartPorts } from "../src/engine/start"
-import { parseParentSession, parseProvenance, splitValueFlags, START_VALUE_FLAGS, startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
+import { parseParentRun, parseParentSession, parseProvenance, splitValueFlags, START_VALUE_FLAGS, startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
 import { GoalStateError, readTier } from "../src/cli/goal-state"
 import { DECISION_USAGE, decisionRefusal, decideThroughCleo, parseDecisionArgs, pendingDecisions } from "../src/cli/human-decisions"
 
@@ -162,6 +163,7 @@ const root = (() => {
     const reason = `the working directory cannot be read (${why(error)}); run from an existing project directory`
     if (jsonOnce) answer(startRefusal("E_WORKSPACE", reason).body, 1)
     if (liveStatus) answer({ schemaVersion: 1, error: reason }, 1)
+    if (sub === "children") answer({ ok: false, code: "E_INTERNAL", reason }, 1)
     // T355: the probe never fails; a working directory it cannot read is "unknown", so CLEO runs the tick.
     if (sub === "active") answer({ state: "unknown", active: false, runId: null, budgetRatio: null, reason }, 0)
     throw error
@@ -173,6 +175,7 @@ const store = (() => {
   } catch (error) {
     if (jsonOnce) answer(startRefusal("E_INTERNAL", why(error)).body, 1)
     if (liveStatus) answer({ schemaVersion: 1, error: why(error) }, 1)
+    if (sub === "children") answer({ ok: false, code: "E_INTERNAL", reason: why(error) }, 1)
     // T307: the tick never reads this store; runTick holds the session and says why, as the export does.
     if (sub === "tick" || sub === "active") return undefined as never
     throw error
@@ -188,7 +191,7 @@ const USAGE = [
   "       cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]",
   "       cleo-goal export --json [--slug <slug>] [--out <file>]   (read-only bundle of every goal folder)",
   "       cleo-goal export --verify <bundle>   (exit 1 on any mismatch with the disk)",
-  "       cleo-goal children <lead slug> [--min N]   (T398: exit 0 only when every worker goal started with --parent <lead session> is complete, at least N of them; JSON on stdout)",
+  "       cleo-goal children <lead slug> [--min N]   (T398: exit 0 only when every worker goal of the lead's run is complete, at least N of them; read-only; one JSON line {ok, code?})",
   "       cleo-goal migrate [--confirm]   (dry run by default; copies legacy goals into the active store)",
   "       cleo-goal tick   (reads the harness Stop JSON on stdin; writes JSON on stdout)",
   "usage: ocg tick   (alias; same contract)",
@@ -363,9 +366,11 @@ if (sub === "start") {
   // T263: the launching lead's session (CLEO_SESSION_ID or --parent) keeps parent standing on the started run; a CLEO
   // session id resolves to the shell's host session id when known, and a fallback naming the started session itself is ignored.
   const parentParsed = parseParentSession(argv.slice(1), process.env, sessionID)
-  if (!slug || slug.startsWith("-") || !sessionID || sessionID.startsWith("--") || !parsed.ok || !parentParsed.ok) {
-    const why = !parsed.ok ? parsed.reason : !parentParsed.ok ? parentParsed.reason : ""
-    const line = `${why ? `ocg start: ${why}\n` : ""}usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--parent <lead session id>] [--json]`
+  // T398: the lead run, named outright; otherwise admission resolves the parent session's running goal.
+  const parentRunParsed = parseParentRun(argv.slice(1))
+  if (!slug || slug.startsWith("-") || !sessionID || sessionID.startsWith("--") || !parsed.ok || !parentParsed.ok || !parentRunParsed.ok) {
+    const why = !parsed.ok ? parsed.reason : !parentParsed.ok ? parentParsed.reason : !parentRunParsed.ok ? parentRunParsed.reason : ""
+    const line = `${why ? `ocg start: ${why}\n` : ""}usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--parent <lead session id>] [--parent-run <lead runId>] [--json]`
     console.error(line)
     if (json) answer(startRefusal("E_USAGE", line).body, 2)
     process.exit(2)
@@ -396,9 +401,21 @@ if (sub === "start") {
   // T281: the provenance's actor and agent, env fallbacks included, are the start line's actorSessionID and agent.
   const actor = { sessionID: provenance?.actor, agent: provenance?.agent }
   const parentSessionID = parentParsed.parentSessionID
-  const ports: StartPorts = { root, runs: new Map(), store, cache: new Map(), witness: (state) => void witnessStart(root, state), hostRecord: (state, exec) => void writeStartRecord(new AttributionStore(root, opencodeDataDir(process.env)), state, exec) }
+  const ports: StartPorts = {
+    root,
+    runs: new Map(),
+    store,
+    cache: new Map(),
+    witness: (state) => void witnessStart(root, state),
+    hostRecord: (state, exec) => void writeStartRecord(new AttributionStore(root, opencodeDataDir(process.env)), state, exec),
+    parentRun: (parent) => {
+      const lineage = new LineageStore().inspect()
+      return lineage.ok ? parentRunInLineage(parent, lineage.data, (project, child, runId) => runAt(project, child, runId)?.run) : undefined
+    },
+  }
+  const parentRunId = parentRunParsed.parentRunId
   const started = await (async () => {
-    const admitted = await admitStart(ports, { slug, sessionID, parentSessionID, source: "command", adapter, actor, interrupted: () => interrupted })
+    const admitted = await admitStart(ports, { slug, sessionID, parentSessionID, ...(parentRunId ? { parentRunId } : {}), source: "command", adapter, actor, interrupted: () => interrupted })
     if (!admitted.ok) return admitted
     const committed = commitStart(ports, admitted, { sessionID, source: "command", actor, provenance })
     return committed.ok ? admitted : committed
@@ -733,29 +750,46 @@ if (sub === "archive") {
   process.exit(0)
 }
 
-// T398: the recursive goal check: are all of a lead's worker goals complete? Exit 0 only when every worker goal recorded
-// with this lead as its parent is complete and there are at least --min of them; one JSON line either way.
+// T398: the recursive goal check: are all of a lead run's worker goals complete? Read-only (the lineage store is never
+// moved aside or written). One JSON line {ok, code?, ...} for every outcome: ok exits 0, a usage error 2, anything else 1.
 if (sub === "children") {
-  const slug = positionals((a) => !a.startsWith("-") && !/^\d+$/.test(a))[0]
-  const minRaw = flag("--min")
-  const min = minRaw === undefined ? 1 : Number(minRaw)
-  if (!slug || !SLUG_SHAPE.test(slug) || !Number.isInteger(min) || min < 0) {
-    console.error("usage: cleo-goal children <lead slug> [--min N]")
-    process.exit(2)
+  const refuseChildren = (code: ChildrenCode, reason: string, extra: Record<string, unknown> = {}): never => {
+    console.error(`ocg children: ${reason}`)
+    answer({ ok: false, code, reason, ...extra }, code === "E_USAGE" ? 2 : 1)
   }
-  const lead = store.readRun(slug) ?? store.readRun(slug, { archived: true })
-  if (!lead) answer({ ok: false, lead: slug, reason: `no goal run "${slug}" here` }, 1)
-  const report = childrenOf({ slug, sessionID: lead!.sessionID }, new LineageStore().read(), (project, child, runId) => {
+  try {
+    const parsed = parseChildrenArgs(process.argv.slice(3))
+    if (!parsed.ok) refuseChildren("E_USAGE", `${parsed.reason}; ${CHILDREN_USAGE}`)
+    const { slug, min } = parsed as { slug: string; min: number }
+    let found: RunState | undefined
     try {
-      const at = project === realpathSync(root) ? store : new Store(project)
-      const run = at.readRun(child) ?? at.readRun(child, { archived: true })
-      return run?.runId === runId ? run : undefined
+      found = store.readRun(slug) ?? store.readRun(slug, { archived: true })
     } catch {
-      return undefined
+      found = undefined
     }
-  }, min)
-  for (const line of report.missing) console.error(`ocg children: ${line}`)
-  answer(report, report.ok ? 0 : 1)
+    if (!found) refuseChildren("E_LEAD_NOT_FOUND", `no readable goal run "${slug}" in this project`, { lead: slug, min })
+    const lead = found!
+    const lineage = new LineageStore().inspect()
+    if (!lineage.ok) refuseChildren("E_LINEAGE_UNREADABLE", `${lineage.reason}; the worker goals cannot be listed`, { lead: slug, runId: lead.runId, min })
+    const { data, torn } = lineage as { data: LineageData; torn: number }
+    const project = lineageKey(root)
+    // The lead's sessions as the engine witnessed them, when it did; else as its record says.
+    const witnessed = data.projects[project]?.runs[slug]?.[lead.runId]
+    const report = childrenOf({ ...(witnessed ? withLineage(lead, lineageOf(witnessed)) : lead), project }, data, runAt, min, torn)
+    for (const line of report.missing) console.error(`ocg children: ${line}`)
+    answer(report, report.ok ? 0 : 1)
+  } catch (error) {
+    refuseChildren("E_INTERNAL", clean(why(error)))
+  }
+}
+
+/** T398: a run of a goal where it lives, in this project or another (named by its lineage key), with its ledger. */
+function runAt(project: string, slug: string, runId: string): FoundRun | undefined {
+  try {
+    return findRun(project === lineageKey(root) ? store : new Store(project), slug, runId)
+  } catch {
+    return undefined
+  }
 }
 
 // T278: a kind:human criterion decided through CLEO (src/cli/human-decisions.ts).

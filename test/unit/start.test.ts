@@ -454,3 +454,30 @@ describe("both callers use this path (T213)", () => {
     expect((await ask(p.ports(), { adapter: gains })).ok).toBe(true)
   })
 })
+
+describe("the lead run a start records (T398)", () => {
+  test("a parent session resolves to its running goal's runId, an explicit one overrides, a machine-wide fallback is asked last, and the start line names it", async () => {
+    const p = project("g", goal(FILE))
+    p.writeGoal("lead", goal(FILE, "", "host", { intent: "coordinate the release workers", outcome: "every worker merged" }).replace("id: g", "id: lead").replace("title: probe", "title: release lead"))
+    const leadRun = p.runOnDisk("lead", { sessionID: "ses_lead", runId: "run_lead" })
+    expect(leadRun.status).toBe("running")
+    const resolved = await ask(p.ports(), { parentSessionID: "ses_lead" })
+    expect(resolved.ok && resolved.state.parentRunId).toBe("run_lead")
+    const named = await ask(p.ports(), { parentSessionID: "ses_lead", parentRunId: "run_named" })
+    expect(named.ok && named.state.parentRunId).toBe("run_named")
+    const asked: string[] = []
+    const elsewhere = await ask({ ...p.ports(), parentRun: (parent) => {
+          asked.push(parent)
+          return "run_far"
+        },
+      }, { parentSessionID: "ses_far" })
+    expect(elsewhere.ok && elsewhere.state.parentRunId).toBe("run_far")
+    expect(asked).toEqual(["ses_far"])
+    const none = await ask(p.ports(), { parentRunId: "run_named" })
+    expect(none.ok && none.state.parentRunId).toBeUndefined()
+    if (!resolved.ok) return
+    const ports = p.ports()
+    expect(commitStart(ports, resolved, { sessionID: "ses_worker", source: "command" }).ok).toBe(true)
+    expect(p.ledger("g").find((e) => e.type === "start")).toMatchObject({ parentSessionID: "ses_lead", parentRunId: "run_lead" })
+  })
+})
