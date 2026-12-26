@@ -68,6 +68,11 @@ export function resolveWorkerRun(store: Store, env: Env, opts: { harness?: strin
   }
   if (!live) return { ok: false, reason: "no live goal here" }
   if (live.harness?.name === "opencode") return { ok: false, reason: `goal "${live.slug}" is driven by OpenCode; use the goal tools in its session` }
+  // T405 review: an UNBOUND legacy run still carries the sessionID it was started for; never let another session (or
+  // a shell naming no session) write it through the single-unbound fallback.
+  const ownerSession = live.bound?.sessionID ?? live.sessionID
+  if (ownerSession && ownerSession !== session)
+    return { ok: false, reason: `goal "${live.slug}" belongs to another harness session (${ownerSession}); a worker acts only on its own goal` }
   if (opts.slug && live.slug !== opts.slug)
     return { ok: false, reason: `goal "${opts.slug}" is not the live goal of this harness session (that is "${live.slug}"); a worker can act only on its own goal` }
   return { ok: true, run: live, ...(session ? { session } : {}) }

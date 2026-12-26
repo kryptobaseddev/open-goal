@@ -75,8 +75,9 @@ Antigravity can call the same operations as the OpenCode plugin's worker tools w
 **Session binding.** Every mutating tool (`goal_progress`, `goal_claim`, `goal_block`, `goal_unblock`,
 `goal_wait`) resolves the calling harness session first, with the same `harnessSessionFromEnv` + `liveRun`
 resolution as `ocg claim` / `ocg progress` (shared in `src/cli/worker-session.ts`). It acts only on the live
-goal bound to that session; a goal bound to another session, or a `slug` that is not that session's live goal,
-is refused with nothing written. A shell that names no session never falls back to a bound goal. Read-only
+goal bound to that session; a goal bound to another session, an unbound legacy run started for another
+session (`run.sessionID`), or a `slug` that is not that session's live goal is refused with nothing written. A
+shell that names no session never falls back to a bound goal or a goal started for another session. Read-only
 tools (`goal_status`, `goal_inventory`) are not session-bound.
 
 **Input validation.** Arguments are validated against each tool's declared `inputSchema` before any write:

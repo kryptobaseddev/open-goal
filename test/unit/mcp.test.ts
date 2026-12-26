@@ -167,6 +167,26 @@ describe("cleo-goal mcp (T405)", () => {
     expect(ok.isError).toBe(false)
   })
 
+  test("T405 review: an unbound legacy run started for another session is refused from any other session (or none)", async () => {
+    const { ctx, store } = fixture()
+    const run = store.readRun("demo")!
+    delete run.bound
+    expect(store.writeRun(run).written).toBe(true)
+    const before = JSON.stringify(store.readRun("demo"))
+    const other = { ...ctx, env: { CLEO_HOOK_PROVIDER: "kimi", KIMI_CODE_SESSION_ID: "ses_other" } }
+    const refused = await call("goal_progress", { slug: "demo", summary: "x" }, other)
+    expect(refused.isError).toBe(true)
+    expect(refused.text).toContain("belongs to another harness session")
+    const none = { ...ctx, env: {} }
+    const refusedNone = await call("goal_claim", { slug: "demo", summary: "done", evidence: { C1: "x", C2: "y" } }, none)
+    expect(refusedNone.isError).toBe(true)
+    expect(refusedNone.text).toContain("belongs to another harness session")
+    expect(JSON.stringify(store.readRun("demo"))).toBe(before)
+    // The run's own session still writes it.
+    const ok = await call("goal_progress", { slug: "demo", summary: "mine" }, ctx)
+    expect(ok.isError).toBe(false)
+  })
+
   test("T405 review MEDIUM: inputs are validated against the declared schema before any write", async () => {
     const { ctx, store } = fixture()
     const before = JSON.stringify(store.readRun("demo"))
