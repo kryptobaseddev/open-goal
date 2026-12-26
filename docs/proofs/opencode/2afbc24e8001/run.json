@@ -1,0 +1,107 @@
+{
+  "version": 1,
+  "slug": "t003",
+  "title": "T003: Proof task",
+  "harness": {
+    "name": "opencode",
+    "version": "0.14.7",
+    "capabilities": [
+      "start",
+      "continuation",
+      "events",
+      "tools",
+      "forms",
+      "verifier",
+      "tui",
+      "steering",
+      "version",
+      "humanApproval"
+    ]
+  },
+  "sessionID": "ses_d5043db47ffe2KOmoHndE9b62g",
+  "runId": "2afbc24e8001",
+  "lock": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+  "revision": 20,
+  "status": "complete",
+  "createdAt": 1798244672751,
+  "updatedAt": 1798244675964,
+  "turn": 2,
+  "activeMs": 3213,
+  "activeSince": null,
+  "usage": {
+    "tokens": 840,
+    "cost": 0,
+    "baseTokens": 120,
+    "baseCost": 0
+  },
+  "base": {
+    "commit": "07ef88247706086449d4dc0198e437b43e3f161c"
+  },
+  "counters": {
+    "noProgress": 0,
+    "failures": 0
+  },
+  "wrapup": false,
+  "criteria": {
+    "C1": {
+      "status": "pass",
+      "by": "host",
+      "at": 1798244675963,
+      "detail": "proof.txt exists",
+      "rejections": 0
+    },
+    "C2": {
+      "status": "pass",
+      "by": "host",
+      "at": 1798244675963,
+      "detail": "proof.txt contains the expected text",
+      "rejections": 0
+    },
+    "C3": {
+      "status": "pass",
+      "by": "host",
+      "at": 1798244675963,
+      "detail": "second.txt exists",
+      "rejections": 0
+    },
+    "C4": {
+      "status": "pass",
+      "by": "host",
+      "at": 1798244675963,
+      "detail": "second.txt contains the expected text",
+      "rejections": 0
+    }
+  },
+  "steps": {},
+  "turnFacts": {
+    "tools": 6,
+    "goalCalls": 0,
+    "stepsChanged": false,
+    "progressRecorded": false
+  },
+  "steers": 0,
+  "compacted": false,
+  "flags": [],
+  "amendments": [],
+  "fingerprint": "4bf9fb0d5543efc33822",
+  "writtenAt": 1798244675965,
+  "writtenBy": {
+    "pid": 9931,
+    "startedAt": 1798244666176,
+    "sessionID": "ses_d5043db47ffe2KOmoHndE9b62g"
+  },
+  "lastUsageEmit": 1798244675125,
+  "reason": "all required criteria verified",
+  "environment": {
+    "at": 1798244675918,
+    "head": "1d61cc7c9b17d77ac69e50ae2123dd0e3495a430"
+  },
+  "verdict": {
+    "at": 1798244675963,
+    "turn": 2,
+    "passed": true,
+    "lines": [
+      "ENVIRONMENT changed since the last verdict: HEAD 96b9485 → 1d61cc7"
+    ]
+  }
+}

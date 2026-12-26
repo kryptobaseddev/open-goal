@@ -1,0 +1,51 @@
+{
+  "source": "claim",
+  "claim": {
+    "at": 1798244674832,
+    "turn": 1,
+    "summary": "turn 1: wrote proof.txt",
+    "evidence": {
+      "C1": "proof.txt exists",
+      "C2": "proof.txt contains status: ok",
+      "C3": "second.txt pending turn 2",
+      "C4": "second.txt pending turn 2"
+    }
+  },
+  "outcome": {
+    "passed": false,
+    "needsHuman": [],
+    "results": [
+      {
+        "id": "C1",
+        "pass": true,
+        "by": "host",
+        "detail": "proof.txt exists"
+      },
+      {
+        "id": "C2",
+        "pass": true,
+        "by": "host",
+        "detail": "proof.txt contains the expected text"
+      },
+      {
+        "id": "C3",
+        "pass": false,
+        "by": "host",
+        "detail": "second.txt does not exist"
+      },
+      {
+        "id": "C4",
+        "pass": false,
+        "by": "host",
+        "detail": "second.txt not found"
+      }
+    ],
+    "integrity": [],
+    "lines": [
+      "C3 FAILED [host] second.txt exists after the first verification and states turn: 2\n    second.txt does not exist",
+      "C4 FAILED [host] second.txt exists after the first verification and states turn: 2\n    second.txt not found"
+    ],
+    "demotions": [],
+    "disputed": []
+  }
+}

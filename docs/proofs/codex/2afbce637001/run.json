@@ -1,0 +1,117 @@
+{
+  "version": 1,
+  "slug": "t003",
+  "title": "T003: Proof task",
+  "harness": {
+    "name": "codex",
+    "version": null,
+    "capabilities": null
+  },
+  "bound": {
+    "harness": "codex",
+    "sessionID": "01a2afbc-d32a-7ae3-8252-ac89f353b4ea",
+    "at": 1798244722237
+  },
+  "sessionID": "01a2afbc-d32a-7ae3-8252-ac89f353b4ea",
+  "runId": "2afbce637001",
+  "lock": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
+  "revision": 9,
+  "status": "complete",
+  "createdAt": 1798244722237,
+  "updatedAt": 1798244740858,
+  "turn": 2,
+  "activeMs": 18621,
+  "activeSince": null,
+  "usage": {
+    "tokens": 0,
+    "cost": 0,
+    "baseTokens": null,
+    "baseCost": null
+  },
+  "base": {
+    "commit": "3c55bc354c8f219f665804ed189423161ad22833"
+  },
+  "counters": {
+    "noProgress": 0,
+    "failures": 0
+  },
+  "wrapup": false,
+  "criteria": {
+    "C1": {
+      "status": "pass",
+      "by": "host",
+      "at": 1798244740776,
+      "detail": "proof.txt exists",
+      "rejections": 0
+    },
+    "C2": {
+      "status": "pass",
+      "by": "host",
+      "at": 1798244740776,
+      "detail": "proof.txt contains the expected text",
+      "rejections": 0
+    },
+    "C3": {
+      "status": "pass",
+      "by": "host",
+      "at": 1798244740776,
+      "detail": "second.txt exists",
+      "rejections": 0
+    },
+    "C4": {
+      "status": "pass",
+      "by": "host",
+      "at": 1798244740776,
+      "detail": "second.txt contains the expected text",
+      "rejections": 0
+    }
+  },
+  "steps": {},
+  "turnFacts": {
+    "tools": 0,
+    "goalCalls": 0,
+    "stepsChanged": false,
+    "progressRecorded": false
+  },
+  "steers": 0,
+  "compacted": false,
+  "flags": [],
+  "amendments": [],
+  "parentSessionID": "ses_d507eca55ffeW1mlzU0uXybVQU",
+  "fingerprint": "1bef746a9243862dfa43",
+  "provenance": {
+    "actor": "ses_20261226002513_e513d6",
+    "onBehalfOf": "owner",
+    "delegation": "agent-role",
+    "source": "command"
+  },
+  "writtenAt": 1798244740859,
+  "writtenBy": {
+    "pid": 39584,
+    "startedAt": 1798244740755,
+    "sessionID": "01a2afbc-d32a-7ae3-8252-ac89f353b4ea"
+  },
+  "transcript": {
+    "path": "<TMPDIR>/ocg-prove-codex-MGDJjs/codex-home/sessions/2026/12/25/rollout-2026-12-25T16-25-17-01a2afbc-d32a-7ae3-8252-ac89f353b4ea.jsonl",
+    "ino": 1082617181,
+    "offset": 155826,
+    "anchor": "308f63e919397b869bf59f3eaf95cb67736f9654efc20098c06573a05a2912c3",
+    "toolCalls": 0,
+    "ownerMessages": 0,
+    "progressCall": false
+  },
+  "activity": {
+    "kind": "verifying",
+    "since": 1798244740776,
+    "detail": "check C4 · 4/4"
+  },
+  "verdict": {
+    "passed": true,
+    "lines": [
+      "All required criteria passed."
+    ],
+    "at": 1798244740776,
+    "turn": 2
+  },
+  "reason": "all required criteria verified"
+}
