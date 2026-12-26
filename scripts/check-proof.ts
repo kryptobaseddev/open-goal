@@ -174,7 +174,7 @@ const scanDatabase = (filePath: string, compressed: boolean): string[] => {
   return errors
 }
 
-const checkProof = (path: string): string[] => {
+export const checkProof = (path: string, repoRoot: string = REPO): string[] => {
   const errors: string[] = []
   try {
     let rawProof = ""
@@ -203,7 +203,7 @@ const checkProof = (path: string): string[] => {
       if (proof.ok) errors.push("ok:true proof has no archived store")
       return errors
     }
-    const dir = join(REPO, proof.store.dir)
+    const dir = join(repoRoot, proof.store.dir)
     if (!existsSync(dir)) {
       errors.push(`store directory missing: ${proof.store.dir}`)
       return errors
@@ -352,6 +352,17 @@ const checkProof = (path: string): string[] => {
     const task = taskExport?.data?.task
     // Cross-check top-level inline copies directly against archived store sources too.
     if (JSON.stringify(proof.ledger ?? null) !== JSON.stringify(events)) errors.push("proof JSON ledger differs from archived ledger.jsonl")
+    // Ledger timestamps must only increase (a swapped or moved timestamp is a forgery).
+    let prevT = -Infinity
+    for (let i = 0; i < events.length; i++) {
+      const t = events[i]?.t
+      if (typeof t !== "number" || !Number.isFinite(t)) continue
+      if (t < prevT) {
+        errors.push(`ledger timestamps do not increase at event ${i}`)
+        break
+      }
+      prevT = t
+    }
     if ((proof.runId ?? null) !== (run.runId ?? null)) errors.push(`runId mismatch: proof ${proof.runId} vs run ${run.runId}`)
     if ((proof.lock ?? null) !== (run.lock ?? null)) errors.push("proof JSON lock differs from run.json lock")
     if ((proof.sessionID ?? null) !== (run.sessionID ?? null)) errors.push("proof JSON sessionID differs from run.json sessionID")
@@ -399,24 +410,92 @@ const checkProof = (path: string): string[] => {
       const completeIdx = events.findIndex((e) => e?.type === "complete")
       const lastVerify = verifyIdx.length ? verifyIdx[verifyIdx.length - 1]! : -1
       if (completeIdx !== -1 && lastVerify !== -1 && completeIdx <= lastVerify) errors.push("complete does not follow the last verify-start")
-      // T401 AC2: a driven Kimi proof is the external-driver sequence: driving -> drive-result ok -> turn 2 -> complete.
+      // T401 AC2: a driven Kimi proof is the external-driver sequence:
+      // turn 1 -> verify-start 1 -> driving -> drive-result (ok, exit 0, accepted) -> claim 2 -> verify-start 2 -> complete.
       if (harness === "kimi") {
+        const hr: any = proof.harnessRun
+        const delivery = hr && typeof hr === "object" ? hr.delivery : null
+        const evidence = delivery && typeof delivery.evidence === "object" ? delivery.evidence : null
+        if (!delivery || typeof delivery.textDelivered !== "string" || !delivery.textDelivered.trim()) errors.push("driven Kimi proof has no harnessRun.delivery.textDelivered")
+        if (!delivery || !["raw-or-rendered", "bracketed-pasted"].includes(String(delivery.sawRawOrBracketed))) errors.push("driven Kimi proof does not record whether Kimi saw the text raw or bracketed-pasted")
         const drivingIdx = events.findIndex((e) => e?.type === "driving")
         if (drivingIdx === -1) errors.push("driven Kimi proof has no driving event")
         const driveResultIdx = drivingIdx === -1 ? -1 : events.findIndex((e, i) => i > drivingIdx && e?.type === "drive-result" && e?.ok === true)
         if (driveResultIdx === -1) errors.push("driven Kimi proof has no successful drive-result after driving")
         else {
           const result = events[driveResultIdx] as any
+          const driving = events[drivingIdx] as any
           const stages: string[] = Array.isArray(result?.stages) ? result.stages.map(String) : []
           if (!stages.includes("input_accepted") && !stages.includes("turn_started")) errors.push("driven Kimi drive-result stages do not show input_accepted or turn_started")
           const turn2Idx = events.findIndex((e, i) => i > driveResultIdx && e?.type === "turn" && Number(e?.turn) >= 2)
           if (turn2Idx === -1) errors.push("driven Kimi proof has no turn 2 after its successful drive-result")
           if (completeIdx !== -1 && !(driveResultIdx < completeIdx)) errors.push("complete does not follow the successful drive-result")
+          // Strict order: verify-start 1 < driving < drive-result < claim 2 < verify-start 2.
+          const turnOneIdx = events.findIndex((e) => e?.type === "turn" && Number(e?.turn) === 1)
+          const verify1 = verifyIdx[0] ?? -1
+          const verify2 = verifyIdx[1] ?? -1
+          const claim2 = claimIdx[1] ?? -1
+          if (turnOneIdx === -1) errors.push("driven Kimi proof has no turn 1 event")
+          if (!(turnOneIdx !== -1 && turnOneIdx < verify1 && verify1 < drivingIdx && drivingIdx < driveResultIdx && driveResultIdx < claim2 && claim2 < verify2))
+            errors.push("driven Kimi proof ledger order is not verify-start 1 < driving < drive-result < claim 2 < verify-start 2")
+          // Result and drive line fields.
+          if (result.exit !== 0) errors.push("driven Kimi drive-result exit is not 0")
+          if (result.accepted !== true) errors.push("driven Kimi drive-result accepted is not true")
+          const terminal = typeof hr?.terminal === "string" ? hr.terminal : ""
+          if (!terminal || driving?.terminal !== terminal || result?.terminal !== terminal) errors.push("driven Kimi drive terminal does not match harnessRun.terminal")
+          const driveTurn = Number(driving?.turn)
+          if (!Number.isInteger(driveTurn) || driveTurn < 1) errors.push("driven Kimi driving turn is not a positive integer")
+          if (Number(result?.turn) !== driveTurn) errors.push("driven Kimi drive-result turn differs from the driving turn")
+          const verify1Turn = verify1 >= 0 ? Number((events[verify1] as any)?.turn) : NaN
+          if (Number.isInteger(driveTurn) && verify1Turn !== driveTurn) errors.push("driven Kimi drive turn differs from verify-start 1 turn")
+          const verdictTurn = Number(proof.goal?.verdict?.turn)
+          if (Number.isInteger(driveTurn) && !(Number.isInteger(verdictTurn) && verdictTurn === driveTurn + 1)) errors.push("driven Kimi drive turn does not match the verdict turn (final verdict follows the driven turn)")
+          // Harness driver copy matches the ledger events and keeps increasing timestamps.
+          const driverEvents = Array.isArray(hr?.driver) ? hr.driver : null
+          if (!driverEvents || !driverEvents.length) errors.push("driven Kimi proof has no harnessRun.driver events")
+          else {
+            let prevDriverT = -Infinity
+            for (const d of driverEvents) {
+              const t = Number(d?.t)
+              if (!Number.isFinite(t) || t < prevDriverT) { errors.push("driven Kimi driver event timestamps do not increase"); break }
+              prevDriverT = t
+            }
+            const ledgerDrive = events.filter((e) => e?.type === "driving" || e?.type === "drive-result")
+            if (driverEvents.length !== ledgerDrive.length) errors.push("harnessRun.driver event count differs from ledger drive events")
+            for (const d of driverEvents) {
+              const match = ledgerDrive.find((e) => e?.type === d?.type && Number(e?.t) === Number(d?.t) && e?.turn === d?.turn && e?.terminal === d?.terminal)
+              if (!match) { errors.push(`harnessRun.driver ${String(d?.type)} event does not match its ledger event`); break }
+            }
+          }
+          // Continuation text: archived drive prompt and saved screen must equal it.
+          const cont = delivery?.driverContinuation
+          const contText = typeof cont?.textDelivered === "string" ? cont.textDelivered : ""
+          if (!contText.trim()) errors.push("driven Kimi proof has no harnessRun.delivery.driverContinuation.textDelivered")
+          else {
+            if (Number(cont?.turn) !== driveTurn) errors.push("driven Kimi driver continuation turn differs from the drive turn")
+            const promptPath = join(dir, "evidence", String(run.runId), `drive-turn-${driveTurn}.json`)
+            if (!existsSync(promptPath)) errors.push("driven Kimi proof has no archived drive-turn prompt")
+            else {
+              const pr = readJson(promptPath)
+              if (!pr.ok) errors.push(`archived drive-turn prompt is invalid JSON: ${pr.error}`)
+              else {
+                if (String(pr.value?.prompt ?? "") !== contText) errors.push("driven Kimi continuation text differs from the archived drive prompt")
+                if (Number(pr.value?.turn) !== driveTurn) errors.push("archived drive prompt turn differs from the drive turn")
+              }
+            }
+            const compact = (s: string) => s.replace(/\s+/g, "")
+            const screenLines = Array.isArray(evidence?.screenLines) ? evidence.screenLines.map(String) : []
+            const screenText = screenLines.map((line: string, i: number) => (i === 0 ? line.replace(/^\s*❯\s?/, "") : line.replace(/^ {3}/, ""))).join("\n")
+            if (!compact(screenText).includes(compact(contText))) errors.push("driven Kimi continuation text does not appear in the saved screen lines")
+            const tailLines = Array.isArray(evidence?.tailLines) ? evidence.tailLines.map(String) : []
+            const tailText = tailLines.map((line: string) => line.replace(/^\s*❯\s?/, "").replace(/^ {3}/, "")).join("\n")
+            if (!compact(tailText).includes(compact(delivery.textDelivered))) errors.push("driven Kimi delivery.textDelivered does not appear in the saved tail lines")
+            const gsTurn = /<goal_status\s+turn="(\d+)"/.exec(contText)
+            if (gsTurn && Number(gsTurn[1]) !== driveTurn) errors.push("continuation goal_status turn differs from the drive turn")
+            const verdictTurnMatch = /HOST VERDICT \(turn (\d+)\)/.exec(contText)
+            if (verdictTurnMatch && Number(verdictTurnMatch[1]) !== driveTurn) errors.push("continuation host verdict turn differs from the drive turn")
+          }
         }
-        const hr: any = proof.harnessRun
-        const delivery = hr && typeof hr === "object" ? hr.delivery : null
-        if (!delivery || typeof delivery.textDelivered !== "string" || !delivery.textDelivered.trim()) errors.push("driven Kimi proof has no harnessRun.delivery.textDelivered")
-        if (!delivery || !["raw-or-rendered", "bracketed-pasted"].includes(String(delivery.sawRawOrBracketed))) errors.push("driven Kimi proof does not record whether Kimi saw the text raw or bracketed-pasted")
       }
     } else if (continuationStage) {
       if (progressTurns < 1) errors.push(`continuation-blocked proof expected at least one turn/admit, found ${progressTurns}`)
@@ -597,24 +676,26 @@ const checkProof = (path: string): string[] => {
   return errors
 }
 
-const args = process.argv.slice(2)
-const files = args.length ? args.map((a) => resolve(a)) : readdirSync(join(REPO, "docs", "proofs")).filter((f) => f.endsWith(".json")).sort().map((f) => join(REPO, "docs", "proofs", f))
-let failed = 0
-let red = 0
-for (const file of files) {
-  const proofRead = readJson(file)
-  const proof = proofRead.ok ? proofRead.value : null
-  const label = proof?.harness ?? file
-  const errors = proofRead.ok ? checkProof(file) : [`proof JSON is invalid: ${proofRead.error}`]
-  if (errors.length) {
-    failed++
-    console.log(`FAIL ${label}: ${errors.join("; ")}`)
-  } else if (!proof.ok) {
-    red++
-    console.log(`BLOCKED ${proof.harness}: ${proof.blockers.map((b: any) => `${b.stage}/${b.code}${b.blockedBy ? ` (${b.blockedBy})` : ""}`).join(", ")} — store/hashes/bundle+history/db/ledger sequence/proof-facts/outcome+observations verified`)
-  } else {
-    console.log(`PASS ${proof.harness}: store/hashes/bundle+history/db/ledger sequence/proof-facts/outcome+observations verified; close completed the task; hooks valid`)
+if (import.meta.main) {
+  const args = process.argv.slice(2)
+  const files = args.length ? args.map((a) => resolve(a)) : readdirSync(join(REPO, "docs", "proofs")).filter((f) => f.endsWith(".json")).sort().map((f) => join(REPO, "docs", "proofs", f))
+  let failed = 0
+  let red = 0
+  for (const file of files) {
+    const proofRead = readJson(file)
+    const proof = proofRead.ok ? proofRead.value : null
+    const label = proof?.harness ?? file
+    const errors = proofRead.ok ? checkProof(file) : [`proof JSON is invalid: ${proofRead.error}`]
+    if (errors.length) {
+      failed++
+      console.log(`FAIL ${label}: ${errors.join("; ")}`)
+    } else if (!proof.ok) {
+      red++
+      console.log(`BLOCKED ${proof.harness}: ${proof.blockers.map((b: any) => `${b.stage}/${b.code}${b.blockedBy ? ` (${b.blockedBy})` : ""}`).join(", ")} — store/hashes/bundle+history/db/ledger sequence/proof-facts/outcome+observations verified`)
+    } else {
+      console.log(`PASS ${proof.harness}: store/hashes/bundle+history/db/ledger sequence/proof-facts/outcome+observations verified; close completed the task; hooks valid`)
+    }
   }
+  console.log(`${files.length} proof(s): ${files.length - failed - red} pass, ${red} blocked, ${failed} fail`)
+  if (failed || red) process.exitCode = 1
 }
-console.log(`${files.length} proof(s): ${files.length - failed - red} pass, ${red} blocked, ${failed} fail`)
-if (failed || red) process.exitCode = 1
