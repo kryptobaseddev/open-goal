@@ -128,11 +128,54 @@ export function shellWords(command: string): string[] | undefined {
     if (c === '"') {
       let j = i + 1
       let s = ""
-      for (; j < command.length && command[j] !== '"'; j++) { if (command[j] === "\\" && j + 1 < command.length) { s += command[j + 1]; j++ } else s += command[j] }
+      for (; j < command.length && command[j] !== '"'; j++) {
+        if (command[j] === "\\" && j + 1 < command.length) {
+          const nxt = command[j + 1]!
+          // Inside double quotes a backslash only escapes " \ $ ` and newline; before any other char it stays literal.
+          s += nxt === '"' || nxt === "\\" || nxt === "$" || nxt === "`" || nxt === "\n" ? nxt : `\\${nxt}`
+          j++
+        } else s += command[j]
+      }
       if (j >= command.length) return undefined
       cur += s; quoted = true; i = j + 1; continue
     }
     if (c === "\\") { cur += command[i + 1] ?? ""; i += 2; continue }
+    // ${...} is one shell word even when an operator message inside it has spaces (${V:?message here}).
+    if (c === "$" && command[i + 1] === "{") {
+      let j = i + 2
+      let depth = 1
+      while (j < command.length && depth > 0) {
+        const d = command[j]!
+        if (d === "\\") { j += 2; continue }
+        if (d === "'") { const e = command.indexOf("'", j + 1); if (e < 0) return undefined; j = e + 1; continue }
+        if (d === '"') { let e = j + 1; for (; e < command.length && command[e] !== '"'; e++) if (command[e] === "\\") e++; if (e >= command.length) return undefined; j = e + 1; continue }
+        if (d === "{") depth++
+        else if (d === "}") depth--
+        j++
+      }
+      if (depth !== 0) return undefined
+      cur += command.slice(i, j)
+      i = j
+      continue
+    }
+    // $(...) is one shell word (like a quoted string); parens inside are balanced, never word separators here.
+    if (c === "$" && command[i + 1] === "(") {
+      let j = i + 2
+      let depth = 1
+      while (j < command.length && depth > 0) {
+        const d = command[j]!
+        if (d === "\\") { j += 2; continue }
+        if (d === "'") { const e = command.indexOf("'", j + 1); if (e < 0) return undefined; j = e + 1; continue }
+        if (d === '"') { let e = j + 1; for (; e < command.length && command[e] !== '"'; e++) if (command[e] === "\\") e++; if (e >= command.length) return undefined; j = e + 1; continue }
+        if (d === "(") depth++
+        else if (d === ")") depth--
+        j++
+      }
+      if (depth !== 0) return undefined
+      cur += command.slice(i, j)
+      i = j
+      continue
+    }
     if (/\s/.test(c)) { if (c === "\n") { push(); out.push(";") } else push(); i++; continue }
     // Every redirection form (round 8): &>>, &>, N>>, N>|, N<>, N>&, N<&, N>, <<<, <<, <.
     const op = /^(?:&&|\|\||;;|&>>|&>|[0-9]*>>|[0-9]*>\||[0-9]*<>|[0-9]*>&|[0-9]*<&|[0-9]*>|<<<|<<|<|\||;|&|\(|\))/.exec(command.slice(i))
@@ -552,10 +595,17 @@ export class HostGuard {
     return this.guarded(p, cwd, above) !== undefined
   }
 
+  /** Direct in-store write refusal only (never an ancestor of the store). Use before a broader project
+   *  guard so a host-store spelling is answered by the host guard while a project-parent write stays
+   *  with the project guard. */
+  checkDirect(tool: string, input: any, cwd: string): string | undefined {
+    return this.check(tool, input, cwd, undefined, true)
+  }
+
   /** The refusal for one tool call, or undefined. `nest` is internal: the process-substitution
    *  depth reached, the (directory, command) pairs already judged harmless in this call, and the
    *  count of (directory, body) checks made in this call (shared across every level). */
-  check(tool: string, input: any, cwd: string, nest: { depth: number; seen: Set<string>; checks: { n: number } } = { depth: 0, seen: new Set(), checks: { n: 0 } }): string | undefined {
+  check(tool: string, input: any, cwd: string, nest: { depth: number; seen: Set<string>; checks: { n: number } } = { depth: 0, seen: new Set(), checks: { n: 0 } }, directOnly = false): string | undefined {
     const refuse = (root: Root) => `That path belongs to ${root.what}. No agent may write it, by any spelling.`
     if (tool === "shell" || tool === "bash" || tool === "execute") {
       const command = typeof input?.command === "string" ? input.command : ""
@@ -564,16 +614,16 @@ export class HostGuard {
       const inside = this.guarded(workdir, cwd, false)
       if (inside) return `${refuse(inside)} (the command would run inside it)`
       const found = shellTargets(command, workdir, this.env, 0, (dir, pattern) => this.reach(realOrParent(dir), pattern))
-      const hit = found.targets.map((t) => this.guarded(t, cwd, true)).find(Boolean) ?? found.points!.map((t) => this.guarded(t, cwd, false)).find(Boolean)
+      const hit = found.targets.map((t) => this.guarded(t, cwd, !directOnly)).find(Boolean) ?? found.points!.map((t) => this.guarded(t, cwd, false)).find(Boolean)
       if (hit) return refuse(hit)
       // What a copy creates, or the parent a copy form only names.
-      const copied = found.copies!.find((t) => this.guarded(t, cwd, true))
+      const copied = found.copies!.find((t) => this.guarded(t, cwd, !directOnly))
       const copy = copied === undefined ? undefined : this.guarded(copied, cwd, true)!
       if (copy) return copy.file ? (this.guarded(copied!, cwd, false) ? `${refuse(copy)} (the copy would replace it)` : `${refuse(copy)} (a copy into its directory: use a plain file copy)`) : `${refuse(copy)} (copy into a parent of the goal store: use a plain file copy or a path outside it)`
       // Read the words as the shell will (quotes and escapes gone), so a split
       // spelling like open''-goal still counts.
       if (found.unresolved.length && this.sensitive.test((shellWords(command) ?? [command]).join(" ")))
-        return `${refuse(this.roots[0]!)} This command writes a target the host cannot resolve before it runs (${found.unresolved.slice(0, 2).join(", ").slice(0, 120)}); write it with a plain path.`
+        return `${refuse(this.roots[0]!)} This command writes a target the host cannot resolve before it runs (${found.unresolved.slice(0, 2).join(", ").slice(0, 120)}); write it with a plain path. For a broad shell command, narrow the producer or paths instead: name directories (e.g. \`git ls-files src test\`, \`find src -name ...\`) or use \`-- <pathspec>\`.`
       // Refuse-only pass: a zsh or extglob group parses as a subshell, so its static directory is judged here; an unreadable one fails closed on a guarded spelling.
       const trustEnv = !/(?:^|[\s;&|(])(?:export\s+)?(?:HOME|XDG_DATA_HOME)=/.test(command)
       for (const prefix of globGroups(command)) {
@@ -596,11 +646,11 @@ export class HostGuard {
           const key = `${dir}\0${inner}`
           if (nest.seen.has(key)) continue
           if (++nest.checks.n > MAX_SUBSTITUTION_CHECKS) return `${refuse(this.roots[0]!)} (process substitutions too many to read, over ${MAX_SUBSTITUTION_CHECKS} checks; simplify them)`
-          const r = this.check(tool, { command: inner, workdir: dir }, cwd, deeper)
+          const r = this.check(tool, { command: inner, workdir: dir }, cwd, deeper, directOnly)
           if (r) return r
           nest.seen.add(key)
         }
-        return this.check(tool, { command: subs.outer, workdir }, cwd, nest)
+        return this.check(tool, { command: subs.outer, workdir }, cwd, nest, directOnly)
       }
       return undefined
     }

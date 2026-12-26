@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { goalState, GoalStateError, GOAL_STATE_SCHEMA } from "../../src/cli/goal-state"
-import { parseParentSession, parseProvenance, PROVENANCE_MAX, START_JSON_CODES, splitValueFlags, startRefusal, startSuccess } from "../../src/cli/start-json"
+import { parseParentRun, parseParentSession, parseProvenance, PROVENANCE_MAX, START_JSON_CODES, splitValueFlags, startRefusal, startSuccess } from "../../src/cli/start-json"
 import { adapterFor } from "../../src/engine/harness"
 import { admitStart, commitStart, type StartPorts, type StartRefusalCode } from "../../src/engine/start"
 import { initialRun, type RunState } from "../../src/engine/state"
@@ -148,6 +148,10 @@ describe("every refusal of a start carries the code of its kind (T266)", () => {
     if (!admitted.ok) throw new Error("not admitted")
     const refusing: StartPorts = { ...p.ports(), store: Object.assign(Object.create(p.store) as StartPorts["store"], { writeRun: () => ({ written: false, journalled: true }) as never }) }
     expect(codeOf(commitStart(refusing, admitted, { sessionID: "ses_worker", source: "command" }))).toBe("E_WRITE_REFUSED")
+  })
+
+  test("E_PARENT_RUN: --parent-run that is not a running goal the parent session drives (T398)", async () => {
+    expect(codeOf(await ask(project().ports(), { parentSessionID: "ses_lead", parentRunId: "run_nope" }))).toBe("E_PARENT_RUN")
   })
 
   test("every code of the table is one some refusal returns, or the bin's own (usage, internal), each with its exit", () => {
@@ -432,4 +436,11 @@ describe("start provenance (T277)", () => {
     expect(q.store.recent("g", 100).find((e) => e.type === "start")!.provenance).toBeUndefined()
     expect(Object.keys(goalState(q.store, "g"))).toEqual([...KEYS, "bound"])
   })
+})
+
+test("T398: --parent-run is a run id given at most once, in either flag form", () => {
+  expect(parseParentRun(splitValueFlags(["g", "--parent-run=run_abc"]))).toEqual({ ok: true, parentRunId: "run_abc" })
+  expect(parseParentRun(["g", "--parent-run", "run_abc"])).toEqual({ ok: true, parentRunId: "run_abc" })
+  expect(parseParentRun(["g"])).toEqual({ ok: true })
+  for (const bad of [["--parent-run"], ["--parent-run", ""], ["--parent-run", "a b"], ["--parent-run", "r1", "--parent-run", "r2"]]) expect(parseParentRun(bad).ok).toBe(false)
 })
