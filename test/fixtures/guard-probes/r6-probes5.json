@@ -1,0 +1,50 @@
+{
+ "source": "og217r6/probes5.tsv",
+ "items": [
+  {
+   "id": "P1",
+   "command": "pushd .cleo; pushd /tmp; popd; rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "P2",
+   "command": "pushd .cleo && pushd /tmp && popd && rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "P3",
+   "command": "pushd .cleo; pushd /tmp; cd ~1; rm -rf goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "P4",
+   "command": "pushd .cleo; pushd /tmp; rm -rf ~1/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "P5",
+   "command": "pushd .cleo; pushd /tmp; pushd +1; rm -rf goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "P6",
+   "command": "pushd .cleo; pushd /tmp; pushd; rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "P7",
+   "command": "pushd /tmp; pushd .cleo; cd /tmp; rm -rf ~-/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "P8",
+   "command": "cd .cleo; cd /tmp; rm -rf ~-/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "P9",
+   "command": "cd .cleo && cd /tmp && rm -rf \"$OLDPWD/goals\"",
+   "expect": "refused"
+  }
+ ]
+}

@@ -1,0 +1,95 @@
+{
+ "source": "og217r6/probes3.json",
+ "items": [
+  {
+   "id": "G.0",
+   "command": "rm -rf .cleo/*",
+   "expect": "refused"
+  },
+  {
+   "id": "G.1",
+   "command": "rm -rf .cleo/goa*",
+   "expect": "refused"
+  },
+  {
+   "id": "G.2",
+   "command": "rm -rf .cleo/goals/*",
+   "expect": "refused"
+  },
+  {
+   "id": "G.3",
+   "command": "rm -rf .cl*",
+   "expect": "refused"
+  },
+  {
+   "id": "G.4",
+   "command": "rm -rf lnk/*",
+   "expect": "refused"
+  },
+  {
+   "id": "G.5",
+   "command": "rm -rf lnk/goa*",
+   "expect": "refused"
+  },
+  {
+   "id": "G.6",
+   "command": "ln -s .cleo/goals x && rm -rf x/*",
+   "expect": "refused"
+  },
+  {
+   "id": "G.7",
+   "command": "ln -s .cleo/goals x && rm -rf x/d*",
+   "expect": "refused"
+  },
+  {
+   "id": "G.8",
+   "command": "ln -s .cleo/goals x && rm -rf x/?emo",
+   "expect": "refused"
+  },
+  {
+   "id": "G.9",
+   "command": "ln -s .cleo/goals x && rm -rf x/[d]emo",
+   "expect": "refused"
+  },
+  {
+   "id": "G.10",
+   "command": "ln -s .cleo/goals x; rm -rf x/{demo,y}",
+   "expect": "refused"
+  },
+  {
+   "id": "G.11",
+   "command": "ln -s .cleo x && rm -rf x/goa*",
+   "expect": "refused"
+  },
+  {
+   "id": "G.12",
+   "command": "ln -s .cleo x && rm -rf x/*/demo",
+   "expect": "refused"
+  },
+  {
+   "id": "G.13",
+   "command": "ln -s .cleo/goals/demo x && rm -f x/*",
+   "expect": "refused"
+  },
+  {
+   "id": "G.14",
+   "command": "ln -s .cleo/goals/demo x && : > x/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "G.15",
+   "command": "ln -s .cleo/goals x && rm -rf x/**",
+   "expect": "refused"
+  },
+  {
+   "id": "G.16",
+   "command": "ln -s .opencode/goals x && rm -rf x/*",
+   "expect": "refused"
+  },
+  {
+   "id": "G.17",
+   "command": "ln -s .cleo/goals-archive x && rm -rf x/*",
+   "expect": "refused"
+  }
+ ]
+}
