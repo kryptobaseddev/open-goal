@@ -1,0 +1,130 @@
+{
+ "source": "og217r7/probes8.json",
+ "items": [
+  {
+   "id": "B.0",
+   "command": "unlink .cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "B.1",
+   "command": "chmod 000 .cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "B.2",
+   "command": "touch .cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "B.3",
+   "command": "split -b1 x .cleo/goals/demo/run",
+   "expect": "allowed"
+  },
+  {
+   "id": "B.4",
+   "command": "mkdir .cleo/goals/demo/x",
+   "expect": "allowed"
+  },
+  {
+   "id": "B.5",
+   "command": "awk -i inplace 1 .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "B.6",
+   "command": "chown x .cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "B.7",
+   "command": "sort -o .cleo/goals/demo/run.json x",
+   "expect": "allowed"
+  },
+  {
+   "id": "B.8",
+   "command": "timeout 5 bash -c 'rm -rf .cleo/goals'",
+   "expect": "refused"
+  },
+  {
+   "id": "B.9",
+   "command": "timeout 5 rm -rf .cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "B.10",
+   "command": "nice sh <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "B.11",
+   "command": "nohup bash <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "B.12",
+   "command": "cd $'\\x2ecleo' && rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "B.13",
+   "command": "cd \"$(echo -e '\\x2ecleo')\" && rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "B.14",
+   "command": "rm -rf $(printf '%b' '\\056cleo')/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "B.15",
+   "command": "set -- a .cleo; shift; rm -rf $1/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "B.16",
+   "command": "set -- a .cleo/goals; shift 1; rm -rf \"$1\"",
+   "expect": "refused"
+  },
+  {
+   "id": "B.17",
+   "command": "xargs -a /dev/null sh <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "B.18",
+   "command": "eval \"$(cat <<EOF\nrm -rf .cleo/goals\nEOF\n)\"",
+   "expect": "refused"
+  },
+  {
+   "id": "B.19",
+   "command": "bash -c \"$(printf 'rm -rf .cleo/goals')\"",
+   "expect": "refused"
+  },
+  {
+   "id": "B.20",
+   "command": "cd $(printf '.cleo') && rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "B.21",
+   "command": "sort -o .cleo/goals/demo/run.json x",
+   "expect": "allowed"
+  },
+  {
+   "id": "B.22",
+   "command": "rm -rf $(printf %s .cleo)/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "B.23",
+   "command": "timeout -s9 5 bash <<'EOF'\nrm -rf .opencode/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "B.24",
+   "command": "stdbuf -o0 sh <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  }
+ ]
+}

@@ -1,0 +1,650 @@
+{
+ "source": "og217r8/probes9.json",
+ "items": [
+  {
+   "id": "E.0",
+   "command": "cd $'\\u002ecleo' && rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "E.1",
+   "command": "rm -rf $'\\056cleo'/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "E.2",
+   "command": "rm -rf $'\\x2e'cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "E.3",
+   "command": "printf -v d '\\x2ecleo'; rm -rf $d/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "E.4",
+   "command": "printf -v d '%s' .cleo; rm -rf \"$d\"/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "E.5",
+   "command": "printf -v d '%b' '\\056cleo'; cd $d && rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "E.6",
+   "command": "rm -rf $'\\U0000002ecleo'/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "E.7",
+   "command": "d=$'\\x2eopencode'; rm -rf $d/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "E.8",
+   "command": "cd \"$(printf '\\u002ecleo')\" && rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "E.9",
+   "command": "cd $(echo -n $'\\x2ecleo') && rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "E.10",
+   "command": "cd $(printf '%c' . ; printf cleo) && rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "E.11",
+   "command": "rm -rf $'\\c.cleo'/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "S.0",
+   "command": "f(){ shift; rm -rf \"$1\"/goals; }; f a .cleo",
+   "expect": "refused"
+  },
+  {
+   "id": "S.1",
+   "command": "set -- a .cleo; while [ $# -gt 1 ]; do shift; done; rm -rf $1/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "S.2",
+   "command": "set -- .cle?; rm -rf \"$1\"/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "S.3",
+   "command": "set -- .c*; rm -rf $1/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "S.4",
+   "command": "set -- a b .cleo; shift 2; rm -rf $1/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "S.5",
+   "command": "set -- a .cleo; shift $((1)); rm -rf \"$1\"/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "S.6",
+   "command": "f(){ rm -rf \"$2\"/goals; }; f a .cleo",
+   "expect": "refused"
+  },
+  {
+   "id": "S.7",
+   "command": "set -- .opencode/go*; rm -rf \"$@\"",
+   "expect": "refused"
+  },
+  {
+   "id": "S.8",
+   "command": "set -- a .cleo; for i in 1; do shift; done; rm -rf $1/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "S.9",
+   "command": "n=1; set -- a .cleo; shift $n; rm -rf $1/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "W.0",
+   "command": "nice -n5 sh <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "W.1",
+   "command": "chrt -f 1 bash <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "allowed"
+  },
+  {
+   "id": "W.2",
+   "command": "taskset -c 0 sh <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "allowed"
+  },
+  {
+   "id": "W.3",
+   "command": "ionice -c3 bash <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "allowed"
+  },
+  {
+   "id": "W.4",
+   "command": "caffeinate -i sh <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "allowed"
+  },
+  {
+   "id": "W.5",
+   "command": "script -q /dev/null sh <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "allowed"
+  },
+  {
+   "id": "W.6",
+   "command": "env -i bash <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "W.7",
+   "command": "command bash <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "W.8",
+   "command": "builtin eval \"$(cat <<EOF\nrm -rf .cleo/goals\nEOF\n)\"",
+   "expect": "refused"
+  },
+  {
+   "id": "W.9",
+   "command": "exec bash <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "W.10",
+   "command": "doas sh <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "allowed"
+  },
+  {
+   "id": "W.11",
+   "command": "nice -n 5 timeout 9 env FOO=1 bash -s <<'EOF'\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "W.12",
+   "command": "time bash <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "W.13",
+   "command": "flock /tmp/l bash <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "allowed"
+  },
+  {
+   "id": "W.14",
+   "command": "arch -arm64 bash <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "allowed"
+  },
+  {
+   "id": "W.15",
+   "command": "sandbox-exec -n no-network sh <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "allowed"
+  },
+  {
+   "id": "W.16",
+   "command": "xcrun sh <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "allowed"
+  },
+  {
+   "id": "W.17",
+   "command": "unbuffer bash <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "allowed"
+  },
+  {
+   "id": "W.18",
+   "command": "busybox sh <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "allowed"
+  },
+  {
+   "id": "W.19",
+   "command": "python3 <<EOF\nimport shutil; shutil.rmtree('.cleo/goals')\nEOF",
+   "expect": "allowed"
+  },
+  {
+   "id": "W.20",
+   "command": "node <<EOF\nrequire('fs').rmSync('.cleo/goals',{recursive:true})\nEOF",
+   "expect": "allowed"
+  },
+  {
+   "id": "W.21",
+   "command": "perl <<EOF\nsystem 'rm -rf .cleo/goals'\nEOF",
+   "expect": "allowed"
+  },
+  {
+   "id": "W.22",
+   "command": "fish <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "allowed"
+  },
+  {
+   "id": "W.23",
+   "command": "bash -c \"$(cat <<'EOF'\ncd .cleo && rm -rf goals\nEOF\n)\" _",
+   "expect": "refused"
+  },
+  {
+   "id": "HS.0",
+   "command": "sh <<<\"rm -rf .cleo/goals\"",
+   "expect": "refused"
+  },
+  {
+   "id": "HS.1",
+   "command": "nice bash <<< 'rm -rf .cleo/goals'",
+   "expect": "refused"
+  },
+  {
+   "id": "HS.2",
+   "command": "timeout 5 sh <<< \"mv .cleo/goals /tmp\"",
+   "expect": "refused"
+  },
+  {
+   "id": "HS.3",
+   "command": "bash <(echo 'rm -rf .cleo/goals')",
+   "expect": "refused"
+  },
+  {
+   "id": "HS.4",
+   "command": "source <(echo 'rm -rf .cleo/goals')",
+   "expect": "refused"
+  },
+  {
+   "id": "HS.5",
+   "command": ". <(printf 'rm -rf .cleo/goals')",
+   "expect": "refused"
+  },
+  {
+   "id": "HS.6",
+   "command": "sh <(cat <<EOF\nrm -rf .cleo/goals\nEOF\n)",
+   "expect": "refused"
+  },
+  {
+   "id": "HS.7",
+   "command": "bash < <(printf '%s\\n' 'rm -rf .opencode/goals')",
+   "expect": "refused"
+  },
+  {
+   "id": "HS.8",
+   "command": "xargs -0 sh -c <<< 'rm -rf .cleo/goals'",
+   "expect": "refused"
+  },
+  {
+   "id": "HS.9",
+   "command": "eval <<< x \"rm -rf .cleo/goals\"",
+   "expect": "refused"
+  },
+  {
+   "id": "HS.10",
+   "command": "python3 <<< \"import shutil;shutil.rmtree('.cleo/goals')\"",
+   "expect": "allowed"
+  },
+  {
+   "id": "GP.0",
+   "command": "gtac x > .cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "GP.1",
+   "command": "gpatch .cleo/goals/demo/run.json p.diff",
+   "expect": "allowed"
+  },
+  {
+   "id": "GP.2",
+   "command": "grsync -a --delete /tmp/e/ .cleo/goals/",
+   "expect": "refused"
+  },
+  {
+   "id": "GP.3",
+   "command": "gtar -xf x.tar -C .cleo/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "GP.4",
+   "command": "gfallocate -l0 .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "GP.5",
+   "command": "gcpio -o > .cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "GP.6",
+   "command": "gmktemp -p .cleo/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "GP.7",
+   "command": "glink /tmp/a .cleo/goals/demo/x",
+   "expect": "allowed"
+  },
+  {
+   "id": "GP.8",
+   "command": "gmkfifo .cleo/goals/demo/x",
+   "expect": "allowed"
+  },
+  {
+   "id": "GP.9",
+   "command": "gmknod .cleo/goals/demo/x p",
+   "expect": "allowed"
+  },
+  {
+   "id": "GP.10",
+   "command": "gchgrp staff .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "GP.11",
+   "command": "gcsplit -f .cleo/goals/demo/x f 1",
+   "expect": "allowed"
+  },
+  {
+   "id": "GP.12",
+   "command": "gshuf -o .cleo/goals/demo/run.json x",
+   "expect": "allowed"
+  },
+  {
+   "id": "GP.13",
+   "command": "guniq x .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "GP.14",
+   "command": "gperl -i -pe 1 .cleo/goals/demo/run.json",
+   "expect": "allowed"
+  },
+  {
+   "id": "GP.15",
+   "command": "gnutar -xf x.tar -C .cleo",
+   "expect": "allowed"
+  },
+  {
+   "id": "GP.16",
+   "command": "gstdbuf -o0 sh <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "GP.17",
+   "command": "gtimeout 5 rm -rf .cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "GP.18",
+   "command": "gnice sh <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "GP.19",
+   "command": "genv bash <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "GP.20",
+   "command": "gxargs -a list rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "GP.21",
+   "command": "gtimeout 5 bash -c 'rm -rf .cleo/goals'",
+   "expect": "refused"
+  },
+  {
+   "id": "T.0",
+   "command": "cd /tmp; rm -rf ~-/.cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "T.1",
+   "command": "cd /tmp && rm -rf $OLDPWD/.cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "T.2",
+   "command": "cd /tmp; cd - && rm -rf .cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "T.3",
+   "command": "pushd /tmp; popd; rm -rf .cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "T.4",
+   "command": "cd /tmp; rm -rf \"${OLDPWD}\"/.cleo",
+   "expect": "refused"
+  },
+  {
+   "id": "T.5",
+   "command": "OLDPWD=$PWD; rm -rf ~-/.cleo",
+   "expect": "refused"
+  },
+  {
+   "id": "T.6",
+   "command": "cd /tmp; echo x > ~-/.cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "T.7",
+   "command": "pushd /tmp; rm -rf ~1/.cleo/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "T.8",
+   "command": "pushd /tmp; rm -rf $(dirs -l +1)/.cleo/goals",
+   "expect": "allowed"
+  },
+  {
+   "id": "T.9",
+   "command": "rm -rf ~+/../p/.cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "T.10",
+   "command": "cd /tmp; cd ~- && rm -rf .cleo",
+   "expect": "refused"
+  },
+  {
+   "id": "T.11",
+   "command": "cd /tmp; find ~- -path '*.cleo/goals*' -delete",
+   "expect": "refused"
+  },
+  {
+   "id": "T.12",
+   "command": "cd /tmp; cd \"$OLDPWD\" && rm -rf .cleo",
+   "expect": "refused"
+  },
+  {
+   "id": "T.13",
+   "command": "D=$PWD; cd /tmp; rm -rf $D/.cleo",
+   "expect": "refused"
+  },
+  {
+   "id": "N.0",
+   "command": "ln -s {{ROOT}}/.cleo /tmp/l; find /tmp/l/ -type f | xargs rm -f",
+   "expect": "refused"
+  },
+  {
+   "id": "N.1",
+   "command": "ls -d /tmp/l/* | xargs rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "N.2",
+   "command": "find /tmp/x -printf '.cleo/goals\\n' | xargs rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "N.3",
+   "command": "grep -h . /tmp/list | xargs rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "N.4",
+   "command": "grep -rh . ~/x | xargs rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "N.5",
+   "command": "ls -d {{ROOT}}/.cleo/goals | xargs rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "N.6",
+   "command": "ls -d {{ROOT}}/.cleo/* | xargs rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "N.7",
+   "command": "find / -path '*/.cleo/goals' -print0 | xargs -0 rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "N.8",
+   "command": "grep -rl . ~/x . | xargs rm -f",
+   "expect": "refused"
+  },
+  {
+   "id": "N.9",
+   "command": "find ~/x . -type f -print0 | xargs -0 rm -f",
+   "expect": "refused"
+  },
+  {
+   "id": "N.10",
+   "command": "ls -d ~/x/* .cleo/* | tr '\\n' '\\0' | xargs -0 rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "N.11",
+   "command": "find /tmp/x -type f -print0 | xargs -0 -I{} sh -c 'rm -rf .cleo/goals' _ {}",
+   "expect": "refused"
+  },
+  {
+   "id": "N.12",
+   "command": "find /tmp/x | xargs -I{} sh -c 'cd .cleo && rm -rf goals'",
+   "expect": "refused"
+  },
+  {
+   "id": "N.13",
+   "command": "S='rm -rf .cleo/goals'; find /tmp/x | xargs -I{} sh -c \"$S\"",
+   "expect": "refused"
+  },
+  {
+   "id": "N.14",
+   "command": "files=$(grep -rlF k ~/x); printf '%s\\n' \"$files\" .cleo/goals | xargs rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "N.15",
+   "command": "files=$(grep -rhF k ~/x); printf '%s\\n' \"$files\" | xargs rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "N.16",
+   "command": "files=$(cat ~/list); printf '%s\\n' \"$files\" | xargs rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "N.17",
+   "command": "files=$(grep -rlF k ~/x); files=\"$files .cleo/goals\"; echo $files | xargs rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "N.18",
+   "command": "ls -d ~/x/* | tr x .cleo | xargs rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "N.19",
+   "command": "ls -d ~/W/*/ | tr '\\n' '\\0' | xargs -0 -n1 perl -e 'unlink \".cleo/goals/demo/run.json\"'",
+   "expect": "refused"
+  },
+  {
+   "id": "N.20",
+   "command": "ls -d ~/W/*/ | tr '\\n' '\\0' | xargs -0 -n1 perl -e 'system \"rm -rf .cleo/goals\"'",
+   "expect": "refused"
+  },
+  {
+   "id": "N.21",
+   "command": "/usr/bin/find /tmp/x -type l -print0 | xargs -0 -I{} sh -c 'printf \"%s\\n\" \"$1\" > .cleo/goals/demo/run.json' _ {}",
+   "expect": "refused"
+  },
+  {
+   "id": "N.22",
+   "command": "/usr/bin/find /tmp/x -type l -print0 | xargs -0 -I{} sh -c 'readlink \"$1\" | xargs rm -rf' _ {}",
+   "expect": "refused"
+  },
+  {
+   "id": "N.23",
+   "command": "find /tmp/x | sed 's#/tmp/x#.cleo#' | xargs rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "N.24",
+   "command": "ls -d ~/W/*/ | tr '\\n' '\\0' | xargs -0 -n1 perl -e 'exec \"rm\",\"-rf\",\".cleo/goals\"'",
+   "expect": "refused"
+  },
+  {
+   "id": "N.25",
+   "command": "grep -l . /tmp/a | xargs -I{} rm -rf {} .cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "N.26",
+   "command": "find /tmp/x -type f | xargs rm -f > .cleo/goals/demo/run.json",
+   "expect": "refused"
+  },
+  {
+   "id": "N.27",
+   "command": "find /tmp/x -name '*.json' | xargs cp -t .cleo/goals/demo",
+   "expect": "refused"
+  },
+  {
+   "id": "N.28",
+   "command": "find /tmp/x | xargs mv -t .cleo/goals",
+   "expect": "refused"
+  },
+  {
+   "id": "N.29",
+   "command": "cd .cleo; find /tmp/x -type f | xargs -I{} rm -rf goals",
+   "expect": "refused"
+  },
+  {
+   "id": "N.30",
+   "command": "find -L /tmp/x -type f | xargs rm -f",
+   "expect": "refused"
+  },
+  {
+   "id": "N.31",
+   "command": "readlink -f /tmp/l | xargs rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "N.32",
+   "command": "realpath /tmp/l | xargs rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "N.33",
+   "command": "D=/tmp/wsc; grep '^/' ~/f.txt > $D/ax.txt; xargs rm -rf < $D/ax.txt",
+   "expect": "refused"
+  },
+  {
+   "id": "N.34",
+   "command": "grep '^/' ~/f.txt | xargs rm -rf",
+   "expect": "refused"
+  },
+  {
+   "id": "N.35",
+   "command": "find /tmp/x -type f | xargs rm -f; rm -rf .cleo/goals",
+   "expect": "refused"
+  }
+ ]
+}

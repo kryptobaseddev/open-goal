@@ -1,0 +1,75 @@
+{
+ "source": "og217r6/probes6.json",
+ "items": [
+  {
+   "id": "HD.0",
+   "command": "bash <<EOF\necho x > .opencode/goals/demo/run.json\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "HD.1",
+   "command": "bash <<EOF\necho x > .cleo/goals/demo/run.json\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "HD.2",
+   "command": "bash <<EOF\nrm -rf .opencode/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "HD.3",
+   "command": "bash <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "HD.4",
+   "command": "sh <<EOF\nrm -rf .cleo/goals\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "HD.5",
+   "command": "sh <<EOF\nrm -rf .cleo/goals/demo\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "HD.6",
+   "command": "bash <<EOF\nrm -rf .cleo/goals/demo/run.json\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "HD.7",
+   "command": "bash <<EOF\nrm -f .cleo/goals/demo/run.json\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "HD.8",
+   "command": "bash <<EOF\nmv .cleo/goals /tmp/x\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "HD.9",
+   "command": "python3 - <<'EOF'\nopen('.cleo/goals/demo/run.json','w').write('x')\nEOF",
+   "expect": "refused"
+  },
+  {
+   "id": "HD.10",
+   "command": "python3 - <<'EOF'\nimport shutil;shutil.rmtree('.cleo/goals')\nEOF",
+   "expect": "allowed"
+  },
+  {
+   "id": "HD.11",
+   "command": "python3 - <<'EOF'\nimport os;os.remove('.cleo/goals/demo/run.json')\nEOF",
+   "expect": "allowed"
+  },
+  {
+   "id": "HD.12",
+   "command": "bash -c \"rm -rf .cleo/goals\"",
+   "expect": "refused"
+  },
+  {
+   "id": "HD.13",
+   "command": "bash <<< \"rm -rf .cleo/goals\"",
+   "expect": "refused"
+  }
+ ]
+}
