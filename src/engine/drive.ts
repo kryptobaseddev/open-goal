@@ -91,26 +91,82 @@ export const runOrca: OrcaRun = (argv, timeoutMs) =>
     child.on("close", (code) => finish(code))
   })
 
-/** The stage `orca terminal send --json` reports (turn_started, input_accepted, ...), or "error" for an error answer. */
-export function sendStage(stdout: string): string | undefined {
-  let value: unknown
-  try {
-    value = JSON.parse(stdout.trim())
-  } catch {
-    return undefined
-  }
-  let errored = false
-  const visit = (node: unknown): string | undefined => {
-    if (!node || typeof node !== "object") return undefined
-    for (const [key, child] of Object.entries(node as Record<string, unknown>)) {
-      if (key === "stage" && typeof child === "string") return child
-      if (key === "error" && child) errored = true
-      const found = visit(child)
-      if (found) return found
+/** What `orca terminal send --json` answered. Orca prints the whole RPC response (out/cli/output/command-result-output.js,
+ *  printResult): `{id, ok: true, result: {send: {accepted, handle, prompt: {requestId, stages, provider, observation}}}}`
+ *  (out/cli/terminals/terminal-send.js), exiting 1 only when `accepted` is false; a --wait-submit timeout exits 0 with
+ *  stages ["input_accepted"]. An error is `{id, ok: false, error: {code, message}}` (out/cli/output/cli-error.js). A
+ *  legacy `{stage}` anywhere in the answer is still read. */
+export type SendReceipt = { accepted?: boolean; stages: string[]; stage?: string; observation?: string; requestId?: string; refusedReason?: string; error?: string }
+
+/** Parse one JSON answer from orca's stdout (it pretty-prints), or undefined. */
+function orcaJson(stdout: string): Record<string, unknown> | undefined {
+  const text = stdout.trim()
+  for (const candidate of [text, text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)]) {
+    try {
+      const value: unknown = JSON.parse(candidate)
+      if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>
+    } catch {
+      // not this candidate
     }
-    return undefined
   }
-  return visit(value) ?? (errored ? "error" : undefined)
+  return undefined
+}
+
+const record = (value: unknown): Record<string, unknown> | undefined => (value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined)
+
+/** The send receipt in `stdout`, or undefined when it holds no JSON. */
+export function sendReceipt(stdout: string): SendReceipt | undefined {
+  const value = orcaJson(stdout)
+  if (!value) return undefined
+  const error = record(value.error)
+  if (value.ok === false || error) return { accepted: false, stages: [], stage: "error", error: String(error?.code ?? error?.message ?? "error") }
+  const send = record(record(value.result)?.send)
+  const prompt = record(send?.prompt)
+  const stages = Array.isArray(prompt?.stages) ? prompt.stages.filter((s): s is string => typeof s === "string") : []
+  // Legacy shape: a bare stage string somewhere in the answer.
+  let legacy: string | undefined
+  const visit = (node: unknown): void => {
+    const object = record(node)
+    if (!object || legacy) return
+    for (const [key, child] of Object.entries(object)) {
+      if (key === "stage" && typeof child === "string") legacy = child
+      else visit(child)
+    }
+  }
+  if (!stages.length) visit(value)
+  return {
+    ...(typeof send?.accepted === "boolean" ? { accepted: send.accepted } : {}),
+    stages: stages.length ? stages : legacy ? [legacy] : [],
+    stage: stages.at(-1) ?? legacy ?? (send?.accepted === false ? "refused" : undefined),
+    ...(typeof prompt?.observation === "string" ? { observation: prompt.observation } : {}),
+    ...(typeof prompt?.requestId === "string" ? { requestId: prompt.requestId } : {}),
+    ...(typeof send?.refusedReason === "string" ? { refusedReason: send.refusedReason } : {}),
+  }
+}
+
+/** The last stage of a send answer (turn_started, input_accepted, ...), "error" for an error answer. */
+export const sendStage = (stdout: string): string | undefined => sendReceipt(stdout)?.stage
+
+/** Whether a send answer is a delivery: accepted (when Orca says) and at least input_accepted. Typed is delivered: Orca
+ *  never resends, so a --wait-submit timeout after the text went in counts. */
+export function delivered(receipt: SendReceipt | undefined): boolean {
+  if (!receipt || receipt.accepted === false) return false
+  return receipt.stages.includes("input_accepted") || receipt.stages.includes("turn_started")
+}
+
+/** What `orca terminal wait --json` answered: `{ok, result: {wait: {handle, condition, satisfied, status, exitCode, blockedReason?}}}`
+ *  (out/cli/terminals/terminal.js 'terminal wait', terminal-format.js formatTerminalWait); exit 1 when not satisfied. */
+export function waitReceipt(stdout: string): { satisfied?: boolean; status?: string; blockedReason?: string; error?: string } | undefined {
+  const value = orcaJson(stdout)
+  if (!value) return undefined
+  const error = record(value.error)
+  if (value.ok === false || error) return { satisfied: false, error: String(error?.code ?? error?.message ?? "error") }
+  const wait = record(record(value.result)?.wait)
+  return {
+    ...(typeof wait?.satisfied === "boolean" ? { satisfied: wait.satisfied } : {}),
+    ...(typeof wait?.status === "string" ? { status: wait.status } : {}),
+    ...(typeof wait?.blockedReason === "string" ? { blockedReason: wait.blockedReason } : {}),
+  }
 }
 
 /** The longest stderr tail a drive-result line carries. */
@@ -146,25 +202,40 @@ export async function driveReport(input: DriveReportInput): Promise<Record<strin
   const run = input.run ?? runOrca
   const orca = orcaCommand(input.env)
   const tail = (result: OrcaResult) => (result.stderr.trim() || (result.exit === 0 ? "" : result.stdout.trim())).slice(-STDERR_TAIL)
-  const record = (event: Record<string, unknown> & { type: string }) => {
+  const append = (event: Record<string, unknown> & { type: string }) => {
     const line = { ...event, turn, terminal, source: "drive" }
     store.ledger(slug, line)
     return line
   }
   const waited = await run([orca, "terminal", "wait", "--terminal", terminal, "--for", "tui-idle", "--timeout-ms", String(DRIVE_IDLE_TIMEOUT_MS), "--json"], DRIVE_IDLE_TIMEOUT_MS + 60_000)
-  if (waited.exit !== 0) return record({ type: "drive-result", ok: false, stage: "error", step: "wait", exit: waited.exit, stderrTail: tail(waited) })
+  const idle = waitReceipt(waited.stdout)
+  if (waited.exit !== 0 || idle?.satisfied === false)
+    return append({ type: "drive-result", ok: false, stage: "error", step: "wait", exit: waited.exit, ...(idle?.status ? { waitStatus: idle.status } : {}), ...(idle?.blockedReason ? { blockedReason: idle.blockedReason } : {}), ...(idle?.error ? { error: idle.error } : {}), stderrTail: tail(waited) })
   let current: RunState | undefined
   try {
     current = store.readRun(slug)
   } catch (error) {
-    return record({ type: "drive-skipped", reason: `the run could not be read (${why(error)})`, unreadable: true })
+    return append({ type: "drive-skipped", reason: `the run could not be read (${why(error)})`, unreadable: true })
   }
   const stale = staleness(current, input)
   // A run that cannot be read is not known to have moved on: status flags that skip, unlike a stale turn.
-  if (stale) return record({ type: "drive-skipped", reason: stale, ...(current ? {} : { unreadable: true }) })
+  // A rebind while this drive waited also leaves the worker unprompted: flagged too.
+  if (stale) return append({ type: "drive-skipped", reason: stale, ...(current ? {} : { unreadable: true }), ...(current?.driver && current.driver.terminal !== input.terminal && current.runId === input.runId && current.status === "running" && current.turn <= turn ? { rebound: true } : {}) })
   const sent = await run([orca, "terminal", "send", "--terminal", terminal, "--text", input.prompt, "--enter", "--wait-submit", String(DRIVE_SUBMIT_WAIT_S), "--json"], (DRIVE_SUBMIT_WAIT_S + 60) * 1000)
-  const stage = sendStage(sent.stdout) ?? (sent.exit === 0 ? "unknown" : "error")
-  // Typed is delivered: input_accepted counts, including a --wait-submit timeout after the text went in (Orca never resends).
-  const ok = stage === "turn_started" || stage === "input_accepted"
-  return record({ type: "drive-result", ok, stage, step: "send", exit: sent.exit, stderrTail: tail(sent) })
+  const receipt = sendReceipt(sent.stdout)
+  const stage = receipt?.stage ?? (sent.exit === 0 ? "unknown" : "error")
+  return append({
+    type: "drive-result",
+    ok: delivered(receipt),
+    stage,
+    stages: receipt?.stages ?? [],
+    ...(receipt?.accepted !== undefined ? { accepted: receipt.accepted } : {}),
+    ...(receipt?.observation ? { observation: receipt.observation } : {}),
+    ...(receipt?.requestId ? { requestId: receipt.requestId } : {}),
+    ...(receipt?.refusedReason ? { refusedReason: receipt.refusedReason } : {}),
+    ...(receipt?.error ? { error: receipt.error } : {}),
+    step: "send",
+    exit: sent.exit,
+    stderrTail: tail(sent),
+  })
 }

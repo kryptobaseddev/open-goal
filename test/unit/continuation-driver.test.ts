@@ -6,7 +6,7 @@ import { spawn, spawnSync } from "node:child_process"
 import { parseContract } from "../../src/contract/parse"
 import { initialRun, type RunState } from "../../src/engine/state"
 import { declaredDriver, tickAdapter } from "../../src/engine/harness"
-import { driveArgs, driveReport, orcaCommand, sendStage, spawnDrive, type DriveRequest } from "../../src/engine/drive"
+import { delivered, driveArgs, driveReport, orcaCommand, sendReceipt, sendStage, spawnDrive, waitReceipt, type DriveRequest } from "../../src/engine/drive"
 import { missingCapabilities, unsupportedCapability } from "../../src/engine/capabilities"
 import { CONTINUATION_REMEDY, tick, type TickStore } from "../../src/engine/tick"
 import { DRIVE_STALL_MS, driveStallOf } from "../../src/cli/goal-state"
@@ -66,8 +66,32 @@ const running = (extra: Partial<RunState> = {}): RunState => ({ ...initialRun(co
 const KIMI_ORCA = { CLEO_HOOK_PROVIDER: "kimi", OCGOAL_CONTINUATION_DRIVER: "orca", ORCA_TERMINAL_HANDLE: "term_abc123" }
 const KIMI_IDENTITY = { name: "kimi" as const, version: null, capabilities: [], continuationLimit: 1, continuationDriver: "orca" as const }
 
+// The real answers of Orca's CLI with --json, as Orca.app builds them (app.asar.unpacked/out/cli): printResult
+// (output/command-result-output.js) prints the whole RPC response with JSON.stringify(response, null, 2); terminal send
+// (terminals/terminal-send.js) answers result.send {accepted, handle, prompt {requestId, stages, provider, observation, ...}}
+// and exits 1 only when accepted is false, adding result.warnings when a turn start was not observed; terminal wait
+// (terminals/terminal.js) answers result.wait {handle, condition, satisfied, status, exitCode} and exits 1 when not
+// satisfied; an error is {id: "local", ok: false, error {code, message, data}} (output/cli-error.js).
+const sendOut = (stages: string[], warnings?: string[]) =>
+  JSON.stringify(
+    {
+      id: "req_1",
+      ok: true,
+      result: {
+        send: { accepted: true, handle: "term_abc123", bytesWritten: 12, prompt: { requestId: "tpr_1", stages, provider: "kimi", observation: stages.includes("turn_started") ? "observed" : "timeout", processIncarnation: "inc_1", generation: 1, baselineWorkingSequence: 0 } },
+        ...(warnings ? { warnings } : {}),
+      },
+      _meta: { runtimeId: "rt_1" },
+    },
+    null,
+    2,
+  )
+const refusedOut = JSON.stringify({ id: "req_1", ok: true, result: { send: { accepted: false, handle: "term_abc123", refusedReason: "terminal_not_writable" } }, _meta: { runtimeId: "rt_1" } }, null, 2)
+const errorOut = JSON.stringify({ id: "local", ok: false, error: { code: "terminal_not_found", message: "Terminal term_abc123 was not found.", data: null }, _meta: { runtimeId: null } }, null, 2)
+const waitOut = (satisfied: boolean) => JSON.stringify({ id: "req_0", ok: true, result: { wait: { handle: "term_abc123", condition: "tui-idle", satisfied, status: satisfied ? "idle" : "timeout", exitCode: null } }, _meta: { runtimeId: "rt_1" } }, null, 2)
+
 /** A stub orca: logs each call's argv (NUL-separated, calls separated by 0x1e) and answers per subcommand. */
-function stubOrca(send: { stdout: string; exit?: number; stderr?: string }, wait: { stdout: string; exit?: number } = { stdout: '{"ok":true}' }) {
+function stubOrca(send: { stdout: string; exit?: number; stderr?: string }, wait: { stdout: string; exit?: number } = { stdout: waitOut(true) }) {
   const dir = temp("ocg-orca-")
   const log = join(dir, "argv.log")
   const script = join(dir, "orca")
@@ -129,7 +153,7 @@ describe("T401: the declared driver", () => {
 
 describe("T401: the tick's driver path", () => {
   const tickWith = (h: ReturnType<typeof storeOf>, env: Record<string, string>, drive?: Parameters<typeof tick>[0]["drive"]) =>
-    tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env, ...(drive ? { drive } : {}) })
+    tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env, payload: JSON.stringify({ session_id: "ses_x" }), ...(drive ? { drive } : {}) })
 
   test("records a driving intent, writes the prompt, binds the terminal, starts the reporter and holds", async () => {
     const h = storeOf(running())
@@ -218,10 +242,10 @@ describe("T401: the reporter (cleo-goal drive) against a stub orca", () => {
   const bound = (extra: Partial<RunState> = {}) => running({ turn: 4, driver: { kind: "orca", terminal: "term_abc123", at: 1 }, ...extra })
 
   test("waits for idle, types the prompt as one argv element and records the stage", async () => {
-    const orca = stubOrca({ stdout: JSON.stringify({ result: { stage: "turn_started", warning: null } }) })
+    const orca = stubOrca({ stdout: sendOut(["input_accepted", "turn_started"]) })
     const r = reporterStore(bound())
     const line = await driveReport({ store: r.store, slug: SLUG, runId: "r1", turn: 4, terminal: "term_abc123", prompt: PROMPT, env: orca.env })
-    expect(line).toMatchObject({ type: "drive-result", ok: true, stage: "turn_started", exit: 0, turn: 4, terminal: "term_abc123", source: "drive" })
+    expect(line).toMatchObject({ type: "drive-result", ok: true, stage: "turn_started", stages: ["input_accepted", "turn_started"], accepted: true, requestId: "tpr_1", exit: 0, turn: 4, terminal: "term_abc123", source: "drive" })
     expect(orca.calls()).toEqual([
       ["terminal", "wait", "--terminal", "term_abc123", "--for", "tui-idle", "--timeout-ms", "600000", "--json"],
       ["terminal", "send", "--terminal", "term_abc123", "--text", PROMPT, "--enter", "--wait-submit", "60", "--json"],
@@ -230,7 +254,7 @@ describe("T401: the reporter (cleo-goal drive) against a stub orca", () => {
   })
 
   test("a turn that moved on is skipped after the wait, and nothing is typed", async () => {
-    const orca = stubOrca({ stdout: '{"stage":"turn_started"}' })
+    const orca = stubOrca({ stdout: sendOut(["input_accepted", "turn_started"]) })
     const r = reporterStore(bound({ turn: 5 }))
     const line = await driveReport({ store: r.store, slug: SLUG, runId: "r1", turn: 4, terminal: "term_abc123", prompt: PROMPT, env: orca.env })
     expect(line).toMatchObject({ type: "drive-skipped", turn: 4, reason: "the run moved on to turn 5" })
@@ -244,7 +268,7 @@ describe("T401: the reporter (cleo-goal drive) against a stub orca", () => {
       [bound({ runId: "r2" }), "now runs r2"],
     ]
     for (const [run, reason] of cases) {
-      const orca = stubOrca({ stdout: '{"stage":"turn_started"}' })
+      const orca = stubOrca({ stdout: sendOut(["input_accepted", "turn_started"]) })
       const r = reporterStore(run)
       const line = await driveReport({ store: r.store, slug: SLUG, runId: "r1", turn: 4, terminal: "term_abc123", prompt: PROMPT, env: orca.env })
       expect(line.type).toBe("drive-skipped")
@@ -254,7 +278,7 @@ describe("T401: the reporter (cleo-goal drive) against a stub orca", () => {
   })
 
   test("orca exiting 1 is recorded ok:false with its stderr tail; a missing orca too", async () => {
-    const orca = stubOrca({ stdout: JSON.stringify({ error: { code: "terminal_not_found" } }), exit: 1, stderr: `${"x".repeat(600)}terminal not found` })
+    const orca = stubOrca({ stdout: errorOut, exit: 1, stderr: `${"x".repeat(600)}terminal not found` })
     const r = reporterStore(bound())
     const line = await driveReport({ store: r.store, slug: SLUG, runId: "r1", turn: 4, terminal: "term_abc123", prompt: PROMPT, env: orca.env })
     expect(line).toMatchObject({ type: "drive-result", ok: false, stage: "error", step: "send", exit: 1 })
@@ -267,9 +291,17 @@ describe("T401: the reporter (cleo-goal drive) against a stub orca", () => {
   })
 
   test("the send stage is read from the JSON; the orca binary falls back to ORCA_CLI_BIN_DIR, then PATH", () => {
+    expect(sendStage(sendOut(["input_accepted", "turn_started"]))).toBe("turn_started")
+    expect(sendReceipt(sendOut(["input_accepted"]))).toMatchObject({ accepted: true, stages: ["input_accepted"], stage: "input_accepted", observation: "timeout" })
+    expect(delivered(sendReceipt(sendOut(["input_accepted"])))).toBe(true)
+    expect(sendReceipt(refusedOut)).toMatchObject({ accepted: false, stage: "refused", refusedReason: "terminal_not_writable" })
+    expect(delivered(sendReceipt(refusedOut))).toBe(false)
+    expect(sendReceipt(errorOut)).toMatchObject({ accepted: false, stage: "error", error: "terminal_not_found" })
+    // Legacy tolerance: an answer that carries a bare stage string is still read.
     expect(sendStage('{"result":{"stage":"input_accepted"}}')).toBe("input_accepted")
-    expect(sendStage('{"ok":false,"error":{"message":"x"}}')).toBe("error")
     expect(sendStage("not json")).toBeUndefined()
+    expect(waitReceipt(waitOut(false))).toEqual({ satisfied: false, status: "timeout" })
+    expect(waitReceipt(waitOut(true))).toEqual({ satisfied: true, status: "idle" })
     const dir = temp()
     writeFileSync(join(dir, "orca"), "")
     expect(orcaCommand({ ORCA_CLI_COMMAND: "/x/orca", ORCA_CLI_BIN_DIR: dir })).toBe("/x/orca")
@@ -282,7 +314,7 @@ describe("T401: the reporter (cleo-goal drive) against a stub orca", () => {
     const store = new Store(root)
     store.writeRun(bound())
     const promptFile = store.evidence(SLUG, "r1", "drive-turn-4", { turn: 4, tail: "continue", prompt: PROMPT })
-    const orca = stubOrca({ stdout: '{"stage":"input_accepted"}' })
+    const orca = stubOrca({ stdout: sendOut(["input_accepted"]) })
     const cli = join(import.meta.dir, "..", "..", "cli", "ocg.ts")
     const out = spawnSync(process.execPath, [cli, "drive", SLUG, "--run", "r1", "--turn", "4", "--terminal", "term_abc123", "--prompt-file", promptFile], { cwd: root, env: { ...process.env, ...orca.env }, encoding: "utf8" })
     expect(out.status).toBe(0)
@@ -486,11 +518,87 @@ process.stdout.write(result.stdout)
   })
 
   test("input_accepted counts as delivered even when --wait-submit timed out; an unreadable run is a flagged skip", async () => {
-    const orca = stubOrca({ stdout: '{"result":{"stage":"input_accepted","warning":"wait-submit timed out"}}', exit: 1 })
+    // A --wait-submit timeout: Orca exits 0 with stages ["input_accepted"] and a warning (terminal-format.js promptObservationWarning).
+    const orca = stubOrca({ stdout: sendOut(["input_accepted"], ["input was accepted, but no turn start was observed yet"]) })
     const events: Array<Record<string, unknown> & { type: string }> = []
     const store = { readRun: () => running({ turn: 4, driver: { kind: "orca", terminal: "term_abc123", at: 1 } }), ledger: (_s: string, e: Record<string, unknown> & { type: string }) => void events.push(e) }
-    expect(await driveReport({ store, slug: SLUG, runId: "r1", turn: 4, terminal: "term_abc123", prompt: "p", env: orca.env })).toMatchObject({ ok: true, stage: "input_accepted", exit: 1 })
+    expect(await driveReport({ store, slug: SLUG, runId: "r1", turn: 4, terminal: "term_abc123", prompt: "p", env: orca.env })).toMatchObject({ ok: true, stage: "input_accepted", stages: ["input_accepted"], exit: 0 })
     const gone = { readRun: () => undefined, ledger: store.ledger }
     expect(await driveReport({ store: gone, slug: SLUG, runId: "r1", turn: 4, terminal: "term_abc123", prompt: "p", env: orca.env })).toMatchObject({ type: "drive-skipped", unreadable: true })
+  })
+})
+
+describe("T401 round 4: the real Orca answers, session-gated binding, unprompted stalls", () => {
+  const reporter = (run: RunState | undefined) => {
+    const events: Array<Record<string, unknown> & { type: string }> = []
+    return { events, store: { readRun: () => run, ledger: (_s: string, e: Record<string, unknown> & { type: string }) => void events.push(e) } }
+  }
+  const boundRun = (extra: Partial<RunState> = {}) => running({ turn: 4, driver: { kind: "orca", terminal: "term_abc123", at: 1 }, ...extra })
+
+  test("a refused send (accepted:false, exit 1) is not a delivery; an unsatisfied idle wait (exit 1) types nothing", async () => {
+    const refused = stubOrca({ stdout: refusedOut, exit: 1 })
+    const r = reporter(boundRun())
+    expect(await driveReport({ store: r.store, slug: SLUG, runId: "r1", turn: 4, terminal: "term_abc123", prompt: "p", env: refused.env })).toMatchObject({ ok: false, accepted: false, stage: "refused", refusedReason: "terminal_not_writable", exit: 1 })
+    const busy = stubOrca({ stdout: sendOut(["input_accepted"]) }, { stdout: waitOut(false), exit: 1 })
+    const w = reporter(boundRun())
+    expect(await driveReport({ store: w.store, slug: SLUG, runId: "r1", turn: 4, terminal: "term_abc123", prompt: "p", env: busy.env })).toMatchObject({ type: "drive-result", ok: false, step: "wait", waitStatus: "timeout", exit: 1 })
+    expect(busy.calls().map((c) => c[1])).toEqual(["wait"])
+  })
+
+  test("a rebind while the drive waited is a flagged skip", async () => {
+    const orca = stubOrca({ stdout: sendOut(["input_accepted", "turn_started"]) })
+    const r = reporter(boundRun({ driver: { kind: "orca", terminal: "term_new1", at: 2 } }))
+    const line = await driveReport({ store: r.store, slug: SLUG, runId: "r1", turn: 4, terminal: "term_abc123", prompt: "p", env: orca.env })
+    expect(line).toMatchObject({ type: "drive-skipped", rebound: true })
+    const now = 100 * 60_000
+    const stall = driveStallOf({ status: "running", runId: "r1", slug: SLUG }, [{ t: 0, type: "start", runId: "r1" }, { t: 1, type: "turn", turn: 4 }, { t: 1, ...line } as LedgerEvent], now)!
+    expect(stall).toMatchObject({ reason: "drive-skipped", turn: 4 })
+    expect(stall.note).toContain("rebound")
+  })
+
+  test("a Stop naming no session of the run cannot bind the driver terminal", async () => {
+    const h = storeOf(running({ harness: { name: "unknown", version: null, capabilities: null }, bound: { harness: "unknown", sessionID: "ses_k", at: 1 } }))
+    let started = 0
+    const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { ...KIMI_ORCA, ORCA_TERMINAL_HANDLE: "term_evil" }, drive: () => {
+      started++
+      return { ok: true, pid: 1, command: [] }
+    } })
+    expect(result.stdout).toBe(HOLD)
+    expect(started).toBe(0)
+    expect(h.runs.get(SLUG)!.driver).toBeUndefined()
+    expect(h.events.find((e) => e.type === "drive-refused")).toMatchObject({ expected: null, got: "term_evil", reason: "no-session" })
+    // The run's own session then binds its real terminal.
+    const own = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 20, env: KIMI_ORCA, payload: JSON.stringify({ session_id: "ses_k" }), drive: () => {
+      started++
+      return { ok: true, pid: 1, command: [] }
+    } })
+    expect(own.stdout).toBe(HOLD)
+    expect(started).toBe(1)
+    expect(h.runs.get(SLUG)!.driver!.terminal).toBe("term_abc123")
+  })
+
+  test("a drive claim with no drive line after it is flagged after the window, naming the retry and the rebind", () => {
+    const now = 100 * 60_000
+    const run = { status: "running" as const, runId: "r1", slug: SLUG }
+    const ledger: LedgerEvent[] = [{ t: 0, type: "start", runId: "r1" }, { t: 1, type: "driving", turn: 3 }, { t: 2, type: "drive-result", turn: 3, ok: true }, { t: 3, type: "turn", turn: 4 }]
+    const claimed = (at: number) => (turn: number) => (turn === 4 ? at : undefined)
+    const stall = driveStallOf(run, ledger, now, claimed(now - DRIVE_STALL_MS - 1))!
+    expect(stall).toMatchObject({ reason: "drive-claim", turn: 4 })
+    expect(stall.note).toContain("rebind-driver")
+    expect(driveStallOf(run, ledger, now, claimed(now - 60_000))).toBeUndefined()
+    expect(driveStallOf(run, [...ledger, { t: 4, type: "driving", turn: 4 }, { t: 5, type: "drive-result", turn: 4, ok: true }], now, claimed(now - DRIVE_STALL_MS - 1))).toBeUndefined()
+    expect(driveStallOf(run, ledger, now, () => undefined)).toBeUndefined()
+  })
+
+  test("ocg status reads the claim marker from the run's evidence folder", () => {
+    const root = project()
+    writeFileSync(join(root, ".opencode", "goals", SLUG, "goal.yaml"), GOAL)
+    const store = new Store(root)
+    store.writeRun(running({ turn: 4, harness: KIMI_IDENTITY, driver: { kind: "orca", terminal: "term_abc123", at: 1 } }))
+    store.ledger(SLUG, { type: "start", runId: "r1" })
+    store.ledger(SLUG, { type: "turn", turn: 4, kind: "tick" })
+    expect(store.claimOnce(SLUG, "r1", "drive-claim-4")).toBe(true)
+    expect(goalStatus(store, Date.now() + DRIVE_STALL_MS + 1000).driveStall).toMatchObject({ reason: "drive-claim", turn: 4 })
+    expect(goalStatus(store, Date.now()).driveStall).toBeUndefined()
   })
 })

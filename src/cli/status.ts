@@ -11,7 +11,7 @@ import { Store } from "../engine/store"
 import { liveRun } from "../engine/tick"
 import { why } from "../util/why"
 import { cleoRunner } from "./cleo-runner"
-import { boundStatusOf, driveStallOf, goalState, planStepsOf, progressOf, readLockedContract, strandedVerification, type BoundRunStatus, type DriveStall, type GoalPlanStep, type GoalProgress, type GoalStateJson, type StrandedVerification } from "./goal-state"
+import { boundStatusOf, driveClaimTime, driveStallOf, goalState, planStepsOf, progressOf, readLockedContract, strandedVerification, type BoundRunStatus, type DriveStall, type GoalPlanStep, type GoalProgress, type GoalStateJson, type StrandedVerification } from "./goal-state"
 
 export { GoalStateError, GOAL_STATE_SCHEMA, type BoundRunStatus, type DriveStall, type GoalPlanStep, type GoalProgress, type GoalStateJson, type GoalHold, type StrandedVerification } from "./goal-state"
 export type { CleoReader, CleoTaskRecord, CleoEvidenceAtom, CleoSagaMember, CleoSagaCounts, CleoRollup } from "../engine/cleo-rollup"
@@ -153,7 +153,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     }
     if (run.bound) bound = boundStatusOf(run, events)
     if (run.status === "verifying") recovery = strandedVerification(run, events)
-    if (driven) driveStall = driveStallOf(run, events, now)
+    if (driven) driveStall = driveStallOf(run, events, now, driveClaimTime(store.locate(run.slug), run.runId))
   }
   return {
     schemaVersion: STATUS_SCHEMA_VERSION,

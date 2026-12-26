@@ -105,7 +105,7 @@ export type BoundRunStatus = {
 
 /** T401: a running run whose continuation driver has not started its next turn: the newest drive line, how long ago, and why. */
 export type DriveStall = {
-  reason: "driving" | "drive-failed" | "drive-result" | "drive-skipped" | "drive-refused" | "driver-mismatch"
+  reason: "driving" | "drive-failed" | "drive-result" | "drive-skipped" | "drive-refused" | "driver-mismatch" | "drive-claim"
   turn: number | null
   since: number
   note: string

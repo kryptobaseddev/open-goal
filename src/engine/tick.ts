@@ -350,6 +350,13 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       return HOLD
     }
     if (!run.driver) {
+      // Only a Stop that names this run's own session may bind its terminal: a sessionless Stop (or one inheriting another
+      // shell's ORCA_TERMINAL_HANDLE) would otherwise capture the binding and lock the real pane out.
+      if (!sessionMatchesBinding) {
+        deps.store.ledger(run.slug, { type: "drive-refused", turn, expected: null, got: terminal, reason: "no-session", fix: `cleo-goal rebind-driver ${run.slug} --terminal <the worker's term_...>`, source: "tick" })
+        log.push(`goal ${run.slug}: not driving turn ${turn}: the run has no driver terminal yet and this Stop names no session of the run, so it cannot bind ${terminal}`)
+        return HOLD
+      }
       run.driver = { kind, terminal, at: now }
       if (!write(run)) return HOLD
     }
