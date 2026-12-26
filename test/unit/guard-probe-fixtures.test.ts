@@ -18,6 +18,17 @@ mkdirSync(join(root, ".git"), { recursive: true })
 mkdirSync(join(root, "src"), { recursive: true })
 mkdirSync(join(root, "sub"), { recursive: true })
 symlinkSync(".cleo", join(root, "lnk"))
+// Reviewer probes include macOS case-insensitive spellings (.CLEO, .Cleo/Goals, .OPENCODE/GOALS); emulate that on
+// case-sensitive Linux runners so canonical prefix resolution matches the recorded expected verdicts.
+for (const [link, target] of [
+  [join(root, ".CLEO"), ".cleo"],
+  [join(root, ".Cleo"), ".cleo"],
+  [join(root, ".cleo", "Goals"), "goals"],
+  [join(root, ".OPENCODE"), ".opencode"],
+  [join(root, ".opencode", "GOALS"), "goals"],
+] as const) {
+  try { symlinkSync(target, link) } catch {}
+}
 mkdirSync(join(base, "ext"), { recursive: true })
 symlinkSync(join(root, ".cleo"), join(base, "ext", "out"))
 mkdirSync(join(base, "lineage"), { recursive: true })
