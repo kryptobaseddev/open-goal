@@ -270,13 +270,26 @@ const checkProof = (path: string): string[] => {
     else if (existsSync(dbRaw)) for (const error of scanDatabase(dbRaw, false)) errors.push(error)
     else errors.push("archived cleo database snapshot (cleo.db.gz) missing")
 
-    // Work artifacts and their hashes.
-    for (const [key, file] of [["proofSha256", "proof.txt"], ["secondSha256", "second.txt"], ["outcomeSha256", "outcome.json"]] as const) {
-      const expected = proof.artifacts?.[key]
-      if (expected) {
+    // Work artifacts and their hashes (declared fields must match what is actually archived).
+    if (!proof.artifacts || typeof proof.artifacts !== "object") errors.push("proof.artifacts missing")
+    else {
+      for (const [declaredKey, hashKey, file] of [
+        ["proof", "proofSha256", "proof.txt"],
+        ["second", "secondSha256", "second.txt"],
+        ["outcome", "outcomeSha256", "outcome.json"],
+      ] as const) {
+        const declared = proof.artifacts[declaredKey]
+        const expected = proof.artifacts[hashKey]
         const p = join(dir, file)
-        if (!existsSync(p)) errors.push(`work artifact missing from store: ${file}`)
-        else if (sha256(readFileSync(p)) !== expected) errors.push(`work artifact hash mismatch: ${file}`)
+        if (declared !== null && declared !== file) errors.push(`proof.artifacts.${declaredKey} is not ${file}`)
+        if (declared !== null && !expected) errors.push(`proof.artifacts.${hashKey} missing for ${file}`)
+        if (expected) {
+          if (!existsSync(p)) errors.push(`work artifact missing from store: ${file}`)
+          else {
+            if (declared === null) errors.push(`work artifact ${file} present but proof.artifacts.${declaredKey} is null`)
+            if (sha256(readFileSync(p)) !== expected) errors.push(`work artifact hash mismatch: ${file}`)
+          }
+        } else if (existsSync(p)) errors.push(`work artifact ${file} exists but proof.artifacts.${declaredKey} is null`)
       }
     }
     // Ledger sequence, run and task export.
@@ -295,6 +308,10 @@ const checkProof = (path: string): string[] => {
       else {
         const facts = factsRead.value
         const keys = [
+          "schemaVersion",
+          "generatedAt",
+          "ok",
+          "openGoal",
           "harness",
           "harnessVersion",
           "slug",
@@ -392,11 +409,23 @@ const checkProof = (path: string): string[] => {
       if (claimIdx.length && verifyIdx.length && claimIdx[0]! >= verifyIdx[0]!) errors.push("first claim does not precede first verify-start")
     }
     // Disclosures must be present on every proof.
+    if (typeof proof.generatedAt !== "string" || Number.isNaN(Date.parse(proof.generatedAt))) errors.push("proof.generatedAt is missing or not a valid timestamp")
     if (!proof.disclosures || typeof proof.disclosures !== "object") errors.push("proof.disclosures missing")
     else {
-      const ce = proof.disclosures.closeEnv
-      if (!ce || ce.CLEO_AGENT_ROLE !== "orchestrator" || ce.CLEO_ASK_ENFORCE !== "off" || ce.CLEO_HEAVY_COMMAND_HOOK !== "off") {
-        errors.push("proof.disclosures.closeEnv does not record the host close environment")
+      const he = proof.disclosures.hostEnv
+      const values = he?.values
+      if (
+        !he ||
+        !values ||
+        values.CLEO_AGENT_ROLE !== "orchestrator" ||
+        values.CLEO_ASK_ENFORCE !== "off" ||
+        values.CLEO_HEAVY_COMMAND_HOOK !== "off" ||
+        typeof he.appliedTo?.cleoCli !== "string" ||
+        typeof he.appliedTo?.workerRuns !== "string" ||
+        !he.appliedTo.workerRuns.includes("CLEO_ASK_ENFORCE=off") ||
+        !he.appliedTo.workerRuns.includes("CLEO_HEAVY_COMMAND_HOOK=off")
+      ) {
+        errors.push("proof.disclosures.hostEnv does not record the proof host/worker environment accurately")
       }
       if (harness === "kimi") {
         const w = proof.disclosures.hookWrapper

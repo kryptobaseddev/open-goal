@@ -1,8 +1,8 @@
 // T397 privacy: committed proof artifacts live in a public repository. They may
 // record only the small allow-list of harness/host marker env NAMES the proofs
 // assert (never arbitrary environment key names, and never values), every
-// absolute home path is reduced to `~`, and per-user temp roots become
-// `<TMPDIR>` before hashing and archiving.
+// absolute home path is reduced to `~`, per-user temp roots become `<TMPDIR>`,
+// and Orca claude-profile paths become `<ORCA_PROFILE>` before hashing/archiving.
 import { realpathSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 
@@ -22,6 +22,8 @@ export const PROOF_ENV_ALLOWLIST = [
 
 export const REDACTED = "<redacted>"
 export const TMPDIR_PLACEHOLDER = "<TMPDIR>"
+export const HOME_PLACEHOLDER = "<HOME>"
+export const ORCA_PROFILE_PLACEHOLDER = "<ORCA_PROFILE>"
 
 const currentTmpRoots = (): string[] => {
   const roots = new Set<string>()
@@ -34,15 +36,31 @@ const currentTmpRoots = (): string[] => {
   return [...roots].filter(Boolean).sort((a, b) => b.length - a.length)
 }
 
-/** Rewrite the current home directory to `~` and per-user temp roots to `<TMPDIR>` in committed text. */
+/** Claude's dash-encoded project folder spells a path with `/` replaced by `-`. */
+const dashEncode = (path: string) => path.replace(/\//g, "-")
+
+/** Rewrite home/temp/Orca-profile paths (slash and dash-encoded forms) to stable placeholders. */
 export function sanitizeText(text: string, home: string = homedir()): string {
   let out = text
-  if (home) out = out.split(`${home}/`).join("~/").split(home).join("~")
-  for (const root of currentTmpRoots()) out = out.split(`${root}/`).join(`${TMPDIR_PLACEHOLDER}/`).split(root).join(TMPDIR_PLACEHOLDER)
+  if (home) {
+    out = out.split(`${home}/`).join("~/").split(home).join("~")
+    const encodedHome = dashEncode(home)
+    if (encodedHome.startsWith("-")) out = out.split(encodedHome).join(HOME_PLACEHOLDER)
+  }
+  for (const root of currentTmpRoots()) {
+    out = out.split(`${root}/`).join(`${TMPDIR_PLACEHOLDER}/`).split(root).join(TMPDIR_PLACEHOLDER)
+    out = out.split(dashEncode(root)).join(TMPDIR_PLACEHOLDER)
+  }
+  // Any remaining slash temp path (for example another user's resolved form) is reduced wholesale.
+  out = out.replace(/\/private\/var\/folders\/[A-Za-z0-9._/-]+/g, TMPDIR_PLACEHOLDER)
+  out = out.replace(/\/var\/folders\/[A-Za-z0-9._/-]+/g, TMPDIR_PLACEHOLDER)
+  // Orca claude profile root + UUID, in slash form or Claude's dash-encoded form.
+  out = out.replace(/(?:~\/)?Library\/Application Support\/orca\/claude-profiles\/[0-9a-fA-F-]{36}/g, ORCA_PROFILE_PLACEHOLDER)
+  out = out.replace(/(?:[A-Za-z0-9_-]*-)?Library-Application-Support-orca-claude-profiles-[0-9a-fA-F-]{36}/g, ORCA_PROFILE_PLACEHOLDER)
   return out
 }
 
-/** Rewrite home/temp paths in every string of a JSON-like value. */
+/** Rewrite home/temp/profile paths in every string of a JSON-like value. */
 export function sanitizeValue<T>(value: T, home: string = homedir()): T {
   if (typeof value === "string") return sanitizeText(value, home) as unknown as T
   if (Array.isArray(value)) return value.map((item) => sanitizeValue(item, home)) as unknown as T
@@ -54,22 +72,26 @@ export function sanitizeValue<T>(value: T, home: string = homedir()): T {
   return value
 }
 
-/** Absolute paths under a user's macOS/Linux home directory, as they appear in leaked artifacts. */
+/** Absolute paths under a user's macOS/Linux home directory, in slash or dash-encoded form. */
 const HOME_PATH = /\/Users\/[A-Za-z0-9][A-Za-z0-9._-]*/
-/** Per-user temp directories, both resolved and raw macOS forms and Linux /tmp-like fallbacks. */
+const HOME_ENCODED = /(?:^|[^A-Za-z0-9])-Users-[A-Za-z0-9][A-Za-z0-9._-]*/
+/** Per-user temp directories in slash or Claude dash-encoded form. */
 const TMP_PATH = /\/private\/var\/folders\/|\/var\/folders\//
-/** Sensitive environment key names that must never be committed in proof artifacts or bundles. */
-const SENSITIVE_ENV =
-  /\b(?:CF_API_TOKEN|HONCHO_API_KEY|AXIOM_HELPDESK_MCP_KEY[A-Z0-9_]*|AXIOM_LAB_STUDIO_QA_KEY|ORCA_AGENT_HOOK_TOKEN|CLAUDE_CODE_MESSAGING_TOKEN|ASPHALT_API_KEY|ROBLOX(?:_GROUP|_PERSONAL)?_API_KEY|CONTEXT7_API_KEY|[A-Z][A-Z0-9_]*(?:API_KEY|TOKEN|SECRET)(?:_[A-Z0-9_]+)?)\b/
+const TMP_ENCODED = /(?:^|[^A-Za-z0-9])-(?:private-)?var-folders-[A-Za-z0-9][A-Za-z0-9._-]*/
+/** Orca claude-profile path/profile UUID in slash or dash-encoded form. */
+const ORCA_PROFILE = /orca[\/-]claude[\/-]profiles|claude[\/-]profiles[\/-][0-9a-fA-F-]{36}/i
+/** General sensitive env-like key names; no owner-specific private env names are listed here. */
+const SENSITIVE_ENV = /\b(?:[A-Z][A-Z0-9_]*_(?:API_KEY|TOKEN|SECRET|PASSWORD|KEY)|(?:API_KEY|TOKEN|SECRET|PASSWORD))\b/
 
 /** Privacy findings for one committed text artifact. */
 export function privacyLeaks(text: string, home: string = homedir()): string[] {
   const leaks: string[] = []
   if (home && text.includes(home)) leaks.push("contains the user's home directory path")
-  const homeMatch = HOME_PATH.exec(text)
-  if (homeMatch) leaks.push(`contains an absolute home path (${homeMatch[0]})`)
-  const tmpMatch = TMP_PATH.exec(text)
-  if (tmpMatch) leaks.push(`contains a per-user temp path (${tmpMatch[0]})`)
+  if (HOME_PATH.test(text)) leaks.push("contains an absolute home path")
+  if (HOME_ENCODED.test(text)) leaks.push("contains a dash-encoded home path")
+  if (TMP_PATH.test(text)) leaks.push("contains a per-user temp path")
+  if (TMP_ENCODED.test(text)) leaks.push("contains a dash-encoded per-user temp path")
+  if (ORCA_PROFILE.test(text)) leaks.push("contains an Orca claude-profile path or profile UUID")
   const envMatch = SENSITIVE_ENV.exec(text)
   if (envMatch) leaks.push(`contains a sensitive env key name (${envMatch[0]})`)
   return leaks

@@ -73,7 +73,7 @@ type Proof = {
   }
   blockers: Blocker[]
   disclosures: {
-    closeEnv: typeof CLOSE_ENV
+    hostEnv: typeof HOST_ENV_DISCLOSURE
     hookWrapper?: { language: string; command: string; detached: boolean; stdout: string; stderr: string; note: string }
   }
 }
@@ -128,12 +128,25 @@ const nodeBinary = (): string => {
 
 const sha256 = (text: string | Buffer) => createHash("sha256").update(text).digest("hex")
 
-/** The scrubbed host environment used for the proof project's `cleo` calls, including `cleo goal close` (disclosed in every proof JSON). */
-const CLOSE_ENV = {
+/** The scrubbed proof-host environment. All three are used for the proof project's `cleo` CLI calls including
+ * `cleo goal close`; CLEO_ASK_ENFORCE=off and CLEO_HEAVY_COMMAND_HOOK=off also apply to harness worker runs, while
+ * CLEO_AGENT_ROLE is removed from the worker launch environment. Disclosed accurately in every proof JSON. */
+const PROOF_HOST_ENV = {
   CLEO_AGENT_ROLE: "orchestrator",
   CLEO_ASK_ENFORCE: "off",
   CLEO_HEAVY_COMMAND_HOOK: "off",
 } as const
+
+const HOST_ENV_DISCLOSURE = {
+  values: PROOF_HOST_ENV,
+  appliedTo: {
+    cleoCli: "all proof-project cleo CLI calls including cleo goal close",
+    workerRuns: "harness worker runs too: CLEO_AGENT_ROLE is removed from the tick-harness worker launch env (not injected for the OpenCode host); CLEO_ASK_ENFORCE=off and CLEO_HEAVY_COMMAND_HOOK=off also apply to harness worker runs",
+  },
+} as const
+
+/** Fixed UTC Git timestamp so every proof-repo commit/blob history shows +0000 when the bundle is inspected. */
+const PROOF_COMMIT_DATE = "2026-01-01T00:00:00 +0000"
 
 /** Kimi's Stop hook runs through a Python wrapper that hands the payload to a detached tick and discards its output (disclosed in the Kimi proof JSON). */
 const KIMI_HOOK_WRAPPER_DISCLOSURE = {
@@ -163,7 +176,9 @@ const scrubbedEnv = (baseEnv: Record<string, string>, root: string, binDir: stri
   baseEnv.PATH = `${binDir}:${baseEnv.PATH ?? process.env.PATH ?? ""}`
   baseEnv.CLEO_DIR = join(root, ".cleo")
   baseEnv.CLEO_HOME = join(scratchRoot, "cleo-home")
-  Object.assign(baseEnv, CLOSE_ENV)
+  Object.assign(baseEnv, PROOF_HOST_ENV)
+  baseEnv.GIT_AUTHOR_DATE = PROOF_COMMIT_DATE
+  baseEnv.GIT_COMMITTER_DATE = PROOF_COMMIT_DATE
   return baseEnv
 }
 
@@ -311,8 +326,10 @@ const setupProject = async (name: HarnessName, root: string, scratchRoot: string
     ...env,
     GIT_AUTHOR_NAME: "prove-harness",
     GIT_AUTHOR_EMAIL: "prove@example.invalid",
+    GIT_AUTHOR_DATE: PROOF_COMMIT_DATE,
     GIT_COMMITTER_NAME: "prove-harness",
     GIT_COMMITTER_EMAIL: "prove@example.invalid",
+    GIT_COMMITTER_DATE: PROOF_COMMIT_DATE,
   }
   const git = (argv: string[]) => mustRun("git", argv, root, gitEnv)
   const cleo = (argv: string[], envOverride?: Record<string, string>, input?: string) =>
@@ -744,11 +761,17 @@ const finishProof = (
   const recorded = sanitizeValue(recordedHarness)
   const run = sanitizeValue(harnessRun)
   const sanitizedBlockers = sanitizeValue(blockers)
+  const generatedAt = new Date().toISOString()
+  const ok = sanitizedBlockers.length === 0
   const disclosures: Proof["disclosures"] = {
-    closeEnv: { ...CLOSE_ENV },
+    hostEnv: { values: { ...PROOF_HOST_ENV }, appliedTo: { ...HOST_ENV_DISCLOSURE.appliedTo } },
     ...(harness === "kimi" ? { hookWrapper: { ...KIMI_HOOK_WRAPPER_DISCLOSURE } } : {}),
   }
   const facts: Record<string, unknown> = {
+    schemaVersion: 1,
+    generatedAt,
+    ok,
+    openGoal: openGoalMeta,
     harness,
     harnessVersion,
     slug: setup.draft.slug,
@@ -777,8 +800,8 @@ const finishProof = (
   const archivedOutcome = archivedText("outcome.json")
   return {
     schemaVersion: 1,
-    generatedAt: new Date().toISOString(),
-    ok: sanitizedBlockers.length === 0,
+    generatedAt,
+    ok,
     harness,
     harnessVersion,
     recordedHarness: recorded,
@@ -850,7 +873,15 @@ const worker =
 
 async function proveOpenCode(): Promise<Proof> {
   const ctx: { root?: string; slug?: string; runRel?: string } = {}
-  const host = await goalHost(script(worker(ctx)), {}, { seedLegacy: false, env: { CLEO_HEAVY_COMMAND_HOOK: "off" } })
+  const host = await goalHost(script(worker(ctx)), {}, {
+    seedLegacy: false,
+    env: {
+      CLEO_ASK_ENFORCE: "off",
+      CLEO_HEAVY_COMMAND_HOOK: "off",
+      GIT_AUTHOR_DATE: PROOF_COMMIT_DATE,
+      GIT_COMMITTER_DATE: PROOF_COMMIT_DATE,
+    },
+  })
   const root = realpathSync(host.project)
   // Privacy: the host's generated opencode.json points at this worktree by absolute path. The server has already loaded
   // the plugin; rewrite the committed scaffold config to a relative path (resolved through a sibling scratch symlink)
@@ -868,8 +899,10 @@ async function proveOpenCode(): Promise<Proof> {
       ...cleanEnv(),
       GIT_AUTHOR_NAME: "prove-harness",
       GIT_AUTHOR_EMAIL: "prove@example.invalid",
+      GIT_AUTHOR_DATE: PROOF_COMMIT_DATE,
       GIT_COMMITTER_NAME: "prove-harness",
       GIT_COMMITTER_EMAIL: "prove@example.invalid",
+      GIT_COMMITTER_DATE: PROOF_COMMIT_DATE,
     }
     mustRun("git", ["add", "opencode.json"], root, amendEnv)
     mustRun("git", ["commit", "--amend", "--no-edit", "-q"], root, amendEnv)
