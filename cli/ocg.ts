@@ -424,7 +424,7 @@ if (sub === "start") {
     if (!checked.ok) refuse("E_USAGE", checked.reason)
   }
   const started = await (async () => {
-    const admitted = await admitStart(ports, { slug, sessionID, parentSessionID, ...(named !== undefined ? { parentRunId: named } : {}), source: "command", adapter, actor, interrupted: () => interrupted })
+    const admitted = await admitStart(ports, { slug, sessionID, parentSessionID, ...(named !== undefined ? { parentRunId: named } : {}), bin: true, source: "command", adapter, actor, interrupted: () => interrupted })
     if (!admitted.ok) return admitted
     const committed = commitStart(ports, admitted, { sessionID, source: "command", actor, provenance })
     return committed.ok ? admitted : committed

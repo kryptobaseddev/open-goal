@@ -490,25 +490,25 @@ describe("the lead run a start records (T398)", () => {
     expect(admitted.ok && admitted.state.parentRun).toEqual({ id: null, source: "ambiguous" })
   })
 
-  test("N1, R1: an engine handoff of a goal from a session that worked its previous run inherits that run's lead run; the bin and the actor never do", async () => {
+  test("N1, R1: a continuation of a goal from a session that worked its previous run inherits that run's lead run; the bin and the actor never do", async () => {
     const p = project("g", goal(FILE))
     p.writeGoal("lead2", goal(FILE, "", "host", { intent: "audit the billing exports", outcome: "every export audited" }).replace("id: g", "id: lead2").replace("title: probe", "title: billing audit"))
     p.runOnDisk("lead2", { sessionID: "ses_x", runId: "run_b", provenance: { actor: "ses_l" } })
     // g's previous run, worked by ses_l and recorded as a worker of run_root, finished
     p.runOnDisk("g", { sessionID: "ses_l", runId: "run_l0", status: "complete", parentSessionID: "ses_root", parentRun: { id: "run_root", source: "local" } })
-    const continued = await ask(p.ports(), { sessionID: "ses_l2", parentSessionID: "ses_l", engineHandoff: true })
+    const continued = await ask(p.ports(), { sessionID: "ses_l2", parentSessionID: "ses_l" })
     expect(continued.ok && continued.state.parentRun).toEqual({ id: "run_root", source: "local" })
-    // the same start from the bin (no engine handoff) resolves fresh: ses_l's running lead
-    const fresh = await ask(p.ports(), { sessionID: "ses_l2", parentSessionID: "ses_l" })
+    // the same start from the bin resolves fresh: ses_l's running lead
+    const fresh = await ask(p.ports(), { sessionID: "ses_l2", parentSessionID: "ses_l", bin: true })
     expect(fresh.ok && fresh.state.parentRun).toEqual({ id: "run_b", source: "local" })
     // a previous run with no lead run gives none, not lead2
     p.runOnDisk("g", { sessionID: "ses_l", runId: "run_l1", status: "complete" })
-    const top = await ask(p.ports(), { sessionID: "ses_l3", parentSessionID: "ses_l", engineHandoff: true })
+    const top = await ask(p.ports(), { sessionID: "ses_l3", parentSessionID: "ses_l" })
     expect(top.ok && top.state.parentRun).toEqual({ id: null, source: "none" })
     // R1: a re-dispatched worker whose previous run only names ses_l as actor (M4 bin path) gets the new lead, never the old one
     p.runOnDisk("g", { sessionID: "ses_w1", runId: "run_w1", status: "complete", parentSessionID: "ses_l", parentRun: { id: "run_a", source: "local" }, provenance: { actor: "ses_l" } })
-    for (const engineHandoff of [undefined, true] as const) {
-      const again = await ask(p.ports(), { sessionID: "ses_w2", parentSessionID: "ses_l", actor: { sessionID: "ses_l" }, ...(engineHandoff ? { engineHandoff } : {}) })
+    for (const bin of [undefined, true] as const) {
+      const again = await ask(p.ports(), { sessionID: "ses_w2", parentSessionID: "ses_l", actor: { sessionID: "ses_l" }, ...(bin ? { bin } : {}) })
       expect(again.ok && again.state.parentRun).toEqual({ id: "run_b", source: "local" })
     }
   })
