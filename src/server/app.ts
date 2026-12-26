@@ -10,6 +10,8 @@ import { decideThreshold, isHostCheck } from "../contract/types"
 import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageAction } from "../rpc"
 import { account, isActive, isTerminal, modelCan, noteLockSkew, opencodeDriven, ownerCan, resumeAfterBudgetAmend, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
 import { Store, announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "../engine/store"
+import { awaitWait, hostEvaluated, isExternalWait, resolvedOutcome, resumeNote, resumeWait, waitUntil, type WaitPorts } from "../engine/goal-wait"
+import type { GoalExternalWait, GoalWaitOutcome } from "../contract/goal-wait"
 import { goalStatePaths, storePathKind } from "../engine/store-root"
 import { targetPaths } from "../engine/write-guard"
 import { migrationPlanDigest } from "../engine/store-migration"
@@ -180,6 +182,10 @@ export class GoalApp {
   private readonly witnessed = new Set<string>()
   private loaded: ContractCache = new Map()
   private notes = new Map<string, string>()
+  /** T408: per session, the resolved wait the next continuation names (consumed by admit). */
+  private waitNotes = new Map<string, string>()
+  /** T408: per (run, wait, generation), the poll watching a wait a detached evaluator holds. */
+  private waitPolls = new Map<string, ReturnType<typeof setTimeout>>()
   private facts = new Map<string, SessionFacts>()
   /** Review forms created through the host's native forms; no tool call holds them, so a superseding owner chat cancels the form. */
   private nativeReviewForms = new Set<string>()
@@ -399,8 +405,11 @@ export class GoalApp {
           this.persist(live, { announce: [{ type: "restart-verify-interrupted", turn: live.turn }] })
           return
         }
-        if (live.status === "waiting" && live.wait && live.wait.until > Date.now())
-          return this.schedule(live, live.wait.until - Date.now(), "continue")
+        // T408: a host-evaluated wait is evaluated (or, already resolved before the restart, resumed) without a model turn.
+        if (live.status === "waiting" && hostEvaluated(live.wait)) return this.hostWait(live)
+        const until = waitUntil(live.wait)
+        if (live.status === "waiting" && until !== undefined && until > Date.now())
+          return this.schedule(live, until - Date.now(), "continue")
         if (live.status === "waiting") {
           live.wait = undefined
           setStatus(live, "running")
@@ -420,6 +429,8 @@ export class GoalApp {
     clearTimeout(this.launchRecoveryTimer)
     for (const t of this.timers.values()) clearTimeout(t)
     this.timers.clear()
+    for (const t of this.waitPolls.values()) clearTimeout(t)
+    this.waitPolls.clear()
     await this.disposeRegistrations()
   }
 
@@ -1770,6 +1781,12 @@ export class GoalApp {
     if (state.status !== "running") setStatus(state, "running")
     state.activity = { kind: "turn", since: Date.now(), detail: kind }
     let note = renderTailNote(state, contract, kind as TailKind, Date.now(), this.store.roots.goalsRel)
+    // T408: the continuation after a resolved wait names its outcome.
+    const waitNote = this.waitNotes.get(state.sessionID)
+    if (waitNote) {
+      note = `${waitNote}\n\n${note}`
+      this.waitNotes.delete(state.sessionID)
+    }
     // The continuation goes through the adapter's session-prompt seam, so a harness without one can say so instead of inventing it.
     const continuation = this.adapter.continuation(kind as TailKind, note)
     if (continuation.kind === "session-prompt") note = continuation.reason
@@ -1852,8 +1869,11 @@ export class GoalApp {
             }
             return
           }
-          if (live.status === "waiting" && live.wait && live.wait.until > Date.now())
-            return this.schedule(live, live.wait.until - Date.now(), kind)
+          // T408: the timer wake never starts a model turn for a host-evaluated wait; the host evaluates it instead.
+          if (live.status === "waiting" && hostEvaluated(live.wait)) return this.hostWait(live)
+          const until = waitUntil(live.wait)
+          if (live.status === "waiting" && until !== undefined && until > Date.now())
+            return this.schedule(live, until - Date.now(), kind)
           if (live.status === "waiting") {
             live.wait = undefined
             setStatus(live, "running")
@@ -1862,6 +1882,97 @@ export class GoalApp {
         })
       }, delayMs),
     )
+  }
+
+  /** T408: evaluate a host-evaluated descriptor wait in-process (the evaluator `cleo-goal await` runs) and, on its terminal
+   *  outcome, resume the run once (the generation-checked compare-and-swap) and admit one continuation naming the outcome.
+   *  A wait already resolved before a restart resumes now; a wait a live detached evaluator holds is watched on disk. */
+  private hostWait(state: RunState) {
+    const wait = state.wait
+    if (this.disposed || !hostEvaluated(wait) || !this.drivesRun(state)) return
+    const key = state.sessionID
+    const { waitId, generation } = wait
+    const ports: WaitPorts = {
+      // #223: the engine's read path; memory when it is the generation on disk, else disk.
+      read: () => {
+        const run = this.stateFor(key)
+        return !this.disposed && run?.runId === state.runId ? run : undefined
+      },
+      write: (run, announce) => this.persist(run, { announce }).written,
+      ledger: (event) => this.store.ledger(state.slug, event),
+      lines: () => this.store.recent(state.slug, 5000),
+      evidenceDir: (runId) => join(this.store.locate(state.slug), "evidence", runId),
+    }
+    const resume = (outcome?: GoalWaitOutcome) =>
+      this.serial(async () => {
+        const result = await resumeWait(ports, { waitId, generation, ...(outcome ? { outcome } : {}) })
+        if (!result.ok) {
+          this.store.ledger(state.slug, { type: "wait-resume-refused", waitId, generation, code: result.code, reason: result.reason, source: "engine" })
+          return
+        }
+        this.continueResumed(result.run, result.wait, result.outcome)
+      })
+    if (resolvedOutcome(ports.lines(), waitId, generation)) return void resume()
+    void awaitWait({ ports, waitId, generation, sleep: (ms) => this.waitSleep(ms), resume: (outcome) => resume(outcome) })
+      .then((result) => {
+        if (result.result === "busy") this.watchWait(state, wait)
+      })
+      .catch((error) => this.store.ledger(state.slug, { type: "wait-evaluator-error", waitId, generation, error: String(error).slice(0, 300) }))
+  }
+
+  /** T408: admit the one continuation of a resumed wait (after the turn in flight, if one is). */
+  private continueResumed(run: RunState, wait: GoalExternalWait, outcome: GoalWaitOutcome) {
+    this.waitNotes.set(run.sessionID, resumeNote(wait, outcome))
+    const facts = this.factsOf(run.sessionID)
+    if (facts.busy || facts.forms.size > 0) return this.schedule(run, 1000, "continue")
+    void this.admit(run, "continue")
+  }
+
+  /** T408: a detached evaluator holds this wait: adopt its resume from disk once it lands, or take the evaluation over
+   *  when its holder is gone (hostWait claims a dead holder's marker). */
+  private watchWait(state: RunState, wait: GoalExternalWait) {
+    const key = `${state.runId}:${wait.waitId}:${wait.generation}`
+    if (this.waitPolls.has(key) || this.disposed) return
+    this.waitPolls.set(
+      key,
+      setTimeout(() => {
+        this.waitPolls.delete(key)
+        void this.serial(async () => {
+          if (this.disposed) return
+          const resumed = this.store.recent(state.slug, 5000).findLast((e) => e.type === "wait-resumed" && e.waitId === wait.waitId && e.generation === wait.generation)
+          // #223: stateFor answers the disk generation once a detached evaluator's resume moved it past memory.
+          const current = this.stateFor(state.sessionID)
+          if (current?.runId !== state.runId) return
+          if (!resumed) {
+            if (isExternalWait(current.wait) && current.wait.waitId === wait.waitId && current.wait.generation === wait.generation) this.hostWait(current)
+            return
+          }
+          // The detached evaluator won the resume on disk: mirror its row into the held copy, then continue once.
+          const held = this.runs.get(state.sessionID)
+          if (held && held !== current && held.runId === current.runId) {
+            for (const field of Object.keys(held)) if (!(field in current)) delete (held as Record<string, unknown>)[field]
+            Object.assign(held, current)
+          }
+          const live = held?.runId === current.runId ? held : current
+          if (live.status === "running" && live.wait === undefined) this.continueResumed(live, wait, resumed.outcome as GoalWaitOutcome)
+        })
+      }, wait.cadence.minIntervalMs),
+    )
+  }
+
+  /** T408: the evaluator's sleep, cut short when the engine stops (its next read then finds no run and it ends). */
+  private waitSleep(ms: number): Promise<void> {
+    const signal = this.controller.signal
+    return new Promise((resolve) => {
+      if (signal.aborted) return resolve()
+      const done = () => {
+        clearTimeout(timer)
+        signal.removeEventListener("abort", done)
+        resolve()
+      }
+      const timer = setTimeout(done, ms)
+      signal.addEventListener("abort", done, { once: true })
+    })
   }
 
   // ───────────────────────────── events (S1: filter to this location)
@@ -3975,6 +4086,7 @@ export class GoalApp {
       persist: (state, options) => this.persist(state, options),
       notice: (sessionID, message) => this.noticeM(sessionID, message),
       blockerRepeats: this.options.blockerRepeats,
+      hostWait: (state) => this.hostWait(state),
     }
 
     const tools = [
@@ -4126,11 +4238,12 @@ export class GoalApp {
       ),
       tool(
         "wait",
-        "Pause the loop without spending tokens while an external process runs (a build, a deploy, CI). The host resumes the goal after the given seconds.",
+        "Pause the loop without spending tokens while an external process runs (a build, a deploy, CI). The host resumes the goal after the given seconds, or, with a descriptor (a CLEO goal-wait v1 object: ci, pr, check, issue, release, task, ...), when the host sees its condition settle; the resumed turn names the outcome.",
         {
           properties: {
             seconds: { type: "number", minimum: 10, maximum: 3000 },
             reason: { type: "string", maxLength: 300 },
+            descriptor: { type: "object", description: "T408: a GoalExternalWait (version 1, kind, waitId, generation = current + 1, holder {goalSlug, runId}, cadence, evaluation, wake, onIdentityChange, reason and the kind's fields); see cleo-goal status --json for the current generation." },
           },
           required: ["seconds", "reason"],
         },

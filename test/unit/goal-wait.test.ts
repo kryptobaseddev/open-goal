@@ -1,0 +1,492 @@
+import { expect, test } from "bun:test"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { parseContract } from "../../src/contract/parse"
+import type { GoalExternalWait, GoalWaitOutcome } from "../../src/contract/goal-wait"
+import { initialRun, type RunState } from "../../src/engine/state"
+import { Store } from "../../src/engine/store"
+import { decide } from "../../src/engine/loop"
+import { scheduleWait } from "../../src/engine/worker-tools"
+import { applyWait, awaitWait, cancelWaitMirror, claimMarker, TAKEOVER_LOCK_STALE_MS, cleoCliMirror, markerStaleMs, type WaitPorts, continueAfterResume, evaluateWait, mirrorFromEnv, nextDelay, noopMirror, resumeWait, storePorts, validateDescriptor, waitLine, waitStallOf, type CleoWaitMirror, type WaitExec } from "../../src/engine/goal-wait"
+import { goalState } from "../../src/cli/goal-state"
+
+const CONTRACT = "schema: goal/v1\nid: demo\ntitle: Demo\nintent:\n  verbatim: \"x\"\noutcome: y\nnon_goals: [z]\ncriteria:\n  - id: C1\n    statement: the file exists\n    check: {kind: file, path: f}\nbudget: {turns: 100}\n"
+const CLAUDE = { name: "claude", version: null, capabilities: null } as unknown as RunState["harness"]
+
+function project(extra: Partial<RunState> = {}) {
+  const root = mkdtempSync(join(tmpdir(), "goal-wait-"))
+  const store = new Store(root)
+  mkdirSync(store.dir("demo"), { recursive: true })
+  writeFileSync(store.contractPath("demo"), CONTRACT)
+  const parsed = parseContract(CONTRACT, { slug: "demo" })
+  const run = initialRun(parsed.contract!, { sessionID: "s1", runId: "r1", lock: parsed.lock, harness: CLAUDE })
+  Object.assign(run, extra)
+  store.writeRun(run)
+  store.ledger("demo", { type: "start", runId: "r1" })
+  return { root, store, run: store.readRun("demo")! }
+}
+
+const descriptor = (run: RunState, extra: Record<string, unknown>) => ({
+  version: 1, waitId: "w1", generation: (run.waitGeneration ?? 0) + 1, holder: { goalSlug: run.slug, runId: run.runId },
+  cadence: { minIntervalMs: 1000, maxIntervalMs: 4000, factor: 2 }, evaluation: "host", wake: "poll", onIdentityChange: "supersede", reason: "waiting on it", ...extra,
+})
+const KINDS: Record<string, Record<string, unknown>> = {
+  timer: { kind: "timer", until: 5_000 },
+  ci: { kind: "ci", ref: "main", repository: "o/r", workflow: "CI", headSha: "abc", awaits: "success" },
+  pr: { kind: "pr", ref: "12", repository: "o/r", awaits: "merged" },
+  review: { kind: "review", ref: "12", repository: "o/r", acceptanceCriterion: "T408#AC1", awaits: "approved" },
+  issue: { kind: "issue", ref: "7", repository: "o/r", awaits: "closed" },
+  release: { kind: "release", repository: "o/r", tag: "v1.0.0" },
+  check: { kind: "check", repository: "o/r", checkName: "lint", headSha: "abc", awaits: "success" },
+  task: { kind: "task", ref: "T1", awaits: ["done"] },
+  mbx: { kind: "mbx", ref: "m1", refKind: "thread", awaits: "reply" },
+  decision: { kind: "decision", decisionId: "D1" },
+}
+
+/** A stub gh/cleo: the first rule whose argv fragment matches answers; every call is recorded. */
+function stub(rules: Array<[string, { exit?: number; stdout?: unknown; stderr?: string }]>) {
+  const calls: string[][] = []
+  const exec: WaitExec = async (argv) => {
+    calls.push(argv)
+    const line = argv.join(" ")
+    const rule = rules.find(([fragment]) => line.includes(fragment))
+    if (!rule) return { exit: 1, stdout: "", stderr: `unexpected ${line}` }
+    const { exit = 0, stdout = "", stderr = "" } = rule[1]
+    return { exit, stdout: typeof stdout === "string" ? stdout : JSON.stringify(stdout), stderr }
+  }
+  return { exec, calls }
+}
+const GREEN = stub([
+  ["run list", { stdout: [{ databaseId: 9, status: "completed", conclusion: "success", headSha: "abc", url: "u" }] }],
+  ["pr view", { stdout: { state: "MERGED", url: "u" } }],
+  ["review check", { exit: 0, stdout: "{}" }],
+  ["issue view", { stdout: { state: "CLOSED", url: "u" } }],
+  ["release view", { stdout: { isDraft: false, url: "u" } }],
+  ["check-runs", { stdout: { check_runs: [{ name: "lint", status: "completed", conclusion: "success" }] } }],
+  ["show T1", { stdout: "done" }],
+])
+
+/** Register a descriptor wait on the project's run, as cleo-goal wait does. */
+function register(p: ReturnType<typeof project>, extra: Record<string, unknown>, now = 1_000) {
+  const checked = validateDescriptor(descriptor(p.run, extra), p.run, now)
+  if (!checked.ok) throw new Error(checked.reason)
+  applyWait(p.run, checked.wait, now)
+  expect(storePorts(p.store, "demo").write(p.run, [waitLine(checked.wait)])).toBe(true)
+  return checked.wait
+}
+const clock = (start = 1_000) => {
+  let t = start
+  const advance = (ms: number) => {
+    t += ms
+  }
+  return { now: () => t, sleep: async (ms: number) => advance(ms), advance }
+}
+
+for (const [kind, fields] of Object.entries(KINDS)) {
+  if (kind === "mbx" || kind === "decision") continue
+  test(`T408: a ${kind} wait resolves through the stubbed exec seam and resumes the run once`, async () => {
+    const p = project()
+    const wait = register(p, fields)
+    const c = clock()
+    const result = await awaitWait({ ports: storePorts(p.store, "demo"), waitId: wait.waitId, generation: wait.generation, exec: GREEN.exec, now: c.now, sleep: c.sleep, resume: (o) => resumeWait(storePorts(p.store, "demo"), { waitId: o.waitId, generation: o.generation, outcome: o }) })
+    expect(result).toMatchObject({ result: "resolved", outcome: { outcome: "resolved", waitId: "w1", generation: 1 }, resumed: { ok: true } })
+    const run = p.store.readRun("demo")!
+    expect(run).toMatchObject({ status: "running", waitGeneration: 2 })
+    expect(run.wait).toBeUndefined()
+    const types = p.store.all("demo").map((e) => e.type)
+    expect(types).toContain("wait-resolved")
+    expect(types.filter((t) => t === "wait-resumed")).toHaveLength(1)
+  })
+}
+
+test("T408: mbx and decision waits resolve to an unsupported error outcome; every gh/cleo call is an argv through the seam", async () => {
+  for (const kind of ["mbx", "decision"]) {
+    const p = project()
+    const wait = register(p, KINDS[kind]!)
+    const evaluation = await evaluateWait(wait, GREEN.exec)
+    expect(evaluation).toMatchObject({ state: "terminal", outcome: "error" })
+    expect(String((evaluation as { error?: string }).error)).toContain("unsupported")
+  }
+  expect(GREEN.calls.every((argv) => argv[0] === "gh" || argv[0] === "cleo")).toBe(true)
+})
+
+test("T408: red CI awaiting success fails with evidence; awaiting completed resolves", async () => {
+  const red = stub([["run list", { stdout: [{ databaseId: 9, status: "completed", conclusion: "failure", headSha: "abc", url: "u" }] }]])
+  const p = project()
+  const wait = register(p, KINDS.ci!)
+  expect(await evaluateWait(wait, red.exec)).toMatchObject({ state: "terminal", outcome: "failed" })
+  expect(await evaluateWait({ ...wait, awaits: "completed" } as GoalExternalWait, red.exec)).toMatchObject({ state: "terminal", outcome: "resolved" })
+  const c = clock()
+  const result = await awaitWait({ ports: storePorts(p.store, "demo"), waitId: "w1", generation: 1, exec: red.exec, now: c.now, sleep: c.sleep })
+  expect(result).toMatchObject({ result: "resolved", outcome: { outcome: "failed" } })
+  expect((result as unknown as { outcome: GoalWaitOutcome & { evidence: string[] } }).outcome.evidence).toContain("u")
+})
+
+const PENDING = stub([["run list", { stdout: [{ databaseId: 9, status: "in_progress", conclusion: null, headSha: "abc" }] }]])
+
+test("T408: a wait past expiresAt expires; pending checks back off by the cadence and journal wait-checked", async () => {
+  const p = project()
+  register(p, { ...KINDS.ci, expiresAt: 10_000 })
+  const c = clock()
+  const result = await awaitWait({ ports: storePorts(p.store, "demo"), waitId: "w1", generation: 1, exec: PENDING.exec, now: c.now, sleep: c.sleep })
+  expect(result).toMatchObject({ result: "resolved", outcome: { outcome: "expired" } })
+  const checked = p.store.all("demo").filter((e) => e.type === "wait-checked")
+  expect(checked.length).toBeGreaterThan(1)
+  expect(checked.map((e) => Number(e.nextCheckAt) - Number(e.lastCheckedAt))).toEqual(checked.map((_, i) => nextDelay({ minIntervalMs: 1000, maxIntervalMs: 4000, factor: 2 }, i + 1)))
+  expect(p.store.readRun("demo")!.status).toBe("waiting")
+})
+
+test("T408: maxChecks bounds the evaluations, then the wait expires", async () => {
+  const p = project()
+  register(p, { ...KINDS.ci, maxChecks: 3 })
+  const c = clock()
+  const result = await awaitWait({ ports: storePorts(p.store, "demo"), waitId: "w1", generation: 1, exec: PENDING.exec, now: c.now, sleep: c.sleep })
+  expect(result).toMatchObject({ result: "resolved", outcome: { outcome: "expired" } })
+  expect(PENDING.calls.length).toBeGreaterThanOrEqual(3)
+  expect(p.store.all("demo").filter((e) => e.type === "wait-checked")).toHaveLength(2)
+})
+
+test("T408: a moved headSha supersedes the wait (successor at generation + 1, same fence); onIdentityChange fail errors", async () => {
+  const moved = stub([
+    ["--commit abc", { stdout: [] }],
+    ["--branch main", { stdout: [{ databaseId: 10, status: "in_progress", headSha: "def" }] }],
+    ["--commit def", { stdout: [{ databaseId: 10, status: "completed", conclusion: "success", headSha: "def", url: "u2" }] }],
+  ])
+  const p = project()
+  register(p, KINDS.ci!)
+  const c = clock()
+  const result = await awaitWait({ ports: storePorts(p.store, "demo"), waitId: "w1", generation: 1, exec: moved.exec, now: c.now, sleep: c.sleep })
+  expect(result).toMatchObject({ result: "resolved", generation: 2, outcome: { outcome: "resolved", generation: 2 } })
+  const resolved = p.store.all("demo").filter((e) => e.type === "wait-resolved")
+  expect(resolved[0]!.outcome).toMatchObject({ outcome: "superseded", waitId: "w1", generation: 1, successorWaitId: result.waitId })
+  const successor = p.store.readRun("demo")!.wait as GoalExternalWait & { headSha: string }
+  expect(successor).toMatchObject({ headSha: "def", supersedesWaitId: "w1", generation: 2 })
+  const q = project()
+  register(q, { ...KINDS.ci, onIdentityChange: "fail" })
+  const failed = await awaitWait({ ports: storePorts(q.store, "demo"), waitId: "w1", generation: 1, exec: moved.exec, now: c.now, sleep: c.sleep })
+  expect(failed).toMatchObject({ result: "resolved", outcome: { outcome: "error" } })
+})
+
+test("T408: a stale generation is refused with a code, and the evaluator stops on a changed wait", async () => {
+  const p = project()
+  register(p, KINDS.ci!)
+  const ports = storePorts(p.store, "demo")
+  const outcome = { version: 1, waitId: "w1", generation: 2, observedAt: 1, outcome: "resolved" }
+  expect(await resumeWait(ports, { waitId: "w1", generation: 2, outcome })).toMatchObject({ ok: false, code: "E_WAIT_STALE_GENERATION", currentGeneration: 1 })
+  expect(await resumeWait(ports, { waitId: "w1", generation: 1 })).toMatchObject({ ok: false, code: "E_WAIT_NOT_TERMINAL" })
+  expect(await awaitWait({ ports, waitId: "w1", generation: 2, exec: GREEN.exec })).toMatchObject({ result: "stopped" })
+  expect(p.store.readRun("demo")!.status).toBe("waiting")
+})
+
+test("T408: a double resume (two stores, as two processes) has exactly one winner; a replay is already-resumed", async () => {
+  const p = project()
+  register(p, KINDS.pr!)
+  const outcome = { version: 1, waitId: "w1", generation: 1, observedAt: 1, outcome: "resolved" }
+  const a = storePorts(new Store(p.root), "demo")
+  const b = storePorts(new Store(p.root), "demo")
+  const results = await Promise.all([resumeWait(a, { waitId: "w1", generation: 1, outcome }), resumeWait(b, { waitId: "w1", generation: 1, outcome })])
+  expect(results.filter((r) => r.ok)).toHaveLength(1)
+  expect(results.find((r) => !r.ok)).toMatchObject({ code: "E_WAIT_ALREADY_RESUMED" })
+  expect(await resumeWait(a, { waitId: "w1", generation: 1, outcome })).toMatchObject({ ok: false, code: "E_WAIT_ALREADY_RESUMED" })
+  expect(p.store.all("demo").filter((e) => e.type === "wait-resumed")).toHaveLength(1)
+  expect(p.store.readRun("demo")!.waitGeneration).toBe(2)
+})
+
+test("T408: a resume across a host restart: the outcome the dead evaluator journalled resumes the run from a fresh store", async () => {
+  const p = project()
+  register(p, KINDS.task!)
+  // The first evaluator journals its outcome and dies before resuming (no resume hook), leaving its claim marker.
+  const c = clock()
+  expect(await awaitWait({ ports: storePorts(p.store, "demo"), waitId: "w1", generation: 1, exec: GREEN.exec, now: c.now, sleep: c.sleep, pid: 999_999 })).toMatchObject({ result: "resolved" })
+  const restarted = new Store(p.root)
+  const resumed = await resumeWait(storePorts(restarted, "demo"), { waitId: "w1", generation: 1 })
+  expect(resumed).toMatchObject({ ok: true, outcome: { outcome: "resolved" } })
+  expect(restarted.readRun("demo")!.status).toBe("running")
+})
+
+test("T408: the evaluator is single-flight per (waitId, generation); a dead holder's marker is taken over", async () => {
+  const p = project()
+  register(p, KINDS.ci!)
+  const dir = join(p.store.locate("demo"), "evidence", "r1")
+  expect(claimMarker(dir, "await-claim-w1-1", process.pid)).toBe(true)
+  expect(await awaitWait({ ports: storePorts(p.store, "demo"), waitId: "w1", generation: 1, exec: GREEN.exec })).toMatchObject({ result: "busy" })
+  const q = project()
+  register(q, KINDS.ci!)
+  const dead = join(q.store.locate("demo"), "evidence", "r1")
+  expect(claimMarker(dead, "await-claim-w1-1", 999_999)).toBe(true)
+  const c = clock()
+  expect(await awaitWait({ ports: storePorts(q.store, "demo"), waitId: "w1", generation: 1, exec: GREEN.exec, now: c.now, sleep: c.sleep })).toMatchObject({ result: "resolved" })
+})
+
+test("T408: a legacy goal_wait still works: a timer descriptor with until, generation previous + 1, read by the loop; a pre-T408 {until, reason} still reads", () => {
+  const p = project({ waitGeneration: 4 })
+  const persisted: unknown[] = []
+  const host = { contractOf: () => undefined, persist: (_s: RunState, o?: { announce?: unknown[] }) => {
+      persisted.push(...(o?.announce ?? []))
+      return { written: true as const, revision: 1 }
+    }, notice: () => {}, blockerRepeats: 3 }
+  expect(scheduleWait(host, p.run, { seconds: 60, reason: "ci" })).toContain("60s")
+  const wait = p.run.wait as GoalExternalWait & { until: number }
+  expect(wait).toMatchObject({ kind: "timer", generation: 5, holder: { goalSlug: "demo", runId: "r1" }, cadence: { minIntervalMs: 10_000, maxIntervalMs: 3_000_000, factor: 2 }, evaluation: "host" })
+  expect(persisted[0]).toMatchObject({ type: "wait", seconds: 60, waitId: wait.waitId, generation: 5 })
+  const signals = { turn: "succeeded" as const, changed: true, progressRecorded: true, stepsChanged: false, activeStalled: false, stallReason: "", onStall: "pause" as const, budgetRatio: 0, backstop: false, cooldownMs: 1000, now: wait.until - 5000 }
+  const limits = { blockerRepeats: 3, stallTurns: 5, recoveryAt: 3, backstopTurns: 100 }
+  p.run.turn = 2
+  expect(decide(p.run, signals, limits)).toMatchObject({ kind: "schedule", delayMs: 5000, waiting: { reason: "ci" } })
+  p.run.wait = { until: signals.now + 7000, reason: "old" }
+  expect(decide(p.run, signals, limits)).toMatchObject({ kind: "schedule", delayMs: 7000 })
+  // A host-evaluated wait schedules no model turn before its next check.
+  p.run.wait = { ...wait, kind: "task", ref: "T1", awaits: ["done"], nextCheckAt: signals.now + 3000 } as unknown as GoalExternalWait
+  expect(decide(p.run, signals, limits)).toMatchObject({ kind: "schedule", delayMs: 3000, waiting: {} })
+})
+
+test("T408: waitStall flags a host wait nobody checks, with the await remedy; status shows the wait summary", () => {
+  const p = project()
+  const wait = register(p, KINDS.pr!, Date.now() - 60_000)
+  const stall = waitStallOf(p.store.readRun("demo")!)
+  expect(stall).toMatchObject({ waitId: "w1", generation: 1, remedy: "cleo-goal await demo --wait w1 --generation 1" })
+  expect(waitStallOf({ ...p.run, wait: { ...wait, lastCheckedAt: Date.now() - 1000 } })).toBeUndefined()
+  expect(waitStallOf({ ...p.run, wait: { ...wait, lastCheckedAt: Date.now() - 9000 } })).toBeDefined()
+  const state = goalState(p.store, "demo")
+  expect(state.wait).toMatchObject({ kind: "pr", awaits: "merged", checks: 0, lastError: null })
+  expect(state.waitStall?.remedy).toContain("cleo-goal await demo")
+  expect(state.holds.find((h) => h.kind === "wait")).toMatchObject({ reason: "waiting on it" })
+})
+
+test("T408: registration validation refusals", () => {
+  const p = project()
+  const refuse = (extra: Record<string, unknown>, text: string) => {
+    const result = validateDescriptor({ ...descriptor(p.run, KINDS.ci!), ...extra }, p.run, 1_000)
+    expect(result.ok).toBe(false)
+    expect((result as { reason: string }).reason).toContain(text)
+  }
+  refuse({ version: 2 }, "version")
+  refuse({ kind: "fax" }, "kind")
+  refuse({ generation: 3 }, "generation must be 1")
+  refuse({ holder: { goalSlug: "demo", runId: "other" } }, "holder")
+  refuse({ cadence: { minIntervalMs: 10, maxIntervalMs: 5, factor: 2 } }, "cadence")
+  refuse({ headSha: undefined }, "a ci wait needs")
+  refuse({ repository: "-x/y" }, "a ci wait needs")
+  refuse({ expiresAt: 10 }, "expiresAt")
+  refuse({ maxChecks: 0 }, "maxChecks")
+  expect(validateDescriptor({ ...descriptor(p.run, KINDS.task!), awaits: [] }, p.run).ok).toBe(false)
+  expect(validateDescriptor({ ...descriptor(p.run, KINDS.task!), awaits: ["finished"] }, p.run).ok).toBe(false)
+  expect(validateDescriptor("{}", p.run).ok).toBe(false)
+  expect(validateDescriptor({ ...descriptor(p.run, KINDS.ci!), evaluation: "model" }, p.run)).toMatchObject({ ok: false, code: "E_WAIT_UNSUPPORTED" })
+  expect(validateDescriptor({ ...descriptor(p.run, KINDS.ci!), wake: "event" }, p.run)).toMatchObject({ ok: false, code: "E_WAIT_UNSUPPORTED" })
+  expect(validateDescriptor({ ...descriptor(p.run, KINDS.ci!), evaluation: "oracle" }, p.run)).toMatchObject({ ok: false, code: "E_WAIT_INVALID" })
+  expect(validateDescriptor(descriptor(p.run, KINDS.ci!), p.run).ok).toBe(true)
+})
+
+test("T408: a CLEO mirror's refusal wins over the local resume; its acceptance lets the local CAS run; inert by default", async () => {
+  const outcome = { version: 1, waitId: "w1", generation: 1, observedAt: 1, outcome: "resolved" }
+  const mirror = (answer: Awaited<ReturnType<CleoWaitMirror["resume"]>>) => {
+    const seen: unknown[] = []
+    return { seen, mirror: { record: () => ({ ok: true as const, authoritative: true }), outcome: () => ({ ok: true as const, authoritative: true }), cancel: () => ({ ok: true as const, authoritative: true }), resume: (r: unknown) => {
+      seen.push(r)
+      return answer
+    } } satisfies CleoWaitMirror }
+  }
+  const p = project()
+  register(p, { ...KINDS.pr, holder: { goalSlug: "demo", runId: "r1", taskId: "T408" } })
+  const refusing = mirror({ ok: false, code: "E_WAIT_STALE_GENERATION", reason: "cleo holds generation 3", currentGeneration: 3 })
+  expect(await resumeWait(storePorts(p.store, "demo"), { waitId: "w1", generation: 1, outcome, mirror: refusing.mirror })).toMatchObject({ ok: false, code: "E_WAIT_STALE_GENERATION", currentGeneration: 3 })
+  expect(refusing.seen).toEqual([{ version: 1, waitId: "w1", generation: 1 }])
+  expect(p.store.readRun("demo")!.status).toBe("waiting")
+  expect(p.store.all("demo").some((e) => e.type === "wait-resumed")).toBe(false)
+  const accepting = mirror({ ok: true, authoritative: true })
+  expect(await resumeWait(storePorts(p.store, "demo"), { waitId: "w1", generation: 1, outcome, mirror: accepting.mirror })).toMatchObject({ ok: true })
+  expect(p.store.readRun("demo")!.status).toBe("running")
+  expect(mirrorFromEnv({})).toBe(noopMirror)
+  expect(mirrorFromEnv({ OCGOAL_CLEO_WAIT_MIRROR: "1" }, () => 1)).toBe(noopMirror)
+  expect(mirrorFromEnv({ OCGOAL_CLEO_WAIT_MIRROR: "1" }, () => 0)).not.toBe(noopMirror)
+  expect(await noopMirror.resume({ version: 1, waitId: "w1", generation: 1 })).toEqual({ ok: true, authoritative: false })
+})
+
+test("T408: a resumed run with an Orca driver continues once through the drive reporter, naming the outcome", async () => {
+  const p = project({ driver: { kind: "orca", terminal: "term_abc", at: 1 } })
+  register(p, KINDS.issue!)
+  const outcome = { version: 1, waitId: "w1", generation: 1, observedAt: 1, outcome: "resolved" }
+  const resumed = await resumeWait(storePorts(p.store, "demo"), { waitId: "w1", generation: 1, outcome })
+  if (!resumed.ok) throw new Error(resumed.reason)
+  const requests: unknown[] = []
+  const via = continueAfterResume({ store: p.store, root: p.root, run: resumed.run, wait: resumed.wait, outcome: resumed.outcome, drive: (r) => {
+    requests.push(r)
+    return { ok: true, pid: 7, command: [] }
+  } })
+  expect(via).toEqual({ via: "drive", pid: 7 })
+  expect(requests[0]).toMatchObject({ slug: "demo", runId: "r1", terminal: "term_abc" })
+  const file = (requests[0] as { promptFile: string }).promptFile
+  expect(existsSync(file)).toBe(true)
+  expect(await Bun.file(file).text()).toContain("issue wait on o/r#7 ended: resolved")
+  expect(p.store.all("demo").find((e) => e.type === "driving")).toMatchObject({ source: "wait-resume", waitId: "w1" })
+})
+
+const OUTCOME = { version: 1, waitId: "w1", generation: 1, observedAt: 1, outcome: "resolved" }
+const resumeMarkers = (p: ReturnType<typeof project>) => readdirSync(join(p.store.locate("demo"), "evidence", "r1")).filter((f) => f.startsWith("wait-resume-"))
+
+test("T408: a resume that loses the revision fence to a concurrent wait-checked write retries once and succeeds; a resume that keeps losing releases its claim", async () => {
+  const p = project()
+  register(p, KINDS.pr!)
+  const ports = storePorts(p.store, "demo")
+  let writes = 0
+  // The first write loses: the evaluator's wait-checked line lands first and moves the revision.
+  const racing: WaitPorts = { ...ports, write: (run, announce) => {
+      if (writes++ === 0) {
+        const other = p.store.readRun("demo")!
+        ;(other.wait as GoalExternalWait).checks += 1
+        expect(ports.write(other, [{ type: "wait-checked", waitId: "w1", generation: 1, checks: 1 }])).toBe(true)
+      }
+      return ports.write(run, announce)
+    } }
+  expect(await resumeWait(racing, { waitId: "w1", generation: 1, outcome: OUTCOME })).toMatchObject({ ok: true })
+  expect(writes).toBe(2)
+  expect(p.store.readRun("demo")).toMatchObject({ status: "running", waitGeneration: 2 })
+  expect(p.store.all("demo").filter((e) => e.type === "wait-resumed")).toHaveLength(1)
+
+  const q = project()
+  register(q, KINDS.pr!)
+  const qports = storePorts(q.store, "demo")
+  const losing: WaitPorts = { ...qports, write: () => false }
+  expect(await resumeWait(losing, { waitId: "w1", generation: 1, outcome: OUTCOME })).toMatchObject({ ok: false, code: "E_WAIT_STALE_GENERATION", currentGeneration: 1 })
+  expect(resumeMarkers(q)).toEqual([])
+  expect(q.store.readRun("demo")!.status).toBe("waiting")
+  // Nothing stranded: the next resume wins.
+  expect(await resumeWait(qports, { waitId: "w1", generation: 1, outcome: OUTCOME })).toMatchObject({ ok: true })
+  expect(q.store.readRun("demo")!.status).toBe("running")
+})
+
+test("T408: a real race: resume with an outcome while the await loop writes wait-checked; the resume wins once and the loop stops", async () => {
+  const p = project()
+  register(p, { ...KINDS.pr, holder: { goalSlug: "demo", runId: "r1", taskId: "T408" } })
+  const pending = stub([["pr view", { stdout: { state: "OPEN", url: "u" } }]])
+  let checked!: () => void
+  const firstCheck = new Promise<void>((resolve) => {
+    checked = resolve
+  })
+  let release!: () => void
+  const released = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  // The mirror's answer yields until the loop has journalled a check, so the resume writes over a moved revision.
+  const mirror: CleoWaitMirror = { record: () => ({ ok: true, authoritative: false }), outcome: () => ({ ok: true, authoritative: false }), cancel: () => ({ ok: true, authoritative: false }), resume: async () => {
+      await firstCheck
+      return { ok: true, authoritative: true }
+    } }
+  const resume = resumeWait(storePorts(new Store(p.root), "demo"), { waitId: "w1", generation: 1, outcome: OUTCOME, mirror })
+  const c = clock()
+  const loop = awaitWait({ ports: storePorts(new Store(p.root), "demo"), waitId: "w1", generation: 1, exec: pending.exec, now: c.now, sleep: async () => {
+      checked()
+      await released
+    } })
+  expect(await resume).toMatchObject({ ok: true })
+  release()
+  expect(await loop).toMatchObject({ result: "stopped" })
+  const lines = p.store.all("demo")
+  expect(lines.filter((e) => e.type === "wait-checked")).toHaveLength(1)
+  expect(lines.filter((e) => e.type === "wait-resumed")).toHaveLength(1)
+  expect(lines.some((e) => e.type === "wait-resume-refused")).toBe(false)
+  expect(p.store.readRun("demo")).toMatchObject({ status: "running", waitGeneration: 2 })
+})
+
+test("T408: a claim marker unrefreshed past its stale window is taken over even when its pid is alive (pid reuse); the loop refreshes it", async () => {
+  const p = project()
+  const wait = register(p, KINDS.ci!)
+  const dir = join(p.store.locate("demo"), "evidence", "r1")
+  const name = "await-claim-w1-1"
+  const staleMs = markerStaleMs(wait)
+  expect(staleMs).toBe(3 * 180_000)
+  // A live pid (this process) holds it, freshly: refused.
+  expect(claimMarker(dir, name, process.pid)).toBe(true)
+  expect(claimMarker(dir, name, 4242, staleMs)).toBe(false)
+  // The same marker with no heartbeat for longer than the window: dead whatever the pid says.
+  const old = new Date(Date.now() - staleMs - 60_000)
+  utimesSync(join(dir, name), old, old)
+  const c = clock()
+  expect(await awaitWait({ ports: storePorts(p.store, "demo"), waitId: "w1", generation: 1, exec: GREEN.exec, now: c.now, sleep: c.sleep })).toMatchObject({ result: "resolved" })
+  expect(Date.now() - statSync(join(dir, name)).mtimeMs).toBeLessThan(staleMs)
+  expect(readdirSync(dir).filter((f) => f.includes(".dead-"))).toEqual([])
+})
+
+test("T408: concurrent takeovers of one dead marker (separate processes) have exactly one winner", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "goal-wait-claim-"))
+  expect(claimMarker(dir, "m", 999_999)).toBe(true)
+  const script = join(dir, "..", `claim-${Date.now()}.ts`)
+  writeFileSync(script, `import { claimMarker } from ${JSON.stringify(join(import.meta.dir, "../../src/engine/goal-wait"))}
+const at = Number(process.argv[3]); while (Date.now() < at) {}
+console.log(claimMarker(process.argv[2]!, "m", process.pid, 600_000) ? "won" : "lost")
+// Stay alive (a live holder) until every taker has tried.
+await Bun.sleep(at + 2000 - Date.now())`)
+  const at = Date.now() + 1500
+  const outs = await Promise.all(Array.from({ length: 8 }, () => new Response(Bun.spawn([process.execPath, script, dir, String(at)], { stdout: "pipe" }).stdout).text()))
+  expect(outs.map((o) => o.trim()).filter((o) => o === "won")).toHaveLength(1)
+  expect(outs.map((o) => o.trim()).filter((o) => o === "lost")).toHaveLength(7)
+  expect(readdirSync(dir).sort()).toEqual(["m"])
+})
+
+test("T408: the CLI mirror speaks CLEO's cleo goal wait record|outcome|resume argument shapes (T15869 ea654a5)", async () => {
+  const seen = stub([["goal wait", { stdout: { success: true, data: {} } }]])
+  const mirror = cleoCliMirror(seen.exec, "cleo")
+  const wait = { version: 1, waitId: "w1", generation: 1 } as unknown as GoalExternalWait
+  expect(await mirror.record(wait)).toEqual({ ok: true, authoritative: true })
+  await mirror.outcome(OUTCOME as GoalWaitOutcome)
+  await mirror.resume({ version: 1, waitId: "w1", generation: 1 })
+  await mirror.cancel({ version: 1, waitId: "w1", generation: 1, reason: "goal demo archived" })
+  expect(seen.calls).toEqual([
+    ["cleo", "goal", "wait", "record", "--descriptor", JSON.stringify(wait)],
+    ["cleo", "goal", "wait", "outcome", "--outcome", JSON.stringify(OUTCOME)],
+    ["cleo", "goal", "wait", "resume", "--wait", "w1", "--generation", "1"],
+    ["cleo", "goal", "wait", "cancel", "--wait", "w1", "--generation", "1", "--reason", "goal demo archived"],
+  ])
+  const refusing = stub([["goal wait", { exit: 1, stdout: { success: false, error: { code: "E_WAIT_ALREADY_RESUMED", message: "Goal wait resume refused", details: { currentGeneration: 2 } } } }]])
+  expect(await cleoCliMirror(refusing.exec).resume({ version: 1, waitId: "w1", generation: 1 })).toMatchObject({ ok: false, code: "E_WAIT_ALREADY_RESUMED", currentGeneration: 2 })
+})
+
+test("T408: archiving a goal that waits cancels the wait in CLEO's record, only for a wait held for a CLEO task; a refusal is journalled", async () => {
+  const cancels: unknown[] = []
+  const answer = { current: { ok: true, authoritative: true } as Awaited<ReturnType<CleoWaitMirror["cancel"]>> }
+  const mirror: CleoWaitMirror = { ...noopMirror, cancel: (r) => {
+      cancels.push(r)
+      return answer.current
+    } }
+  const p = project()
+  register(p, { ...KINDS.pr, holder: { goalSlug: "demo", runId: "r1", taskId: "T408" } })
+  const ports = storePorts(p.store, "demo")
+  await cancelWaitMirror(ports, mirror, p.store.readRun("demo")!, "archived")
+  expect(cancels).toEqual([{ version: 1, waitId: "w1", generation: 1, reason: "archived" }])
+  answer.current = { ok: false, code: "E_WAIT_NOT_FOUND", reason: "no such wait" }
+  await cancelWaitMirror(ports, mirror, p.store.readRun("demo")!, "archived")
+  expect(p.store.all("demo").find((e) => e.type === "wait-mirror-refused")).toMatchObject({ waitId: "w1", code: "E_WAIT_NOT_FOUND" })
+  // No task holder, a legacy wait, no wait, or no mirror: nothing is sent.
+  const q = project()
+  register(q, KINDS.pr!)
+  await cancelWaitMirror(storePorts(q.store, "demo"), mirror, q.store.readRun("demo")!, "archived")
+  await cancelWaitMirror(ports, mirror, { wait: { until: 1, reason: "old" } }, "archived")
+  await cancelWaitMirror(ports, mirror, {}, "archived")
+  await cancelWaitMirror(ports, undefined, p.store.readRun("demo")!, "archived")
+  expect(cancels).toHaveLength(2)
+})
+
+test("T408: a takeover is serialized by an O_EXCL lock named for the dead marker's nonce (not its inode); a dead taker's lock gives way after the stale bound", () => {
+  const dir = mkdtempSync(join(tmpdir(), "goal-wait-lock-"))
+  expect(claimMarker(dir, "m", 999_999)).toBe(true)
+  const dead = JSON.parse(readFileSync(join(dir, "m"), "utf8")) as { pid: number; nonce: string; startedAt: number }
+  expect(dead.pid).toBe(999_999)
+  expect(dead.nonce).toMatch(/^[0-9a-f]{24}$/)
+  // Another taker holds the takeover of this very marker: we lose and the marker is untouched.
+  writeFileSync(join(dir, `m.takeover-${dead.nonce}`), "")
+  expect(claimMarker(dir, "m", process.pid)).toBe(false)
+  expect(JSON.parse(readFileSync(join(dir, "m"), "utf8")).nonce).toBe(dead.nonce)
+  // That taker died inside its lock: past the stale bound the next lock in sequence is taken, and the lock files go.
+  const old = new Date(Date.now() - TAKEOVER_LOCK_STALE_MS - 5_000)
+  utimesSync(join(dir, `m.takeover-${dead.nonce}`), old, old)
+  expect(claimMarker(dir, "m", process.pid)).toBe(true)
+  const fresh = JSON.parse(readFileSync(join(dir, "m"), "utf8")) as { pid: number; nonce: string }
+  expect(fresh.pid).toBe(process.pid)
+  expect(fresh.nonce).not.toBe(dead.nonce)
+  expect(readdirSync(dir)).toEqual(["m"])
+  // A lock named for a marker that is gone protects nothing: the live marker is not taken.
+  writeFileSync(join(dir, `m.takeover-${dead.nonce}`), "")
+  expect(claimMarker(dir, "m", 4242)).toBe(false)
+})

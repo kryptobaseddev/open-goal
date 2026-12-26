@@ -2,6 +2,7 @@
 import type { Contract } from "../contract/types"
 import type { GoalSummary, GoalTarget, GoalView } from "../rpc"
 import { budgetUse, decidedNote, type RunState } from "../engine/state"
+import { isExternalWait, waitUntil } from "../engine/goal-wait"
 import type { Store } from "../engine/store"
 import { cleoRollupSummary, type CleoRollup } from "../engine/cleo-rollup"
 import { aggregate, workstreamRows } from "../engine/workstreams"
@@ -51,7 +52,7 @@ export function buildGoalView({ state, contract, timeline, awaitingUser, store }
     ...(state.progress ? { progress: state.progress } : {}),
     ...(state.verdict ? { verdict: { passed: state.verdict.passed, lines: state.verdict.lines.slice(0, 6), at: state.verdict.at, turn: state.verdict.turn } } : {}),
     ...(state.blocker ? { blocker: { key: state.blocker.key, count: state.blocker.count, reason: state.blocker.reason, ...(state.blocker.needs ? { needs: state.blocker.needs } : {}) } } : {}),
-    ...(state.wait ? { wait: state.wait } : {}),
+    ...(state.wait ? { wait: { until: waitUntil(state.wait) ?? (state.wait as { nextCheckAt: number }).nextCheckAt, reason: state.wait.reason, ...(isExternalWait(state.wait) ? { kind: state.wait.kind } : {}) } } : {}),
     ...(state.activity ? { activity: state.activity } : {}),
     awaitingUser,
     // Derived from the persisted status, so the sidebar shows it until the owner resolves the decision, never a transient toast.

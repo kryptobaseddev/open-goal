@@ -112,6 +112,24 @@ export type DriveStall = {
 }
 
 /** T249: a run left verifying by a legacy verify-start (pre-T212 no producer, or a tick line from v0.14.3 with no revision). */
+/** T408: a descriptor wait as status shows it. */
+export type WaitSummary = {
+  waitId: string
+  generation: number
+  kind: string
+  target: string
+  awaits: string | null
+  reason: string
+  evaluation: "host" | "model"
+  createdAt: number
+  nextCheckAt: number
+  checks: number
+  lastCheckedAt: number | null
+  lastError: string | null
+  expiresAt: number | null
+}
+/** T408: a host-evaluated wait nobody is checking, with the command that restarts its evaluator. */
+export type WaitStall = { waitId: string; generation: number; since: number; note: string; remedy: string }
 export type StrandedVerification = {
   reason: "legacy-verify-start" | "legacy-tick-verify-start"
   since: number | null
@@ -132,6 +150,10 @@ export type GoalStatusJson = {
   bound?: BoundRunStatus
   recovery?: StrandedVerification
   driveStall?: DriveStall
+  /** T408: optional and additive; the run's descriptor wait. */
+  wait?: WaitSummary
+  /** T408: optional and additive; a waiting run's host-evaluated wait nobody is checking. */
+  waitStall?: WaitStall
   turn: number
   reason: string | null
   criteria: StatusCriterion[]
@@ -180,6 +202,10 @@ export type GoalStateJson = {
   bound?: BoundRunStatus
   recovery?: StrandedVerification
   driveStall?: DriveStall
+  /** T408: optional and additive; the run's descriptor wait. */
+  wait?: WaitSummary
+  /** T408: optional and additive; a waiting run's host-evaluated wait nobody is checking. */
+  waitStall?: WaitStall
 }
 
 /** A status read with no honest answer: E_STATUS (not a goal id) or E_STATE_CORRUPT (an unreadable run.json). */
