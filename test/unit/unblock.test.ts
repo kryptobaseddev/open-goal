@@ -38,10 +38,17 @@ describe("durable unblocking helpers (T407)", () => {
   test("the unblock target may be the lead or an explicit peer, never the owner or a broadcast", () => {
     expect(unblockPeerTarget(undefined)).toEqual({ ok: true, to: "lead" })
     expect(unblockPeerTarget("builder@macbook")).toEqual({ ok: true, to: "builder@macbook" })
-    for (const bad of ["owner", "owner@macbook", "role:owner", "*", "all"]) {
+    for (const bad of [
+      "owner", "owner@macbook", "role:owner", "*", "all",
+      // T407 review must-fix: lists and case/role variants reach the owner through AgentMBX send.
+      "lead,owner", "lead owner", "lead, owner", "ALL", "All", "Lead,OWNER@desktop",
+      "role:*", "role:owner@desktop", "lead,role:owner,witness", "owner@macbook,builder@macbook",
+    ]) {
       const out = unblockPeerTarget(bad)
       expect(out.ok).toBe(false)
       if (!out.ok) expect(out.reason).toContain("never messages the owner")
     }
+    // A list of non-owner peers stays allowed.
+    expect(unblockPeerTarget("lead,builder@macbook")).toEqual({ ok: true, to: "lead,builder@macbook" })
   })
 })

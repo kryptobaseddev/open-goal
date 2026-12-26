@@ -21,7 +21,17 @@ export function blockerEscalated(state: Pick<RunState, "blocker">, blockerRepeat
  *  or a broadcast. A blocked goal never messages the owner or decides an owner-reserved item. Pure. */
 export function unblockPeerTarget(raw: string | undefined): { ok: true; to: string } | { ok: false; reason: string } {
   const to = (raw ?? "").trim() || "lead"
-  if (to === "*" || /^owner(?:@|$)/i.test(to) || /^role:owner$/i.test(to) || to === "all") {
+  // T407 review must-fix: AgentMBX send accepts comma/whitespace lists, so check EVERY token, not the whole string.
+  const tokens = to.split(/[,\s]+/).filter(Boolean)
+  const forbidden = (token: string): boolean => {
+    const t = token.trim().toLowerCase()
+    if (!t) return true
+    if (t === "*" || t === "all") return true
+    if (/^role:owner(?:@|$)/.test(t) || t.startsWith("role:*")) return true
+    if (/^owner(?:@|$)/.test(t)) return true
+    return false
+  }
+  if (!tokens.length || tokens.some(forbidden)) {
     return { ok: false, reason: "the unblock path never messages the owner or a broadcast; owner verbs stay on the owner surfaces" }
   }
   return { ok: true, to }
