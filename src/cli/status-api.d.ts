@@ -103,6 +103,14 @@ export type BoundRunStatus = {
   note: string
 }
 
+/** T401: a running run whose continuation driver has not started its next turn: the newest drive line, how long ago, and why. */
+export type DriveStall = {
+  reason: "driving" | "drive-failed" | "drive-result" | "drive-refused" | "driver-mismatch"
+  turn: number | null
+  since: number
+  note: string
+}
+
 /** T249: a run left verifying by a legacy verify-start (pre-T212 no producer, or a tick line from v0.14.3 with no revision). */
 export type StrandedVerification = {
   reason: "legacy-verify-start" | "legacy-tick-verify-start"
@@ -123,6 +131,7 @@ export type GoalStatusJson = {
   harness?: HarnessIdentity
   bound?: BoundRunStatus
   recovery?: StrandedVerification
+  driveStall?: DriveStall
   turn: number
   reason: string | null
   criteria: StatusCriterion[]
@@ -170,6 +179,7 @@ export type GoalStateJson = {
   provenance?: StartProvenance
   bound?: BoundRunStatus
   recovery?: StrandedVerification
+  driveStall?: DriveStall
 }
 
 /** A status read with no honest answer: E_STATUS (not a goal id) or E_STATE_CORRUPT (an unreadable run.json). */

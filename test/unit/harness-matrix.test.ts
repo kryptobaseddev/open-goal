@@ -218,13 +218,13 @@ describe("the harness capability matrix (C5)", () => {
     // Held, never blocked: a block is the one thing Kimi cannot honour turn after turn.
     expect(result.stdout).toBe(JSON.stringify({ final: false }))
     expect(result.stdout).not.toContain("block")
-    expect(result.refusal).toEqual({ harness: "kimi", goal: SLUG, limit: 1, remedy: "Run the goal on a harness that can continue it, or drive it with CLEO-issued prompts." })
+    expect(result.refusal).toEqual({ harness: "kimi", goal: SLUG, limit: 1, remedy: "Run the goal on a harness that can continue it, or launch the worker in an Orca terminal with OCGOAL_CONTINUATION_DRIVER=orca (or orca:<terminal handle>) so Orca re-prompts it." })
     const log = result.log.join("\n")
     expect(log).toContain(`goal ${SLUG}: decision continue; not continuing - kimi cannot keep an agent working turn after turn (its Stop hook re-triggers the agent only once).`)
-    expect(log).toContain("Run the goal on a harness that can continue it, or drive it with CLEO-issued prompts.")
+    expect(log).toContain("Run the goal on a harness that can continue it, or launch the worker in an Orca terminal with OCGOAL_CONTINUATION_DRIVER=orca (or orca:<terminal handle>) so Orca re-prompts it.")
     // One ledger event carries the same facts; the run itself is left as it was.
     expect(events.filter((e) => e.type === "continuation-unsupported")).toEqual([
-      { type: "continuation-unsupported", harness: "kimi", goal: SLUG, kind: "continue", limit: 1, remedy: "Run the goal on a harness that can continue it, or drive it with CLEO-issued prompts.", source: "tick" },
+      { type: "continuation-unsupported", harness: "kimi", goal: SLUG, kind: "continue", limit: 1, remedy: "Run the goal on a harness that can continue it, or launch the worker in an Orca terminal with OCGOAL_CONTINUATION_DRIVER=orca (or orca:<terminal handle>) so Orca re-prompts it.", source: "tick" },
     ])
     expect(runs.get(SLUG)!.status).toBe("running")
     expect(runs.get(SLUG)!.harness).toEqual(KIMI_IDENTITY)
@@ -246,7 +246,7 @@ describe("the harness capability matrix (C5)", () => {
     const h = storeOf(liveRun())
     const result = await tick({ root: project(), store: h.store, harness: withdrawn })
     expect(result.stdout).toBe(JSON.stringify({ final: false }))
-    expect(result.refusal).toEqual({ harness: "claude", goal: SLUG, limit: null, remedy: "Run the goal on a harness that can continue it, or drive it with CLEO-issued prompts." })
+    expect(result.refusal).toEqual({ harness: "claude", goal: SLUG, limit: null, remedy: "Run the goal on a harness that can continue it, or launch the worker in an Orca terminal with OCGOAL_CONTINUATION_DRIVER=orca (or orca:<terminal handle>) so Orca re-prompts it." })
     expect(result.log.join("\n")).toContain("claude cannot keep an agent working turn after turn (it declares no continuation).")
   })
 
@@ -268,7 +268,7 @@ describe("the harness capability matrix (C5)", () => {
     const failed = storeOf(claimed())
     const refused = await tick({ root: missing, store: failed.store, harness: adapterFor("kimi"), verify: (run, c, text) => verifyClaim(c, run, { root: missing, contractText: text }) })
     expect(refused.stdout).toBe(JSON.stringify({ final: false }))
-    expect(refused.refusal).toEqual({ harness: "kimi", goal: SLUG, limit: 1, remedy: "Run the goal on a harness that can continue it, or drive it with CLEO-issued prompts." })
+    expect(refused.refusal).toEqual({ harness: "kimi", goal: SLUG, limit: 1, remedy: "Run the goal on a harness that can continue it, or launch the worker in an Orca terminal with OCGOAL_CONTINUATION_DRIVER=orca (or orca:<terminal handle>) so Orca re-prompts it." })
     expect(failed.events.find((e) => e.type === "continuation-unsupported")).toMatchObject({ harness: "kimi", goal: SLUG, kind: "verdict" })
     expect(failed.runs.get(SLUG)!.status).toBe("running")
   })

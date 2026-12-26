@@ -16,7 +16,7 @@ import { capabilityReport, missingCapabilities, reportingAdapter } from "./capab
 import { budgetUse, holdsStopReadOnly, isTerminal, newestRun, noteLockSkew, setStatus, type RunState } from "./state"
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
 import { type RecordInputs, recordTurn, unseenFingerprint } from "./tick-record"
-import { tickAdapter, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
+import { CONTINUATION_DRIVER_ENV, declaredDriver, tickAdapter, type ContinuationDriver, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
 import { breakStale, claim, removeIfSame, startedAfter } from "./lineage-store"
 import { resolveStoreRoots } from "./store-root"
 import { announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "./store"
@@ -61,7 +61,7 @@ export type TickDeps = {
   store: TickStore
   /** The repository fingerprint now (git), or undefined when it cannot be taken. */
   fingerprint?: RecordInputs["fingerprint"]
-  /** T401: hands the next prompt to an external continuation driver (default: a detached orca send). */
+  /** T401: starts the detached reporter that hands the next prompt to an external continuation driver (default: `cleo-goal drive`). */
   drive?: Drive
   /** Run the claim verification. Absent means the tick cannot finish a goal. The budget (T212) bounds its host checks. */
   verify?: (state: RunState, contract: Contract, contractText: string, budget: TickBudget) => Promise<VerifyOutcome>
@@ -111,14 +111,23 @@ export type ContinuationRefusal = {
   limit: number | null
   /** The way out. */
   remedy: string
+  /** T401: why a declared continuation driver could not be used, when one was declared. */
+  driverError?: string
 }
 
 /** The way out of a harness that cannot continue a goal. */
-export const CONTINUATION_REMEDY = "Run the goal on a harness that can continue it, or drive it with CLEO-issued prompts."
+export const CONTINUATION_REMEDY = `Run the goal on a harness that can continue it, or launch the worker in an Orca terminal with ${CONTINUATION_DRIVER_ENV}=orca (or orca:<terminal handle>) so Orca re-prompts it.`
 
-/** T211: the refusal for a harness that declares no continuation. It names the harness, the goal and the way out. */
-export function continuationRefusal(identity: HarnessIdentity, goal: string): ContinuationRefusal {
-  return { harness: identity.name, goal, limit: identity.continuationLimit ?? null, remedy: CONTINUATION_REMEDY }
+/** T211: the refusal for a harness that declares no continuation. It names the harness, the goal and the way out; T401: and why
+ *  a declared driver could not be used. */
+export function continuationRefusal(identity: HarnessIdentity, goal: string, driverError?: string): ContinuationRefusal {
+  return {
+    harness: identity.name,
+    goal,
+    limit: identity.continuationLimit ?? null,
+    remedy: driverError ? `${driverError}. ${CONTINUATION_REMEDY}` : CONTINUATION_REMEDY,
+    ...(driverError ? { driverError } : {}),
+  }
 }
 
 /** The refusal as one plain line. */
@@ -318,18 +327,42 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   const harness = identity.name
   // Keep the agent working through the adapter's own continuation surface, so the
   // tick and the in-process path share the mechanism as well as the decision.
-  // T401: a driver surface hands the prompt to the driver and answers nothing, so the harness's own Stop ends and the
-  // driver's prompt starts the next turn; the ledger records the hand-off.
+  // T401: a driver surface starts the detached reporter that types the prompt into the worker's terminal once it is idle,
+  // and holds the session ({"final":false}), so CLEO's dispatcher runs nothing else on this Stop and the harness's own Stop ends.
   const block = (tail: TailKind, reason: string, run: RunState): string => {
     const surface = adapter.continuation(tail, reason)
-    if (surface.kind === "driver") {
-      const { command } = (deps.drive ?? spawnDrive(deps.env ?? process.env))(surface.driver, { slug: run.slug, runId: run.runId, turn: run.turn, tail, prompt: reason })
-      deps.store.ledger(run.slug, { type: "driven", driver: surface.driver.kind, terminal: surface.driver.terminal, turn: run.turn, tail, chars: reason.length, command: command[0], source: "tick" })
-      log.push(`goal ${run.slug}: handed the ${tail} continuation to the ${surface.driver.kind} driver (${surface.driver.terminal})`)
-      return ""
-    }
+    if (surface.kind === "driver") return drive(surface.driver, tail, reason, run)
     if (surface.kind !== "stop-block") throw new Error(`${adapter.name} cannot continue a session through the Stop dispatcher`)
     return surface.payload
+  }
+  // T401: one turn number (the turn this Stop recorded) in every line. The first drive binds the run to its terminal; a later
+  // Stop naming another terminal (an inherited ORCA_TERMINAL_HANDLE, an explicit orca:<term>) is refused, never driven.
+  const drive = (driver: ContinuationDriver, tail: TailKind, reason: string, run: RunState): string => {
+    const { kind, terminal } = driver
+    const turn = run.turn
+    if (run.driver && run.driver.terminal !== terminal) {
+      deps.store.ledger(run.slug, { type: "drive-refused", turn, expected: run.driver.terminal, got: terminal, source: "tick" })
+      log.push(`goal ${run.slug}: not driving turn ${turn}: the run is bound to Orca terminal ${run.driver.terminal}, and this Stop declares ${terminal}`)
+      return HOLD
+    }
+    if (!run.driver) {
+      run.driver = { kind, terminal, at: now }
+      if (!write(run)) return HOLD
+    }
+    let promptFile: string
+    try {
+      promptFile = deps.store.evidence(run.slug, run.runId, `drive-turn-${turn}`, { turn, tail, prompt: reason })
+    } catch (error) {
+      deps.store.ledger(run.slug, { type: "drive-failed", turn, error: `the prompt could not be written (${why(error)})`, source: "tick" })
+      return HOLD
+    }
+    deps.store.ledger(run.slug, { type: "driving", driver: kind, terminal, turn, tail, chars: reason.length, source: "tick" })
+    const started = (deps.drive ?? spawnDrive(deps.env ?? process.env))({ root: deps.root, slug: run.slug, runId: run.runId, turn, terminal, promptFile })
+    if (!started.ok) {
+      deps.store.ledger(run.slug, { type: "drive-failed", turn, error: started.error, source: "tick" })
+      log.push(`goal ${run.slug}: the ${kind} driver for turn ${turn} did not start: ${started.error}`)
+    } else log.push(`goal ${run.slug}: handed the ${tail} continuation for turn ${turn} to the ${kind} driver (${terminal}, reporter pid ${started.pid})`)
+    return HOLD
   }
   // Never overwrite an unobserved run row; a refusal is a stated stop, logged here as well, and transition events are appended after the write.
   const write = (state: RunState, announce: LedgerInput[] = []): boolean => {
@@ -686,10 +719,23 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   const action = decide(live, signals, limits)
 
   // ── 3. ACT. A harness that declares no continuation never gets a block: the goal is refused by name once and the run left as is (keyed on capability).
-  const canContinue = adapter.capabilities.continuation
+  // T401: a run started with a continuation driver is continued only by a Stop whose environment declares the same driver: the
+  // start and the worker's Stop read different environments (CLEO_HOOK_PROVIDER, OCGOAL_CONTINUATION_DRIVER).
+  const recordedDriver = live.harness?.continuationDriver
+  const declared = declaredDriver(deps.env ?? process.env)
+  const driverMismatch =
+    recordedDriver && declared?.driver?.kind !== recordedDriver
+      ? `goal ${live.slug} was started with the ${recordedDriver} continuation driver, but this Stop's environment ${declared?.driver ? `declares ${declared.driver.kind}` : declared?.error ? `declares one it cannot use (${declared.error})` : `declares none (${CONTINUATION_DRIVER_ENV} is unset)`}; not continuing. The worker's Stop environment must match the start's.`
+      : undefined
+  const canContinue = adapter.capabilities.continuation && !driverMismatch
   const refuse = (tail: TailKind): TickResult => {
-    const refusal = continuationRefusal(identity, live.slug)
-    deps.store.ledger(live.slug, { type: "continuation-unsupported", harness: refusal.harness, goal: refusal.goal, kind: tail, limit: refusal.limit, remedy: refusal.remedy, source: "tick" })
+    if (driverMismatch) {
+      deps.store.ledger(live.slug, { type: "driver-mismatch", turn: live.turn, kind: tail, recorded: recordedDriver, declared: declared?.driver?.kind ?? null, ...(declared?.error ? { error: declared.error } : {}), text: driverMismatch, source: "tick" })
+      log.push(driverMismatch)
+      return { stdout: HOLD, log, harness }
+    }
+    const refusal = continuationRefusal(identity, live.slug, adapter.continuationError)
+    deps.store.ledger(live.slug, { type: "continuation-unsupported", harness: refusal.harness, goal: refusal.goal, kind: tail, limit: refusal.limit, remedy: refusal.remedy, ...(refusal.driverError ? { driverError: refusal.driverError } : {}), source: "tick" })
     log.push(`goal ${live.slug}: decision ${tail}; not continuing - ${refusalLine(refusal)}`)
     return { stdout: HOLD, log, harness, refusal }
   }

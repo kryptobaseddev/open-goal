@@ -75,7 +75,7 @@ describe("the dispatcher names the harness (C3)", () => {
     expect(result.log.join(" ")).toContain("recorded harness kimi")
     // T211: held, never a Stop block, and refused by name.
     expect(result.stdout).toBe(JSON.stringify({ final: false }))
-    expect(result.refusal).toEqual({ harness: "kimi", goal: SLUG, limit: 1, remedy: "Run the goal on a harness that can continue it, or drive it with CLEO-issued prompts." })
+    expect(result.refusal).toEqual({ harness: "kimi", goal: SLUG, limit: 1, remedy: "Run the goal on a harness that can continue it, or launch the worker in an Orca terminal with OCGOAL_CONTINUATION_DRIVER=orca (or orca:<terminal handle>) so Orca re-prompts it." })
     expect(h.events.filter((e) => e.type === "continuation-unsupported")).toHaveLength(1)
     expect(h.runs.get(SLUG)!.status).toBe("running")
   })

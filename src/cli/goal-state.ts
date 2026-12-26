@@ -136,6 +136,45 @@ export function boundStatusOf(run: Pick<RunState, "bound" | "turn" | "runId">, l
   }
 }
 
+/** T401: a running run whose continuation driver has not started its next turn: the newest drive line, how long ago, and why. */
+export type DriveStall = {
+  reason: "driving" | "drive-failed" | "drive-result" | "drive-refused" | "driver-mismatch"
+  turn: number | null
+  since: number
+  note: string
+}
+
+/** T401: how long a drive may go without a newer turn before status flags it. */
+export const DRIVE_STALL_MS = 10 * 60_000
+
+const DRIVE_LINES = new Set(["driving", "drive-failed", "drive-result", "drive-skipped", "drive-refused", "driver-mismatch"])
+
+/** T401: the stall of a running run whose newest drive line is an intent, a failed start, a failed send, a refused terminal or
+ *  a driver mismatch, with no turn after it for more than DRIVE_STALL_MS; undefined otherwise. */
+export function driveStallOf(run: Pick<RunState, "status" | "runId">, ledger: readonly LedgerEvent[], now: number): DriveStall | undefined {
+  if (run.status !== "running") return undefined
+  const started = ledger.findLastIndex((e) => e.type === "start" && e.runId === run.runId)
+  const since = started === -1 ? ledger : ledger.slice(started + 1)
+  const at = since.findLastIndex((e) => DRIVE_LINES.has(e.type))
+  if (at === -1 || since.slice(at + 1).some((e) => e.type === "turn")) return undefined
+  const line = since[at]!
+  if (line.type === "drive-skipped" || (line.type === "drive-result" && line.ok === true)) return undefined
+  if (!Number.isFinite(line.t) || now - line.t <= DRIVE_STALL_MS) return undefined
+  const turn = Number.isFinite(Number(line.turn)) ? Number(line.turn) : null
+  const minutes = Math.floor((now - line.t) / 60_000)
+  const what =
+    line.type === "driving"
+      ? "the continuation reporter recorded no outcome"
+      : line.type === "drive-failed"
+        ? `the continuation reporter did not start (${String(line.error ?? "no reason recorded")})`
+        : line.type === "drive-result"
+          ? `the prompt was not delivered (stage ${String(line.stage ?? "unknown")}, exit ${String(line.exit ?? "none")}${line.stderrTail ? `: ${String(line.stderrTail).slice(-200)}` : ""})`
+          : line.type === "drive-refused"
+            ? `the Stop's terminal ${String(line.got)} is not the run's ${String(line.expected)}`
+            : String(line.text ?? "the Stop's continuation driver does not match the start's")
+  return { reason: line.type as DriveStall["reason"], turn, since: line.t, note: `no turn for ${minutes} min after the driven turn ${turn ?? "?"}: ${what}` }
+}
+
 /**
  * T249: a run left `verifying` by a verify-start from before T212 (the event carries no producer `by`) or by a tick
  * verify-start from released v0.14.3 (by "tick", no run revision recorded), so no tick recovers it. Status surfaces it
@@ -201,6 +240,8 @@ export type GoalStateJson = {
   bound?: BoundRunStatus
   /** T249: additive and optional: set only for a run left verifying by a legacy stranded verify-start. */
   recovery?: StrandedVerification
+  /** T401: additive and optional: set only for a running run whose continuation driver has stalled. */
+  driveStall?: DriveStall
 }
 
 /** The goal's ledger, from wherever its folder is (active or archived); tolerant of a torn line, and (T275) of one that is not an object. */
@@ -256,6 +297,7 @@ export function goalState(store: Store, slug: string): GoalStateJson {
   // An archived run is finished whatever its last status said.
   const finished = isTerminal(run.status) || archived !== undefined
   const recovery = finished ? undefined : strandedVerification(run, ledger)
+  const driveStall = finished ? undefined : driveStallOf(run, ledger, Date.now())
   return {
     schema: GOAL_STATE_SCHEMA,
     slug,
@@ -274,5 +316,6 @@ export function goalState(store: Store, slug: string): GoalStateJson {
     ...(run.provenance ? { provenance: run.provenance } : {}),
     ...(run.bound ? { bound: boundStatusOf(run, ledger) } : {}),
     ...(recovery ? { recovery } : {}),
+    ...(driveStall ? { driveStall } : {}),
   }
 }

@@ -90,8 +90,8 @@ export type ContinuationSurface =
   /** T401: an external driver keeps the agent working: the tick hands it the next prompt, and the harness's own Stop ends. */
   | { kind: "driver"; tail: TailKind; reason: string; driver: ContinuationDriver }
 
-/** T401: who re-prompts a worker whose harness cannot continue it itself. `orca`: Orca delivers the prompt to the worker's
- *  terminal (orca orchestration send, queued until the agent is idle). */
+/** T401: who re-prompts a worker whose harness cannot continue it itself. `orca`: a detached `cleo-goal drive` reporter waits
+ *  until the worker's own terminal is idle and types the prompt into it (orca terminal send; src/engine/drive.ts). */
 export type ContinuationDriver = { kind: "orca"; terminal: string }
 
 /** T401: the environment variable a launcher sets to declare a driver: `orca` (the terminal from ORCA_TERMINAL_HANDLE) or `orca:<terminal handle>`. */
@@ -103,10 +103,19 @@ export function declaredDriver(env: Record<string, string | undefined>): { drive
   if (!raw) return undefined
   const [kind, handle] = raw.split(/:(.*)/s) as [string, string | undefined]
   if (kind !== "orca") return { error: `${CONTINUATION_DRIVER_ENV}=${raw} names no driver this version knows (orca, or orca:<terminal handle>)` }
-  const terminal = (handle ?? env.ORCA_TERMINAL_HANDLE ?? "").trim()
-  if (!/^term_[A-Za-z0-9_-]+$/.test(terminal)) return { error: `${CONTINUATION_DRIVER_ENV}=${raw} names no Orca terminal handle (term_...), and ORCA_TERMINAL_HANDLE is unset` }
-  return { driver: { kind: "orca", terminal } }
+  // An explicit handle is judged on its own; only a bare `orca` reads ORCA_TERMINAL_HANDLE.
+  if (handle !== undefined) {
+    const terminal = handle.trim()
+    return TERMINAL_HANDLE.test(terminal) ? { driver: { kind: "orca", terminal } } : { error: `${CONTINUATION_DRIVER_ENV}=${raw} names a malformed Orca terminal handle (${JSON.stringify(terminal)}); expected term_ followed by letters, digits, _ or -` }
+  }
+  const inherited = env.ORCA_TERMINAL_HANDLE?.trim()
+  if (!inherited) return { error: `${CONTINUATION_DRIVER_ENV}=orca takes the terminal from ORCA_TERMINAL_HANDLE, which is unset; run the worker in an Orca terminal or name one with orca:<terminal handle>` }
+  if (!TERMINAL_HANDLE.test(inherited)) return { error: `${CONTINUATION_DRIVER_ENV}=orca takes the terminal from ORCA_TERMINAL_HANDLE, which is malformed (${JSON.stringify(inherited)}); expected term_...` }
+  return { driver: { kind: "orca", terminal: inherited } }
 }
+
+/** An Orca terminal handle: one argv element that cannot be read as a flag, a path or two words. */
+export const TERMINAL_HANDLE = /^term_[A-Za-z0-9_-]+$/
 
 export type EventSurface =
   | { kind: "session-events"; turnSignal: string }
@@ -130,6 +139,8 @@ export interface HarnessAdapter {
   events(): EventSurface
   readonly forms: FormSurface | null
   readonly verification: VerificationSurface
+  /** T401: why a declared continuation driver cannot be used here; carried into the capability refusal and its remedy. */
+  readonly continuationError?: string
 }
 
 // ── the CLEO dispatcher signal
@@ -328,8 +339,8 @@ function tickAdapterFor(name: DispatchedHarness): HarnessAdapter {
 export function tickAdapter(env: Record<string, string | undefined> = process.env): HarnessAdapter {
   const base = tickAdapterFor(harnessFromHookProvider(env[CLEO_HOOK_PROVIDER]))
   const declared = declaredDriver(env)
-  if (base.capabilities.continuation || !declared?.driver) return base
-  return withDriver(base, declared.driver)
+  if (base.capabilities.continuation || !declared) return base
+  return declared.driver ? withDriver(base, declared.driver) : { ...base, continuationError: declared.error }
 }
 
 /** T401: `adapter` with its continuation provided by `driver`; the identity records the driver for a reader of the run. */
