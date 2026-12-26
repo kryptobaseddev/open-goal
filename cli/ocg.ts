@@ -72,7 +72,8 @@ import { killRunningShells } from "../src/util/shell"
 import { executeStoreMigration, planStoreMigration } from "../src/engine/store-migration"
 import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
 import { loadContractProvider } from "../src/contract/provider"
-import { witnessStart } from "../src/engine/lineage-store"
+import { LineageStore, witnessStart } from "../src/engine/lineage-store"
+import { childrenOf } from "../src/cli/children"
 import { AttributionStore, opencodeDataDir, writeStartRecord } from "../src/engine/attribution-store"
 import { admitStart, commitStart, SLUG_SHAPE, type StartPorts } from "../src/engine/start"
 import { parseParentSession, parseProvenance, splitValueFlags, START_VALUE_FLAGS, startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
@@ -187,6 +188,7 @@ const USAGE = [
   "       cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]",
   "       cleo-goal export --json [--slug <slug>] [--out <file>]   (read-only bundle of every goal folder)",
   "       cleo-goal export --verify <bundle>   (exit 1 on any mismatch with the disk)",
+  "       cleo-goal children <lead slug> [--min N]   (T398: exit 0 only when every worker goal started with --parent <lead session> is complete, at least N of them; JSON on stdout)",
   "       cleo-goal migrate [--confirm]   (dry run by default; copies legacy goals into the active store)",
   "       cleo-goal tick   (reads the harness Stop JSON on stdin; writes JSON on stdout)",
   "usage: ocg tick   (alias; same contract)",
@@ -729,6 +731,31 @@ if (sub === "archive") {
   console.error(`ocg archive: archived ${slug} (${from === run.status ? `was ${from}` : `was ${from}, aborted`}); history is intact in the archive`)
   writeStdout(`${JSON.stringify({ ok: true, slug, from, status: run.status, runId: run.runId })}\n`)
   process.exit(0)
+}
+
+// T398: the recursive goal check: are all of a lead's worker goals complete? Exit 0 only when every worker goal recorded
+// with this lead as its parent is complete and there are at least --min of them; one JSON line either way.
+if (sub === "children") {
+  const slug = positionals((a) => !a.startsWith("-") && !/^\d+$/.test(a))[0]
+  const minRaw = flag("--min")
+  const min = minRaw === undefined ? 1 : Number(minRaw)
+  if (!slug || !SLUG_SHAPE.test(slug) || !Number.isInteger(min) || min < 0) {
+    console.error("usage: cleo-goal children <lead slug> [--min N]")
+    process.exit(2)
+  }
+  const lead = store.readRun(slug) ?? store.readRun(slug, { archived: true })
+  if (!lead) answer({ ok: false, lead: slug, reason: `no goal run "${slug}" here` }, 1)
+  const report = childrenOf({ slug, sessionID: lead!.sessionID }, new LineageStore().read(), (project, child, runId) => {
+    try {
+      const at = project === realpathSync(root) ? store : new Store(project)
+      const run = at.readRun(child) ?? at.readRun(child, { archived: true })
+      return run?.runId === runId ? run : undefined
+    } catch {
+      return undefined
+    }
+  }, min)
+  for (const line of report.missing) console.error(`ocg children: ${line}`)
+  answer(report, report.ok ? 0 : 1)
 }
 
 // T278: a kind:human criterion decided through CLEO (src/cli/human-decisions.ts).
