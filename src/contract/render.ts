@@ -35,6 +35,8 @@ export const renderHasGoalTools = (harness?: RenderHarness): boolean => harness?
 export const OCG_STATUS_COMMAND = "ocg status --json --summary"
 const OCG_PROGRESS_COMMAND = 'ocg progress --summary "<changes>" --next "<step>"'
 export const OCG_CLAIM_COMMAND = 'ocg claim --summary "<what changed>" --evidence C1="<note>"'
+export const OCG_BLOCK_COMMAND = 'ocg block --key "<key>" --reason "<what is missing>"'
+export const OCG_UNBLOCK_COMMAND = "ocg unblock"
 
 /** T197: the system block's delegate line, or undefined when nothing is delegated. */
 export function delegateLine(contract: Contract, harness?: RenderHarness): string | undefined {
@@ -132,11 +134,11 @@ export function renderSystemBlock(contract: Contract, lock: string, goalsRel = "
     out.push(`- Read the current run with \`${OCG_STATUS_COMMAND}\`. Save a next action with \`${OCG_PROGRESS_COMMAND}\`. The tick counts commits and file edits as progress too.`)
     out.push(`- When you believe every criterion holds, run \`${OCG_CLAIM_COMMAND}\` (repeat \`--evidence\` for each criterion), then end your turn. The next Stop runs the host checks and an independent verifier reviews the rest; you never grade your own work.`)
     out.push("- If a criterion is contradictory, impossible or unsafe as written, stop and report it to the owner in your final message. Do not edit tests or checks to make them pass.")
-    out.push("- If you are blocked on something only the owner can provide, stop and state the blocker with a short stable key in your final message. Hard, slow or uncertain work is not blocked.")
+    out.push(`- If you are blocked: do NOT stop the goal. Try a workaround and independent work first, and ask the lead or another agent for help (AgentMBX, a worker/subagent, or a CLEO task). Record the blocker with \`${OCG_BLOCK_COMMAND}\`: the goal stays live and the host schedules unblock turns; clear it with \`${OCG_UNBLOCK_COMMAND}\` when resolved. Hard, slow or uncertain work is not blocked.`)
     out.push("- To wait on an external process, end your turn; the next Stop continues the goal.")
     out.push(`- Never edit the contract or anything under ${goalsRel}/, and never touch protected paths.`)
     if (contract.autonomy.questions === "defer")
-      out.push("- Do not ask the owner questions during the run. Make the most reasonable reversible choice and record the assumption in your progress summary, or stop and state the blocker if it truly needs an owner decision.")
+      out.push("- Do not ask the owner questions during the run. Make the most reasonable reversible choice and record the assumption in your progress summary; if it truly needs an owner decision, record the blocker and keep working around it while the goal stays live.")
   }
   out.push("</goal_protocol>")
   return out.join("\n")
@@ -158,7 +160,7 @@ export function boardLine(state: RunState, contract: Contract): string {
     .join("  ")
 }
 
-export type TailKind = "kickoff" | "continue" | "verdict" | "recovery" | "wrapup" | "resume"
+export type TailKind = "kickoff" | "continue" | "verdict" | "recovery" | "wrapup" | "resume" | "unblock"
 
 export function renderTailNote(state: RunState, contract: Contract, kind: TailKind, now = Date.now(), goalsRel = ".opencode/goals", harness?: RenderHarness): string {
   const out: string[] = []
@@ -177,12 +179,15 @@ export function renderTailNote(state: RunState, contract: Contract, kind: TailKi
       ? "The host checked your completion claim and it did not pass. Fix what the verdict below names, then claim again with fresh evidence."
       : `The host checked your completion claim and it did not pass. Fix what the verdict below names, then run \`${OCG_CLAIM_COMMAND}\` again with fresh evidence.`,
     recovery: tools
-      ? "Your recent turns did not change anything the host can see. Do not restate status. Write down the 1-3 next concrete actions for yourself, then execute the first one with tools now. If you are truly blocked, call goal_block."
-      : "Your recent turns did not change anything the host can see. Do not restate status. Write down the 1-3 next concrete actions for yourself, then execute the first one with tools now. If you are truly blocked, stop and state the blocker with a short stable key in your final message.",
+      ? "Your recent turns did not change anything the host can see. Do not restate status. Write down the 1-3 next concrete actions for yourself, then execute the first one with tools now. If you are truly blocked, call goal_block: the goal stays live and you get an unblock turn."
+      : `Your recent turns did not change anything the host can see. Do not restate status. Write down the 1-3 next concrete actions for yourself, then execute the first one with tools now. If you are truly blocked, record it with \`${OCG_BLOCK_COMMAND}\`: the goal stays live.`,
     wrapup: tools
       ? "The goal's budget is used up. Do not start new substantive work. Record where things stand with goal_progress (what is done, what remains, the exact next step), then end your turn."
       : "The goal's budget is used up. Do not start new substantive work. End your turn. The host automatically saves a checkpoint using the last recorded next action or a fallback based on open work. During the run, the tick counts commits and edits as progress. No commit or file edit is required to wrap up.",
     resume: "The owner resumed this goal. Re-read the contract and the current repository state, then continue from the first unfinished step.",
+    unblock: tools
+      ? `The blocker "${state.blocker?.key ?? "reported"}" was reported ${state.blocker?.count ?? 0} times. The goal is NOT stopped. Unblock it now: (1) name what would remove it and try every workaround you can do yourself; (2) keep moving independent work that still serves the outcome; (3) ask the lead or another agent for help — a bounded AgentMBX message, a worker/subagent, a CLEO unblock task or an Orca worker — stating the exact need; (4) only when it is truly owner-only, call goal_block with the exact need and goal_wait, then the host wakes you. Call goal_unblock when it is resolved. Do not end the run because it is blocked.`
+      : `The blocker "${state.blocker?.key ?? "reported"}" was reported ${state.blocker?.count ?? 0} times. The goal is NOT stopped. Unblock it now: try every workaround and independent work that serves the outcome, ask the lead or another agent for help (agentmbx / a worker / a CLEO task), and keep the goal moving until it is resolved; run \`${OCG_UNBLOCK_COMMAND}\` when it clears. Do not stop because it is blocked.`,
   }
   out.push(header[kind])
   if (!tools && kind === "wrapup") out.push(`You can save the next action with \`${OCG_PROGRESS_COMMAND}\`.`)
@@ -196,7 +201,12 @@ export function renderTailNote(state: RunState, contract: Contract, kind: TailKi
     out.push(`HOST VERDICT (turn ${state.verdict.turn}):`)
     for (const l of state.verdict.lines) out.push(`  ${l}`)
   }
-  if (state.blocker && state.blocker.count > 0) out.push(`Reported blocker "${state.blocker.key}" ×${state.blocker.count}: ${state.blocker.reason}. Look for independent work that does not depend on it before reporting it again.`)
+  if (state.blocker && state.blocker.count > 0) {
+    out.push(`Reported blocker "${state.blocker.key}" ×${state.blocker.count}: ${state.blocker.reason}. Look for independent work that does not depend on it before reporting it again.`)
+    // T407: after escalation the goal stays live; add the unblock guidance only on unblock turns (keeps the T359 clipped-note corpus byte-stable).
+    if ((state.blocker.unblocks ?? 0) > 0)
+      out.push(`The goal stays live (unblock turn ${state.blocker.unblocks}): keep independent work moving, try a workaround, ask the lead/other agents for help, and clear it with ${tools ? "goal_unblock" : `\`${OCG_UNBLOCK_COMMAND}\``} when resolved.`)
+  }
   if (state.compacted) out.push(`Context was compacted. Before acting, re-read ${goalsRel}/${contract.id}/goal.yaml and the recent entries of ${goalsRel}/${contract.id}/ledger.jsonl; do not redo finished work.`)
   out.push("</goal_status>")
   return out.join("\n")
@@ -252,4 +262,4 @@ export function clipTailNote(note: string, cap = 4_000): string {
 }
 
 export const triggerText = (state: RunState, contract: Contract, kind: TailKind) =>
-  kind === "kickoff" ? `◎ goal started: ${contract.title}` : kind === "wrapup" ? `◎ goal budget reached — wrap up (turn ${state.turn})` : `↻ goal turn ${state.turn}${kind === "verdict" ? " — host verdict" : kind === "recovery" ? " — recovery" : kind === "resume" ? " — resumed" : ""}`
+  kind === "kickoff" ? `◎ goal started: ${contract.title}` : kind === "wrapup" ? `◎ goal budget reached — wrap up (turn ${state.turn})` : `↻ goal turn ${state.turn}${kind === "verdict" ? " — host verdict" : kind === "recovery" ? " — recovery" : kind === "resume" ? " — resumed" : kind === "unblock" ? " — unblock" : ""}`

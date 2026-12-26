@@ -15,13 +15,16 @@ import type { TailKind } from "../contract/render"
 import { capabilityReport, missingCapabilities, reportingAdapter } from "./capabilities"
 import { budgetUse, holdsStopReadOnly, isTerminal, newestRun, noteLockSkew, setStatus, type RunState } from "./state"
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
+import { unblockPeerTarget, unblockRequestText } from "./unblock"
+import { parseMessageId } from "./peer-transport"
 import { type RecordInputs, recordTurn, unseenFingerprint } from "./tick-record"
-import { tickAdapter, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
+import { CONTINUATION_DRIVER_ENV, declaredDriver, tickAdapter, type ContinuationDriver, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
 import { breakStale, claim, removeIfSame, startedAfter } from "./lineage-store"
 import { resolveStoreRoots } from "./store-root"
 import { announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "./store"
 import type { VerifyOutcome } from "../verify/pipeline"
 import { why } from "../util/why"
+import { type Drive, spawnDrive } from "./drive"
 import { budgetCheckpoint, buildPostGoalSummary } from "../summary/build"
 import { completionAudit } from "../summary/audit"
 import { cleoFacts, type Runner } from "./cleo-link"
@@ -34,6 +37,28 @@ function tickCleoRunner(root: string, env: Record<string, string | undefined> | 
     const result = await runShell([command, ...args].map(quote).join(" "), root, timeoutMs / 1000, {}, { env: env ?? process.env })
     return { stdout: result.stdout, exit: result.exit }
   }
+}
+
+/** T407 AC3: a Stop-tick harness asks the lead/peer once for help on the first unblock turn, over the same opt-in
+ *  AgentMBX channel the engine uses. Never the owner, never a broadcast; a failed or absent send is named in the ledger. */
+async function tickUnblockRequest(deps: TickDeps, live: RunState, contract: Contract, blocker: NonNullable<RunState["blocker"]>): Promise<LedgerInput> {
+  const env = deps.env ?? process.env
+  const identity = (env.OCGOAL_PEER_IDENTITY ?? "").trim()
+  if (!identity) return { type: "unblock-peer-skipped", key: blocker.key, reason: "no peer identity configured (set OCGOAL_PEER_IDENTITY)" }
+  const target = unblockPeerTarget(env.OCGOAL_UNBLOCK_TO)
+  if (!target.ok) return { type: "unblock-peer-skipped", key: blocker.key, reason: target.reason }
+  const bin = (env.OCGOAL_PEER_BIN ?? "agentmbx").trim() || "agentmbx"
+  const quote = (arg: string) => `'${arg.replace(/'/g, "'\\''")}'`
+  const timeoutMs = Number(env.OCGOAL_UNBLOCK_TIMEOUT_MS) > 0 ? Number(env.OCGOAL_UNBLOCK_TIMEOUT_MS) : 3000
+  const argv = [
+    bin, "send", "--as", identity, "--to", target.to,
+    "--subject", `unblock ${live.slug}: ${blocker.key}`.slice(0, 200), "--kind", "request",
+    "-m", unblockRequestText({ state: live, contract, blocker }),
+  ]
+  const result = await runShell(argv.map(quote).join(" "), deps.root, timeoutMs / 1000, {}, { env: env as Record<string, string | undefined> })
+  if (result.exit !== 0) return { type: "unblock-peer-failed", key: blocker.key, to: target.to }
+  const id = parseMessageId(result.stdout ?? "")
+  return id ? { type: "unblock-peer-requested", key: blocker.key, to: target.to, messageId: id } : { type: "unblock-peer-failed", key: blocker.key, to: target.to }
 }
 
 /** The plugin's own defaults, so a tick agrees with the adapter unless overridden. */
@@ -53,6 +78,9 @@ export type TickStore = {
   lockedText?: (slug: string, runId: string, lock: string) => string
   ledger: (slug: string, event: Record<string, unknown> & { type: string }) => void
   evidence: (slug: string, runId: string, name: string, data: unknown) => string
+  /** T401: claim `name` for this run exactly once across processes (an O_EXCL marker in its evidence folder); false when another
+   *  process holds it. A store without it claims nothing, so every caller proceeds. */
+  claimOnce?: (slug: string, runId: string, name: string) => boolean
 }
 
 export type TickDeps = {
@@ -60,6 +88,8 @@ export type TickDeps = {
   store: TickStore
   /** The repository fingerprint now (git), or undefined when it cannot be taken. */
   fingerprint?: RecordInputs["fingerprint"]
+  /** T401: starts the detached reporter that hands the next prompt to an external continuation driver (default: `cleo-goal drive`). */
+  drive?: Drive
   /** Run the claim verification. Absent means the tick cannot finish a goal. The budget (T212) bounds its host checks. */
   verify?: (state: RunState, contract: Contract, contractText: string, budget: TickBudget) => Promise<VerifyOutcome>
   /** The raw harness Stop payload, when the harness passed one. */
@@ -108,14 +138,23 @@ export type ContinuationRefusal = {
   limit: number | null
   /** The way out. */
   remedy: string
+  /** T401: why a declared continuation driver could not be used, when one was declared. */
+  driverError?: string
 }
 
 /** The way out of a harness that cannot continue a goal. */
-export const CONTINUATION_REMEDY = "Run the goal on a harness that can continue it, or drive it with CLEO-issued prompts."
+export const CONTINUATION_REMEDY = `Run the goal on a harness that can continue it, or launch the worker in an Orca terminal with ${CONTINUATION_DRIVER_ENV}=orca (or orca:<terminal handle>) so Orca re-prompts it.`
 
-/** T211: the refusal for a harness that declares no continuation. It names the harness, the goal and the way out. */
-export function continuationRefusal(identity: HarnessIdentity, goal: string): ContinuationRefusal {
-  return { harness: identity.name, goal, limit: identity.continuationLimit ?? null, remedy: CONTINUATION_REMEDY }
+/** T211: the refusal for a harness that declares no continuation. It names the harness, the goal and the way out; T401: and why
+ *  a declared driver could not be used. */
+export function continuationRefusal(identity: HarnessIdentity, goal: string, driverError?: string): ContinuationRefusal {
+  return {
+    harness: identity.name,
+    goal,
+    limit: identity.continuationLimit ?? null,
+    remedy: driverError ? `${driverError}. ${CONTINUATION_REMEDY}` : CONTINUATION_REMEDY,
+    ...(driverError ? { driverError } : {}),
+  }
 }
 
 /** The refusal as one plain line. */
@@ -315,10 +354,63 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   const harness = identity.name
   // Keep the agent working through the adapter's own continuation surface, so the
   // tick and the in-process path share the mechanism as well as the decision.
-  const block = (tail: TailKind, reason: string): string => {
+  // T401: a driver surface starts the detached reporter that types the prompt into the worker's terminal once it is idle,
+  // and holds the session ({"final":false}), so CLEO's dispatcher runs nothing else on this Stop and the harness's own Stop ends.
+  const block = (tail: TailKind, reason: string, run: RunState): string => {
     const surface = adapter.continuation(tail, reason)
+    if (surface.kind === "driver") return drive(surface.driver, tail, reason, run)
     if (surface.kind !== "stop-block") throw new Error(`${adapter.name} cannot continue a session through the Stop dispatcher`)
     return surface.payload
+  }
+  // T401: one turn number (the turn this Stop recorded) in every line. The first drive binds the run to its terminal; a later
+  // Stop naming another terminal (an inherited ORCA_TERMINAL_HANDLE, an explicit orca:<term>) is refused, never driven.
+  const drive = (driver: ContinuationDriver, tail: TailKind, reason: string, run: RunState): string => {
+    const { kind, terminal } = driver
+    const turn = run.turn
+    if (run.driver && run.driver.terminal !== terminal) {
+      const fix = `cleo-goal rebind-driver ${run.slug} --terminal ${terminal}`
+      deps.store.ledger(run.slug, { type: "drive-refused", turn, expected: run.driver.terminal, got: terminal, fix, source: "tick" })
+      log.push(`goal ${run.slug}: not driving turn ${turn}: the run is bound to Orca terminal ${run.driver.terminal}, and this Stop declares ${terminal}; if that pane is gone, rebind from the run's own session: ${fix}`)
+      return HOLD
+    }
+    if (!run.driver) {
+      // Only a Stop that names this run's own session may bind its terminal: a sessionless Stop (or one inheriting another
+      // shell's ORCA_TERMINAL_HANDLE) would otherwise capture the binding and lock the real pane out.
+      if (!sessionMatchesBinding) {
+        deps.store.ledger(run.slug, { type: "drive-refused", turn, expected: null, got: terminal, reason: "no-session", fix: `cleo-goal rebind-driver ${run.slug} --terminal <the worker's term_...>`, source: "tick" })
+        log.push(`goal ${run.slug}: not driving turn ${turn}: the run has no driver terminal yet and this Stop names no session of the run, so it cannot bind ${terminal}`)
+        return HOLD
+      }
+      run.driver = { kind, terminal, at: now }
+      if (!write(run)) return HOLD
+    }
+    // Two Stops of the same turn (concurrent ticks both recording it) must start one reporter: the first to claim the
+    // (runId, turn) marker drives; the other writes nothing more and holds.
+    let claimed: boolean
+    try {
+      claimed = deps.store.claimOnce?.(run.slug, run.runId, `drive-claim-${turn}`) ?? true
+    } catch (error) {
+      deps.store.ledger(run.slug, { type: "drive-failed", turn, error: `the drive claim could not be taken (${why(error)})`, source: "tick" })
+      return HOLD
+    }
+    if (!claimed) {
+      log.push(`goal ${run.slug}: turn ${turn} is already being driven by another tick; holding`)
+      return HOLD
+    }
+    let promptFile: string
+    try {
+      promptFile = deps.store.evidence(run.slug, run.runId, `drive-turn-${turn}`, { turn, tail, prompt: reason })
+    } catch (error) {
+      deps.store.ledger(run.slug, { type: "drive-failed", turn, error: `the prompt could not be written (${why(error)})`, source: "tick" })
+      return HOLD
+    }
+    deps.store.ledger(run.slug, { type: "driving", driver: kind, terminal, turn, tail, chars: reason.length, source: "tick" })
+    const started = (deps.drive ?? spawnDrive(deps.env ?? process.env))({ root: deps.root, slug: run.slug, runId: run.runId, turn, terminal, promptFile })
+    if (!started.ok) {
+      deps.store.ledger(run.slug, { type: "drive-failed", turn, error: started.error, source: "tick" })
+      log.push(`goal ${run.slug}: the ${kind} driver for turn ${turn} did not start: ${started.error}`)
+    } else log.push(`goal ${run.slug}: handed the ${tail} continuation for turn ${turn} to the ${kind} driver (${terminal}, reporter pid ${started.pid})`)
+    return HOLD
   }
   // Never overwrite an unobserved run row; a refusal is a stated stop, logged here as well, and transition events are appended after the write.
   const write = (state: RunState, announce: LedgerInput[] = []): boolean => {
@@ -627,10 +719,35 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   // renamed by a later tick. The identity comes from the same adapter that
   // produced the continuation, so the seam owns both.
   const recorded: LedgerInput[] = []
-  if (!live.harness) {
+  // T397: a goal started through a command before any hook ran records `unknown`; the first Stop whose hook
+  // declares a real harness (CLEO_HOOK_PROVIDER or AGY's ANTIGRAVITY_CONVERSATION_ID) names that producer, but
+  // ONLY when the Stop payload names the run's session (present and equal to its binding, or binding it now). A
+  // sessionless stop, or one from another session, never renames the producer. A run already carrying a real
+  // producer is never renamed by a later tick.
+  const sessionMatchesBinding = Boolean(session) && (!live.bound || live.bound.sessionID === session)
+  const unknownProducer = live.harness?.name === "unknown"
+  if (unknownProducer && identity.name !== "unknown" && sessionMatchesBinding) {
+    const previous = live.harness?.name
     live.harness = identity
-    recorded.push({ type: "harness", name: identity.name, version: identity.version, capabilities: identity.capabilities, source: "tick" })
-    log.push(`recorded harness ${identity.name}${identity.name === "unknown" ? " (no CLEO_HOOK_PROVIDER declared)" : ""}`)
+    if (live.bound && live.bound.harness === "unknown") live.bound = { ...live.bound, harness: identity.name }
+    recorded.push({ type: "harness", name: identity.name, version: identity.version, capabilities: identity.capabilities, source: "tick", ...(previous ? { previous } : {}) })
+    log.push(`recorded harness ${identity.name} from the Stop hook`)
+  } else if (unknownProducer && identity.name !== "unknown") {
+    log.push(`harness is recorded as unknown; not renaming it to ${identity.name} without this run's session in the Stop payload`)
+  } else if (!live.harness) {
+    // A legacy run has no producer recorded yet. A Stop with no session cannot take a harness name from the
+    // environment (it may be another process's hook); it records `unknown`, and a later Stop that carries a
+    // session can still name the producer through the unknown-producer upgrade above.
+    const named: HarnessIdentity = session ? identity : { name: "unknown", version: null, capabilities: null }
+    live.harness = named
+    recorded.push({ type: "harness", name: named.name, version: named.version, capabilities: named.capabilities, source: "tick" })
+    const detail =
+      named.name !== "unknown"
+        ? ""
+        : identity.name !== "unknown"
+          ? ` (no session in the Stop payload; did not take ${identity.name})`
+          : " (no CLEO_HOOK_PROVIDER declared)"
+    log.push(`recorded harness ${named.name}${detail}`)
   } else if (live.harness.name !== identity.name && identity.name !== "unknown") {
     log.push(`harness is already recorded as ${live.harness.name}; the dispatcher declared ${identity.name} - keeping the producer`)
   }
@@ -675,10 +792,24 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   const action = decide(live, signals, limits)
 
   // ── 3. ACT. A harness that declares no continuation never gets a block: the goal is refused by name once and the run left as is (keyed on capability).
-  const canContinue = adapter.capabilities.continuation
+  // T401: a run started with a continuation driver is continued only by a Stop whose environment declares the same driver: the
+  // start and the worker's Stop read different environments (CLEO_HOOK_PROVIDER, OCGOAL_CONTINUATION_DRIVER).
+  const recordedDriver = live.harness?.continuationDriver
+  const declared = declaredDriver(deps.env ?? process.env)
+  // Only a real recorded harness carries a driver claim; an "unknown" producer (filled in at the first Stop) never mismatches.
+  const driverMismatch =
+    recordedDriver && live.harness?.name !== "unknown" && declared?.driver?.kind !== recordedDriver
+      ? `goal ${live.slug} was started with the ${recordedDriver} continuation driver, but this Stop's environment ${declared?.driver ? `declares ${declared.driver.kind}` : declared?.error ? `declares one it cannot use (${declared.error})` : `declares none (${CONTINUATION_DRIVER_ENV} is unset)`}; not continuing. The worker's Stop environment must match the start's.`
+      : undefined
+  const canContinue = adapter.capabilities.continuation && !driverMismatch
   const refuse = (tail: TailKind): TickResult => {
-    const refusal = continuationRefusal(identity, live.slug)
-    deps.store.ledger(live.slug, { type: "continuation-unsupported", harness: refusal.harness, goal: refusal.goal, kind: tail, limit: refusal.limit, remedy: refusal.remedy, source: "tick" })
+    if (driverMismatch) {
+      deps.store.ledger(live.slug, { type: "driver-mismatch", turn: live.turn, kind: tail, recorded: recordedDriver, declared: declared?.driver?.kind ?? null, ...(declared?.error ? { error: declared.error } : {}), text: driverMismatch, source: "tick" })
+      log.push(driverMismatch)
+      return { stdout: HOLD, log, harness }
+    }
+    const refusal = continuationRefusal(identity, live.slug, adapter.continuationError)
+    deps.store.ledger(live.slug, { type: "continuation-unsupported", harness: refusal.harness, goal: refusal.goal, kind: tail, limit: refusal.limit, remedy: refusal.remedy, ...(refusal.driverError ? { driverError: refusal.driverError } : {}), source: "tick" })
     log.push(`goal ${live.slug}: decision ${tail}; not continuing - ${refusalLine(refusal)}`)
     return { stdout: HOLD, log, harness, refusal }
   }
@@ -755,7 +886,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       if (!write(live)) return { stdout: HOLD, log, harness }
       log.push(`goal ${live.slug} did not pass verification: ${outcome.lines.slice(0, 2).join(" ").slice(0, 200)}`)
       if (!canContinue) return refuse("verdict")
-      return { stdout: block("verdict", clipTailNote(renderTailNote(live, contract, "verdict", now, ".opencode/goals", adapter.capabilities), REASON_CAP)), log, harness }
+      return { stdout: block("verdict", clipTailNote(renderTailNote(live, contract, "verdict", now, ".opencode/goals", adapter.capabilities), REASON_CAP), live), log, harness }
     }
     case "admit":
     case "schedule": {
@@ -765,10 +896,24 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       // turn-application). Without this flag every Stop admitted another wrap-up turn and run.json kept wrapup: false.
       const wrapup = tail === "wrapup"
       if (wrapup) live.wrapup = true
-      if (!write(live, wrapup ? [{ type: "wrapup", ratio: budgetUse(live, contract, now).ratio, backstop: false }] : [])) return { stdout: HOLD, log, harness }
+      const events: LedgerInput[] = []
+      if (wrapup) events.push({ type: "wrapup", ratio: budgetUse(live, contract, now).ratio, backstop: false })
+      // T407: a Stop-tick harness's unblock turn counts the attempt (backoff reads it) and journals it, exactly as the
+      // in-process engine does; the goal stays live, and a blocked run never stops here.
+      if (tail === "unblock" && live.blocker) {
+        const attempt = (live.blocker.unblocks ?? 0) + 1
+        live.blocker = { ...live.blocker, unblocks: attempt }
+        events.push({ type: "unblock", turn: live.turn, key: live.blocker.key, count: live.blocker.count, attempt, delayMs: action.kind === "schedule" ? action.delayMs : 0 })
+      }
+      if (!write(live, events)) return { stdout: HOLD, log, harness }
+      if (tail === "unblock" && live.blocker && live.blocker.unblocks === 1) {
+        const asked = await tickUnblockRequest(deps, live, contract, live.blocker)
+        deps.store.ledger(live.slug, asked)
+        log.push(`goal ${live.slug}: unblock peer request ${asked.type === "unblock-peer-requested" ? `sent (${String(asked.messageId)})` : `not sent (${asked.type})`}`)
+      }
       const reason = clipTailNote(renderTailNote(live, contract, tail, now, ".opencode/goals", adapter.capabilities), REASON_CAP)
       log.push(`goal ${live.slug}: decision ${action.kind}; continuing with the ${tail} continuation (${reason.length} chars)`)
-      return { stdout: block(tail, reason), log, harness }
+      return { stdout: block(tail, reason, live), log, harness }
     }
     default: {
       // T354: a budget stop has the same receipts as the OpenCode engine: the budget_limited ledger line and a

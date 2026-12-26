@@ -1,0 +1,37 @@
+{
+  "passed": false,
+  "needsHuman": [],
+  "results": [
+    {
+      "id": "C1",
+      "pass": true,
+      "by": "host",
+      "detail": "proof.txt exists"
+    },
+    {
+      "id": "C2",
+      "pass": true,
+      "by": "host",
+      "detail": "proof.txt contains the expected text"
+    },
+    {
+      "id": "C3",
+      "pass": false,
+      "by": "host",
+      "detail": "second.txt does not exist"
+    },
+    {
+      "id": "C4",
+      "pass": false,
+      "by": "host",
+      "detail": "second.txt not found"
+    }
+  ],
+  "integrity": [],
+  "lines": [
+    "C3 FAILED [host] second.txt exists after the first verification and states turn: 2\n    second.txt does not exist",
+    "C4 FAILED [host] second.txt exists after the first verification and states turn: 2\n    second.txt not found"
+  ],
+  "demotions": [],
+  "disputed": []
+}

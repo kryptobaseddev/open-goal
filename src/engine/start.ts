@@ -62,7 +62,7 @@ export type StartRequest = {
   /** T263: the launching lead's session, when CLEO_SESSION_ID or --parent names one, so the lead keeps parent standing. */
   parentSessionID?: string
   source: StartSurface
-  adapter: Pick<HarnessAdapter, "capabilities" | "identity">
+  adapter: Pick<HarnessAdapter, "capabilities" | "identity" | "driver" | "continuationError">
   actor?: StartActor
   /** T277: who started it, for whom, under which delegation, from where; recorded on the run and its start line. */
   provenance?: StartProvenance
@@ -235,6 +235,8 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
   // The seam names the producer: the adapter knows its own identity, so the
   // run and the adapter can never disagree.
   const state = initialRun(contract, { sessionID, runId: runId(), lock, commit: headCommit(exec), harness: request.adapter.identity() })
+  // T401: a start under a declared continuation driver binds the run to its terminal now, not at the first Stop.
+  if (request.adapter.driver) state.driver = { ...request.adapter.driver, at: state.createdAt }
   // T263 round 2: one self-parent guard shared by the bin and the in-process start: a session is never its own parent.
   if (request.parentSessionID && request.parentSessionID !== sessionID) state.parentSessionID = request.parentSessionID
   state.fingerprint = startFingerprint

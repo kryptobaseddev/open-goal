@@ -1,0 +1,133 @@
+// T401 AC2 review: check-proof must enforce the driven Kimi proof's order and field consistency.
+// Each case clones the committed proof into a temp store, forges it consistently (rehashed store.files, SHA256SUMS
+// and proof-facts) and expects checkProof to reject it.
+import { afterAll, expect, test } from "bun:test"
+import { createHash } from "node:crypto"
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { checkProof } from "../../scripts/check-proof"
+
+const REPO = resolve(join(import.meta.dir, "..", ".."))
+const ORIGINAL_PROOF = join(REPO, "docs", "proofs", "kimi.json")
+const sha256 = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex")
+const temps: string[] = []
+afterAll(() => { for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+
+type Forge = (ctx: { proof: any; dir: string; events: any[]; proofPath: string; facts: any }) => void
+
+function forgedCheck(forge: Forge): string[] {
+  const root = mkdtempSync(join(tmpdir(), "ocg-check-proof-"))
+  temps.push(root)
+  const proof: any = JSON.parse(readFileSync(ORIGINAL_PROOF, "utf8"))
+  const dir = join(root, proof.store.dir)
+  cpSync(join(REPO, proof.store.dir), dir, { recursive: true })
+  const proofPath = join(root, "docs", "proofs", "kimi.json")
+  cpSync(ORIGINAL_PROOF, proofPath)
+  const ledgerPath = join(dir, "ledger.jsonl")
+  const events: any[] = readFileSync(ledgerPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
+  proof.ledger = events
+  const factsPath = join(dir, "proof-facts.json")
+  const facts: any = JSON.parse(readFileSync(factsPath, "utf8"))
+  forge({ proof, dir, events, proofPath, facts })
+  // Keep the archived proof-facts.json in sync with the forged proof JSON.
+  const keys = ["schemaVersion", "generatedAt", "ok", "openGoal", "harness", "harnessVersion", "slug", "runId", "lock", "sessionID", "recordedHarness", "goal", "ledger", "cleo", "hookObservations", "harnessRun", "blockers", "disclosures"]
+  for (const key of keys) if (proof[key] !== undefined) facts[key] = proof[key]
+  writeFileSync(factsPath, JSON.stringify(facts, null, 2))
+  writeFileSync(ledgerPath, `${(proof.ledger as any[]).map((e) => JSON.stringify(e)).join("\n")}\n`)
+  // Rehash every listed store file and SHA256SUMS so only the semantic rule can catch the forgery.
+  const sums: string[] = []
+  for (const f of proof.store.files) {
+    const bytes = readFileSync(join(dir, f.path))
+    f.bytes = bytes.length
+    f.sha256 = sha256(bytes)
+    sums.push(`${f.sha256}  ${f.path}`)
+  }
+  writeFileSync(join(dir, "SHA256SUMS"), `${sums.sort().join("\n")}\n`)
+  writeFileSync(proofPath, JSON.stringify(proof, null, 2))
+  return checkProof(proofPath, root)
+}
+
+test("unchanged committed Kimi proof passes checkProof", () => {
+  // CI checks out a shallow (depth 1) repository, so the proof's historical openGoal.commit may not be present;
+  // that single history error is a checkout artifact, not a proof failure. Every other check must be clean.
+  const commitProbe = Bun.spawnSync(["git", "rev-parse", "--verify", "89a8fd63b2989876e2e648cd5a16736608ddb8a3^{commit}"], { cwd: REPO, stdout: "pipe", stderr: "pipe" })
+  const shallow = commitProbe.exitCode !== 0
+  const errors = forgedCheck(() => {}).filter((e) => !(shallow && /^openGoal\.commit [0-9a-f]+ is not a commit/.test(e)))
+  expect(errors).toEqual([])
+})
+
+test("forgery: driving and drive-result moved before turn 1 is refused", () => {
+  const errors = forgedCheck(({ proof }) => {
+    const events = proof.ledger as any[]
+    const driving = events.find((e) => e.type === "driving")
+    const result = events.find((e) => e.type === "drive-result")
+    const rest = events.filter((e) => e !== driving && e !== result)
+    const startAt = rest.findIndex((e) => e.type === "start")
+    rest.splice(startAt + 1, 0, driving, result)
+    proof.ledger = rest
+  })
+  expect(errors.join("\n")).toContain("ledger order")
+})
+
+test("forgery: claim 2 moved before driving is refused", () => {
+  const errors = forgedCheck(({ proof }) => {
+    const events = proof.ledger as any[]
+    const claim2Idx = events.map((e, i) => (e.type === "claim" ? i : -1)).filter((i) => i >= 0)[1]!
+    const [claim2] = events.splice(claim2Idx, 1)
+    const drivingIdx = events.findIndex((e) => e.type === "driving")
+    events.splice(drivingIdx, 0, claim2)
+    proof.ledger = events
+  })
+  expect(errors.join("\n")).toContain("ledger order")
+})
+
+test("forgery: drive-result ok:true with exit:1 and accepted:false is refused", () => {
+  const errors = forgedCheck(({ proof }) => {
+    const result = (proof.ledger as any[]).find((e) => e.type === "drive-result")
+    result.ok = true
+    result.exit = 1
+    result.accepted = false
+  })
+  expect(errors.join("\n")).toContain("exit is not 0")
+  expect(errors.join("\n")).toContain("accepted is not true")
+})
+
+test("forgery: term_forged and turn 7 in the drive lines is refused", () => {
+  const errors = forgedCheck(({ proof }) => {
+    for (const e of proof.ledger as any[]) if (e.type === "driving" || e.type === "drive-result") { e.terminal = "term_forged"; e.turn = 7 }
+    for (const d of proof.harnessRun.driver) { d.terminal = "term_forged"; d.turn = 7 }
+  })
+  const text = errors.join("\n")
+  expect(text).toContain("terminal does not match")
+  expect(text).toContain("turn")
+})
+
+test("forgery: swapped timestamps are refused", () => {
+  const errors = forgedCheck(({ proof }) => {
+    const events = proof.ledger as any[]
+    const a = events.findIndex((e) => e.type === "driving")
+    const b = events.findIndex((e) => e.type === "drive-result")
+    const t = events[a].t
+    events[a].t = events[b].t
+    events[b].t = t
+  })
+  expect(errors.join("\n")).toContain("timestamps do not increase")
+})
+
+test("forgery: textDelivered set to hello is refused", () => {
+  const errors = forgedCheck(({ proof }) => { proof.harnessRun.delivery.textDelivered = "hello" })
+  expect(errors.join("\n")).toContain("textDelivered does not appear")
+})
+
+test("forgery: continuation textDelivered set to hello is refused", () => {
+  const errors = forgedCheck(({ proof }) => { proof.harnessRun.delivery.driverContinuation.textDelivered = "hello" })
+  const text = errors.join("\n")
+  expect(text).toContain("differs from the archived drive prompt")
+  expect(text).toContain("does not appear in the saved screen lines")
+})
+
+test("forgery: empty screen lines are refused", () => {
+  const errors = forgedCheck(({ proof }) => { proof.harnessRun.delivery.evidence.screenLines = [] })
+  expect(errors.join("\n")).toContain("does not appear in the saved screen lines")
+})

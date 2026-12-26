@@ -52,6 +52,8 @@ export type HarnessIdentity = {
   capabilities: string[] | null
   /** The most Stop-hook re-triggers the harness documents (Kimi: 1); absent means none is declared, never that there is none. */
   continuationLimit?: number
+  /** T401: the external driver that keeps this harness's agent working, when the harness cannot itself. */
+  continuationDriver?: ContinuationDriver["kind"]
 }
 
 /**
@@ -85,6 +87,35 @@ export type ContinuationSurface =
   | { kind: "stop-block"; tail: TailKind; reason: string; payload: string }
   /** T211: the harness cannot keep the agent working turn after turn; `reason` says why. */
   | { kind: "none"; reason: string }
+  /** T401: an external driver keeps the agent working: the tick hands it the next prompt, and the harness's own Stop ends. */
+  | { kind: "driver"; tail: TailKind; reason: string; driver: ContinuationDriver }
+
+/** T401: who re-prompts a worker whose harness cannot continue it itself. `orca`: a detached `cleo-goal drive` reporter waits
+ *  until the worker's own terminal is idle and types the prompt into it (orca terminal send; src/engine/drive.ts). */
+export type ContinuationDriver = { kind: "orca"; terminal: string }
+
+/** T401: the environment variable a launcher sets to declare a driver: `orca` (the terminal from ORCA_TERMINAL_HANDLE) or `orca:<terminal handle>`. */
+export const CONTINUATION_DRIVER_ENV = "OCGOAL_CONTINUATION_DRIVER"
+
+/** T401: the driver the environment declares, or why the declaration cannot be used (undefined when none is declared). */
+export function declaredDriver(env: Record<string, string | undefined>): { driver?: ContinuationDriver; error?: string } | undefined {
+  const raw = env[CONTINUATION_DRIVER_ENV]?.trim()
+  if (!raw) return undefined
+  const [kind, handle] = raw.split(/:(.*)/s) as [string, string | undefined]
+  if (kind !== "orca") return { error: `${CONTINUATION_DRIVER_ENV}=${raw} names no driver this version knows (orca, or orca:<terminal handle>)` }
+  // An explicit handle is judged on its own; only a bare `orca` reads ORCA_TERMINAL_HANDLE.
+  if (handle !== undefined) {
+    const terminal = handle.trim()
+    return TERMINAL_HANDLE.test(terminal) ? { driver: { kind: "orca", terminal } } : { error: `${CONTINUATION_DRIVER_ENV}=${raw} names a malformed Orca terminal handle (${JSON.stringify(terminal)}); expected term_ followed by letters, digits, _ or -` }
+  }
+  const inherited = env.ORCA_TERMINAL_HANDLE?.trim()
+  if (!inherited) return { error: `${CONTINUATION_DRIVER_ENV}=orca takes the terminal from ORCA_TERMINAL_HANDLE, which is unset; run the worker in an Orca terminal or name one with orca:<terminal handle>` }
+  if (!TERMINAL_HANDLE.test(inherited)) return { error: `${CONTINUATION_DRIVER_ENV}=orca takes the terminal from ORCA_TERMINAL_HANDLE, which is malformed (${JSON.stringify(inherited)}); expected term_...` }
+  return { driver: { kind: "orca", terminal: inherited } }
+}
+
+/** An Orca terminal handle: one argv element that cannot be read as a flag, a path or two words. */
+export const TERMINAL_HANDLE = /^term_[A-Za-z0-9_-]+$/
 
 export type EventSurface =
   | { kind: "session-events"; turnSignal: string }
@@ -108,6 +139,10 @@ export interface HarnessAdapter {
   events(): EventSurface
   readonly forms: FormSurface | null
   readonly verification: VerificationSurface
+  /** T401: why a declared continuation driver cannot be used here; carried into the capability refusal and its remedy. */
+  readonly continuationError?: string
+  /** T401: the external driver that continues this adapter's agent, when one does; a start records its terminal on the run. */
+  readonly driver?: ContinuationDriver
 }
 
 // ── the CLEO dispatcher signal
@@ -228,27 +263,24 @@ export const KIMI_TICK_CAPABILITIES: HarnessCapabilities = { ...TICK_CAPABILITIE
 export const KIMI_NO_CONTINUATION = "Kimi Code's Stop hook can only re-trigger once, so it cannot keep an agent working turn after turn"
 
 /**
- * T210 (review of #164): Antigravity, by name. No Stop dispatcher value names it, so a tick reaches this adapter only by
- * name, and it declares only what the tick can deliver there today: nothing, each with its surface. Its Stop hook answers
- * `{"decision":"continue","reason":…}`, which the dispatcher's Stop block cannot speak, so there is no continuation; its
- * headless `agy -p` is not built here, so there is no verifier; no transcript is read.
+ * T397: the environment marker Antigravity's Stop hook process carries (`ANTIGRAVITY_CONVERSATION_ID=<conversation id>`,
+ * observed in the real `.agents/hooks.json` hook process; its cwd is `<project>/.agents`). The tick detects this marker
+ * even though CLEO's Stop dispatcher has no Antigravity provider value yet (cleocode T15744).
  */
-export const ANTIGRAVITY_CAPABILITIES: HarnessCapabilities = {
-  start: false,
-  continuation: false,
-  events: false,
-  tools: false,
-  forms: false,
-  verifier: false,
-  tui: false,
-  steering: false,
-  transcript: false,
-  version: false,
-  humanApproval: false,
-}
+export const ANTIGRAVITY_CONVERSATION_ENV = "ANTIGRAVITY_CONVERSATION_ID"
 
-/** Why the Antigravity adapter has no continuation surface. */
-export const ANTIGRAVITY_NO_CONTINUATION = "Antigravity's Stop hook answers {\"decision\":\"continue\"}, which the Stop dispatcher's block cannot speak, so the tick cannot keep an agent working there"
+/**
+ * T210 (review of #164) / T397: Antigravity, by name. Its Stop hook answers `{"decision":"continue","reason":…}`, so the
+ * tick can keep it working when the hook calls the tick directly; CLEO's Stop dispatcher does not relay that decision yet,
+ * so this is not a `CLEO_HOOK_PROVIDER` value. The headless `agy -p` is not built here, so there is no verifier; no
+ * transcript is read.
+ */
+export const ANTIGRAVITY_CAPABILITIES: HarnessCapabilities = { ...TICK_CAPABILITIES, transcript: false }
+
+/** The Antigravity Stop answer that keeps the agent working; `tick` emits it from the adapter's continuation surface. */
+export function antigravityContinuation(reason: string): string {
+  return JSON.stringify({ decision: "continue", reason })
+}
 
 /** Why the Antigravity adapter has no verifier here. */
 export const ANTIGRAVITY_NO_VERIFIER = "no headless agy -p runner is built for the independent verifier"
@@ -283,7 +315,7 @@ function tickAdapterFor(name: DispatchedHarness): HarnessAdapter {
     return {
       ...tick,
       capabilities: ANTIGRAVITY_CAPABILITIES,
-      continuation: () => ({ kind: "none", reason: ANTIGRAVITY_NO_CONTINUATION }),
+      continuation: (tail, reason) => ({ kind: "stop-block", tail, reason, payload: antigravityContinuation(reason) }),
       verification: { kind: "host-only", reason: `the tick has no session to spawn the independent verifier child in, and ${ANTIGRAVITY_NO_VERIFIER}` },
     }
   if (name !== "kimi") return tick
@@ -301,9 +333,30 @@ function tickAdapterFor(name: DispatchedHarness): HarnessAdapter {
   }
 }
 
-/** The tick adapter for the harness the dispatcher declared (default: the real env). */
+/** The tick adapter for the harness the dispatcher or hook environment declared (default: the real env). T401: a harness
+ *  that cannot continue itself gains continuation through a declared external driver; one that can keeps its own surface. */
 export function tickAdapter(env: Record<string, string | undefined> = process.env): HarnessAdapter {
-  return tickAdapterFor(harnessFromHookProvider(env[CLEO_HOOK_PROVIDER]))
+  const named = harnessFromHookProvider(env[CLEO_HOOK_PROVIDER])
+  // T397: Antigravity's hook process carries ANTIGRAVITY_CONVERSATION_ID (CLEO has no Stop provider value for it yet).
+  const base =
+    named === "unknown" && typeof env[ANTIGRAVITY_CONVERSATION_ENV] === "string" && env[ANTIGRAVITY_CONVERSATION_ENV]!.trim()
+      ? tickAdapterFor("antigravity")
+      : tickAdapterFor(named)
+  const declared = declaredDriver(env)
+  if (base.capabilities.continuation || !declared) return base
+  return declared.driver ? withDriver(base, declared.driver) : { ...base, continuationError: declared.error }
+}
+
+/** T401: `adapter` with its continuation provided by `driver`; the identity records the driver for a reader of the run. */
+export function withDriver(adapter: HarnessAdapter, driver: ContinuationDriver): HarnessAdapter {
+  const capabilities: HarnessCapabilities = { ...adapter.capabilities, continuation: true }
+  return {
+    ...adapter,
+    capabilities,
+    driver,
+    identity: (input) => ({ ...adapter.identity(input), capabilities: capabilityList(capabilities), continuationDriver: driver.kind }),
+    continuation: (tail, reason) => ({ kind: "driver", tail, reason, driver }),
+  }
 }
 
 /** The declared adapter for any named harness — the seam's matrix, in code. */

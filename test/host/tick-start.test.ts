@@ -43,7 +43,8 @@ afterAll(() => {
  * session the run is not bound to on its claim. */
 function envWithoutSession(extra: Record<string, string> = {}): Record<string, string> {
   const env = { ...(process.env as Record<string, string>) }
-  for (const key of ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID"]) delete env[key]
+  // The calling shell's CLEO session and agent would become the start's parent and provenance; a test names its own.
+  for (const key of ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "CLEO_SESSION_ID", "CLEO_AGENT_ID"]) delete env[key]
   return { ...env, ...extra }
 }
 
