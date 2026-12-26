@@ -157,6 +157,11 @@ test("T398: a parent session resolves to its one running goal, here or machine-w
   expect(resolveParentRun("L", [], none, "w1")).toEqual({ ok: true, parentRun: { id: null, source: "none" } })
   expect(resolveParentRun("ses_c", [run("lead", "rL", "L", "running", { provenance: { actor: "ses_c" } })], none, "w1")).toMatchObject({ parentRun: { id: "rL" } })
   expect(resolveParentRun("L", [], () => [run("far", "rF", "L", "running")], "w1")).toEqual({ ok: true, parentRun: { id: "rF", source: "lineage" } })
+  // N2: a local goal never shadows a lead elsewhere: judged together, two candidates are ambiguous
+  expect(resolveParentRun("L", [run("side", "rS", "Y", "running", { workers: ["L"] })], () => [run("lead", "rL", "L", "running")], "w")).toEqual({ ok: true, parentRun: { id: null, source: "ambiguous" } })
+  // a local run seen again machine-wide is one candidate; the starting slug's own run is never one (named or not)
+  expect(resolveParentRun("L", [run("lead", "rL", "L", "running")], () => [run("lead", "rL", "L", "running")], "w")).toEqual({ ok: true, parentRun: { id: "rL", source: "local" } })
+  expect(resolveParentRun("S-w", [run("w", "r0", "S-w", "running")], () => [run("w", "r0", "S-w", "running")], "w", "r0").ok).toBe(false)
   // M-A: --parent-run must be a running goal the parent drives, here or on the machine
   expect(resolveParentRun("L", [run("lead", "rL", "L", "running")], none, "w1", "rL")).toEqual({ ok: true, parentRun: { id: "rL", source: "flag" } })
   expect(resolveParentRun("L", [], () => [run("far", "rF", "L", "running")], "w1", "rF")).toEqual({ ok: true, parentRun: { id: "rF", source: "flag" } })
@@ -197,4 +202,41 @@ test("T398 M-B: a lead continued by a fresh start (handoff L->L2) still sees wor
   // An unrelated earlier run of the lead's slug (another lead's, named by id elsewhere) is not part of the chain.
   const other = lineage({ "/a": [seen("lead", "rX", "X", { witnessedAt: 1 }), seen("w", "r1", "S-w", { parentRun: { id: "rX", source: "local" } })] })
   expect(childrenOf(lead(), other, reader({ "/a/w/r1": {} })).total).toBe(0)
+})
+
+test("T398 N3: a later witness without parentRun keeps the stored one and the first sighting; a legacy row defers to its start line", () => {
+  const dir = mkdtempSync(join(tmpdir(), "og-children-n3-"))
+  const store = new LineageStore(join(dir, "goal-lineage.json"), () => {})
+  expect(store.witness("/a", seen("w", "r1", "S-w", { parentSessionID: "L", parentRun: { id: null, source: "ambiguous" }, witnessedAt: 100 }))).toBe(true)
+  expect(store.witness("/a", seen("w", "r1", "S-w", { parentSessionID: "L", workers: ["S-w2"], witnessedAt: 200 }))).toBe(true)
+  const read = store.inspect()
+  if (!read.ok) throw new Error(read.reason)
+  const row = read.data.projects["/a"]!.runs.w!.r1!
+  expect(row).toMatchObject({ parentRun: { id: null, source: "ambiguous" }, firstWitnessedAt: 100, witnessedAt: 200, workers: ["S-w2"] })
+  expect(childrenOf(lead({ createdAt: 150 }), read.data, reader({ "/a/w/r1": {} })).total).toBe(0)
+  // a row stripped by an older writer (no parentRun, fresh witnessedAt): the run's own start line still names its lead run
+  const stripped = lineage({ "/a": [seen("w", "r1", "S-w", { parentSessionID: "L", witnessedAt: 500 })] })
+  const startSays = (id: string | null) => reader({ "/a/w/r1": { ledger: [{ type: "start", runId: "r1", parentRun: { id, source: id ? "local" : "ambiguous" } }, { type: "complete" }] } })
+  expect(childrenOf(lead(), stripped, startSays(null)).total).toBe(0)
+  expect(childrenOf(lead(), stripped, startSays("rOther")).total).toBe(0)
+  expect(childrenOf(lead(), stripped, startSays("rL")).total).toBe(1)
+  // the legacy window reads the first sighting, not the last write
+  const late = lineage({ "/a": [seen("w", "r1", "S-w", { parentSessionID: "L", firstWitnessedAt: 1, witnessedAt: 500 })] })
+  expect(childrenOf(lead({ createdAt: 5 }), late, reader({ "/a/w/r1": {} })).total).toBe(0)
+})
+
+test("T398 N1: a lead's fresh start inherits its previous run's lead run; another lead the session works gets no child, and the lead keeps its workers", () => {
+  const rows = [
+    seen("lead1", "rL0", "L", { witnessedAt: 5 }),
+    seen("lead1", "rL1", "L2", { parentSessionID: "L", handoff: { fromSessionID: "L", toSessionID: "L2" }, parentRun: { id: null, source: "none" }, witnessedAt: 30 }),
+    seen("lead2", "rB", "X", { workers: ["L"], witnessedAt: 4 }),
+    seen("w", "r1", "S-w", { parentSessionID: "L", parentRun: { id: "rL0", source: "flag" }, witnessedAt: 10 }),
+  ]
+  const rd = reader({ "/a/lead1/rL1": { sessionID: "L2" }, "/a/w/r1": {} })
+  expect(childrenOf(lead({ slug: "lead2", runId: "rB", sessionID: "X", workers: ["L"], createdAt: 4 }), lineage({ "/a": rows }), rd).total).toBe(0)
+  const a = childrenOf(lead({ slug: "lead1", runId: "rL1", sessionID: "L2", parentSessionID: "L", handoff: { fromSessionID: "L", toSessionID: "L2" }, createdAt: 30 }), lineage({ "/a": rows }), rd)
+  expect(a).toMatchObject({ ok: true, total: 1 })
+  // a worker of rL0 that inherited a lead run of its own (lead1 is itself a worker of rRoot) still chains through the handoff
+  const nested = rows.map((r) => (r.slug === "lead1" ? { ...r, parentRun: { id: "rRoot", source: "local" as const } } : r))
+  expect(childrenOf(lead({ slug: "lead1", runId: "rL1", sessionID: "L2", handoff: { fromSessionID: "L", toSessionID: "L2" }, createdAt: 30 }), lineage({ "/a": nested }), rd).total).toBe(1)
 })

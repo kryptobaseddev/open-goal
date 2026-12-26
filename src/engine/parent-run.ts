@@ -50,22 +50,30 @@ export function runsDrivenInLineage(parent: string, lineage: LineageData, readRu
 }
 
 /**
- * The lead run a start with parent session `parent` records. `--parent-run` (`named`) must be a running goal that
- * session drives, here or on the machine, else it is refused. Otherwise: the one such goal in the project (local), else
- * the one on the machine (lineage); several is `ambiguous` and none is `none`, both with a null id, never a guess.
- * `machine` is read only when the project names no goal (or a named one is not here).
+ * The lead run a start with parent session `parent` records, judged over the project's runs and the machine's together
+ * (a local goal never shadows a lead elsewhere). Candidates are the running goals `parent` drives, the starting goal's
+ * own slug excluded. `--parent-run` (`named`) must be one of them, else it is refused. Otherwise one candidate is
+ * recorded (`local` when it is in the project, else `lineage`); several are `ambiguous` and none is `none`, both
+ * with a null id, never a guess.
  */
 export function resolveParentRun(parent: string, local: Iterable<RunState>, machine: () => RunState[], startingSlug: string, named?: string): { ok: true; parentRun: ParentRun } | { ok: false; reason: string } {
-  const here = unique([...local].filter((run) => run.slug !== startingSlug && !isTerminal(run.status) && drivenBy(run, parent)).map((run) => run.runId))
-  if (named !== undefined) {
-    if (here.includes(named) || machine().some((run) => run.runId === named && !isTerminal(run.status) && drivenBy(run, parent))) return { ok: true, parentRun: { id: named, source: "flag" } }
-    return { ok: false, reason: `--parent-run ${named} is not a running goal driven by the parent session ${parent}` }
-  }
-  if (here.length === 1) return { ok: true, parentRun: { id: here[0]!, source: "local" } }
-  if (here.length > 1) return { ok: true, parentRun: { id: null, source: "ambiguous" } }
-  const elsewhere = unique(machine().filter((run) => !isTerminal(run.status) && drivenBy(run, parent)).map((run) => run.runId))
-  if (elsewhere.length === 1) return { ok: true, parentRun: { id: elsewhere[0]!, source: "lineage" } }
-  return { ok: true, parentRun: { id: null, source: elsewhere.length ? "ambiguous" : "none" } }
+  const driven = (run: RunState) => run.slug !== startingSlug && !isTerminal(run.status) && drivenBy(run, parent)
+  const here = unique([...local].filter(driven).map((run) => run.runId))
+  const all = unique([...here, ...machine().filter(driven).map((run) => run.runId)])
+  if (named !== undefined)
+    return all.includes(named) ? { ok: true, parentRun: { id: named, source: "flag" } } : { ok: false, reason: `--parent-run ${named} is not a running goal driven by the parent session ${parent}` }
+  if (all.length === 1) return { ok: true, parentRun: { id: all[0]!, source: here.includes(all[0]!) ? "local" : "lineage" } }
+  return { ok: true, parentRun: { id: null, source: all.length ? "ambiguous" : "none" } }
+}
+
+/**
+ * T398 (N1): the run a start continues, when it is one: the goal's previous run (live, held or archived), started again
+ * from one of that run's own sessions (a fresh-start handoff, or a worker restarting its goal). Such a start inherits the
+ * previous run's lead run instead of resolving the from-session's other goals; a previous run with none gives `none`.
+ */
+export function continuedRun(parent: string, previous: RunState | undefined): ParentRun | undefined {
+  if (!previous || !leadSessions(previous).has(parent)) return undefined
+  return previous.parentRun ? { ...previous.parentRun } : { id: null, source: "none" }
 }
 
 /** One run of a goal where it lives: the live folder or the archive, whichever holds `runId`, with that folder's ledger. */

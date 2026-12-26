@@ -20,7 +20,7 @@ import { kickoffTriage, triageRefusal } from "./kickoff-admission"
 import type { LaunchRequest } from "./launches"
 import { projectInventory } from "./inventory"
 import { loadContract, type ContractCache } from "./locked-contract"
-import { resolveParentRun } from "./parent-run"
+import { continuedRun, resolveParentRun } from "./parent-run"
 import { initialRun, isTerminal, setStatus, type ParentRun, type RunState, type StartProvenance } from "./state"
 import type { LedgerInput, Store } from "./store"
 
@@ -64,8 +64,8 @@ export type StartRequest = {
   sessionID: string
   /** T263: the launching lead's session, when CLEO_SESSION_ID or --parent names one, so the lead keeps parent standing. */
   parentSessionID?: string
-  /** T398: the lead run as the caller resolved it (the bin checks --parent-run with resolveParentRun); absent: resolved here. Kept only with a parent session. */
-  parentRun?: ParentRun
+  /** T398: --parent-run, checked here after the rehearsal (E_PARENT_RUN when it is not a running goal the parent drives); absent: inherited or resolved. Kept only with a parent session. */
+  parentRunId?: string
   source: StartSurface
   adapter: Pick<HarnessAdapter, "capabilities" | "identity">
   actor?: StartActor
@@ -116,6 +116,7 @@ export type StartRefusalCode =
   | "E_REHEARSAL"
   | "E_INTERRUPTED"
   | "E_WRITE_REFUSED"
+  | "E_PARENT_RUN"
 
 export type StartRefused = {
   ok: false
@@ -242,12 +243,18 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
   const state = initialRun(contract, { sessionID, runId: runId(), lock, commit: headCommit(exec), harness: request.adapter.identity() })
   // T263 round 2: one self-parent guard shared by the bin and the in-process start: a session is never its own parent.
   if (request.parentSessionID && request.parentSessionID !== sessionID) state.parentSessionID = request.parentSessionID
-  // T398: and which run of the parent it was: as the caller resolved it, else the parent session's one running goal here,
-  // else on the machine; several or none is recorded as such, with no id, so no session match stands in for it later.
+  // T398: and which run of the parent it was, judged here, after every await: --parent-run, checked; else, for a
+  // continuation of the goal's previous run, that run's lead run; else the parent session's one running goal, here and
+  // on the machine together. Several or none is recorded as such, with no id, so no session match stands in for it later.
   if (state.parentSessionID) {
     const parent = state.parentSessionID
-    const resolved = request.parentRun ? undefined : resolveParentRun(parent, [...runs.values(), ...store.slugs().flatMap((other) => store.readRun(other) ?? [])], () => ports.parentRuns?.(parent) ?? [], slug)
-    state.parentRun = request.parentRun ?? (resolved?.ok ? resolved.parentRun : { id: null, source: "none" })
+    const local = [...runs.values(), ...store.slugs().flatMap((other) => store.readRun(other) ?? [])]
+    const machine = () => ports.parentRuns?.(parent) ?? []
+    const previous = [...runs.values()].find((run) => run.slug === slug) ?? store.readRun(slug) ?? store.readRun(slug, { archived: true })
+    const inherited = request.parentRunId === undefined ? continuedRun(parent, previous) : undefined
+    const resolved = inherited ? undefined : resolveParentRun(parent, local, machine, slug, request.parentRunId)
+    if (resolved && !resolved.ok) return refuse("E_PARENT_RUN", `Refused to start "${slug}": ${resolved.reason}; no run was created.`)
+    state.parentRun = inherited ?? (resolved as { parentRun: ParentRun }).parentRun
   }
   state.fingerprint = startFingerprint
   // Supersede the predecessor (terminal, archived, ledgered) after re-reading and re-checking it with no await before the write; if it changed meanwhile, refuse and leave it.

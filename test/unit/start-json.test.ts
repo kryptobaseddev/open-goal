@@ -150,6 +150,10 @@ describe("every refusal of a start carries the code of its kind (T266)", () => {
     expect(codeOf(commitStart(refusing, admitted, { sessionID: "ses_worker", source: "command" }))).toBe("E_WRITE_REFUSED")
   })
 
+  test("E_PARENT_RUN: --parent-run that is not a running goal the parent session drives (T398)", async () => {
+    expect(codeOf(await ask(project().ports(), { parentSessionID: "ses_lead", parentRunId: "run_nope" }))).toBe("E_PARENT_RUN")
+  })
+
   test("every code of the table is one some refusal returns, or the bin's own (usage, internal), each with its exit", () => {
     const bin = ["E_USAGE", "E_STATE_CORRUPT", "E_INTERNAL"]
     expect([...seen, ...bin].sort()).toEqual(Object.keys(START_JSON_CODES).sort())

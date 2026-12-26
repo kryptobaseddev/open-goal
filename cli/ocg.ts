@@ -57,7 +57,7 @@ import { cleoReader, cleoRollupReport, readRollup } from "../src/engine/cleo-rol
 import { tickAdapter } from "../src/engine/harness"
 import { announceAfterWrite, Store } from "../src/engine/store"
 import { Registry } from "../src/engine/registry"
-import { budgetHoldRefusal, isTerminal, modelCan, newestRun, opencodeDriven, ownerCan, resumeRunState, setStatus, type ParentRun, type RunState } from "../src/engine/state"
+import { budgetHoldRefusal, isTerminal, modelCan, newestRun, opencodeDriven, ownerCan, resumeRunState, setStatus, type RunState } from "../src/engine/state"
 import { lockedContract } from "../src/engine/locked-contract"
 import { AmendmentStore, stagedAmendmentRefusal } from "../src/engine/amendments"
 import { ownerStatePath, ownerStateReadPaths } from "../src/engine/owner-state"
@@ -414,18 +414,17 @@ if (sub === "start") {
     },
   }
   // T398: --parent-run names the lead run outright; it needs --parent, and must be a running goal that parent drives,
-  // here or on the machine. Without it, admission resolves the parent session's running goal (or records none).
+  // here or on the machine (E_USAGE here; admission checks it again after its rehearsal, E_PARENT_RUN). Without it,
+  // admission inherits a continued run's lead run or resolves the parent session's running goal (or records none).
   const named = parentRunParsed.parentRunId
-  let parentRun: ParentRun | undefined
   if (named !== undefined) {
     if (!argv.slice(1).includes("--parent")) refuse("E_USAGE", "--parent-run needs --parent <lead session id>")
     if (!parentSessionID || parentSessionID === sessionID) refuse("E_USAGE", "--parent-run needs a parent session other than the session starting the goal")
     const checked = resolveParentRun(parentSessionID!, store.slugs().flatMap((other) => store.readRun(other) ?? []), () => ports.parentRuns!(parentSessionID!), slug, named)
     if (!checked.ok) refuse("E_USAGE", checked.reason)
-    parentRun = (checked as { parentRun: ParentRun }).parentRun
   }
   const started = await (async () => {
-    const admitted = await admitStart(ports, { slug, sessionID, parentSessionID, ...(parentRun ? { parentRun } : {}), source: "command", adapter, actor, interrupted: () => interrupted })
+    const admitted = await admitStart(ports, { slug, sessionID, parentSessionID, ...(named !== undefined ? { parentRunId: named } : {}), source: "command", adapter, actor, interrupted: () => interrupted })
     if (!admitted.ok) return admitted
     const committed = commitStart(ports, admitted, { sessionID, source: "command", actor, provenance })
     return committed.ok ? admitted : committed

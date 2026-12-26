@@ -26,6 +26,7 @@ export const START_JSON_CODES: Readonly<Record<StartJsonCode, { exit: number; me
   E_REHEARSAL: { exit: 1, meaning: "a command check cannot run at all" },
   E_INTERRUPTED: { exit: 1, meaning: "the host went away during admission, or the bin got SIGINT, SIGTERM or SIGHUP; no run was created" },
   E_WRITE_REFUSED: { exit: 1, meaning: "the run record on disk is a newer generation; nothing was started" },
+  E_PARENT_RUN: { exit: 1, meaning: "--parent-run, checked again after the rehearsal, is no longer a running goal the parent session drives; nothing was started (T398)" },
   E_STATE_CORRUPT: { exit: 1, meaning: "the goal's run.json is there but is not a readable run; it was not started over (T275)" },
   E_INTERNAL: { exit: 1, meaning: "the bin failed unexpectedly (an unresolvable goal-store config, an uncaught error); the reason says how" },
 }

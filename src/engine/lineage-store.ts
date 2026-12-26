@@ -32,7 +32,7 @@ import { PARENT_RUN_SOURCES, type Handoff, type ParentRun, type RunState } from 
 export type Lineage = { runId: string; sessionID: string; parentSessionID?: string; parentRun?: ParentRun; workers?: string[]; handoff?: Handoff }
 
 /** What the engine observed for one run of one goal, and when. */
-export type Witnessed = Lineage & { slug: string; lock?: string; witnessedAt: number; witnessedBy: number }
+export type Witnessed = Lineage & { slug: string; lock?: string; witnessedAt: number; witnessedBy: number; /** T398: when the engine first saw this run; kept by every later witness of it (witnessedAt is the last). */ firstWitnessedAt?: number }
 
 export type LineageData = { version: 1; projects: Record<string, { runs: Record<string, Record<string, Witnessed>>; updatedAt: number }> }
 
@@ -204,6 +204,7 @@ export function whole(value: unknown, slug: string, runId: string): value is Wit
   const seen = value as Record<string, unknown>
   if (seen.slug !== slug || seen.runId !== runId || !text(seen.sessionID)) return false
   if (seen.parentSessionID !== undefined && !text(seen.parentSessionID)) return false
+  if (seen.firstWitnessedAt !== undefined && typeof seen.firstWitnessedAt !== "number") return false
   if (seen.parentRun !== undefined) {
     const run = seen.parentRun as Record<string, unknown> | null
     if (!run || typeof run !== "object" || !(run.id === null || text(run.id)) || !PARENT_RUN_SOURCES.includes(run.source as ParentRun["source"])) return false
@@ -497,8 +498,21 @@ export class LineageStore {
     // between is merged again rather than lost. Whether the entry is already
     // there is judged by the file alone; what is written also carries what
     // this engine remembers and the file lacks.
+    const incoming = seen
     for (let attempt = 0; attempt < 2; attempt++) {
       const file = this.readFile()
+      // T398 (N3): a later witness of a run keeps what the file already holds for it and the incoming row lacks: the lead
+      // run its start recorded (a writer that predates parentRun would drop it) and when the run was first seen.
+      const stored = file.projects[projectRoot]?.runs[incoming.slug]?.[incoming.runId]
+      const held = whole(stored, incoming.slug, incoming.runId) ? stored : undefined
+      seen = {
+        ...incoming,
+        ...(incoming.parentRun ? {} : held?.parentRun ? { parentRun: held.parentRun } : {}),
+      }
+      // A first witness's own witnessedAt is its first sighting; a later one keeps the stored first sighting.
+      const first = incoming.firstWitnessedAt ?? held?.firstWitnessedAt ?? held?.witnessedAt
+      if (first !== undefined && first !== seen.witnessedAt) seen.firstWitnessedAt = first
+      else delete seen.firstWitnessedAt
       // already there, read while this writer holds its own lock
       if (file.projects[projectRoot]?.runs[seen.slug]?.[seen.runId] && sameLineage(file.projects[projectRoot]!.runs[seen.slug]![seen.runId], seen)) return owns() ? true : "lost"
       const data = this.withRemembered(file)

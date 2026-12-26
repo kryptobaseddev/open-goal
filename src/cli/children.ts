@@ -21,7 +21,7 @@ import { workerSessions } from "../engine/authority"
 import type { LineageData, Witnessed } from "../engine/lineage-store"
 import { type FoundRun, leadSessions, ledgerCompletes } from "../engine/parent-run"
 import { SLUG_SHAPE } from "../engine/start"
-import { isTerminal, type RunState } from "../engine/state"
+import { isTerminal, type ParentRun, type RunState } from "../engine/state"
 
 export const CHILDREN_USAGE = "usage: cleo-goal children <lead slug> [--min N]"
 /** The most children (and missing lines) one report lists; the rest are counted, and `truncated` is set. */
@@ -97,11 +97,20 @@ type Row = { project: string; slug: string; row: Witnessed }
  * or, with no run named and no ambiguity recorded, its parent or handoff-from session is one of prior's sessions.
  */
 export function continues(next: Witnessed, prior: Witnessed): boolean {
-  if (next.runId === prior.runId || typeof next.witnessedAt !== "number" || typeof prior.witnessedAt !== "number" || next.witnessedAt < prior.witnessedAt) return false
-  if (next.parentRun?.id) return next.parentRun.id === prior.runId
-  if (next.parentRun?.source === "ambiguous") return false
-  return [next.parentSessionID, next.handoff?.fromSessionID].some((s) => !!s && workerSessions(prior).has(s))
+  const [after, before] = [firstSeen(next), firstSeen(prior)]
+  if (next.runId === prior.runId || after === undefined || before === undefined || after < before) return false
+  const fromPrior = (session: string | undefined) => !!session && workerSessions(prior).has(session)
+  // A fresh-start handoff from one of prior's sessions is the engine's own record of a continuation.
+  if (fromPrior(next.handoff?.fromSessionID)) return true
+  if (next.parentRun?.id === prior.runId) return true
+  // A start that inherited prior's lead run (N1) carries the same parentRun; any other recorded parentRun names another
+  // lead run, or an ambiguity, and is never a continuation by session.
+  const inherited = !next.parentRun || (next.parentRun.id === (prior.parentRun?.id ?? null) && (next.parentRun.source === (prior.parentRun?.source ?? "none") || next.parentRun.source === "none"))
+  return inherited && fromPrior(next.parentSessionID)
 }
+
+/** When the engine first saw a run: firstWitnessedAt, else (a row written before it existed) witnessedAt. */
+const firstSeen = (row: Witnessed): number | undefined => (typeof row.firstWitnessedAt === "number" ? row.firstWitnessedAt : typeof row.witnessedAt === "number" ? row.witnessedAt : undefined)
 
 /** Grow `chain` from `pool` while `joins(candidate, member)` holds for some member: a run's continuations (or, reversed, what it continues). */
 function grow(chain: Witnessed[], pool: Witnessed[], joins: (candidate: Witnessed, member: Witnessed) => boolean): Witnessed[] {
@@ -134,7 +143,7 @@ export function childrenOf(lead: LeadRun, lineage: LineageData, readRun: RunRead
   const leadChain = grow([self], leadRows, (prior, member) => continues(member, prior))
   const leadRuns = new Set(leadChain.map((row) => row.runId))
   const sessions = new Set([...leadSessions(lead), ...leadChain.flatMap((row) => [...leadSessions(row)])])
-  const since = Math.min(lead.createdAt, ...leadChain.map((row) => row.witnessedAt).filter((at) => typeof at === "number"))
+  const since = Math.min(lead.createdAt, ...leadChain.map(firstSeen).filter((at): at is number => at !== undefined))
   const groups = new Map<string, Row[]>()
   for (const [project, entry] of Object.entries(lineage.projects))
     for (const [slug, runs] of Object.entries(entry.runs)) {
@@ -148,19 +157,31 @@ export function childrenOf(lead: LeadRun, lineage: LineageData, readRun: RunRead
         groups.set(key, [...(groups.get(key) ?? []), { project, slug, row }])
       }
     }
-  // A row that records its lead run matches by id only (a null id: ambiguous or none, matches nothing); only a legacy
-  // row with no parentRun at all falls back to the lead's sessions, witnessed after the lead's chain began.
-  const direct = ({ row }: Row) =>
-    row.parentRun
-      ? row.parentRun.id !== null && leadRuns.has(row.parentRun.id)
-      : !!row.parentSessionID && sessions.has(row.parentSessionID) && !sessions.has(row.sessionID) && typeof row.witnessedAt === "number" && row.witnessedAt >= since
+  // A row that records its lead run matches by id only (a null id: ambiguous or none, matches nothing). A row without
+  // one (legacy, or rewritten by a writer that predates parentRun) takes the parentRun its run's own start line recorded,
+  // when there is one; only a row with neither falls back to the lead's sessions, first seen after the lead's chain began.
+  const recorded = ({ project, slug, row }: Row): ParentRun | undefined => {
+    if (row.parentRun) return row.parentRun
+    const start = readRun(project, slug, row.runId)?.ledger.find((event) => event.type === "start" && event.runId === row.runId)
+    const run = start?.parentRun as Partial<ParentRun> | undefined
+    return run && (run.id === null || typeof run.id === "string") && typeof run.source === "string" ? (run as ParentRun) : undefined
+  }
+  const direct = (candidate: Row) => {
+    const { row } = candidate
+    if (row.parentRun) return row.parentRun.id !== null && leadRuns.has(row.parentRun.id)
+    if (!row.parentSessionID || !sessions.has(row.parentSessionID) || sessions.has(row.sessionID)) return false
+    const fromStart = recorded(candidate)
+    if (fromStart) return fromStart.id !== null && leadRuns.has(fromStart.id)
+    const seenAt = firstSeen(row)
+    return seenAt !== undefined && seenAt >= since
+  }
   const judged: Row[] = []
   for (const group of groups.values()) {
     const starts = group.filter(direct)
     if (!starts.length) continue
     // M3: a continuation of a run in the chain (a fresh start handed off from one of its sessions) joins it.
     const chain = grow(starts.map((r) => r.row), group.map((r) => r.row), continues)
-    const newest = chain.reduce((a, b) => (b.witnessedAt > a.witnessedAt ? b : a))
+    const newest = chain.reduce((a, b) => ((firstSeen(b) ?? 0) > (firstSeen(a) ?? 0) ? b : a))
     judged.push(group.find((r) => r.row === newest)!)
   }
   judged.sort((a, b) => a.slug.localeCompare(b.slug) || a.project.localeCompare(b.project))

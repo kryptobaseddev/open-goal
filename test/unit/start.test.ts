@@ -468,9 +468,12 @@ describe("the lead run a start records (T398)", () => {
     p.runOnDisk("lead", { sessionID: "ses_lead", runId: "run_lead" })
     const resolved = await ask(p.ports(), { parentSessionID: "ses_lead" })
     expect(resolved.ok && resolved.state.parentRun).toEqual({ id: "run_lead", source: "local" })
-    const given = await ask(p.ports(), { parentSessionID: "ses_lead", parentRun: { id: "run_lead", source: "flag" } })
+    const given = await ask(p.ports(), { parentSessionID: "ses_lead", parentRunId: "run_lead" })
     expect(given.ok && given.state.parentRun).toEqual({ id: "run_lead", source: "flag" })
-    const orphan = await ask(p.ports(), { parentRun: { id: "run_lead", source: "flag" } })
+    // checked again here, after the rehearsal: a named run that is not a running goal the parent drives is refused
+    const wrong = await ask(p.ports(), { parentSessionID: "ses_lead", parentRunId: "run_nope" })
+    expect(!wrong.ok && wrong.code).toBe("E_PARENT_RUN")
+    const orphan = await ask(p.ports(), { parentRunId: "run_lead" })
     expect(orphan.ok && orphan.state.parentRun).toBeUndefined()
     if (!resolved.ok) return
     expect(commitStart(p.ports(), resolved, { sessionID: "ses_worker", source: "command" }).ok).toBe(true)
@@ -485,5 +488,19 @@ describe("the lead run a start records (T398)", () => {
     p.runOnDisk("lead2", { sessionID: "ses_other2", runId: "run_lead2", workers: ["ses_lead"] })
     const admitted = await ask(p.ports(), { parentSessionID: "ses_lead" })
     expect(admitted.ok && admitted.state.parentRun).toEqual({ id: null, source: "ambiguous" })
+  })
+
+  test("N1: a fresh start of a goal from its previous run's own session inherits that run's lead run, never the session's other goals", async () => {
+    const p = project("g", goal(FILE))
+    p.writeGoal("lead2", goal(FILE, "", "host", { intent: "audit the billing exports", outcome: "every export audited" }).replace("id: g", "id: lead2").replace("title: probe", "title: billing audit"))
+    p.runOnDisk("lead2", { sessionID: "ses_x", runId: "run_b", workers: ["ses_l"] })
+    // g's previous run, worked by ses_l and recorded as a worker of run_root, finished
+    p.runOnDisk("g", { sessionID: "ses_l", runId: "run_l0", status: "complete", parentSessionID: "ses_root", parentRun: { id: "run_root", source: "local" } })
+    const continued = await ask(p.ports(), { sessionID: "ses_l2", parentSessionID: "ses_l" })
+    expect(continued.ok && continued.state.parentRun).toEqual({ id: "run_root", source: "local" })
+    // a previous run with no lead run gives none, not lead2
+    p.runOnDisk("g", { sessionID: "ses_l", runId: "run_l1", status: "complete" })
+    const top = await ask(p.ports(), { sessionID: "ses_l3", parentSessionID: "ses_l" })
+    expect(top.ok && top.state.parentRun).toEqual({ id: null, source: "none" })
   })
 })
