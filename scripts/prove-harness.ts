@@ -437,9 +437,12 @@ with open(STDIN_FILE, "rb") as stdin_file:
     const wrapper = join(binDir, "agy-hook.mjs")
     // No block-to-continue rewrite: the adapter emits AGY's native decision; the wrapper only observes env/stdin and passes stdout through.
     writeFileSync(wrapper, hookWrapperSource("antigravity", "", observationFile, true, join(binDir, "ocg")))
+    // Privacy: the committed scaffold references the wrapper by a relative path from the hook's `.agents` cwd, so no
+    // per-user temp path enters the proof repo bundle.
+    const agyWrapperRelative = relative(agentsDir, wrapper)
     writeFileSync(
       join(agentsDir, "hooks.json"),
-      JSON.stringify({ hooks: { Stop: [{ type: "command", command: `node ${wrapper}`, timeout: 120 }] } }, null, 2) + "\n",
+      JSON.stringify({ hooks: { Stop: [{ type: "command", command: `node ${agyWrapperRelative}`, timeout: 120 }] } }, null, 2) + "\n",
     )
     install = {
       harness: "agy",
