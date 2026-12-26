@@ -1,3 +1,7 @@
+> **Current (2026-12-26):** open work lives in CLEO, not in this file. Run `cleo briefing`, then `cleo list --parent T395`
+> and `cleo list --parent T192`; each open task carries a dated note saying what is done and what comes next. Only
+> "Releasing — current" below is still followed. Every other pointer in this file is history.
+
 > **Current (2026-10-19): read [`HANDOFF-2026-10-19.md`](HANDOFF-2026-10-19.md) and [`research/agnostic-ocg-roadmap.md`](research/agnostic-ocg-roadmap.md) first.** `@cleocode/goal@0.9.2` is live on npm and installed; the three-goal agnostic plan (`harness-identity` 0.9.3, `adapter-seam` 0.10.0, `agnostic-goal-store` 0.11.0) is validated and staged; no goal is running. Everything below is history.
 > **STALE — read `docs/HANDOFF-v0.8.0.md` instead.** This file describes a **v0.3.x** mission that was
 > completed in 2026-10, and it was not updated for v0.4 through v0.7. As of **2026-10-17** the project is at
