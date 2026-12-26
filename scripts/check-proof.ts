@@ -496,18 +496,22 @@ export const checkProof = (path: string, repoRoot: string = REPO): string[] => {
             }
             const compact = (s: string) => s.replace(/\s+/g, "")
             const screenLines: string[] = Array.isArray(evidence?.screenLines) ? evidence.screenLines.map(String) : []
+            const tailLines: string[] = Array.isArray(evidence?.tailLines) ? evidence.tailLines.map(String) : []
+            // T413 review: pin the saved screen to the archived tail's exact suffix (no appended screen-only text can pass).
+            if (screenLines.length > tailLines.length || screenLines.some((line, i) => line !== tailLines[tailLines.length - screenLines.length + i])) {
+              errors.push("driven Kimi screenLines is not the exact saved tailLines suffix")
+            }
             const screenNorm: string[] = screenLines.map((line: string, i: number) => (i === 0 ? line.replace(/^\s*❯\s?/, "") : line.replace(/^ {3}/, "")))
             const contLines = contText.split("\n")
             // T413: exact/anchored match: the saved screen starts with the continuation block line-for-line, and any
-            // trailing terminal chrome must be recognized (extra appended text is refused).
+            // trailing terminal chrome must be one of the exact archived forms (not arbitrary text after a marker).
             if (screenNorm.length < contLines.length || contLines.some((line, i) => screenNorm[i] !== line)) {
               errors.push("driven Kimi continuation text does not exactly match the saved screen lines at the top")
             } else {
-              const chrome = /^(?:\s*$|\s*(?:●|Thought for|Worked for|Never Ask|context: \d+%).*|\s*[╭╮│╰─].*)$/
+              const chrome = /^(?:Thought for \d+s|Thought for \d+s, ran \d+ commands?, edited \d+ files?(?: \+\d+)?| ● DONE| ● [A-Z].*\.|  Worked for \d+(?:s|m \d+s) · done \d{1,2}:\d{2} (?:AM|PM)| ╭─+╮| │ > *│| ╰─+╯| Never Ask {2}.* …\/.*\[±\].*| {2,}context: \d+% \(\d+(?:\.\d+)?k\/\d+M\)|)$/s
               const extraLines = screenNorm.slice(contLines.length).filter((line) => !chrome.test(line))
               if (extraLines.length) errors.push(`driven Kimi saved screen lines have ${extraLines.length} unrecognized line(s) after the continuation block`)
             }
-            const tailLines = Array.isArray(evidence?.tailLines) ? evidence.tailLines.map(String) : []
             const tailText = tailLines.map((line: string) => line.replace(/^\s*❯\s?/, "").replace(/^ {3}/, "")).join("\n")
             if (!compact(tailText).includes(compact(delivery.textDelivered))) errors.push("driven Kimi delivery.textDelivered does not appear in the saved tail lines")
             const gsTurn = /<goal_status\s+turn="(\d+)"/.exec(contText)
@@ -696,9 +700,18 @@ export const checkProof = (path: string, repoRoot: string = REPO): string[] => {
   return errors
 }
 
+// T413 review: --allow-blocked tolerates only the named known external signing blockers (T15833/T15846), never any
+// other blocker stage/code/task.
+export const isKnownExternalBlocker = (blockers: unknown): boolean => {
+  const list = Array.isArray(blockers) ? blockers : []
+  const knownTasks = new Set(["T15833", "T15846"])
+  const knownCodes = new Set(["E_SIGNING_UNAUTHORIZED", "E_SIGNING_BROKER_REQUIRED"])
+  return list.length > 0 && list.every((b: any) => b?.stage === "close" && knownTasks.has(String(b?.blockedBy)) && knownCodes.has(String(b?.code)))
+}
+
 if (import.meta.main) {
   // T413: --allow-blocked runs every semantic check (including openGoal.commit) in CI while the known external close
-  // blockers stay red; fails only on real proof errors. Without it, blocked proofs still exit 1.
+  // blockers stay red; an unrecognized blocker is a failure. Without it, blocked proofs still exit 1.
   const argv = process.argv.slice(2)
   const allowBlocked = argv.includes("--allow-blocked")
   const args = argv.filter((a) => a !== "--allow-blocked")
@@ -713,6 +726,9 @@ if (import.meta.main) {
     if (errors.length) {
       failed++
       console.log(`FAIL ${label}: ${errors.join("; ")}`)
+    } else if (!proof.ok && allowBlocked && !isKnownExternalBlocker(proof.blockers)) {
+      failed++
+      console.log(`FAIL ${label}: blocked by an unknown/non-allow-listed blocker: ${JSON.stringify(proof.blockers)}`)
     } else if (!proof.ok) {
       red++
       console.log(`BLOCKED ${proof.harness}: ${proof.blockers.map((b: any) => `${b.stage}/${b.code}${b.blockedBy ? ` (${b.blockedBy})` : ""}`).join(", ")} — store/hashes/bundle+history/db/ledger sequence/proof-facts/outcome+observations verified`)
@@ -720,6 +736,6 @@ if (import.meta.main) {
       console.log(`PASS ${proof.harness}: store/hashes/bundle+history/db/ledger sequence/proof-facts/outcome+observations verified; close completed the task; hooks valid`)
     }
   }
-  console.log(`${files.length} proof(s): ${files.length - failed - red} pass, ${red} blocked, ${failed} fail${allowBlocked ? " (--allow-blocked: blocked proofs tolerated)" : ""}`)
+  console.log(`${files.length} proof(s): ${files.length - failed - red} pass, ${red} blocked, ${failed} fail${allowBlocked ? " (--allow-blocked: only T15833/T15846 close blockers tolerated)" : ""}`)
   if (failed || (red && !allowBlocked)) process.exitCode = 1
 }
