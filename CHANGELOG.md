@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Tests
+- **A held engine's late ledger line or evidence for an archived goal is pinned to the archive (T402).** `test/unit/archived-late-write.test.ts` covers a compaction `compacted` line and an evidence file written after archive. Both go beside the archived run, and no live folder is recreated. This holds in the default `.cleo/goals` store, and when the archive sits in the legacy `.opencode` tier beside a `.cleo/goals` store. The stray folder found on this checkout came from an engine running the published 0.14.7 plugin, which predates #218's routing. The routing ships in the next release.
+
 ### Added
 
 - **`cleo-goal archive <slug> [--abort]` archives a goal from any harness (T396).** Only OpenCode's `/goal archive` could retire a goal, so a Claude Code, Codex, Kimi or AGY session could not clean up one waiting on the owner. The bin uses the same state machine: a finished goal archives; a stopped one (needs_review, paused, blocked, held) archives only with `--abort`, which aborts it first as one audited transition (an `aborted` then an `archived` receipt). A running, waiting or verifying run is refused, as are the goal's own worker session, a goal with live child goals and a slug whose archive already exists; a repeat is a no-op. `writeRun` now refuses to write an archived run back into the live store, so an engine still holding it cannot resurrect the folder.
