@@ -462,7 +462,7 @@ describe("the lead run a start records (T398)", () => {
     const none = await ask({ ...p.ports(), parentRuns: (parent) => { askedNone.push(parent); return [] } }, { parentSessionID: "ses_lead" })
     expect(none.ok && none.state.parentRun).toEqual({ id: null, source: "none" })
     expect(askedNone).toEqual(["ses_lead"])
-    const far = await ask({ ...p.ports(), parentRuns: () => [{ ...(none.ok ? none.state : ({} as RunState)), slug: "far", runId: "run_far", sessionID: "ses_lead" }] }, { parentSessionID: "ses_lead" })
+    const far = await ask({ ...p.ports(), parentRuns: () => [{ ...(none.ok ? none.state : ({} as RunState)), slug: "far", runId: "run_far", sessionID: "ses_lead", parentSessionID: undefined, parentRun: undefined }] }, { parentSessionID: "ses_lead" })
     expect(far.ok && far.state.parentRun).toEqual({ id: "run_far", source: "lineage" })
     p.writeGoal("lead", goal(FILE, "", "host", { intent: "coordinate the release workers", outcome: "every worker merged" }).replace("id: g", "id: lead").replace("title: probe", "title: release lead"))
     p.runOnDisk("lead", { sessionID: "ses_lead", runId: "run_lead" })
@@ -485,22 +485,47 @@ describe("the lead run a start records (T398)", () => {
     p.writeGoal("lead", goal(FILE, "", "host", { intent: "coordinate the release workers", outcome: "every worker merged" }).replace("id: g", "id: lead").replace("title: probe", "title: release lead"))
     p.writeGoal("lead2", goal(FILE, "", "host", { intent: "audit the billing exports", outcome: "every export audited" }).replace("id: g", "id: lead2").replace("title: probe", "title: billing audit"))
     p.runOnDisk("lead", { sessionID: "ses_lead", runId: "run_lead" })
-    p.runOnDisk("lead2", { sessionID: "ses_other2", runId: "run_lead2", workers: ["ses_lead"] })
+    p.runOnDisk("lead2", { sessionID: "ses_other2", runId: "run_lead2", provenance: { actor: "ses_lead" } })
     const admitted = await ask(p.ports(), { parentSessionID: "ses_lead" })
     expect(admitted.ok && admitted.state.parentRun).toEqual({ id: null, source: "ambiguous" })
   })
 
-  test("N1: a fresh start of a goal from its previous run's own session inherits that run's lead run, never the session's other goals", async () => {
+  test("N1, R1: an engine handoff of a goal from a session that worked its previous run inherits that run's lead run; the bin and the actor never do", async () => {
     const p = project("g", goal(FILE))
     p.writeGoal("lead2", goal(FILE, "", "host", { intent: "audit the billing exports", outcome: "every export audited" }).replace("id: g", "id: lead2").replace("title: probe", "title: billing audit"))
-    p.runOnDisk("lead2", { sessionID: "ses_x", runId: "run_b", workers: ["ses_l"] })
+    p.runOnDisk("lead2", { sessionID: "ses_x", runId: "run_b", provenance: { actor: "ses_l" } })
     // g's previous run, worked by ses_l and recorded as a worker of run_root, finished
     p.runOnDisk("g", { sessionID: "ses_l", runId: "run_l0", status: "complete", parentSessionID: "ses_root", parentRun: { id: "run_root", source: "local" } })
-    const continued = await ask(p.ports(), { sessionID: "ses_l2", parentSessionID: "ses_l" })
+    const continued = await ask(p.ports(), { sessionID: "ses_l2", parentSessionID: "ses_l", engineHandoff: true })
     expect(continued.ok && continued.state.parentRun).toEqual({ id: "run_root", source: "local" })
+    // the same start from the bin (no engine handoff) resolves fresh: ses_l's running lead
+    const fresh = await ask(p.ports(), { sessionID: "ses_l2", parentSessionID: "ses_l" })
+    expect(fresh.ok && fresh.state.parentRun).toEqual({ id: "run_b", source: "local" })
     // a previous run with no lead run gives none, not lead2
     p.runOnDisk("g", { sessionID: "ses_l", runId: "run_l1", status: "complete" })
-    const top = await ask(p.ports(), { sessionID: "ses_l3", parentSessionID: "ses_l" })
+    const top = await ask(p.ports(), { sessionID: "ses_l3", parentSessionID: "ses_l", engineHandoff: true })
     expect(top.ok && top.state.parentRun).toEqual({ id: null, source: "none" })
+    // R1: a re-dispatched worker whose previous run only names ses_l as actor (M4 bin path) gets the new lead, never the old one
+    p.runOnDisk("g", { sessionID: "ses_w1", runId: "run_w1", status: "complete", parentSessionID: "ses_l", parentRun: { id: "run_a", source: "local" }, provenance: { actor: "ses_l" } })
+    for (const engineHandoff of [undefined, true] as const) {
+      const again = await ask(p.ports(), { sessionID: "ses_w2", parentSessionID: "ses_l", actor: { sessionID: "ses_l" }, ...(engineHandoff ? { engineHandoff } : {}) })
+      expect(again.ok && again.state.parentRun).toEqual({ id: "run_b", source: "local" })
+    }
+  })
+
+  test("R2: a lead dispatching three concurrent workers from its ses_ shell records its run for every one", async () => {
+    const p = project("g", goal(FILE))
+    p.writeGoal("lead", goal(FILE, "", "host", { intent: "coordinate the release workers", outcome: "every worker merged" }).replace("id: g", "id: lead").replace("title: probe", "title: release lead"))
+    p.runOnDisk("lead", { sessionID: "host_l", runId: "run_l", provenance: { actor: "ses_L" } })
+    const words = ["migrate kafka consumer offsets", "rewrite postgres vacuum scheduler", "translate onboarding emails spanish"]
+    for (const [n, words_] of words.entries()) {
+      const slug = `w${n + 1}`
+      p.writeGoal(slug, goal(FILE, "", "host", { intent: words_, outcome: `${words_} verified` }).replace("id: g", `id: ${slug}`).replace("title: probe", `title: ${words_}`))
+      const admitted = await ask(p.ports(), { slug, sessionID: `host_w${n + 1}`, parentSessionID: "ses_L", actor: { sessionID: "ses_L" } })
+      expect(admitted.ok && admitted.state.parentRun).toEqual({ id: "run_l", source: "local" })
+      if (!admitted.ok) return
+      expect(commitStart(p.ports(), admitted, { sessionID: `host_w${n + 1}`, source: "command", actor: { sessionID: "ses_L" }, provenance: { actor: "ses_L" } }).ok).toBe(true)
+      expect(p.store.readRun(slug)).toMatchObject({ status: "running", parentSessionID: "ses_L", provenance: { actor: "ses_L" } })
+    }
   })
 })

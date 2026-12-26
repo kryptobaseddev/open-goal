@@ -1636,7 +1636,8 @@ export class GoalApp {
       slug,
       sessionID,
       // T263 round 2: handoff.fromSessionID goes through the shared self-parent guard in admitStart.
-      ...(options.handoff?.fromSessionID ? { parentSessionID: options.handoff.fromSessionID } : {}),
+      // T398 (R1): only this engine handoff inherits the previous run's lead run; the bin never does.
+      ...(options.handoff?.fromSessionID ? { parentSessionID: options.handoff.fromSessionID, engineHandoff: true as const } : {}),
       source,
       adapter: { capabilities: this.adapter.capabilities, identity: () => this.adapter.identity({ version: this.packageVersion }) },
       expectedLock: options.expectedLock,

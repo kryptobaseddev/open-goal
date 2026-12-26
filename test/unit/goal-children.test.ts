@@ -151,14 +151,23 @@ test("T398: a parent session resolves to its one running goal, here or machine-w
   const run = (slug: string, runId: string, sessionID: string, status: RunState["status"], over: Partial<RunState> = {}) => ({ slug, runId, sessionID, status, ...over }) as RunState
   const none = () => [] as RunState[]
   expect(resolveParentRun("L", [run("lead", "rL", "L", "running"), run("done", "rD", "L", "complete")], none, "w1")).toEqual({ ok: true, parentRun: { id: "rL", source: "local" } })
-  expect(resolveParentRun("L", [run("lead", "rL", "X", "running", { workers: ["L"] })], none, "w1")).toEqual({ ok: true, parentRun: { id: "rL", source: "local" } })
+  expect(resolveParentRun("L2", [run("lead", "rL", "X", "running", { handoff: { fromSessionID: "X", toSessionID: "L2" } })], none, "w1")).toEqual({ ok: true, parentRun: { id: "rL", source: "local" } })
+  // R2: a session that only worked a goal (workers[]) does not drive it as its lead
+  expect(resolveParentRun("L", [run("lead", "rL", "X", "running", { workers: ["L"] })], none, "w1")).toEqual({ ok: true, parentRun: { id: null, source: "none" } })
   // H-A: two running goals the session drives: recorded as ambiguous with no id, never a guess
-  expect(resolveParentRun("L", [run("lead1", "rL1", "L", "running"), run("lead2", "rL2", "X", "running", { workers: ["L"] })], none, "w1")).toEqual({ ok: true, parentRun: { id: null, source: "ambiguous" } })
+  expect(resolveParentRun("L", [run("lead1", "rL1", "L", "running"), run("lead2", "rL2", "X", "running", { handoff: { fromSessionID: "X", toSessionID: "L" } })], none, "w1")).toEqual({ ok: true, parentRun: { id: null, source: "ambiguous" } })
+  // R2: the lead's own running workers, started with the lead's ses_ id as parent and actor, are its children, not candidates
+  const kids = [1, 2, 3].map((n) => run(`w${n}`, `r${n}`, `S${n}`, "running", { parentSessionID: "ses_L", provenance: { actor: "ses_L" } }))
+  const ses = run("lead", "rL", "hL", "running", { provenance: { actor: "ses_L" } })
+  expect(resolveParentRun("ses_L", [ses, ...kids], none, "w4")).toEqual({ ok: true, parentRun: { id: "rL", source: "local" } })
+  // and a run pointing at a candidate by parentRun (or at its session) is a child, wherever its parentSessionID points
+  expect(resolveParentRun("ses_L", [ses, run("n", "rN", "hN", "running", { parentRun: { id: "rL", source: "flag" }, provenance: { actor: "ses_L" } })], none, "w4")).toEqual({ ok: true, parentRun: { id: "rL", source: "local" } })
+  expect(resolveParentRun("ses_L", [ses, run("n", "rN", "hN", "running", { parentSessionID: "hL", provenance: { actor: "ses_L" } })], none, "w4")).toEqual({ ok: true, parentRun: { id: "rL", source: "local" } })
   expect(resolveParentRun("L", [], none, "w1")).toEqual({ ok: true, parentRun: { id: null, source: "none" } })
   expect(resolveParentRun("ses_c", [run("lead", "rL", "L", "running", { provenance: { actor: "ses_c" } })], none, "w1")).toMatchObject({ parentRun: { id: "rL" } })
   expect(resolveParentRun("L", [], () => [run("far", "rF", "L", "running")], "w1")).toEqual({ ok: true, parentRun: { id: "rF", source: "lineage" } })
   // N2: a local goal never shadows a lead elsewhere: judged together, two candidates are ambiguous
-  expect(resolveParentRun("L", [run("side", "rS", "Y", "running", { workers: ["L"] })], () => [run("lead", "rL", "L", "running")], "w")).toEqual({ ok: true, parentRun: { id: null, source: "ambiguous" } })
+  expect(resolveParentRun("L", [run("side", "rS", "L", "running")], () => [run("lead", "rL", "L", "running")], "w")).toEqual({ ok: true, parentRun: { id: null, source: "ambiguous" } })
   // a local run seen again machine-wide is one candidate; the starting slug's own run is never one (named or not)
   expect(resolveParentRun("L", [run("lead", "rL", "L", "running")], () => [run("lead", "rL", "L", "running")], "w")).toEqual({ ok: true, parentRun: { id: "rL", source: "local" } })
   expect(resolveParentRun("S-w", [run("w", "r0", "S-w", "running")], () => [run("w", "r0", "S-w", "running")], "w", "r0").ok).toBe(false)
@@ -167,13 +176,14 @@ test("T398: a parent session resolves to its one running goal, here or machine-w
   expect(resolveParentRun("L", [], () => [run("far", "rF", "L", "running")], "w1", "rF")).toEqual({ ok: true, parentRun: { id: "rF", source: "flag" } })
   const refused: Array<[RunState[], string]> = [[[], "nope"], [[run("done", "rD", "L", "complete")], "rD"], [[run("other", "rO", "X", "running")], "rO"]]
   for (const [local, named] of refused) expect(resolveParentRun("L", local, none, "w1", named).ok).toBe(false)
-  // Item 4: the machine-wide port honours the handoff's from-session and a CLEO ses_ actor
+  // Item 4, R2: the machine-wide port honours the handoff's target and a CLEO ses_ actor; the from-session no longer drives it
   const data = lineage({ "/b": [seen("lead", "rL", "L2", { handoff: { fromSessionID: "L", toSessionID: "L2" } }), seen("old", "rO", "L")] })
   const states: Record<string, RunState> = {
     lead: run("lead", "rL", "L2", "running", { handoff: { fromSessionID: "L", toSessionID: "L2" }, provenance: { actor: "ses_c" } }),
     old: run("old", "rO", "L", "complete"),
   }
-  expect(runsDrivenInLineage("L", data, (_p, slug) => states[slug]).map((r) => r.runId)).toEqual(["rL"])
+  expect(runsDrivenInLineage("L2", data, (_p, slug) => states[slug]).map((r) => r.runId)).toEqual(["rL"])
+  expect(runsDrivenInLineage("L", data, (_p, slug) => states[slug]).map((r) => r.runId)).toEqual([])
   expect(runsDrivenInLineage("ses_c", data, (_p, slug) => states[slug]).map((r) => r.runId)).toEqual(["rL"])
   expect(ledgerCompletes([{ type: "start", runId: "r1" }, { type: "complete" }, { type: "start", runId: "r2" }], "r1")).toBe(true)
   expect(ledgerCompletes([{ type: "start", runId: "r1" }, { type: "complete", runId: "r0" }], "r1")).toBe(false)

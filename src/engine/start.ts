@@ -66,6 +66,8 @@ export type StartRequest = {
   parentSessionID?: string
   /** T398: --parent-run, checked here after the rehearsal (E_PARENT_RUN when it is not a running goal the parent drives); absent: inherited or resolved. Kept only with a parent session. */
   parentRunId?: string
+  /** T398 (R1): set only by the in-process engine's fresh-start handoff (app.ts), never by the bin: then a start from a session that worked the goal's previous run inherits that run's lead run (parent-run.ts continuedRun). */
+  engineHandoff?: true
   source: StartSurface
   adapter: Pick<HarnessAdapter, "capabilities" | "identity">
   actor?: StartActor
@@ -243,15 +245,15 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
   const state = initialRun(contract, { sessionID, runId: runId(), lock, commit: headCommit(exec), harness: request.adapter.identity() })
   // T263 round 2: one self-parent guard shared by the bin and the in-process start: a session is never its own parent.
   if (request.parentSessionID && request.parentSessionID !== sessionID) state.parentSessionID = request.parentSessionID
-  // T398: and which run of the parent it was, judged here, after every await: --parent-run, checked; else, for a
-  // continuation of the goal's previous run, that run's lead run; else the parent session's one running goal, here and
+  // T398: and which run of the parent it was, judged here, after every await: --parent-run, checked; else, for an
+  // engine handoff of the goal's previous run from a session that worked it, that run's lead run; else the parent session's one running goal, here and
   // on the machine together. Several or none is recorded as such, with no id, so no session match stands in for it later.
   if (state.parentSessionID) {
     const parent = state.parentSessionID
     const local = [...runs.values(), ...store.slugs().flatMap((other) => store.readRun(other) ?? [])]
     const machine = () => ports.parentRuns?.(parent) ?? []
     const previous = [...runs.values()].find((run) => run.slug === slug) ?? store.readRun(slug) ?? store.readRun(slug, { archived: true })
-    const inherited = request.parentRunId === undefined ? continuedRun(parent, previous) : undefined
+    const inherited = request.engineHandoff && request.parentRunId === undefined ? continuedRun(parent, previous) : undefined
     const resolved = inherited ? undefined : resolveParentRun(parent, local, machine, slug, request.parentRunId)
     if (resolved && !resolved.ok) return refuse("E_PARENT_RUN", `Refused to start "${slug}": ${resolved.reason}; no run was created.`)
     state.parentRun = inherited ?? (resolved as { parentRun: ParentRun }).parentRun

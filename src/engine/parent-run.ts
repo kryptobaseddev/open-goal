@@ -16,9 +16,9 @@ type SessionBearer = Pick<RunState, "slug" | "runId" | "sessionID" | "workers" |
 export const isCleoSession = (id: string | undefined): id is string => !!id && id.startsWith("ses_")
 
 /**
- * Every session that speaks for this run as a lead: the sessions that worked it (authority.ts workerSessions), the
- * session a fresh start handed it off from, and the CLEO session its start recorded as actor (a worker started from a
- * CLEO shell whose host variables were ambiguous records that id as its parent).
+ * Every session tied to this run as a lead, for matching legacy workers by session (children.ts): the sessions that
+ * worked it (authority.ts workerSessions), the session a fresh start handed it off from, and the CLEO session its start
+ * recorded as actor (a worker started from a CLEO shell whose host variables were ambiguous records that id as its parent).
  */
 export function leadSessions(run: SessionBearer): Set<string> {
   const sessions = workerSessions(run)
@@ -28,8 +28,15 @@ export function leadSessions(run: SessionBearer): Set<string> {
   return sessions
 }
 
-/** Whether `parent` speaks for this run as a lead (leadSessions). */
-export const drivenBy = (run: SessionBearer, parent: string): boolean => leadSessions(run).has(parent)
+/**
+ * T398 (R2): whether `parent` drives this run as its lead, so a start naming `parent` may record it: the run's own
+ * session, the session a handoff moved it to, or the CLEO `ses_` id its start recorded as actor when the run was not
+ * itself started as a child of `parent`. A session that only worked it (`workers[]`) or handed it off does not.
+ */
+export function drivenBy(run: SessionBearer, parent: string): boolean {
+  if (run.sessionID === parent || run.handoff?.toSessionID === parent) return true
+  return isCleoSession(parent) && run.provenance?.actor === parent && run.parentSessionID !== parent
+}
 
 const unique = (ids: Iterable<string>): string[] => [...new Set(ids)]
 
@@ -42,7 +49,7 @@ export function runsDrivenInLineage(parent: string, lineage: LineageData, readRu
   for (const [project, entry] of Object.entries(lineage.projects))
     for (const [slug, runs] of Object.entries(entry.runs))
       for (const row of Object.values(runs)) {
-        if (!isCleoSession(parent) && !leadSessions(row).has(parent)) continue
+        if (!isCleoSession(parent) && row.sessionID !== parent && row.handoff?.toSessionID !== parent) continue
         const run = readRun(project, slug, row.runId)
         if (run && run.runId === row.runId && !isTerminal(run.status) && drivenBy(run, parent)) found.push(run)
       }
@@ -51,15 +58,22 @@ export function runsDrivenInLineage(parent: string, lineage: LineageData, readRu
 
 /**
  * The lead run a start with parent session `parent` records, judged over the project's runs and the machine's together
- * (a local goal never shadows a lead elsewhere). Candidates are the running goals `parent` drives, the starting goal's
- * own slug excluded. `--parent-run` (`named`) must be one of them, else it is refused. Otherwise one candidate is
+ * (a local goal never shadows a lead elsewhere). Candidates are the running goals `parent` drives (drivenBy), the
+ * starting goal's own slug excluded, less `parent`'s children (R2): a run whose own parentSessionID is `parent`, or
+ * whose parentRun or parentSessionID points at another candidate, is a worker, never a lead. `--parent-run` (`named`) must be one of them, else it is refused. Otherwise one candidate is
  * recorded (`local` when it is in the project, else `lineage`); several are `ambiguous` and none is `none`, both
  * with a null id, never a guess.
  */
 export function resolveParentRun(parent: string, local: Iterable<RunState>, machine: () => RunState[], startingSlug: string, named?: string): { ok: true; parentRun: ParentRun } | { ok: false; reason: string } {
   const driven = (run: RunState) => run.slug !== startingSlug && !isTerminal(run.status) && drivenBy(run, parent)
-  const here = unique([...local].filter(driven).map((run) => run.runId))
-  const all = unique([...here, ...machine().filter(driven).map((run) => run.runId)])
+  const localRuns = [...local].filter(driven)
+  const pool = [...localRuns, ...machine().filter(driven)]
+  const pointsAt = (run: RunState, lead: RunState) =>
+    lead.runId !== run.runId && ((!!run.parentRun?.id && run.parentRun.id === lead.runId) || (!!run.parentSessionID && (run.parentSessionID === lead.sessionID || run.parentSessionID === lead.handoff?.toSessionID)))
+  const child = (run: RunState) => run.parentSessionID === parent || pool.some((lead) => pointsAt(run, lead))
+  const leads = new Set(pool.filter((run) => !child(run)).map((run) => run.runId))
+  const here = unique(localRuns.map((run) => run.runId).filter((id) => leads.has(id)))
+  const all = unique([...here, ...leads])
   if (named !== undefined)
     return all.includes(named) ? { ok: true, parentRun: { id: named, source: "flag" } } : { ok: false, reason: `--parent-run ${named} is not a running goal driven by the parent session ${parent}` }
   if (all.length === 1) return { ok: true, parentRun: { id: all[0]!, source: here.includes(all[0]!) ? "local" : "lineage" } }
@@ -67,12 +81,13 @@ export function resolveParentRun(parent: string, local: Iterable<RunState>, mach
 }
 
 /**
- * T398 (N1): the run a start continues, when it is one: the goal's previous run (live, held or archived), started again
- * from one of that run's own sessions (a fresh-start handoff, or a worker restarting its goal). Such a start inherits the
- * previous run's lead run instead of resolving the from-session's other goals; a previous run with none gives `none`.
+ * T398 (N1, R1): the lead run an engine handoff inherits: the goal's previous run (live, held or archived), handed off by
+ * the in-process engine from one of the sessions that worked it (workerSessions; never its actor). Such a start inherits
+ * the previous run's lead run instead of resolving the from-session's other goals; a previous run with none gives
+ * `none`. admitStart asks only on an engine handoff (StartRequest.engineHandoff); the bin never sets it.
  */
 export function continuedRun(parent: string, previous: RunState | undefined): ParentRun | undefined {
-  if (!previous || !leadSessions(previous).has(parent)) return undefined
+  if (!previous || !workerSessions(previous).has(parent)) return undefined
   return previous.parentRun ? { ...previous.parentRun } : { id: null, source: "none" }
 }
 
