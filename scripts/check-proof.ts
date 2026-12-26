@@ -480,7 +480,7 @@ export const checkProof = (path: string, repoRoot: string = REPO): string[] => {
           }
           // Continuation text: archived drive prompt and saved screen must equal it.
           const cont = delivery?.driverContinuation
-          const contText = typeof cont?.textDelivered === "string" ? cont.textDelivered : ""
+          const contText: string = typeof cont?.textDelivered === "string" ? cont.textDelivered : ""
           if (!contText.trim()) errors.push("driven Kimi proof has no harnessRun.delivery.driverContinuation.textDelivered")
           else {
             if (Number(cont?.turn) !== driveTurn) errors.push("driven Kimi driver continuation turn differs from the drive turn")
