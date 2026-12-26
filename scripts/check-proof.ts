@@ -1,19 +1,25 @@
 // Re-checks every committed proof under docs/proofs/*.json:
 // - store archive exists, every file matches its sha256/bytes and SHA256SUMS, and no unlisted file is present;
-// - the scratch git repository bundle is archived, hashed and listed, and its refs are readable;
-// - the ledger sequence matches the run's stage even for red proofs (a complete run needs >=2 turns/admits,
-//   >=2 claims, >=2 verify-starts, complete after the last verify-start; a continuation-blocked run needs its
-//   first turn, claim, verify-start and continuation-unsupported, and no complete);
+// - the scratch git repository bundle is archived, hashed and listed, its refs are readable, and every object in
+//   its history is scanned for owner home paths, per-user temp paths and sensitive env key names;
+// - the compressed CLEO database is integrity-valid, has no commits-table rows and leaks no owner identity/email/path;
+// - every committed text artifact carries no home/temp path or sensitive env key name;
+// - proof JSON inline copies match the archived files (ledger.jsonl, run.json, cleo-task.json, hook observations,
+//   proof-facts.json), so flipping a top-level field is detected;
+// - the ledger sequence matches the run's supported blocker stage (complete/close or continuation), and a blocker at
+//   any other stage is FAIL because it has no sequence rules;
 // - outcome.json (for a complete run) is built from the archived host verification evidence after the host
 //   verified, matches that verdict and the contract checks, and is absent for unfinished runs;
 // - hook observations carry only allow-listed env key names with redacted values, and AGY/Claude/Codex live
 //   hook checks run for every proof at the close stage, not only ok:true;
-// - committed text artifacts contain no absolute home path;
+// - disclosures record the close environment and Kimi's stdout-discarding hook wrapper;
 // - for ok:true, the task export is done and cleo goal close completed the task.
 // Exits 1 if any proof is invalid or still red (ok:false, e.g. blocked by T401/T15833).
 import { createHash } from "node:crypto"
-import { existsSync, readFileSync, readdirSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { homedir, tmpdir, userInfo } from "node:os"
+import { basename, join, resolve } from "node:path"
+import { gunzipSync } from "node:zlib"
 import { parseContract } from "../src/contract/parse"
 import { PROOF_ENV_ALLOWLIST, REDACTED, privacyLeaks } from "./proof-privacy"
 
@@ -21,6 +27,7 @@ const REPO = resolve(join(import.meta.dir, ".."))
 const sha256 = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex")
 const ALLOWED_ENV_KEYS = new Set<string>(PROOF_ENV_ALLOWLIST)
 const BINARY_ARCHIVE = /\.(?:gz|bundle|db|db-wal|db-shm|sqlite)$/
+const outText = (value: unknown) => (Buffer.isBuffer(value) || value instanceof Uint8Array ? Buffer.from(value).toString("utf8") : String(value ?? ""))
 
 type StoredFile = { path: string; sha256: string; bytes: number }
 
@@ -81,6 +88,92 @@ const outcomeEvidenceFor = (check: any): Record<string, unknown> | null => {
   }
 }
 
+const ownerIdentityTokens = (): string[] => {
+  const tokens = new Set<string>()
+  try {
+    const home = homedir()
+    if (home) tokens.add(basename(home))
+  } catch {}
+  try {
+    const user = userInfo().username
+    if (user) tokens.add(user)
+  } catch {}
+  for (const key of ["user.name", "user.email"]) {
+    const r = Bun.spawnSync(["git", "config", key], { cwd: REPO, stdout: "pipe", stderr: "pipe" })
+    const v = outText(r.stdout).trim()
+    if (v) tokens.add(v)
+  }
+  return [...tokens].filter((t) => t.length >= 3)
+}
+
+/** Unpack a proof-repo.bundle into a temp clone and scan every object in its history for private data. */
+const scanBundle = (bundlePath: string, bundleName: string): string[] => {
+  const errors: string[] = []
+  const temp = mkdtempSync(join(tmpdir(), "ocg-bundle-check-"))
+  try {
+    const clone = Bun.spawnSync(["git", "clone", "--quiet", bundlePath, temp], { cwd: REPO, stdout: "pipe", stderr: "pipe" })
+    if (clone.exitCode !== 0) return [`git clone of archived bundle ${bundleName} failed: ${outText(clone.stderr).trim().slice(0, 300)}`]
+    const listed = Bun.spawnSync(["git", "-C", temp, "cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)"], { stdout: "pipe", stderr: "pipe" })
+    if (listed.exitCode !== 0) return [`git cat-file --batch-all-objects failed for ${bundleName}: ${outText(listed.stderr).trim().slice(0, 300)}`]
+    const seen = new Set<string>()
+    for (const line of outText(listed.stdout).split("\n")) {
+      const [sha, type] = line.trim().split(/\s+/)
+      if (!sha || !type) continue
+      const cat = Bun.spawnSync(["git", "-C", temp, "cat-file", type, sha], { stdout: "pipe", stderr: "pipe" })
+      if (cat.exitCode !== 0) {
+        errors.push(`bundle ${bundleName} object ${sha.slice(0, 12)} (${type}) could not be read`)
+        continue
+      }
+      const text = outText(cat.stdout)
+      for (const leak of privacyLeaks(text)) {
+        const message = `bundle ${bundleName} ${type} ${sha.slice(0, 12)} ${leak}`
+        if (!seen.has(message)) {
+          seen.add(message)
+          errors.push(message)
+        }
+      }
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+  return errors
+}
+
+/** Inspect the archived CLEO SQLite snapshot for commits-table rows, owner identity/email and path/env leaks. */
+const scanDatabase = (filePath: string, compressed: boolean): string[] => {
+  const errors: string[] = []
+  const label = basename(filePath)
+  let bytes: Buffer
+  try {
+    const raw = readFileSync(filePath)
+    bytes = compressed ? gunzipSync(raw) : raw
+  } catch (error) {
+    return [`${label} cannot be decompressed: ${error instanceof Error ? error.message : String(error)}`]
+  }
+  const text = bytes.toString("utf8")
+  for (const leak of privacyLeaks(text)) errors.push(`${label} ${leak}`)
+  for (const token of ownerIdentityTokens()) {
+    if (text.includes(token)) errors.push(`${label} contains owner identity (${token.slice(0, 40)})`)
+  }
+  const email = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.exec(text)
+  if (email) errors.push(`${label} contains an email address (${email[0]})`)
+  const temp = mkdtempSync(join(tmpdir(), "ocg-db-check-"))
+  try {
+    const dbPath = join(temp, "cleo.db")
+    writeFileSync(dbPath, bytes)
+    const integrity = Bun.spawnSync(["sqlite3", dbPath, "PRAGMA integrity_check;"], { stdout: "pipe", stderr: "pipe" })
+    if (integrity.exitCode !== 0 || outText(integrity.stdout).trim() !== "ok") errors.push(`${label} failed sqlite PRAGMA integrity_check`)
+    const hasTable = Bun.spawnSync(["sqlite3", dbPath, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='commits';"], { stdout: "pipe", stderr: "pipe" })
+    if (hasTable.exitCode === 0 && outText(hasTable.stdout).trim() !== "0") {
+      const rows = Bun.spawnSync(["sqlite3", dbPath, "SELECT count(*) FROM commits;"], { stdout: "pipe", stderr: "pipe" })
+      if (rows.exitCode !== 0 || outText(rows.stdout).trim() !== "0") errors.push(`${label} commits table has ${outText(rows.stdout).trim() || "unknown"} row(s)`)
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+  return errors
+}
+
 const checkProof = (path: string): string[] => {
   const errors: string[] = []
   try {
@@ -95,6 +188,7 @@ const checkProof = (path: string): string[] => {
     if (!proofRead.ok) return [`proof JSON is invalid: ${proofRead.error}`]
     const proof = proofRead.value
     const harness = String(proof?.harness ?? "?")
+    if (proof?.schemaVersion !== 1) errors.push("proof schemaVersion is not 1")
     if (!Array.isArray(proof.blockers)) errors.push("blockers must be an array")
     if (!proof.openGoal || typeof proof.openGoal.commit !== "string") errors.push("missing openGoal metadata")
     else {
@@ -145,7 +239,7 @@ const checkProof = (path: string): string[] => {
       for (const p of actual) if (sums.get(p) !== listedByPath.get(p)?.sha256) errors.push(`SHA256SUMS mismatch for ${p}`)
       for (const p of sums.keys()) if (!actual.includes(p!)) errors.push(`SHA256SUMS lists missing file ${p}`)
     }
-    // Scratch git repository bundle.
+    // Scratch git repository bundle: presence/hash/refs plus history/tree content scans.
     let bundleHeads = ""
     if (!proof.repo || typeof proof.repo !== "object") errors.push("proof.repo bundle metadata missing")
     else {
@@ -160,14 +254,22 @@ const checkProof = (path: string): string[] => {
           if (proof.repo.sha256 !== sha256(bytes)) errors.push(`bundle sha256 mismatch: ${bundleName}`)
           if (!listedByPath.has(bundleName) || !actual.includes(bundleName)) errors.push(`bundle ${bundleName} is not listed in store files/SHA256SUMS`)
           const heads = Bun.spawnSync(["git", "bundle", "list-heads", bundlePath], { cwd: dir, stdout: "pipe", stderr: "pipe" })
-          if (heads.exitCode !== 0) errors.push(`git bundle list-heads failed for ${bundleName}: ${String(heads.stderr ?? "").trim().slice(0, 300)}`)
+          if (heads.exitCode !== 0) errors.push(`git bundle list-heads failed for ${bundleName}: ${outText(heads.stderr).trim().slice(0, 300)}`)
           else {
-            bundleHeads = String(heads.stdout ?? "").trim()
+            bundleHeads = outText(heads.stdout).trim()
             if (!bundleHeads) errors.push(`archived git bundle ${bundleName} contains no refs`)
           }
+          for (const error of scanBundle(bundlePath, bundleName)) errors.push(error)
         }
       }
     }
+    // Archived CLEO DB snapshot: commits-table rows and owner identity/email/path/env leaks.
+    const dbGz = join(dir, "cleo.db.gz")
+    const dbRaw = join(dir, "cleo.db")
+    if (existsSync(dbGz)) for (const error of scanDatabase(dbGz, true)) errors.push(error)
+    else if (existsSync(dbRaw)) for (const error of scanDatabase(dbRaw, false)) errors.push(error)
+    else errors.push("archived cleo database snapshot (cleo.db.gz) missing")
+
     // Work artifacts and their hashes.
     for (const [key, file] of [["proofSha256", "proof.txt"], ["secondSha256", "second.txt"], ["outcomeSha256", "outcome.json"]] as const) {
       const expected = proof.artifacts?.[key]
@@ -181,9 +283,39 @@ const checkProof = (path: string): string[] => {
     const ledgerPath = join(dir, "ledger.jsonl")
     const runPath = join(dir, "run.json")
     const taskPath = join(dir, "cleo-task.json")
+    const factsPath = join(dir, "proof-facts.json")
     if (!existsSync(ledgerPath) || !existsSync(runPath) || !existsSync(taskPath)) {
       errors.push("store missing ledger.jsonl, run.json or cleo-task.json")
       return errors
+    }
+    if (!existsSync(factsPath)) errors.push("store missing proof-facts.json")
+    else {
+      const factsRead = readJson(factsPath)
+      if (!factsRead.ok) errors.push(`proof-facts.json is invalid JSON: ${factsRead.error}`)
+      else {
+        const facts = factsRead.value
+        const keys = [
+          "harness",
+          "harnessVersion",
+          "slug",
+          "runId",
+          "lock",
+          "sessionID",
+          "recordedHarness",
+          "goal",
+          "ledger",
+          "cleo",
+          "hookObservations",
+          "harnessRun",
+          "blockers",
+          "disclosures",
+        ]
+        for (const key of keys) {
+          const inProof = proof[key] === undefined ? null : proof[key]
+          const inFacts = facts?.[key] === undefined ? null : facts?.[key]
+          if (JSON.stringify(inProof) !== JSON.stringify(inFacts)) errors.push(`proof JSON ${key} differs from archived proof-facts.json`)
+        }
+      }
     }
     const ledgerRead = parseLedger(readFileSync(ledgerPath, "utf8"))
     if (!ledgerRead.ok) {
@@ -200,7 +332,20 @@ const checkProof = (path: string): string[] => {
     const events = ledgerRead.events
     const run = runRead.value
     const taskExport = taskRead.ok ? taskRead.value : null
-    if (proof.runId && run.runId !== proof.runId) errors.push(`runId mismatch: proof ${proof.runId} vs run ${run.runId}`)
+    const task = taskExport?.data?.task
+    // Cross-check top-level inline copies directly against archived store sources too.
+    if (JSON.stringify(proof.ledger ?? null) !== JSON.stringify(events)) errors.push("proof JSON ledger differs from archived ledger.jsonl")
+    if ((proof.runId ?? null) !== (run.runId ?? null)) errors.push(`runId mismatch: proof ${proof.runId} vs run ${run.runId}`)
+    if ((proof.lock ?? null) !== (run.lock ?? null)) errors.push("proof JSON lock differs from run.json lock")
+    if ((proof.sessionID ?? null) !== (run.sessionID ?? null)) errors.push("proof JSON sessionID differs from run.json sessionID")
+    if ((proof.goal?.status ?? null) !== (run.status ?? null)) errors.push("proof JSON goal.status differs from run.json status")
+    if (JSON.stringify(proof.goal?.verdict ?? null) !== JSON.stringify(run.verdict ?? null)) errors.push("proof JSON goal.verdict differs from run.json verdict")
+    if (JSON.stringify(proof.goal?.criteria ?? null) !== JSON.stringify(run.criteria ?? null)) errors.push("proof JSON goal.criteria differs from run.json criteria")
+    if (JSON.stringify(proof.recordedHarness ?? null) !== JSON.stringify(run.harness ?? null)) errors.push("proof JSON recordedHarness differs from run.json harness")
+    if (task) {
+      if ((proof.cleo?.taskStatus ?? null) !== (task.status ?? null)) errors.push("proof JSON cleo.taskStatus differs from archived cleo-task.json")
+      if (JSON.stringify(proof.cleo?.verification ?? null) !== JSON.stringify(task.verification ?? null)) errors.push("proof JSON cleo.verification differs from archived cleo-task.json")
+    }
     const startIndex = events.findIndex((e) => e?.type === "start")
     if (startIndex === -1) errors.push("ledger has no start")
     else if (events[startIndex]?.runId !== run.runId) errors.push("ledger start runId differs from run.json")
@@ -211,10 +356,15 @@ const checkProof = (path: string): string[] => {
     const claims = events.filter((e) => e?.type === "claim").length
     const verifyStarts = events.filter((e) => e?.type === "verify-start").length
     const completes = events.filter((e) => e?.type === "complete").length
-    const task = taskExport?.data?.task
     const blockers: any[] = Array.isArray(proof.blockers) ? proof.blockers : []
+    if (proof.ok !== (blockers.length === 0)) errors.push("proof.ok does not match whether blockers is empty")
     const closeStage = blockers.some((b) => b?.stage === "close")
     const continuationStage = blockers.some((b) => b?.stage === "continuation")
+    const blockerStages = [...new Set(blockers.map((b) => String(b?.stage)))]
+    for (const stage of blockerStages) {
+      if (!["close", "continuation"].includes(stage)) errors.push(`blocker stage ${stage} has no sequence rules; refusing to mark verified`)
+    }
+    if (closeStage && continuationStage) errors.push("proof has both close and continuation blockers")
     const runComplete = run.status === "complete" && run.verdict?.passed === true
     const completeStage = proof.ok === true || runComplete || closeStage
     const claimIdx = events.flatMap((e, i) => (e?.type === "claim" ? [i] : []))
@@ -240,6 +390,20 @@ const checkProof = (path: string): string[] => {
       if (!events.some((e) => e?.type === "continuation-unsupported")) errors.push("continuation-blocked proof has no continuation-unsupported in ledger")
       if (runComplete) errors.push("continuation-blocked run is complete/passed")
       if (claimIdx.length && verifyIdx.length && claimIdx[0]! >= verifyIdx[0]!) errors.push("first claim does not precede first verify-start")
+    }
+    // Disclosures must be present on every proof.
+    if (!proof.disclosures || typeof proof.disclosures !== "object") errors.push("proof.disclosures missing")
+    else {
+      const ce = proof.disclosures.closeEnv
+      if (!ce || ce.CLEO_AGENT_ROLE !== "orchestrator" || ce.CLEO_ASK_ENFORCE !== "off" || ce.CLEO_HEAVY_COMMAND_HOOK !== "off") {
+        errors.push("proof.disclosures.closeEnv does not record the host close environment")
+      }
+      if (harness === "kimi") {
+        const w = proof.disclosures.hookWrapper
+        if (!w || typeof w !== "object" || w.command !== "cleo hook stop --provider kimi" || w.detached !== true || w.stdout !== "discarded" || w.stderr !== "discarded") {
+          errors.push("Kimi proof.disclosures.hookWrapper does not record the stdout-discarding Python wrapper")
+        }
+      }
     }
     // Outcome: built from the host verdict after verification for complete runs, absent before completion.
     const outcomePath = join(dir, "outcome.json")
@@ -342,6 +506,7 @@ const checkProof = (path: string): string[] => {
           else observations.push(parsed.value)
         }
         if (!observations.length) errors.push("hook observations empty")
+        if (JSON.stringify(proof.hookObservations ?? null) !== JSON.stringify(observations)) errors.push("proof JSON hookObservations differ from archived hook-observations.jsonl")
         for (const o of observations) {
           const env = o.env && typeof o.env === "object" && !Array.isArray(o.env) ? o.env : {}
           const envKeys = Object.keys(env)
@@ -369,6 +534,8 @@ const checkProof = (path: string): string[] => {
           if (!observations.some((o) => o.decision === "block")) errors.push(`${harness} hook never emitted the native continuation block`)
         }
       }
+    } else if (proof.hookObservations !== undefined) {
+      errors.push("OpenCode proof unexpectedly carries hookObservations")
     } else if ((completeStage || proof.ok) && (run.harness?.name !== "opencode" || proof.recordedHarness?.name !== "opencode")) {
       errors.push("OpenCode run did not record harness opencode")
     }
@@ -396,9 +563,9 @@ for (const file of files) {
     console.log(`FAIL ${label}: ${errors.join("; ")}`)
   } else if (!proof.ok) {
     red++
-    console.log(`BLOCKED ${proof.harness}: ${proof.blockers.map((b: any) => `${b.stage}/${b.code}${b.blockedBy ? ` (${b.blockedBy})` : ""}`).join(", ")} — store/hashes/bundle/ledger sequence/outcome+observations verified`)
+    console.log(`BLOCKED ${proof.harness}: ${proof.blockers.map((b: any) => `${b.stage}/${b.code}${b.blockedBy ? ` (${b.blockedBy})` : ""}`).join(", ")} — store/hashes/bundle+history/db/ledger sequence/proof-facts/outcome+observations verified`)
   } else {
-    console.log(`PASS ${proof.harness}: store/hashes/bundle/ledger sequence/outcome+observations verified; close completed the task; hooks valid`)
+    console.log(`PASS ${proof.harness}: store/hashes/bundle+history/db/ledger sequence/proof-facts/outcome+observations verified; close completed the task; hooks valid`)
   }
 }
 console.log(`${files.length} proof(s): ${files.length - failed - red} pass, ${red} blocked, ${failed} fail`)

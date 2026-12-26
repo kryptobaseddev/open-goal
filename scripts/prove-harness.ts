@@ -72,6 +72,10 @@ type Proof = {
     outcomeSource: string | null
   }
   blockers: Blocker[]
+  disclosures: {
+    closeEnv: typeof CLOSE_ENV
+    hookWrapper?: { language: string; command: string; detached: boolean; stdout: string; stderr: string; note: string }
+  }
 }
 
 const runSync = (cmd: string, argv: string[], cwd: string, env: Record<string, string>, input?: string, timeout = 300000) =>
@@ -124,6 +128,23 @@ const nodeBinary = (): string => {
 
 const sha256 = (text: string | Buffer) => createHash("sha256").update(text).digest("hex")
 
+/** The scrubbed host environment used for the proof project's `cleo` calls, including `cleo goal close` (disclosed in every proof JSON). */
+const CLOSE_ENV = {
+  CLEO_AGENT_ROLE: "orchestrator",
+  CLEO_ASK_ENFORCE: "off",
+  CLEO_HEAVY_COMMAND_HOOK: "off",
+} as const
+
+/** Kimi's Stop hook runs through a Python wrapper that hands the payload to a detached tick and discards its output (disclosed in the Kimi proof JSON). */
+const KIMI_HOOK_WRAPPER_DISCLOSURE = {
+  language: "python",
+  command: "cleo hook stop --provider kimi",
+  detached: true,
+  stdout: "discarded",
+  stderr: "discarded",
+  note: "Wraps Kimi's Stop hook so the detached tick outlives Kimi's -p exit; records only allow-listed marker env names and passes the real Stop payload through. Its stdout/stderr go to DEVNULL.",
+} as const
+
 const gitText = (argv: string[], cwd = REPO): string => {
   const r = runSync("git", argv, cwd, cleanEnv(), undefined, 30000)
   return r.status === 0 ? String(r.stdout ?? "") : ""
@@ -142,9 +163,7 @@ const scrubbedEnv = (baseEnv: Record<string, string>, root: string, binDir: stri
   baseEnv.PATH = `${binDir}:${baseEnv.PATH ?? process.env.PATH ?? ""}`
   baseEnv.CLEO_DIR = join(root, ".cleo")
   baseEnv.CLEO_HOME = join(scratchRoot, "cleo-home")
-  baseEnv.CLEO_AGENT_ROLE = "orchestrator"
-  baseEnv.CLEO_ASK_ENFORCE = "off"
-  baseEnv.CLEO_HEAVY_COMMAND_HOOK = "off"
+  Object.assign(baseEnv, CLOSE_ENV)
   return baseEnv
 }
 
@@ -470,6 +489,7 @@ const archiveStore = (
   state: any | null,
   taskExport: string,
   hookObservationsPath: string,
+  facts: Record<string, unknown>,
 ): { store: Proof["store"]; repo: Proof["repo"] } => {
   const runId = state?.runId ?? "blocked"
   const relDir = join("docs", "proofs", harness, runId)
@@ -497,6 +517,15 @@ const archiveStore = (
     const backed = join(setup.root, "cleo-snapshot.db")
     const backup = runSync("sqlite3", [cleoDb, `.backup ${JSON.stringify(backed)}`], setup.root, cleanEnv(), undefined, 30000)
     if (backup.status === 0 && existsSync(backed)) {
+      // Privacy: CLEO seeds a `commits` table with upstream project history (owner names/emails). Strip it and VACUUM so
+      // deleted pages do not survive in the snapshot; keep the SQLite file valid for sqlite3/PRAGMA integrity_check.
+      const scrub = runSync("sqlite3", [backed, "DELETE FROM commits; VACUUM;"], setup.root, cleanEnv(), undefined, 30000)
+      if (scrub.status !== 0) {
+        const drop = runSync("sqlite3", [backed, "DROP TABLE IF EXISTS commits; VACUUM;"], setup.root, cleanEnv(), undefined, 30000)
+        if (drop.status !== 0) throw new Error(`prove-harness: could not strip commits from cleo snapshot: ${String(drop.stderr ?? scrub.stderr ?? "").slice(0, 400)}`)
+      }
+      const integrity = runSync("sqlite3", [backed, "PRAGMA integrity_check;"], setup.root, cleanEnv(), undefined, 30000)
+      if (integrity.status !== 0 || String(integrity.stdout ?? "").trim() !== "ok") throw new Error(`prove-harness: cleo snapshot failed integrity_check: ${String(integrity.stdout ?? integrity.stderr ?? "").slice(0, 400)}`)
       const gz = spawnSync("gzip", ["-n", "-c", backed], { maxBuffer: 64 * 1024 * 1024 })
       if (gz.status === 0 && Buffer.isBuffer(gz.stdout)) writeFileSync(join(dest, "cleo.db.gz"), gz.stdout)
       else cpSync(backed, join(dest, "cleo.db"))
@@ -508,8 +537,8 @@ const archiveStore = (
       }
     }
   }
-  // Privacy: every text artifact is rewritten to `~` home paths before it is hashed; binary DB/gz stay as backed up
-  // (verified separately that they carry no home path).
+  // Privacy: every text artifact is rewritten to `~` home paths / `<TMPDIR>` temp paths before it is hashed; binary
+  // DB/gz stay as backed up (check-proof scans them separately).
   for (const path of listFiles(dest)) {
     if (binaryArchivePath(path)) continue
     const full = join(dest, path)
@@ -518,6 +547,11 @@ const archiveStore = (
     if (privacyLeaks(clean).length) throw new Error(`prove-harness: privacy leak remains in ${path}: ${privacyLeaks(clean).join("; ")}`)
     if (clean !== text) writeFileSync(full, clean)
   }
+  // Archive the top-level inline facts that the proof JSON also carries, so check-proof can detect any flip in the
+  // top-level proof JSON by cross-checking this hashed store file.
+  const factsText = JSON.stringify(sanitizeValue(facts), null, 2) + "\n"
+  if (privacyLeaks(factsText).length) throw new Error(`prove-harness: privacy leak remains in proof-facts.json: ${privacyLeaks(factsText).join("; ")}`)
+  writeFileSync(join(dest, "proof-facts.json"), factsText)
   // Archive the scratch git repository itself so every worker commit is re-checkable from the proof bundle.
   const bundleName = "proof-repo.bundle"
   mustRun("git", ["bundle", "create", join(dest, bundleName), "--all"], setup.root, setup.gitEnv)
@@ -643,6 +677,7 @@ const finishProof = (
   recordedHarness: unknown,
   proofText: string | null,
   secondText: string | null,
+  harnessVersion: string | null,
   install?: unknown,
 ): Proof => {
   const observationFile = join(setup.scratchRoot, "hook-observations.jsonl")
@@ -691,7 +726,42 @@ const finishProof = (
   try {
     shown = JSON.parse(taskExportAfter.trim()).data?.task ?? null
   } catch {}
-  const archived = archiveStore(setup, state, taskExportAfter || String(taskShow.stdout ?? ""), observationFile)
+  const hookObservations = sanitizeValue(readHookObservations(observationFile))
+  const ledger = sanitizeValue(readLedger(setup.root, setup.draft.slug)) as unknown[]
+  const goal = sanitizeValue({ status: state?.status ?? null, verdict: state?.verdict ?? null, criteria: state?.criteria ?? null })
+  const cleo = sanitizeValue({
+    saga: setup.saga,
+    epic: setup.epic,
+    task: setup.task,
+    taskStatus: shown?.status ?? "unknown",
+    verification: shown?.verification ?? null,
+    close,
+    install: install ?? setup.install ?? null,
+  })
+  const recorded = sanitizeValue(recordedHarness)
+  const run = sanitizeValue(harnessRun)
+  const sanitizedBlockers = sanitizeValue(blockers)
+  const disclosures: Proof["disclosures"] = {
+    closeEnv: { ...CLOSE_ENV },
+    ...(harness === "kimi" ? { hookWrapper: { ...KIMI_HOOK_WRAPPER_DISCLOSURE } } : {}),
+  }
+  const facts: Record<string, unknown> = {
+    harness,
+    harnessVersion,
+    slug: setup.draft.slug,
+    runId: state?.runId ?? null,
+    lock: state?.lock ?? null,
+    sessionID: state?.sessionID ?? null,
+    recordedHarness: recorded,
+    goal,
+    ledger,
+    cleo,
+    ...(hookObservations.length ? { hookObservations } : {}),
+    harnessRun: run,
+    blockers: sanitizedBlockers,
+    disclosures,
+  }
+  const archived = archiveStore(setup, state, taskExportAfter || String(taskShow.stdout ?? ""), observationFile, facts)
   const store = archived.store
   // Hash the archived (sanitized) work artifacts so the hashes and the committed bytes agree exactly.
   const archivedText = (name: string): string | null => {
@@ -699,45 +769,39 @@ const finishProof = (
     const path = join(REPO, store.dir, name)
     return existsSync(path) ? readFileSync(path, "utf8") : null
   }
+  const archivedProof = archivedText("proof.txt")
+  const archivedSecond = archivedText("second.txt")
   const archivedOutcome = archivedText("outcome.json")
-  const hookObservations = sanitizeValue(readHookObservations(observationFile))
   return {
     schemaVersion: 1,
     generatedAt: new Date().toISOString(),
-    ok: blockers.length === 0,
+    ok: sanitizedBlockers.length === 0,
     harness,
-    harnessVersion: null,
-    recordedHarness,
+    harnessVersion,
+    recordedHarness: recorded,
     openGoal: openGoalMeta,
     slug: setup.draft.slug,
     runId: state?.runId ?? null,
     lock: state?.lock ?? null,
     sessionID: state?.sessionID ?? null,
-    goal: { status: state?.status ?? null, verdict: state?.verdict ?? null, criteria: state?.criteria ?? null },
-    ledger: sanitizeValue(readLedger(setup.root, setup.draft.slug)),
-    cleo: {
-      saga: setup.saga,
-      epic: setup.epic,
-      task: setup.task,
-      taskStatus: shown?.status ?? "unknown",
-      verification: shown?.verification ?? null,
-      close,
-      install: install ?? setup.install ?? null,
-    },
+    goal,
+    ledger,
+    cleo,
     store,
     repo: archived.repo,
-    hookObservations: hookObservations.length ? hookObservations : undefined,
-    harnessRun,
+    ...(hookObservations.length ? { hookObservations } : {}),
+    harnessRun: run,
     artifacts: {
-      proof: proofText === null ? null : "proof.txt",
-      proofSha256: proofText === null ? null : sha256(proofText),
-      second: secondText === null ? null : "second.txt",
-      secondSha256: secondText === null ? null : sha256(secondText),
+      proof: archivedProof === null ? null : "proof.txt",
+      proofSha256: archivedProof === null ? null : sha256(archivedProof),
+      second: archivedSecond === null ? null : "second.txt",
+      secondSha256: archivedSecond === null ? null : sha256(archivedSecond),
       outcome: archivedOutcome === null ? null : "outcome.json",
       outcomeSha256: archivedOutcome === null ? null : sha256(archivedOutcome),
       outcomeSource,
     },
-    blockers,
+    blockers: sanitizedBlockers,
+    disclosures,
   }
 }
 
@@ -785,6 +849,28 @@ async function proveOpenCode(): Promise<Proof> {
   const ctx: { root?: string; slug?: string; runRel?: string } = {}
   const host = await goalHost(script(worker(ctx)), {}, { seedLegacy: false, env: { CLEO_HEAVY_COMMAND_HOOK: "off" } })
   const root = realpathSync(host.project)
+  // Privacy: the host's generated opencode.json points at this worktree by absolute path. The server has already loaded
+  // the plugin; rewrite the committed scaffold config to a relative path (resolved through a sibling scratch symlink)
+  // and amend the host's init commit so no absolute owner path enters the proof repo history or bundle.
+  const scratchRoot = dirname(root)
+  const pluginLink = join(scratchRoot, "plugin")
+  if (!existsSync(pluginLink)) symlinkSync(REPO, pluginLink)
+  const opencodeConfig = join(root, "opencode.json")
+  if (existsSync(opencodeConfig)) {
+    const cfg = JSON.parse(readFileSync(opencodeConfig, "utf8"))
+    const relativize = (entry: unknown) => (typeof entry === "string" && resolve(entry) === REPO ? "../plugin" : entry)
+    if (Array.isArray(cfg.plugins)) cfg.plugins = cfg.plugins.map(relativize)
+    writeFileSync(opencodeConfig, JSON.stringify(cfg, null, 2) + "\n")
+    const amendEnv = {
+      ...cleanEnv(),
+      GIT_AUTHOR_NAME: "prove-harness",
+      GIT_AUTHOR_EMAIL: "prove@example.invalid",
+      GIT_COMMITTER_NAME: "prove-harness",
+      GIT_COMMITTER_EMAIL: "prove@example.invalid",
+    }
+    mustRun("git", ["add", "opencode.json"], root, amendEnv)
+    mustRun("git", ["commit", "--amend", "--no-edit", "-q"], root, amendEnv)
+  }
   let setup: Setup | null = null
   const blockers: Blocker[] = []
   try {
@@ -803,16 +889,17 @@ async function proveOpenCode(): Promise<Proof> {
     const secondText = existsSync(join(root, "second.txt")) ? readFileSync(join(root, "second.txt"), "utf8") : null
     if (!proofText?.includes("status: ok")) blockers.push({ stage: "run", code: "PROOF_MARKER_MISSING", message: "the worker did not write proof.txt/status: ok" })
     if (!secondText?.includes("turn: 2")) blockers.push({ stage: "run", code: "SECOND_MARKER_MISSING", message: "the worker did not write second.txt/turn: 2" })
+    const openCodeVersion = versionOf("opencode", setup.env)
     const proof = finishProof(
       setup,
       done,
-      { host: "opencode serve (fixture provider)", openCodeVersion: versionOf("opencode", setup.env) },
+      { host: "opencode serve (fixture provider)", openCodeVersion },
       blockers,
       done.harness ?? null,
       proofText,
       secondText,
+      openCodeVersion ?? done.harness?.version ?? null,
     )
-    proof.harnessVersion = versionOf("opencode", setup.env) ?? done.harness?.version ?? null
     return proof
   } finally {
     if (keep) console.error(`prove-harness: kept ${host.root}`)
@@ -1016,8 +1103,7 @@ async function proveTick(name: Exclude<HarnessName, "opencode">): Promise<Proof>
         if (!secondText.includes("turn: 2")) blockers.push({ stage: "run", code: "SECOND_MARKER_MISSING", message: "second.txt does not contain turn: 2" })
       } else if (name !== "kimi") blockers.push({ stage: "run", code: "SECOND_FILE_MISSING", message: "second.txt was not created" })
     }
-    const proof = finishProof(setup, state, harnessRun, blockers, recordedHarness, proofText, secondText)
-    proof.harnessVersion = harnessVersion
+    const proof = finishProof(setup, state, harnessRun, blockers, recordedHarness, proofText, secondText, harnessVersion)
     return proof
   } finally {
     if (keep) console.error(`prove-harness: kept ${scratchRoot}`)

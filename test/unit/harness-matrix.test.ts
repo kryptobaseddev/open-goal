@@ -144,7 +144,7 @@ describe("the harness capability matrix (C5)", () => {
       else process.env[CLEO_HOOK_PROVIDER] = provider
       try {
         const { store, runs } = storeOf(liveRun())
-        const run = await tick({ root: project(), store })
+        const run = await tick({ root: project(), store, payload: JSON.stringify({ hook_event_name: "Stop", session_id: "ses_x" }) })
         expect(run.harness).toBe(expected)
         expect(run.log.join(" ")).toContain(`harness ${expected}`)
         // The run SHALL record it: the identity on run.json is the declaration,
@@ -172,7 +172,7 @@ describe("the harness capability matrix (C5)", () => {
     delete process.env[CLEO_HOOK_PROVIDER]
     try {
       const h = storeOf(liveRun())
-      const result = await tick({ root: project(), store: h.store })
+      const result = await tick({ root: project(), store: h.store, payload: JSON.stringify({ hook_event_name: "Stop", session_id: "ses_x" }) })
       expect(result.harness).toBe("antigravity")
       expect(JSON.parse(result.stdout)).toMatchObject({ decision: "continue", reason: expect.any(String) })
       expect(h.runs.get(SLUG)!.harness).toEqual({ name: "antigravity", version: null, capabilities: null })
@@ -263,7 +263,7 @@ describe("the harness capability matrix (C5)", () => {
     expect(capabilityList(kimi.capabilities)).not.toContain("continuation")
     // The identity a Kimi run records is the adapter's own: `continuation` is not in it.
     const { store, runs } = storeOf(liveRun())
-    await tick({ root: project(), store, harness: kimi })
+    await tick({ root: project(), store, harness: kimi, payload: JSON.stringify({ hook_event_name: "Stop", session_id: "ses_x" }) })
     expect(runs.get(SLUG)!.harness).toEqual(KIMI_IDENTITY)
     expect(runs.get(SLUG)!.harness?.capabilities).not.toContain("continuation")
     // Hermes and unknown keep the shared profile and their name-only identity; Claude Code and Codex keep the identity and add the verifier (T210).
@@ -284,7 +284,7 @@ describe("the harness capability matrix (C5)", () => {
 
   test("under a harness without continuation the tick refuses the goal by name and never sends a Stop block (T211)", async () => {
     const { store, runs, events } = storeOf(liveRun())
-    const result = await tick({ root: project(), store, harness: adapterFor("kimi") })
+    const result = await tick({ root: project(), store, harness: adapterFor("kimi"), payload: JSON.stringify({ hook_event_name: "Stop", session_id: "ses_x" }) })
     // Held, never blocked: a block is the one thing Kimi cannot honour turn after turn.
     expect(result.stdout).toBe(JSON.stringify({ final: false }))
     expect(result.stdout).not.toContain("block")
@@ -302,7 +302,7 @@ describe("the harness capability matrix (C5)", () => {
 
   test("the same run under Claude still gets its continuation (T211)", async () => {
     const h = storeOf(liveRun())
-    const result = await tick({ root: project(), store: h.store, harness: adapterFor("claude") })
+    const result = await tick({ root: project(), store: h.store, harness: adapterFor("claude"), payload: JSON.stringify({ hook_event_name: "Stop", session_id: "ses_x" }) })
     expect(JSON.parse(result.stdout).decision).toBe("block")
     expect(result.refusal).toBeUndefined()
     expect(h.events.map((e) => e.type)).not.toContain("continuation-unsupported")
