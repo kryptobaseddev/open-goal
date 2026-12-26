@@ -1,0 +1,11 @@
+{"t":1798263949737,"type":"kickoff-triage","surface":"start:command","decision":"new","mode":"new","sessionID":"session_27af8f54-a5be-43e5-93a7-e9e1792aa920"}
+{"t":1798263949777,"type":"start","runId":"2b0e249b8001","sessionID":"session_27af8f54-a5be-43e5-93a7-e9e1792aa920","source":"command","lock":"ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425","commit":"31464ede979af0aabd616faaab85cfb90dc06ace","parentSessionID":"ses_d69784027ffe24YWLKi1LM8Umd","harness":{"name":"kimi","version":null,"capabilities":["continuation","transcript"],"continuationLimit":1,"continuationDriver":"orca"},"boundSessionID":"session_27af8f54-a5be-43e5-93a7-e9e1792aa920","boundHarness":"kimi","actorSessionID":"ses_20261226054537_33eda7","provenance":{"actor":"ses_20261226054537_33eda7","onBehalfOf":"owner","delegation":"agent-role","source":"command"},"authority":"guardrail","contractProvider":"cleocode-core@2026.12.18"}
+{"t":1798263967579,"type":"claim","turn":0,"source":"ocg-claim","evidence":4}
+{"t":1798263971263,"type":"turn","turn":1,"kind":"tick","boundSessionID":"session_27af8f54-a5be-43e5-93a7-e9e1792aa920","tools":0,"activity":false,"changed":true,"progress":true,"noProgress":0}
+{"t":1798263971268,"type":"verify-start","source":"claim","turn":1,"by":"tick","revision":4,"token":"6566:1798263971218:2b2ty5pc9q1","pid":6566,"deadlineAt":1798264001109}
+{"t":1798263971301,"type":"driving","driver":"orca","terminal":"term_0d43fc6f-6f90-44ad-a66f-3119219c8680","turn":1,"tail":"verdict","chars":589,"source":"tick"}
+{"t":1798263971975,"type":"drive-result","ok":true,"stage":"input_accepted","stages":["input_accepted"],"accepted":true,"observation":"unsupported","requestId":"32eaa252-a2c1-48a0-ba74-e4d0ec9a4879","step":"send","exit":0,"stderrTail":"","turn":1,"terminal":"term_0d43fc6f-6f90-44ad-a66f-3119219c8680","source":"drive"}
+{"t":1798263985737,"type":"claim","turn":1,"source":"ocg-claim","evidence":4}
+{"t":1798263989195,"type":"turn","turn":2,"kind":"tick","boundSessionID":"session_27af8f54-a5be-43e5-93a7-e9e1792aa920","tools":0,"activity":false,"changed":true,"progress":true,"noProgress":0}
+{"t":1798263989199,"type":"verify-start","source":"claim","turn":2,"by":"tick","revision":8,"token":"12548:1798263989168:eskat887tzi","pid":12548,"deadlineAt":1798264019061}
+{"t":1798263989227,"type":"complete","turn":2}

@@ -68,7 +68,7 @@ import { budgetHoldRefusal, isTerminal, modelCan, newestRun, opencodeDriven, own
 import { lockedContract } from "../src/engine/locked-contract"
 import { AmendmentStore, stagedAmendmentRefusal } from "../src/engine/amendments"
 import { ownerStatePath, ownerStateReadPaths } from "../src/engine/owner-state"
-import { recordProgress } from "../src/engine/worker-tools"
+import { clearBlocker, recordProgress, reportBlocker } from "../src/engine/worker-tools"
 import { why } from "../src/util/why"
 import { runTick } from "../src/cli/tick"
 // T210 (review of #164 round 2): the bin alone ties the verifier rounds it starts to its own stop signals.
@@ -189,6 +189,8 @@ const store = (() => {
   }
 })()
 const PROGRESS_USAGE = "cleo-goal progress --summary <text> [--next <text>] [--session <harness session id>]"
+const BLOCK_USAGE = 'cleo-goal block --key <key> --reason "<why it is blocked>" [--needs decision|credential|access|external] [--session <harness session id>]'
+const UNBLOCK_USAGE = "cleo-goal unblock [--session <harness session id>]"
 const USAGE = [
   "usage: cleo-goal --version",
   "       cleo-goal status --json [<slug>]   (with a slug: that goal's open-goal.status/v1 state, read-only)",
@@ -206,6 +208,8 @@ const USAGE = [
   "usage: ocg tick   (alias; same contract)",
   "       cleo-goal claim --summary <text> [--evidence C1=<note> ...] [--session <harness session id>]",
   `       ${PROGRESS_USAGE}`,
+  `       ${BLOCK_USAGE}`,
+  `       ${UNBLOCK_USAGE}`,
   "       cleo-goal resume <slug>   (lift a budget/backstop hold whose confirmed amendment raised the limit; the next Stop drives it; other stops and OpenCode runs use /goal resume)",
   "       cleo-goal archive <slug> [--abort]   (T396: move a finished goal into goals-archive, history intact; --abort first aborts a stopped one; refuses a moving run, the goal's own worker and a goal with live children)",
   "       cleo-goal pending --json   (every kind:human criterion a live run still waits for, with the question to route; read-only)",
@@ -463,8 +467,9 @@ function harnessSessionFromEnv(declaredHarness: string): { session?: string; amb
   return { session: named[0]?.value }
 }
 
-if (sub === "claim" || sub === "progress") {
+if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock") {
   const summary = flag("--summary") ?? ""
+  const needsValue = flag("--needs")
   if (sub === "progress") {
     // A missing or repeated session must not silently select a run from the environment.
     const invalid = () => {
@@ -477,12 +482,33 @@ if (sub === "claim" || sub === "progress") {
       const value = argv[i + 1]
       if (!["--summary", "--next", "--session"].includes(name) || argv.indexOf(name) !== i || !value?.trim() || value.startsWith("--")) invalid()
     }
+  } else if (sub === "block") {
+    const invalid = () => {
+      console.error(`usage: ${BLOCK_USAGE}`)
+      process.exit(2)
+    }
+    if (!flag("--key")?.trim() || !flag("--reason")?.trim()) invalid()
+    if (needsValue !== undefined && !["decision", "credential", "access", "external"].includes(needsValue)) invalid()
+    for (let i = 1; i < argv.length; i += 2) {
+      const name = argv[i]!
+      const value = argv[i + 1]
+      if (!["--key", "--reason", "--needs", "--session"].includes(name) || argv.indexOf(name) !== i || !value?.trim() || value.startsWith("--")) invalid()
+    }
+  } else if (sub === "unblock") {
+    for (let i = 1; i < argv.length; i += 2) {
+      const name = argv[i]!
+      const value = argv[i + 1]
+      if (name !== "--session" || argv.indexOf(name) !== i || !value?.trim() || value.startsWith("--")) {
+        console.error(`usage: ${UNBLOCK_USAGE}`)
+        process.exit(2)
+      }
+    }
   } else if (!summary) {
     console.error("usage: ocg claim --summary <text> [--evidence C1=<note> ...] [--session <harness session id>]")
     process.exit(2)
   }
-  const request = sub === "claim" ? "claim" : "progress report"
-  const action = sub === "claim" ? "claim" : "record progress on"
+  const request = sub === "claim" ? "claim" : sub === "block" ? "blocker report" : sub === "unblock" ? "unblock report" : "progress report"
+  const action = sub === "claim" ? "claim" : sub === "block" ? "report a blocker on" : sub === "unblock" ? "clear the blocker on" : "record progress on"
   // T212/T366: both worker commands use the Stop tick's binding. An explicit --session wins over the environment.
   // T345: the environment is read for the harness actually running (CLEO_HOOK_PROVIDER), not by blind precedence — a
   // Codex launched from a Claude Code shell inherits CLAUDE_CODE_SESSION_ID and also exports CODEX_THREAD_ID, and its
@@ -546,8 +572,9 @@ if (sub === "claim" || sub === "progress") {
     }
     live = newestRun(states)
   }
-  if (!live || (sub === "progress" && live.harness?.name === "opencode")) {
-    console.error(sub === "claim" ? "no live goal here; nothing to claim" : "ocg progress: no live Stop goal here; no progress recorded")
+  const tickSurface = sub === "progress" || sub === "block" || sub === "unblock"
+  if (!live || (tickSurface && live.harness?.name === "opencode")) {
+    console.error(sub === "claim" ? "no live goal here; nothing to claim" : `ocg ${sub}: no live Stop goal here; nothing recorded`)
     process.exit(1)
   }
   // T373 round 3: a separate CLI write during verification would invalidate a live verifying tick's revision, so claim
@@ -586,6 +613,30 @@ if (sub === "claim" || sub === "progress") {
     }, live, { note: summary, next: flag("--next") })
     console.error(`ocg progress: ${result.message}`)
     answer({ ...result, turn: live.turn }, result.ok ? 0 : 1)
+  }
+  if (sub === "block" || sub === "unblock") {
+    // T407: a tick harness records its blocker on the run through OCG's store; the next Stop keeps the goal live and
+    // schedules an unblock turn. A separate CLI write during verification is refused, as progress is.
+    const refusal = modelCan(live, sub === "block" ? "block" : "unblock") ?? (live.status === "verifying" ? "the goal is verifying; wait for its verdict" : undefined)
+    if (refusal) {
+      console.error(`ocg ${sub}: ${refusal}`)
+      process.exit(1)
+    }
+    const persist = (state: RunState, options?: { announce?: Array<Record<string, unknown> & { type: string }> }) => {
+      state.updatedAt = Date.now()
+      const outcome = store.writeRun(state)
+      announceAfterWrite((event) => store.ledger(state.slug, event as any), outcome.written, options?.announce as any)
+      return outcome
+    }
+    const host = { contractOf: () => undefined, persist, notice: () => {}, blockerRepeats: 3 }
+    if (sub === "block") {
+      const message = reportBlocker(host, live, { key: flag("--key"), reason: flag("--reason"), ...(needsValue ? { needs: needsValue } : {}) })
+      console.error(`ocg block: ${message}`)
+      answer({ ok: true, slug: live.slug, turn: live.turn, blocker: live.blocker ?? null, message }, 0)
+    }
+    const message = clearBlocker(host, live)
+    console.error(`ocg unblock: ${message}`)
+    answer({ ok: true, slug: live.slug, turn: live.turn, blocker: null, message }, 0)
   }
   const evidence: Record<string, string> = {}
   for (let i = 0; i < argv.length; i++) {

@@ -75,7 +75,8 @@ describe("a live tick sends a tick harness only harness-aware prompts (T356 roun
     const reason2 = String((JSON.parse(second.stdout) as { reason?: string }).reason)
     expect(second.stdout).toContain('"decision":"block"')
     expect(reason2).not.toMatch(FORBIDDEN)
-    expect(reason2).toContain("stop and state the blocker")
+    expect(reason2).toContain("ocg block")
+    expect(reason2).toContain("the goal stays live")
     expect(reason2).not.toContain("goal_block")
   })
 
