@@ -69,8 +69,11 @@ export function requiredCapabilities(contract: ContractNeeds): CapabilityNeed[] 
 }
 
 /** The needs `adapter` cannot meet here. Empty when it can run the contract. */
-export function missingCapabilities(adapter: Pick<HarnessAdapter, "capabilities">, contract: ContractNeeds): CapabilityNeed[] {
-  return requiredCapabilities(contract).filter((need) => !adapter.capabilities[need.capability])
+export function missingCapabilities(adapter: Pick<HarnessAdapter, "capabilities" | "continuationError">, contract: ContractNeeds): CapabilityNeed[] {
+  // T401: a declared driver that cannot be used says why, first, so the owner fixes the declaration rather than the harness.
+  return requiredCapabilities(contract)
+    .filter((need) => !adapter.capabilities[need.capability])
+    .map((need) => (need.capability === "continuation" && adapter.continuationError ? { ...need, remedy: `${adapter.continuationError}. ${need.remedy}` } : need))
 }
 
 /** What asks for a need, as the owner reads it: criteria by their id, anything else as written; and whether it is more than one thing. */

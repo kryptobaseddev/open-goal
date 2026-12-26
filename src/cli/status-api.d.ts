@@ -8,7 +8,7 @@ export type Status = "running" | "waiting" | "verifying" | "paused" | "blocked" 
 export type CriterionStatus = "unknown" | "pass" | "fail" | "claimed" | "stale" | "disputed"
 export type StartProvenance = { actor?: string; onBehalfOf?: string; delegation?: string; source?: string; agent?: string }
 export type HarnessName = "opencode" | "claude" | "codex" | "hermes" | "kimi" | "antigravity" | "unknown"
-export type HarnessIdentity = { name: HarnessName; version: string | null; capabilities: string[] | null; continuationLimit?: number }
+export type HarnessIdentity = { name: HarnessName; version: string | null; capabilities: string[] | null; continuationLimit?: number; continuationDriver?: "orca" }
 export type CleoGate = "implemented" | "testsPassed" | "qaPassed"
 
 /** One CLEO evidence atom; the rollup reads `kind` and, for `satisfies`, `targetAcAlias`. */
@@ -103,6 +103,14 @@ export type BoundRunStatus = {
   note: string
 }
 
+/** T401: a running run whose continuation driver has not started its next turn: the newest drive line, how long ago, and why. */
+export type DriveStall = {
+  reason: "driving" | "drive-failed" | "drive-result" | "drive-skipped" | "drive-refused" | "driver-mismatch" | "drive-claim"
+  turn: number | null
+  since: number
+  note: string
+}
+
 /** T249: a run left verifying by a legacy verify-start (pre-T212 no producer, or a tick line from v0.14.3 with no revision). */
 export type StrandedVerification = {
   reason: "legacy-verify-start" | "legacy-tick-verify-start"
@@ -123,6 +131,7 @@ export type GoalStatusJson = {
   harness?: HarnessIdentity
   bound?: BoundRunStatus
   recovery?: StrandedVerification
+  driveStall?: DriveStall
   turn: number
   reason: string | null
   criteria: StatusCriterion[]
@@ -170,6 +179,7 @@ export type GoalStateJson = {
   provenance?: StartProvenance
   bound?: BoundRunStatus
   recovery?: StrandedVerification
+  driveStall?: DriveStall
 }
 
 /** A status read with no honest answer: E_STATUS (not a goal id) or E_STATE_CORRUPT (an unreadable run.json). */

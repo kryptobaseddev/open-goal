@@ -575,6 +575,19 @@ export class Store {
       })
   }
 
+  /** T401: claim `name` for a run exactly once across processes: an O_EXCL marker in its evidence folder. False when it exists. */
+  claimOnce(slug: string, runId: string, name: string): boolean {
+    const dir = join(this.locate(slug), "evidence", runId)
+    mkdirSync(dir, { recursive: true })
+    try {
+      closeSync(openSync(join(dir, name), "wx", 0o600))
+      return true
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "EEXIST") return false
+      throw error
+    }
+  }
+
   evidence(slug: string, runId: string, name: string, data: unknown): string {
     const dir = join(this.archivedOnly(slug) ?? this.locate(slug), "evidence", runId)
     mkdirSync(dir, { recursive: true })
