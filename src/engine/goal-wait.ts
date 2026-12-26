@@ -6,7 +6,8 @@
 // the run's wait generation, sets it running and writes 'wait-resumed'; every replay or competitor is refused by code.
 // Every external read goes through an injectable exec seam (argv, never a shell), so tests never call gh or cleo.
 import { spawnSync } from "node:child_process"
-import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeSync } from "node:fs"
+import { randomBytes } from "node:crypto"
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, utimesSync, writeSync } from "node:fs"
 import { join } from "node:path"
 import type { GoalExternalWait, GoalExternalWaitKind, GoalTimerWait, GoalWaitCadence, GoalWaitOutcome, GoalWaitResumeRefusal, GoalWaitResumeRequest, TaskStatus } from "../contract/goal-wait"
 import { type Drive, runOrca, type OrcaRun, spawnDrive, spawnOcg } from "./drive"
@@ -151,63 +152,103 @@ const alive = (pid: number) => {
   }
 }
 
-/** Single-flight: create `name` in `dir` with O_EXCL, holding {pid, startedAt}; its holder refreshes the marker's mtime as a
- *  heartbeat (refreshMarker). A marker whose holder process is gone, or (given staleMs) whose mtime is older than staleMs
- *  whatever its pid (a reused pid must not hold a dead evaluator's claim), is taken over: an evaluator killed with its host
- *  must not block the next one forever. The takeover renames the dead marker to a unique tombstone (rename is atomic, so
- *  of several takeovers of the same marker one wins) and then creates the marker with O_EXCL. A takeover that renamed a
- *  marker other than the one it judged dead (another taker already replaced it) puts it back and loses. */
+/** Single-flight: create `name` in `dir` with O_EXCL, holding {pid, startedAt, nonce}; its holder refreshes the marker's
+ *  mtime as a heartbeat (refreshMarker) and never removes it. A marker whose holder process is gone, or (given staleMs)
+ *  whose mtime is older than staleMs whatever its pid (a reused pid must not hold a dead evaluator's claim), is taken over:
+ *  an evaluator killed with its host must not block the next one forever.
+ *
+ *  Why the takeover has one winner. A marker is identified by its random nonce (never by inode: ext4 reuses inodes, so a
+ *  fresh marker can carry the dead one's inode). A taker that judged marker N dead must first create, with O_EXCL, the
+ *  lock `<name>.takeover-<N>`: O_EXCL lets exactly one process create it, so at most one taker per dead marker proceeds.
+ *  Inside the lock it re-reads the marker and goes on only if it is still N and still dead (no heartbeat meanwhile);
+ *  then it unlinks it and creates the new marker with O_EXCL. Nothing else ever removes marker N (holders never remove
+ *  their markers, and only N's lock holder removes N), so N is still in place between the re-check and the unlink, and the
+ *  unlink removes N and nothing else. The create is O_EXCL, so of the lock holder and any fresh claimer that arrives after
+ *  the unlink exactly one gets the marker. A later taker that judged N dead either fails the lock or, once the lock is
+ *  gone, re-reads a marker that is no longer N and loses. A lock left by a taker that died inside it would block N's
+ *  takeover forever, so a lock older than TAKEOVER_LOCK_STALE_MS gives way to the next lock in sequence
+ *  (`.takeover-<N>-1`, `-2`, ...), each again O_EXCL. The only residual is a taker stalled for that long between its
+ *  re-check and its unlink, two synchronous system calls apart. */
 export function claimMarker(dir: string, name: string, pid = process.pid, staleMs?: number): boolean {
   mkdirSync(dir, { recursive: true })
   const path = join(dir, name)
-  for (let attempt = 0; attempt < 2; attempt++) {
+  if (createMarker(path, pid)) return true
+  const judged = readMarker(path)
+  if (!judged || !markerDead(judged, pid, staleMs)) return judged ? false : createMarker(path, pid)
+  const lock = takeoverLock(dir, name, judged.id)
+  if (!lock) return false
+  try {
+    const now = readMarker(path)
+    if (now && (now.id !== judged.id || !markerDead(now, pid, staleMs))) return false
+    if (now) rmQuiet(path)
+    return createMarker(path, pid)
+  } finally {
+    for (const file of readdirSync(dir)) if (file.startsWith(`${name}.takeover-${judged.id}`)) rmQuiet(join(dir, file))
+  }
+}
+
+/** A takeover lock held for longer than this is a dead taker's: the next lock in sequence may be taken. */
+export const TAKEOVER_LOCK_STALE_MS = 30_000
+
+function createMarker(path: string, pid: number): boolean {
+  let fd: number
+  try {
+    fd = openSync(path, "wx", 0o600)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "EEXIST") return false
+    throw error
+  }
+  try {
+    writeSync(fd, JSON.stringify({ pid, startedAt: Date.now(), nonce: randomBytes(12).toString("hex") }))
+  } finally {
+    closeSync(fd)
+  }
+  return true
+}
+
+type MarkerSeen = { id: string; pid?: number; mtimeMs: number }
+/** The marker's identity: its nonce; a pre-nonce marker by pid and claim time; a marker not yet written by its mtime. */
+function readMarker(path: string): MarkerSeen | undefined {
+  try {
+    const { mtimeMs } = statSync(path)
+    let body: Record<string, unknown> = {}
     try {
-      const fd = openSync(path, "wx", 0o600)
-      try {
-        writeSync(fd, JSON.stringify({ pid, startedAt: Date.now() }))
-      } finally {
-        closeSync(fd)
-      }
-      return true
+      body = JSON.parse(readFileSync(path, "utf8"))
+    } catch {}
+    const pid = Number(body.pid) || undefined
+    const id = typeof body.nonce === "string" && /^[0-9a-f]{8,64}$/.test(body.nonce) ? body.nonce : pid ? `legacy-${pid}-${Number(body.startedAt ?? body.at) || 0}` : `blank-${Math.floor(mtimeMs)}`
+    return { id, ...(pid ? { pid } : {}), mtimeMs }
+  } catch {
+    return undefined
+  }
+}
+
+/** Dead: unrefreshed past staleMs whatever its pid, or held by a pid that is gone. A marker without a readable pid is
+ *  still being written until it is stale; our own pid's live marker is held. */
+function markerDead(seen: MarkerSeen, pid: number, staleMs?: number): boolean {
+  if (staleMs !== undefined && Date.now() - seen.mtimeMs > staleMs) return true
+  return !!seen.pid && seen.pid !== pid && !alive(seen.pid)
+}
+
+/** The O_EXCL takeover lock for dead marker `id`; the n-th lock is tried only when lock n-1 is older than the stale bound. */
+function takeoverLock(dir: string, name: string, id: string): string | undefined {
+  for (let n = 0; n < 1000; n++) {
+    const lock = join(dir, `${name}.takeover-${id}${n ? `-${n}` : ""}`)
+    try {
+      closeSync(openSync(lock, "wx", 0o600))
+      return lock
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST" || attempt > 0) {
-        if ((error as NodeJS.ErrnoException)?.code === "EEXIST") return false
-        throw error
-      }
-      let seen: ReturnType<typeof statSync>
-      let holder: number | undefined
+      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error
+      let age = 0
       try {
-        seen = statSync(path)
-        holder = Number(JSON.parse(readFileSync(path, "utf8")).pid) || undefined
+        age = Date.now() - statSync(lock).mtimeMs
       } catch {
-        holder = undefined
-        try {
-          seen = statSync(path)
-        } catch {
-          continue // gone meanwhile: try to create it
-        }
+        return undefined // released meanwhile: its holder finished the takeover
       }
-      const expired = staleMs !== undefined && Date.now() - seen.mtimeMs > staleMs
-      // A marker without a readable holder is still being written, unless it is stale.
-      if (!expired && (!holder || holder === pid || alive(holder))) return false
-      const tombstone = `${path}.dead-${pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
-      try {
-        renameSync(path, tombstone)
-      } catch {
-        return false // another taker renamed it first
-      }
-      if (statSync(tombstone).ino !== seen.ino) {
-        // We renamed the marker another taker had just created: put it back (link fails if the name is taken again).
-        try {
-          linkSync(tombstone, path)
-        } catch {}
-        rmQuiet(tombstone)
-        return false
-      }
-      rmQuiet(tombstone)
+      if (age <= TAKEOVER_LOCK_STALE_MS) return undefined
     }
   }
-  return false
+  return undefined
 }
 
 /** The holder's heartbeat: touch the marker so a waiting claimer sees it is still held (claimMarker's staleMs). */
@@ -389,7 +430,8 @@ export interface CleoWaitMirror {
   record(wait: GoalExternalWait): MirrorAnswer | Promise<MirrorAnswer>
   outcome(outcome: GoalWaitOutcome): MirrorAnswer | Promise<MirrorAnswer>
   resume(request: GoalWaitResumeRequest): MirrorAnswer | Promise<MirrorAnswer>
-  cancel(request: GoalWaitResumeRequest): MirrorAnswer | Promise<MirrorAnswer>
+  /** CLEO keeps a terminal wait's outcome and refuses to abandon it without this owner-visible reason. */
+  cancel(request: GoalWaitResumeRequest & { reason: string }): MirrorAnswer | Promise<MirrorAnswer>
 }
 
 const INERT: MirrorAnswer = { ok: true, authoritative: false }
@@ -408,16 +450,16 @@ export function cleoCliMirror(exec: WaitExec = runOrca, bin = "cleo"): CleoWaitM
     record: (wait) => call(["record", "--descriptor", JSON.stringify(wait)]),
     outcome: (outcome) => call(["outcome", "--outcome", JSON.stringify(outcome)]),
     resume: (request) => call(["resume", "--wait", request.waitId, "--generation", String(request.generation)]),
-    cancel: (request) => call(["cancel", "--wait", request.waitId, "--generation", String(request.generation)]),
+    cancel: (request) => call(["cancel", "--wait", request.waitId, "--generation", String(request.generation), "--reason", request.reason]),
   }
 }
 
 /** The goal is archived (or closed) while it waits: tell CLEO's record its wait is cancelled. Only for a descriptor wait
  *  held for a CLEO task; a mirror failure is journalled, never fatal, and never blocks the archive. */
-export async function cancelWaitMirror(ports: Pick<WaitPorts, "ledger">, mirror: CleoWaitMirror | undefined, run: Pick<RunState, "wait">): Promise<void> {
+export async function cancelWaitMirror(ports: Pick<WaitPorts, "ledger">, mirror: CleoWaitMirror | undefined, run: Pick<RunState, "wait">, reason: string): Promise<void> {
   if (!isExternalWait(run.wait)) return
   const { waitId, generation } = run.wait
-  await mirrorEvent(ports, mirror, run.wait, (m) => m.cancel({ version: 1, waitId, generation }))
+  await mirrorEvent(ports, mirror, run.wait, (m) => m.cancel({ version: 1, waitId, generation, reason }))
 }
 
 /** The mirror for this environment: the CLI one only under OCGOAL_CLEO_WAIT_MIRROR=1 and when this cleo has `goal wait`

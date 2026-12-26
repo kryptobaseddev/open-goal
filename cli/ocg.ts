@@ -893,7 +893,7 @@ if (sub === "archive") {
   if (archivedRun || existsSync(store.archivedPath(slug))) refuseArchive(`an archived goal "${slug}" (another run) already exists in goals-archive; nothing was changed`)
   const from = run.status
   // T408: a wait held for a CLEO task is cancelled in CLEO's record (only when the mirror is enabled; never blocks).
-  await cancelWaitMirror({ ledger: (event) => store.ledger(slug, event) }, mirrorFromEnv(process.env), run)
+  await cancelWaitMirror({ ledger: (event) => store.ledger(slug, event) }, mirrorFromEnv(process.env), run, `goal ${slug} archived with cleo-goal archive`)
   if (!isTerminal(run.status)) {
     setStatus(run, "aborted", `aborted by the owner before archiving (was ${from})`)
     const written = store.writeRun(run)

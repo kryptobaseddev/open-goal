@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, statSync, utimesSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
@@ -8,7 +8,7 @@ import { initialRun, type RunState } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
 import { decide } from "../../src/engine/loop"
 import { scheduleWait } from "../../src/engine/worker-tools"
-import { applyWait, awaitWait, cancelWaitMirror, claimMarker, cleoCliMirror, markerStaleMs, type WaitPorts, continueAfterResume, evaluateWait, mirrorFromEnv, nextDelay, noopMirror, resumeWait, storePorts, validateDescriptor, waitLine, waitStallOf, type CleoWaitMirror, type WaitExec } from "../../src/engine/goal-wait"
+import { applyWait, awaitWait, cancelWaitMirror, claimMarker, TAKEOVER_LOCK_STALE_MS, cleoCliMirror, markerStaleMs, type WaitPorts, continueAfterResume, evaluateWait, mirrorFromEnv, nextDelay, noopMirror, resumeWait, storePorts, validateDescriptor, waitLine, waitStallOf, type CleoWaitMirror, type WaitExec } from "../../src/engine/goal-wait"
 import { goalState } from "../../src/cli/goal-state"
 
 const CONTRACT = "schema: goal/v1\nid: demo\ntitle: Demo\nintent:\n  verbatim: \"x\"\noutcome: y\nnon_goals: [z]\ncriteria:\n  - id: C1\n    statement: the file exists\n    check: {kind: file, path: f}\nbudget: {turns: 100}\n"
@@ -432,12 +432,12 @@ test("T408: the CLI mirror speaks CLEO's cleo goal wait record|outcome|resume ar
   expect(await mirror.record(wait)).toEqual({ ok: true, authoritative: true })
   await mirror.outcome(OUTCOME as GoalWaitOutcome)
   await mirror.resume({ version: 1, waitId: "w1", generation: 1 })
-  await mirror.cancel({ version: 1, waitId: "w1", generation: 1 })
+  await mirror.cancel({ version: 1, waitId: "w1", generation: 1, reason: "goal demo archived" })
   expect(seen.calls).toEqual([
     ["cleo", "goal", "wait", "record", "--descriptor", JSON.stringify(wait)],
     ["cleo", "goal", "wait", "outcome", "--outcome", JSON.stringify(OUTCOME)],
     ["cleo", "goal", "wait", "resume", "--wait", "w1", "--generation", "1"],
-    ["cleo", "goal", "wait", "cancel", "--wait", "w1", "--generation", "1"],
+    ["cleo", "goal", "wait", "cancel", "--wait", "w1", "--generation", "1", "--reason", "goal demo archived"],
   ])
   const refusing = stub([["goal wait", { exit: 1, stdout: { success: false, error: { code: "E_WAIT_ALREADY_RESUMED", message: "Goal wait resume refused", details: { currentGeneration: 2 } } } }]])
   expect(await cleoCliMirror(refusing.exec).resume({ version: 1, waitId: "w1", generation: 1 })).toMatchObject({ ok: false, code: "E_WAIT_ALREADY_RESUMED", currentGeneration: 2 })
@@ -453,17 +453,40 @@ test("T408: archiving a goal that waits cancels the wait in CLEO's record, only 
   const p = project()
   register(p, { ...KINDS.pr, holder: { goalSlug: "demo", runId: "r1", taskId: "T408" } })
   const ports = storePorts(p.store, "demo")
-  await cancelWaitMirror(ports, mirror, p.store.readRun("demo")!)
-  expect(cancels).toEqual([{ version: 1, waitId: "w1", generation: 1 }])
+  await cancelWaitMirror(ports, mirror, p.store.readRun("demo")!, "archived")
+  expect(cancels).toEqual([{ version: 1, waitId: "w1", generation: 1, reason: "archived" }])
   answer.current = { ok: false, code: "E_WAIT_NOT_FOUND", reason: "no such wait" }
-  await cancelWaitMirror(ports, mirror, p.store.readRun("demo")!)
+  await cancelWaitMirror(ports, mirror, p.store.readRun("demo")!, "archived")
   expect(p.store.all("demo").find((e) => e.type === "wait-mirror-refused")).toMatchObject({ waitId: "w1", code: "E_WAIT_NOT_FOUND" })
   // No task holder, a legacy wait, no wait, or no mirror: nothing is sent.
   const q = project()
   register(q, KINDS.pr!)
-  await cancelWaitMirror(storePorts(q.store, "demo"), mirror, q.store.readRun("demo")!)
-  await cancelWaitMirror(ports, mirror, { wait: { until: 1, reason: "old" } })
-  await cancelWaitMirror(ports, mirror, {})
-  await cancelWaitMirror(ports, undefined, p.store.readRun("demo")!)
+  await cancelWaitMirror(storePorts(q.store, "demo"), mirror, q.store.readRun("demo")!, "archived")
+  await cancelWaitMirror(ports, mirror, { wait: { until: 1, reason: "old" } }, "archived")
+  await cancelWaitMirror(ports, mirror, {}, "archived")
+  await cancelWaitMirror(ports, undefined, p.store.readRun("demo")!, "archived")
   expect(cancels).toHaveLength(2)
+})
+
+test("T408: a takeover is serialized by an O_EXCL lock named for the dead marker's nonce (not its inode); a dead taker's lock gives way after the stale bound", () => {
+  const dir = mkdtempSync(join(tmpdir(), "goal-wait-lock-"))
+  expect(claimMarker(dir, "m", 999_999)).toBe(true)
+  const dead = JSON.parse(readFileSync(join(dir, "m"), "utf8")) as { pid: number; nonce: string; startedAt: number }
+  expect(dead.pid).toBe(999_999)
+  expect(dead.nonce).toMatch(/^[0-9a-f]{24}$/)
+  // Another taker holds the takeover of this very marker: we lose and the marker is untouched.
+  writeFileSync(join(dir, `m.takeover-${dead.nonce}`), "")
+  expect(claimMarker(dir, "m", process.pid)).toBe(false)
+  expect(JSON.parse(readFileSync(join(dir, "m"), "utf8")).nonce).toBe(dead.nonce)
+  // That taker died inside its lock: past the stale bound the next lock in sequence is taken, and the lock files go.
+  const old = new Date(Date.now() - TAKEOVER_LOCK_STALE_MS - 5_000)
+  utimesSync(join(dir, `m.takeover-${dead.nonce}`), old, old)
+  expect(claimMarker(dir, "m", process.pid)).toBe(true)
+  const fresh = JSON.parse(readFileSync(join(dir, "m"), "utf8")) as { pid: number; nonce: string }
+  expect(fresh.pid).toBe(process.pid)
+  expect(fresh.nonce).not.toBe(dead.nonce)
+  expect(readdirSync(dir)).toEqual(["m"])
+  // A lock named for a marker that is gone protects nothing: the live marker is not taken.
+  writeFileSync(join(dir, `m.takeover-${dead.nonce}`), "")
+  expect(claimMarker(dir, "m", 4242)).toBe(false)
 })
