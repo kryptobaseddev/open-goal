@@ -10,7 +10,7 @@ describe("T397 proof privacy (slash, dash-encoded, Orca profile and env key name
     const home = "/Users/example"
     const realTmp = realpathSync(tmpdir())
     const rawTmp = tmpdir()
-    const dashTmp = realTmp.replace(/\//g, "-")
+    const dashTmp = realTmp.replace(/[^A-Za-z0-9-]/g, "-")
     const cases: Array<[string, string]> = [
       [`${home}/Worktrees/repo`, "~/Worktrees/repo"],
       [`-Users-example-Worktrees-repo`, `${HOME_PLACEHOLDER}-Worktrees-repo`],

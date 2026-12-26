@@ -36,8 +36,8 @@ const currentTmpRoots = (): string[] => {
   return [...roots].filter(Boolean).sort((a, b) => b.length - a.length)
 }
 
-/** Claude's dash-encoded project folder spells a path with `/` replaced by `-`. */
-const dashEncode = (path: string) => path.replace(/\//g, "-")
+/** Claude's dash-encoded project folder spells path separators, underscores and other non-alphanumerics as `-`. */
+const dashEncode = (path: string) => path.replace(/[^A-Za-z0-9-]/g, "-")
 
 /** Rewrite home/temp/Orca-profile paths (slash and dash-encoded forms) to stable placeholders. */
 export function sanitizeText(text: string, home: string = homedir()): string {
