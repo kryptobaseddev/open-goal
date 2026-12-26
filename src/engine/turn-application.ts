@@ -35,6 +35,8 @@ export type LoopHost = {
   admit(state: RunState, kind: PendingKind): Promise<void>
   schedule(state: RunState, delayMs: number, kind: PendingKind): void
   verify(state: RunState, contract: Contract, source: "claim" | "owner"): Promise<unknown>
+  /** T407: ask the lead/peer agents (AgentMBX) for help once a blocker crosses the repeat threshold. Optional: no-op when absent. */
+  requestUnblock?(state: RunState, contract: Contract): Promise<void> | void
 }
 
 /** A prompt entered the session: ours (tagged) or the owner's (a steer). */
@@ -143,7 +145,7 @@ export async function onTurnEnd(host: LoopHost, state: RunState) {
         host.persist(state)
         return host.schedule(state, action.delayMs, action.tail)
       }
-      if (stalled) {
+      if (stalled && action.tail !== "unblock") {
         state.counters.noProgress = 0
         host.persist(state, { announce: [
           { type: "stall", turns: stallTurns, activity: active, reason: stallReason, policy: contract.autonomy.on_stall },
@@ -153,17 +155,22 @@ export async function onTurnEnd(host: LoopHost, state: RunState) {
         return host.schedule(state, action.delayMs, action.tail)
       }
       state.wait = undefined
+      // T407: an unblock turn is scheduled with backoff; the first one asks the lead/peers for help once.
+      if (action.tail === "unblock" && state.blocker) {
+        const attempt = (state.blocker.unblocks ?? 0) + 1
+        state.blocker = { ...state.blocker, unblocks: attempt }
+        host.persist(state, { announce: [{ type: "unblock", turn: state.turn, key: state.blocker.key, count: state.blocker.count, attempt, delayMs: action.delayMs }] })
+        if (attempt === 1) {
+          // The flow journals its own outcome; a peer/transport failure never stops the goal.
+          try { await host.requestUnblock?.(state, contract) } catch { /* best effort */ }
+        }
+        return host.schedule(state, action.delayMs, action.tail)
+      }
       host.persist(state)
       return host.schedule(state, action.delayMs, action.tail)
     }
     case "stop": {
       switch (action.code) {
-        case "blocked":
-          setStatus(state, "blocked", action.reason)
-          host.persist(state, { announce: [{ type: "blocked", blocker: state.blocker }] })
-          host.decide(state.sessionID, state.slug, "blocked", M.blocked(String(state.blocker?.key), String(state.blocker?.reason), state.blocker?.needs), { blocker: state.blocker }, state)
-          await host.transcript(state.sessionID, `◎ blocked on ${state.blocker?.key}: ${state.blocker?.reason}${state.blocker?.needs ? ` (needs ${state.blocker.needs})` : ""}. Only the owner can resolve this; stop working around it and wait.`)
-          return host.persist(state)
         case "wrapup":
           setStatus(state, "budget_limited", action.reason)
           host.persist(state, { announce: [{ type: "budget_limited" }] })

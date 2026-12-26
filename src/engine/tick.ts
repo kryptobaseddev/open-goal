@@ -15,6 +15,8 @@ import type { TailKind } from "../contract/render"
 import { capabilityReport, missingCapabilities, reportingAdapter } from "./capabilities"
 import { budgetUse, holdsStopReadOnly, isTerminal, newestRun, noteLockSkew, setStatus, type RunState } from "./state"
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
+import { unblockPeerTarget, unblockRequestText } from "./unblock"
+import { parseMessageId } from "./peer-transport"
 import { type RecordInputs, recordTurn, unseenFingerprint } from "./tick-record"
 import { CONTINUATION_DRIVER_ENV, declaredDriver, tickAdapter, type ContinuationDriver, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
 import { breakStale, claim, removeIfSame, startedAfter } from "./lineage-store"
@@ -35,6 +37,28 @@ function tickCleoRunner(root: string, env: Record<string, string | undefined> | 
     const result = await runShell([command, ...args].map(quote).join(" "), root, timeoutMs / 1000, {}, { env: env ?? process.env })
     return { stdout: result.stdout, exit: result.exit }
   }
+}
+
+/** T407 AC3: a Stop-tick harness asks the lead/peer once for help on the first unblock turn, over the same opt-in
+ *  AgentMBX channel the engine uses. Never the owner, never a broadcast; a failed or absent send is named in the ledger. */
+async function tickUnblockRequest(deps: TickDeps, live: RunState, contract: Contract, blocker: NonNullable<RunState["blocker"]>): Promise<LedgerInput> {
+  const env = deps.env ?? process.env
+  const identity = (env.OCGOAL_PEER_IDENTITY ?? "").trim()
+  if (!identity) return { type: "unblock-peer-skipped", key: blocker.key, reason: "no peer identity configured (set OCGOAL_PEER_IDENTITY)" }
+  const target = unblockPeerTarget(env.OCGOAL_UNBLOCK_TO)
+  if (!target.ok) return { type: "unblock-peer-skipped", key: blocker.key, reason: target.reason }
+  const bin = (env.OCGOAL_PEER_BIN ?? "agentmbx").trim() || "agentmbx"
+  const quote = (arg: string) => `'${arg.replace(/'/g, "'\\''")}'`
+  const timeoutMs = Number(env.OCGOAL_UNBLOCK_TIMEOUT_MS) > 0 ? Number(env.OCGOAL_UNBLOCK_TIMEOUT_MS) : 3000
+  const argv = [
+    bin, "send", "--as", identity, "--to", target.to,
+    "--subject", `unblock ${live.slug}: ${blocker.key}`.slice(0, 200), "--kind", "request",
+    "-m", unblockRequestText({ state: live, contract, blocker }),
+  ]
+  const result = await runShell(argv.map(quote).join(" "), deps.root, timeoutMs / 1000, {}, { env: env as Record<string, string | undefined> })
+  if (result.exit !== 0) return { type: "unblock-peer-failed", key: blocker.key, to: target.to }
+  const id = parseMessageId(result.stdout ?? "")
+  return id ? { type: "unblock-peer-requested", key: blocker.key, to: target.to, messageId: id } : { type: "unblock-peer-failed", key: blocker.key, to: target.to }
 }
 
 /** The plugin's own defaults, so a tick agrees with the adapter unless overridden. */
@@ -872,7 +896,21 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       // turn-application). Without this flag every Stop admitted another wrap-up turn and run.json kept wrapup: false.
       const wrapup = tail === "wrapup"
       if (wrapup) live.wrapup = true
-      if (!write(live, wrapup ? [{ type: "wrapup", ratio: budgetUse(live, contract, now).ratio, backstop: false }] : [])) return { stdout: HOLD, log, harness }
+      const events: LedgerInput[] = []
+      if (wrapup) events.push({ type: "wrapup", ratio: budgetUse(live, contract, now).ratio, backstop: false })
+      // T407: a Stop-tick harness's unblock turn counts the attempt (backoff reads it) and journals it, exactly as the
+      // in-process engine does; the goal stays live, and a blocked run never stops here.
+      if (tail === "unblock" && live.blocker) {
+        const attempt = (live.blocker.unblocks ?? 0) + 1
+        live.blocker = { ...live.blocker, unblocks: attempt }
+        events.push({ type: "unblock", turn: live.turn, key: live.blocker.key, count: live.blocker.count, attempt, delayMs: action.kind === "schedule" ? action.delayMs : 0 })
+      }
+      if (!write(live, events)) return { stdout: HOLD, log, harness }
+      if (tail === "unblock" && live.blocker && live.blocker.unblocks === 1) {
+        const asked = await tickUnblockRequest(deps, live, contract, live.blocker)
+        deps.store.ledger(live.slug, asked)
+        log.push(`goal ${live.slug}: unblock peer request ${asked.type === "unblock-peer-requested" ? `sent (${String(asked.messageId)})` : `not sent (${asked.type})`}`)
+      }
       const reason = clipTailNote(renderTailNote(live, contract, tail, now, ".opencode/goals", adapter.capabilities), REASON_CAP)
       log.push(`goal ${live.slug}: decision ${action.kind}; continuing with the ${tail} continuation (${reason.length} chars)`)
       return { stdout: block(tail, reason, live), log, harness }
