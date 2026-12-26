@@ -495,8 +495,8 @@ export const checkProof = (path: string, repoRoot: string = REPO): string[] => {
               }
             }
             const compact = (s: string) => s.replace(/\s+/g, "")
-            const screenLines = Array.isArray(evidence?.screenLines) ? evidence.screenLines.map(String) : []
-            const screenNorm = screenLines.map((line: string, i: number) => (i === 0 ? line.replace(/^\s*❯\s?/, "") : line.replace(/^ {3}/, "")))
+            const screenLines: string[] = Array.isArray(evidence?.screenLines) ? evidence.screenLines.map(String) : []
+            const screenNorm: string[] = screenLines.map((line: string, i: number) => (i === 0 ? line.replace(/^\s*❯\s?/, "") : line.replace(/^ {3}/, "")))
             const contLines = contText.split("\n")
             // T413: exact/anchored match: the saved screen starts with the continuation block line-for-line, and any
             // trailing terminal chrome must be recognized (extra appended text is refused).
