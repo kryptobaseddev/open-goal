@@ -114,6 +114,17 @@ const GNU_G_COREUTILS = new Set([
   "find", "xargs", "sed", "mkdir", "rmdir", "mktemp", "ls", "cat", "head", "tail", "grep", "awk", "gawk", "sort", "split",
   "stat", "readlink", "realpath", "date", "printf", "echo", "env", "timeout", "stdbuf", "nice", "nohup", "base64", "shasum",
 ])
+/** The basename of a command word with a Homebrew GNU g prefix stripped when the base is a known coreutil. */
+const GNU_G_BASE = (word: string): string => {
+  const base = word.split("/").pop() ?? ""
+  return base.startsWith("g") && base.length > 1 && GNU_G_COREUTILS.has(base.slice(1)) ? base.slice(1) : base
+}
+const GNU_G_WORD = (word: string): string => {
+  const slash = word.lastIndexOf("/")
+  const base = word.slice(slash + 1)
+  const stripped = base.startsWith("g") && base.length > 1 && GNU_G_COREUTILS.has(base.slice(1)) ? base.slice(1) : base
+  return word.slice(0, slash + 1) + stripped
+}
 /** T363: shells whose -c string is read recursively like the outer command. */
 const SHELLS = /^(?:bash|sh|zsh|dash|ksh)$/
 /** T360: the commands that also reach a store through a parent of it (rm -rf .opencode, find . -delete): removes, moves, recursive modes. */
@@ -268,9 +279,11 @@ const shellHeredocBodies = (command: string): string[] => {
       const w = words[i]!
       if (i === 0 || w === "|" || w === ";" || w === "&&" || w === "||" || w === "&") {
         let k = i === 0 ? 0 : i + 1
-        while (k < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[k]!) || PREFIX_WORDS.has(words[k]!))) {
-          // T388 round 8: timeout skips its options and duration, stdbuf its -i/-o/-e options, before the command word.
-          const prefix = words[k]!
+        while (k < words.length) {
+          if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[k]!)) { k++; continue }
+          const prefix = GNU_G_BASE(words[k]!)
+          if (!PREFIX_WORDS.has(prefix)) break
+          // T388 round 8/9: wrappers with options and arguments (g-prefixed too) are skipped before the command word.
           if (prefix === "timeout") {
             k++
             while (k < words.length && words[k]!.startsWith("-")) {
@@ -288,9 +301,33 @@ const shellHeredocBodies = (command: string): string[] => {
             }
             continue
           }
+          if (prefix === "nice") {
+            k++
+            while (k < words.length && words[k]!.startsWith("-") && words[k] !== "-") {
+              const opt = words[k++]!
+              if (opt === "-n" || opt === "--adjustment") k++
+              else if (opt === "--") break
+            }
+            continue
+          }
+          if (prefix === "env") {
+            k++
+            let more = true
+            while (more && k < words.length) {
+              more = false
+              while (k < words.length && words[k]!.startsWith("-") && words[k] !== "-") {
+                const opt = words[k++]!
+                if (opt === "--") break
+                if (opt === "-u" || opt === "-C" || opt === "--unset" || opt === "--chdir" || opt === "--split-string") k++
+                else if (opt === "-S") { more = true; k++ }
+              }
+              while (k < words.length && /^[^=\s]+=[\s\S]*$/.test(words[k]!)) k++
+            }
+            continue
+          }
           k++
         }
-        const base = (words[k] ?? "").split("/").pop() ?? ""
+        const base = GNU_G_BASE(words[k] ?? "")
         if (SHELLS.test(base)) return true
       }
     }
@@ -1928,8 +1965,10 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
       const rawDir = arg ?? "~"
       const expanded = expandSimple(rawDir)
       const value = expanded === "~" || expanded === undefined ? (rawDir === "~" || arg === undefined ? vars.get("HOME")?.value : expanded) : expanded
+      const dirUnknownVar = [...rawDir.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*|[0-9]+)\}?/g)].some((m) => vars.get(m[1]!)?.unknown)
       if (value && value !== "~") cwd = value.startsWith("/") ? normalize(value) : normalize(cwd ? join(cwd, value) : value)
-      else if (rawDir && /^[$`]/.test(rawDir) && (/\$'/.test(rawDir) || /\\(?:x|u|U|0?[0-7]{2,3}|c)/.test(rawDir) || /\b(?:echo|printf)\b[^)]*(?:-[A-Za-z]*e|%b)/.test(rawDir))) cwd = "\x00unknown"
+      else if (rawDir && (dirUnknownVar || (/^[$`]/.test(rawDir) && (/\$'/.test(rawDir) || /\\(?:x|u|U|0?[0-7]{2,3}|c)/.test(rawDir) || /\b(?:echo|printf)\b[^)]*(?:-[A-Za-z]*e|%[bc])/.test(rawDir)))))
+        cwd = "\x00unknown"
       return
     }
     if (cmd === "set") {
@@ -2911,9 +2950,11 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (/[$`*?[{\x01\x02\x05\x06]/.test(word) && !/(?:^|[^\w.-])\.(?:opencode|cleo)(?:\/|$)/.test(word) &&
       (wordOutsideProject(word, baseDir) || wordOutsideProject(resolveKnownVars(word), baseDir))) return
     // L1: any mutating write whose target word holds an unresolved expansion is unbounded at any depth (unless the spelling itself names a store, handled below).
-    if (unprotectedParamExpansion(word) && !goalsRel.some((d) => word.includes(d)) && !/(?:^|[^\w.-])\.(?:opencode|cleo)(?:\/|$)/.test(word)) {
-      addLiveFailClosed()
-      return
+    if (unprotectedParamExpansion(word)) {
+      // T388 round 9: a store spelling hidden behind an unresolved escape prefix ($'\c.cleo') still names the store.
+      const hiddenStores = goalsRel.filter((d) => word.includes(d))
+      if (hiddenStores.length) { for (const d of hiddenStores) found.add(d); return }
+      if (!/(?:^|[^\w.-])\.(?:opencode|cleo)(?:\/|$)/.test(word)) { addLiveFailClosed(); return }
     }
     // T388 re-review (b): an argument list produced by an unbounded command substitution/backtick feeding a write is unseen.
     if (/\$\(|`/.test(word)) {
@@ -3950,11 +3991,20 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (directStdin !== undefined) return directStdin === "/dev/null" || safeProducedFiles.has(directStdin)
     if (!stages.length) return false
     let bounded = false
+    // T388 round 9: a symlinked /tmp path is not bounded (N.0), and grep/rg must print PATHS (-l/-L), not content.
+    const outside = (raw: string) => {
+      if (hasUnresolvedParamRef(raw) || /[$`]/.test(raw)) return false
+      if (!wordOutsideProject(raw, here)) return false
+      if (wordWalksCreatedLink(raw, here)) return false
+      const v = (expand(raw).value ?? raw).trim()
+      const abs = v.startsWith("/") ? canonicalAbs(v) : ""
+      if (abs === "/private/tmp" || abs.startsWith("/private/tmp/") || abs === "/tmp" || abs.startsWith("/tmp/")) return false
+      return true
+    }
     for (const s of stages) {
       if (s.text.includes(".opencode") || s.text.includes(".cleo")) return false
       const n = s.name
       const args = s.args
-      const outside = (raw: string) => !hasUnresolvedParamRef(raw) && !/[$`]/.test(raw) && wordOutsideProject(raw, here)
       if (n === "ls") {
         const operands = args.filter((a) => !a.startsWith("-"))
         if (!operands.length || !operands.every(outside)) return false
@@ -3969,13 +4019,13 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       }
       if (n === "grep" || n === "egrep" || n === "fgrep") {
         const info = grepStageInfo(args, n === "egrep", n === "fgrep")
-        if (!info.files.length || !info.files.every(outside)) return false
+        if (!info.listOnly || !info.files.length || !info.files.every(outside)) return false
         bounded = true
         continue
       }
       if (n === "rg") {
         const info = rgStageInfo(args)
-        if (!info.files.length || !info.files.every(outside)) return false
+        if (!info.listOnly || !info.files.length || !info.files.every(outside)) return false
         bounded = true
         continue
       }
@@ -4273,9 +4323,9 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       // Prefixes and keywords in any order (time { …; }, sudo if …); T363 skips sudo's options and their arguments.
       for (let again = true; again; ) {
         again = false
-        while (w.length && PREFIX_WORDS.has(w[0]!)) {
+        while (w.length && PREFIX_WORDS.has(GNU_G_BASE(w[0]!))) {
           again = true
-          const prefix = w.shift()!
+          const prefix = GNU_G_BASE(w.shift()!)
           if (prefix === "env") {
             // env options: -i/-0/-u NAME/-C DIR/-S STRING/--split-string=; a split string replaces the command words.
             // T388 review: clustered -iS splits the next (or attached) string, and NAME=VALUE assignments reach the child.
@@ -4358,6 +4408,29 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
             while (w.length && NAME_VALUE.test(w[0]!)) w.shift()
             continue
           }
+          if (prefix === "timeout") {
+            while (w.length && w[0]!.startsWith("-")) {
+              const opt = w.shift()!
+              if (opt === "-s" || opt === "-k" || opt === "--signal" || opt === "--kill-after") w.shift()
+            }
+            if (w.length) w.shift()
+            continue
+          }
+          if (prefix === "stdbuf") {
+            while (w.length && w[0]!.startsWith("-")) {
+              const opt = w.shift()!
+              if (opt === "-i" || opt === "-o" || opt === "-e") w.shift()
+            }
+            continue
+          }
+          if (prefix === "nice") {
+            while (w.length && w[0]!.startsWith("-") && w[0] !== "-") {
+              const opt = w.shift()!
+              if (opt === "-n" || opt === "--adjustment") w.shift()
+              else if (opt === "--") break
+            }
+            continue
+          }
           while (w.length && (w[0]!.startsWith("-") || NAME_VALUE.test(w[0]!) || /^[0-9]+[smhd]?$/.test(w[0]!))) w = w.slice(1)
         }
         while (w.length && NAME_KEYWORDS.test(w[0]!)) { again = true; w = w.slice(1) }
@@ -4377,10 +4450,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         aliasDepth++
         continue
       }
-      name = (w[0] ?? "").split("/").pop() ?? ""
-      // Homebrew GNU coreutils on macOS prefix a leading g (grm, gmv, gln, gxargs, gfind, gchmod, gunlink, ...):
-      // strip it for any coreutil name the guard knows, not a fixed shortlist.
-      if (name.startsWith("g") && name.length > 1 && GNU_G_COREUTILS.has(name.slice(1))) name = name.slice(1)
+      name = GNU_G_BASE(w[0] ?? "")
       args = w.slice(1)
       break
     }
@@ -4644,11 +4714,12 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       } else {
         if (controlDepth > 0) cwdUnknown = true
         next = enter(dir)
-        // T388 round 8: a cd whose target carries an ANSI-C/escape spelling that cannot be decoded (cd $'\x2ecleo',
-        // cd "$(printf '\x2ecleo')", cd "$(echo -e '\x2ecleo')") leaves the cwd unknown; an ordinary unresolved
-        // dynamic cd keeps its spelling-based judgment so existing safe cd substitutions stay allowed.
-        if (next.base === undefined && !next.outside && /[$`]/.test(next.spell) &&
-          (/\$'/.test(dir) || /\\(?:x|u|U|0?[0-7]{2,3}|c)/.test(dir) || /\b(?:echo|printf)\b[^)]*(?:-[A-Za-z]*e|%b)/.test(dir))) cwdUnknown = true
+        // T388 round 8/9: a cd whose target carries an ANSI-C/escape/%b/%c spelling, a tainted variable (printf -v),
+        // or an unreadable substitution leaves the cwd unknown; an ordinary unresolved dynamic cd keeps its
+        // spelling-based judgment so existing safe cd substitutions stay allowed.
+        const dirUnknownVar = [...dir.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*|[0-9]+)\}?/g)].some((m) => vars.get(m[1]!)?.unknown)
+        if (next.base === undefined && !next.outside && (dirUnknownVar || (/[$`]/.test(next.spell) &&
+          (/\$'/.test(dir) || /\\(?:x|u|U|0?[0-7]{2,3}|c)/.test(dir) || /\b(?:echo|printf)\b[^)]*(?:-[A-Za-z]*e|%[bc])/.test(dir))))) cwdUnknown = true
       }
       if (name === "pushd") stack.push(here)
       previous = here
@@ -4741,6 +4812,14 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         })
       const xargsMutates = commandMutates(inner, rest) && !safeScriptRunner
       const outsideBounded = feedBoundedOutsideStore(incomingFeed, cmdStdin)
+      // T388 round 9: an outside-bounded feed never exempts an xargs command that itself names the store
+      // (e.g. `... | xargs perl -e 'unlink ".cleo/goals/..."'`).
+      const xargsTouchesStore = ((): boolean => {
+        const text = [inner, ...rest].join(" ")
+        if (/(?:^|[^\w.-])(?:\.opencode|\.cleo)(?:\/|$)/.test(text)) return true
+        return goalsRel.some((d) => text.includes(d))
+      })()
+      const safeOutside = outsideBounded && !xargsTouchesStore
       const incomingFind = [...incomingFeed].reverse().find((s) => s.name === "find")
       let findFeedFiltered = false
       if (incomingFind) {
@@ -4786,11 +4865,11 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         }
         // T388 re-review (d): a transform (tr/base64/rev/printf) feeding a mutating xargs is untrusted unless the
         // upstream analysis proved a bounded non-store source (e.g. printf '%s\n' src/file).
-        if (xargsMutates && incomingFeed.some((s) => transformStage(s.name)) && feedCouldNameStore(incomingFeed, cmdStdin) && !outsideBounded) {
+        if (xargsMutates && incomingFeed.some((s) => transformStage(s.name)) && feedCouldNameStore(incomingFeed, cmdStdin) && !safeOutside) {
           addLiveFailClosed()
           return
         }
-        if (!haveInput && xargsMutates && feedCouldNameStore(incomingFeed, cmdStdin) && !outsideBounded) {
+        if (!haveInput && xargsMutates && feedCouldNameStore(incomingFeed, cmdStdin) && !safeOutside) {
           // With -I, substitute a store path for the placeholder: allow when it only feeds reads or a destination outside the root.
           let safeDestination = false
           if (replace && rest.some((a) => a.includes(replace))) {
@@ -4809,7 +4888,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
           // A read-only find (-maxdepth/-name/-newermt, no -delete/-exec/-fprint) does not write the paths xargs feeds it.
           const findSafe = inner === "find" && !rest.some((a) => /^-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)\b/.test(a))
           const feedUnsafe = feed.some((p) => !wordBoundedOutside(p) && (pathCanNameStore(p) || pathIsUnbounded(p)))
-          if (!findSafe && xargsMutates && !fedNarrowed && !findFeedFiltered && !outsideBounded && (feedUnsafe || feedCouldNameStore(incomingFeed, cmdStdin))) {
+          if (!findSafe && xargsMutates && !fedNarrowed && !findFeedFiltered && !safeOutside && (feedUnsafe || feedCouldNameStore(incomingFeed, cmdStdin))) {
             // A producer resolving into the project from a parent cwd must still be refused even though cwdReachesProject is false.
             const feedInProject = feed.some((p) => {
               const v = expand(p).value ?? p

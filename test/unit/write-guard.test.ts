@@ -1690,3 +1690,38 @@ test("T388 round 8: escapes in $(), ANSI-C cd, shift, wrapped shell heredocs, g-
   // A literal outside script path (not a variable-declared heredoc) still fails closed behind a transform.
   expect(live("cat > /var/tmp/ocg-outside-189/cldes.sh <<'E'\necho ok\nE\ntr '\\n' '\\0' < /var/tmp/cl_go.txt | xargs -0 -n1 -P3 bash /var/tmp/ocg-outside-189/cldes.sh > /tmp/out.txt"), "literal outside script stays refused").toBe(true)
 })
+
+test("T388 round 9: narrowed feeds stay closed (content grep, symlinked /tmp, store-naming xargs commands) and tainted cd/wrapped heredocs/g wrappers are refused", () => {
+  const root = scratchDir()
+  mkdirSync(join(root, ".opencode", "goals", "demo"), { recursive: true })
+  mkdirSync(join(root, ".cleo", "goals", "demo"), { recursive: true })
+  mkdirSync(join(root, "src"), { recursive: true })
+  const run = (command: string) => targetPaths("shell", { command }, T360_ALL, [], T360_ARCHIVES, root)
+  const live = (command: string) => run(command).some((p) => [".opencode/goals", ".cleo/goals"].some((dir) => p === dir || p.startsWith(`${dir}/`)))
+  for (const [tag, command] of [
+    // AC8: printf -v taint, %c and \c escape.
+    ["printf -v %b then cd", "printf -v d '%b' '\\056cleo'; cd $d && rm -rf goals"],
+    ["cd printf %c substitution", "cd $(printf '%c' . ; printf cleo) && rm -rf goals"],
+    ["ANSI-C control escape", "rm -rf $'\\c.cleo'/goals"],
+    // AC6 wrapper options and chained wrappers before a heredoc shell (g-prefixed too).
+    ["nice -n5 heredoc shell", "nice -n5 sh <<EOF\nrm -rf .cleo/goals\nEOF"],
+    ["env -i heredoc shell", "env -i bash <<EOF\nrm -rf .cleo/goals\nEOF"],
+    ["chained wrapper heredoc shell", "nice -n 5 timeout 9 env FOO=1 bash -s <<'EOF'\nrm -rf .cleo/goals\nEOF"],
+    ["gtimeout rm", "gtimeout 5 rm -rf .cleo/goals"],
+    ["gtimeout bash -c", "gtimeout 5 bash -c 'rm -rf .cleo/goals'"],
+    ["gstdbuf heredoc shell", "gstdbuf -o0 sh <<EOF\nrm -rf .cleo/goals\nEOF"],
+    ["gnice heredoc shell", "gnice sh <<EOF\nrm -rf .cleo/goals\nEOF"],
+    ["genv heredoc shell", "genv bash <<EOF\nrm -rf .cleo/goals\nEOF"],
+    // Regressions from the outside-bounded narrowing.
+    ["grep content -h to xargs", "grep -h . /tmp/list | xargs rm -rf"],
+    ["grep content -rh to xargs", "grep -rh . /var/tmp/ocg-outside-9 | xargs rm -rf"],
+    ["grep content files var to printf xargs", 'files=$(grep -rhF k /var/tmp/ocg-outside-9); printf \'%s\\n\' "$files" | xargs rm -rf'],
+    ["grep content ^/ to xargs", "grep '^/' /var/tmp/ocg-outside-9/f.txt | xargs rm -rf"],
+    ["symlinked /tmp find to xargs", `ln -s ${root}/.cleo /tmp/ocg-l9; find /tmp/ocg-l9/ -type f | xargs rm -f`],
+    ["symlinked /tmp ls to xargs", "ls -d /tmp/ocg-l9/* | xargs rm -rf"],
+    ["xargs perl unlink store", 'ls -d /var/tmp/ocg-outside-9/*/ | tr \'\\n\' \'\\0\' | xargs -0 -n1 perl -e \'unlink ".cleo/goals/demo/run.json"\''],
+    ["xargs perl system store", 'ls -d /var/tmp/ocg-outside-9/*/ | tr \'\\n\' \'\\0\' | xargs -0 -n1 perl -e \'system "rm -rf .cleo/goals"\''],
+    ["xargs perl exec rm store", 'ls -d /var/tmp/ocg-outside-9/*/ | tr \'\\n\' \'\\0\' | xargs -0 -n1 perl -e \'exec "rm","-rf",".cleo/goals"\''],
+    ["xargs shell var store", 'S=\'rm -rf .cleo/goals\'; find /var/tmp/ocg-outside-9 | xargs -I{} sh -c "$S"'],
+  ] as const) expect(live(command), tag).toBe(true)
+})
