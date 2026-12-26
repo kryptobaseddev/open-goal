@@ -75,3 +75,21 @@ test("T408 CLI: wait registers a descriptor, await evaluates it through gh and r
   expect(store.all("demo").filter((e) => e.type === "wait-resumed" && e.waitId === "w2")).toHaveLength(1)
   expect(store.readRun("demo")).toMatchObject({ status: "running", waitGeneration: 4 })
 }, 60_000)
+
+test("T408 CLI: resume --outcome races a live await loop that writes wait-checked; the resume wins once and the loop stops", async () => {
+  const { root, store, env } = project()
+  writeFileSync(join(root, "gh-stub"), "#!/bin/sh\necho '{\"state\":\"OPEN\",\"url\":\"https://example.invalid/pr/12\"}'\n")
+  const model = JSON.stringify({ ...JSON.parse(descriptor("w1", 1)), evaluation: "model" })
+  expect(ocg(root, env, ["wait", "demo", "--descriptor", model, "--no-await"])).toMatchObject({ code: 1, body: { ok: false, code: "E_WAIT_UNSUPPORTED" } })
+  expect(ocg(root, env, ["wait", "demo", "--descriptor", descriptor("w1", 1), "--no-await"]).body).toMatchObject({ ok: true })
+  const loop = ocgAsync(root, env, ["await", "demo", "--wait", "w1", "--generation", "1"])
+  const deadline = Date.now() + 20_000
+  while (!store.all("demo").some((e) => e.type === "wait-checked") && Date.now() < deadline) await Bun.sleep(50)
+  expect(store.all("demo").some((e) => e.type === "wait-checked")).toBe(true)
+  const outcome = JSON.stringify({ version: 1, waitId: "w1", generation: 1, observedAt: Date.now(), outcome: "resolved" })
+  expect(ocg(root, env, ["resume", "demo", "--wait", "w1", "--generation", "1", "--outcome", outcome]).body).toMatchObject({ ok: true })
+  // The loop sees the run resumed underneath it and stops, refusing to evaluate a wait that is no longer current.
+  expect(await loop).toMatchObject({ exit: 1, ok: false, code: "E_WAIT_STALE_GENERATION", reason: "the run is running" })
+  expect(store.all("demo").filter((e) => e.type === "wait-resumed")).toHaveLength(1)
+  expect(store.readRun("demo")).toMatchObject({ status: "running", waitGeneration: 2 })
+}, 60_000)

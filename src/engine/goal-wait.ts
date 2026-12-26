@@ -6,7 +6,7 @@
 // the run's wait generation, sets it running and writes 'wait-resumed'; every replay or competitor is refused by code.
 // Every external read goes through an injectable exec seam (argv, never a shell), so tests never call gh or cleo.
 import { spawnSync } from "node:child_process"
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs"
+import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeSync } from "node:fs"
 import { join } from "node:path"
 import type { GoalExternalWait, GoalExternalWaitKind, GoalTimerWait, GoalWaitCadence, GoalWaitOutcome, GoalWaitResumeRefusal, GoalWaitResumeRequest, TaskStatus } from "../contract/goal-wait"
 import { type Drive, runOrca, type OrcaRun, spawnDrive, spawnOcg } from "./drive"
@@ -51,7 +51,7 @@ export function timerWait(run: Pick<RunState, "slug" | "runId" | "waitGeneration
   }
 }
 
-export type WaitValidation = { ok: true; wait: GoalExternalWait } | { ok: false; code: "E_WAIT_INVALID"; reason: string }
+export type WaitValidation = { ok: true; wait: GoalExternalWait } | { ok: false; code: "E_WAIT_INVALID" | "E_WAIT_UNSUPPORTED"; reason: string }
 
 /** Strictly validate a registration: version 1, a known kind with its fields, the live run as holder, generation = current+1,
  *  a sane cadence. Bookkeeping the host owns (createdAt, checks, nextCheckAt) defaults when absent. */
@@ -76,6 +76,9 @@ export function validateDescriptor(input: unknown, run: RunState, now = Date.now
   if (d.expiresAt !== undefined && !(num("expiresAt") && d.expiresAt > now)) return bad("expiresAt must be a future epoch-millisecond instant")
   if (!oneOf("evaluation", ["host", "model"])) return bad("evaluation must be host or model")
   if (!oneOf("wake", ["poll", "event"])) return bad("wake must be poll or event")
+  // The contract allows both; this host implements host evaluation by polling only.
+  if (d.evaluation !== "host") return { ok: false, code: "E_WAIT_UNSUPPORTED", reason: "evaluation \"model\" is not supported: this host evaluates waits itself (evaluation \"host\")" }
+  if (d.wake !== "poll") return { ok: false, code: "E_WAIT_UNSUPPORTED", reason: "wake \"event\" is not supported: this host polls (wake \"poll\")" }
   if (!oneOf("onIdentityChange", ["supersede", "fail"])) return bad("onIdentityChange must be supersede or fail")
   for (const key of ["createdAt", "nextCheckAt", "lastCheckedAt"]) if (d[key] !== undefined && !num(key)) return bad(`${key} must be an epoch-millisecond number`)
   if (d.checks !== undefined && !(Number.isInteger(d.checks) && d.checks >= 0)) return bad("checks must be a non-negative integer")
@@ -148,37 +151,76 @@ const alive = (pid: number) => {
   }
 }
 
-/** Single-flight: create `name` in `dir` with O_EXCL, holding this pid. A marker whose holder process is gone is
- *  taken over (an evaluator killed with its host must not block the next one forever); a live holder keeps it. */
-export function claimMarker(dir: string, name: string, pid = process.pid): boolean {
+/** Single-flight: create `name` in `dir` with O_EXCL, holding {pid, startedAt}; its holder refreshes the marker's mtime as a
+ *  heartbeat (refreshMarker). A marker whose holder process is gone, or (given staleMs) whose mtime is older than staleMs
+ *  whatever its pid (a reused pid must not hold a dead evaluator's claim), is taken over: an evaluator killed with its host
+ *  must not block the next one forever. The takeover renames the dead marker to a unique tombstone (rename is atomic, so
+ *  of several takeovers of the same marker one wins) and then creates the marker with O_EXCL. A takeover that renamed a
+ *  marker other than the one it judged dead (another taker already replaced it) puts it back and loses. */
+export function claimMarker(dir: string, name: string, pid = process.pid, staleMs?: number): boolean {
   mkdirSync(dir, { recursive: true })
   const path = join(dir, name)
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = openSync(path, "wx", 0o600)
       try {
-        writeSync(fd, JSON.stringify({ pid, at: Date.now() }))
+        writeSync(fd, JSON.stringify({ pid, startedAt: Date.now() }))
       } finally {
         closeSync(fd)
       }
       return true
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error
+      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST" || attempt > 0) {
+        if ((error as NodeJS.ErrnoException)?.code === "EEXIST") return false
+        throw error
+      }
+      let seen: ReturnType<typeof statSync>
       let holder: number | undefined
       try {
-        holder = Number(JSON.parse(readFileSync(path, "utf8")).pid)
+        seen = statSync(path)
+        holder = Number(JSON.parse(readFileSync(path, "utf8")).pid) || undefined
       } catch {
         holder = undefined
+        try {
+          seen = statSync(path)
+        } catch {
+          continue // gone meanwhile: try to create it
+        }
       }
-      if (attempt > 0 || !holder || holder === pid || alive(holder)) return false
+      const expired = staleMs !== undefined && Date.now() - seen.mtimeMs > staleMs
+      // A marker without a readable holder is still being written, unless it is stale.
+      if (!expired && (!holder || holder === pid || alive(holder))) return false
+      const tombstone = `${path}.dead-${pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
       try {
-        unlinkSync(path)
+        renameSync(path, tombstone)
       } catch {
+        return false // another taker renamed it first
+      }
+      if (statSync(tombstone).ino !== seen.ino) {
+        // We renamed the marker another taker had just created: put it back (link fails if the name is taken again).
+        try {
+          linkSync(tombstone, path)
+        } catch {}
+        rmQuiet(tombstone)
         return false
       }
+      rmQuiet(tombstone)
     }
   }
   return false
+}
+
+/** The holder's heartbeat: touch the marker so a waiting claimer sees it is still held (claimMarker's staleMs). */
+export function refreshMarker(dir: string, name: string, at = new Date()): void {
+  try {
+    utimesSync(join(dir, name), at, at)
+  } catch {}
+}
+
+const rmQuiet = (path: string) => {
+  try {
+    unlinkSync(path)
+  } catch {}
 }
 
 /** One external read: argv only (no shell), killed at `timeoutMs`. drive.ts's runner is generic and is the default. */
@@ -363,7 +405,7 @@ export function cleoCliMirror(exec: WaitExec = runOrca, bin = "cleo"): CleoWaitM
   return {
     record: (wait) => call(["record", "--descriptor", JSON.stringify(wait)]),
     outcome: (outcome) => call(["outcome", "--outcome", JSON.stringify(outcome)]),
-    resume: (request) => call(["resume", request.waitId, "--generation", String(request.generation)]),
+    resume: (request) => call(["resume", "--wait", request.waitId, "--generation", String(request.generation)]),
   }
 }
 
@@ -385,6 +427,10 @@ export async function mirrorEvent(ports: Pick<WaitPorts, "ledger">, mirror: Cleo
     ports.ledger({ type: "wait-mirror-refused", waitId: wait.waitId, generation: wait.generation, code: "E_MIRROR", reason: why(error).slice(0, 300) })
   }
 }
+
+/** A claim marker unrefreshed for this long is dead whatever its pid: three of the wait's longest intervals, and never
+ *  less than three evaluations' worth of external reads (an evaluation makes at most three, each bounded by EXEC_TIMEOUT_MS). */
+export const markerStaleMs = (wait: Pick<GoalExternalWait, "cadence">) => 3 * Math.max(wait.cadence.maxIntervalMs, 3 * EXEC_TIMEOUT_MS)
 
 export type AwaitOptions = {
   ports: WaitPorts
@@ -416,9 +462,12 @@ export async function awaitWait(options: AwaitOptions): Promise<AwaitResult> {
   const runId = first?.runId
   const initial = staleWait(first, waitId, generation)
   if (initial || !runId) return { result: "stopped", reason: initial ?? "the run could not be read", waitId, generation }
-  const claim = () => claimMarker(ports.evidenceDir(runId), `await-claim-${waitId}-${generation}`, options.pid)
-  if (!claim()) return { result: "busy", waitId, generation }
+  const dir = ports.evidenceDir(runId)
+  const marker = () => `await-claim-${waitId}-${generation}`
+  const claim = (wait: GoalExternalWait) => claimMarker(dir, marker(), options.pid, markerStaleMs(wait))
+  if (!claim(first!.wait as GoalExternalWait)) return { result: "busy", waitId, generation }
   for (;;) {
+    refreshMarker(dir, marker())
     const run = ports.read()
     const stale = staleWait(run, waitId, generation, runId)
     if (stale) return { result: "stopped", reason: stale, waitId, generation }
@@ -427,7 +476,8 @@ export async function awaitWait(options: AwaitOptions): Promise<AwaitResult> {
     let terminal: GoalWaitOutcome | undefined
     if (wait.expiresAt !== undefined && t >= wait.expiresAt) terminal = outcomeOf(wait, t, { outcome: "expired" })
     else if (wait.nextCheckAt > t) {
-      await sleep(Math.min(wait.nextCheckAt, wait.expiresAt ?? Number.POSITIVE_INFINITY) - t)
+      // Wake at least every maxIntervalMs, so the heartbeat above keeps the claim marker fresh.
+      await sleep(Math.min(wait.nextCheckAt, wait.expiresAt ?? Number.POSITIVE_INFINITY, t + wait.cadence.maxIntervalMs) - t)
       continue
     }
     const evaluation = terminal ? undefined : await evaluateWait(wait, options.exec, options.bins, t)
@@ -454,7 +504,7 @@ export async function awaitWait(options: AwaitOptions): Promise<AwaitResult> {
         await mirrorEvent(ports, options.mirror, successor, (m) => m.record(successor))
         waitId = successor.waitId
         generation = successor.generation
-        if (!claim()) return { result: "busy", waitId, generation }
+        if (!claim(successor)) return { result: "busy", waitId, generation }
         continue
       }
     } else if (evaluation) {
@@ -521,17 +571,29 @@ export async function resumeWait(ports: WaitPorts, request: { waitId: string; ge
   const outcome = request.outcome ?? resolvedOutcome(lines, waitId, generation)
   if (!isTerminalOutcome(outcome, waitId, generation))
     return refuse("E_WAIT_NOT_TERMINAL", outcome ? `the outcome is not a terminal outcome of ${waitId} generation ${generation}` : `no terminal outcome is recorded for ${waitId} generation ${generation}`)
-  if (!claimOnceIn(ports.evidenceDir(run!.runId), marker)) return refuse("E_WAIT_ALREADY_RESUMED", `another process is resuming wait ${waitId} generation ${generation}`, generation + 1)
-  const wait = run!.wait as GoalExternalWait
-  run!.waitGeneration = generation + 1
-  run!.wait = undefined
-  setStatus(run!, "running", `wait ${waitId} ${outcome.outcome}`, now)
-  run!.activity = undefined
-  if (!ports.write(run!, [{ type: "wait-resumed", waitId, generation, outcome }])) {
-    ports.ledger({ type: "wait-resume-refused", waitId, generation, reason: "run.json changed underneath the resume" })
-    return refuse("E_WAIT_STALE_GENERATION", "run.json changed underneath the resume; nothing was resumed")
+  // Claim, write, and on a lost revision fence release the claim (a stranded marker would refuse every later resume) and
+  // retry once against a fresh read: a run still waiting on this wait at this generation lost the revision only to a
+  // concurrent writer (the evaluator's wait-checked line), so the resume is redone; anything else is stale.
+  const dir = ports.evidenceDir(run!.runId)
+  let target = run!
+  for (let attempt = 0; ; attempt++) {
+    if (!claimOnceIn(dir, marker)) return refuse("E_WAIT_ALREADY_RESUMED", `another process is resuming wait ${waitId} generation ${generation}`, generation + 1)
+    const wait = target.wait as GoalExternalWait
+    target.waitGeneration = generation + 1
+    target.wait = undefined
+    setStatus(target, "running", `wait ${waitId} ${outcome.outcome}`, now)
+    target.activity = undefined
+    if (ports.write(target, [{ type: "wait-resumed", waitId, generation, outcome }])) return { ok: true, run: target, wait, outcome }
+    rmQuiet(join(dir, marker))
+    const fresh = ports.read()
+    const moved = staleWait(fresh, waitId, generation, run!.runId) ?? (fresh!.turn !== run!.turn ? `the run moved to turn ${fresh!.turn}` : undefined)
+    if (attempt > 0 || moved) {
+      const reason = moved ?? "run.json changed underneath the resume twice"
+      ports.ledger({ type: "wait-resume-refused", waitId, generation, reason })
+      return refuse("E_WAIT_STALE_GENERATION", `${reason}; nothing was resumed`, fresh ? waitGeneration(fresh) : current)
+    }
+    target = fresh!
   }
-  return { ok: true, run: run!, wait, outcome }
 }
 
 /** A permanent O_EXCL marker (no takeover): a resume is claimed once, ever. */
