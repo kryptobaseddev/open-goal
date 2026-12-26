@@ -1524,7 +1524,7 @@ test("T388 re-review round 6: unresolved expansions at any depth, ANSI-C/echo es
   mkdirSync(join(root, ".cleo", "goals", "demo"), { recursive: true })
   mkdirSync(join(root, "src"), { recursive: true })
   const run = (command: string) => targetPaths("shell", { command }, T360_ALL, [], T360_ARCHIVES, root)
-  const live = (command: string) => run(command).some((p) => p === ".opencode/goals" || p.startsWith(".opencode/goals/") || p === ".cleo/goals" || p.startsWith(".cleo/goals/"))
+  const live = (command: string) => run(command).some((p) => [".opencode/goals", ".cleo/goals", ".opencode/goals-archive", ".cleo/goals-archive"].some((dir) => p === dir || p.startsWith(`${dir}/`)))
   writeFileSync(join(root, "positional.sh"), 'rm -rf "$1"\n')
   const positionalScript = (arg: string) => `bash positional.sh ${arg}`
   for (const [tag, command] of [
@@ -1580,6 +1580,30 @@ test("T388 re-review round 6: unresolved expansions at any depth, ANSI-C/echo es
     ["script positional with unresolved argument", positionalScript('"$(ls -ad .c*)"')],
     ["script positional with store argument", positionalScript(".cleo/goals")],
     ["function positional with unresolved argument", 'f() { rm -rf "$1"; }; f "$(ls -ad .c*)"'],
+    // Round 7 (H1-H6, HOME reassignment, g-prefixed coreutils).
+    ["H1 symlink glob cleo", "ln -s .cleo/goals x && rm -rf x/*"],
+    ["H1 symlink glob opencode", "ln -s .opencode/goals x && rm -rf x/*"],
+    ["H1 symlink glob archive", "ln -s .cleo/goals-archive x && rm -rf x/*"],
+    ["H2 tilde plus", "rm -rf ~+/.cleo/goals"],
+    ["H2 tilde plus redirect", "echo > ~+/.cleo/goals/demo/run.json"],
+    ["H3 ansi-C echo in substitution", "X=$(echo -e '\\x2ecleo'); rm -rf $X/goals"],
+    ["H3 ansi-C printf quoted substitution", "rm -rf \"$(printf '\\x2ecleo')/goals\""],
+    ["H3 ansi-C printf backtick", "rm -rf `printf '\\x2ecleo/goals'`"],
+    ["H3 ansi-C printf unquoted substitution", "rm -rf $(printf '\\056cleo/goals')"],
+    ["H4 positional expanded with suffix", 'set -- .cleo; rm -rf "$@"/goals'],
+    ["H4 positional star with suffix", 'set -- .cleo; rm -rf "$*"/goals'],
+    ["H4 indirect unset expansion", 'rm -rf "${!N}"'],
+    ["H4 array append", 'a+=(.opencode/goals); rm -rf "${a[@]}"'],
+    ["H5 pwd symlink substitution", "ln -s $(pwd)/.cleo /tmp/l; rm -rf /tmp/l/goals"],
+    ["H5 pwd symlink backtick", "ln -s `pwd`/.cleo x && rm -rf x/goals"],
+    ["H6 bash heredoc body", "bash <<EOF\nrm -rf .cleo/goals\nEOF"],
+    ["H6 sh -s heredoc body", "sh -s <<EOF\nrm -rf .cleo/goals\nEOF"],
+    ["H6 bash heredoc mv", "bash <<EOF\nmv .cleo/goals /tmp/x\nEOF"],
+    ["HOME reassignment then tilde", "HOME=$PWD/.opencode; cd ~ && rm -rf goals"],
+    ["g-prefixed rm", "grm -rf .cleo/goals"],
+    ["g-prefixed find", "gfind .cleo -delete"],
+    ["g-prefixed xargs", "echo goals | gxargs --replace rm -rf .cleo/{}"],
+    ["g-prefixed ln", "gln -s .cleo x && rm -rf x/goals"],
   ] as const) expect(live(command), tag).toBe(true)
   for (const [tag, command] of [
     ["symlink creation itself is not a store write", "ln -s src/a.ts link"],

@@ -128,7 +128,14 @@ export function shellWords(command: string): string[] | undefined {
     if (c === '"') {
       let j = i + 1
       let s = ""
-      for (; j < command.length && command[j] !== '"'; j++) { if (command[j] === "\\" && j + 1 < command.length) { s += command[j + 1]; j++ } else s += command[j] }
+      for (; j < command.length && command[j] !== '"'; j++) {
+        if (command[j] === "\\" && j + 1 < command.length) {
+          const nxt = command[j + 1]!
+          // Inside double quotes a backslash only escapes " \ $ ` and newline; before any other char it stays literal.
+          s += nxt === '"' || nxt === "\\" || nxt === "$" || nxt === "`" || nxt === "\n" ? nxt : `\\${nxt}`
+          j++
+        } else s += command[j]
+      }
       if (j >= command.length) return undefined
       cur += s; quoted = true; i = j + 1; continue
     }
@@ -144,6 +151,24 @@ export function shellWords(command: string): string[] | undefined {
         if (d === '"') { let e = j + 1; for (; e < command.length && command[e] !== '"'; e++) if (command[e] === "\\") e++; if (e >= command.length) return undefined; j = e + 1; continue }
         if (d === "{") depth++
         else if (d === "}") depth--
+        j++
+      }
+      if (depth !== 0) return undefined
+      cur += command.slice(i, j)
+      i = j
+      continue
+    }
+    // $(...) is one shell word (like a quoted string); parens inside are balanced, never word separators here.
+    if (c === "$" && command[i + 1] === "(") {
+      let j = i + 2
+      let depth = 1
+      while (j < command.length && depth > 0) {
+        const d = command[j]!
+        if (d === "\\") { j += 2; continue }
+        if (d === "'") { const e = command.indexOf("'", j + 1); if (e < 0) return undefined; j = e + 1; continue }
+        if (d === '"') { let e = j + 1; for (; e < command.length && command[e] !== '"'; e++) if (command[e] === "\\") e++; if (e >= command.length) return undefined; j = e + 1; continue }
+        if (d === "(") depth++
+        else if (d === ")") depth--
         j++
       }
       if (depth !== 0) return undefined

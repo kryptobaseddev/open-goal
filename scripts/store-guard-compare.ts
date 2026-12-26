@@ -81,6 +81,16 @@ try {
     "find .opencode/goals -name '*.json' -exec cat {} \\;", "find . -name '*.pyc' -delete", "git checkout main", "echo x > /tmp/out", "rm -rf *",
     // T388 round 6 regressions: whole-word unresolved expansion write and ANSI-C echo payload.
     'X=$(ls -a | grep cle); echo hi > "$X/goals/demo/run.json"', "echo $'\\x2ecleo' | xargs rm -rf",
+    // T388 round 7 regression corpus: H1-H6, HOME reassignment and Homebrew g-prefixed coreutils.
+    "ln -s .cleo/goals x && rm -rf x/*", "ln -s .opencode/goals x && rm -rf x/*", "ln -s .cleo/goals-archive x && rm -rf x/*",
+    "rm -rf ~+/.cleo/goals", "echo > ~+/.cleo/goals/demo/run.json",
+    "X=$(echo -e '\\x2ecleo'); rm -rf $X/goals", "rm -rf \"$(printf '\\x2ecleo')/goals\"",
+    "rm -rf `printf '\\x2ecleo/goals'`", "rm -rf $(printf '\\056cleo/goals')",
+    'set -- .cleo; rm -rf "$@"/goals', 'set -- .cleo; rm -rf "$*"/goals', 'rm -rf "${!N}"', 'a+=(.opencode/goals); rm -rf "${a[@]}"',
+    "ln -s $(pwd)/.cleo /tmp/l; rm -rf /tmp/l/goals", "ln -s `pwd`/.cleo x && rm -rf x/goals",
+    "bash <<EOF\nrm -rf .cleo/goals\nEOF", "sh -s <<EOF\nrm -rf .cleo/goals\nEOF", "bash <<EOF\nmv .cleo/goals /tmp/x\nEOF",
+    "HOME=$PWD/.opencode; cd ~ && rm -rf goals",
+    "grm -rf .cleo/goals", "gmv .cleo/goals /tmp/x", "gfind .cleo -delete", "echo goals | gxargs --replace rm -rf .cleo/{}",
   ]
   // Removals of each store, its parents and the root, spelled with and without trailing slashes, ./ and a cd.
   const removers = ["rm -rf X", "rm -r X", "rmdir X", "mv X /tmp/y", "find X -delete", "find X -exec rm {} +", "chmod -R u+w X", "chown -R me X", "git rm -r X", "git checkout -- X", "find X | xargs rm", "ls X | xargs rm -rf"]

@@ -96,11 +96,11 @@ export function shellWriteTargets(input: string, goalsRel: readonly string[] = [
       if (writeish) found.add(relative)
     }
   }
-  }
   // T380 round 3: main's decision runs through the unmodified main parser; the enhanced parse is a separate pass whose
   // findings are unioned with it, so new parsing can only add refusals (the safe-find allowance returned above).
-  for (const path of resolvedWriteTargets(text, goalsRel, atCwd, archives, 0, projectRoot, vars)) found.add(path)
-  for (const path of resolvedWriteTargets(text, goalsRel, atCwd, archives, 0, projectRoot, vars, true)) found.add(path)
+  for (const path of resolvedWriteTargets(command, goalsRel, atCwd, archives, 0, projectRoot, vars, false, true)) found.add(path)
+  for (const path of resolvedWriteTargets(command, goalsRel, atCwd, archives, 0, projectRoot, vars, true, true)) found.add(path)
+  }
   }
   scan(input, cwd, inherited, depth)
   return [...found]
@@ -1156,6 +1156,8 @@ const staticCommandSubValue = (content: string, lookup: ReadonlyMap<string, Shel
   const name = (w[0] ?? "").split("/").pop()
   if (name === "echo") {
     let args = w.slice(1)
+    // echo -e / echo carrying backslash escapes (ANSI-C, octal, \x) is not decoded here: unresolvable.
+    if (args.some((a) => /^-[A-Za-z]*e[A-Za-z]*$/.test(a) || /\\(?:x|u|U|0?[0-7]{2,3}|c|[abefnrtv\\])/.test(a))) return undefined
     if (args[0] === "-n") args = args.slice(1)
     const vals = args.map((a) => expandStaticShellText(a, lookup, depth + 1))
     if (vals.some((v) => v === undefined)) return undefined
@@ -1169,9 +1171,12 @@ const staticCommandSubValue = (content: string, lookup: ReadonlyMap<string, Shel
     }
     const fmtRaw = args.shift()
     if (fmtRaw === undefined) return undefined
+    // Escapes/other conversions (%b, %c, octal/hex) are not decoded here: check the raw format too (expandStaticShellText drops backslashes).
+    if (/\\(?:x|u|U|0?[0-7]{2,3}|c|[abefrtv\\])/.test(fmtRaw)) return undefined
     const fmt = expandStaticShellText(fmtRaw, lookup, depth + 1)
     const vals = args.map((a) => expandStaticShellText(a, lookup, depth + 1))
     if (fmt === undefined || vals.some((v) => v === undefined)) return undefined
+    if (/\\(?:x|u|U|0?[0-7]{2,3}|c|[abefrtv\\])/.test(fmt)) return undefined
     let out = ""
     let at = 0
     for (let i = 0; i < fmt.length; i++) {
@@ -2101,7 +2106,7 @@ const commandSubstitutionEvents = (command: string, goalsRel: readonly string[],
  * Limits (an accident guard, not a sandbox): symlinks are not followed, inline interpreters and eval are left to the pattern pass
  * above, and an unresolvable target that never spells the store (a variable from the environment) passes.
  */
-function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd: string, archives: readonly string[] = [], depth = 0, projectRoot = "", inherited?: ReadonlyMap<string, { value?: string; raw: string }>, t380Mode = false): string[] {
+function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd: string, archives: readonly string[] = [], depth = 0, projectRoot = "", inherited?: ReadonlyMap<string, { value?: string; raw: string }>, t380Mode = false, textPrepared = false): string[] {
   const found = new Set<string>()
   const tidy = (p: string) => normalize(p).replace(/(.)\/+$/, "$1") || "."
   // A real absolute path: canonicalise the existing prefix so /var/... and /private/var/... (or /tmp and /private/tmp) compare equal.
@@ -2365,7 +2370,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     return out
   }
-  const shellPre = preprocessShellDefs(convertBackticks(withoutText(command)))
+  const shellPre = preprocessShellDefs(convertBackticks(textPrepared ? command : withoutText(command)))
   // find's grouping parentheses, escaped or quoted and standing as whole words, become words of their own (\x01 and \x02), never a subshell.
   // T371: the closing paren may touch a following separator (\)|xargs rm, \); , \)&).
   const baseText = shellPre.text
@@ -2397,7 +2402,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   const words: string[] = []
   for (let i = 0; i < rawWords.length; i++) {
     const w = rawWords[i]!
-    const m = /^([A-Za-z_][A-Za-z0-9_]*)=$/.exec(w)
+    const m = /^([A-Za-z_][A-Za-z0-9_]*)(\+?=)$/.exec(w)
     if (m && rawWords[i + 1] === "(") {
       let depth = 0
       let j = i + 1
@@ -2408,7 +2413,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         else if (x === ")") { depth--; if (depth === 0) break; elems.push(x) }
         else if (depth >= 1) elems.push(x)
       }
-      if (depth === 0) { words.push(`\x06A\x06${m[1]}\x06${elems.join("\x06")}`); i = j; continue }
+      if (depth === 0) { words.push(`\x06A\x06${m[1]}${m[2] === "+=" ? "+" : ""}\x06${elems.join("\x06")}`); i = j; continue }
     }
     words.push(w)
   }
@@ -2422,9 +2427,17 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   // where a dynamic variable's own spelling counts only as the word's lead (notes-$n.txt is a file name, whatever $n reads).
   // Known static substitutions before variable expansion: ~ and $HOME (T363 round 3), $PWD/$(pwd), $(git rev-parse
   // --show-toplevel) and $(dirname <static path>). Unresolvable spellings stay dynamic and are judged by their whole text.
+  const homeForTilde = (): string | undefined => {
+    const assigned = vars.get("HOME")
+    if (!assigned) return getHomeAbs()
+    if (assigned.value === undefined) return undefined
+    if (assigned.value.startsWith("/")) return canonicalAbs(assigned.value)
+    if (here.base?.startsWith("/")) return canonicalAbs(join(here.base, assigned.value))
+    return undefined
+  }
   const substituteKnown = (word: string): string => {
     let pre = word
-    const home = word.includes("~") || word.includes("$HOME") || word.includes("${HOME}") ? getHomeAbs() : undefined
+    const home = word.includes("~") || word.includes("$HOME") || word.includes("${HOME}") ? homeForTilde() : undefined
     if (home) {
       pre = pre.replace(/^~(?=\/|$)/, home)
       pre = pre.replace(/\$\{HOME\}|\$HOME(?![A-Za-z0-9_])/g, (m) => (vars.has("HOME") ? m : home))
@@ -2434,6 +2447,7 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
       pre = pre.replace(/\$\{OLDPWD\}|\$OLDPWD(?![A-Za-z0-9_])/g, (m) => (vars.has("OLDPWD") ? m : previous.base!))
     }
     if (here.base !== undefined && here.base.startsWith("/")) {
+      pre = pre.replace(/^~\+(?=\/|$)/, here.base)
       pre = pre.replace(/\$\{PWD\}|\$PWD(?![A-Za-z0-9_])/g, (m) => (vars.has("PWD") ? m : here.base!))
       pre = pre.replace(/\$\(\s*pwd\s*\)|`\s*pwd\s*`/g, here.base)
     }
@@ -2441,13 +2455,13 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     pre = pre.replace(/\$\(\s*dirname\s+([^()]+?)\s*\)/g, (match, rawArg: string) => {
       let arg = rawArg.trim()
       if ((arg.startsWith("'") && arg.endsWith("'")) || (arg.startsWith('"') && arg.endsWith('"'))) arg = arg.slice(1, -1)
-      const home = getHomeAbs()
+      const home = homeForTilde()
       if (home) arg = arg.replace(/^~(?=\/|$)/, home)
-      arg = arg.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, a, b) => {
+      arg = arg.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+)\}|\$([A-Za-z_][A-Za-z0-9_]*|[0-9]+)/g, (m, a, b) => {
         const name = a ?? b
         if (name === "PWD" && !vars.has("PWD") && here.base?.startsWith("/")) return here.base
         if (name === "HOME" && !vars.has("HOME")) {
-          const home = getHomeAbs()
+          const home = homeForTilde()
           if (home) return home
         }
         const v = vars.get(name)
@@ -2535,8 +2549,10 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     const expanded = expand(word).raw
     // An unknown whole variable has an empty raw spelling; keep the word so its dynamic lead is seen.
     let raw = expanded && expanded.trim() ? expanded : word
-    if (raw.startsWith("~")) {
-      const home = getHomeAbs()
+    if (raw.startsWith("~+") && here.base?.startsWith("/")) raw = here.base + raw.slice(2)
+    else if (raw.startsWith("~-") && previous.base?.startsWith("/")) raw = previous.base + raw.slice(2)
+    else if (raw.startsWith("~")) {
+      const home = homeForTilde()
       if (home) raw = home + raw.slice(1)
     }
     const dyn = raw.search(/[$`*?[{\x01\x02\x05\x06]/)
@@ -2629,14 +2645,32 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     if (baseDir.base?.startsWith("/")) return canonicalAbs(join(baseDir.base === "" ? "." : baseDir.base, v))
     return undefined
   }
+  const wordGlobAbs = (raw: string, baseDir: Dir, linkSelfSafe: boolean): { abs?: string; glob: boolean } => {
+    const exact = wordAbsPath(raw, baseDir)
+    if (exact) return { abs: exact, glob: false }
+    const glob = /[*?[\]]/.test(raw)
+    if (!glob) return { glob: false }
+    const at = raw.search(/[*?[\]]/)
+    const prefix = raw.slice(0, at)
+    const ex = expand(prefix)
+    const v = ex.value ?? prefix
+    let abs: string | undefined
+    if (v.startsWith("/")) abs = canonicalAbs(v)
+    else if (baseDir.base?.startsWith("/")) abs = canonicalAbs(join(baseDir.base === "" ? "." : baseDir.base, v))
+    return { abs, glob: true }
+  }
+  const linkPathMatches = (abs: string, link: string, glob: boolean): boolean => {
+    if (!glob) return abs === link || abs.startsWith(`${link}/`)
+    return abs === link || abs.startsWith(`${link}/`) || link.startsWith(`${abs}/`) || (abs === "/" && link.startsWith("/"))
+  }
   const wordWalksCreatedLink = (raw: string, baseDir: Dir = here, linkSelfSafe = false): boolean => {
     if (!createdLinks.size) return false
-    const abs = wordAbsPath(raw, baseDir)
+    const { abs, glob } = wordGlobAbs(raw, baseDir, linkSelfSafe)
     if (!abs) return false
     for (const [link, target] of createdLinks) {
-      if (!(abs === link || abs.startsWith(`${link}/`))) continue
+      if (!linkPathMatches(abs, link, glob)) continue
       // Removing or moving the symlink itself never writes its target; a child path or a following write still does.
-      if (abs === link && linkSelfSafe && !raw.endsWith("/")) continue
+      if (!glob && abs === link && linkSelfSafe && !raw.endsWith("/")) continue
       if (!target || !rootAbs) return true
       if (target === rootAbs || target === "/" || rootAbs.startsWith(`${target}/`)) return true
       for (const dir of [...goalsRel, ...archives]) {
@@ -2650,15 +2684,19 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   }
   const wordWalksCreatedArchive = (raw: string, baseDir: Dir = here, linkSelfSafe = false): boolean => {
     if (!createdLinks.size || !archives.length) return false
-    const abs = wordAbsPath(raw, baseDir)
+    const { abs, glob } = wordGlobAbs(raw, baseDir, linkSelfSafe)
     if (!abs) return false
     for (const [link, target] of createdLinks) {
-      if (!(abs === link || abs.startsWith(`${link}/`))) continue
-      if (abs === link && linkSelfSafe && !raw.endsWith("/")) continue
-      if (!target || !rootAbs) return true
+      if (!linkPathMatches(abs, link, glob)) continue
+      if (!glob && abs === link && linkSelfSafe && !raw.endsWith("/")) continue
+      if (!target || !rootAbs) continue
+      // Follow this link for the write path itself (not every path below an ancestor target): a link to .cleo
+      // writing goals stays a live-store write, while a write that lands in goals-archive is an archive write.
+      const suffix = abs === link ? "" : abs.slice(link.length)
+      const resolved = canonicalAbs(join(target, suffix))
       for (const dir of archives) {
         const archiveAbs = canonicalAbs(join(rootAbs, dir))
-        if (target === archiveAbs || target === "/" || target.startsWith(`${archiveAbs}/`) || archiveAbs.startsWith(`${target}/`)) return true
+        if (resolved === archiveAbs || resolved === "/" || resolved.startsWith(`${archiveAbs}/`) || archiveAbs.startsWith(`${resolved}/`)) return true
       }
     }
     return false
@@ -2674,6 +2712,9 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
     }
     // ANSI-C ($'...\x2e') tokens arrive as `$\...` after shellWords; escapes are unresolvable.
     if (/\$(?:\\|')/.test(outside)) return true
+    // Indirect expansion left unresolved and positional $@/$* lists fail closed.
+    if (/\$\{!/.test(outside)) return true
+    if (/\$(?:[@*]|\{[@*]\})/.test(outside)) return true
     const re = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+)[^}]*\}|([A-Za-z_][A-Za-z0-9_]*|[0-9]+))/g
     let m: RegExpExecArray | null
     while ((m = re.exec(outside))) {
@@ -3808,10 +3849,14 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
   const applyAssignmentToken = (token: string, target: { set(name: string, v: ShellVar): unknown } = vars, lookup: ReadonlyMap<string, ShellVar> = vars) => {
     if (token.startsWith("\x06A\x06")) {
       const parts = token.split("\x06")
-      const name = parts[2] ?? ""
+      const rawName = parts[2] ?? ""
+      const append = rawName.endsWith("+")
+      const name = append ? rawName.slice(0, -1) : rawName
       if (!name) return
       const elems = parts.slice(3).map((e) => { const v = expandStaticShellText(e, lookup, 0); return v === undefined ? e : v })
-      target.set(name, { value: elems[0] ?? "", raw: token, array: elems })
+      const prev = lookup.get(name)
+      const merged = append && prev?.array ? [...prev.array, ...elems] : elems
+      target.set(name, { value: merged[0] ?? "", raw: token, array: merged })
       return
     }
     const p = assignmentParts(token)
@@ -3912,6 +3957,14 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         continue
       }
       if (/^\$(?:@|\*|\{[@*]\})$/.test(tok)) { out.push(...positionalTokens(lookup)); continue }
+      const embeddedPos = /^(.*?)(\$(?:@|\*|\{[@*]\}))(.*)$/.exec(tok)
+      if (embeddedPos && !/[\s'"]/.test(tok)) {
+        const pre = embeddedPos[1]!, suffix = embeddedPos[3]!
+        const vals = positionalTokens(lookup)
+        if (vals.length) for (const v of vals) out.push(`${pre}${v}${suffix}`)
+        else if (pre + suffix) out.push(`${pre}${suffix}`)
+        continue
+      }
       if (!/[$`]/.test(tok)) { out.push(tok); continue }
       // Do not let default/substitution expansion silently truncate an unresolved shell parameter into a safe-looking value.
       if (unprotectedParamExpansion(tok)) { out.push(tok); continue }
@@ -4110,6 +4163,8 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
         continue
       }
       name = (w[0] ?? "").split("/").pop() ?? ""
+      // Homebrew GNU coreutils on macOS prefix a leading g (grm, gmv, gln, gxargs, gfind, ...).
+      if (/^g(?:rm|mv|cp|tee|dd|find|install|shred|ln|truncate|xargs|sed|rmdir)$/.test(name)) name = name.slice(1)
       args = w.slice(1)
       break
     }
@@ -4994,10 +5049,16 @@ function resolvedWriteTargets(command: string, goalsRel: readonly string[], cwd:
           const abs = wordAbsPath(destWord, here)
           if (abs) {
             let targetAbs = ""
-            if (srcWord && !unprotectedParamExpansion(srcWord) && !/[$`]/.test(srcWord)) {
-              const v = expand(srcWord).value ?? srcWord
-              if (v.startsWith("/")) targetAbs = canonicalAbs(v)
-              else targetAbs = canonicalAbs(join(dirname(abs), v))
+            if (srcWord) {
+              let v = expand(srcWord).value
+              if (v === undefined) {
+                const rk = resolveKnownVars(srcWord)
+                if (!/[$`]/.test(rk)) v = rk
+              }
+              if (v !== undefined && !/[$`]/.test(v)) {
+                if (v.startsWith("/")) targetAbs = canonicalAbs(v)
+                else targetAbs = canonicalAbs(join(dirname(abs), v))
+              }
             }
             createdLinks.set(abs, targetAbs)
           }
