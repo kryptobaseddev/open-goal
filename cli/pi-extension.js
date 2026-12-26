@@ -14,14 +14,18 @@ import { fileURLToPath } from "node:url"
 const TICK = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "cli.js")
 /** CLEO's Stop dispatcher deadline is 120 s (cleo hook stop); the tick keeps its own deadline inside it. */
 const TIMEOUT_MS = 120_000
+/** Other harnesses' markers, inherited when Pi was started from their shell. This tick is Pi's, so it must not see them. */
+const FOREIGN_ENV = ["CLEO_HOOK_PROVIDER", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID", "OPENCODE_SESSION_ID"]
 
 /** The tick's stdout for one Stop payload, or "" when it failed, timed out or was aborted. */
 export function runTick(payload, cwd, signal, tick = TICK) {
   return new Promise((resolve) => {
     let out = ""
+    const env = { ...process.env }
+    for (const key of FOREIGN_ENV) delete env[key]
     let child
     try {
-      child = spawn(process.execPath, [tick, "tick"], { cwd, stdio: ["pipe", "pipe", "ignore"], signal })
+      child = spawn(process.execPath, [tick, "tick"], { cwd, env, stdio: ["pipe", "pipe", "ignore"], signal })
     } catch {
       return resolve("")
     }

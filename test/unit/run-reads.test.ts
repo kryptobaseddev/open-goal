@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
@@ -48,7 +48,7 @@ function fixture() {
     writeFileSync(join(store.dir(state.slug), "run.json"), JSON.stringify(state, null, 2))
     return state
   }
-  return { store, reads, run, disk }
+  return { root, store, reads, run, disk }
 }
 
 describe("stateFor", () => {
@@ -81,11 +81,40 @@ describe("stateFor", () => {
     expect(stateFor(reads, "ses_a")).toBe(held)
   })
 
-  test("memory with no run.json on disk is fresh", () => {
+  test("memory with no run.json on disk is stale, never a ghost goal (T406)", () => {
     const { reads, run } = fixture()
-    const held = run("alpha")
+    const held = run("alpha", { status: "needs_review" })
     reads.runs.set("ses_a", held)
-    expect(stateFor(reads, "ses_a")).toBe(held)
+    expect(stateFor(reads, "ses_a")).toBeUndefined()
+  })
+
+  test("an archived run held in memory is never reported as this session's live goal (T406, canonical .cleo/goals)", () => {
+    const { reads, run, disk, store } = fixture()
+    const held = run("alpha", { status: "needs_review" })
+    disk({ ...held, status: "aborted" })
+    reads.runs.set("ses_a", held)
+    store.archive("alpha")
+    expect(stateFor(reads, "ses_a")).toBeUndefined()
+    expect(liveRunOf(reads, "alpha")).toBeUndefined()
+    expect(currentRunOf(reads, "alpha")?.status).toBe("aborted")
+    expect(runOf(reads, "alpha", "run_1")?.status).toBe("aborted")
+  })
+
+  test("an archived run held in memory is never reported live in the legacy .opencode/goals layout either (T406)", () => {
+    const { root, reads, run } = fixture()
+    const held = run("alpha", { status: "running" })
+    const legacyGoals = join(root, ".opencode", "goals", "alpha")
+    mkdirSync(legacyGoals, { recursive: true })
+    writeFileSync(join(legacyGoals, "goal.yaml"), YAML("alpha"))
+    writeFileSync(join(legacyGoals, "run.json"), JSON.stringify({ ...held, status: "aborted" }, null, 2))
+    reads.runs.set("ses_a", held)
+    const legacyStore = new Store(root, undefined, { log: () => {} })
+    legacyStore.archive("alpha")
+    expect(existsSync(join(root, ".opencode", "goals-archive", "alpha", "run.json"))).toBe(true)
+    expect(stateFor(reads, "ses_a")).toBeUndefined()
+    expect(liveRunOf(reads, "alpha")).toBeUndefined()
+    expect(currentRunOf(reads, "alpha")?.status).toBe("aborted")
+    expect(runOf(reads, "alpha", "run_1")?.status).toBe("aborted")
   })
 
   test("a stale memory generation (changed lock) falls back to disk", () => {

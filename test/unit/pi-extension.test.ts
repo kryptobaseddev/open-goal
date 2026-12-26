@@ -9,9 +9,8 @@ import { initialRun } from "../../src/engine/state"
 import { parseContract } from "../../src/contract/parse"
 
 // T399: the cleo-goal Pi extension. Pi's turn-end surface is the agent_before_settle extension event; the extension runs
-// the tick there and continues the agent with a block decision's reason. Pi itself was driven offline against a local
-// fake provider for the live shape (the reason reaches the model as the next user turn); these tests hold the extension's
-// own contract without Pi.
+// the tick there and continues the agent with a block decision's reason. These tests hold the extension's
+// own contract without Pi; scripts/prove-pi-offline.ts runs the real Pi against a local fake model.
 
 const dirs: string[] = []
 const scratch = () => {
@@ -82,18 +81,21 @@ describe("the cleo-goal Pi extension (T399)", () => {
   test("runTick pipes the payload to the tick on the node running Pi, inherits its environment, and reads only a clean exit", async () => {
     const dir = scratch()
     const tick = join(dir, "tick.mjs")
-    writeFileSync(tick, `let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const p=JSON.parse(s);if(p.fail)process.exit(3);process.stdout.write(JSON.stringify({decision:"block",reason:[process.argv[2],p.session_id,process.env.PI_CODING_AGENT,process.cwd()].join("|")}))})`)
-    process.env.PI_CODING_AGENT = "true"
+    writeFileSync(tick, `let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const p=JSON.parse(s);if(p.fail)process.exit(3);process.stdout.write(JSON.stringify({decision:"block",reason:[process.argv[2],p.session_id,process.env.PI_CODING_AGENT,process.cwd(),[process.env.CLAUDE_CODE_SESSION_ID,process.env.CLEO_HOOK_PROVIDER].join("")].join("|")}))})`)
+    const inherited = { CLAUDE_CODE_SESSION_ID: process.env.CLAUDE_CODE_SESSION_ID, CLEO_HOOK_PROVIDER: process.env.CLEO_HOOK_PROVIDER }
+    Object.assign(process.env, { PI_CODING_AGENT: "true", CLAUDE_CODE_SESSION_ID: "ses_outer", CLEO_HOOK_PROVIDER: "claude-code" })
     try {
       const out = await runTick(JSON.stringify({ session_id: "s9" }), dir, undefined, tick)
       const reason = continuationReason(out)!
-      const [sub, session, marker, cwd] = reason.split("|")
+      const [sub, session, marker, cwd, foreign] = reason.split("|")
+      expect(foreign).toBe("") // a Claude Code shell Pi was started from does not name this tick
       expect([sub, session, marker]).toEqual(["tick", "s9", "true"])
       expect(cwd).toContain("ocg-pi-ext-")
       expect(await runTick(JSON.stringify({ fail: true }), dir, undefined, tick)).toBe("")
       expect(await runTick("{}", dir, undefined, join(dir, "missing.mjs"))).toBe("")
     } finally {
       delete process.env.PI_CODING_AGENT
+      for (const [key, value] of Object.entries(inherited)) value === undefined ? delete process.env[key] : (process.env[key] = value)
     }
   })
 })

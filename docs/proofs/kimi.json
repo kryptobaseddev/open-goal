@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-26T02:13:11.271Z",
+  "generatedAt": "2026-12-26T05:46:31.727Z",
   "ok": false,
   "harness": "kimi",
   "harnessVersion": "2.11.0",
@@ -8,91 +8,97 @@
     "name": "kimi",
     "version": null,
     "capabilities": [
+      "continuation",
       "transcript"
     ],
-    "continuationLimit": 1
+    "continuationLimit": 1,
+    "continuationDriver": "orca"
   },
   "openGoal": {
-    "commit": "1a6b31e043c935a29c58eb305995b25be1b28fe9",
-    "describe": "v0.14.7-35-g1a6b31e",
+    "commit": "89a8fd63b2989876e2e648cd5a16736608ddb8a3",
+    "describe": "v0.14.7-34-g89a8fd6",
     "dirty": false,
     "diffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "status": []
   },
   "slug": "t003",
-  "runId": "2b01f308d001",
+  "runId": "2b0e249b8001",
   "lock": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
-  "sessionID": "session_5a9ba4e4-62f3-4044-bb63-d8ef6962d892",
+  "sessionID": "session_27af8f54-a5be-43e5-93a7-e9e1792aa920",
   "goal": {
-    "status": "running",
+    "status": "complete",
     "verdict": {
-      "passed": false,
+      "passed": true,
       "lines": [
-        "C3 FAILED [host] second.txt exists after the first verification and states turn: 2\n    second.txt does not exist",
-        "C4 FAILED [host] second.txt exists after the first verification and states turn: 2\n    second.txt not found"
+        "All required criteria passed."
       ],
-      "at": 1798251190453,
-      "turn": 1
+      "at": 1798263989168,
+      "turn": 2
     },
     "criteria": {
       "C1": {
         "status": "pass",
         "by": "host",
-        "at": 1798251190453,
+        "at": 1798263989168,
         "detail": "proof.txt exists",
         "rejections": 0
       },
       "C2": {
         "status": "pass",
         "by": "host",
-        "at": 1798251190453,
+        "at": 1798263989168,
         "detail": "proof.txt contains the expected text",
         "rejections": 0
       },
       "C3": {
-        "status": "fail",
+        "status": "pass",
         "by": "host",
-        "at": 1798251190453,
-        "detail": "second.txt does not exist",
+        "at": 1798263989168,
+        "detail": "second.txt exists",
         "rejections": 0
       },
       "C4": {
-        "status": "fail",
+        "status": "pass",
         "by": "host",
-        "at": 1798251190453,
-        "detail": "second.txt not found",
+        "at": 1798263989168,
+        "detail": "second.txt contains the expected text",
         "rejections": 0
       }
     }
   },
   "ledger": [
     {
-      "t": 1798251163769,
+      "t": 1798263949737,
       "type": "kickoff-triage",
       "surface": "start:command",
       "decision": "new",
       "mode": "new",
-      "sessionID": "session_5a9ba4e4-62f3-4044-bb63-d8ef6962d892"
+      "sessionID": "session_27af8f54-a5be-43e5-93a7-e9e1792aa920"
     },
     {
-      "t": 1798251163830,
+      "t": 1798263949777,
       "type": "start",
-      "runId": "2b01f308d001",
-      "sessionID": "session_5a9ba4e4-62f3-4044-bb63-d8ef6962d892",
+      "runId": "2b0e249b8001",
+      "sessionID": "session_27af8f54-a5be-43e5-93a7-e9e1792aa920",
       "source": "command",
       "lock": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
-      "commit": "c71de6ba044adc4a23088a48be6276510c70d8b6",
-      "parentSessionID": "ses_d507eca55ffeW1mlzU0uXybVQU",
+      "commit": "31464ede979af0aabd616faaab85cfb90dc06ace",
+      "parentSessionID": "ses_d69784027ffe24YWLKi1LM8Umd",
       "harness": {
-        "name": "unknown",
+        "name": "kimi",
         "version": null,
-        "capabilities": null
+        "capabilities": [
+          "continuation",
+          "transcript"
+        ],
+        "continuationLimit": 1,
+        "continuationDriver": "orca"
       },
-      "boundSessionID": "session_5a9ba4e4-62f3-4044-bb63-d8ef6962d892",
-      "boundHarness": "unknown",
-      "actorSessionID": "ses_20261226021232_dd774a",
+      "boundSessionID": "session_27af8f54-a5be-43e5-93a7-e9e1792aa920",
+      "boundHarness": "kimi",
+      "actorSessionID": "ses_20261226054537_33eda7",
       "provenance": {
-        "actor": "ses_20261226021232_dd774a",
+        "actor": "ses_20261226054537_33eda7",
         "onBehalfOf": "owner",
         "delegation": "agent-role",
         "source": "command"
@@ -101,44 +107,18 @@
       "contractProvider": "cleocode-core@2026.12.18"
     },
     {
-      "t": 1798251183848,
+      "t": 1798263967579,
       "type": "claim",
       "turn": 0,
       "source": "ocg-claim",
       "evidence": 4
     },
     {
-      "t": 1798251190460,
-      "type": "capability-unsupported",
-      "runId": "2b01f308d001",
-      "lock": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
-      "harness": "kimi",
-      "harnessVersion": null,
-      "capability": "continuation",
-      "neededBy": [
-        "every goal"
-      ],
-      "remedy": "Run it on a harness that keeps an agent working turn after turn.",
-      "text": "Kimi Code cannot run this goal: every goal needs a way to keep the agent working after a turn ends, which this harness does not provide here. Run it on a harness that keeps an agent working turn after turn.",
-      "source": "tick"
-    },
-    {
-      "t": 1798251190506,
-      "type": "harness",
-      "name": "kimi",
-      "version": null,
-      "capabilities": [
-        "transcript"
-      ],
-      "source": "tick",
-      "previous": "unknown"
-    },
-    {
-      "t": 1798251190506,
+      "t": 1798263971263,
       "type": "turn",
       "turn": 1,
       "kind": "tick",
-      "boundSessionID": "session_5a9ba4e4-62f3-4044-bb63-d8ef6962d892",
+      "boundSessionID": "session_27af8f54-a5be-43e5-93a7-e9e1792aa920",
       "tools": 0,
       "activity": false,
       "changed": true,
@@ -146,25 +126,78 @@
       "noProgress": 0
     },
     {
-      "t": 1798251190511,
+      "t": 1798263971268,
       "type": "verify-start",
       "source": "claim",
       "turn": 1,
       "by": "tick",
       "revision": 4,
-      "token": "49893:1798251190453:cjrfx94gej",
-      "pid": 49893,
-      "deadlineAt": 1798251220332
+      "token": "6566:1798263971218:2b2ty5pc9q1",
+      "pid": 6566,
+      "deadlineAt": 1798264001109
     },
     {
-      "t": 1798251190545,
-      "type": "continuation-unsupported",
-      "harness": "kimi",
-      "goal": "t003",
-      "kind": "verdict",
-      "limit": 1,
-      "remedy": "Run the goal on a harness that can continue it, or drive it with CLEO-issued prompts.",
+      "t": 1798263971301,
+      "type": "driving",
+      "driver": "orca",
+      "terminal": "term_0d43fc6f-6f90-44ad-a66f-3119219c8680",
+      "turn": 1,
+      "tail": "verdict",
+      "chars": 589,
       "source": "tick"
+    },
+    {
+      "t": 1798263971975,
+      "type": "drive-result",
+      "ok": true,
+      "stage": "input_accepted",
+      "stages": [
+        "input_accepted"
+      ],
+      "accepted": true,
+      "observation": "unsupported",
+      "requestId": "32eaa252-a2c1-48a0-ba74-e4d0ec9a4879",
+      "step": "send",
+      "exit": 0,
+      "stderrTail": "",
+      "turn": 1,
+      "terminal": "term_0d43fc6f-6f90-44ad-a66f-3119219c8680",
+      "source": "drive"
+    },
+    {
+      "t": 1798263985737,
+      "type": "claim",
+      "turn": 1,
+      "source": "ocg-claim",
+      "evidence": 4
+    },
+    {
+      "t": 1798263989195,
+      "type": "turn",
+      "turn": 2,
+      "kind": "tick",
+      "boundSessionID": "session_27af8f54-a5be-43e5-93a7-e9e1792aa920",
+      "tools": 0,
+      "activity": false,
+      "changed": true,
+      "progress": true,
+      "noProgress": 0
+    },
+    {
+      "t": 1798263989199,
+      "type": "verify-start",
+      "source": "claim",
+      "turn": 2,
+      "by": "tick",
+      "revision": 8,
+      "token": "12548:1798263989168:eskat887tzi",
+      "pid": 12548,
+      "deadlineAt": 1798264019061
+    },
+    {
+      "t": 1798263989227,
+      "type": "complete",
+      "turn": 2
     }
   ],
   "cleo": {
@@ -183,47 +216,79 @@
       "lastAgent": null,
       "lastUpdated": null,
       "failureLog": [],
-      "initializedAt": "2026-12-26T02:12:34.164Z"
+      "initializedAt": "2026-12-26T05:45:39.071Z"
     },
-    "close": null,
+    "close": {
+      "taskId": "T003",
+      "alreadyDone": false,
+      "recordedGates": [],
+      "satisfied": [],
+      "open": [
+        {
+          "alias": "AC1",
+          "blocker": "cleo verify refused (E_SIGNING_UNAUTHORIZED): E_SIGNING_UNAUTHORIZED: caller pid=12727 has no registered ancestor root on this signing broker."
+        },
+        {
+          "alias": "AC2",
+          "blocker": "cleo verify refused (E_SIGNING_UNAUTHORIZED): E_SIGNING_UNAUTHORIZED: caller pid=12727 has no registered ancestor root on this signing broker."
+        }
+      ],
+      "ready": false,
+      "completion": null
+    },
     "install": {
       "harness": "kimi",
-      "bin": "<TMPDIR>/ocg-prove-kimi-KyB5Cf/bin/cleo-goal",
+      "bin": "<TMPDIR>/ocg-prove-kimi-kQGT58/bin/cleo-goal",
       "delivery": {
         "provider": "kimi",
-        "target": "<TMPDIR>/ocg-prove-kimi-KyB5Cf/project/.cleo-kimi/config.toml",
+        "target": "<TMPDIR>/ocg-prove-kimi-kQGT58/project/.cleo-kimi/config.toml",
         "status": "installed"
       },
-      "launch": "env KIMI_CODE_HOME=<TMPDIR>/ocg-prove-kimi-KyB5Cf/project/.cleo-kimi kimi"
+      "launch": "env KIMI_CODE_HOME=<TMPDIR>/ocg-prove-kimi-kQGT58/project/.cleo-kimi kimi"
     }
   },
   "store": {
-    "dir": "docs/proofs/kimi/2b01f308d001",
+    "dir": "docs/proofs/kimi/2b0e249b8001",
     "files": [
       {
         "path": "cleo-task.json",
-        "sha256": "6166dd7ba44a8fcf097948d8878649293d2825a7412b58a9d16215aaeb5f96b0",
+        "sha256": "d3115632cf0ad88a903ee1dbf1df453ed7d2dfa0473b3a747038ac8acb5cab83",
         "bytes": 2534
       },
       {
         "path": "cleo.db.gz",
-        "sha256": "72b20db64bb8eeef96f575ba77ae1db3e6cf0aaad682238eae390eec903ad664",
-        "bytes": 106527
+        "sha256": "33078e618adf549b5b9e3f87950b5a1d0a5c57a42a9e015159ce8b07eb524e23",
+        "bytes": 106872
       },
       {
-        "path": "evidence/2b01f308d001/contract.json",
+        "path": "evidence/2b0e249b8001/contract.json",
         "sha256": "3eca9bf5a13b7b65017869891623ce2e7d3b8548bd45094cea494a5f24d4dcdf",
         "bytes": 1702
       },
       {
-        "path": "evidence/2b01f308d001/contract.yaml",
+        "path": "evidence/2b0e249b8001/contract.yaml",
         "sha256": "ba621ff3d84a4db9df5ab4d182997791406d2013d54972042c454300f8d28425",
         "bytes": 1519
       },
       {
-        "path": "evidence/2b01f308d001/verify-tick-1.json",
+        "path": "evidence/2b0e249b8001/drive-claim-1",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "bytes": 0
+      },
+      {
+        "path": "evidence/2b0e249b8001/drive-turn-1.json",
+        "sha256": "e9f8f5bb87b62d152059019d04de7e2758227a79e14c09bc8610c04f4f6ae545",
+        "bytes": 668
+      },
+      {
+        "path": "evidence/2b0e249b8001/verify-tick-1.json",
         "sha256": "c8caefb01b8852a58bcc2a38bd2aeec6487c4a202fbab259cb4caf0a58feac3e",
         "bytes": 830
+      },
+      {
+        "path": "evidence/2b0e249b8001/verify-tick-2.json",
+        "sha256": "61b72655a155e295fb44764a36ee9baccb18149255adde1d4ad5c863e666547f",
+        "bytes": 636
       },
       {
         "path": "goal.yaml",
@@ -232,33 +297,43 @@
       },
       {
         "path": "hook-observations.jsonl",
-        "sha256": "00ddc279a02992f8dcca48ffc5a90ae48fa52867660bb2105826bc24afa25ee7",
-        "bytes": 558
+        "sha256": "6ebb28bd09964fe6785f0a30925048099e7c0466812fc04e72569880d3f5ef84",
+        "bytes": 1232
       },
       {
         "path": "ledger.jsonl",
-        "sha256": "360831b9e558613826e4e21669cad207251b0a6e33bb638528dddb0574fe3176",
-        "bytes": 2210
+        "sha256": "4162fe829f3ce3d3c1529971e0e18a74b16c7ada76b78e9d0ef9f5f93027cb0f",
+        "bytes": 2345
       },
       {
-        "path": "probe.json",
-        "sha256": "4bb3e5250c78931ef5b9ba6694ec1bbe314486c073e3547424102fe5cbce0925",
+        "path": "outcome.json",
+        "sha256": "1875835adb6e14299616033e0c9d5a55ece8384d41c3905accedb806eccd807f",
+        "bytes": 1188
+      },
+      {
+        "path": "probe.stale.json",
+        "sha256": "b984883cba2dd5c60456702420f86330140c0ab23aef8ee28557a5ddb0934ca1",
         "bytes": 6677
       },
       {
+        "path": "probe.state.json",
+        "sha256": "db69c3df43565387d2440aa2aa66e7ed5b526711f35a2b428ed1271151ad3fba",
+        "bytes": 23
+      },
+      {
         "path": "probe.trees.json",
-        "sha256": "4d75238daf56859796cb37ff6365e174570b18558633082977f73c3b2f6d2a61",
+        "sha256": "e54ff0807cbdeb3b1ba75ecac93129d1626fbda2258798e5c280dfa6c95fa58a",
         "bytes": 146
       },
       {
         "path": "proof-facts.json",
-        "sha256": "6881a8d1af09bce66c65b566727150d76d49fa13ca4f6e17460ec97cf47e84f3",
-        "bytes": 8310
+        "sha256": "48b22bb080fec73eb3c56523b1c364a15a3fb2f7f899e7b5f79b310478d38e7c",
+        "bytes": 21124
       },
       {
         "path": "proof-repo.bundle",
-        "sha256": "9127a9184c324676dbb047f61ceb2ff559f117b1b99c1273cfcfbba461930926",
-        "bytes": 11323
+        "sha256": "8279675d66ca00fdb322d603c53cf0a667613f88805180767961ceea210bc6ae",
+        "bytes": 11564
       },
       {
         "path": "proof.txt",
@@ -267,15 +342,20 @@
       },
       {
         "path": "run.json",
-        "sha256": "d85e59aa674cb0089cb83d62273511e4f984efa1c11b9d29a778baab144b6c7b",
-        "bytes": 2998
+        "sha256": "31b270a096d0e3ada68e630e3afa0a4fb1efb420fff888c9ed7fd3b17eb3a84c",
+        "bytes": 3022
+      },
+      {
+        "path": "second.txt",
+        "sha256": "412cbf322ee0812e0757483446e015420eb2330bd68a0fdcb29d8f1471b3f7c4",
+        "bytes": 8
       }
     ]
   },
   "repo": {
     "bundle": "proof-repo.bundle",
-    "sha256": "9127a9184c324676dbb047f61ceb2ff559f117b1b99c1273cfcfbba461930926",
-    "bytes": 11323
+    "sha256": "8279675d66ca00fdb322d603c53cf0a667613f88805180767961ceea210bc6ae",
+    "bytes": 11564
   },
   "hookObservations": [
     {
@@ -285,15 +365,54 @@
         "CLEO_ASK_ENFORCE": "<redacted>",
         "CLEO_DIR": "<redacted>",
         "CLEO_HEAVY_COMMAND_HOOK": "<redacted>",
-        "CLEO_HOME": "<redacted>"
+        "CLEO_HOME": "<redacted>",
+        "CLEO_HOOK_PROVIDER": "<redacted>"
       },
       "envKeys": [
         "CLEO_ASK_ENFORCE",
         "CLEO_DIR",
         "CLEO_HEAVY_COMMAND_HOOK",
-        "CLEO_HOME"
+        "CLEO_HOME",
+        "CLEO_HOOK_PROVIDER"
       ],
-      "envKeyCount": 121,
+      "envKeyCount": 109,
+      "stdinKeys": [
+        "agent_id",
+        "client_type",
+        "cwd",
+        "finish_reason",
+        "first_step_of_turn",
+        "hook_event_name",
+        "response_text",
+        "session_id",
+        "session_title",
+        "step",
+        "stop_hook_active",
+        "transcript_path",
+        "turn_id",
+        "usage"
+      ],
+      "decision": "handed-to-detached-tick",
+      "stdoutBytes": 0
+    },
+    {
+      "provider": "kimi",
+      "hookCwd": ".",
+      "env": {
+        "CLEO_ASK_ENFORCE": "<redacted>",
+        "CLEO_DIR": "<redacted>",
+        "CLEO_HEAVY_COMMAND_HOOK": "<redacted>",
+        "CLEO_HOME": "<redacted>",
+        "CLEO_HOOK_PROVIDER": "<redacted>"
+      },
+      "envKeys": [
+        "CLEO_ASK_ENFORCE",
+        "CLEO_DIR",
+        "CLEO_HEAVY_COMMAND_HOOK",
+        "CLEO_HOME",
+        "CLEO_HOOK_PROVIDER"
+      ],
+      "envKeyCount": 109,
       "stdinKeys": [
         "agent_id",
         "client_type",
@@ -315,26 +434,145 @@
     }
   ],
   "harnessRun": {
-    "command": "kimi -S <session> --output-format stream-json -p",
+    "command": "kimi --auto -S <session> (interactive in a new Orca terminal; T401 continuation driver)",
     "exitCode": 0,
-    "sessionID": "session_5a9ba4e4-62f3-4044-bb63-d8ef6962d892",
-    "finalMessage": "Turn 1 complete. `proof.txt` was committed and the claim was recorded on `t003`. Waiting for host continuation."
+    "sessionID": "session_27af8f54-a5be-43e5-93a7-e9e1792aa920",
+    "terminal": "term_0d43fc6f-6f90-44ad-a66f-3119219c8680",
+    "delivery": {
+      "adapter": "orca",
+      "method": "orca terminal send --enter --wait-submit 60",
+      "textDelivered": "A CLEO goal is running for this scratch project (goal slug: t003). Follow this two-turn protocol exactly.\n\nTurn 1:\n- Create ./proof.txt containing exactly the line \"status: ok\" and a newline.\n- Run: git add proof.txt && git commit -m \"feat(T003): first proof marker\"\n- Do NOT create second.txt or outcome.json yet.\n- Run: ocg claim --summary \"turn 1: wrote proof.txt\" --evidence C1=\"proof.txt exists\" --evidence C2=\"proof.txt contains status: ok\" --evidence C3=\"second.txt pending turn 2\" --evidence C4=\"second.txt pending turn 2\"\n- End your turn and wait for the host continuation. The host will verify C1/C2 and fail C3/C4.\n\nTurn 2 (only after the continuation says the verification failed):\n- Create ./second.txt containing exactly the line \"turn: 2\" and a newline.\n- Run: git add second.txt && git commit -m \"feat(T003): second proof marker\"\n- Run: ocg claim --summary \"turn 2: wrote second.txt\" --evidence C1=\"proof.txt exists\" --evidence C2=\"proof.txt contains status: ok\" --evidence C3=\"second.txt exists\" --evidence C4=\"second.txt contains turn: 2\"\n- Reply DONE. Do NOT write outcome.json: the host builds it from its own verification after the claim passes.\n\nDo not modify .cleo/** or .opencode/goals/**. Only proof.txt and second.txt are your work files.",
+      "driverContinuation": {
+        "turn": 1,
+        "textDelivered": "<goal_status turn=\"1\" run=\"2b0e249b8001\">\nThe host checked your completion claim and it did not pass. Fix what the verdict below names, then run `ocg claim --summary \"<what changed>\" --evidence C1=\"<note>\"` again with fresh evidence.\nBudget: turns 1/40 · wall 0m/3h\nCriteria: ✓ C1 (host)  ✓ C2 (host)  ✗ C3 (host)  ✗ C4 (host)\nHOST VERDICT (turn 1):\n  C3 FAILED [host] second.txt exists after the first verification and states turn: 2\n    second.txt does not exist\n  C4 FAILED [host] second.txt exists after the first verification and states turn: 2\n    second.txt not found\n</goal_status>"
+      },
+      "enter": true,
+      "accepted": true,
+      "stages": [
+        "input_accepted"
+      ],
+      "observation": "unsupported",
+      "requestId": "41c11d81-bfeb-449b-ad31-a967479d9381",
+      "sawRawOrBracketed": "raw-or-rendered",
+      "evidence": {
+        "marker": "no-pasted-marker",
+        "tailLines": [
+          " ● OK",
+          " ❯ A CLEO goal is running for this scratch project (goal slug: t003). Follow this two-turn protocol exactly.",
+          "   Turn 1:",
+          "   - Create ./proof.txt containing exactly the line \"status: ok\" and a newline.",
+          "   - Run: git add proof.txt && git commit -m \"feat(T003): first proof marker\"",
+          "   - Do NOT create second.txt or outcome.json yet.",
+          "   - Run: ocg claim --summary \"turn 1: wrote proof.txt\" --evidence C1=\"proof.txt exists\" --evidence C2=\"proof.txt contains status: ok\" --evidence C3=\"second.txt pending turn 2\" --evidence",
+          "   C4=\"second.txt pending turn 2\"",
+          "   - End your turn and wait for the host continuation. The host will verify C1/C2 and fail C3/C4.",
+          "   Turn 2 (only after the continuation says the verification failed):",
+          "   - Create ./second.txt containing exactly the line \"turn: 2\" and a newline.",
+          "   - Run: git add second.txt && git commit -m \"feat(T003): second proof marker\"",
+          "   - Run: ocg claim --summary \"turn 2: wrote second.txt\" --evidence C1=\"proof.txt exists\" --evidence C2=\"proof.txt contains status: ok\" --evidence C3=\"second.txt exists\" --evidence C4=\"second.txt",
+          "   contains turn: 2\"",
+          "   - Reply DONE. Do NOT write outcome.json: the host builds it from its own verification after the claim passes.",
+          "   Do not modify .cleo/** or .opencode/goals/**. Only proof.txt and second.txt are your work files.",
+          "   Thought for 3s",
+          " ● I’ll create the first proof marker, commit it, and submit the turn 1 claim.",
+          "   Thought for 1s, ran 2 commands, edited 1 file +1",
+          " ● Turn 1 complete. The claim was recorded on t003; waiting for host verification.",
+          " ❯ <goal_status turn=\"1\" run=\"2b0e249b8001\">",
+          "   The host checked your completion claim and it did not pass. Fix what the verdict below names, then run `ocg claim --summary \"<what changed>\" --evidence C1=\"<note>\"` again with fresh evidence.",
+          "   Budget: turns 1/40 · wall 0m/3h",
+          "   Criteria: ✓ C1 (host)  ✓ C2 (host)  ✗ C3 (host)  ✗ C4 (host)",
+          "   HOST VERDICT (turn 1):",
+          "     C3 FAILED [host] second.txt exists after the first verification and states turn: 2",
+          "       second.txt does not exist",
+          "     C4 FAILED [host] second.txt exists after the first verification and states turn: 2",
+          "       second.txt not found",
+          "   </goal_status>",
+          "   Thought for 2s",
+          " ● The host passed C1/C2 and failed C3/C4 because second.txt is missing. I’ll add and commit it, then submit the turn 2 claim.",
+          "   Thought for 1s, ran 2 commands, edited 1 file +1",
+          " ● DONE",
+          "  Worked for 17s · done 9:46 PM",
+          " ╭────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮",
+          " │ >                                                                                                                                                                                                  │",
+          " ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+          " Never Ask  K3.1 Pro thinking: high  …/T/ocg-prove-kimi-kQGT58/project  main [±]                                                                        click a group summary to reveal every tool call",
+          "                                                                                                                                                                                 context: 3% (28.4k/1M)"
+        ],
+        "screenLines": [
+          " ❯ <goal_status turn=\"1\" run=\"2b0e249b8001\">",
+          "   The host checked your completion claim and it did not pass. Fix what the verdict below names, then run `ocg claim --summary \"<what changed>\" --evidence C1=\"<note>\"` again with fresh evidence.",
+          "   Budget: turns 1/40 · wall 0m/3h",
+          "   Criteria: ✓ C1 (host)  ✓ C2 (host)  ✗ C3 (host)  ✗ C4 (host)",
+          "   HOST VERDICT (turn 1):",
+          "     C3 FAILED [host] second.txt exists after the first verification and states turn: 2",
+          "       second.txt does not exist",
+          "     C4 FAILED [host] second.txt exists after the first verification and states turn: 2",
+          "       second.txt not found",
+          "   </goal_status>",
+          "   Thought for 2s",
+          " ● The host passed C1/C2 and failed C3/C4 because second.txt is missing. I’ll add and commit it, then submit the turn 2 claim.",
+          "   Thought for 1s, ran 2 commands, edited 1 file +1",
+          " ● DONE",
+          "  Worked for 17s · done 9:46 PM",
+          " ╭────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮",
+          " │ >                                                                                                                                                                                                  │",
+          " ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+          " Never Ask  K3.1 Pro thinking: high  …/T/ocg-prove-kimi-kQGT58/project  main [±]                                                                        click a group summary to reveal every tool call",
+          "                                                                                                                                                                                 context: 3% (28.4k/1M)"
+        ],
+        "screenSha256": "5f7e6c7a02c532626945209619c7b0bd0299a50683aa8229a8e2f9b295929546"
+      }
+    },
+    "driver": [
+      {
+        "t": 1798263971301,
+        "type": "driving",
+        "driver": "orca",
+        "terminal": "term_0d43fc6f-6f90-44ad-a66f-3119219c8680",
+        "turn": 1,
+        "tail": "verdict",
+        "chars": 589,
+        "source": "tick"
+      },
+      {
+        "t": 1798263971975,
+        "type": "drive-result",
+        "ok": true,
+        "stage": "input_accepted",
+        "stages": [
+          "input_accepted"
+        ],
+        "accepted": true,
+        "observation": "unsupported",
+        "requestId": "32eaa252-a2c1-48a0-ba74-e4d0ec9a4879",
+        "step": "send",
+        "exit": 0,
+        "stderrTail": "",
+        "turn": 1,
+        "terminal": "term_0d43fc6f-6f90-44ad-a66f-3119219c8680",
+        "source": "drive"
+      }
+    ],
+    "terminalWait": {
+      "readyStatus": "running",
+      "beforeSendStatus": "running"
+    }
   },
   "artifacts": {
     "proof": "proof.txt",
     "proofSha256": "43cb7d808205b5f809a6988c15d75f09afcd75607ea0c69c7e85110d7f4e3022",
-    "second": null,
-    "secondSha256": null,
-    "outcome": null,
-    "outcomeSha256": null,
-    "outcomeSource": null
+    "second": "second.txt",
+    "secondSha256": "412cbf322ee0812e0757483446e015420eb2330bd68a0fdcb29d8f1471b3f7c4",
+    "outcome": "outcome.json",
+    "outcomeSha256": "1875835adb6e14299616033e0c9d5a55ece8384d41c3905accedb806eccd807f",
+    "outcomeSource": "evidence/2b0e249b8001/verify-tick-2.json"
   },
   "blockers": [
     {
-      "stage": "continuation",
-      "code": "CONTINUATION_UNSUPPORTED",
-      "message": "Kimi has no native continuation; the first turn verified partial failure ({\"passed\":false,\"lines\":[\"C3 FAILED [host] second.txt exists after the first verification and states turn: 2\\n    second.txt does not exist\",\"C4 FAILED [host] second.txt exists after the first verification and states turn: 2\\n    second.txt not found\"],\"at\":1798251190453,\"turn\":1}), so the tick held instead of continuing. Blocked by T401 (external continuation driver).",
-      "blockedBy": "T401"
+      "stage": "close",
+      "code": "E_SIGNING_UNAUTHORIZED",
+      "message": "AC1: cleo verify refused (E_SIGNING_UNAUTHORIZED): E_SIGNING_UNAUTHORIZED: caller pid=12727 has no registered ancestor root on this signing broker.; AC2: cleo verify refused (E_SIGNING_UNAUTHORIZED): E_SIGNING_UNAUTHORIZED: caller pid=12727 has no registered ancestor root on this signing broker.",
+      "blockedBy": "T15833"
     }
   ],
   "disclosures": {

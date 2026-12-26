@@ -51,10 +51,16 @@ export type CriterionState = {
 export const decidedNote = (c: { status?: string; by?: string; detail?: string }): string | undefined =>
   c?.status === "pass" && c?.by === "decider" ? c.detail?.trim() || "decided internally" : undefined
 
-export type PendingKind = "kickoff" | "continue" | "verdict" | "recovery" | "wrapup" | "resume"
+export type PendingKind = "kickoff" | "continue" | "verdict" | "recovery" | "wrapup" | "resume" | "unblock"
 
 /** The exact process that produced a run.json generation; the start wall clock makes a reused PID a different writer. */
 export type RunWriter = { pid: number; startedAt: number; sessionID: string }
+
+/** T398: which lead run launched a run, and how start found it: named by --parent-run (flag), the parent session's one
+ *  running goal in the project (local) or on the machine (lineage), several such goals (ambiguous), or none. A run whose
+ *  id is null is never matched to a lead by its session alone (src/cli/children.ts). */
+export type ParentRun = { id: string | null; source: "flag" | "local" | "lineage" | "ambiguous" | "none" }
+export const PARENT_RUN_SOURCES: readonly ParentRun["source"][] = ["flag", "local", "lineage", "ambiguous", "none"]
 
 export type Handoff = { fromSessionID: string; toSessionID: string; agent?: string; model?: { providerID: string; id: string; variant?: string }; fallback?: string; /** v0.8.0: the generated handoff document, relative to the goal folder. */ file?: string }
 
@@ -108,7 +114,8 @@ export type RunState = {
   fingerprint?: string
   counters: { noProgress: number; failures: number }
   wrapup: boolean
-  blocker?: { key: string; count: number; reason: string; needs?: string; lastTurn: number }
+  /** T407: `unblocks` counts the unblock turns already scheduled for this blocker key (drives backoff and the one-time peer request). */
+  blocker?: { key: string; count: number; reason: string; needs?: string; lastTurn: number; unblocks?: number }
   criteria: Record<string, CriterionState>
   steps: Record<string, "pending" | "active" | "done">
   progress?: { note: string; next?: string; at: number; turn: number }
@@ -138,6 +145,8 @@ export type RunState = {
   handoff?: Handoff
   /** The session that launched this run, as the host observed it; never taken from a tool argument or the contract. */
   parentSessionID?: string
+  /** T398: the lead run that launched this run, and how start found it (parent-run.ts ParentRun): set whenever the run has a parent session, with id null when no single running goal of that session could be named. */
+  parentRun?: ParentRun
   /** T207: sessions this run was attached away from; they stay its workers. */
   workers?: string[]
   /** T277: the start's provenance. Optional and additive: a run started without it has none. */
@@ -261,7 +270,7 @@ export function ownerCan(state: RunState, action: OwnerAction): string | undefin
   }
 }
 
-export type ModelAction = "progress" | "claim" | "block" | "flag" | "wait" | "amend"
+export type ModelAction = "progress" | "claim" | "block" | "unblock" | "flag" | "wait" | "amend"
 
 /** The worker may only act on a goal that is running in its own session. */
 export function modelCan(state: RunState | undefined, action: ModelAction): string | undefined {

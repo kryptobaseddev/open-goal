@@ -22,9 +22,9 @@ const lock = parsed.lock
 const state = { ...initialRun(contract, { sessionID: "ses_x", runId: "run_1", lock, now: 1_000 }), turn: 3 }
 // A near-budget state so the rendered budget warning (and the command it names) is part of what gets checked.
 const near = { ...state, turn: 34, activeSince: null, activeMs: 0 }
-const KINDS: TailKind[] = ["kickoff", "continue", "verdict", "recovery", "wrapup", "resume"]
+const KINDS: TailKind[] = ["kickoff", "continue", "verdict", "recovery", "wrapup", "resume", "unblock"]
 // `<goal_status>` is the tail note's XML tag, not a tool instruction; the OpenCode worker tool names are forbidden.
-const FORBIDDEN = /\bgoal_(?:progress|claim|block|flag|wait|manage|validate|verdict)\b/
+const FORBIDDEN = /\bgoal_(?:progress|claim|block|unblock|flag|wait|manage|validate|verdict)\b/
 const OGC_STATUS_COMMAND = "ocg status --json --summary"
 const OGC_PROGRESS_COMMAND = 'ocg progress --summary "<changes>" --next "<step>"'
 const OGC_CLAIM_COMMAND = 'ocg claim --summary "<what changed>" --evidence C1="<note>"'
@@ -61,7 +61,10 @@ describe("rendered prompts are harness-aware (T356)", () => {
       expect(notes.verdict).toContain(OGC_CLAIM_COMMAND)
       expect(notes.continue).toContain(OGC_PROGRESS_COMMAND)
       expect(notes.wrapup).toContain(OGC_PROGRESS_COMMAND)
-      expect(notes.recovery).toContain("state the blocker")
+      expect(notes.recovery).toContain("ocg block")
+      expect(notes.recovery).toContain("the goal stays live")
+      expect(notes.unblock).toContain("The goal is NOT stopped")
+      expect(notes.unblock).toContain("ocg unblock")
       expect(notes.wrapup).toContain("automatically saves a checkpoint")
       expect(notes.wrapup).toContain("No commit or file edit is required")
       expect(notes.wrapup).toContain("the tick counts commits and edits as progress")

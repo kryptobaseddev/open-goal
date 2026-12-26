@@ -342,6 +342,9 @@ function tickAdapterFor(name: DispatchedHarness): HarnessAdapter {
   }
 }
 
+/** T399: the session variables an agent sets for its own shells; one of them outranks a marker inherited from Pi or T3 Code. */
+export const AGENT_SESSION_ENV = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID", "OPENCODE_SESSION_ID"] as const
+
 /**
  * T399: Pi (@earendil-works/pi-coding-agent). Pi has no shell hooks; its turn-end surface is an extension event, and this
  * package ships the extension (cli/pi-extension.js, loaded through the package's `pi` manifest). At
@@ -383,6 +386,9 @@ const marked = (env: Record<string, string | undefined>, key: string): boolean =
  *  that cannot continue itself gains continuation through a declared external driver; one that can keeps its own surface. */
 export function tickAdapter(env: Record<string, string | undefined> = process.env): HarnessAdapter {
   const named = harnessFromHookProvider(env[CLEO_HOOK_PROVIDER])
+  // T399: Pi's and T3 Code's markers are inherited by every agent started under them, so neither names the harness when
+  // another agent's own session variable is set. The Pi extension drops those variables from the tick it spawns.
+  const otherAgent = AGENT_SESSION_ENV.some((key) => marked(env, key))
   // T397: Antigravity's hook process carries ANTIGRAVITY_CONVERSATION_ID (CLEO has no Stop provider value for it yet).
   // T399: Pi's extension-spawned tick carries PI_CODING_AGENT=true; T3 Code's agents carry T3CODE_THREAD_ID. The agent's own
   // marker wins over the host's: Pi inside T3 Code is Pi, whose extension continues it.
@@ -391,9 +397,9 @@ export function tickAdapter(env: Record<string, string | undefined> = process.en
       ? tickAdapterFor(named)
       : marked(env, ANTIGRAVITY_CONVERSATION_ENV)
         ? tickAdapterFor("antigravity")
-        : env[PI_AGENT_ENV]?.trim() === "true"
+        : !otherAgent && env[PI_AGENT_ENV]?.trim() === "true"
           ? tickAdapterFor("pi")
-          : marked(env, T3CODE_THREAD_ENV)
+          : !otherAgent && marked(env, T3CODE_THREAD_ENV)
             ? tickAdapterFor("t3code")
             : tickAdapterFor("unknown")
   const declared = declaredDriver(env)

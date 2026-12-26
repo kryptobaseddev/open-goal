@@ -174,10 +174,20 @@ Notes that keep the table honest:
   provider is declared. The tick mines Pi's session JSONL (`{"type":"message",
   "message":{"role":…}}` lines, `toolCall` blocks). `ocg claim` and `ocg
   progress` read `PI_SESSION_ID`, which Pi's bash tool exports. No read-only
-  `pi -p` runner is built, so the verifier is `{kind:"host-only"}`. Proved
-  offline: a real `pi -p` against a local fake model provider ran a seeded
-  goal to `complete` (tick block → continued turn writes the file → `ocg
-  claim` → host verify), with no model spend.
+  `pi -p` runner is built, so the verifier is `{kind:"host-only"}`. Pi documents no
+  re-trigger limit for `agent_before_settle` (its docs leave stopping to the
+  handler), so no `continuationLimit` is declared, and the tick's own budget,
+  stall and backstop stops bound the loop. `bun scripts/prove-pi-offline.ts`
+  runs the real Pi against a fake model on loopback, with other network denied
+  on macOS, and takes a seeded goal to `complete`; it is not a live proof.
+- **Pi's and T3 Code's markers are inherited, so an agent's own session variable
+  outranks them (T399).** With `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`,
+  `KIMI_CODE_SESSION_ID` or `OPENCODE_SESSION_ID` set and no
+  `CLEO_HOOK_PROVIDER`, `tickAdapter` names neither. Inside T3 Code the inner
+  agent then starts and claims by its own session. Beside a Pi marker the claim
+  is refused as ambiguous, since Claude Code started from Pi and Pi started from
+  Claude Code look the same; `--session` names the right one. The Pi extension
+  drops those variables from the tick it spawns, which is always Pi's.
 - **T3 Code declares nothing of its own (T399).** T3 Code (t3 0.1.17) is a host
   for other agents (Codex, Claude Code, Cursor, ACP agents, Pi); it sets
   `T3CODE_THREAD_ID` in the environment of the agents it launches and has no
@@ -577,6 +587,7 @@ that each one maps to a row.
 | `E_REHEARSAL` | 1 | a command check cannot run at all |
 | `E_INTERRUPTED` | 1 | the host went away during admission, or the bin got SIGINT, SIGTERM or SIGHUP; no run was created |
 | `E_WRITE_REFUSED` | 1 | the run record on disk is a newer generation; nothing was started |
+| `E_PARENT_RUN` | 1 | `--parent-run`, checked again after the rehearsal, is no longer a running goal the parent session drives; nothing was started (T398) |
 | `E_INTERNAL` | 1 | the bin failed unexpectedly (an unresolvable `.cleo/goal-store.json`, an uncaught error); `reason` says how |
 | `E_STATUS` | 1 | `status --json <slug>` only: the slug is not a goal id (a flag such as `-bad` included) |
 | `E_STATE_CORRUPT` | 1 | `status --json <slug>`, and `start` (T275): the run.json is there but is not a readable run (invalid JSON, repeated keys, not version 1, or missing `runId`, `lock`, `status`, `turn` or `updatedAt`); never reported as missing, never started over |

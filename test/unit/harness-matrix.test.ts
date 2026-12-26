@@ -139,6 +139,10 @@ describe("the harness capability matrix (C5)", () => {
       [{ [T3CODE_THREAD_ENV]: "thread-1", [CLEO_HOOK_PROVIDER]: "codex" }, "codex"],
       [{ [PI_AGENT_ENV]: "true", [CLEO_HOOK_PROVIDER]: "kimi" }, "kimi"],
       [{ [ANTIGRAVITY_CONVERSATION_ENV]: "conv-1", [PI_AGENT_ENV]: "true" }, "antigravity"],
+      // another agent's own session variable: the marker is inherited, so it names nothing
+      [{ [T3CODE_THREAD_ENV]: "thread-1", CLAUDE_CODE_SESSION_ID: "s" }, "unknown"],
+      [{ [T3CODE_THREAD_ENV]: "thread-1", CODEX_THREAD_ID: "s" }, "unknown"],
+      [{ [PI_AGENT_ENV]: "true", PI_SESSION_ID: "p", CLAUDE_CODE_SESSION_ID: "s" }, "unknown"],
     ] as const) {
       const adapter = tickAdapter(env)
       expect(adapter.name, JSON.stringify(env)).toBe(name)

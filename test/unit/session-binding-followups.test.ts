@@ -71,21 +71,36 @@ function project(slugs: string[], entry: "source" | "built" = "source") {
 }
 
 describe("ocg claim picks the harness actually running, never another run's session (T345 AC2)", () => {
-  test.skipIf(!BUN)("a Pi shell (PI_CODING_AGENT=true) claims its Pi run by PI_SESSION_ID, even beside an inherited Claude session id (T399)", () => {
-    const f = project(["alpha", "beta"])
-    f.start("alpha", "ses_A")
-    f.start("beta", "ses_B")
-    const pi = { CLEO_HOOK_PROVIDER: "", PI_CODING_AGENT: "true", PI_SESSION_ID: "ses_B", CLAUDE_CODE_SESSION_ID: "ses_A" }
-    const r = f.bin(["claim", "--summary", "pi did it", "--evidence", "C1=ok"], pi)
-    expect(r.code).toBe(0)
-    expect(f.ledger("beta").some((l) => l.type === "claim")).toBe(true)
-    expect(f.ledger("alpha").some((l) => l.type === "claim")).toBe(false)
-    // A Pi shell with no PI_SESSION_ID borrows no other harness's session: the only-live-run fallback refuses a run bound elsewhere.
-    const g = project(["gamma"])
-    g.start("gamma", "ses_A")
-    const none = g.bin(["claim", "--summary", "pi?", "--evidence", "C1=ok"], { CLEO_HOOK_PROVIDER: "", PI_CODING_AGENT: "true", CLAUDE_CODE_SESSION_ID: "ses_A" })
-    expect(none.code).toBe(1)
-    expect(g.ledger("gamma").some((l) => l.type === "claim")).toBe(false)
+  test.skipIf(!BUN)("a Pi shell claims its own run by PI_SESSION_ID; beside another agent's session id it is refused, whichever launched the other (T399)", () => {
+    const f = project(["parent", "child"])
+    f.start("parent", "ses_PI")
+    f.start("child", "ses_CLAUDE")
+    const claims = (slug: string) => f.ledger(slug).filter((l) => l.type === "claim").length
+    const pi = { CLEO_HOOK_PROVIDER: "", PI_CODING_AGENT: "true", PI_SESSION_ID: "ses_PI" }
+    for (const over of [{ CLAUDE_CODE_SESSION_ID: "ses_CLAUDE" }, { CODEX_THREAD_ID: "ses_CLAUDE" }, { CLAUDE_CODE_SESSION_ID: "ses_CLAUDE", PI_SESSION_ID: "" }] as Record<string, string>[]) {
+      const r = f.bin(["claim", "--summary", "nested", "--evidence", "C1=ok"], { ...pi, ...over })
+      expect(r.code, JSON.stringify(over)).toBe(1)
+      expect(r.stderr).toContain("ambiguous harness session")
+      expect(r.stderr).toContain("--session")
+      expect([claims("parent"), claims("child")]).toEqual([0, 0])
+    }
+    expect(f.bin(["claim", "--summary", "named", "--evidence", "C1=ok", "--session", "ses_CLAUDE"], { ...pi, CLAUDE_CODE_SESSION_ID: "ses_CLAUDE" }).code).toBe(0)
+    expect([claims("parent"), claims("child")]).toEqual([0, 1])
+    expect(f.bin(["claim", "--summary", "pi", "--evidence", "C1=ok"], pi).code).toBe(0)
+    expect([claims("parent"), claims("child")]).toEqual([1, 1])
+  })
+
+  test.skipIf(!BUN)("an agent inside T3 Code starts and claims by its own session id, not the inherited thread id (T399)", () => {
+    for (const key of ["CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"]) {
+      const f = project(["mine", "threads"])
+      const env = { CLEO_HOOK_PROVIDER: "", T3CODE_THREAD_ID: "thread_1", [key]: "ses_INNER" }
+      expect(f.start("mine", "ses_INNER", env).harness).toBe("unknown") // its first Stop names it; t3code would refuse the start
+      f.start("threads", "thread_1")
+      const r = f.bin(["claim", "--summary", "inner", "--evidence", "C1=ok"], env)
+      expect(r.code, r.stderr).toBe(0)
+      expect(f.ledger("mine").some((l) => l.type === "claim")).toBe(true)
+      expect(f.ledger("threads").some((l) => l.type === "claim")).toBe(false)
+    }
   })
 
   test.skipIf(!BUN)("both CLAUDE_CODE_SESSION_ID and CODEX_THREAD_ID set: the declared Codex claim lands on its Codex run, the declared Claude claim on its Claude run, and an undeclared environment refuses with the fix", () => {

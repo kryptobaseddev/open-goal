@@ -13,6 +13,7 @@
 
 import type { TailKind } from "../contract/render"
 import type { RunState, Status } from "./state"
+import { unblockDelay } from "./unblock"
 
 /** How the harness reported the turn ending. */
 export type LoopTurn = "succeeded" | "failed" | "interrupted"
@@ -57,12 +58,19 @@ export type LoopAction =
   | { kind: "verify" }
   | { kind: "admit"; tail: TailKind }
   | { kind: "schedule"; tail: TailKind; delayMs: number; waiting?: { reason: string } }
-  | { kind: "stop"; status: Status; code: "blocked" | "stalled" | "budget" | "backstop" | "wrapup"; reason: string }
+  | { kind: "stop"; status: Status; code: "stalled" | "budget" | "backstop" | "wrapup"; reason: string }
 
 /**
  * The one decision. Ordering mirrors the adapter exactly:
- * claim -> kickoff -> wrap-up done -> blocked -> budget/backstop -> stall ->
- * wait -> continue (recovery when progress has been missing long enough).
+ * claim -> kickoff -> wrap-up done -> wait -> budget/backstop -> unblock ->
+ * stall -> continue (recovery when progress has been missing long enough).
+ *
+ * T407: a repeated blocker NEVER stops the run for the owner. It schedules an
+ * unblock turn (with exponential backoff from the cooldown) that directs the
+ * agent to work around it, ask the lead/peers, and keep independent work
+ * moving; the host asks the lead/peer agents for help once. An explicit
+ * goal_wait still schedules at its deadline, ahead of unblock, so an owner wait
+ * is honoured and then the unblock turns resume.
  */
 export function decide(state: RunState, signals: LoopSignals, limits: LoopLimits): LoopAction {
   // A failed or interrupted turn is the adapter's failure path, not this one.
@@ -73,8 +81,7 @@ export function decide(state: RunState, signals: LoopSignals, limits: LoopLimits
   if (state.turn === 0) return { kind: "admit", tail: "kickoff" }
   if (signals.pending === "wrapup")
     return { kind: "stop", status: "budget_limited", code: "wrapup", reason: "budget used; wrap-up turn done" }
-  if (state.blocker && state.blocker.count >= limits.blockerRepeats)
-    return { kind: "stop", status: "blocked", code: "blocked", reason: `${state.blocker.key}: ${state.blocker.reason}` }
+  const now = signals.now ?? Date.now()
   if (signals.budgetRatio >= 1 || signals.backstop) {
     // One wrap-up turn is admitted before the run stops for the owner.
     if (!state.wrapup) return { kind: "admit", tail: "wrapup" }
@@ -85,6 +92,12 @@ export function decide(state: RunState, signals: LoopSignals, limits: LoopLimits
       return { kind: "stop", status: "backstop_limited", code: "backstop", reason: `backstop of ${limits.backstopTurns} turns reached; no contract budget set — set budget.turns to control the run` }
     return { kind: "stop", status: "budget_limited", code: "budget", reason: "budget used" }
   }
+  if (state.wait && state.wait.until > now)
+    return { kind: "schedule", tail: "continue", delayMs: state.wait.until - now, waiting: { reason: state.wait.reason } }
+  if (state.blocker && state.blocker.count >= limits.blockerRepeats) {
+    // T407: the goal stays running. An unblock turn with backoff directs the agent to coordinate and work around it.
+    return { kind: "schedule", tail: "unblock", delayMs: unblockDelay(signals.cooldownMs, state.blocker.unblocks ?? 0) }
+  }
   if (state.counters.noProgress >= limits.stallTurns) {
     // Owner-set policy: a genuinely stalled-but-active run may continue with a
     // recorded report instead of pausing. Idle runs and the default still stop.
@@ -92,9 +105,6 @@ export function decide(state: RunState, signals: LoopSignals, limits: LoopLimits
       return { kind: "schedule", tail: "continue", delayMs: signals.cooldownMs }
     return { kind: "stop", status: "paused", code: "stalled", reason: signals.stallReason }
   }
-  const now = signals.now ?? Date.now()
-  if (state.wait && state.wait.until > now)
-    return { kind: "schedule", tail: "continue", delayMs: state.wait.until - now, waiting: { reason: state.wait.reason } }
   return { kind: "schedule", tail: state.counters.noProgress >= limits.recoveryAt ? "recovery" : "continue", delayMs: signals.cooldownMs }
 }
 

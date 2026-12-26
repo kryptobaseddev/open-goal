@@ -7,7 +7,7 @@
 //   cleo-goal status --json --summary  the live goal in a few hundred bytes: status, turn, proven/total, active step, blocker
 //   cleo-goal active --session <id> --json  T355: {state, active, runId, budgetRatio, reason}; CLEO may skip the tick only on state "none"
 //   cleo-goal status --json <slug>  one goal, live, finished or missing (open-goal.status/v1, read-only)
-//   cleo-goal start <slug> --session <id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--parent <lead session id>] [--json]
+//   cleo-goal start <slug> --session <id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--parent <lead session id>] [--parent-run <lead runId>] [--json]
 //                                   start a validated goal; --json prints one object, {ok, code, reason} on refusal
 //   cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]
 //                                   register the plugin in .opencode/opencode.json
@@ -68,7 +68,9 @@ import { budgetHoldRefusal, isTerminal, modelCan, newestRun, opencodeDriven, own
 import { lockedContract } from "../src/engine/locked-contract"
 import { AmendmentStore, stagedAmendmentRefusal } from "../src/engine/amendments"
 import { ownerStatePath, ownerStateReadPaths } from "../src/engine/owner-state"
-import { recordProgress } from "../src/engine/worker-tools"
+import { clearBlocker, recordProgress, reportBlocker } from "../src/engine/worker-tools"
+import { runMcpStdio } from "../src/cli/mcp"
+import { harnessSessionFromEnv } from "../src/cli/worker-session"
 import { why } from "../src/util/why"
 import { runTick } from "../src/cli/tick"
 // T210 (review of #164 round 2): the bin alone ties the verifier rounds it starts to its own stop signals.
@@ -79,10 +81,12 @@ import { killRunningShells } from "../src/util/shell"
 import { executeStoreMigration, planStoreMigration } from "../src/engine/store-migration"
 import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
 import { loadContractProvider } from "../src/contract/provider"
-import { witnessStart } from "../src/engine/lineage-store"
+import { type LineageData, LineageStore, lineageKey, lineageOf, withLineage, witnessStart } from "../src/engine/lineage-store"
+import { CHILDREN_USAGE, type ChildrenCode, childrenOf, clean, parseChildrenArgs } from "../src/cli/children"
+import { type FoundRun, findRun, resolveParentRun, runsDrivenInLineage } from "../src/engine/parent-run"
 import { AttributionStore, opencodeDataDir, writeStartRecord } from "../src/engine/attribution-store"
 import { admitStart, commitStart, SLUG_SHAPE, type StartPorts } from "../src/engine/start"
-import { parseParentSession, parseProvenance, splitValueFlags, START_VALUE_FLAGS, startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
+import { parseParentRun, parseParentSession, parseProvenance, splitValueFlags, START_VALUE_FLAGS, startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
 import { GoalStateError, readTier } from "../src/cli/goal-state"
 import { DECISION_USAGE, decisionRefusal, decideThroughCleo, parseDecisionArgs, pendingDecisions } from "../src/cli/human-decisions"
 
@@ -168,6 +172,7 @@ const root = (() => {
     const reason = `the working directory cannot be read (${why(error)}); run from an existing project directory`
     if (jsonOnce) answer(startRefusal("E_WORKSPACE", reason).body, 1)
     if (liveStatus) answer({ schemaVersion: 1, error: reason }, 1)
+    if (sub === "children") answer({ ok: false, code: "E_INTERNAL", reason: clean(reason) }, 1)
     // T355: the probe never fails; a working directory it cannot read is "unknown", so CLEO runs the tick.
     if (sub === "active") answer({ state: "unknown", active: false, runId: null, budgetRatio: null, reason }, 0)
     throw error
@@ -179,12 +184,15 @@ const store = (() => {
   } catch (error) {
     if (jsonOnce) answer(startRefusal("E_INTERNAL", why(error)).body, 1)
     if (liveStatus) answer({ schemaVersion: 1, error: why(error) }, 1)
+    if (sub === "children") answer({ ok: false, code: "E_INTERNAL", reason: clean(why(error)) }, 1)
     // T307: the tick never reads this store; runTick holds the session and says why, as the export does.
     if (sub === "tick" || sub === "active") return undefined as never
     throw error
   }
 })()
 const PROGRESS_USAGE = "cleo-goal progress --summary <text> [--next <text>] [--session <harness session id>]"
+const BLOCK_USAGE = 'cleo-goal block --key <key> --reason "<why it is blocked>" [--needs decision|credential|access|external] [--session <harness session id>]'
+const UNBLOCK_USAGE = "cleo-goal unblock [--session <harness session id>]"
 const USAGE = [
   "usage: cleo-goal --version",
   "       cleo-goal status --json [<slug>]   (with a slug: that goal's open-goal.status/v1 state, read-only)",
@@ -194,6 +202,7 @@ const USAGE = [
   "       cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]",
   "       cleo-goal export --json [--slug <slug>] [--out <file>]   (read-only bundle of every goal folder)",
   "       cleo-goal export --verify <bundle>   (exit 1 on any mismatch with the disk)",
+  "       cleo-goal children <lead slug> [--min N]   (T398: exit 0 only when every worker goal of the lead's run is complete, at least N of them; read-only; one JSON line {ok, code?})",
   "       cleo-goal migrate [--confirm]   (dry run by default; copies legacy goals into the active store)",
   "       cleo-goal tick   (reads the harness Stop JSON on stdin; writes JSON on stdout)",
   "       cleo-goal rebind-driver <slug> [--terminal <term_...>]   (T401: from the run's own session; default ORCA_TERMINAL_HANDLE)",
@@ -201,6 +210,9 @@ const USAGE = [
   "usage: ocg tick   (alias; same contract)",
   "       cleo-goal claim --summary <text> [--evidence C1=<note> ...] [--session <harness session id>]",
   `       ${PROGRESS_USAGE}`,
+  "       cleo-goal mcp   (T405: stdio MCP server exposing the worker/read goal tools to any MCP-capable harness: Kimi, Claude Code, Codex, Antigravity, OpenCode; owner acts stay on owner surfaces)",
+  `       ${BLOCK_USAGE}`,
+  `       ${UNBLOCK_USAGE}`,
   "       cleo-goal resume <slug>   (lift a budget/backstop hold whose confirmed amendment raised the limit; the next Stop drives it; other stops and OpenCode runs use /goal resume)",
   "       cleo-goal archive <slug> [--abort]   (T396: move a finished goal into goals-archive, history intact; --abort first aborts a stopped one; refuses a moving run, the goal's own worker and a goal with live children)",
   "       cleo-goal pending --json   (every kind:human criterion a live run still waits for, with the question to route; read-only)",
@@ -230,7 +242,7 @@ if (sub === "--version" || sub === "-v" || sub === "version") {
 // T239: the goal/v1 contract runtime is @cleocode/core/goal when installed, else bundled.
 // T272 (owner decision D002): the Stop-hook tick and `status` are hot paths, so
 // they keep the bundled copy and never import @cleocode/core.
-if (sub !== "tick" && sub !== "status" && sub !== "active" && sub !== "drive")
+if (sub !== "tick" && sub !== "status" && sub !== "active" && sub !== "drive" && sub !== "mcp")
   await loadContractProvider().catch((error: unknown) => {
     if (jsonOnce) answer(startRefusal("E_INTERNAL", why(error)).body, 1)
     throw error
@@ -370,9 +382,11 @@ if (sub === "start") {
   // T263: the launching lead's session (CLEO_SESSION_ID or --parent) keeps parent standing on the started run; a CLEO
   // session id resolves to the shell's host session id when known, and a fallback naming the started session itself is ignored.
   const parentParsed = parseParentSession(argv.slice(1), process.env, sessionID)
-  if (!slug || slug.startsWith("-") || !sessionID || sessionID.startsWith("--") || !parsed.ok || !parentParsed.ok) {
-    const why = !parsed.ok ? parsed.reason : !parentParsed.ok ? parentParsed.reason : ""
-    const line = `${why ? `ocg start: ${why}\n` : ""}usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--parent <lead session id>] [--json]`
+  // T398: the lead run, named outright; otherwise admission resolves the parent session's running goal.
+  const parentRunParsed = parseParentRun(argv.slice(1))
+  if (!slug || slug.startsWith("-") || !sessionID || sessionID.startsWith("--") || !parsed.ok || !parentParsed.ok || !parentRunParsed.ok) {
+    const why = !parsed.ok ? parsed.reason : !parentParsed.ok ? parentParsed.reason : !parentRunParsed.ok ? parentRunParsed.reason : ""
+    const line = `${why ? `ocg start: ${why}\n` : ""}usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--parent <lead session id>] [--parent-run <lead runId>] [--json]`
     console.error(line)
     if (json) answer(startRefusal("E_USAGE", line).body, 2)
     process.exit(2)
@@ -403,9 +417,30 @@ if (sub === "start") {
   // T281: the provenance's actor and agent, env fallbacks included, are the start line's actorSessionID and agent.
   const actor = { sessionID: provenance?.actor, agent: provenance?.agent }
   const parentSessionID = parentParsed.parentSessionID
-  const ports: StartPorts = { root, runs: new Map(), store, cache: new Map(), witness: (state) => void witnessStart(root, state), hostRecord: (state, exec) => void writeStartRecord(new AttributionStore(root, opencodeDataDir(process.env)), state, exec) }
+  const ports: StartPorts = {
+    root,
+    runs: new Map(),
+    store,
+    cache: new Map(),
+    witness: (state) => void witnessStart(root, state),
+    hostRecord: (state, exec) => void writeStartRecord(new AttributionStore(root, opencodeDataDir(process.env)), state, exec),
+    parentRuns: (parent) => {
+      const lineage = new LineageStore().inspect()
+      return lineage.ok ? runsDrivenInLineage(parent, lineage.data, (project, child, runId) => runAt(project, child, runId)?.run) : []
+    },
+  }
+  // T398: --parent-run names the lead run outright; it needs --parent, and must be a running goal that parent drives,
+  // here or on the machine (E_USAGE here; admission checks it again after its rehearsal, E_PARENT_RUN). Without it,
+  // admission inherits a continued run's lead run or resolves the parent session's running goal (or records none).
+  const named = parentRunParsed.parentRunId
+  if (named !== undefined) {
+    if (!argv.slice(1).includes("--parent")) refuse("E_USAGE", "--parent-run needs --parent <lead session id>")
+    if (!parentSessionID || parentSessionID === sessionID) refuse("E_USAGE", "--parent-run needs a parent session other than the session starting the goal")
+    const checked = resolveParentRun(parentSessionID!, store.slugs().flatMap((other) => store.readRun(other) ?? []), () => ports.parentRuns!(parentSessionID!), slug, named)
+    if (!checked.ok) refuse("E_USAGE", checked.reason)
+  }
   const started = await (async () => {
-    const admitted = await admitStart(ports, { slug, sessionID, parentSessionID, source: "command", adapter, actor, interrupted: () => interrupted })
+    const admitted = await admitStart(ports, { slug, sessionID, parentSessionID, ...(named !== undefined ? { parentRunId: named } : {}), bin: true, source: "command", adapter, actor, interrupted: () => interrupted })
     if (!admitted.ok) return admitted
     const committed = commitStart(ports, admitted, { sessionID, source: "command", actor, provenance })
     return committed.ok ? admitted : committed
@@ -413,32 +448,21 @@ if (sub === "start") {
   if (!started.ok) refuse(started.code, started.reason)
   const harness = adapter.identity().name
   console.error(`ocg start: started ${slug} (run ${started.state.runId}) for session ${sessionID} on ${harness}`)
-  answer(json ? startSuccess(slug, started.state.runId, harness, started.lock, provenance) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock, ...(provenance ? { provenance } : {}) }, 0)
+  // T398: the lead run recorded, and how it was found, so a launcher can check it (absent without a parent session).
+  const recorded = started.state.parentRun
+  answer(json ? startSuccess(slug, started.state.runId, harness, started.lock, provenance, recorded) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock, ...(provenance ? { provenance } : {}), ...(recorded ? { parentRun: recorded } : {}) }, 0)
 }
 
-/** T212/T345/T372/T373: the harness session the calling shell runs in, read for the declared harness only (shared by claim, progress and archive). */
-function harnessSessionFromEnv(declaredHarness: string): { session?: string; ambiguous?: string } {
-  const first = (...keys: string[]) => keys.map((key) => process.env[key]?.trim()).find(Boolean)
-  if (declaredHarness === "claude") return { session: first("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID") }
-  if (declaredHarness === "codex") return { session: first("CODEX_THREAD_ID") }
-  // T372: Kimi Code injects KIMI_CODE_SESSION_ID into Bash tool child processes (kimi-code 2.10.1); read it for Kimi
-  // only, never borrow another harness's session id, and still treat it as absent when unset.
-  if (declaredHarness === "kimi") return { session: first("KIMI_CODE_SESSION_ID") }
-  // T399: Pi injects PI_SESSION_ID into its bash tool's commands (Pi docs/environment-variables.md); T3 Code sets
-  // T3CODE_THREAD_ID for the agents it runs.
-  if (declaredHarness === "pi") return { session: first("PI_SESSION_ID") }
-  if (declaredHarness === "t3code") return { session: first("T3CODE_THREAD_ID") }
-  const named = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID"]
-    .map((key) => ({ key, value: process.env[key]?.trim() ?? "" }))
-    .filter((x) => x.value)
-  // T373: a Kimi shell that inherited a Claude or Codex session variable is never resolved by blind precedence.
-  if (named.some((x) => x.key === "KIMI_CODE_SESSION_ID") && named.length > 1) return { ambiguous: named.map((x) => x.key).join(", ") }
-  if (new Set(named.map((x) => x.value)).size > 1) return { ambiguous: named.map((x) => x.key).join(", ") }
-  return { session: named[0]?.value }
+// T405: stdio MCP server for any MCP-capable harness. Worker/read tools only; nothing printed but JSON-RPC.
+if (sub === "mcp") {
+  if (argv.length > 1) usage()
+  await runMcpStdio({ root, store, version: pkg.version })
+  process.exit(0)
 }
 
-if (sub === "claim" || sub === "progress") {
+if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock") {
   const summary = flag("--summary") ?? ""
+  const needsValue = flag("--needs")
   if (sub === "progress") {
     // A missing or repeated session must not silently select a run from the environment.
     const invalid = () => {
@@ -451,12 +475,33 @@ if (sub === "claim" || sub === "progress") {
       const value = argv[i + 1]
       if (!["--summary", "--next", "--session"].includes(name) || argv.indexOf(name) !== i || !value?.trim() || value.startsWith("--")) invalid()
     }
+  } else if (sub === "block") {
+    const invalid = () => {
+      console.error(`usage: ${BLOCK_USAGE}`)
+      process.exit(2)
+    }
+    if (!flag("--key")?.trim() || !flag("--reason")?.trim()) invalid()
+    if (needsValue !== undefined && !["decision", "credential", "access", "external"].includes(needsValue)) invalid()
+    for (let i = 1; i < argv.length; i += 2) {
+      const name = argv[i]!
+      const value = argv[i + 1]
+      if (!["--key", "--reason", "--needs", "--session"].includes(name) || argv.indexOf(name) !== i || !value?.trim() || value.startsWith("--")) invalid()
+    }
+  } else if (sub === "unblock") {
+    for (let i = 1; i < argv.length; i += 2) {
+      const name = argv[i]!
+      const value = argv[i + 1]
+      if (name !== "--session" || argv.indexOf(name) !== i || !value?.trim() || value.startsWith("--")) {
+        console.error(`usage: ${UNBLOCK_USAGE}`)
+        process.exit(2)
+      }
+    }
   } else if (!summary) {
     console.error("usage: ocg claim --summary <text> [--evidence C1=<note> ...] [--session <harness session id>]")
     process.exit(2)
   }
-  const request = sub === "claim" ? "claim" : "progress report"
-  const action = sub === "claim" ? "claim" : "record progress on"
+  const request = sub === "claim" ? "claim" : sub === "block" ? "blocker report" : sub === "unblock" ? "unblock report" : "progress report"
+  const action = sub === "claim" ? "claim" : sub === "block" ? "report a blocker on" : sub === "unblock" ? "clear the blocker on" : "record progress on"
   // T212/T366: both worker commands use the Stop tick's binding. An explicit --session wins over the environment.
   // T345: the environment is read for the harness actually running (CLEO_HOOK_PROVIDER), not by blind precedence — a
   // Codex launched from a Claude Code shell inherits CLAUDE_CODE_SESSION_ID and also exports CODEX_THREAD_ID, and its
@@ -506,7 +551,7 @@ if (sub === "claim" || sub === "progress") {
     // CLAUDE_CODE_SESSION_ID; Claude Code with only CODEX_THREAD_ID; or any other declared harness with a foreign session
     // variable in the environment) must never fall back to the only live run when that run is bound to another session;
     // refuse it and name the fix. With no session variable set at all the single-run fallback stays as main had it.
-    const foreignSessionEnv = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID"].some((key) => (process.env[key] ?? "").trim())
+    const foreignSessionEnv = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "PI_SESSION_ID", "T3CODE_THREAD_ID"].some((key) => (process.env[key] ?? "").trim())
     if (states.length === 1 && states[0]!.bound && (declaredHarness === "kimi" || (declaredHarness !== "unknown" && foreignSessionEnv))) {
       const bound = states[0]!
       const fix =
@@ -520,8 +565,9 @@ if (sub === "claim" || sub === "progress") {
     }
     live = newestRun(states)
   }
-  if (!live || (sub === "progress" && live.harness?.name === "opencode")) {
-    console.error(sub === "claim" ? "no live goal here; nothing to claim" : "ocg progress: no live Stop goal here; no progress recorded")
+  const tickSurface = sub === "progress" || sub === "block" || sub === "unblock"
+  if (!live || (tickSurface && live.harness?.name === "opencode")) {
+    console.error(sub === "claim" ? "no live goal here; nothing to claim" : `ocg ${sub}: no live Stop goal here; nothing recorded`)
     process.exit(1)
   }
   // T373 round 3: a separate CLI write during verification would invalidate a live verifying tick's revision, so claim
@@ -560,6 +606,30 @@ if (sub === "claim" || sub === "progress") {
     }, live, { note: summary, next: flag("--next") })
     console.error(`ocg progress: ${result.message}`)
     answer({ ...result, turn: live.turn }, result.ok ? 0 : 1)
+  }
+  if (sub === "block" || sub === "unblock") {
+    // T407: a tick harness records its blocker on the run through OCG's store; the next Stop keeps the goal live and
+    // schedules an unblock turn. A separate CLI write during verification is refused, as progress is.
+    const refusal = modelCan(live, sub === "block" ? "block" : "unblock") ?? (live.status === "verifying" ? "the goal is verifying; wait for its verdict" : undefined)
+    if (refusal) {
+      console.error(`ocg ${sub}: ${refusal}`)
+      process.exit(1)
+    }
+    const persist = (state: RunState, options?: { announce?: Array<Record<string, unknown> & { type: string }> }) => {
+      state.updatedAt = Date.now()
+      const outcome = store.writeRun(state)
+      announceAfterWrite((event) => store.ledger(state.slug, event as any), outcome.written, options?.announce as any)
+      return outcome
+    }
+    const host = { contractOf: () => undefined, persist, notice: () => {}, blockerRepeats: 3 }
+    if (sub === "block") {
+      const message = reportBlocker(host, live, { key: flag("--key"), reason: flag("--reason"), ...(needsValue ? { needs: needsValue } : {}) })
+      console.error(`ocg block: ${message}`)
+      answer({ ok: true, slug: live.slug, turn: live.turn, blocker: live.blocker ?? null, message }, 0)
+    }
+    const message = clearBlocker(host, live)
+    console.error(`ocg unblock: ${message}`)
+    answer({ ok: true, slug: live.slug, turn: live.turn, blocker: null, message }, 0)
   }
   const evidence: Record<string, string> = {}
   for (let i = 0; i < argv.length; i++) {
@@ -742,6 +812,48 @@ if (sub === "archive") {
   console.error(`ocg archive: archived ${slug} (${from === run.status ? `was ${from}` : `was ${from}, aborted`}); history is intact in the archive`)
   writeStdout(`${JSON.stringify({ ok: true, slug, from, status: run.status, runId: run.runId })}\n`)
   process.exit(0)
+}
+
+// T398: the recursive goal check: are all of a lead run's worker goals complete? Read-only (the lineage store is never
+// moved aside or written). One JSON line {ok, code?, ...} for every outcome: ok exits 0, a usage error 2, anything else 1.
+if (sub === "children") {
+  const refuseChildren = (code: ChildrenCode, reason: string, extra: Record<string, unknown> = {}): never => {
+    console.error(`ocg children: ${reason}`)
+    answer({ ok: false, code, reason, ...extra }, code === "E_USAGE" ? 2 : 1)
+  }
+  try {
+    const parsed = parseChildrenArgs(process.argv.slice(3))
+    if (!parsed.ok) refuseChildren("E_USAGE", `${parsed.reason}; ${CHILDREN_USAGE}`)
+    const { slug, min } = parsed as { slug: string; min: number }
+    let found: RunState | undefined
+    try {
+      found = store.readRun(slug) ?? store.readRun(slug, { archived: true })
+    } catch {
+      found = undefined
+    }
+    if (!found) refuseChildren("E_LEAD_NOT_FOUND", `no readable goal run "${slug}" in this project`, { lead: slug, min })
+    const lead = found!
+    const lineage = new LineageStore().inspect()
+    if (!lineage.ok) refuseChildren("E_LINEAGE_UNREADABLE", `${lineage.reason}; the worker goals cannot be listed`, { lead: slug, runId: lead.runId, min })
+    const { data, torn } = lineage as { data: LineageData; torn: number }
+    const project = lineageKey(root)
+    // The lead's sessions as the engine witnessed them, when it did; else as its record says.
+    const witnessed = data.projects[project]?.runs[slug]?.[lead.runId]
+    const report = childrenOf({ ...(witnessed ? withLineage(lead, lineageOf(witnessed)) : lead), project }, data, runAt, min, torn)
+    for (const line of report.missing) console.error(`ocg children: ${line}`)
+    answer(report, report.ok ? 0 : 1)
+  } catch (error) {
+    refuseChildren("E_INTERNAL", clean(why(error)))
+  }
+}
+
+/** T398: a run of a goal where it lives, in this project or another (named by its lineage key), with its ledger. */
+function runAt(project: string, slug: string, runId: string): FoundRun | undefined {
+  try {
+    return findRun(project === lineageKey(root) ? store : new Store(project), slug, runId)
+  } catch {
+    return undefined
+  }
 }
 
 // T401: rebind a run's continuation driver to another Orca terminal (the bound pane died, a new pane resumes the session).
