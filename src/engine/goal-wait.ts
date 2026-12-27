@@ -169,17 +169,17 @@ const alive = (pid: number) => {
  *  takeover forever, so a lock older than TAKEOVER_LOCK_STALE_MS gives way to the next lock in sequence
  *  (`.takeover-<N>-1`, `-2`, ...), each again O_EXCL. The only residual is a taker stalled for that long between its
  *  re-check and its unlink, two synchronous system calls apart. */
-export function claimMarker(dir: string, name: string, pid = process.pid, staleMs?: number): boolean {
+export function claimMarker(dir: string, name: string, pid = process.pid, staleMs?: number, liveHolds = false): boolean {
   mkdirSync(dir, { recursive: true })
   const path = join(dir, name)
   if (createMarker(path, pid)) return true
   const judged = readMarker(path)
-  if (!judged || !markerDead(judged, pid, staleMs)) return judged ? false : createMarker(path, pid)
+  if (!judged || !markerDead(judged, pid, staleMs, liveHolds)) return judged ? false : createMarker(path, pid)
   const lock = takeoverLock(dir, name, judged.id)
   if (!lock) return false
   try {
     const now = readMarker(path)
-    if (now && (now.id !== judged.id || !markerDead(now, pid, staleMs))) return false
+    if (now && (now.id !== judged.id || !markerDead(now, pid, staleMs, liveHolds))) return false
     if (now) rmQuiet(path)
     return createMarker(path, pid)
   } finally {
@@ -224,8 +224,10 @@ function readMarker(path: string): MarkerSeen | undefined {
 }
 
 /** Dead: unrefreshed past staleMs whatever its pid, or held by a pid that is gone. A marker without a readable pid is
- *  still being written until it is stale; our own pid's live marker is held. */
-function markerDead(seen: MarkerSeen, pid: number, staleMs?: number): boolean {
+ *  still being written until it is stale; our own pid's live marker is held. With `liveHolds` (T422) another live
+ *  process keeps its marker however old, because it may only be slow. */
+function markerDead(seen: MarkerSeen, pid: number, staleMs?: number, liveHolds = false): boolean {
+  if (liveHolds && seen.pid && seen.pid !== pid) return !alive(seen.pid)
   if (staleMs !== undefined && Date.now() - seen.mtimeMs > staleMs) return true
   return !!seen.pid && seen.pid !== pid && !alive(seen.pid)
 }
@@ -595,8 +597,10 @@ export function resolvedOutcome(lines: readonly LedgerEvent[], waitId: string, g
 
 /** Whether `outcome` is a terminal outcome of (waitId, generation) a resume may act on. */
 export function isTerminalOutcome(outcome: unknown, waitId: string, generation: number): outcome is GoalWaitOutcome {
-  const o = outcome as Partial<GoalWaitOutcome> | undefined
-  return !!o && typeof o === "object" && o.version === 1 && o.waitId === waitId && o.generation === generation && TERMINAL_OUTCOMES.has(String(o.outcome))
+  const o = outcome as { [key: string]: unknown } | undefined
+  return !!o && typeof o === "object" && o.version === 1 && o.waitId === waitId && o.generation === generation && Number.isFinite(o.observedAt) &&
+    typeof o.outcome === "string" && TERMINAL_OUTCOMES.has(o.outcome) && (o.outcome !== "error" || typeof o.error === "string") &&
+    (o.outcome !== "failed" || (Array.isArray(o.evidence) && o.evidence.every((e) => typeof e === "string")))
 }
 
 export type ResumeResult =
@@ -616,11 +620,11 @@ function resumedForUs(held: MirrorRecord | undefined, wait: GoalExternalWait, ou
   return (
     held?.wait?.waitId === wait.waitId && held.wait.generation === wait.generation + 1 && (held.status === undefined || held.status === "resumed") &&
     theirs?.goalSlug === holder.goalSlug && theirs.runId === holder.runId && theirs.taskId === holder.taskId &&
-    held.outcome?.outcome === outcome.outcome && held.outcome.observedAt === outcome.observedAt
+    isTerminalOutcome(held.outcome, wait.waitId, wait.generation) && held.outcome.outcome === outcome.outcome && held.outcome.observedAt === outcome.observedAt
   )
 }
 
-/** A resume marker is held only across a synchronous write; one older than this belongs to a dead process. */
+/** How old a resume marker with no other process's pid (0.14.8's empty ones, or our own pid reused) must be to be a dead one's. */
 const RESUME_MARKER_STALE_MS = 60_000
 
 /** The compare-and-swap resume. Refused with E_WAIT_ALREADY_RESUMED once a resume of (runId, turn, waitId, generation) was
@@ -676,8 +680,8 @@ export async function resumeWait(ports: WaitPorts, request: { waitId: string; ge
   const dir = ports.evidenceDir(run!.runId)
   let target = run!
   let won = false
-  // A killed process's marker is taken over; the revision fence on the write still lets one resume through.
-  if (!claimMarker(dir, marker, process.pid, RESUME_MARKER_STALE_MS)) return refuse("E_WAIT_ALREADY_RESUMED", `another process is resuming wait ${waitId} generation ${generation}`, generation + 1)
+  // A killed process's marker is taken over; another live process's never is, however old, because it may only be slow.
+  if (!claimMarker(dir, marker, process.pid, RESUME_MARKER_STALE_MS, true)) return refuse("E_WAIT_ALREADY_RESUMED", `another process is resuming wait ${waitId} generation ${generation}`, generation + 1)
   try {
     for (let attempt = 0; ; attempt++) {
       const wait = target.wait as GoalExternalWait
