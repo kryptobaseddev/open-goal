@@ -490,3 +490,129 @@ test("T408: a takeover is serialized by an O_EXCL lock named for the dead marker
   writeFileSync(join(dir, `m.takeover-${dead.nonce}`), "")
   expect(claimMarker(dir, "m", 4242)).toBe(false)
 })
+
+/** CLEO's wait record in a file, so that it outlives a killed client. */
+const CLEO_RECORD = `
+import { existsSync, readFileSync, writeFileSync } from "node:fs"
+export const cleo = (path, wait, outcome) => {
+  const read = () => existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : { wait, outcome, status: "outcome" }
+  return {
+    record: () => ({ ok: true, authoritative: true }), outcome: () => ({ ok: true, authoritative: true }), cancel: () => ({ ok: true, authoritative: true }),
+    show: () => read(),
+    resume: ({ generation }) => {
+      const held = read()
+      if (held.wait.generation !== generation) return { ok: false, code: "E_WAIT_STALE_GENERATION", reason: "stale", currentGeneration: held.wait.generation }
+      writeFileSync(path, JSON.stringify({ wait: { ...held.wait, generation: generation + 1 }, outcome: held.outcome, status: "resumed" }))
+      return { ok: true, authoritative: true }
+    },
+  }
+}`
+
+/** A run waiting for a CLEO task, with its outcome journalled and CLEO's record beside it. */
+async function mirrored() {
+  const p = project()
+  const wait = register(p, { ...KINDS.pr, holder: { goalSlug: "demo", runId: "r1", taskId: "T408" } })
+  const ports = storePorts(p.store, "demo")
+  ports.ledger({ type: "wait-resolved", waitId: "w1", generation: 1, outcome: OUTCOME })
+  const module = join(p.root, "cleo-record.mjs")
+  writeFileSync(module, CLEO_RECORD)
+  const path = join(p.root, "cleo-record.json")
+  const mirror = (await import(module)).cleo(path, wait, OUTCOME) as CleoWaitMirror
+  const resumed = () => p.store.all("demo").filter((e) => e.type === "wait-resumed").length
+  return { ...p, ports, module, path, mirror, wait, resumed }
+}
+
+/** Run a resume in its own process and SIGKILL it: after CLEO's answer, or between the marker and the run.json write. */
+async function killedResume(p: Awaited<ReturnType<typeof mirrored>>, at: "after-cleo" | "before-write") {
+  const script = join(p.root, "killed.ts")
+  writeFileSync(script, `import { Store } from ${JSON.stringify(join(import.meta.dir, "../../src/engine/store"))}
+import { resumeWait, storePorts } from ${JSON.stringify(join(import.meta.dir, "../../src/engine/goal-wait"))}
+import { cleo } from ${JSON.stringify(p.module)}
+const die = () => { process.kill(process.pid, "SIGKILL"); for (;;) {} }
+const ports = storePorts(new Store(${JSON.stringify(p.root)}), "demo")
+const mirror = cleo(${JSON.stringify(p.path)}, ${JSON.stringify(p.wait)}, ${JSON.stringify(OUTCOME)})
+const after = ${at === "after-cleo"}
+await resumeWait(after ? ports : { ...ports, write: die }, { waitId: "w1", generation: 1, mirror: after ? { ...mirror, resume: (r) => { mirror.resume(r); die() } } : mirror })`)
+  const child = Bun.spawn([process.execPath, script], { stdout: "ignore", stderr: "inherit" })
+  await child.exited
+  expect(child.signalCode).toBe("SIGKILL")
+  expect(p.store.readRun("demo", { fresh: true })).toMatchObject({ status: "waiting", waitGeneration: 1 })
+  expect(p.resumed()).toBe(0)
+}
+
+test("T422: a bad or missing outcome is refused before CLEO is asked, and the wait still resumes", async () => {
+  const p = await mirrored()
+  let asked = 0
+  const mirror: CleoWaitMirror = { ...p.mirror, resume: (r) => {
+      asked++
+      return p.mirror.resume(r)
+    } }
+  expect(await resumeWait(p.ports, { waitId: "w1", generation: 1, outcome: { ...OUTCOME, generation: 7 }, mirror })).toMatchObject({ ok: false, code: "E_WAIT_NOT_TERMINAL" })
+  expect(await resumeWait({ ...p.ports, lines: () => [] }, { waitId: "w1", generation: 1, mirror })).toMatchObject({ ok: false, code: "E_WAIT_NOT_TERMINAL" })
+  expect(asked).toBe(0)
+  expect(await resumeWait(p.ports, { waitId: "w1", generation: 1, mirror })).toMatchObject({ ok: true })
+  expect(p.resumed()).toBe(1)
+})
+
+test.each(["after-cleo", "before-write"] as const)("T422: a client killed %s is recovered by the next resume, exactly once", async (at) => {
+  const p = await mirrored()
+  await killedResume(p, at)
+  expect(await resumeWait(p.ports, { waitId: "w1", generation: 1, mirror: p.mirror })).toMatchObject({ ok: true })
+  expect(p.store.readRun("demo", { fresh: true })).toMatchObject({ status: "running", waitGeneration: 2 })
+  expect(await resumeWait(p.ports, { waitId: "w1", generation: 1, mirror: p.mirror })).toMatchObject({ ok: false, code: "E_WAIT_ALREADY_RESUMED" })
+  expect(p.resumed()).toBe(1)
+})
+
+test("T422: concurrent recoveries of one killed resume have one winner", async () => {
+  const p = await mirrored()
+  await killedResume(p, "after-cleo")
+  const all = await Promise.all(Array.from({ length: 4 }, () => resumeWait(storePorts(new Store(p.root), "demo"), { waitId: "w1", generation: 1, mirror: p.mirror })))
+  expect(all.filter((r) => r.ok)).toHaveLength(1)
+  expect(p.resumed()).toBe(1)
+})
+
+test("T422: a resume CLEO gave to someone else stays refused, however often it is retried", async () => {
+  // Nobody here asked before: a consumed generation alone is no proof, and a refused attempt does not become one.
+  const p = await mirrored()
+  await p.mirror.resume({ version: 1, waitId: "w1", generation: 1 })
+  for (let i = 0; i < 2; i++) expect(await resumeWait(p.ports, { waitId: "w1", generation: 1, mirror: p.mirror })).toMatchObject({ ok: false, code: "E_WAIT_STALE_GENERATION", currentGeneration: 2 })
+  expect(p.resumed()).toBe(0)
+
+  // We asked and died, but CLEO's record is not that resume.
+  const q = await mirrored()
+  await killedResume(q, "after-cleo")
+  const real = (await q.mirror.show!("w1"))!
+  const others: Array<Awaited<ReturnType<NonNullable<CleoWaitMirror["show"]>>>> = [
+    undefined,
+    { ...real, status: "cancelled" },
+    { ...real, wait: { ...real.wait, generation: 3 } },
+    { ...real, wait: { ...real.wait, waitId: "w2" } },
+    { ...real, wait: { ...real.wait, holder: { ...q.wait.holder, runId: "r2" } } },
+    { ...real, wait: { ...real.wait, holder: { ...q.wait.holder, taskId: "T1" } } },
+    { ...real, outcome: { ...real.outcome, observedAt: 2 } },
+    { ...real, outcome: { ...real.outcome, outcome: "expired" } as Partial<GoalWaitOutcome> },
+  ]
+  for (const show of others) expect(await resumeWait(q.ports, { waitId: "w1", generation: 1, mirror: { ...q.mirror, show: () => show } })).toMatchObject({ ok: false, code: "E_WAIT_STALE_GENERATION" })
+  expect(await resumeWait(q.ports, { waitId: "w1", generation: 1, mirror: { ...q.mirror, show: () => { throw new Error("no answer") } } })).toMatchObject({ ok: false })
+  expect(q.resumed()).toBe(0)
+  // CLEO before T15955 prints no status; the rest still proves it.
+  expect(await resumeWait(q.ports, { waitId: "w1", generation: 1, mirror: { ...q.mirror, show: () => ({ wait: real.wait, outcome: real.outcome }) } })).toMatchObject({ ok: true })
+})
+
+test("T422: a live process's resume marker still refuses; an old one without a process is taken over", async () => {
+  const p = await mirrored()
+  const dir = p.ports.evidenceDir("r1")
+  const marker = `wait-resume-${p.run.turn}-w1-1`
+  const holder = Bun.spawn(["sleep", "30"])
+  expect(claimMarker(dir, marker, holder.pid)).toBe(true)
+  expect(await resumeWait(p.ports, { waitId: "w1", generation: 1 })).toMatchObject({ ok: false, code: "E_WAIT_ALREADY_RESUMED" })
+  holder.kill()
+  await holder.exited
+  // A marker as 0.14.8 wrote it: empty, so only its age can tell.
+  writeFileSync(join(dir, marker), "")
+  expect(await resumeWait(p.ports, { waitId: "w1", generation: 1 })).toMatchObject({ ok: false, code: "E_WAIT_ALREADY_RESUMED" })
+  const old = new Date(Date.now() - 120_000)
+  utimesSync(join(dir, marker), old, old)
+  expect(await resumeWait(p.ports, { waitId: "w1", generation: 1 })).toMatchObject({ ok: true })
+  expect(p.resumed()).toBe(1)
+})
