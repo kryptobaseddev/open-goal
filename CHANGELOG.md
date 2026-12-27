@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **A crash or a bad outcome during a mirrored wait resume no longer strands the goal (T422, #232).** With `OCGOAL_CLEO_WAIT_MIRROR=1`, `resumeWait` now checks the outcome before it asks CLEO, whose resume cannot be taken back. It journals `wait-resuming` first, so a client killed after CLEO answered is recovered by the next resume of the same run, and only when `cleo goal wait show` names the same wait, holder, outcome and next generation. A resume CLEO gave to anyone else stays refused. With or without the mirror, a marker left by a process killed before its `run.json` write is taken over once that process is gone; an empty marker from 0.14.8 after one minute.
+
 ## 0.14.8 — 2026-12-26
 
 Goals run on more harnesses, wait without spending turns, and can be checked recursively. A goal can wait on CI, a pull request, a review, an issue, a release, a task or a timer with no model turn until the wait ends (T408). Kimi and other harnesses that cannot continue themselves are driven through an Orca terminal (T401), and Pi and T3 Code are supported (T399). `cleo-goal mcp` serves the worker tools to any MCP harness (T405). `cleo-goal children` checks a lead's worker goals at any depth (T398). A blocked goal keeps working and asks its lead or peers for help instead of stopping (T407). `cleo-goal archive` retires a goal from any harness (T396), and an archived goal no longer comes back or shows a stale review banner (T406, T410). Not yet proven live: a lead with workers in two harnesses, Pi, T3 Code, and a wait on real GitHub. Waits on agent mail and CLEO decisions are not supported yet.

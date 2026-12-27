@@ -169,17 +169,17 @@ const alive = (pid: number) => {
  *  takeover forever, so a lock older than TAKEOVER_LOCK_STALE_MS gives way to the next lock in sequence
  *  (`.takeover-<N>-1`, `-2`, ...), each again O_EXCL. The only residual is a taker stalled for that long between its
  *  re-check and its unlink, two synchronous system calls apart. */
-export function claimMarker(dir: string, name: string, pid = process.pid, staleMs?: number): boolean {
+export function claimMarker(dir: string, name: string, pid = process.pid, staleMs?: number, liveHolds = false): boolean {
   mkdirSync(dir, { recursive: true })
   const path = join(dir, name)
   if (createMarker(path, pid)) return true
   const judged = readMarker(path)
-  if (!judged || !markerDead(judged, pid, staleMs)) return judged ? false : createMarker(path, pid)
+  if (!judged || !markerDead(judged, pid, staleMs, liveHolds)) return judged ? false : createMarker(path, pid)
   const lock = takeoverLock(dir, name, judged.id)
   if (!lock) return false
   try {
     const now = readMarker(path)
-    if (now && (now.id !== judged.id || !markerDead(now, pid, staleMs))) return false
+    if (now && (now.id !== judged.id || !markerDead(now, pid, staleMs, liveHolds))) return false
     if (now) rmQuiet(path)
     return createMarker(path, pid)
   } finally {
@@ -224,8 +224,10 @@ function readMarker(path: string): MarkerSeen | undefined {
 }
 
 /** Dead: unrefreshed past staleMs whatever its pid, or held by a pid that is gone. A marker without a readable pid is
- *  still being written until it is stale; our own pid's live marker is held. */
-function markerDead(seen: MarkerSeen, pid: number, staleMs?: number): boolean {
+ *  still being written until it is stale; our own pid's live marker is held. With `liveHolds` (T422) another live
+ *  process keeps its marker however old, because it may only be slow. */
+function markerDead(seen: MarkerSeen, pid: number, staleMs?: number, liveHolds = false): boolean {
+  if (liveHolds && seen.pid && seen.pid !== pid) return !alive(seen.pid)
   if (staleMs !== undefined && Date.now() - seen.mtimeMs > staleMs) return true
   return !!seen.pid && seen.pid !== pid && !alive(seen.pid)
 }
@@ -432,7 +434,12 @@ export interface CleoWaitMirror {
   resume(request: GoalWaitResumeRequest): MirrorAnswer | Promise<MirrorAnswer>
   /** CLEO keeps a terminal wait's outcome and refuses to abandon it without this owner-visible reason. */
   cancel(request: GoalWaitResumeRequest & { reason: string }): MirrorAnswer | Promise<MirrorAnswer>
+  /** What CLEO holds for the wait now, read-only; undefined when it cannot say. Only recovery of a killed resume reads it. */
+  show?(waitId: string): MirrorRecord | undefined | Promise<MirrorRecord | undefined>
 }
+
+/** CLEO's stored wait, as `cleo goal wait show` prints it; `status` is absent before CLEO T15955. */
+export type MirrorRecord = { wait?: Partial<GoalExternalWait>; outcome?: Partial<GoalWaitOutcome>; status?: string }
 
 const INERT: MirrorAnswer = { ok: true, authoritative: false }
 export const noopMirror: CleoWaitMirror = { record: () => INERT, outcome: () => INERT, resume: () => INERT, cancel: () => INERT }
@@ -451,6 +458,11 @@ export function cleoCliMirror(exec: WaitExec = runOrca, bin = "cleo"): CleoWaitM
     outcome: (outcome) => call(["outcome", "--outcome", JSON.stringify(outcome)]),
     resume: (request) => call(["resume", "--wait", request.waitId, "--generation", String(request.generation)]),
     cancel: (request) => call(["cancel", "--wait", request.waitId, "--generation", String(request.generation), "--reason", request.reason]),
+    show: async (waitId) => {
+      const r = await exec([bin, "goal", "wait", "show", waitId], EXEC_TIMEOUT_MS)
+      const envelope = json(r.stdout.trim())
+      return r.exit === 0 && envelope?.success === true && envelope.data ? (envelope.data as MirrorRecord) : undefined
+    },
   }
 }
 
@@ -585,18 +597,42 @@ export function resolvedOutcome(lines: readonly LedgerEvent[], waitId: string, g
 
 /** Whether `outcome` is a terminal outcome of (waitId, generation) a resume may act on. */
 export function isTerminalOutcome(outcome: unknown, waitId: string, generation: number): outcome is GoalWaitOutcome {
-  const o = outcome as Partial<GoalWaitOutcome> | undefined
-  return !!o && typeof o === "object" && o.version === 1 && o.waitId === waitId && o.generation === generation && TERMINAL_OUTCOMES.has(String(o.outcome))
+  const o = outcome as { [key: string]: unknown } | undefined
+  return !!o && typeof o === "object" && o.version === 1 && o.waitId === waitId && o.generation === generation && Number.isFinite(o.observedAt) &&
+    typeof o.outcome === "string" && TERMINAL_OUTCOMES.has(o.outcome) && (o.outcome !== "error" || typeof o.error === "string") &&
+    (o.outcome !== "failed" || (Array.isArray(o.evidence) && o.evidence.every((e) => typeof e === "string")))
 }
 
 export type ResumeResult =
   | { ok: true; run: RunState; wait: GoalExternalWait; outcome: GoalWaitOutcome }
   | ({ ok: false; reason: string } & GoalWaitResumeRefusal)
 
+/** An earlier resume of this run, wait and generation that asked CLEO and never recorded the answer: its process died. */
+function openAttempt(lines: readonly LedgerEvent[], run: Pick<RunState, "runId" | "turn">, waitId: string, generation: number): boolean {
+  const closed = new Set(lines.filter((e) => e.type === "wait-resume-refused").map((e) => e.attempt))
+  return lines.some((e) => e.type === "wait-resuming" && e.runId === run.runId && e.turn === run.turn && e.waitId === waitId && e.generation === generation && !closed.has(e.attempt))
+}
+
+/** Whether CLEO's record is exactly this wait, resumed once, for this holder and outcome. A generation alone proves nothing. */
+function resumedForUs(held: MirrorRecord | undefined, wait: GoalExternalWait, outcome: GoalWaitOutcome): boolean {
+  const { holder } = wait
+  const theirs = held?.wait?.holder
+  return (
+    held?.wait?.waitId === wait.waitId && held.wait.generation === wait.generation + 1 && (held.status === undefined || held.status === "resumed") &&
+    theirs?.goalSlug === holder.goalSlug && theirs.runId === holder.runId && theirs.taskId === holder.taskId &&
+    isTerminalOutcome(held.outcome, wait.waitId, wait.generation) && held.outcome.outcome === outcome.outcome && held.outcome.observedAt === outcome.observedAt
+  )
+}
+
+/** How old a resume marker with no other process's pid (0.14.8's empty ones, or our own pid reused) must be to be a dead one's. */
+const RESUME_MARKER_STALE_MS = 60_000
+
 /** The compare-and-swap resume. Refused with E_WAIT_ALREADY_RESUMED once a resume of (runId, turn, waitId, generation) was
  *  claimed, E_WAIT_STALE_GENERATION when the run does not wait on that wait at that generation, E_WAIT_NOT_TERMINAL without
  *  a terminal outcome (given, or journalled by the evaluator). The winner bumps the generation, clears the wait, sets the
- *  run running and writes wait-resumed. A wait held for a CLEO task asks the mirror first: its E_WAIT_* refusal wins. */
+ *  run running and writes wait-resumed. A wait held for a CLEO task asks the mirror first: its E_WAIT_* refusal wins, unless
+ *  this run asked before, died before recording the answer, and CLEO's record is that very resume (T422). The local
+ *  compare-and-swap still picks one winner, so a recovery that races a live process never resumes twice. */
 export async function resumeWait(ports: WaitPorts, request: { waitId: string; generation: number; outcome?: unknown; mirror?: CleoWaitMirror }, now = Date.now()): Promise<ResumeResult> {
   const { waitId, generation } = request
   const run = ports.read()
@@ -604,60 +640,68 @@ export async function resumeWait(ports: WaitPorts, request: { waitId: string; ge
   const refuse = (code: GoalWaitResumeRefusal["code"], reason: string, currentGeneration = current): ResumeResult => ({ ok: false, code, currentGeneration, reason })
   const lines = ports.lines()
   const marker = run ? `wait-resume-${run.turn}-${waitId}-${generation}` : ""
-  if (lines.some((e) => e.type === "wait-resumed" && e.waitId === waitId && e.generation === generation) || (run && existsSync(join(ports.evidenceDir(run.runId), marker))))
-    return refuse("E_WAIT_ALREADY_RESUMED", `wait ${waitId} generation ${generation} was already resumed`)
   const stale = staleWait(run, waitId, generation)
+  // While the run still waits, a marker is a claim in progress or a dead process's, judged by claimMarker below.
+  if (lines.some((e) => e.type === "wait-resumed" && e.waitId === waitId && e.generation === generation) || (stale && run && existsSync(join(ports.evidenceDir(run.runId), marker))))
+    return refuse("E_WAIT_ALREADY_RESUMED", `wait ${waitId} generation ${generation} was already resumed`)
   if (stale) return refuse("E_WAIT_STALE_GENERATION", stale)
-  if (request.mirror && (run!.wait as GoalExternalWait).holder?.taskId) {
+  // Judged before CLEO is asked: CLEO's resume cannot be taken back.
+  const outcome = request.outcome ?? resolvedOutcome(lines, waitId, generation)
+  if (!isTerminalOutcome(outcome, waitId, generation))
+    return refuse("E_WAIT_NOT_TERMINAL", outcome ? `the outcome is not a terminal outcome of ${waitId} generation ${generation}` : `no terminal outcome is recorded for ${waitId} generation ${generation}`)
+  const held = run!.wait as GoalExternalWait
+  if (request.mirror && held.holder?.taskId) {
+    const { mirror } = request
+    const interrupted = openAttempt(lines, run!, waitId, generation)
+    // Journalled first, so a process killed after CLEO answers leaves proof that the resume was this run's.
+    const attempt = crypto.randomUUID()
+    ports.ledger({ type: "wait-resuming", runId: run!.runId, turn: run!.turn, waitId, generation, attempt })
     let answer: MirrorAnswer
     try {
       answer = await request.mirror.resume({ version: 1, waitId, generation })
     } catch (error) {
       answer = { ok: false, code: "E_MIRROR", reason: why(error) }
     }
-    if (!answer.ok && answer.code.startsWith("E_WAIT_")) return refuse(answer.code as GoalWaitResumeRefusal["code"], `CLEO refused the resume: ${answer.reason}`, answer.currentGeneration ?? current)
-    if (!answer.ok) ports.ledger({ type: "wait-mirror-refused", waitId, generation, code: answer.code, reason: answer.reason })
+    if (!answer.ok && answer.code.startsWith("E_WAIT_")) {
+      const ours = interrupted && resumedForUs(await (async () => mirror.show?.(waitId))().catch(() => undefined), held, outcome)
+      if (!ours) {
+        ports.ledger({ type: "wait-resume-refused", waitId, generation, attempt, reason: `CLEO refused the resume: ${answer.reason}` })
+        return refuse(answer.code as GoalWaitResumeRefusal["code"], `CLEO refused the resume: ${answer.reason}`, answer.currentGeneration ?? current)
+      }
+      ports.ledger({ type: "wait-resume-recovered", waitId, generation, attempt })
+    } else if (!answer.ok) ports.ledger({ type: "wait-mirror-refused", waitId, generation, code: answer.code, reason: answer.reason })
     // The mirror's await yielded: the run may have moved meanwhile.
     const moved = staleWait(ports.read(), waitId, generation, run!.runId)
     if (moved) return refuse("E_WAIT_STALE_GENERATION", moved)
   }
-  const outcome = request.outcome ?? resolvedOutcome(lines, waitId, generation)
-  if (!isTerminalOutcome(outcome, waitId, generation))
-    return refuse("E_WAIT_NOT_TERMINAL", outcome ? `the outcome is not a terminal outcome of ${waitId} generation ${generation}` : `no terminal outcome is recorded for ${waitId} generation ${generation}`)
   // Claim, write, and on a lost revision fence release the claim (a stranded marker would refuse every later resume) and
   // retry once against a fresh read: a run still waiting on this wait at this generation lost the revision only to a
   // concurrent writer (the evaluator's wait-checked line), so the resume is redone; anything else is stale.
   const dir = ports.evidenceDir(run!.runId)
   let target = run!
-  for (let attempt = 0; ; attempt++) {
-    if (!claimOnceIn(dir, marker)) return refuse("E_WAIT_ALREADY_RESUMED", `another process is resuming wait ${waitId} generation ${generation}`, generation + 1)
-    const wait = target.wait as GoalExternalWait
-    target.waitGeneration = generation + 1
-    target.wait = undefined
-    setStatus(target, "running", `wait ${waitId} ${outcome.outcome}`, now)
-    target.activity = undefined
-    if (ports.write(target, [{ type: "wait-resumed", waitId, generation, outcome }])) return { ok: true, run: target, wait, outcome }
-    rmQuiet(join(dir, marker))
-    const fresh = ports.read()
-    const moved = staleWait(fresh, waitId, generation, run!.runId) ?? (fresh!.turn !== run!.turn ? `the run moved to turn ${fresh!.turn}` : undefined)
-    if (attempt > 0 || moved) {
-      const reason = moved ?? "run.json changed underneath the resume twice"
-      ports.ledger({ type: "wait-resume-refused", waitId, generation, reason })
-      return refuse("E_WAIT_STALE_GENERATION", `${reason}; nothing was resumed`, fresh ? waitGeneration(fresh) : current)
-    }
-    target = fresh!
-  }
-}
-
-/** A permanent O_EXCL marker (no takeover): a resume is claimed once, ever. */
-function claimOnceIn(dir: string, name: string): boolean {
-  mkdirSync(dir, { recursive: true })
+  let won = false
+  // A killed process's marker is taken over; another live process's never is, however old, because it may only be slow.
+  if (!claimMarker(dir, marker, process.pid, RESUME_MARKER_STALE_MS, true)) return refuse("E_WAIT_ALREADY_RESUMED", `another process is resuming wait ${waitId} generation ${generation}`, generation + 1)
   try {
-    closeSync(openSync(join(dir, name), "wx", 0o600))
-    return true
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === "EEXIST") return false
-    throw error
+    for (let attempt = 0; ; attempt++) {
+      const wait = target.wait as GoalExternalWait
+      target.waitGeneration = generation + 1
+      target.wait = undefined
+      setStatus(target, "running", `wait ${waitId} ${outcome.outcome}`, now)
+      target.activity = undefined
+      won = ports.write(target, [{ type: "wait-resumed", waitId, generation, outcome }])
+      if (won) return { ok: true, run: target, wait, outcome }
+      const fresh = ports.read()
+      const moved = staleWait(fresh, waitId, generation, run!.runId) ?? (fresh!.turn !== run!.turn ? `the run moved to turn ${fresh!.turn}` : undefined)
+      if (attempt > 0 || moved) {
+        const reason = moved ?? "run.json changed underneath the resume twice"
+        ports.ledger({ type: "wait-resume-refused", waitId, generation, reason })
+        return refuse("E_WAIT_STALE_GENERATION", `${reason}; nothing was resumed`, fresh ? waitGeneration(fresh) : current)
+      }
+      target = fresh!
+    }
+  } finally {
+    if (!won) rmQuiet(join(dir, marker))
   }
 }
 
