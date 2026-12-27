@@ -71,7 +71,11 @@ test("T421: Codex's dispatcher is installed, missing or unreadable, naming the f
 test("T421: every other tick harness answers from its own config, and one without a known config is unknown", () => {
   const m = machine()
   const state = (harness: Parameters<typeof stopHookOf>[0]) => stopHookOf(harness, m.root, m.env)
-  for (const harness of ["claude", "kimi", "antigravity"] as const) expect(state(harness)).toMatchObject({ state: "missing", fix: `cleo goal install --harness ${harness}` })
+  for (const harness of ["claude", "kimi"] as const) expect(state(harness)).toMatchObject({ state: "missing", fix: `cleo goal install --harness ${harness}` })
+  // Antigravity's proven setup is a wrapper script around the tick (docs/proofs/agy), so its absence here proves nothing.
+  m.put(join(m.root, ".agents", "hooks.json"), hooks({ type: "command", command: "node agy-hook.mjs" }))
+  expect(state("antigravity")).toMatchObject({ state: "unknown", file: join(m.root, ".agents", "hooks.json") })
+  expect(state("antigravity")!.fix).toBeUndefined()
   const claude = m.put(join(m.root, ".claude", "settings.local.json"), hooks(cleo("claude-code")))
   const kimi = m.put(join(m.root, ".cleo-kimi", "config.toml"), '[[hooks]]\nevent = "Stop"\ncommand = "cleo hook stop --provider kimi"\n')
   const agy = m.put(join(m.root, ".agents", "hooks.json"), hooks({ type: "command", command: "cleo hook stop --provider antigravity" }))

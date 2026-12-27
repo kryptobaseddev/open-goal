@@ -83,6 +83,8 @@ export function stopHookOf(harness: HarnessName | undefined, root: string, env: 
     }
   }
   if (unreadable) return { state: "unknown", file: unreadable.file, note: `${unreadable.file} could not be read (${unreadable.reason}), so whether the Stop dispatcher is installed is unknown` }
+  // Antigravity's working setup is a hand-written wrapper no name gives away, and released CLEO cannot install its hook.
+  if (harness === "antigravity") return { state: "unknown", file: files[0]!, note: `no "cleo hook stop" in ${files[0]}, but Antigravity can also reach the goal through a wrapper script, so whether its turn ends do is unknown` }
   const fix = `cleo goal install --harness ${harness}`
   return { state: "missing", file: files[0]!, fix, note: `the Stop dispatcher is missing (no "cleo hook stop" in ${files.join(" or ")}): no turn end reaches this goal, so it neither continues nor enforces its budget. Reinstall it: ${fix}` }
 }
