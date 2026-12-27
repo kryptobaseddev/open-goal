@@ -548,6 +548,8 @@ test("T422: a bad or missing outcome is refused before CLEO is asked, and the wa
       return p.mirror.resume(r)
     } }
   expect(await resumeWait(p.ports, { waitId: "w1", generation: 1, outcome: { ...OUTCOME, generation: 7 }, mirror })).toMatchObject({ ok: false, code: "E_WAIT_NOT_TERMINAL" })
+  for (const bad of [{ observedAt: undefined }, { observedAt: "1" }, { observedAt: null }, { outcome: ["resolved"] }, { outcome: "failed" }, { outcome: "failed", evidence: [1] }, { outcome: "error" }])
+    expect(await resumeWait(p.ports, { waitId: "w1", generation: 1, outcome: { ...OUTCOME, ...bad }, mirror })).toMatchObject({ ok: false, code: "E_WAIT_NOT_TERMINAL" })
   expect(await resumeWait({ ...p.ports, lines: () => [] }, { waitId: "w1", generation: 1, mirror })).toMatchObject({ ok: false, code: "E_WAIT_NOT_TERMINAL" })
   expect(asked).toBe(0)
   expect(await resumeWait(p.ports, { waitId: "w1", generation: 1, mirror })).toMatchObject({ ok: true })
@@ -590,6 +592,8 @@ test("T422: a resume CLEO gave to someone else stays refused, however often it i
     { ...real, wait: { ...real.wait, holder: { ...q.wait.holder, runId: "r2" } } },
     { ...real, wait: { ...real.wait, holder: { ...q.wait.holder, taskId: "T1" } } },
     { ...real, outcome: { ...real.outcome, observedAt: 2 } },
+    { ...real, outcome: { ...real.outcome, waitId: "w2" } },
+    { ...real, outcome: { ...real.outcome, generation: 2 } },
     { ...real, outcome: { ...real.outcome, outcome: "expired" } as Partial<GoalWaitOutcome> },
   ]
   for (const show of others) expect(await resumeWait(q.ports, { waitId: "w1", generation: 1, mirror: { ...q.mirror, show: () => show } })).toMatchObject({ ok: false, code: "E_WAIT_STALE_GENERATION" })
@@ -606,12 +610,16 @@ test("T422: a live process's resume marker still refuses; an old one without a p
   const holder = Bun.spawn(["sleep", "30"])
   expect(claimMarker(dir, marker, holder.pid)).toBe(true)
   expect(await resumeWait(p.ports, { waitId: "w1", generation: 1 })).toMatchObject({ ok: false, code: "E_WAIT_ALREADY_RESUMED" })
+  // Slow is not dead: age alone never takes a live process's marker.
+  const old = new Date(Date.now() - 120_000)
+  utimesSync(join(dir, marker), old, old)
+  expect(await resumeWait(p.ports, { waitId: "w1", generation: 1 })).toMatchObject({ ok: false, code: "E_WAIT_ALREADY_RESUMED" })
+  expect(existsSync(join(dir, marker))).toBe(true)
   holder.kill()
   await holder.exited
   // A marker as 0.14.8 wrote it: empty, so only its age can tell.
   writeFileSync(join(dir, marker), "")
   expect(await resumeWait(p.ports, { waitId: "w1", generation: 1 })).toMatchObject({ ok: false, code: "E_WAIT_ALREADY_RESUMED" })
-  const old = new Date(Date.now() - 120_000)
   utimesSync(join(dir, marker), old, old)
   expect(await resumeWait(p.ports, { waitId: "w1", generation: 1 })).toMatchObject({ ok: true })
   expect(p.resumed()).toBe(1)
