@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.14.9 — 2026-12-26
+
+Waits survive crashes, and a missing Stop dispatcher is visible. A process killed while it resumes a wait no longer strands the goal (T422), a `ci` wait follows its commit when the branch moves (T417), and `status --json` says when CLEO's Stop hook is not installed for the run's harness (T421). A goal continuing after a wait on a real GitHub Actions run is still not proven live.
+
 ### Added
 
 - **`status --json` says when CLEO's Stop dispatcher is missing (T421, #233).** A goal whose `cleo hook stop` entry had vanished from Codex's `hooks.json` looked like a goal in its first turn and stalled for hours past its wall limit. Both status shapes now carry `stopHook` for a live run on a harness that needs the dispatcher: installed, missing or unknown, the config file read, Codex's trust record, and the command that reinstalls it. A bound run's note says it too. The config looked up is the run's own harness's, so a Claude lead sees its Codex worker's.
