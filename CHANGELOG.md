@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- **A `ci` wait on a moving branch ends on the first finished run that contains the commit (T417, #234).** With `containsCommit`, the evaluator read only runs at the exact `headSha`, so a run cancelled by the next push failed the wait and a moved branch superseded it. It now takes the earliest completed, non-cancelled run on `ref` whose head contains the commit, and stays pending until there is one. A new test kills a live `cleo-goal await` process and shows that a fresh one resumes and continues the goal exactly once.
+
 - **A crash or a bad outcome during a mirrored wait resume no longer strands the goal (T422, #232).** With `OCGOAL_CLEO_WAIT_MIRROR=1`, `resumeWait` now checks the outcome before it asks CLEO, whose resume cannot be taken back. It journals `wait-resuming` first, so a client killed after CLEO answered is recovered by the next resume of the same run, and only when `cleo goal wait show` names the same wait, holder, outcome and next generation. A resume CLEO gave to anyone else stays refused. With or without the mirror, a marker left by a process killed before its `run.json` write is taken over once that process is gone; an empty marker from 0.14.8 after one minute.
 
 ## 0.14.8 — 2026-12-26

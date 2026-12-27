@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
@@ -93,3 +93,50 @@ test("T408 CLI: resume --outcome races a live await loop that writes wait-checke
   expect(store.all("demo").filter((e) => e.type === "wait-resumed")).toHaveLength(1)
   expect(store.readRun("demo")).toMatchObject({ status: "running", waitGeneration: 2 })
 }, 60_000)
+
+test("T417 CLI: an await process killed before the outcome is replaced by a fresh one: one resume, one continuation, the duplicate refused", async () => {
+  const { root, store, env } = project()
+  store.writeRun({ ...store.readRun("demo")!, driver: { kind: "orca", terminal: "term_abc", at: 1 } })
+  const answer = (state: string) => writeFileSync(join(root, "gh-stub"), `#!/bin/sh\necho '{"state":"${state}","url":"https://example.invalid/pr/12"}'\n`)
+  const orca = join(root, "orca-stub")
+  const typed = join(root, "typed.log")
+  writeFileSync(orca, `#!/bin/sh
+case "$2" in
+  wait) echo '{"id":"1","ok":true,"result":{"wait":{"handle":"term_abc","condition":"tui-idle","satisfied":true,"status":"running","exitCode":null}}}';;
+  send) echo "$4" >> '${typed}'; echo '{"id":"2","ok":true,"result":{"send":{"accepted":true,"handle":"term_abc","prompt":{"requestId":"r","stages":["input_accepted","turn_started"]}}}}';;
+esac
+`)
+  chmodSync(orca, 0o755)
+  const driven = { ...env, ORCA_CLI_COMMAND: orca }
+  const lines = (type: string) => store.all("demo").filter((e) => e.type === type)
+  const until = async (ready: () => boolean) => {
+    const deadline = Date.now() + 30_000
+    while (!ready() && Date.now() < deadline) await Bun.sleep(50)
+    expect(ready()).toBe(true)
+  }
+  answer("OPEN")
+  expect(ocg(root, driven, ["wait", "demo", "--descriptor", descriptor("w1", 1), "--no-await"]).body).toMatchObject({ ok: true })
+  const first = spawn("bun", [BIN, "await", "demo", "--wait", "w1", "--generation", "1"], { cwd: root, env: driven, stdio: "ignore" })
+  const gone = new Promise<NodeJS.Signals | null>((resolve) => first.on("close", (_code, signal) => resolve(signal)))
+  await until(() => lines("wait-checked").length > 0)
+  // While the first holds the wait, another evaluator is turned away.
+  expect(ocg(root, driven, ["await", "demo", "--wait", "w1", "--generation", "1"]).body.result).not.toBe("resolved")
+  first.kill("SIGKILL")
+  expect(await gone).toBe("SIGKILL")
+  expect(store.readRun("demo", { fresh: true })).toMatchObject({ status: "waiting", waitGeneration: 1 })
+  expect(lines("wait-resumed")).toHaveLength(0)
+
+  // The outcome arrives with nobody watching. A fresh process finds the wait in status alone.
+  answer("MERGED")
+  const found = JSON.parse(spawnSync("bun", [BIN, "status", "--json", "demo"], { cwd: root, encoding: "utf8", env: driven }).stdout).wait
+  expect(found).toMatchObject({ waitId: "w1", generation: 1 })
+  const fresh = ["--wait", found.waitId, "--generation", String(found.generation)]
+  expect(ocg(root, driven, ["await", "demo", ...fresh])).toMatchObject({ code: 0, body: { ok: true, result: "resolved", resumed: { ok: true, continuation: { via: "drive" } } } })
+  expect(ocg(root, driven, ["resume", "demo", ...fresh])).toMatchObject({ code: 1, body: { ok: false, code: "E_WAIT_ALREADY_RESUMED" } })
+  await until(() => lines("drive-result").length > 0)
+  expect(lines("wait-resumed")).toHaveLength(1)
+  expect(lines("driving").filter((e) => e.source === "wait-resume")).toHaveLength(1)
+  expect(lines("drive-result")).toMatchObject([{ ok: true }])
+  expect(readFileSync(typed, "utf8")).toBe("term_abc\n")
+  expect(store.readRun("demo", { fresh: true })).toMatchObject({ status: "running", waitGeneration: 2 })
+}, 120_000)
