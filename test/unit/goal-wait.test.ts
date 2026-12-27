@@ -616,3 +616,38 @@ test("T422: a live process's resume marker still refuses; an old one without a p
   expect(await resumeWait(p.ports, { waitId: "w1", generation: 1 })).toMatchObject({ ok: true })
   expect(p.resumed()).toBe(1)
 })
+
+test("T417: a ci wait with containsCommit takes the earliest completed, non-cancelled run on the ref that contains the commit", async () => {
+  const p = project()
+  // Every run newest first, as gh lists them; "old" predates the commit. The recorded head's own run was cancelled.
+  const run = (headSha: string, status: string, conclusion = "") => ({ databaseId: 1, status, conclusion, headSha, url: `run-${headSha}` })
+  const gh = (runs: unknown[], extra: Parameters<typeof stub>[0] = []) =>
+    stub([...extra, ["run list", { stdout: runs }], ["compare/abc...old", { stdout: { status: "behind" } }], ["compare/abc...abc", { stdout: { status: "identical" } }], ["compare/abc...", { stdout: { status: "ahead" } }]])
+  const wait = register(p, { ...KINDS.ci, containsCommit: "abc" })
+  const evaluate = (g: ReturnType<typeof stub>, w: GoalExternalWait = wait) => evaluateWait(w, g.exec)
+
+  // Main keeps moving and nothing that contains the commit has finished: still pending, never superseded.
+  const moving = gh([run("m3", "queued"), run("m2", "in_progress"), run("abc", "completed", "cancelled"), run("old", "completed", "success")])
+  expect(await evaluate(moving)).toEqual({ state: "pending" })
+  expect(moving.calls[0]).toEqual(["gh", "run", "list", "--repo", "o/r", "--workflow", "CI", "--branch", "main", "--limit", "100", "--json", "databaseId,status,conclusion,headSha,url"])
+  // The earliest completed one wins over a newer one, and what ran before the commit does not count.
+  const done = gh([run("m4", "in_progress"), run("m3", "completed", "failure"), run("m2", "completed", "success"), run("abc", "completed", "cancelled"), run("old", "completed", "failure"), run("older", "completed", "success")])
+  expect(await evaluate(done)).toEqual({ state: "terminal", outcome: "resolved", evidence: ["run-m2"] })
+  expect(done.calls.some((c) => c.join(" ").includes("...older"))).toBe(false)
+  // A red run is a real answer, not a reason to look for a newer green one.
+  const red = gh([run("m3", "completed", "success"), run("m2", "completed", "failure"), run("old", "completed", "success")])
+  expect(await evaluate(red)).toEqual({ state: "terminal", outcome: "failed", evidence: ["run-m2", "conclusion failure"] })
+  expect(await evaluate(red, { ...wait, awaits: "completed" } as GoalExternalWait)).toMatchObject({ outcome: "resolved" })
+  // A read that fails is pending with its error, never a verdict.
+  expect(await evaluate(gh([run("m2", "completed", "success")], [["compare/", { exit: 1, stderr: "HTTP 502" }]]))).toEqual({ state: "pending", error: "HTTP 502" })
+
+  // Through the loop: a moving main ends in one resume at the same generation, with no supersession.
+  let polls = 0
+  const c = clock()
+  const exec: WaitExec = (argv, ms) => (argv[1] === "run" && polls++ < 2 ? moving : done).exec(argv, ms)
+  expect(await awaitWait({ ports: storePorts(p.store, "demo"), waitId: "w1", generation: 1, exec, now: c.now, sleep: c.sleep })).toMatchObject({ result: "resolved" })
+  expect(polls).toBe(3)
+  expect(p.store.all("demo").some((e) => e.type === "wait-superseded")).toBe(false)
+  expect(await resumeWait(storePorts(p.store, "demo"), { waitId: "w1", generation: 1 })).toMatchObject({ ok: true, outcome: { outcome: "resolved", evidence: ["run-m2"] } })
+  expect(p.store.readRun("demo")).toMatchObject({ status: "running", waitGeneration: 2 })
+})

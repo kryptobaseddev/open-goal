@@ -287,6 +287,14 @@ const tailOf = (r: { stderr: string; stdout: string; exit: number | null }) => (
 const unsupported = (what: string): Evaluation => ({ state: "terminal", outcome: "error", error: `unsupported: ${what}` })
 const OK_CONCLUSIONS = new Set(["success", "neutral", "skipped"])
 
+/** How a completed CI run ends the wait. */
+function ciOutcome(found: { url?: unknown; databaseId?: unknown; conclusion?: unknown }, wait: { awaits: "success" | "completed" }): Evaluation {
+  const evidence = [String(found.url ?? `gh-run:${found.databaseId}`)]
+  const conclusion = String(found.conclusion ?? "").toLowerCase()
+  if (conclusion === "success" || wait.awaits === "completed") return { state: "terminal", outcome: "resolved", evidence }
+  return { state: "terminal", outcome: "failed", evidence: [...evidence, `conclusion ${conclusion || "none"}`] }
+}
+
 /** Evaluate one wait once. Never throws: a failed read is a pending evaluation carrying its error. */
 export async function evaluateWait(wait: GoalExternalWait, exec: WaitExec = runOrca, bins: WaitBins = waitBins({}), now = Date.now()): Promise<Evaluation> {
   try {
@@ -305,6 +313,19 @@ export async function evaluateWait(wait: GoalExternalWait, exec: WaitExec = runO
           const { r, body } = await gh(["run", "view", wait.runId, "--repo", wait.repository, "--json", fields])
           if (!body) return { state: "pending", error: tailOf(r) }
           found = body
+        } else if (wait.containsCommit) {
+          // T417: any run on the ref that contains the commit counts, so a moving ref (and a run cancelled by the next push)
+          // neither ends the wait nor starves it. Newest first, stopping at the first run from before the commit.
+          const { r, body } = await gh(["run", "list", "--repo", wait.repository, "--workflow", wait.workflow, "--branch", wait.ref, "--limit", "100", "--json", fields])
+          if (!Array.isArray(body)) return { state: "pending", error: tailOf(r) }
+          for (const candidate of body) {
+            if (String(candidate?.status).toLowerCase() !== "completed" || String(candidate.conclusion).toLowerCase() === "cancelled") continue
+            const compared = await gh(["api", `repos/${wait.repository}/compare/${wait.containsCommit}...${candidate.headSha}`])
+            if (!compared.body) return { state: "pending", error: tailOf(compared.r) }
+            if (!["ahead", "identical"].includes(compared.body.status)) break
+            found = candidate
+          }
+          return found ? ciOutcome(found, wait) : { state: "pending" }
         } else {
           const { r, body } = await gh(["run", "list", "--repo", wait.repository, "--workflow", wait.workflow, "--commit", wait.headSha, "--limit", "20", "--json", fields])
           if (!Array.isArray(body)) return { state: "pending", error: tailOf(r) }
@@ -324,10 +345,7 @@ export async function evaluateWait(wait: GoalExternalWait, exec: WaitExec = runO
           if (!body) return { state: "pending", error: tailOf(r) }
           if (!["ahead", "identical"].includes(body.status)) return { state: "terminal", outcome: "failed", evidence: [`containsCommit ${wait.containsCommit} is not in ${wait.headSha} (${body.status})`] }
         }
-        const evidence = [String(found.url ?? `gh-run:${found.databaseId}`)]
-        const conclusion = String(found.conclusion ?? "").toLowerCase()
-        if (conclusion === "success" || wait.awaits === "completed") return { state: "terminal", outcome: "resolved", evidence }
-        return { state: "terminal", outcome: "failed", evidence: [...evidence, `conclusion ${conclusion || "none"}`] }
+        return ciOutcome(found, wait)
       }
       case "check": {
         const { r, body } = await gh(["api", `repos/${wait.repository}/commits/${wait.headSha}/check-runs?check_name=${encodeURIComponent(wait.checkName)}`])
