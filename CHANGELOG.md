@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **`status --json` says when CLEO's Stop dispatcher is missing (T421, #233).** A goal whose `cleo hook stop` entry had vanished from Codex's `hooks.json` looked like a goal in its first turn and stalled for hours past its wall limit. Both status shapes now carry `stopHook` for a live run on a harness that needs the dispatcher: installed, missing or unknown, the config file read, Codex's trust record, and the command that reinstalls it. A bound run's note says it too. The config looked up is the run's own harness's, so a Claude lead sees its Codex worker's.
+
 ## 0.14.8 — 2026-12-26
 
 Goals run on more harnesses, wait without spending turns, and can be checked recursively. A goal can wait on CI, a pull request, a review, an issue, a release, a task or a timer with no model turn until the wait ends (T408). Kimi and other harnesses that cannot continue themselves are driven through an Orca terminal (T401), and Pi and T3 Code are supported (T399). `cleo-goal mcp` serves the worker tools to any MCP harness (T405). `cleo-goal children` checks a lead's worker goals at any depth (T398). A blocked goal keeps working and asks its lead or peers for help instead of stopping (T407). `cleo-goal archive` retires a goal from any harness (T396), and an archived goal no longer comes back or shows a stale review banner (T406, T410). Not yet proven live: a lead with workers in two harnesses, Pi, T3 Code, and a wait on real GitHub. Waits on agent mail and CLEO decisions are not supported yet.

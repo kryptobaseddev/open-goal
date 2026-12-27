@@ -43,6 +43,7 @@ function project(slugs: string[], entry: "source" | "built" = "source") {
   const env = { ...(process.env as Record<string, string | undefined>) }
   for (const key of ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID", "PI_CODING_AGENT", "PI_SESSION_ID", "T3CODE_THREAD_ID", "CLEO_GOAL_TICK_DEADLINE_MS", "CLEO_GOAL_TICK_TIMEOUT_MS"]) delete env[key]
   env.CLEO_HOOK_PROVIDER = "claude-code"
+  env.CLAUDE_CONFIG_DIR = join(root, "no-claude-config") // T421: never the machine's own hooks
   env.GIT_AUTHOR_NAME = env.GIT_AUTHOR_NAME ?? "test"
   env.GIT_AUTHOR_EMAIL = env.GIT_AUTHOR_EMAIL ?? "test@test.invalid"
   env.GIT_COMMITTER_NAME = env.GIT_COMMITTER_NAME ?? "test"
@@ -424,7 +425,9 @@ describe("a bound run whose session never stops is visible in status and the led
       expect(s.code, args.join(" ")).toBe(0)
       const json = JSON.parse(s.stdout)
       expect(json.bound).toMatchObject({ harness: "claude", sessionID: "ses_A", stops: 0, seen: false })
-      expect(json.bound.note).toBe("bound to harness session ses_A; no Stop from it has arrived")
+      // T421: this project has no Stop dispatcher, so the note says that too.
+      expect(json.bound.note).toStartWith("bound to harness session ses_A; no Stop from it has arrived; the Stop dispatcher is missing")
+      expect(json.stopHook).toMatchObject({ state: "missing", fix: "cleo goal install --harness claude" })
     }
 
     // another session's Stop does not drive it (no goal), and the ledger records the unseen bound session once
@@ -471,7 +474,7 @@ describe("a bound run whose session never stops is visible in status and the led
     expect(f.ledger("alpha").findLast((e) => e.type === "rebound")).toMatchObject({ type: "rebound", fromSessionID: "ses_A", toSessionID: "ses_B", by: "owner", actorSessionID: "ses_owner", source: "owner-command" })
     const afterRebind = JSON.parse(f.bin(["status", "--json", "alpha"]).stdout)
     expect(afterRebind.bound).toMatchObject({ sessionID: "ses_B", stops: 0, seen: false })
-    expect(afterRebind.bound.note).toBe("bound to harness session ses_B; no Stop from it has arrived")
+    expect(afterRebind.bound.note).toStartWith("bound to harness session ses_B; no Stop from it has arrived; the Stop dispatcher is missing")
 
     // now ses_B's Stop drives it; the turn is attributed to the bound session and status counts it
     const driven = f.bin(["tick"], {}, STOP_B)
@@ -495,7 +498,7 @@ describe("a bound run whose session never stops is visible in status and the led
     expect(again.ok).toBe(true)
     const statusC = JSON.parse(f.bin(["status", "--json", "alpha"]).stdout)
     expect(statusC.bound).toMatchObject({ sessionID: "ses_C", stops: 0, seen: false })
-    expect(statusC.bound.note).toBe("bound to harness session ses_C; no Stop from it has arrived")
+    expect(statusC.bound.note).toStartWith("bound to harness session ses_C; no Stop from it has arrived; the Stop dispatcher is missing")
     f.bin(["tick"], {}, STOP_A)
     const unseenAfter = f.ledger("alpha").filter((e) => e.type === "bound-unseen")
     expect(unseenAfter).toHaveLength(2)

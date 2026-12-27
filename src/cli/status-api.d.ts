@@ -93,6 +93,16 @@ export type GoalPlanStep = { id: string; title: string; status: "pending" | "act
 /** T368: the last progress note from run.json, with `next` absent when none was recorded. */
 export type GoalProgress = { note: string; next?: string; at: number; turn: number }
 
+/** T421: the Stop dispatcher as the harness's config files say; `missing` means no turn end can reach the goal. */
+export type StopHookStatus = {
+  state: "installed" | "missing" | "unknown"
+  /** Codex only: `recorded` when Codex holds a trust record for the entry (whether it still matches is not checked), else `awaiting`. */
+  trust?: "recorded" | "awaiting"
+  file: string | null
+  note: string
+  fix?: string
+}
+
 /** T345: a run bound to a harness session: the bound session, how many Stops came from it (0 = none arrived), and a note. */
 export type BoundRunStatus = {
   harness: string
@@ -148,6 +158,8 @@ export type GoalStatusJson = {
   priority?: "low" | "medium" | "high"
   harness?: HarnessIdentity
   bound?: BoundRunStatus
+  /** T421: optional and additive; a live run's Stop dispatcher, on a harness that needs one. */
+  stopHook?: StopHookStatus
   recovery?: StrandedVerification
   driveStall?: DriveStall
   /** T408: optional and additive; the run's descriptor wait. */
@@ -200,6 +212,8 @@ export type GoalStateJson = {
   updatedAt: number | null
   provenance?: StartProvenance
   bound?: BoundRunStatus
+  /** T421: optional and additive; a live run's Stop dispatcher, on a harness that needs one. */
+  stopHook?: StopHookStatus
   recovery?: StrandedVerification
   driveStall?: DriveStall
   /** T408: optional and additive; the run's descriptor wait. */
