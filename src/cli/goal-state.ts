@@ -5,6 +5,7 @@ import type { LedgerEvent, Store } from "../engine/store"
 import { SLUG_SHAPE } from "../engine/start"
 import { checkLockSettled, parseContract } from "../contract/provider"
 import type { Contract } from "../contract/types"
+import { stopHookOf, withStopHook, type StopHookStatus } from "./stop-hook"
 import { existsSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 
@@ -276,6 +277,8 @@ export type GoalStateJson = {
   provenance?: StartProvenance
   /** T345: additive and optional: the bound harness session and whether a Stop from it has arrived. */
   bound?: BoundRunStatus
+  /** T421: additive and optional: a live run's Stop dispatcher, on a harness that needs one. */
+  stopHook?: StopHookStatus
   /** T249: additive and optional: set only for a run left verifying by a legacy stranded verify-start. */
   recovery?: StrandedVerification
   /** T401: additive and optional: set only for a running run whose continuation driver has stalled. */
@@ -316,7 +319,7 @@ function holdsOf(run: RunState, finished: boolean): GoalHold[] {
  * One goal's state. Throws only on a slug that is not a goal id: a path can
  * never be one, so it is refused before the store is touched.
  */
-export function goalState(store: Store, slug: string): GoalStateJson {
+export function goalState(store: Store, slug: string, env: Readonly<Record<string, string | undefined>> = process.env): GoalStateJson {
   if (!SLUG_SHAPE.test(slug)) throw new GoalStateError("E_STATUS", `"${slug}" is not a goal id. Use lower-case letters, digits and dashes, starting with a letter or a digit.`)
   const active = readTier(store, slug, false)
   const archived = active ? undefined : readTier(store, slug, true)
@@ -341,6 +344,8 @@ export function goalState(store: Store, slug: string): GoalStateJson {
   const recovery = finished ? undefined : strandedVerification(run, ledger)
   const driveStall = finished ? undefined : driveStallOf(run, ledger, Date.now(), driveClaimTime(dir, run.runId))
   const waitStall = finished ? undefined : waitStallOf(run)
+  const stopHook = finished ? undefined : stopHookOf(run.harness?.name, store.root, env)
+  const bound = boundStatusOf(run, ledger)
   return {
     schema: GOAL_STATE_SCHEMA,
     slug,
@@ -357,7 +362,8 @@ export function goalState(store: Store, slug: string): GoalStateJson {
     progress: progressOf(run),
     updatedAt: run.updatedAt,
     ...(run.provenance ? { provenance: run.provenance } : {}),
-    ...(run.bound ? { bound: boundStatusOf(run, ledger) } : {}),
+    ...(bound ? { bound: withStopHook(bound, stopHook) } : {}),
+    ...(stopHook ? { stopHook } : {}),
     ...(recovery ? { recovery } : {}),
     ...(driveStall ? { driveStall } : {}),
     ...(!finished && isExternalWait(run.wait) ? { wait: waitSummary(run.wait) } : {}),

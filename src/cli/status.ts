@@ -3,7 +3,7 @@
 // a field change here is a schemaVersion bump.
 import { existsSync } from "node:fs"
 import type { Contract } from "../contract/types"
-import { budgetUse, newestRun, type CriterionStatus, type RunState, type Status } from "../engine/state"
+import { budgetUse, isTerminal, newestRun, type CriterionStatus, type RunState, type Status } from "../engine/state"
 import type { HarnessIdentity } from "../engine/harness-identity"
 import { aggregate, workstreamRows } from "../engine/workstreams"
 import { cleoReader, readRollup, rollupInput, type CleoReader, type CleoRollup, type CleoRollupTargets, type GoalCriterionRollup } from "../engine/cleo-rollup"
@@ -11,9 +11,11 @@ import { Store } from "../engine/store"
 import { liveRun } from "../engine/tick"
 import { why } from "../util/why"
 import { cleoRunner } from "./cleo-runner"
+import { stopHookOf, withStopHook, type StopHookStatus } from "./stop-hook"
 import { isExternalWait, waitStallOf, waitSummary, type WaitStall, type WaitSummary } from "../engine/goal-wait"
 import { boundStatusOf, driveClaimTime, driveStallOf, goalState, planStepsOf, progressOf, readLockedContract, strandedVerification, type BoundRunStatus, type DriveStall, type GoalPlanStep, type GoalProgress, type GoalStateJson, type StrandedVerification } from "./goal-state"
 
+export type { StopHookStatus } from "./stop-hook"
 export type { WaitStall, WaitSummary } from "../engine/goal-wait"
 export { GoalStateError, GOAL_STATE_SCHEMA, type BoundRunStatus, type DriveStall, type GoalPlanStep, type GoalProgress, type GoalStateJson, type GoalHold, type StrandedVerification } from "./goal-state"
 export type { CleoReader, CleoTaskRecord, CleoEvidenceAtom, CleoSagaMember, CleoSagaCounts, CleoRollup } from "../engine/cleo-rollup"
@@ -41,6 +43,8 @@ export type GoalStatusJson = {
   harness?: HarnessIdentity
   /** T345: optional and additive; present only for a run bound to a harness session. */
   bound?: BoundRunStatus
+  /** T421: optional and additive; a live run's Stop dispatcher, on a harness that needs one. */
+  stopHook?: StopHookStatus
   /** T249: optional and additive; present only for a run left verifying by a legacy stranded verify-start. */
   recovery?: StrandedVerification
   /** T401: optional and additive; present only for a running run whose continuation driver has stalled. */
@@ -122,7 +126,7 @@ export function statusView(store: Store): StatusView {
 }
 
 /** Build the status reply for the project the store belongs to. */
-export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: CleoRollup } = {}, view: StatusView = statusView(store)): GoalStatusJson {
+export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: CleoRollup; env?: Readonly<Record<string, string | undefined>> } = {}, view: StatusView = statusView(store)): GoalStatusJson {
   if (!view) return NONE
   const { run, contract } = view
   const lockedContract = view.stepsContract
@@ -162,6 +166,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     if (driven) driveStall = driveStallOf(run, events, now, driveClaimTime(store.locate(run.slug), run.runId))
   }
   const waitStall = waitStallOf(run, now)
+  const stopHook = isTerminal(run.status) ? undefined : stopHookOf(run.harness?.name, store.root, extras.env)
   return {
     schemaVersion: STATUS_SCHEMA_VERSION,
     goal: run.slug,
@@ -170,7 +175,8 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     status: run.status,
     ...(run.priority ? { priority: run.priority } : {}),
     ...(run.harness ? { harness: run.harness } : {}),
-    ...(bound ? { bound } : {}),
+    ...(bound ? { bound: withStopHook(bound, stopHook) } : {}),
+    ...(stopHook ? { stopHook } : {}),
     ...(recovery ? { recovery } : {}),
     ...(driveStall ? { driveStall } : {}),
     ...(isExternalWait(run.wait) && run.status === "waiting" ? { wait: waitSummary(run.wait) } : {}),
@@ -311,10 +317,10 @@ export async function readStatus(projectRoot: string, opts?: ReadStatusOptions &
 export async function readStatus(projectRoot: string, opts?: ReadStatusOptions): Promise<GoalRuntimeStatus | GoalStateJson>
 export async function readStatus(projectRoot: string, { slug, env = process.env, cleo }: ReadStatusOptions = {}): Promise<GoalRuntimeStatus | GoalStateJson> {
   const store = new Store(projectRoot)
-  if (slug !== undefined) return goalState(store, slug)
+  if (slug !== undefined) return goalState(store, slug, env)
   // No cleo block: no CLI spawn. With one, re-read after the rollup's await so a run that moved meanwhile is reported as it is now.
   const view = statusView(store)
   const input = statusRollupInput(store, view)
   const rollup = input ? await readRollup(input.targets, cleo ?? cleoReader(cleoRunner(env.OCGOAL_CLEO_BIN ?? "cleo", undefined, projectRoot)), input.goal) : undefined
-  return goalStatus(store, Date.now(), rollup ? { cleo: rollup } : {}, input ? statusView(store) : view)
+  return goalStatus(store, Date.now(), { env, ...(rollup ? { cleo: rollup } : {}) }, input ? statusView(store) : view)
 }

@@ -20,6 +20,7 @@ export const pins: [
   Equal<Api.GoalPlanStep, Src.GoalPlanStep>,
   Equal<Api.GoalProgress, Src.GoalProgress>,
   Equal<Api.GoalHold, Src.GoalHold>,
+  Equal<Api.StopHookStatus, Src.StopHookStatus>,
   Equal<Api.ReadStatusOptions, Src.ReadStatusOptions>,
   Equal<typeof Api.readStatus, typeof Src.readStatus>,
   Equal<InstanceType<typeof Api.GoalStateError>, InstanceType<typeof Src.GoalStateError>>,
@@ -34,7 +35,7 @@ export const pins: [
   Equal<Api.ActiveGoal, Src.ActiveGoal>,
   Equal<Api.ActiveGoalOptions, Src.ActiveGoalOptions>,
   Equal<typeof Api.activeGoalForSession, typeof Src.activeGoalForSession>,
-] = [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]
+] = [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]
 
 // T292: what CLEO holds in-process must assign to the reader's shapes as it is
 // (verification and gates may be null; plain interfaces, no index signatures).

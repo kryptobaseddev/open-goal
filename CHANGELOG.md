@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **`status --json` says when CLEO's Stop dispatcher is missing (T421, #233).** A goal whose `cleo hook stop` entry had vanished from Codex's `hooks.json` looked like a goal in its first turn and stalled for hours past its wall limit. Both status shapes now carry `stopHook` for a live run on a harness that needs the dispatcher: installed, missing or unknown, the config file read, Codex's trust record, and the command that reinstalls it. A bound run's note says it too. The config looked up is the run's own harness's, so a Claude lead sees its Codex worker's.
+
 ### Fixed
 
 - **A crash or a bad outcome during a mirrored wait resume no longer strands the goal (T422, #232).** With `OCGOAL_CLEO_WAIT_MIRROR=1`, `resumeWait` now checks the outcome before it asks CLEO, whose resume cannot be taken back. It journals `wait-resuming` first, so a client killed after CLEO answered is recovered by the next resume of the same run, and only when `cleo goal wait show` names the same wait, holder, outcome and next generation. A resume CLEO gave to anyone else stays refused. With or without the mirror, a marker left by a process killed before its `run.json` write is taken over once that process is gone; an empty marker from 0.14.8 after one minute.
