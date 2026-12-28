@@ -294,18 +294,73 @@ test("T425: revive leaves no-await alone, preserves a live evaluator and replace
   ])
 })
 
+test("T425: a paused evaluator replaced by a live successor makes no later check, write or resume", async () => {
+  const p = project()
+  const wait = register(p, KINDS.ci!)
+  let now = Date.now()
+  const initial = p.store.readRun("demo", { fresh: true })!
+  ;(initial.wait as GoalExternalWait).nextCheckAt = now + 1000
+  expect(storePorts(p.store, "demo").write(initial)).toBe(true)
+  const checks: string[] = []
+  const writes: string[] = []
+  const resumed: string[] = []
+  const exec = (label: string): WaitExec => async () => {
+    checks.push(label)
+    return { exit: 0, stdout: JSON.stringify([{ databaseId: 9, status: "completed", conclusion: "success", headSha: "abc", url: "u" }]), stderr: "" }
+  }
+  const tracked = (label: string, ports: WaitPorts): WaitPorts => ({ ...ports, write: (run, announce) => {
+    writes.push(label)
+    return ports.write(run, announce)
+  } })
+  let signalA!: () => void, releaseA!: () => void, signalB!: () => void, releaseB!: () => void
+  const aSleeping = new Promise<void>((resolve) => { signalA = resolve })
+  const aGate = new Promise<void>((resolve) => { releaseA = resolve })
+  const bSleeping = new Promise<void>((resolve) => { signalB = resolve })
+  const bGate = new Promise<void>((resolve) => { releaseB = resolve })
+  const aPorts = tracked("A", storePorts(p.store, "demo"))
+  const bPorts = tracked("B", storePorts(new Store(p.root), "demo"))
+  const resultA = awaitWait({ ports: aPorts, waitId: "w1", generation: 1, pid: 1000, now: () => now,
+    sleep: async () => { signalA(); await aGate }, exec: exec("A"), resume: (outcome) => {
+      resumed.push("A")
+      return resumeWait(aPorts, { waitId: outcome.waitId, generation: outcome.generation, outcome })
+    } })
+  await aSleeping
+  const dir = join(p.store.locate("demo"), "evidence", "r1")
+  const old = new Date(now - markerStaleMs(wait) - 1000)
+  utimesSync(join(dir, "await-claim-w1-1"), old, old)
+  const resultB = awaitWait({ ports: bPorts, waitId: "w1", generation: 1, pid: 2000, now: () => now,
+    sleep: async () => { signalB(); await bGate }, exec: exec("B"), resume: (outcome) => {
+      resumed.push("B")
+      return resumeWait(bPorts, { waitId: outcome.waitId, generation: outcome.generation, outcome })
+    } })
+  await bSleeping
+  now += 2000
+  releaseA()
+  expect(await resultA).toMatchObject({ result: "stopped", reason: "evaluator claim was replaced", waitId: "w1", generation: 1 })
+  expect(checks).toEqual([])
+  expect(writes).toEqual([])
+  expect(resumed).toEqual([])
+  releaseB()
+  expect(await resultB).toMatchObject({ result: "resolved", outcome: { outcome: "resolved" } })
+  expect(checks).toEqual(["B"])
+  expect(writes.length).toBeGreaterThan(0)
+  expect(writes.every((writer) => writer === "B")).toBe(true)
+  expect(resumed).toEqual(["B"])
+})
+
 test("T425: a claimed evaluator is SIGKILLed; racing revivers replace it and resume once", async () => {
   const p = project()
   const wait = register(p, KINDS.ci!)
   p.store.ledger("demo", waitLine(wait, { source: "ocg-wait", evaluator: "detached" }))
   const script = join(p.root, "revivable-await.ts")
-  writeFileSync(script, `import { existsSync, writeFileSync } from "node:fs"
+  writeFileSync(script, `import { appendFileSync, existsSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { Store } from ${JSON.stringify(join(import.meta.dir, "../../src/engine/store"))}
 import { awaitWait, resumeWait, storePorts } from ${JSON.stringify(join(import.meta.dir, "../../src/engine/goal-wait"))}
 const root = process.env.OCGOAL_TEST_ROOT!
 const ports = storePorts(new Store(root), "demo")
 const exec = async () => {
+  appendFileSync(join(root, "evaluator-checks.jsonl"), String(process.pid) + "\\n")
   if (!existsSync(join(root, "first-killed"))) {
     writeFileSync(join(root, "first-killed"), String(process.pid))
     await new Promise(() => {})
@@ -331,6 +386,10 @@ console.log(JSON.stringify(result))`)
   await Promise.all(children.map((child) => child.exited))
   expect(p.store.readRun("demo", { fresh: true })).toMatchObject({ status: "running", waitGeneration: 2 })
   expect(p.store.all("demo").filter((event) => event.type === "wait-resumed")).toHaveLength(1)
+  const evaluatorChecks = readFileSync(join(p.root, "evaluator-checks.jsonl"), "utf8").trim().split("\n")
+  expect(evaluatorChecks).toHaveLength(2)
+  expect(evaluatorChecks[0]).toBe(String(killed))
+  expect([String(children[1]!.pid), String(children[2]!.pid)]).toContain(evaluatorChecks[1])
   expect(reviveWaits(p.store, {}, { spawn })).toEqual([])
 })
 

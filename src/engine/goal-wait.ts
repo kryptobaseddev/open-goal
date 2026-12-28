@@ -256,11 +256,20 @@ function takeoverLock(dir: string, name: string, id: string): string | undefined
   return undefined
 }
 
-/** The holder's heartbeat: touch the marker so a waiting claimer sees it is still held (claimMarker's staleMs). */
-export function refreshMarker(dir: string, name: string, at = new Date()): void {
+/** Whether the claim marker still has the nonce this evaluator won. */
+function holdsMarker(dir: string, name: string, nonce: string): boolean {
+  return readMarker(join(dir, name))?.id === nonce
+}
+
+/** The holder's heartbeat: touch only the marker whose nonce it won (claimMarker's staleMs). */
+export function refreshMarker(dir: string, name: string, nonce: string, at = new Date()): boolean {
+  if (!holdsMarker(dir, name, nonce)) return false
   try {
     utimesSync(join(dir, name), at, at)
-  } catch {}
+    return true
+  } catch {
+    return false
+  }
 }
 
 const rmQuiet = (path: string) => {
@@ -536,9 +545,6 @@ export type AwaitResult =
   | { result: "stopped"; reason: string; waitId: string; generation: number }
   | { result: "busy"; waitId: string; generation: number }
 
-/** The detached evaluator (and the OpenCode engine's): single-flight per (waitId, generation), polls with the cadence, journals
- *  each check, follows an identity change, and on a terminal outcome journals it and resumes once. Stops when the run or
- *  its wait changes. */
 function successorWaitLine(ports: WaitPorts, successor: GoalExternalWait, previous: GoalExternalWait): LedgerInput {
   const registration = ports.lines().findLast((event) => event.type === "wait" && event.waitId === previous.waitId && event.generation === previous.generation)
   const inherited: Record<string, unknown> = { supersedes: previous.waitId }
@@ -548,6 +554,9 @@ function successorWaitLine(ports: WaitPorts, successor: GoalExternalWait, previo
   return waitLine(successor, inherited)
 }
 
+/** The detached evaluator (and the OpenCode engine's): single-flight per (waitId, generation), polls with the cadence, journals
+ *  each check, follows an identity change, and on a terminal outcome journals it and resumes once. Stops when the run, its wait,
+ *  or the marker nonce it won changes. */
 export async function awaitWait(options: AwaitOptions): Promise<AwaitResult> {
   const { ports } = options
   const now = options.now ?? Date.now
@@ -559,10 +568,19 @@ export async function awaitWait(options: AwaitOptions): Promise<AwaitResult> {
   if (initial || !runId) return { result: "stopped", reason: initial ?? "the run could not be read", waitId, generation }
   const dir = ports.evidenceDir(runId)
   const marker = () => `await-claim-${waitId}-${generation}`
-  const claim = (wait: GoalExternalWait) => claimMarker(dir, marker(), options.pid, markerStaleMs(wait))
+  let nonce = ""
+  const claim = (wait: GoalExternalWait) => {
+    if (!claimMarker(dir, marker(), options.pid, markerStaleMs(wait))) return false
+    const claimed = readMarker(join(dir, marker()))
+    if (!claimed) return false
+    nonce = claimed.id
+    return true
+  }
+  const held = () => holdsMarker(dir, marker(), nonce)
+  const claimLost = (): AwaitResult => ({ result: "stopped", reason: "evaluator claim was replaced", waitId, generation })
   if (!claim(first!.wait as GoalExternalWait)) return { result: "busy", waitId, generation }
   for (;;) {
-    refreshMarker(dir, marker())
+    if (!refreshMarker(dir, marker(), nonce)) return claimLost()
     const run = ports.read()
     const stale = staleWait(run, waitId, generation, runId)
     if (stale) return { result: "stopped", reason: stale, waitId, generation }
@@ -576,6 +594,7 @@ export async function awaitWait(options: AwaitOptions): Promise<AwaitResult> {
       continue
     }
     const evaluation = terminal ? undefined : await evaluateWait(wait, options.exec, options.bins, t)
+    if (!held()) return claimLost()
     const fresh = ports.read()
     const moved = staleWait(fresh, waitId, generation, runId)
     if (moved) return { result: "stopped", reason: moved, waitId, generation }
@@ -594,9 +613,11 @@ export async function awaitWait(options: AwaitOptions): Promise<AwaitResult> {
         const superseded: GoalWaitOutcome = { version: 1, waitId: live.waitId, generation: live.generation, observedAt: t, outcome: "superseded", successorWaitId: successor.waitId, evidence: [`headSha ${evaluation.was} -> ${evaluation.headSha}`] }
         fresh!.wait = successor
         fresh!.waitGeneration = successor.generation
+        if (!held()) return claimLost()
         if (!ports.write(fresh!, [{ type: "wait-resolved", waitId: live.waitId, generation: live.generation, outcome: superseded }, successorWaitLine(ports, successor, live)])) continue
         await mirrorEvent(ports, options.mirror, live, (m) => m.outcome(superseded))
         await mirrorEvent(ports, options.mirror, successor, (m) => m.record(successor))
+        if (!held()) return claimLost()
         waitId = successor.waitId
         generation = successor.generation
         if (!claim(successor)) return { result: "busy", waitId, generation }
@@ -609,11 +630,14 @@ export async function awaitWait(options: AwaitOptions): Promise<AwaitResult> {
       else live.nextCheckAt = t + nextDelay(live.cadence, live.checks)
     }
     if (!terminal) {
+      if (!held()) return claimLost()
       ports.write(fresh!, [{ type: "wait-checked", waitId, generation, checks: live.checks, lastCheckedAt: live.lastCheckedAt, nextCheckAt: live.nextCheckAt, ...(live.lastError ? { lastError: live.lastError } : {}) }])
       continue
     }
+    if (!held()) return claimLost()
     if (!ports.write(fresh!, [{ type: "wait-resolved", waitId, generation, outcome: terminal }])) continue
     await mirrorEvent(ports, options.mirror, live, (m) => m.outcome(terminal!))
+    if (!held()) return claimLost()
     const resumed = options.resume ? await options.resume(terminal) : undefined
     return { result: "resolved", outcome: terminal, waitId, generation, ...(options.resume ? { resumed } : {}) }
   }
