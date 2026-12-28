@@ -298,3 +298,33 @@ describe("the bin and the bundle (T355 AC1)", () => {
     expect(JSON.parse(deleted.stdout)).toMatchObject({ state: "unknown", active: false, runId: null, budgetRatio: null })
   })
 })
+
+test("T425: every Stop tick invokes the project's wait revival seam", async () => {
+  const root = project([])
+  let calls = 0
+  await runTick("", {
+    projectRoot: root,
+    env: ENV,
+    revive: (store, env) => {
+      calls++
+      expect(store.root).toBe(root)
+      expect(env.CLEO_HOOK_PROVIDER).toBe("claude-code")
+      return []
+    },
+  })
+  expect(calls).toBe(1)
+})
+
+test("T425: a revival failure is logged without changing the tick's answer", async () => {
+  const root = project([])
+  const baseline = await runTick("", { projectRoot: root, env: ENV })
+  const logs: string[] = []
+  const result = await runTick("", {
+    projectRoot: root,
+    env: ENV,
+    log: (line) => logs.push(line),
+    revive: () => { throw new Error("unreadable goal") },
+  })
+  expect(result.stdout).toBe(baseline.stdout)
+  expect(logs.some((line) => line.includes("wait revival failed") && line.includes("unreadable goal"))).toBe(true)
+})

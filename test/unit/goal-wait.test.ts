@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
@@ -8,8 +8,9 @@ import { initialRun, type RunState } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
 import { decide } from "../../src/engine/loop"
 import { scheduleWait } from "../../src/engine/worker-tools"
-import { applyWait, awaitWait, cancelWaitMirror, claimMarker, TAKEOVER_LOCK_STALE_MS, cleoCliMirror, markerStaleMs, type WaitPorts, continueAfterResume, evaluateWait, mirrorFromEnv, nextDelay, noopMirror, resumeWait, storePorts, validateDescriptor, waitLine, waitStallOf, type CleoWaitMirror, type WaitExec } from "../../src/engine/goal-wait"
+import { applyWait, awaitWait, cancelWaitMirror, claimMarker, TAKEOVER_LOCK_STALE_MS, cleoCliMirror, markerStaleMs, type WaitPorts, continueAfterResume, evaluateWait, mirrorFromEnv, nextDelay, noopMirror, resumeWait, reviveWaits, spawnAwait, storePorts, validateDescriptor, waitLine, waitStallOf, type CleoWaitMirror, type WaitExec } from "../../src/engine/goal-wait"
 import { goalState } from "../../src/cli/goal-state"
+import { runTick } from "../../src/cli/tick"
 
 const CONTRACT = "schema: goal/v1\nid: demo\ntitle: Demo\nintent:\n  verbatim: \"x\"\noutcome: y\nnon_goals: [z]\ncriteria:\n  - id: C1\n    statement: the file exists\n    check: {kind: file, path: f}\nbudget: {turns: 100}\n"
 const CLAUDE = { name: "claude", version: null, capabilities: null } as unknown as RunState["harness"]
@@ -252,6 +253,158 @@ test("T408: waitStall flags a host wait nobody checks, with the await remedy; st
   expect(state.wait).toMatchObject({ kind: "pr", awaits: "merged", checks: 0, lastError: null })
   expect(state.waitStall?.remedy).toContain("cleo-goal await demo")
   expect(state.holds.find((h) => h.kind === "wait")).toMatchObject({ reason: "waiting on it" })
+  const dir = join(p.store.locate("demo"), "evidence", "r1")
+  expect(state.waitEvaluator).toEqual({ pid: null, live: false })
+  expect(claimMarker(dir, "await-claim-w1-1", 999_999)).toBe(true)
+  expect(goalState(p.store, "demo").waitEvaluator).toEqual({ pid: 999_999, live: false })
+  expect(claimMarker(dir, "await-claim-w1-1", process.pid)).toBe(true)
+  expect(goalState(p.store, "demo").waitEvaluator).toEqual({ pid: process.pid, live: true })
+  const old = new Date(Date.now() - markerStaleMs(wait) - 1000)
+  utimesSync(join(dir, "await-claim-w1-1"), old, old)
+  expect(goalState(p.store, "demo").waitEvaluator).toEqual({ pid: process.pid, live: false })
+})
+
+test("T425: revive leaves no-await alone, preserves a live evaluator and replaces a stale marker", () => {
+  const p = project()
+  const wait = register(p, KINDS.ci!)
+  p.store.ledger("demo", waitLine(wait, { source: "ocg-wait", evaluator: "none" }))
+  expect(reviveWaits(p.store, {}, { spawn: () => { throw new Error("must not start") } })).toEqual([
+    { slug: "demo", waitId: "w1", generation: 1, result: "skipped", reason: "no-await" },
+  ])
+
+  const legacy = project()
+  const oldWait = register(legacy, KINDS.ci!)
+  legacy.store.ledger("demo", waitLine(oldWait, { source: "ocg-wait" }))
+  expect(reviveWaits(legacy.store, {})).toMatchObject([{ result: "skipped", reason: "legacy-no-await" }])
+  expect(claimMarker(join(legacy.store.locate("demo"), "evidence", "r1"), "await-claim-w1-1", 999_999)).toBe(true)
+  expect(reviveWaits(legacy.store, {}, { spawn: () => ({ ok: true as const, pid: 42, command: ["test"] }) })).toMatchObject([{ result: "started", pid: 42 }])
+
+  const q = project()
+  const live = register(q, KINDS.ci!)
+  q.store.ledger("demo", waitLine(live, { source: "ocg-wait", evaluator: "detached" }))
+  const dir = join(q.store.locate("demo"), "evidence", "r1")
+  expect(claimMarker(dir, "await-claim-w1-1", process.pid)).toBe(true)
+  expect(reviveWaits(q.store, {})).toEqual([
+    { slug: "demo", waitId: "w1", generation: 1, result: "live", reason: "evaluator-is-live", pid: process.pid },
+  ])
+  const old = new Date(Date.now() - markerStaleMs(live) - 1000)
+  utimesSync(join(dir, "await-claim-w1-1"), old, old)
+  expect(reviveWaits(q.store, {}, { spawn: () => ({ ok: true as const, pid: 42, command: ["test"] }) })).toEqual([
+    { slug: "demo", waitId: "w1", generation: 1, result: "started", reason: "evaluator-was-not-live", pid: 42 },
+  ])
+})
+
+test("T425: a claimed evaluator is SIGKILLed; racing revivers replace it and resume once", async () => {
+  const p = project()
+  const wait = register(p, KINDS.ci!)
+  p.store.ledger("demo", waitLine(wait, { source: "ocg-wait", evaluator: "detached" }))
+  const script = join(p.root, "revivable-await.ts")
+  writeFileSync(script, `import { existsSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { Store } from ${JSON.stringify(join(import.meta.dir, "../../src/engine/store"))}
+import { awaitWait, resumeWait, storePorts } from ${JSON.stringify(join(import.meta.dir, "../../src/engine/goal-wait"))}
+const root = process.env.OCGOAL_TEST_ROOT!
+const ports = storePorts(new Store(root), "demo")
+const exec = async () => {
+  if (!existsSync(join(root, "first-killed"))) {
+    writeFileSync(join(root, "first-killed"), String(process.pid))
+    await new Promise(() => {})
+  }
+  return { exit: 0, stdout: JSON.stringify([{ databaseId: 9, status: "completed", conclusion: "success", headSha: "abc", url: "u" }]), stderr: "" }
+}
+const result = await awaitWait({ ports, waitId: "w1", generation: 1, exec, resume: (o) => resumeWait(ports, { waitId: o.waitId, generation: o.generation, outcome: o }) })
+console.log(JSON.stringify(result))`)
+  const children: { exited: Promise<number>; pid: number; signalCode: string | null }[] = []
+  const spawn = () => {
+    const child = Bun.spawn([process.execPath, script], { stdout: "ignore", stderr: "inherit", env: { ...process.env, OCGOAL_TEST_ROOT: p.root } })
+    children.push(child)
+    return { ok: true as const, pid: child.pid, command: ["test"] }
+  }
+  expect(reviveWaits(p.store, {}, { spawn })).toMatchObject([{ result: "started" }])
+  for (let n = 0; n < 500 && !existsSync(join(p.root, "first-killed")); n++) await Bun.sleep(10)
+  const killed = Number(readFileSync(join(p.root, "first-killed"), "utf8"))
+  process.kill(killed, "SIGKILL")
+  await children[0]!.exited
+  expect(children[0]!.signalCode).toBe("SIGKILL")
+  expect(reviveWaits(p.store, {}, { spawn })).toMatchObject([{ result: "started" }])
+  expect(reviveWaits(p.store, {}, { spawn })).toMatchObject([{ result: "started" }])
+  await Promise.all(children.map((child) => child.exited))
+  expect(p.store.readRun("demo", { fresh: true })).toMatchObject({ status: "running", waitGeneration: 2 })
+  expect(p.store.all("demo").filter((event) => event.type === "wait-resumed")).toHaveLength(1)
+  expect(reviveWaits(p.store, {}, { spawn })).toEqual([])
+})
+
+test("T425: a successor inherits detached and mirror state; revival restores both and strips tick state", async () => {
+  const moved = stub([
+    ["--commit abc", { stdout: [] }],
+    ["--branch main", { stdout: [{ databaseId: 10, status: "in_progress", headSha: "def" }] }],
+    ["--commit def", { stdout: [{ databaseId: 10, status: "completed", conclusion: "success", headSha: "def", url: "u2" }] }],
+  ])
+  const p = project()
+  const initial = register(p, KINDS.ci!)
+  p.store.ledger("demo", waitLine(initial, { source: "ocg-wait", evaluator: "detached", mirror: true }))
+  const c = clock()
+  expect(await awaitWait({ ports: storePorts(p.store, "demo"), waitId: "w1", generation: 1, exec: moved.exec, now: c.now, sleep: c.sleep })).toMatchObject({ result: "resolved", generation: 2 })
+  const successor = p.store.readRun("demo")!.wait as GoalExternalWait
+  const registration = p.store.all("demo").findLast((event) => event.type === "wait" && event.waitId === successor.waitId)
+  expect(registration).toMatchObject({ source: "ocg-wait", evaluator: "detached", mirror: true })
+  const dir = join(p.store.locate("demo"), "evidence", "r1")
+  const old = new Date(Date.now() - markerStaleMs(successor) - 1000)
+  utimesSync(join(dir, `await-claim-${successor.waitId}-${successor.generation}`), old, old)
+  const environments: Record<string, string | undefined>[] = []
+  const result = reviveWaits(p.store, { CLEO_GOAL_TICK_DEADLINE_MS: "100", CLEO_HOOK_PROVIDER: "codex", OCGOAL_CLEO_WAIT_MIRROR: "0" }, {
+    spawn: (_root, _slug, _wait, env) => {
+      environments.push(env)
+      return { ok: true as const, pid: 42, command: ["test"] }
+    },
+  })
+  expect(result).toMatchObject([{ result: "started", waitId: successor.waitId, generation: 2 }])
+  expect(environments).toHaveLength(1)
+  expect(environments[0]).toMatchObject({ OCGOAL_CLEO_WAIT_MIRROR: "1" })
+  expect(environments[0]?.CLEO_GOAL_TICK_DEADLINE_MS).toBeUndefined()
+  expect(environments[0]?.CLEO_HOOK_PROVIDER).toBeUndefined()
+
+  const q = project()
+  const off = register(q, KINDS.ci!)
+  q.store.ledger("demo", waitLine(off, { source: "ocg-wait", evaluator: "detached", mirror: false }))
+  expect(claimMarker(join(q.store.locate("demo"), "evidence", "r1"), "await-claim-w1-1", 999_999)).toBe(true)
+  const offEnvironments: Record<string, string | undefined>[] = []
+  reviveWaits(q.store, { OCGOAL_CLEO_WAIT_MIRROR: "1" }, {
+    spawn: (_root, _slug, _wait, env) => {
+      offEnvironments.push(env)
+      return { ok: true as const, pid: 43, command: ["test"] }
+    },
+  })
+  expect(offEnvironments[0]?.OCGOAL_CLEO_WAIT_MIRROR).toBeUndefined()
+})
+
+test("T425: the real Stop tick revives a claimed evaluator killed by SIGKILL", async () => {
+  const p = project()
+  const wait = register(p, KINDS.ci!)
+  p.store.ledger("demo", waitLine(wait, { source: "ocg-wait", evaluator: "detached", mirror: false }))
+  const gh = join(p.root, "fake-gh.mjs")
+  writeFileSync(gh, `#!${process.execPath}
+import { existsSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+const root = process.env.OCGOAL_TEST_ROOT
+if (!existsSync(join(root, "tick-killed"))) {
+  writeFileSync(join(root, "tick-killed"), String(process.pid))
+  setInterval(() => {}, 1000)
+} else {
+  console.log(JSON.stringify([{ databaseId: 9, status: "completed", conclusion: "success", headSha: "abc", url: "u" }]))
+}`)
+  chmodSync(gh, 0o755)
+  const env = { ...process.env, OCGOAL_GH_BIN: gh, OCGOAL_TEST_ROOT: p.root, CLEO_HOOK_PROVIDER: "claude-code" }
+  const first = spawnAwait(p.root, "demo", wait, env)
+  if (!first.ok) throw new Error(first.error)
+  for (let n = 0; n < 500 && !existsSync(join(p.root, "tick-killed")); n++) await Bun.sleep(10)
+  const killed = Number(readFileSync(join(p.root, "tick-killed"), "utf8"))
+  process.kill(first.pid, "SIGKILL")
+  process.kill(killed, "SIGKILL")
+  await runTick("", { projectRoot: p.root, env })
+  for (let n = 0; n < 500 && p.store.readRun("demo", { fresh: true })?.status !== "running"; n++) await Bun.sleep(10)
+  expect(p.store.readRun("demo", { fresh: true })).toMatchObject({ status: "running", waitGeneration: 2 })
+  expect(p.store.all("demo").filter((event) => event.type === "wait-resumed")).toHaveLength(1)
 })
 
 test("T408: registration validation refusals", () => {

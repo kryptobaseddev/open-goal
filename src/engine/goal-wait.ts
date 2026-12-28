@@ -146,10 +146,13 @@ export function storePorts(store: Store, slug: string): WaitPorts {
 const alive = (pid: number) => {
   try {
     process.kill(pid, 0)
-    return true
   } catch (error) {
     return (error as NodeJS.ErrnoException)?.code === "EPERM"
   }
+  if (process.platform === "win32") return true
+  const state = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 1000 })
+  if (state.error || state.status !== 0) return true
+  return !state.stdout.trim().startsWith("Z")
 }
 
 /** Single-flight: create `name` in `dir` with O_EXCL, holding {pid, startedAt, nonce}; its holder refreshes the marker's
@@ -536,6 +539,15 @@ export type AwaitResult =
 /** The detached evaluator (and the OpenCode engine's): single-flight per (waitId, generation), polls with the cadence, journals
  *  each check, follows an identity change, and on a terminal outcome journals it and resumes once. Stops when the run or
  *  its wait changes. */
+function successorWaitLine(ports: WaitPorts, successor: GoalExternalWait, previous: GoalExternalWait): LedgerInput {
+  const registration = ports.lines().findLast((event) => event.type === "wait" && event.waitId === previous.waitId && event.generation === previous.generation)
+  const inherited: Record<string, unknown> = { supersedes: previous.waitId }
+  for (const key of ["source", "evaluator", "mirror"]) {
+    if (registration?.[key] !== undefined) inherited[key] = registration[key]
+  }
+  return waitLine(successor, inherited)
+}
+
 export async function awaitWait(options: AwaitOptions): Promise<AwaitResult> {
   const { ports } = options
   const now = options.now ?? Date.now
@@ -582,7 +594,7 @@ export async function awaitWait(options: AwaitOptions): Promise<AwaitResult> {
         const superseded: GoalWaitOutcome = { version: 1, waitId: live.waitId, generation: live.generation, observedAt: t, outcome: "superseded", successorWaitId: successor.waitId, evidence: [`headSha ${evaluation.was} -> ${evaluation.headSha}`] }
         fresh!.wait = successor
         fresh!.waitGeneration = successor.generation
-        if (!ports.write(fresh!, [{ type: "wait-resolved", waitId: live.waitId, generation: live.generation, outcome: superseded }, waitLine(successor, { supersedes: live.waitId })])) continue
+        if (!ports.write(fresh!, [{ type: "wait-resolved", waitId: live.waitId, generation: live.generation, outcome: superseded }, successorWaitLine(ports, successor, live)])) continue
         await mirrorEvent(ports, options.mirror, live, (m) => m.outcome(superseded))
         await mirrorEvent(ports, options.mirror, successor, (m) => m.record(successor))
         waitId = successor.waitId
@@ -771,6 +783,87 @@ export function continueAfterResume(input: { store: Store; root: string; run: Ru
 /** `cleo-goal await <slug> --wait <id> --generation <n>` started detached. */
 export const spawnAwait = (root: string, slug: string, wait: Pick<GoalExternalWait, "waitId" | "generation">, env: Record<string, string | undefined>, options: { execPath?: string; entry?: string } = {}) =>
   spawnOcg(["await", slug, "--wait", wait.waitId, "--generation", String(wait.generation)], root, env, options)
+
+/** The live evaluator process recorded by its single-flight marker, or that no live evaluator exists. */
+export type WaitEvaluatorStatus = { pid: number | null; live: boolean }
+
+/** Read evaluator liveness without changing the wait or its marker. A reused PID is not enough without a fresh heartbeat. */
+export function waitEvaluatorStatus(dir: string, wait: Pick<GoalExternalWait, "waitId" | "generation" | "cadence">): WaitEvaluatorStatus {
+  const marker = readMarker(join(dir, `await-claim-${wait.waitId}-${wait.generation}`))
+  const pid = marker?.pid ?? null
+  const fresh = marker !== undefined && Date.now() - marker.mtimeMs <= markerStaleMs(wait)
+  return { pid, live: fresh && pid !== null && alive(pid) }
+}
+
+/** One wait inspected by {@link reviveWaits}. */
+export type WaitRevival = {
+  slug: string
+  waitId: string
+  generation: number
+  result: "started" | "live" | "skipped" | "failed"
+  reason: string
+  pid?: number
+}
+
+function recordedMirror(registration: LedgerEvent | undefined): boolean | undefined {
+  return registration?.mirror === true ? true : registration?.mirror === false ? false : undefined
+}
+
+function detachedWaitRegistration(lines: readonly LedgerEvent[], dir: string, wait: GoalExternalWait): { detached: boolean; mirror?: boolean; reason?: string } {
+  let current = wait
+  const seen = new Set<string>()
+  for (;;) {
+    if (seen.has(current.waitId)) return { detached: false, mirror: false, reason: "supersession-cycle" }
+    seen.add(current.waitId)
+    const registration = lines.findLast((event) => event.type === "wait" && event.waitId === current.waitId && event.generation === current.generation)
+    if (registration?.evaluator === "none") return { detached: false, mirror: recordedMirror(registration), reason: "no-await" }
+    if (registration?.evaluator === "detached") return { detached: true, mirror: recordedMirror(registration) }
+    if (registration?.source === "ocg-wait") {
+      const detached = existsSync(join(dir, `await-claim-${current.waitId}-${current.generation}`))
+      return { detached, mirror: recordedMirror(registration), ...(detached ? {} : { reason: "legacy-no-await" }) }
+    }
+    const previous = (current as { supersedesWaitId?: string }).supersedesWaitId ?? registration?.supersedes
+    if (typeof previous !== "string" || current.generation <= 1) return { detached: false, mirror: false, reason: "not-a-detached-evaluator" }
+    current = { ...current, waitId: previous, generation: current.generation - 1 }
+  }
+}
+
+/** Restart only detached evaluators whose marker is absent, dead or stale. OpenCode engine waits and explicit opt-outs stay untouched. */
+export function reviveWaits(store: Store, env: Record<string, string | undefined>, options: { spawn?: typeof spawnAwait } = {}): WaitRevival[] {
+  const spawn = options.spawn ?? spawnAwait
+  const results: WaitRevival[] = []
+  for (const slug of store.slugs()) {
+    try {
+      const run = store.readRun(slug, { fresh: true })
+      if (!run || run.status !== "waiting" || !isExternalWait(run.wait) || run.wait.evaluation !== "host") continue
+      const wait = run.wait
+      const base = { slug, waitId: wait.waitId, generation: wait.generation }
+      const dir = storePorts(store, slug).evidenceDir(run.runId)
+      const status = waitEvaluatorStatus(dir, wait)
+      if (status.live) {
+        results.push({ ...base, result: "live", reason: "evaluator-is-live", ...(status.pid !== null ? { pid: status.pid } : {}) })
+        continue
+      }
+      const registration = detachedWaitRegistration(store.all(slug), dir, wait)
+      if (!registration.detached) {
+        results.push({ ...base, result: "skipped", reason: registration.reason ?? "not-a-detached-evaluator" })
+        continue
+      }
+      const childEnv = { ...env }
+      delete childEnv.CLEO_GOAL_TICK_DEADLINE_MS
+      delete childEnv.CLEO_HOOK_PROVIDER
+      if (registration.mirror === true) childEnv.OCGOAL_CLEO_WAIT_MIRROR = "1"
+      else if (registration.mirror === false) delete childEnv.OCGOAL_CLEO_WAIT_MIRROR
+      const started = spawn(store.root, slug, wait, childEnv)
+      results.push(started.ok
+        ? { ...base, result: "started", reason: "evaluator-was-not-live", pid: started.pid }
+        : { ...base, result: "failed", reason: started.error })
+    } catch (error) {
+      results.push({ slug, waitId: "unknown", generation: 0, result: "failed", reason: why(error) })
+    }
+  }
+  return results
+}
 
 /** What status shows of a descriptor wait. */
 export type WaitSummary = {

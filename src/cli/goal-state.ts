@@ -1,6 +1,6 @@
 // `ocg status --json <slug>`: one goal's state as `open-goal.status/v1`, read-only; every case answers the same shape, inapplicable fields null, never absent.
 import { isTerminal, type RunState, type StartProvenance, type Status } from "../engine/state"
-import { isExternalWait, waitStallOf, waitSummary, waitUntil, type WaitStall, type WaitSummary } from "../engine/goal-wait"
+import { isExternalWait, waitEvaluatorStatus, waitStallOf, waitSummary, waitUntil, type WaitEvaluatorStatus, type WaitStall, type WaitSummary } from "../engine/goal-wait"
 import type { LedgerEvent, Store } from "../engine/store"
 import { SLUG_SHAPE } from "../engine/start"
 import { checkLockSettled, parseContract } from "../contract/provider"
@@ -285,6 +285,8 @@ export type GoalStateJson = {
   driveStall?: DriveStall
   /** T408: additive and optional: the run's descriptor wait (kind, awaits, nextCheckAt, checks, lastError). */
   wait?: WaitSummary
+  /** T425: additive and optional: whether the host wait has a live evaluator process. */
+  waitEvaluator?: WaitEvaluatorStatus
   /** T408: additive and optional: set only for a waiting run whose host-evaluated wait nobody is checking, with the remedy. */
   waitStall?: WaitStall
 }
@@ -367,6 +369,7 @@ export function goalState(store: Store, slug: string, env: Readonly<Record<strin
     ...(recovery ? { recovery } : {}),
     ...(driveStall ? { driveStall } : {}),
     ...(!finished && isExternalWait(run.wait) ? { wait: waitSummary(run.wait) } : {}),
+    ...(!finished && run.status === "waiting" && isExternalWait(run.wait) && run.wait.evaluation === "host" ? { waitEvaluator: waitEvaluatorStatus(join(dir, "evidence", run.runId), run.wait) } : {}),
     ...(waitStall ? { waitStall } : {}),
   }
 }

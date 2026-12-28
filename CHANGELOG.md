@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Dead external-wait evaluators can be revived without a person (T425).** `cleo-goal await --revive` scans one project's current waits and starts only detached evaluators whose marker is missing, dead or past its heartbeat window. Every Stop tick uses the same idempotent path; `--no-await` and OpenCode engine waits stay untouched. Both status shapes expose `waitEvaluator` with its PID and liveness. Tests SIGKILL an evaluator after it claims the marker, race two revivers, and prove exactly one resume. CLEO's scheduled cross-project backstop is tracked separately in CLEO T16038.
+
 ## 0.14.9 — 2026-12-26
 
 Waits survive crashes, and a missing Stop dispatcher is visible. A process killed while it resumes a wait no longer strands the goal (T422), a `ci` wait follows its commit when the branch moves (T417), and `status --json` says when CLEO's Stop hook is not installed for the run's harness (T421). A goal continuing after a wait on a real GitHub Actions run is still not proven live.

@@ -2,6 +2,7 @@
 // CLEO never reads run.json directly; this is the only shape it relies on, so
 // a field change here is a schemaVersion bump.
 import { existsSync } from "node:fs"
+import { join } from "node:path"
 import type { Contract } from "../contract/types"
 import { budgetUse, isTerminal, newestRun, type CriterionStatus, type RunState, type Status } from "../engine/state"
 import type { HarnessIdentity } from "../engine/harness-identity"
@@ -12,7 +13,7 @@ import { liveRun } from "../engine/tick"
 import { why } from "../util/why"
 import { cleoRunner } from "./cleo-runner"
 import { stopHookOf, withStopHook, type StopHookStatus } from "./stop-hook"
-import { isExternalWait, waitStallOf, waitSummary, type WaitStall, type WaitSummary } from "../engine/goal-wait"
+import { isExternalWait, waitEvaluatorStatus, waitStallOf, waitSummary, type WaitStall, type WaitSummary } from "../engine/goal-wait"
 import { boundStatusOf, driveClaimTime, driveStallOf, goalState, planStepsOf, progressOf, readLockedContract, strandedVerification, type BoundRunStatus, type DriveStall, type GoalPlanStep, type GoalProgress, type GoalStateJson, type StrandedVerification } from "./goal-state"
 
 export type { StopHookStatus } from "./stop-hook"
@@ -51,6 +52,8 @@ export type GoalStatusJson = {
   driveStall?: DriveStall
   /** T408: optional and additive; the run's descriptor wait (kind, awaits, nextCheckAt, checks, lastError). */
   wait?: WaitSummary
+  /** T425: optional and additive; whether the host wait has a live evaluator process. */
+  waitEvaluator?: { pid: number | null; live: boolean }
   /** T408: optional and additive; present only for a waiting run whose host-evaluated wait nobody is checking. */
   waitStall?: WaitStall
   turn: number
@@ -180,6 +183,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     ...(recovery ? { recovery } : {}),
     ...(driveStall ? { driveStall } : {}),
     ...(isExternalWait(run.wait) && run.status === "waiting" ? { wait: waitSummary(run.wait) } : {}),
+    ...(isExternalWait(run.wait) && run.status === "waiting" && run.wait.evaluation === "host" ? { waitEvaluator: waitEvaluatorStatus(join(store.locate(run.slug), "evidence", run.runId), run.wait) } : {}),
     ...(waitStall ? { waitStall } : {}),
     turn: run.turn,
     reason: run.reason ?? null,
