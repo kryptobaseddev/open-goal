@@ -261,12 +261,12 @@ function holdsMarker(dir: string, name: string, nonce: string): boolean {
   return readMarker(join(dir, name))?.id === nonce
 }
 
-/** The holder's heartbeat: touch only the marker whose nonce it won (claimMarker's staleMs). */
+/** The holder's heartbeat: touch only the marker whose nonce it won, and lose a replacement noticed before or during the touch. */
 export function refreshMarker(dir: string, name: string, nonce: string, at = new Date()): boolean {
   if (!holdsMarker(dir, name, nonce)) return false
   try {
     utimesSync(join(dir, name), at, at)
-    return true
+    return holdsMarker(dir, name, nonce)
   } catch {
     return false
   }
