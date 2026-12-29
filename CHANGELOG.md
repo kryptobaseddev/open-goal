@@ -2,9 +2,13 @@
 
 ## Unreleased
 
+## 0.14.10 — 2026-12-29
+
+A wait keeps working when its background checker dies. A project's next Stop, or `cleo-goal await --revive`, starts a new checker, and the goal still resumes exactly once (T425). A project where no session stops any more needs CLEO's scheduled check, which is not released yet (CLEO T16038).
+
 ### Fixed
 
-- **Dead external-wait evaluators can be revived without a person (T425).** `cleo-goal await --revive` scans one project's current waits and starts only detached evaluators whose marker is missing, dead or past its heartbeat window. Every Stop tick uses the same idempotent path; `--no-await` and OpenCode engine waits stay untouched. Both status shapes expose `waitEvaluator` with its PID and liveness. Tests SIGKILL an evaluator after it claims the marker, race two revivers, and prove exactly one resume. CLEO's scheduled cross-project backstop is tracked separately in CLEO T16038.
+- **Dead external-wait evaluators can be revived without a person (T425, #236).** `cleo-goal await --revive` scans one project's current waits and starts only detached evaluators whose marker is missing, dead or past its heartbeat window. Every Stop tick uses the same idempotent path; `--no-await` and OpenCode engine waits stay untouched. Both status shapes expose `waitEvaluator` with its PID and liveness. Tests SIGKILL an evaluator after it claims the marker, race two revivers, and prove exactly one resume. CLEO's scheduled cross-project backstop is tracked separately in CLEO T16038.
 
 ## 0.14.9 — 2026-12-26
 
