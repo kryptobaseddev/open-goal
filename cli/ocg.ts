@@ -59,6 +59,7 @@ import { InstallError, installProject, PACKAGE_NAME } from "../src/cli/install"
 import { cleoRunner } from "../src/cli/cleo-runner"
 import { assertOutsideStores, exportSettled, verifyBundle } from "../src/cli/export"
 import { finishImport, importGoal, interruptedImports, readBundle } from "../src/cli/import"
+import { hintOnChange, runStoreHint, STORE_HINT_COMMAND } from "../src/cli/store-hint"
 import { activeGoalForSession, readStatus, statusRollupInput, statusSummary } from "../src/cli/status"
 import { cleoReader, cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
 import { TERMINAL_HANDLE, tickAdapter } from "../src/engine/harness"
@@ -198,9 +199,10 @@ const store = (() => {
     throw error
   }
 })()
+if (store && sub !== STORE_HINT_COMMAND) hintOnChange(store, process.env)
 // T428: a goal whose import was stopped half way is on disk but not in its place, so no command would find it. Said by every
 // command an agent runs; the hot and background paths stay as they are.
-if (store && !["tick", "active", "drive", "await", "mcp"].includes(sub ?? ""))
+if (store && !["tick", "active", "drive", "await", "mcp", STORE_HINT_COMMAND].includes(sub ?? ""))
   for (const { message } of interruptedImports(root)) console.error(`ocg: ${message}`)
 const PROGRESS_USAGE = "cleo-goal progress --summary <text> [--next <text>] [--session <harness session id>]"
 const BLOCK_USAGE = 'cleo-goal block --key <key> --reason "<why it is blocked>" [--needs decision|credential|access|external] [--session <harness session id>]'
@@ -825,6 +827,12 @@ if (sub === "resume") {
   store.ledger(slug, { type: "resumed", by: "owner", source: "ocg-resume", lock: state.lock, turn: state.turn })
   console.error(`ocg resume: resumed ${slug} (run ${state.runId})`)
   writeStdout(`${JSON.stringify({ ok: true, slug, runId: state.runId, status: state.status })}\n`)
+  process.exit(0)
+}
+
+// T429: started in the background after a change (src/cli/store-hint.ts); it answers nothing.
+if (sub === STORE_HINT_COMMAND) {
+  if (argv[1] && SLUG_SHAPE.test(argv[1])) await runStoreHint(store, argv[1], process.env).catch(() => {})
   process.exit(0)
 }
 

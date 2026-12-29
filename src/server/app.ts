@@ -10,6 +10,7 @@ import { decideThreshold, isHostCheck } from "../contract/types"
 import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageAction } from "../rpc"
 import { account, isActive, isTerminal, modelCan, noteLockSkew, opencodeDriven, ownerCan, resumeAfterBudgetAmend, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
 import { Store, announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "../engine/store"
+import { hintOnChange } from "../cli/store-hint"
 import { awaitWait, hostEvaluated, isExternalWait, resolvedOutcome, resumeNote, resumeWait, waitUntil, type WaitPorts } from "../engine/goal-wait"
 import type { GoalExternalWait, GoalWaitOutcome } from "../contract/goal-wait"
 import { goalStatePaths, storePathKind } from "../engine/store-root"
@@ -252,6 +253,7 @@ export class GoalApp {
     this.hostGuard = new HostGuard(this.attr.home, { HOME: process.env.HOME, XDG_DATA_HOME: process.env.XDG_DATA_HOME }, undefined, [this.lineage.path])
     this.lineageProject = lineageKey(this.root)
     this.store = new Store(this.root)
+    hintOnChange(this.store, process.env)
     // T214: every record read from disk carries the lines this engine witnessed for its run, and none of its own.
     this.store.lineageOf = (run) => this.witnessedOf(run)
     // Owner-state sidecars resolve through the runs' store; the other root stays a read source for a pre-flip record.

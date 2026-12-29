@@ -32,7 +32,7 @@ if (result.outputs.length !== 1) throw new Error("Expected one self-contained TU
 if ((await result.outputs[0].text()).includes("@cleocode/core")) throw new Error("dist/tui.js references @cleocode/core")
 const files = {
   "tui.js": await result.outputs[0].text(),
-  "tui.d.ts": 'declare const plugin: typeof import("../src/tui/index").default\nexport default plugin\n',
+  "tui.d.ts": '// Self-contained: context is the OpenCode TUI plugin context the host passes.\ndeclare const plugin: { id: string; setup(context: any): Promise<() => void> }\nexport default plugin\n',
 }
 await mkdir(join(root, "dist"), { recursive: true })
 for (const [name, contents] of Object.entries(files)) {
