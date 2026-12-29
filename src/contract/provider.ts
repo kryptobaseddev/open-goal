@@ -37,7 +37,6 @@ export const BUNDLED_ONLY: Readonly<Record<string, string>> = {
   renderTailNote: "the per-turn tail note is runtime prose, not part of the goal/v1 seam; core/goal exports no renderTailNote",
   triggerText: "the continuation trigger line is runtime prose; core/goal exports no triggerText",
   clipTailNote: "structural clipping of the tick reason is runtime prose; core/goal exports no clipTailNote (T359)",
-  OCG_CLAIM_COMMAND: "the bin's own claim command, shown to an agent; core/goal exports no OCG_CLAIM_COMMAND (T428)",
 }
 export { clipTailNote, OCG_CLAIM_COMMAND, renderTailNote, triggerText }
 
