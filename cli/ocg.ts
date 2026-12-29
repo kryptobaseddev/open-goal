@@ -69,7 +69,7 @@ import { lockedContract } from "../src/engine/locked-contract"
 import { AmendmentStore, stagedAmendmentRefusal } from "../src/engine/amendments"
 import { ownerStatePath, ownerStateReadPaths } from "../src/engine/owner-state"
 import { clearBlocker, recordProgress, reportBlocker } from "../src/engine/worker-tools"
-import { applyWait, awaitWait, cancelWaitMirror, continueAfterResume, mirrorEvent, mirrorFromEnv, resumeWait, spawnAwait, storePorts, validateDescriptor, waitBins, waitGeneration, waitLine } from "../src/engine/goal-wait"
+import { applyWait, awaitWait, cancelWaitMirror, continueAfterResume, mirrorEvent, mirrorFromEnv, noopMirror, resumeWait, reviveWaits, spawnAwait, storePorts, validateDescriptor, waitBins, waitGeneration, waitLine } from "../src/engine/goal-wait"
 import { runMcpStdio } from "../src/cli/mcp"
 import { harnessSessionFromEnv } from "../src/cli/worker-session"
 import { why } from "../src/util/why"
@@ -713,15 +713,22 @@ if (sub === "wait") {
   if (!checked.ok) waitFail(checked.code, checked.reason, { runId, currentGeneration: waitGeneration(run!) })
   const wait = (checked as Extract<typeof checked, { ok: true }>).wait
   applyWait(run!, wait)
-  if (!storePorts(store, slug!).write(run!, [waitLine(wait, { source: "ocg-wait", ...(caller ? { sessionID: caller } : {}) })]))
+  const detached = !argv.includes("--no-await")
+  const mirror = mirrorFromEnv(process.env)
+  if (!storePorts(store, slug!).write(run!, [waitLine(wait, { source: "ocg-wait", evaluator: detached ? "detached" : "none", mirror: mirror !== noopMirror, ...(caller ? { sessionID: caller } : {}) })]))
     waitFail("E_WAIT_STALE", "run.json changed underneath this wait; nothing was registered, read status and try again", { runId })
-  await mirrorEvent(storePorts(store, slug!), mirrorFromEnv(process.env), wait, (mirror) => mirror.record(wait))
-  const evaluator = argv.includes("--no-await") ? null : spawnAwait(root, slug!, wait, process.env)
+  await mirrorEvent(storePorts(store, slug!), mirror, wait, (m) => m.record(wait))
+  const evaluator = detached ? spawnAwait(root, slug!, wait, process.env) : null
   if (evaluator && !evaluator.ok) store.ledger(slug!, { type: "wait-evaluator-failed", waitId: wait.waitId, generation: wait.generation, error: evaluator.error, source: "ocg-wait" })
   answer({ ok: true, slug, runId, waitId: wait.waitId, generation: wait.generation, kind: wait.kind, evaluator: evaluator ? (evaluator.ok ? { pid: evaluator.pid } : { error: evaluator.error }) : null }, 0)
 }
 
 if (sub === "await") {
+  if (argv.includes("--revive")) {
+    const revived = reviveWaits(store, process.env)
+    const failed = revived.some((result) => result.result === "failed")
+    answer({ ok: !failed, revived }, failed ? 1 : 0)
+  }
   const { slug, waitId, generation } = waitTarget()
   const result = await awaitWait({ ports: storePorts(store, slug), waitId, generation, bins: waitBins(process.env), mirror: mirrorFromEnv(process.env), resume: (outcome) => resumeAndContinue(slug, outcome.waitId, outcome.generation, outcome) })
   if (result.result === "stopped") waitFail("E_WAIT_STALE_GENERATION", result.reason, { slug, waitId: result.waitId, generation: result.generation })

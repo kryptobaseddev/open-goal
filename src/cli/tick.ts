@@ -10,6 +10,7 @@ import { realpathSync } from "node:fs"
 import { resolve } from "node:path"
 import type { CleoReader } from "../engine/cleo-rollup"
 import { resetContractProvider } from "../contract/provider"
+import { reviveWaits } from "../engine/goal-wait"
 import { Store } from "../engine/store"
 import { tick as engineTick, TICK_LIMITS, TICK_WRITE_MARGIN_MS, tickDeadlineAt } from "../engine/tick"
 import { readTranscriptFrom } from "../engine/tick-record"
@@ -33,6 +34,8 @@ export type TickOptions = {
   cleo?: CleoReader
   /** Each line the bin writes to stderr, as it happens; default dropped. */
   log?: (line: string) => void
+  /** Recovery for dead detached wait evaluators; tests may inject the same seam. */
+  revive?: typeof reviveWaits
 }
 
 /** What one tick prints on stdout, exactly (empty when no goal is live), and its exit code; its stderr lines went to log. */
@@ -59,7 +62,7 @@ function workspaceOf(store: Store, slug: string, root: string): string[] {
 }
 
 /** One Stop tick for projectRoot; origin is the deadline's clock when the dispatcher states none (the bin's process start, or the call's entry). */
-export async function runTick(stdinJson: string, { projectRoot, env = process.env, log = () => {} }: TickOptions, origin = Date.now()): Promise<TickOutput> {
+export async function runTick(stdinJson: string, { projectRoot, env = process.env, log = () => {}, revive = reviveWaits }: TickOptions, origin = Date.now()): Promise<TickOutput> {
   // T210: a Stop hook that fires inside a headless verifier round (`claude -p`, `codex exec`) reaches this code with the
   // round's environment, which carries OCGOAL_VERIFIER_CHILD=1. It must start no nested tick: the outer tick still holds the
   // run in `verifying`, and a second writer here would turn the outer tick's own completion into a refused stale write.
@@ -76,6 +79,13 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
   try {
     const root = projectRoot
     const store = new Store(root, undefined, { log, contract: { projectRoot: root, onWarning: (message) => log(`ocg tick: goal.yaml warning: ${message}`) } })
+    try {
+      for (const revived of revive(store, { ...env })) {
+        if (revived.result === "failed") log(`ocg tick: could not revive ${revived.slug}/${revived.waitId}/${revived.generation}: ${revived.reason}`)
+      }
+    } catch (error) {
+      log(`ocg tick: wait revival failed (${why(error)}); continuing the tick`)
+    }
     const deadlineAt = tickDeadlineAt(env, origin)
     // T346/T349: linked worktree reads stop starting an eighth of the way to the deadline on a normal turn (well under a quarter,
     // leaving the rest to the checks; the workspace is always read), and three quarters on a turn that could pause the run as

@@ -164,6 +164,8 @@ export type GoalStatusJson = {
   driveStall?: DriveStall
   /** T408: optional and additive; the run's descriptor wait. */
   wait?: WaitSummary
+  /** T425: optional and additive; whether the host wait has a live evaluator process. */
+  waitEvaluator?: { pid: number | null; live: boolean }
   /** T408: optional and additive; a waiting run's host-evaluated wait nobody is checking. */
   waitStall?: WaitStall
   turn: number
@@ -218,6 +220,8 @@ export type GoalStateJson = {
   driveStall?: DriveStall
   /** T408: optional and additive; the run's descriptor wait. */
   wait?: WaitSummary
+  /** T425: optional and additive; whether the host wait has a live evaluator process. */
+  waitEvaluator?: { pid: number | null; live: boolean }
   /** T408: optional and additive; a waiting run's host-evaluated wait nobody is checking. */
   waitStall?: WaitStall
 }
