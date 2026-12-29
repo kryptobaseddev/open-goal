@@ -1,0 +1,391 @@
+import { afterAll, describe, expect, test } from "bun:test"
+import { spawn, spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { callerOf } from "../../src/cli/takeover"
+import type { RunState } from "../../src/engine/state"
+
+// T428: a goal goes from one harness session to another through the built bin, with the old harness gone, and nothing is lost.
+
+const CLI = join(import.meta.dir, "../../dist/cli.js")
+const dirs: string[] = []
+afterAll(() => {
+  for (const d of dirs) rmSync(d, { recursive: true, force: true })
+})
+
+const HARNESSES = {
+  claude: { CLEO_HOOK_PROVIDER: "claude-code", variable: "CLAUDE_CODE_SESSION_ID" },
+  codex: { CLEO_HOOK_PROVIDER: "codex", variable: "CODEX_THREAD_ID" },
+  antigravity: { CLEO_HOOK_PROVIDER: "", variable: "ANTIGRAVITY_CONVERSATION_ID" },
+  kimi: { CLEO_HOOK_PROVIDER: "kimi", variable: "KIMI_CODE_SESSION_ID" },
+} as const
+type Name = keyof typeof HARNESSES
+
+const goalText = (id: string) =>
+  `schema: goal/v1\nid: ${id}\ntitle: ${id} goal\nintent:\n  verbatim: "The owner's words, kept: ünïcode & \\"quotes\\"."\noutcome: both files exist\nnon_goals: [z]\ncriteria:\n  - id: C1\n    statement: one.txt exists\n    check: {kind: file, path: "one.txt"}\n  - id: C2\n    statement: two.txt exists\n    check: {kind: file, path: "two.txt"}\nbudget: {turns: 40, wall: 3h}\nplan:\n  - {id: S1, title: do it, proves: [C1, C2]}\n`
+
+function project(slugs = ["move-me"]) {
+  const root = mkdtempSync(join(tmpdir(), "ocg-t428-"))
+  dirs.push(root)
+  const home = join(root, ".home")
+  const env: Record<string, string> = { PATH: process.env.PATH ?? "", HOME: home, CLAUDE_CONFIG_DIR: join(home, "claude"), CODEX_HOME: join(home, "codex"), GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@test.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@test.invalid" }
+  mkdirSync(home, { recursive: true })
+  writeFileSync(join(root, ".gitignore"), ".home\n")
+  const dir = (slug: string) => join(root, ".cleo", "goals", slug)
+  for (const slug of slugs) {
+    mkdirSync(dir(slug), { recursive: true })
+    writeFileSync(join(dir(slug), "goal.yaml"), goalText(slug))
+  }
+  for (const args of [["init", "-q", "-b", "main"], ["add", "."], ["commit", "-q", "-m", "chore: seed"]]) {
+    const r = spawnSync("git", args, { cwd: root, env, encoding: "utf8" })
+    if (r.status !== 0) throw new Error(r.stderr)
+  }
+  const shell = (name: Name, session: string) => ({ ...env, CLEO_HOOK_PROVIDER: HARNESSES[name].CLEO_HOOK_PROVIDER, [HARNESSES[name].variable]: session })
+  const bin = (args: string[], over: Record<string, string>, input = "") => {
+    const r = spawnSync("node", [CLI, ...args], { cwd: root, env: over, input, encoding: "utf8", timeout: 60_000 })
+    return { code: r.status, out: r.stdout, err: r.stderr, json: r.stdout.trim() ? JSON.parse(r.stdout) : undefined }
+  }
+  const run = (slug = slugs[0]!) => JSON.parse(readFileSync(join(dir(slug), "run.json"), "utf8")) as RunState
+  const edit = (change: (run: RunState) => void, slug = slugs[0]!) => {
+    const state = run(slug)
+    change(state)
+    writeFileSync(join(dir(slug), "run.json"), `${JSON.stringify(state, null, 2)}\n`)
+  }
+  const ledger = (slug = slugs[0]!) => readFileSync(join(dir(slug), "ledger.jsonl"), "utf8")
+  const start = (name: Name, session: string, slug = slugs[0]!) => {
+    const r = bin(["start", slug, "--session", session], shell(name, session))
+    if (r.code !== 0) throw new Error(r.err + r.out)
+  }
+  const stop = (name: Name, session: string) => bin(["tick"], shell(name, session), JSON.stringify({ hook_event_name: "Stop", session_id: session }))
+  return { root, env, dir, shell, bin, run, edit, ledger, start, stop }
+}
+
+/** Every file of the goal's evidence, by path. */
+function evidence(dir: string, prefix = "evidence"): Record<string, string> {
+  if (!existsSync(join(dir, prefix))) return {}
+  return Object.assign({}, ...readdirSync(join(dir, prefix), { withFileTypes: true }).map((e) => (e.isDirectory() ? evidence(dir, join(prefix, e.name)) : { [join(prefix, e.name)]: readFileSync(join(dir, prefix, e.name), "base64") })))
+}
+
+/** What must be the same before and after a take-over. */
+const kept = (run: RunState) => ({ slug: run.slug, runId: run.runId, title: run.title, lock: run.lock, status: run.status, turn: run.turn, createdAt: run.createdAt, base: run.base, criteria: run.criteria, steps: run.steps, progress: run.progress, claim: run.claim, verdict: run.verdict, usage: run.usage, counters: run.counters, flags: run.flags, amendments: run.amendments, waitGeneration: run.waitGeneration, sessionID: run.sessionID })
+
+const MINUTE = 60_000
+/** As if the holder had been gone this long. */
+const quiet = (run: RunState, minutes: number) => {
+  run.updatedAt -= minutes * MINUTE
+  run.activeSince = run.activeSince === null ? null : run.activeSince - minutes * MINUTE
+  if (run.bound) run.bound.at -= minutes * MINUTE
+}
+
+describe("cleo-goal takeover (T428)", () => {
+  for (const ending of ["clean", "killed"] as const)
+    test(`a goal goes Claude Code, Codex, Antigravity, Kimi and back, holders ${ending}, and keeps every field`, async () => {
+      const f = project()
+      f.start("claude", "s-0")
+      const route: Name[] = ["claude", "codex", "antigravity", "kimi", "claude"]
+      for (let i = 0; i < route.length; i++) {
+        const [name, session] = [route[i]!, `s-${i}`]
+        // the holder works: a note, and a turn that ends (a killed holder ends none)
+        const noted = f.bin(["progress", "--summary", `work of ${session}`, "--next", `step after ${session}`, "--session", session], f.shell(name, session))
+        expect(noted.code, noted.err).toBe(0)
+        if (ending === "clean" && name !== "kimi") {
+          const turn = f.run().turn
+          expect(f.stop(name, session).code).toBe(0)
+          expect(f.run().turn).toBe(turn + 1)
+        }
+        // SIGKILL in the middle of its Stop, a little later at every step
+        if (ending === "killed") {
+          const tick = spawn("node", [CLI, "tick"], { cwd: f.root, env: f.shell(name, session), stdio: ["pipe", "ignore", "ignore"] })
+          tick.stdin.end(JSON.stringify({ hook_event_name: "Stop", session_id: session }))
+          const gone = new Promise((done) => tick.once("exit", done))
+          await Bun.sleep(60 + 60 * i)
+          tick.kill("SIGKILL")
+          await gone
+        }
+        if (i === route.length - 1) break
+        const [next, to] = [route[i + 1]!, `s-${i + 1}`]
+        const [before, lines, files] = [f.run(), f.ledger(), evidence(f.dir("move-me"))]
+        // it was here a moment ago, so it is replaced only when named
+        const early = f.bin(["takeover"], f.shell(next, to))
+        expect([early.code, early.json.code]).toEqual([1, "E_TAKEOVER_HOLDER_LIVE"])
+        expect(early.json.reason).toContain(`cleo-goal takeover move-me --from ${session}`)
+        expect(f.run()).toEqual(before)
+        const taken = f.bin(["takeover", "move-me", "--from", session], f.shell(next, to))
+        expect(taken.code, taken.err).toBe(0)
+        const after = f.run()
+        expect(kept(after)).toEqual(kept(before))
+        expect(after.bound).toMatchObject({ harness: next, sessionID: to })
+        expect(after.harness?.name).toBe(next)
+        expect(f.ledger().startsWith(lines)).toBe(true)
+        expect(evidence(f.dir("move-me"))).toEqual(files)
+        // the answer alone tells a fresh agent what it holds
+        expect(taken.json).toMatchObject({ ok: true, changed: true, slug: "move-me", from: { harness: name, sessionID: session }, to: { harness: next, sessionID: to }, generation: after.revision, status: "running", outcome: "both files exist", ownerText: "The owner's words, kept: ünïcode & \"quotes\".", progress: { note: `work of ${session}`, next: `step after ${session}` } })
+        expect(taken.json.criteria.map((c: { id: string; status: string }) => [c.id, c.status])).toEqual([["C1", "unknown"], ["C2", "unknown"]])
+        expect(taken.json.next).toContain(`step after ${session}`)
+        expect(taken.json.limits.length).toBe(next === "kimi" ? 1 : 0)
+        // the folder is lost and comes back from its export
+        const copy = f.bin(["export", "--json", "--slug", "move-me"], f.env).out
+        rmSync(f.dir("move-me"), { recursive: true })
+        expect(f.bin(["import", "-"], f.env, copy).json).toMatchObject({ ok: true, goals: [{ result: "restored" }] })
+        expect(f.bin(["export", "--json", "--slug", "move-me"], f.env).out).toBe(copy)
+        // the old session drives and writes nothing any more
+        const settled = f.run()
+        expect(f.stop(name, session).out).toBe("")
+        expect(f.bin(["progress", "--summary", "late", "--session", session], f.shell(name, session)).code).toBe(1)
+        expect(f.run()).toEqual(settled)
+      }
+      // the last holder finishes the goal
+      writeFileSync(join(f.root, "one.txt"), "1")
+      writeFileSync(join(f.root, "two.txt"), "2")
+      expect(f.bin(["claim", "--summary", "done", "--evidence", "C1=one", "--evidence", "C2=two"], f.shell("claude", "s-4")).code).toBe(0)
+      f.stop("claude", "s-4")
+      expect(f.run().status).toBe("complete")
+    }, 120_000)
+
+  test("a holder quiet for 30 minutes is replaced without naming it, and the empty time is not charged", () => {
+    const f = project()
+    f.start("codex", "old")
+    f.edit((run) => quiet(run, 26 * 60))
+    const worked = f.run().activeMs
+    const taken = f.bin(["takeover"], f.shell("claude", "new"))
+    expect(taken.code, taken.err).toBe(0)
+    expect(taken.json.idleMs).toBeGreaterThan(25 * 60 * MINUTE)
+    expect(f.run().activeMs - worked).toBeLessThan(MINUTE)
+    // three hours of wall budget: the first Stop goes on instead of stopping on a spent budget
+    expect(f.stop("claude", "new").out).toContain("block")
+    expect(f.run().status).toBe("running")
+  }, 60_000)
+
+  test("the same session after a restart takes its own goal up again, and a second call changes nothing", () => {
+    const f = project()
+    f.start("codex", "same")
+    f.edit((run) => quiet(run, 600))
+    const bound = f.run().bound
+    const first = f.bin(["takeover"], f.shell("codex", "same"))
+    expect([first.code, first.json.changed]).toEqual([0, true])
+    expect(first.json.idleMs).toBeGreaterThan(590 * MINUTE)
+    expect(f.run().bound).toEqual(bound!)
+    const before = [f.run(), f.ledger()]
+    const second = f.bin(["takeover"], f.shell("codex", "same"))
+    expect([second.code, second.json.changed]).toEqual([0, false])
+    expect([f.run(), f.ledger()]).toEqual(before as never)
+  }, 60_000)
+
+  test("a technical pause runs again; an owner's pause moves but stays", () => {
+    for (const [reason, status] of [["host restarted; resume when ready", "running"], ["provider usage limit: no credits", "running"], ["paused by you", "paused"], ["interrupted by you (Esc)", "paused"]] as const) {
+      const f = project()
+      f.start("claude", "old")
+      f.edit((run) => Object.assign(run, { status: "paused", reason, activeSince: null }))
+      const taken = f.bin(["takeover", "move-me", "--from", "old"], f.shell("codex", "new"))
+      expect([taken.code, taken.json.status, taken.json.resumed], reason).toEqual([0, status, status === "running"])
+      expect(f.run().status, reason).toBe(status)
+      expect(f.run().bound?.sessionID).toBe("new")
+      if (status === "paused") expect(taken.json.next).toContain(reason)
+    }
+  }, 120_000)
+
+  test("refusals name what is wrong and write nothing", () => {
+    const f = project(["one", "two"])
+    writeFileSync(join(f.dir("two"), "goal.yaml"), goalText("two").replace("both files exist", "a report is sent").replace("The owner's words, kept", "Something else").replaceAll("one.txt", "three.txt").replaceAll("two.txt", "four.txt"))
+    f.start("claude", "a", "one")
+    f.start("codex", "b", "two")
+    const before = [f.run("one"), f.run("two"), f.ledger("one"), f.ledger("two")]
+    const code = (args: string[], env: Record<string, string>) => f.bin(["takeover", ...args], env).json.code
+    expect(code([], f.shell("kimi", "k"))).toBe("E_TAKEOVER_AMBIGUOUS")
+    expect(code(["none"], f.shell("kimi", "k"))).toBe("E_TAKEOVER_NO_GOAL")
+    expect(code(["one", "--from", "x"], f.shell("kimi", "k"))).toBe("E_TAKEOVER_HOLDER_CHANGED")
+    expect(code(["one", "--from", "a"], f.shell("codex", "b"))).toBe("E_TAKEOVER_SESSION_BUSY")
+    expect(code(["one", "--from", "a"], f.env)).toBe("E_TAKEOVER_CALLER")
+    expect(code(["one", "--from", "a", "--harness", "codex"], f.env)).toBe("E_TAKEOVER_CALLER")
+    expect(code(["one", "--from", "a"], { ...f.env, CODEX_THREAD_ID: "c", CLAUDE_CODE_SESSION_ID: "d" })).toBe("E_TAKEOVER_CALLER")
+    expect(code(["one", "--force"], f.shell("kimi", "k"))).toBe("E_USAGE")
+    expect([f.run("one"), f.run("two"), f.ledger("one"), f.ledger("two")]).toEqual(before as never)
+    f.edit((run) => Object.assign(run, { status: "complete" }), "one")
+    expect(code(["one", "--from", "a"], f.shell("kimi", "k"))).toBe("E_TAKEOVER_FINISHED")
+  }, 120_000)
+
+  test("OpenCode keeps a goal while its process lives, and gives it up once that is gone", async () => {
+    const f = project()
+    f.start("claude", "old")
+    const server = spawn("sleep", ["60"])
+    const opencode = (pid: number) => f.edit((run) => Object.assign(run, { harness: { name: "opencode", version: null, capabilities: null }, bound: undefined, writtenBy: { pid, startedAt: 0, sessionID: "old" } }))
+    opencode(server.pid!)
+    expect(f.bin(["takeover", "move-me", "--from", "old"], f.shell("codex", "new")).json.code).toBe("E_TAKEOVER_OPENCODE")
+    server.kill("SIGKILL")
+    await new Promise((done) => server.once("exit", done))
+    const taken = f.bin(["takeover", "move-me", "--from", "old"], f.shell("codex", "new"))
+    expect(taken.code, taken.err).toBe(0)
+    expect(f.run().bound).toMatchObject({ harness: "codex", sessionID: "new" })
+  }, 60_000)
+
+  test("two sessions that take the same goal over at once: one holds it, the other is refused", async () => {
+    const f = project()
+    f.start("claude", "old")
+    const names = ["x", "y", "z"]
+    const results = await Promise.all(names.map((session) => new Promise<number | null>((done) => spawn("node", [CLI, "takeover", "move-me", "--from", "old"], { cwd: f.root, env: f.shell("codex", session), stdio: "ignore" }).once("exit", done))))
+    expect(results.filter((code) => code === 0)).toHaveLength(1)
+    expect(f.run().bound?.sessionID).toBe(names[results.indexOf(0)]!)
+  }, 60_000)
+})
+
+describe("cleo-goal export and import of one goal (T428)", () => {
+  const exported = (f: ReturnType<typeof project>) => f.bin(["export", "--json", "--slug", "move-me"], f.env)
+
+  test("the export names its run, holder, revision and the owner's words", () => {
+    const f = project()
+    f.start("codex", "s")
+    const [goal] = exported(f).json.goals
+    const run = f.run()
+    expect(goal.head).toEqual({ runId: run.runId, status: "running", revision: run.revision, startedAt: run.createdAt, harness: "codex", sessionID: "s", ownerText: "The owner's words, kept: ünïcode & \"quotes\".", dir: expect.stringContaining(join(".cleo", "goals", "move-me")) })
+    for (const file of ["goal.yaml", "run.json", "ledger.jsonl"]) expect(Buffer.from(goal.primary[file].base64, "base64")).toEqual(readFileSync(join(f.dir("move-me"), file)))
+    expect(goal.files.map((file: { path: string }) => file.path)).toContain(`evidence/${run.runId}/contract.yaml`)
+  }, 60_000)
+
+  test("an export taken while the goal is written to never holds half a change", async () => {
+    const f = project()
+    f.start("codex", "s")
+    let writing = true
+    const writer = (async () => {
+      for (let n = 0; n < 12; n++) await new Promise((done) => spawn("node", [CLI, "progress", "--summary", `note ${n}`, "--session", "s"], { cwd: f.root, env: f.shell("codex", "s"), stdio: "ignore" }).once("exit", done))
+      writing = false
+    })()
+    const seen = new Set<string>()
+    let revision = 0
+    while (writing) {
+      const out = await new Promise<string>((done) => {
+        const child = spawn("node", [CLI, "export", "--json", "--slug", "move-me"], { cwd: f.root, env: f.env, stdio: ["ignore", "pipe", "ignore"] })
+        let text = ""
+        child.stdout.on("data", (chunk) => (text += chunk))
+        child.once("close", () => done(text))
+      })
+      const [goal] = JSON.parse(out).goals
+      const text = (file: string) => Buffer.from(goal.primary[file].base64, "base64").toString("utf8")
+      const [run, ledger] = [JSON.parse(text("run.json")), text("ledger.jsonl").trim().split("\n").map((line) => JSON.parse(line))]
+      expect(goal.files.filter((file: { path: string }) => file.path.endsWith(".tmp"))).toEqual([])
+      expect(run.revision).toBeGreaterThanOrEqual(revision)
+      revision = run.revision
+      if (run.progress) {
+        expect(ledger.findLast((line) => line.type === "progress")).toMatchObject({ note: run.progress.note })
+        seen.add(run.progress.note)
+      }
+    }
+    await writer
+    expect(seen.size).toBeGreaterThan(1)
+  }, 120_000)
+
+  test("an import refuses to put an older copy over newer work, and a damaged or foreign one at all", () => {
+    const f = project()
+    f.start("codex", "s")
+    const old = exported(f).out
+    expect(f.bin(["import", "-"], f.env, old).json.goals[0].result).toBe("same")
+    f.bin(["progress", "--summary", "newer", "--session", "s"], f.shell("codex", "s"))
+    const newest = exported(f).out
+    const refused = f.bin(["import", "-"], f.env, old)
+    expect([refused.code, refused.json.code]).toEqual([1, "E_IMPORT_NEWER"])
+    expect(exported(f).out).toBe(newest)
+    // a ledger line that no run.json revision shows is work too
+    writeFileSync(join(f.dir("move-me"), "ledger.jsonl"), `${f.ledger()}{"t":1,"type":"note"}\n`)
+    expect(f.bin(["import", "-"], f.env, newest).json.code).toBe("E_IMPORT_NEWER")
+
+    const change = (edit: (bundle: any) => void) => {
+      const bundle = JSON.parse(newest)
+      edit(bundle)
+      return f.bin(["import", "-"], f.env, JSON.stringify(bundle)).json.code
+    }
+    expect(change((b) => (b.goals[0].primary["run.json"].base64 = "e30="))).toBe("E_IMPORT_BUNDLE")
+    expect(change((b) => (b.goals[0].files[0].path = "../../outside"))).toBe("E_IMPORT_BUNDLE")
+    expect(change((b) => (b.scope.slug = null))).toBe("E_IMPORT_BUNDLE")
+    expect(f.bin(["import", "-"], f.env, "{").json.code).toBe("E_IMPORT_BUNDLE")
+    expect(readdirSync(join(f.root, ".cleo")).filter((name) => name.startsWith(".goal-import"))).toEqual([])
+  }, 60_000)
+
+  test("a goal with lost or older files is completed from the export, and the old folder is kept", () => {
+    const f = project()
+    f.start("codex", "s")
+    const older = f.run()
+    f.bin(["progress", "--summary", "newer", "--session", "s"], f.shell("codex", "s"))
+    const newest = exported(f).out
+    // the evidence and half the ledger are gone, and run.json is an earlier one
+    rmSync(join(f.dir("move-me"), "evidence"), { recursive: true })
+    writeFileSync(join(f.dir("move-me"), "run.json"), JSON.stringify(older))
+    writeFileSync(join(f.dir("move-me"), "ledger.jsonl"), f.ledger().slice(0, 40))
+    const restored = f.bin(["import", "-"], f.env, newest)
+    expect(restored.json, restored.err).toMatchObject({ ok: true, goals: [{ result: "replaced" }] })
+    expect(exported(f).json.goals).toEqual(JSON.parse(newest).goals)
+    expect(JSON.parse(readFileSync(join(restored.json.goals[0].replacedTo, "run.json"), "utf8"))).toEqual(older)
+    // an unreadable run.json does not stop a restore
+    writeFileSync(join(f.dir("move-me"), "run.json"), "")
+    expect(f.bin(["import", "-"], f.env, newest).json.goals[0].result).toBe("replaced")
+    expect(f.bin(["status", "--json", "move-me"], f.env).json).toMatchObject({ status: "running", runId: older.runId })
+  }, 60_000)
+
+  test("another run or another contract in the folder is never replaced", () => {
+    const f = project()
+    f.start("codex", "s")
+    const copy = exported(f).out
+    f.edit((run) => Object.assign(run, { runId: "another", createdAt: 1, revision: 0 }))
+    expect(f.bin(["import", "-"], f.env, copy).json).toMatchObject({ code: "E_IMPORT_NEWER", reason: expect.stringContaining("another run (another") })
+    for (const file of ["run.json", "ledger.jsonl", "evidence"]) rmSync(join(f.dir("move-me"), file), { recursive: true })
+    writeFileSync(join(f.dir("move-me"), "goal.yaml"), goalText("move-me").replace("both files exist", "something else"))
+    expect(f.bin(["import", "-"], f.env, copy).json).toMatchObject({ code: "E_IMPORT_NEWER", reason: expect.stringContaining("goal.yaml") })
+  }, 60_000)
+
+  test("a damaged goal is not exported as if it were whole", () => {
+    for (const [damage, says] of [
+      [(dir: string) => writeFileSync(join(dir, "ledger.jsonl"), ""), "ledger.jsonl"],
+      [(dir: string) => writeFileSync(join(dir, "run.json"), "{"), "run.json"],
+      [(dir: string, runId: string) => { writeFileSync(join(dir, "goal.yaml"), "a: ["); rmSync(join(dir, "evidence", runId), { recursive: true }) }, "contract"],
+    ] as const) {
+      const f = project()
+      f.start("codex", "s")
+      damage(f.dir("move-me"), f.run().runId)
+      const r = exported(f)
+      expect([r.code, r.out]).toEqual([1, ""])
+      expect(r.err).toContain(says)
+    }
+  }, 60_000)
+})
+
+test("the caller is read from each harness's own shell, or named", () => {
+  const who = (env: Record<string, string>, named = {}) => {
+    const caller = callerOf(env, named)
+    return caller.ok ? [caller.adapter.name, caller.sessionID] : caller.code
+  }
+  expect(who({ CLAUDE_CODE_SESSION_ID: "a" })).toEqual(["claude", "a"])
+  expect(who({ CODEX_THREAD_ID: "b" })).toEqual(["codex", "b"])
+  expect(who({ KIMI_CODE_SESSION_ID: "c" })).toEqual(["kimi", "c"])
+  expect(who({ ANTIGRAVITY_CONVERSATION_ID: "d" })).toEqual(["antigravity", "d"])
+  expect(who({ PI_CODING_AGENT: "true", PI_SESSION_ID: "e" })).toEqual(["pi", "e"])
+  expect(who({ CLAUDE_CODE_SESSION_ID: "a", CODEX_THREAD_ID: "b" }, { harness: "codex" })).toEqual(["codex", "b"])
+  expect(who({}, { harness: "antigravity", session: "f" })).toEqual(["antigravity", "f"])
+  expect(who({ CLAUDE_CODE_SESSION_ID: "a" }, { harness: "opencode" })).toBe("E_TAKEOVER_CALLER")
+})
+
+describe("a goal and the worktrees of its project (T428)", () => {
+  test("a goal in another worktree is named with the exact command, and never driven from two", () => {
+    const f = project()
+    f.start("codex", "a")
+    const other = join(f.root, ".home", "it's a tree")
+    expect(spawnSync("git", ["worktree", "add", "-q", "--detach", other], { cwd: f.root, env: f.env }).status).toBe(0)
+    const inOther = (args: string[], input = "") => {
+      const r = spawnSync("node", [CLI, ...args], { cwd: other, env: f.shell("claude", "b"), input, encoding: "utf8" })
+      return JSON.parse(r.stdout)
+    }
+    // the draft is tracked by git here, so the folder exists there without a run
+    const refused = inOther(["takeover", "move-me", "--from", "a"])
+    expect(refused.code).toBe("E_TAKEOVER_ELSEWHERE")
+    // a copy of the goal that has fallen behind is refused too
+    const copy = f.bin(["export", "--json", "--slug", "move-me"], f.env).out
+    expect(inOther(["import", "-"], copy).goals[0].result).not.toBe("same")
+    f.bin(["progress", "--summary", "on in the first", "--session", "a"], f.shell("codex", "a"))
+    expect(inOther(["takeover", "move-me", "--from", "a"]).code).toBe("E_TAKEOVER_ELSEWHERE")
+    // the command it names works as printed
+    const command = refused.reason.slice(refused.reason.indexOf("cleo-goal takeover")).replace("cleo-goal", `node '${CLI}'`)
+    const taken = JSON.parse(spawnSync("sh", ["-c", command], { cwd: other, env: f.shell("claude", "b"), encoding: "utf8" }).stdout)
+    expect(taken).toMatchObject({ ok: true, to: { harness: "claude", sessionID: "b" } })
+    expect(taken.dir.endsWith(join(".cleo", "goals", "move-me"))).toBe(true)
+    expect(taken.limits.join(" ")).toContain("Work in")
+    expect(f.run().bound?.sessionID).toBe("b")
+  }, 60_000)
+})

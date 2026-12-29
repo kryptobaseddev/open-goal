@@ -1,0 +1,122 @@
+// T428: `cleo-goal takeover`: who is calling, which goal is meant, and what a fresh agent needs to go on with it.
+import { spawnSync } from "node:child_process"
+import { existsSync } from "node:fs"
+import { OCG_CLAIM_COMMAND, renderSystemBlock } from "../contract/render"
+import { adapterFor, HARNESS_NAMES, type HarnessAdapter, type HarnessName, tickAdapter, withDeclaredDriver } from "../engine/harness"
+import { isTerminal, type RunState } from "../engine/state"
+import { Store } from "../engine/store"
+import { resolveStoreRoots } from "../engine/store-root"
+import { type Holder, holderOf, openRuns, takeOver, type TakeoverCode } from "../engine/takeover"
+import { readLockedContract } from "./goal-state"
+import { harnessSessionFromEnv } from "./worker-session"
+
+type Env = Record<string, string | undefined>
+type Refused = { ok: false; code: TakeoverCode | "E_USAGE" | "E_TAKEOVER_CALLER" | "E_TAKEOVER_AMBIGUOUS" | "E_TAKEOVER_ELSEWHERE"; reason: string; holder?: Holder; goals?: Array<Holder & { slug: string; status: string }> }
+
+/** The variable each harness sets in the shells it runs, for a shell CLEO did not label. */
+const SESSION_VARIABLES: ReadonlyArray<[HarnessName, string]> = [
+  ["claude", "CLAUDE_CODE_SESSION_ID"],
+  ["codex", "CODEX_THREAD_ID"],
+  ["kimi", "KIMI_CODE_SESSION_ID"],
+]
+
+/** The harness and session that ask: named by the flags, else read from the calling shell. */
+export function callerOf(env: Env, named: { harness?: string; session?: string }): { ok: true; adapter: HarnessAdapter; sessionID: string } | Refused {
+  const refuse = (reason: string): Refused => ({ ok: false, code: "E_TAKEOVER_CALLER", reason })
+  const usable: readonly HarnessName[] = HARNESS_NAMES.filter((name) => name !== "opencode" && name !== "unknown")
+  if (named.harness !== undefined && !usable.includes(named.harness as HarnessName)) return refuse(`--harness takes one of ${usable.join(", ")}; an OpenCode session takes a goal over with /goal attach`)
+  const detected = tickAdapter(env).identity().name
+  const present = SESSION_VARIABLES.filter(([, key]) => env[key]?.trim())
+  const harness = (named.harness as HarnessName | undefined) ?? (detected !== "unknown" ? detected : present.length === 1 ? present[0]![0] : undefined)
+  if (!harness)
+    return refuse(`cannot tell which harness this is${present.length > 1 ? ` (${present.map(([, key]) => key).join(" and ")} are both set)` : ""}; add --harness <${usable.join("|")}> and, if it is not in the environment, --session <this session's id>`)
+  const sessionID = named.session ?? harnessSessionFromEnv(harness, env).session
+  if (!sessionID) return refuse(`this shell does not name its ${harness} session; add --session <this session's id>`)
+  return { ok: true, adapter: withDeclaredDriver(adapterFor(harness), env), sessionID }
+}
+
+/** The goal meant: the one named, else the only one still open here. */
+function pickGoal(store: Store, slug: string | undefined): { ok: true; slug: string } | Refused {
+  if (slug !== undefined) return { ok: true, slug }
+  const open = openRuns(store).map((run) => ({ slug: run.slug, status: run.status, ...holderOf(run) }))
+  if (open.length === 1) return { ok: true, slug: open[0]!.slug }
+  if (!open.length) return { ok: false, code: "E_TAKEOVER_NO_GOAL", reason: "no open goal in this project" }
+  return { ok: false, code: "E_TAKEOVER_AMBIGUOUS", reason: `several goals are open here (${open.map((goal) => goal.slug).join(", ")}); name one: cleo-goal takeover <slug>`, goals: open }
+}
+
+/** The other worktrees of this git project. Each has a goal store of its own. */
+function otherWorktrees(root: string, env: Env): string[] {
+  const listed = spawnSync("git", ["worktree", "list", "--porcelain"], { cwd: root, env: env as NodeJS.ProcessEnv, encoding: "utf8", timeout: 5_000 })
+  if (listed.status !== 0) return []
+  const here = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: root, env: env as NodeJS.ProcessEnv, encoding: "utf8", timeout: 5_000 }).stdout?.trim()
+  return listed.stdout.split("\n").flatMap((line) => (line.startsWith("worktree ") ? [line.slice(9)] : [])).filter((dir) => dir !== here && existsSync(dir))
+}
+
+/** The same goal in another worktree: the only copy when none is here, else a copy further on than this one. */
+function goalElsewhere(input: { store: Store; env: Env; slug?: string; from?: string }, here: RunState | undefined): Refused | undefined {
+  for (const dir of otherWorktrees(input.store.roots.root, input.env)) {
+    let found: RunState | undefined
+    try {
+      found = openRuns(new Store(dir)).find((run) => (here ? run.runId === here.runId && (run.revision ?? 0) > (here.revision ?? 0) : input.slug === undefined || run.slug === input.slug))
+    } catch {
+      continue
+    }
+    if (!found) continue
+    const command = `cleo-goal takeover ${found.slug}${input.from ? ` --from ${input.from}` : ""} --project '${dir.replaceAll("'", "'\\''")}'`
+    return { ok: false, code: "E_TAKEOVER_ELSEWHERE", reason: `goal "${found.slug}" ${here ? "is further on" : "lives"} in another worktree of this project, ${dir}. Work there, and take it over with: ${command}`, holder: holderOf(found) }
+  }
+  return undefined
+}
+
+/** What to do now, in one or two sentences. */
+function nextStep(run: RunState, limits: string[]): string {
+  if (run.status === "waiting") return "The goal waits on something outside; it continues by itself when that ends. Read its status before doing anything else."
+  if (isTerminal(run.status) || !["running", "verifying"].includes(run.status)) return `The goal is ${run.status}${run.reason ? ` (${run.reason})` : ""}. You hold it now, but it does not run until that is settled.`
+  const step = run.progress?.next ? `Go on with: ${run.progress.next}` : "Go on with the first criterion below that is not proven."
+  return `${step} When every criterion holds: ${OCG_CLAIM_COMMAND}${limits.length ? " Read the limits first." : ""}`
+}
+
+/** The whole command: resolve the caller and the goal, take it over, and answer with the hand-over. */
+export function takeoverCommand(input: { store: Store; env: Env; slug?: string; harness?: string; session?: string; from?: string; amending: (slug: string) => boolean; /** Where the caller stands, when that is not the project itself. */ startedIn?: string; now?: number }) {
+  const caller = callerOf(input.env, input)
+  if (!caller.ok) return caller
+  const goal = pickGoal(input.store, input.slug)
+  if (!goal.ok) return (goal.code === "E_TAKEOVER_NO_GOAL" ? goalElsewhere(input, undefined) : undefined) ?? goal
+  const { store } = input
+  const elsewhere = goalElsewhere({ ...input, slug: goal.slug }, store.readRun(goal.slug))
+  if (elsewhere) return elsewhere
+  const result = takeOver({ store, slug: goal.slug, adapter: caller.adapter, sessionID: caller.sessionID, amending: input.amending(goal.slug), ...(input.from !== undefined ? { from: input.from } : {}), ...(input.now !== undefined ? { now: input.now } : {}) })
+  if (!result.ok) return result
+  const { run } = result
+  const limits = [...result.limits]
+  // The Stop hook looks for the goal in the directory the session works in.
+  if (input.startedIn && resolveStoreRoots(input.startedIn).goals !== store.roots.goals)
+    limits.push(`This session works in ${input.startedIn}, and its turns continue only a goal of that directory. Work in ${store.roots.root} for the goal to be driven.`)
+  const contract = readLockedContract(store, run).contract
+  const criteria = [...(contract?.criteria ?? []), ...(contract?.invariants ?? [])].map(({ id, statement }) => {
+    const state = run.criteria[id]
+    return { id, statement, status: state?.status ?? "pending", ...(state?.detail ? { detail: state.detail } : {}) }
+  })
+  return {
+    ok: true as const,
+    slug: run.slug,
+    runId: run.runId,
+    title: run.title,
+    status: run.status,
+    changed: result.changed,
+    resumed: result.resumed,
+    from: result.from,
+    to: { harness: caller.adapter.name, sessionID: caller.sessionID },
+    generation: run.revision ?? 0,
+    turn: run.turn,
+    idleMs: result.idleMs,
+    limits,
+    dir: store.locate(run.slug),
+    criteria,
+    ...(run.progress ? { progress: run.progress } : {}),
+    ...(run.blocker ? { blocker: run.blocker } : {}),
+    ...(run.claim ? { claim: run.claim } : {}),
+    next: nextStep(run, limits),
+    ...(contract ? { ownerText: contract.intent.verbatim, outcome: contract.outcome, brief: renderSystemBlock(contract, run.lock, store.roots.goalsRel, { tools: false }) } : {}),
+  }
+}

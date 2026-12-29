@@ -1,7 +1,7 @@
 // T405: shared harness-session resolution for worker writes (ocg claim/progress/archive/rebind and the MCP server).
 // A worker tool acts only on the live goal bound to the harness session this process runs in; a goal owned by
 // another session is refused, never claimed by slug.
-import { AGENT_SESSION_ENV, PI_AGENT_ENV, T3CODE_THREAD_ENV, tickAdapter } from "../engine/harness"
+import { AGENT_SESSION_ENV, ANTIGRAVITY_CONVERSATION_ENV, PI_AGENT_ENV, T3CODE_THREAD_ENV, tickAdapter } from "../engine/harness"
 import { isTerminal, newestRun, type RunState } from "../engine/state"
 import { liveRun } from "../engine/tick"
 import type { Store } from "../engine/store"
@@ -20,6 +20,7 @@ export function harnessSessionFromEnv(declaredHarness: string, env: Env = proces
   // names either only when no other agent's session variable is set.
   if (declaredHarness === "pi") return { session: first("PI_SESSION_ID") }
   if (declaredHarness === "t3code") return { session: first(T3CODE_THREAD_ENV) }
+  if (declaredHarness === "antigravity") return { session: first(ANTIGRAVITY_CONVERSATION_ENV) }
   // Claude Code started from a Pi shell and Pi started from a Claude Code shell carry the same variables: refuse.
   if (declaredHarness === "unknown" && env[PI_AGENT_ENV]?.trim() === "true") {
     const others = AGENT_SESSION_ENV.filter((key) => env[key]?.trim())
@@ -52,7 +53,7 @@ export function resolveWorkerRun(store: Store, env: Env, opts: { harness?: strin
     if (picked.live) live = picked.live
     else if (picked.unreadable) return { ok: false, reason: `${log.join("; ") || "could not read the run store"}; cannot tell which goal this worker is for` }
     else if (picked.ambiguous?.length) return { ok: false, reason: `several live goals are unbound to a session (${picked.ambiguous.join(", ")}); cannot tell which one this worker is for` }
-    else if (picked.elsewhere?.length) return { ok: false, reason: `no live goal in this session; live goal(s) bound to another session: ${picked.elsewhere.join(", ")}` }
+    else if (picked.elsewhere?.length) return { ok: false, reason: `no live goal in this session; live goal(s) bound to another session: ${picked.elsewhere.join(", ")}. To go on with one of them here: cleo-goal takeover <slug>` }
   }
   if (!live) {
     let states: RunState[]

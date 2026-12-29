@@ -9,6 +9,8 @@
 import { createHash } from "node:crypto"
 import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, type Stats } from "node:fs"
 import { dirname, join, resolve } from "node:path"
+import { parseContract } from "../contract/parse"
+import type { RunState } from "../engine/state"
 import { LEGACY_ARCHIVE_REL, LEGACY_GOALS_REL, resolveStoreRoots } from "../engine/store-root"
 import { why } from "../util/why"
 
@@ -37,6 +39,22 @@ export type ExportGoal = {
   /** Every other file under the folder, recursively, by POSIX path relative to
    *  it, bytes embedded (evidence/ included). */
   files: ListedFile[]
+  /** T428: what the copy is of, so a reader need not decode run.json; only in an export of one goal. */
+  head?: ExportHead
+}
+
+/** A run as an export of one goal names it. `revision` only rises within one runId; every start makes a new runId. */
+export type ExportHead = {
+  runId: string
+  status: string
+  revision: number
+  startedAt: number
+  harness: string | null
+  sessionID: string
+  /** The owner's words, verbatim, from the contract the run was locked with. */
+  ownerText: string | null
+  /** The goal folder this was read from, absolute: another worktree of the project has its own. */
+  dir: string
 }
 
 export type ExportRoot = {
@@ -125,6 +143,37 @@ function listFiles(dir: string, base: string, special: NonRegularEntry[], skip: 
   return out
 }
 
+/** The head of the goal in `folder`; undefined for a goal that never ran or whose run.json is not readable. */
+export function exportHead(folder: string, slug: string): ExportHead | undefined {
+  let run: RunState
+  try {
+    run = JSON.parse(readFileSync(join(folder, "run.json"), "utf8"))
+  } catch {
+    return undefined
+  }
+  if (typeof run?.runId !== "string") return undefined
+  // An amended run is locked with contract-<lock>.yaml, any other with contract.yaml.
+  const evidence = join(folder, "evidence", run.runId)
+  const locked = [join(evidence, `contract-${run.lock}.yaml`), join(evidence, "contract.yaml"), join(folder, "goal.yaml")].find((path) => existsSync(path))
+  let ownerText: string | null = null
+  try {
+    if (locked) ownerText = parseContract(readFileSync(locked, "utf8"), { slug }).contract?.intent.verbatim ?? null
+  } catch {
+    // an unreadable contract has no words to show; its bytes still travel
+  }
+  return { runId: run.runId, status: run.status, revision: run.revision ?? 0, startedAt: run.createdAt, harness: run.bound?.harness ?? run.harness?.name ?? null, sessionID: run.bound?.sessionID ?? run.sessionID, ownerText, dir: resolve(folder) }
+}
+
+/** T428: why the copy of a live goal would be worse than the goal was: its run, locked contract or history is damaged. */
+function damageOf(goal: ExportGoal): string | undefined {
+  const text = (file: PrimaryFile) => Buffer.from(goal.primary[file]?.base64 ?? "", "base64").toString("utf8")
+  if (!goal.primary["run.json"]) return undefined
+  if (!goal.head) return "run.json cannot be read as a run"
+  if (goal.head.ownerText === null) return "neither goal.yaml nor the contract the run was locked with can be read"
+  const started = text("ledger.jsonl").split("\n").some((line) => line.includes('"type":"start"') && line.includes(`"runId":"${goal.head!.runId}"`))
+  return started ? undefined : `ledger.jsonl no longer holds the start of run ${goal.head.runId}`
+}
+
 const isGoalFolder = (abs: string) => {
   const stat = lstatSync(abs)
   return stat.isDirectory() && existsSync(join(abs, "goal.yaml"))
@@ -171,17 +220,66 @@ export function exportGoals(root: string, options: { slug?: string } = {}): Expo
       // A primary name that is not a regular file (a symlink, a directory) is
       // not raw state; it stays in files so the mismatch is visible.
       const skip = new Set<string>(PRIMARY_FILES.filter((file) => primary[file] !== null))
-      goals.push({ slug: name, rootKind: kind, dir: `${rel}/${name}`, primary, files: listFiles(folder, `${rel}/${name}`, special, skip) })
+      const head = slug === undefined ? undefined : exportHead(folder, name)
+      goals.push({ slug: name, rootKind: kind, dir: `${rel}/${name}`, primary, files: listFiles(folder, `${rel}/${name}`, special, skip), ...(head ? { head } : {}) })
     }
   }
   if (special.length) throw new NonRegularEntryError(special)
   return { schemaVersion: EXPORT_SCHEMA_VERSION, format: EXPORT_FORMAT, scope: { slug: slug ?? null }, roots, goals }
 }
 
+const SETTLE_MS = 25
+const SETTLE_TRIES = 200
+
+/** T428: the export of a store that may be in use: read until two reads a moment apart agree, so no half-made change is in it. */
+export function exportSettled(root: string, options: { slug?: string } = {}): string {
+  let last: string | undefined
+  let error: unknown
+  for (let i = 0; i < SETTLE_TRIES; i++) {
+    let text: string | undefined
+    let damaged: string | undefined
+    try {
+      const bundle = exportGoals(root, options)
+      text = canonicalJson(bundle)
+      if (options.slug !== undefined) damaged = bundle.goals.flatMap((goal) => (goal.rootKind.endsWith("archive") ? [] : (damageOf(goal) ?? [])))[0]
+    } catch (caught) {
+      // A file listed and then renamed away is a change in progress; anything else is an answer.
+      if ((caught as NodeJS.ErrnoException)?.code !== "ENOENT") throw caught
+      error = caught
+    }
+    if (text !== undefined && text === last) {
+      if (damaged) throw new ExportError(`goal "${options.slug}" is damaged: ${damaged}. Nothing was exported; keep the last good copy`)
+      return text
+    }
+    last = text
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, SETTLE_MS)
+  }
+  throw new ExportError(`the goal store kept changing while it was read${error ? ` (${why(error)})` : ""}; try again`)
+}
+
 export type Mismatch = { where: string; reason: string }
 export type VerifyResult = { ok: boolean; goals: number; mismatches: Mismatch[] }
 
 const goalKey = (g: { rootKind: string; slug: string }) => `${g.rootKind}/${g.slug}`
+
+/** Every embedded payload must decode to bytes that match its own sha256 and
+ *  size: a bundle that cannot restore a byte is not a lossless bundle. */
+export function embeddedMismatches(bundle: ExportBundle): Mismatch[] {
+  const mismatches: Mismatch[] = []
+  const checkRaw = (where: string, raw: unknown) => {
+    if (!raw || typeof raw !== "object" || "symlink" in raw) return
+    const r = raw as Partial<RawFile>
+    if (typeof r.base64 !== "string") return void mismatches.push({ where, reason: "embedded bytes are missing" })
+    const data = Buffer.from(r.base64, "base64")
+    if (data.toString("base64") !== r.base64 || sha256(data) !== r.sha256 || data.length !== r.bytes) mismatches.push({ where, reason: "embedded bytes do not match their sha256 or size" })
+  }
+  for (const goal of bundle.goals) {
+    for (const file of PRIMARY_FILES) checkRaw(`${goalKey(goal)}/${file}`, goal.primary?.[file])
+    for (const file of goal.files ?? []) checkRaw(`${goalKey(goal)}/${file.path}`, file)
+  }
+  for (const r of bundle.roots) for (const file of r.strays ?? []) checkRaw(`${r.kind}:${file.path}`, file)
+  return mismatches
+}
 
 /**
  * Check a bundle against the disk: each embedded file must hash to its own
@@ -198,25 +296,18 @@ export function verifyBundle(root: string, text: string): VerifyResult {
   }
   if (!bundle || bundle.format !== EXPORT_FORMAT || bundle.schemaVersion !== EXPORT_SCHEMA_VERSION || !Array.isArray(bundle.goals) || !Array.isArray(bundle.roots))
     return { ok: false, goals: 0, mismatches: [{ where: "bundle", reason: `not a ${EXPORT_FORMAT} v${EXPORT_SCHEMA_VERSION} bundle` }] }
-  const mismatches: Mismatch[] = []
-  // Every embedded payload must decode to bytes that match its own sha256 and
-  // size: a bundle that cannot restore a byte is not a lossless bundle.
-  const checkRaw = (where: string, raw: unknown) => {
-    if (!raw || typeof raw !== "object" || "symlink" in raw) return
-    const r = raw as Partial<RawFile>
-    if (typeof r.base64 !== "string") return void mismatches.push({ where, reason: "embedded bytes are missing" })
-    const data = Buffer.from(r.base64, "base64")
-    if (data.toString("base64") !== r.base64 || sha256(data) !== r.sha256 || data.length !== r.bytes) mismatches.push({ where, reason: "embedded bytes do not match their sha256 or size" })
-  }
-  for (const goal of bundle.goals) {
-    for (const file of PRIMARY_FILES) checkRaw(`${goalKey(goal)}/${file}`, goal.primary?.[file])
-    for (const file of goal.files ?? []) checkRaw(`${goalKey(goal)}/${file.path}`, file)
-  }
-  for (const r of bundle.roots) for (const file of r.strays ?? []) checkRaw(`${r.kind}:${file.path}`, file)
+  const mismatches = embeddedMismatches(bundle)
   const slug = bundle.scope?.slug ?? undefined
   let fresh: ExportBundle
   try {
     fresh = exportGoals(root, slug === undefined ? {} : { slug })
+    // A bundle written before heads existed (T428) is not a mismatch.
+    for (const goal of fresh.goals) {
+      const head = bundle.goals.find((g) => goalKey(g) === goalKey(goal))?.head
+      if (goal.head && !head) delete goal.head
+      // The same goal restored in another directory is the same goal.
+      else if (goal.head && head) goal.head.dir = head.dir
+    }
   } catch (error) {
     // A FIFO, socket or device on disk is named one mismatch per entry, never read.
     const disk =
