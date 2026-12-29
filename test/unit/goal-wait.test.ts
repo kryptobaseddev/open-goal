@@ -348,6 +348,37 @@ test("T425: a paused evaluator replaced by a live successor makes no later check
   expect(resumed).toEqual(["B"])
 })
 
+test("T416: a check with many external calls keeps its claim fresh, and a replaced one makes no further call", async () => {
+  // Newest first; every completed run contains the commit, so the check compares all 30.
+  const runs = Array.from({ length: 30 }, (_, n) => ({ databaseId: n, status: "completed", conclusion: "success", headSha: `h${n}`, url: `u${n}` }))
+  const check = async (onCall: (marker: string, calls: number) => void) => {
+    const p = project()
+    const wait = register(p, { ...KINDS.ci, containsCommit: "abc" })
+    const marker = join(p.store.locate("demo"), "evidence", "r1", "await-claim-w1-1")
+    let calls = 0
+    const exec: WaitExec = async (argv) => {
+      onCall(marker, ++calls)
+      return { exit: 0, stdout: JSON.stringify(argv.includes("list") ? runs : { status: "ahead" }), stderr: "" }
+    }
+    const result = await awaitWait({ ports: storePorts(p.store, "demo"), waitId: "w1", generation: 1, exec, ...clock() })
+    return { result, calls, staleMs: markerStaleMs(wait) }
+  }
+  // Each call takes the 60 s it is allowed: the marker ages that much.
+  let oldest = 0
+  const slow = await check((marker) => {
+    const at = new Date(statSync(marker).mtimeMs - 60_000)
+    utimesSync(marker, at, at)
+    oldest = Math.max(oldest, Date.now() - at.getTime())
+  })
+  expect(slow).toMatchObject({ result: { result: "resolved" }, calls: 31 })
+  expect(oldest).toBeLessThan(slow.staleMs)
+
+  const replaced = await check((marker, calls) => {
+    if (calls === 2) writeFileSync(marker, JSON.stringify({ pid: process.pid, startedAt: Date.now(), nonce: "0".repeat(24) }))
+  })
+  expect(replaced).toMatchObject({ result: { result: "stopped", reason: "evaluator claim was replaced" }, calls: 2 })
+})
+
 test("T425: a claimed evaluator is SIGKILLed; racing revivers replace it and resume once", async () => {
   const p = project()
   const wait = register(p, KINDS.ci!)

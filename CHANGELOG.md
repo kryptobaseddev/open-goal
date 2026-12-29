@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- **A slow CI check is no longer taken for a dead one (T416).** A `ci` wait with `containsCommit` can make a hundred GitHub calls in one check, but its evaluator refreshed its claim only between checks. After nine minutes another evaluator could replace it mid-check, and then be replaced the same way. Every external call now refreshes the claim first, and a replaced evaluator makes no further call.
 - **Dead external-wait evaluators can be revived without a person (T425).** `cleo-goal await --revive` scans one project's current waits and starts only detached evaluators whose marker is missing, dead or past its heartbeat window. Every Stop tick uses the same idempotent path; `--no-await` and OpenCode engine waits stay untouched. Both status shapes expose `waitEvaluator` with its PID and liveness. Tests SIGKILL an evaluator after it claims the marker, race two revivers, and prove exactly one resume. CLEO's scheduled cross-project backstop is tracked separately in CLEO T16038.
 
 ## 0.14.9 — 2026-12-26
