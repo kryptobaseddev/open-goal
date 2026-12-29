@@ -10,7 +10,7 @@ import { createHash } from "node:crypto"
 import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, type Stats } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { parseContract } from "../contract/parse"
-import type { RunState } from "../engine/state"
+import { isTerminal, type RunState } from "../engine/state"
 import { LEGACY_ARCHIVE_REL, LEGACY_GOALS_REL, resolveStoreRoots } from "../engine/store-root"
 import { why } from "../util/why"
 
@@ -53,6 +53,9 @@ export type ExportHead = {
   sessionID: string
   /** The owner's words, verbatim, from the contract the run was locked with. */
   ownerText: string | null
+  /** Who ended the run, null while it is open. Only `owner` means the owner gave the goal up; `lead` is an abort run from an agent's shell. */
+  endedBy: "owner" | "lead" | "engine" | "session-gone" | "unknown" | null
+  endReason: string | null
   /** The goal folder this was read from, absolute: another worktree of the project has its own. */
   dir: string
 }
@@ -143,6 +146,23 @@ function listFiles(dir: string, base: string, special: NonRegularEntry[], skip: 
   return out
 }
 
+/** Who ended `run`, as its last `aborted` ledger line says. */
+function endedBy(run: RunState, folder: string): ExportHead["endedBy"] {
+  if (!isTerminal(run.status)) return null
+  if (run.status === "complete" || run.status === "failed") return "engine"
+  if (run.status !== "aborted") return "unknown"
+  try {
+    const line = readFileSync(join(folder, "ledger.jsonl"), "utf8").split("\n").findLast((text) => text.includes('"type":"aborted"'))
+    const { reason, actorSessionID } = JSON.parse(line ?? "{}")
+    if (reason === "session deleted") return "session-gone"
+    if (reason === "decider" || reason === "retired by internal decision") return "engine"
+    if (reason === "owner") return actorSessionID ? "lead" : "owner"
+  } catch {
+    // a torn line names nobody
+  }
+  return "unknown"
+}
+
 /** The head of the goal in `folder`; undefined for a goal that never ran or whose run.json is not readable. */
 export function exportHead(folder: string, slug: string): ExportHead | undefined {
   let run: RunState
@@ -161,7 +181,7 @@ export function exportHead(folder: string, slug: string): ExportHead | undefined
   } catch {
     // an unreadable contract has no words to show; its bytes still travel
   }
-  return { runId: run.runId, status: run.status, revision: run.revision ?? 0, startedAt: run.createdAt, harness: run.bound?.harness ?? run.harness?.name ?? null, sessionID: run.bound?.sessionID ?? run.sessionID, ownerText, dir: resolve(folder) }
+  return { runId: run.runId, status: run.status, revision: run.revision ?? 0, startedAt: run.createdAt, harness: run.bound?.harness ?? run.harness?.name ?? null, sessionID: run.bound?.sessionID ?? run.sessionID, ownerText, endedBy: endedBy(run, folder), endReason: isTerminal(run.status) ? (run.reason ?? null) : null, dir: resolve(folder) }
 }
 
 /** T428: why the copy of a live goal would be worse than the goal was: its run, locked contract or history is damaged. */

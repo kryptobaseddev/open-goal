@@ -106,7 +106,7 @@ function headOf(goal: ExportGoal): { head?: ExportHead } {
   if (!raw) return {}
   try {
     const run = JSON.parse(bytes(raw).toString("utf8"))
-    return typeof run?.runId === "string" ? { head: { runId: run.runId, status: run.status, revision: run.revision ?? 0, startedAt: run.createdAt, harness: null, sessionID: run.sessionID, ownerText: null, dir: "" } } : {}
+    return typeof run?.runId === "string" ? { head: { runId: run.runId, status: run.status, revision: run.revision ?? 0, startedAt: run.createdAt, harness: null, sessionID: run.sessionID, ownerText: null, endedBy: null, endReason: null, dir: "" } } : {}
   } catch {
     return {}
   }

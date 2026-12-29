@@ -237,9 +237,27 @@ describe("cleo-goal export and import of one goal (T428)", () => {
     f.start("codex", "s")
     const [goal] = exported(f).json.goals
     const run = f.run()
-    expect(goal.head).toEqual({ runId: run.runId, status: "running", revision: run.revision, startedAt: run.createdAt, harness: "codex", sessionID: "s", ownerText: "The owner's words, kept: ünïcode & \"quotes\".", dir: expect.stringContaining(join(".cleo", "goals", "move-me")) })
+    expect(goal.head).toEqual({ runId: run.runId, status: "running", revision: run.revision, startedAt: run.createdAt, harness: "codex", sessionID: "s", ownerText: "The owner's words, kept: ünïcode & \"quotes\".", endedBy: null, endReason: null, dir: expect.stringContaining(join(".cleo", "goals", "move-me")) })
     for (const file of ["goal.yaml", "run.json", "ledger.jsonl"]) expect(Buffer.from(goal.primary[file].base64, "base64")).toEqual(readFileSync(join(f.dir("move-me"), file)))
     expect(goal.files.map((file: { path: string }) => file.path)).toContain(`evidence/${run.runId}/contract.yaml`)
+  }, 60_000)
+
+  test("the export says who ended the run", () => {
+    const f = project()
+    f.start("codex", "s")
+    const ledger = f.ledger()
+    for (const [status, line, who] of [
+      ["aborted", { reason: "owner" }, "owner"],
+      ["aborted", { reason: "owner", by: "owner-cli", actorSessionID: "x" }, "lead"],
+      ["aborted", { reason: "session deleted" }, "session-gone"],
+      ["aborted", { reason: "decider", decider: "d" }, "engine"],
+      ["aborted", undefined, "unknown"],
+      ["complete", undefined, "engine"],
+    ] as const) {
+      f.edit((run) => Object.assign(run, { status, reason: "why" }))
+      writeFileSync(join(f.dir("move-me"), "ledger.jsonl"), ledger + (line ? `${JSON.stringify({ t: 1, type: "aborted", ...line })}\n` : ""))
+      expect(exported(f).json.goals[0].head, who).toMatchObject({ status, endedBy: who, endReason: "why" })
+    }
   }, 60_000)
 
   test("an export taken while the goal is written to never holds half a change", async () => {
