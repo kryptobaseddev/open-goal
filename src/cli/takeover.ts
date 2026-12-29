@@ -1,13 +1,15 @@
 // T428: `cleo-goal takeover`: who is calling, which goal is meant, and what a fresh agent needs to go on with it.
 import { spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
-import { OCG_CLAIM_COMMAND, renderSystemBlock } from "../contract/render"
+import { OCG_CLAIM_COMMAND, renderSystemBlock } from "../contract/provider"
 import { adapterFor, HARNESS_NAMES, type HarnessAdapter, type HarnessName, tickAdapter, withDeclaredDriver } from "../engine/harness"
-import { isTerminal, type RunState } from "../engine/state"
+import type { RunState } from "../engine/state"
 import { Store } from "../engine/store"
 import { resolveStoreRoots } from "../engine/store-root"
 import { type Holder, holderOf, openRuns, takeOver, type TakeoverCode } from "../engine/takeover"
+import { lockedText, ownerWords } from "./export"
 import { readLockedContract } from "./goal-state"
+import { interruptedImports } from "./import"
 import { harnessSessionFromEnv } from "./worker-session"
 
 type Env = Record<string, string | undefined>
@@ -68,10 +70,20 @@ function goalElsewhere(input: { store: Store; env: Env; slug?: string; from?: st
   return undefined
 }
 
+/** What settles a stopped goal. */
+const SETTLE: Partial<Record<RunState["status"], (slug: string) => string>> = {
+  paused: (slug) => `The owner resumes it: /goal resume ${slug} in OpenCode.`,
+  needs_review: (slug) => `The owner or lead decides the open point, then: /goal resume ${slug} in OpenCode.`,
+  blocked: () => "When the blocker is gone: cleo-goal unblock",
+  budget_limited: (slug) => `The owner or lead raises the budget with /goal amend ${slug} in OpenCode, then: cleo-goal resume ${slug}`,
+  backstop_limited: (slug) => `The owner or lead sets a turn budget with /goal amend ${slug} in OpenCode, then: cleo-goal resume ${slug}`,
+}
+
 /** What to do now, in one or two sentences. */
 function nextStep(run: RunState, limits: string[]): string {
-  if (run.status === "waiting") return "The goal waits on something outside; it continues by itself when that ends. Read its status before doing anything else."
-  if (isTerminal(run.status) || !["running", "verifying"].includes(run.status)) return `The goal is ${run.status}${run.reason ? ` (${run.reason})` : ""}. You hold it now, but it does not run until that is settled.`
+  if (run.status === "waiting") return `The goal waits on something outside${run.wait?.reason ? ` (${run.wait.reason})` : ""}. When that ends the goal is set running, and this session goes on with it at its next prompt.`
+  const settle = SETTLE[run.status]
+  if (settle) return `You hold the goal, but it is ${run.status}${run.reason ? ` (${run.reason})` : ""} and does not run until that is settled. ${settle(run.slug)}`
   const step = run.progress?.next ? `Go on with: ${run.progress.next}` : "Go on with the first criterion below that is not proven."
   return `${step} When every criterion holds: ${OCG_CLAIM_COMMAND}${limits.length ? " Read the limits first." : ""}`
 }
@@ -81,6 +93,8 @@ export function takeoverCommand(input: { store: Store; env: Env; slug?: string; 
   const caller = callerOf(input.env, input)
   if (!caller.ok) return caller
   const goal = pickGoal(input.store, input.slug)
+  const stopped = interruptedImports(input.store.roots.root).find((entry) => input.slug === undefined || entry.slug === input.slug)
+  if (stopped && (!goal.ok || !input.store.readRun(goal.slug))) return { ok: false as const, code: "E_TAKEOVER_NO_GOAL" as const, reason: `goal "${stopped.slug}" is not in its place: its import was stopped half way. First run: ${stopped.command}` }
   if (!goal.ok) return (goal.code === "E_TAKEOVER_NO_GOAL" ? goalElsewhere(input, undefined) : undefined) ?? goal
   const { store } = input
   const elsewhere = goalElsewhere({ ...input, slug: goal.slug }, store.readRun(goal.slug))
@@ -117,6 +131,6 @@ export function takeoverCommand(input: { store: Store; env: Env; slug?: string; 
     ...(run.blocker ? { blocker: run.blocker } : {}),
     ...(run.claim ? { claim: run.claim } : {}),
     next: nextStep(run, limits),
-    ...(contract ? { ownerText: contract.intent.verbatim, outcome: contract.outcome, brief: renderSystemBlock(contract, run.lock, store.roots.goalsRel, { tools: false }) } : {}),
+    ...(contract ? { ownerText: ownerWords(lockedText(store.locate(run.slug), run) ?? "") ?? contract.intent.verbatim, outcome: contract.outcome, brief: renderSystemBlock(contract, run.lock, store.roots.goalsRel, { tools: false }) } : {}),
   }
 }

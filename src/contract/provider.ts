@@ -8,7 +8,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import pkg from "../../package.json"
 import { formatIssues as bundledFormat, lockOf as bundledLock, type ParseOptions, type ParseResult, parseContract as bundledParse } from "./parse"
-import { clipTailNote, decideLine, renderHasGoalTools, renderSystemBlock as bundledRender, renderTailNote, triggerText, type RenderHarness } from "./render"
+import { clipTailNote, decideLine, OCG_CLAIM_COMMAND, renderHasGoalTools, renderSystemBlock as bundledRender, renderTailNote, triggerText, type RenderHarness } from "./render"
 import type { Contract, Issue } from "./types"
 import { why } from "../util/why"
 
@@ -38,7 +38,7 @@ export const BUNDLED_ONLY: Readonly<Record<string, string>> = {
   triggerText: "the continuation trigger line is runtime prose; core/goal exports no triggerText",
   clipTailNote: "structural clipping of the tick reason is runtime prose; core/goal exports no clipTailNote (T359)",
 }
-export { clipTailNote, renderTailNote, triggerText }
+export { clipTailNote, OCG_CLAIM_COMMAND, renderTailNote, triggerText }
 
 /** Why the bundled copy serves although core was tried: not-installed is normal; load-error and api-mismatch mean a broken core, shown by goal_status. */
 export type ContractFallback =

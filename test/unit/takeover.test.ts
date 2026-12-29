@@ -1,9 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { importGoal } from "../../src/cli/import"
 import { callerOf } from "../../src/cli/takeover"
+import { Store } from "../../src/engine/store"
 import type { RunState } from "../../src/engine/state"
 
 // T428: a goal goes from one harness session to another through the built bin, with the old harness gone, and nothing is lost.
@@ -237,7 +239,7 @@ describe("cleo-goal export and import of one goal (T428)", () => {
     f.start("codex", "s")
     const [goal] = exported(f).json.goals
     const run = f.run()
-    expect(goal.head).toEqual({ runId: run.runId, status: "running", revision: run.revision, startedAt: run.createdAt, harness: "codex", sessionID: "s", ownerText: "The owner's words, kept: ünïcode & \"quotes\".", endedBy: null, endReason: null, dir: expect.stringContaining(join(".cleo", "goals", "move-me")) })
+    expect(goal.head).toEqual({ runId: run.runId, status: "running", revision: run.revision, startedAt: run.createdAt, harness: "codex", sessionID: "s", ownerText: "The owner's words, kept: ünïcode & \"quotes\".", endedBy: null, endReason: null, damage: null, ledger: { lines: f.ledger().trim().split("\n").length, unreadable: 0, started: true }, dir: expect.stringContaining(join(".cleo", "goals", "move-me")) })
     for (const file of ["goal.yaml", "run.json", "ledger.jsonl"]) expect(Buffer.from(goal.primary[file].base64, "base64")).toEqual(readFileSync(join(f.dir("move-me"), file)))
     expect(goal.files.map((file: { path: string }) => file.path)).toContain(`evidence/${run.runId}/contract.yaml`)
   }, 60_000)
@@ -349,7 +351,122 @@ describe("cleo-goal export and import of one goal (T428)", () => {
     expect(f.bin(["import", "-"], f.env, copy).json).toMatchObject({ code: "E_IMPORT_NEWER", reason: expect.stringContaining("goal.yaml") })
   }, 60_000)
 
-  test("a damaged goal is not exported as if it were whole", () => {
+  test("work in a folder without goal.yaml counts, and a linked folder is left alone", () => {
+    const f = project()
+    f.start("codex", "s")
+    const old = exported(f).out
+    f.bin(["progress", "--summary", "newer", "--session", "s"], f.shell("codex", "s"))
+    rmSync(join(f.dir("move-me"), "goal.yaml"))
+    const run = f.run()
+    expect(f.bin(["import", "-"], f.env, old).json.code).toBe("E_IMPORT_NEWER")
+    expect(f.run()).toEqual(run)
+    const elsewhere = join(f.root, ".home", "real")
+    renameSync(f.dir("move-me"), elsewhere)
+    symlinkSync(elsewhere, f.dir("move-me"))
+    expect(f.bin(["import", "-"], f.env, old).json).toMatchObject({ code: "E_IMPORT_NEWER", reason: expect.stringContaining("link") })
+  }, 60_000)
+
+  test("a write that comes in while the import works wins", () => {
+    const f = project()
+    f.start("codex", "s")
+    const first = exported(f).out
+    f.bin(["progress", "--summary", "one", "--session", "s"], f.shell("codex", "s"))
+    const newest = exported(f).out
+    // the folder falls back to the first state, so the import is allowed; then the goal moves on under it
+    rmSync(f.dir("move-me"), { recursive: true })
+    expect(importGoal(f.root, first).ok).toBe(true)
+    const result = importGoal(f.root, newest, { staged: () => {
+      for (let i = 0; i < 3; i++) f.bin(["progress", "--summary", `later ${i}`, "--session", "s"], f.shell("codex", "s"))
+    } })
+    expect(result).toMatchObject({ ok: false, code: "E_IMPORT_NEWER" })
+    expect(f.run().progress?.note).toBe("later 2")
+    expect(readdirSync(join(f.root, ".cleo")).filter((name) => name.startsWith(".goal-import"))).toEqual([])
+  }, 60_000)
+
+  test("a goal that ended and was archived does not come back as running", () => {
+    const f = project()
+    f.start("codex", "s")
+    const live = exported(f).out
+    f.edit((run) => Object.assign(run, { status: "paused", reason: "paused by you", activeSince: null }))
+    const archived = f.bin(["archive", "move-me", "--abort"], f.env)
+    expect(archived.code, archived.err).toBe(0)
+    expect(f.bin(["import", "-"], f.env, live).json).toMatchObject({ code: "E_IMPORT_NEWER", reason: expect.stringContaining("goals-archive") })
+    expect(existsSync(f.dir("move-me"))).toBe(false)
+  }, 60_000)
+
+  test("no path of an export leaves the goal folder, also not through a link", () => {
+    const f = project()
+    f.start("codex", "s")
+    const copy = exported(f).out
+    rmSync(f.dir("move-me"), { recursive: true })
+    const outside = join(f.root, ".home", "outside")
+    mkdirSync(outside)
+    for (const files of [[{ path: "a", symlink: outside }, { path: "a/b", symlink: "x" }], [{ path: "/abs", symlink: "x" }], [{ path: "a/../../b", symlink: "x" }]]) {
+      const bundle = JSON.parse(copy)
+      bundle.goals[0].files.push(...files)
+      expect(f.bin(["import", "-"], f.env, JSON.stringify(bundle)).json.code).toBe("E_IMPORT_BUNDLE")
+    }
+    expect(readdirSync(outside)).toEqual([])
+    expect(existsSync(f.dir("move-me"))).toBe(false)
+  }, 60_000)
+
+  test("an import killed between the two renames is named by the next command and finished by the one it names", () => {
+    const f = project()
+    f.start("codex", "s")
+    const first = exported(f).out
+    f.bin(["progress", "--summary", "one", "--session", "s"], f.shell("codex", "s"))
+    const newest = exported(f).out
+    rmSync(f.dir("move-me"), { recursive: true })
+    expect(importGoal(f.root, first).ok).toBe(true)
+    writeFileSync(join(f.dir("move-me"), "evidence", "mine.txt"), "only here")
+    writeFileSync(join(f.root, ".home", "newest.json"), newest)
+    const script = `import { importGoal } from ${JSON.stringify(join(import.meta.dir, "../../src/cli/import.ts"))}; import { readFileSync } from "node:fs"; importGoal(process.argv[1], readFileSync(process.argv[2], "utf8"), { moved: () => process.kill(process.pid, "SIGKILL") })`
+    expect(spawnSync(process.execPath, ["-e", script, f.root, join(f.root, ".home", "newest.json")]).signal).toBe("SIGKILL")
+    expect(existsSync(f.dir("move-me"))).toBe(false)
+
+    expect(f.bin(["status", "--json"], f.env).err).toContain("cleo-goal import --finish move-me")
+    expect(f.bin(["takeover", "move-me"], f.shell("claude", "n")).json.reason).toContain("cleo-goal import --finish move-me")
+    expect(f.bin(["import", "--finish", "move-me"], f.env).json).toMatchObject({ ok: true, goals: [{ result: "restored" }] })
+    expect(exported(f).json.goals).toEqual(JSON.parse(newest).goals)
+    expect(f.bin(["status", "--json"], f.env).err).not.toContain("--finish")
+    expect(f.bin(["import", "--finish", "move-me"], f.env).json.code).toBe("E_IMPORT_NONE")
+  }, 60_000)
+
+  test("files only the replaced folder had are named", () => {
+    const f = project()
+    f.start("codex", "s")
+    const first = exported(f).out
+    f.bin(["progress", "--summary", "one", "--session", "s"], f.shell("codex", "s"))
+    const newest = exported(f).out
+    rmSync(f.dir("move-me"), { recursive: true })
+    importGoal(f.root, first)
+    writeFileSync(join(f.dir("move-me"), "evidence", "mine.txt"), "only here")
+    const [goal] = f.bin(["import", "-"], f.env, newest).json.goals
+    expect(goal).toMatchObject({ result: "replaced", onlyInReplaced: ["evidence/mine.txt"] })
+    expect(readFileSync(join(goal.replacedTo, "evidence", "mine.txt"), "utf8")).toBe("only here")
+  }, 60_000)
+
+  test("long owner text of many lines and an amended contract travel exactly", () => {
+    const f = project()
+    const words = `${Array.from({ length: 200 }, (_, i) => `Line ${i}: "quoted" — ünïcode & back\\slash `).join("\n")}\n`
+    const text = (outcome: string) => goalText("move-me").replace(/ {2}verbatim: .*\n/, () => `  verbatim: |\n${words.split("\n").slice(0, -1).map((line) => `    ${line}`).join("\n")}\n`).replace("both files exist", outcome)
+    writeFileSync(join(f.dir("move-me"), "goal.yaml"), text("both files exist"))
+    f.start("codex", "s")
+    expect(exported(f).json.goals[0].head.ownerText).toBe(words)
+    // an amendment: a new lock, its contract kept beside the first
+    writeFileSync(join(f.dir("move-me"), "goal.yaml"), text("both files exist, amended"))
+    const lock = new Store(f.root).readContract("move-me")!.lock
+    f.edit((run) => Object.assign(run, { lock }))
+    writeFileSync(join(f.dir("move-me"), "evidence", f.run().runId, `contract-${lock}.yaml`), text("both files exist, amended"))
+    const amended = exported(f)
+    rmSync(f.dir("move-me"), { recursive: true })
+    expect(f.bin(["import", "-"], f.env, amended.out).json.ok).toBe(true)
+    expect(exported(f).json.goals).toEqual(amended.json.goals)
+    const taken = f.bin(["takeover", "move-me", "--from", "s"], f.shell("claude", "n")).json
+    expect([taken.ownerText, taken.outcome]).toEqual([words, "both files exist, amended"])
+  }, 60_000)
+
+  test("a damaged goal is exported with its damage named, and never replaces a good one", () => {
     for (const [damage, says] of [
       [(dir: string) => writeFileSync(join(dir, "ledger.jsonl"), ""), "ledger.jsonl"],
       [(dir: string) => writeFileSync(join(dir, "run.json"), "{"), "run.json"],
@@ -357,10 +474,16 @@ describe("cleo-goal export and import of one goal (T428)", () => {
     ] as const) {
       const f = project()
       f.start("codex", "s")
+      const good = exported(f)
+      expect(good.json.goals[0].head.damage).toBeNull()
       damage(f.dir("move-me"), f.run().runId)
-      const r = exported(f)
-      expect([r.code, r.out]).toEqual([1, ""])
-      expect(r.err).toContain(says)
+      const bad = exported(f)
+      expect(bad.code).toBe(0)
+      expect(bad.json.goals[0].head.damage).toContain(says)
+      rmSync(f.dir("move-me"), { recursive: true })
+      expect(f.bin(["import", "-"], f.env, good.out).json.ok).toBe(true)
+      expect(f.bin(["import", "-"], f.env, bad.out).json.code).toBe("E_IMPORT_NEWER")
+      expect(exported(f).json.goals).toEqual(good.json.goals)
     }
   }, 60_000)
 })
