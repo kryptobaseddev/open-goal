@@ -94,7 +94,7 @@ export function takeoverCommand(input: { store: Store; env: Env; slug?: string; 
   if (!caller.ok) return caller
   const goal = pickGoal(input.store, input.slug)
   const stopped = interruptedImports(input.store.roots.root).find((entry) => input.slug === undefined || entry.slug === input.slug)
-  if (stopped && (!goal.ok || !input.store.readRun(goal.slug))) return { ok: false as const, code: "E_TAKEOVER_NO_GOAL" as const, reason: `goal "${stopped.slug}" is not in its place: its import was stopped half way. First run: ${stopped.command}` }
+  if (stopped && (!goal.ok || !input.store.readRun(goal.slug))) return { ok: false as const, code: "E_TAKEOVER_NO_GOAL" as const, reason: `goal "${stopped.slug}" is not in its place: ${stopped.message}` }
   if (!goal.ok) return (goal.code === "E_TAKEOVER_NO_GOAL" ? goalElsewhere(input, undefined) : undefined) ?? goal
   const { store } = input
   const elsewhere = goalElsewhere({ ...input, slug: goal.slug }, store.readRun(goal.slug))
