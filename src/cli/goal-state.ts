@@ -62,6 +62,12 @@ export function progressOf(run: Pick<RunState, "progress">): GoalProgress | null
   return { note: p.note, ...(p.next !== undefined ? { next: p.next } : {}), at: p.at, turn: p.turn }
 }
 
+/** T426: how many of a run's criteria passed. Both status shapes count here, so they agree. */
+export function criteriaCount(run: Pick<RunState, "criteria">): { proven: number; total: number } {
+  const states = Object.values(run.criteria ?? {}).filter((c) => c && typeof c === "object")
+  return { proven: states.filter((c) => c.status === "pass").length, total: states.length }
+}
+
 /** T368: what a read-only status reply read for steps: the locked contract, or why none could be used. Never the
  *  unlocked goal.yaml when it diverged from the run's lock. */
 export type LockedContractRead = { contract?: Contract; reason?: string }
@@ -273,6 +279,12 @@ export type GoalStateJson = {
   /** T368: the last progress note and next action recorded in run.json; null when none. */
   progress: GoalProgress | null
   updatedAt: number | null
+  /** T426: additive and optional: the goal's title and how many of its criteria passed, equal to the reply without a slug.
+   *  All three are null for a missing goal, and when they are not known, with `provenReason` saying why; never 0 of 0. */
+  title?: string | null
+  proven?: number | null
+  total?: number | null
+  provenReason?: string
   /** T277: additive and optional, the one key that may be absent: the start's provenance, only when the run recorded one. */
   provenance?: StartProvenance
   /** T345: additive and optional: the bound harness session and whether a Stop from it has arrived. */
@@ -328,11 +340,13 @@ export function goalState(store: Store, slug: string, env: Readonly<Record<strin
   const run = active ?? archived
   if (!run) {
     const draft = store.readContract(slug) !== undefined
-    return { schema: GOAL_STATE_SCHEMA, slug, state: "missing", status: draft ? "draft" : null, runId: null, lock: null, harness: null, turn: null, lastTick: null, holds: [], steps: [], progress: null, updatedAt: null }
+    return { schema: GOAL_STATE_SCHEMA, slug, state: "missing", status: draft ? "draft" : null, runId: null, lock: null, harness: null, turn: null, lastTick: null, holds: [], steps: [], progress: null, title: null, proven: null, total: null, updatedAt: null }
   }
   const dir = active ? store.locate(slug) : store.archivedPath(slug)
   const locked = readLockedContract(store, run, !active)
   const steps = planStepsOf(locked.contract, run)
+  const count = criteriaCount(run)
+  const provenReason = !locked.contract ? (locked.reason ?? "the locked contract is unavailable") : count.total === 0 ? "run.json records no criteria" : undefined
   // A tick's turn line names no run, so only lines after this run's own start count: a restart's ledger keeps its predecessor's.
   const ledger = ledgerOf(dir)
   const started = ledger.findLastIndex((e) => e.type === "start" && e.runId === run.runId)
@@ -362,6 +376,7 @@ export function goalState(store: Store, slug: string, env: Readonly<Record<strin
     steps,
     ...(steps === null ? { stepsReason: locked.reason ?? "the locked contract is unavailable" } : {}),
     progress: progressOf(run),
+    ...(provenReason === undefined ? { title: run.title, ...count } : { title: null, proven: null, total: null, provenReason }),
     updatedAt: run.updatedAt,
     ...(run.provenance ? { provenance: run.provenance } : {}),
     ...(bound ? { bound: withStopHook(bound, stopHook) } : {}),

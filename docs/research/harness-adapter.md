@@ -605,7 +605,8 @@ locked plan's `{id, title, status}` entries in contract order; `[]` when none;
 unreadable/invalid goal.yaml, or a diverged goal.yaml with no recorded locked
 snapshot; the unlocked file is never used and the recorded snapshot answers
 when present), `progress` (T368: the last run.json progress note `{note, next?, at, turn}`, or
-`null`), and `updatedAt`. Both `steps` and `progress` are also on
+`null`), `title`, `proven` and `total` (T426: as without a slug; all `null` with a
+`provenReason` when no locked contract can be read), and `updatedAt`. Both `steps` and `progress` are also on
 `status --json` without a slug, so the clipped tick reason's
 `cleo-goal status --json` restores an omitted Plan or Last progress.
 One additive field (T277) may be absent: `provenance`, present only when the

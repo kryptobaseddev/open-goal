@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **`status --json <slug>` carries the title and the proven count of every goal (T426).** Only the reply without a slug had them, and it answers for one goal, so a caller listing a project's goals could not show "2 of 5 proven" for each. `title`, `proven` and `total` are additive in `open-goal.status/v1`, on the bin and on `readStatus`. When the locked contract cannot be read they are `null` with a `provenReason`, never 0 of 0.
+
 ### Fixed
 
 - **Dead external-wait evaluators can be revived without a person (T425).** `cleo-goal await --revive` scans one project's current waits and starts only detached evaluators whose marker is missing, dead or past its heartbeat window. Every Stop tick uses the same idempotent path; `--no-await` and OpenCode engine waits stay untouched. Both status shapes expose `waitEvaluator` with its PID and liveness. Tests SIGKILL an evaluator after it claims the marker, race two revivers, and prove exactly one resume. CLEO's scheduled cross-project backstop is tracked separately in CLEO T16038.

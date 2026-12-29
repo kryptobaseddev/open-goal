@@ -14,7 +14,7 @@ import { why } from "../util/why"
 import { cleoRunner } from "./cleo-runner"
 import { stopHookOf, withStopHook, type StopHookStatus } from "./stop-hook"
 import { isExternalWait, waitEvaluatorStatus, waitStallOf, waitSummary, type WaitStall, type WaitSummary } from "../engine/goal-wait"
-import { boundStatusOf, driveClaimTime, driveStallOf, goalState, planStepsOf, progressOf, readLockedContract, strandedVerification, type BoundRunStatus, type DriveStall, type GoalPlanStep, type GoalProgress, type GoalStateJson, type StrandedVerification } from "./goal-state"
+import { boundStatusOf, criteriaCount, driveClaimTime, driveStallOf, goalState, planStepsOf, progressOf, readLockedContract, strandedVerification, type BoundRunStatus, type DriveStall, type GoalPlanStep, type GoalProgress, type GoalStateJson, type StrandedVerification } from "./goal-state"
 
 export type { StopHookStatus } from "./stop-hook"
 export type { WaitStall, WaitSummary } from "../engine/goal-wait"
@@ -149,7 +149,6 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
       detail: state?.detail ?? null,
     }
   })
-  const states = Object.values(run.criteria).filter((c) => c && typeof c === "object")
   const budget = lockedContract ? budgetUse(run, lockedContract, now) : undefined
   const workstreams = contract ? workstreamRows(contract, run.workstreams) : []
   let bound: BoundRunStatus | undefined
@@ -189,8 +188,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     reason: run.reason ?? null,
     criteria,
     ...(lockedContract ? {} : { criteriaReason: view.stepsReason ?? "the locked contract is unavailable" }),
-    proven: states.filter((c) => c.status === "pass").length,
-    total: states.length,
+    ...criteriaCount(run),
     steps,
     ...(steps === null ? { stepsReason: view.stepsReason ?? "the locked contract is unavailable" } : {}),
     progress: progressOf(run),

@@ -212,6 +212,11 @@ export type GoalStateJson = {
   stepsReason?: string
   progress: GoalProgress | null
   updatedAt: number | null
+  /** T426: optional and additive; as in the reply without a slug, all three null when unknown (`provenReason` says why) or missing. */
+  title?: string | null
+  proven?: number | null
+  total?: number | null
+  provenReason?: string
   provenance?: StartProvenance
   bound?: BoundRunStatus
   /** T421: optional and additive; a live run's Stop dispatcher, on a harness that needs one. */
