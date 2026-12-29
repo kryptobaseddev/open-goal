@@ -52,12 +52,13 @@
 // We deliberately do NOT install our own Stop hook in any harness: CLEO's
 // dispatcher owns Stop, and a second entry would tick twice.
 import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync, writeSync } from "node:fs"
-import { basename, join } from "node:path"
+import { basename, join, resolve } from "node:path"
 import { writeAtomic } from "../src/util/atomic"
 import pkg from "../package.json"
 import { InstallError, installProject, PACKAGE_NAME } from "../src/cli/install"
 import { cleoRunner } from "../src/cli/cleo-runner"
-import { assertOutsideStores, canonicalJson, exportGoals, verifyBundle } from "../src/cli/export"
+import { assertOutsideStores, exportSettled, verifyBundle } from "../src/cli/export"
+import { finishImport, importGoal, interruptedImports, readBundle } from "../src/cli/import"
 import { activeGoalForSession, readStatus, statusRollupInput, statusSummary } from "../src/cli/status"
 import { cleoReader, cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
 import { TERMINAL_HANDLE, tickAdapter } from "../src/engine/harness"
@@ -71,6 +72,7 @@ import { ownerStatePath, ownerStateReadPaths } from "../src/engine/owner-state"
 import { clearBlocker, recordProgress, reportBlocker } from "../src/engine/worker-tools"
 import { applyWait, awaitWait, cancelWaitMirror, continueAfterResume, mirrorEvent, mirrorFromEnv, noopMirror, resumeWait, reviveWaits, spawnAwait, storePorts, validateDescriptor, waitBins, waitGeneration, waitLine } from "../src/engine/goal-wait"
 import { runMcpStdio } from "../src/cli/mcp"
+import { takeoverCommand } from "../src/cli/takeover"
 import { harnessSessionFromEnv } from "../src/cli/worker-session"
 import { why } from "../src/util/why"
 import { runTick } from "../src/cli/tick"
@@ -166,8 +168,13 @@ if (jsonOnce) {
 // T289: the live-goal `status --json` answers its own one-line error shape when the root or store cannot be read.
 const liveStatus = sub === "status" && argv.includes("--json") && statusSlug === undefined
 // T289: read inside the guards, so a working directory removed before invocation still answers in JSON.
+// T428: these three may name the project they act on (`--project <dir>`), as a caller in another worktree must.
+const startedIn = sub === "takeover" || sub === "export" || sub === "import" ? process.cwd() : ""
 const root = (() => {
   try {
+    const project = startedIn && argv.includes("--project") ? flag("--project") : undefined
+    if (project === undefined) return process.cwd()
+    process.chdir(project)
     return process.cwd()
   } catch (error) {
     const reason = `the working directory cannot be read (${why(error)}); run from an existing project directory`
@@ -191,6 +198,10 @@ const store = (() => {
     throw error
   }
 })()
+// T428: a goal whose import was stopped half way is on disk but not in its place, so no command would find it. Said by every
+// command an agent runs; the hot and background paths stay as they are.
+if (store && !["tick", "active", "drive", "await", "mcp"].includes(sub ?? ""))
+  for (const { message } of interruptedImports(root)) console.error(`ocg: ${message}`)
 const PROGRESS_USAGE = "cleo-goal progress --summary <text> [--next <text>] [--session <harness session id>]"
 const BLOCK_USAGE = 'cleo-goal block --key <key> --reason "<why it is blocked>" [--needs decision|credential|access|external] [--session <harness session id>]'
 const UNBLOCK_USAGE = "cleo-goal unblock [--session <harness session id>]"
@@ -201,8 +212,9 @@ const USAGE = [
   "       cleo-goal active --session <harness session id> --json   (T355: is a live goal bound to that session; reads only run.json and that goal's goal.yaml)",
   "       cleo-goal rollup [--json]",
   "       cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]",
-  "       cleo-goal export --json [--slug <slug>] [--out <file>]   (read-only bundle of every goal folder)",
+  "       cleo-goal export --json [--slug <slug>] [--out <file>] [--project <dir>]   (read-only bundle of every goal folder)",
   "       cleo-goal export --verify <bundle>   (exit 1 on any mismatch with the disk)",
+  "       cleo-goal import <bundle | -> [--damaged] | --finish <slug> [--project <dir>]   (T428: restore one goal from export --json --slug, or finish an import that was stopped; refuses when this project holds a newer revision or another run, and moves what it replaces to goals-archive/.replaced)",
   "       cleo-goal children <lead slug> [--min N]   (T398: exit 0 only when every worker goal of the lead's run is complete, at least N of them; read-only; one JSON line {ok, code?})",
   "       cleo-goal migrate [--confirm]   (dry run by default; copies legacy goals into the active store)",
   "       cleo-goal tick   (reads the harness Stop JSON on stdin; writes JSON on stdout)",
@@ -218,6 +230,7 @@ const USAGE = [
   `       ${BLOCK_USAGE}`,
   `       ${UNBLOCK_USAGE}`,
   "       cleo-goal resume <slug>   (lift a budget/backstop hold whose confirmed amendment raised the limit; the next Stop drives it; other stops and OpenCode runs use /goal resume)",
+  "       cleo-goal takeover [<slug>] [--from <session>] [--harness <name>] [--session <id>] [--project <dir>]   (T428: this harness session takes a goal over from another session, in any harness, live or gone; answers with the hand-over. A holder seen in the last 30 minutes is replaced only when --from names it)",
   "       cleo-goal archive <slug> [--abort]   (T396: move a finished goal into goals-archive, history intact; --abort first aborts a stopped one; refuses a moving run, the goal's own worker and a goal with live children)",
   "       cleo-goal pending --json   (every kind:human criterion a live run still waits for, with the question to route; read-only)",
   "       cleo-goal approve <slug> --criterion <C-id> --run <runId> --lock <lock> --decision <cleo decision id>   (settle a kind:human criterion through a proven CLEO decision; reject takes the same flags)",
@@ -304,12 +317,13 @@ if (sub === "export") {
   // Read-only on every goal store. JSON only on stdout; errors on stderr.
   const verify = flag("--verify")
   const slug = flag("--slug")
-  const out = flag("--out")
+  const outArg = flag("--out")
+  const out = outArg && !outArg.startsWith("--") ? resolve(startedIn, outArg) : outArg
   if (verify !== undefined) {
     if (!verify || verify.startsWith("--")) usage()
     let text: string
     try {
-      text = readFileSync(verify, "utf8")
+      text = readFileSync(resolve(startedIn, verify), "utf8")
     } catch (error) {
       console.error(`ocg export --verify: cannot read ${verify}: ${why(error)}`)
       process.exit(1)
@@ -320,7 +334,7 @@ if (sub === "export") {
   }
   if (!argv.includes("--json") || (argv.includes("--slug") && (!slug || slug.startsWith("--"))) || (argv.includes("--out") && (!out || out.startsWith("--")))) usage()
   try {
-    const text = canonicalJson(exportGoals(root, slug === undefined ? {} : { slug }))
+    const text = exportSettled(root, slug === undefined ? {} : { slug })
     if (out === undefined) writeStdout(text)
     else {
       const target = assertOutsideStores(root, out)
@@ -332,6 +346,25 @@ if (sub === "export") {
   } catch (error) {
     console.error(`ocg export: ${why(error)}`)
     process.exit(1)
+  }
+}
+
+// T428: put one goal back from its export. One JSON object on stdout.
+if (sub === "import") {
+  const finish = argv[1] === "--finish"
+  const path = finish ? argv[2] : argv[1]
+  const rest = argv.slice(finish ? 3 : 2).filter((a, i, all) => a !== "--json" && a !== "--project" && all[i - 1] !== "--project" && (finish || a !== "--damaged"))
+  if (!path || (path.startsWith("-") && path !== "-") || rest.length || (finish && !SLUG_SHAPE.test(path))) usage()
+  try {
+    const result = finish ? finishImport(root, path!) : importGoal(root, readBundle(path === "-" ? path : resolve(startedIn, path!)), { damaged: argv.includes("--damaged") })
+    if (result.ok) {
+      const run = result.goals.some((goal) => goal.result !== "same") ? store.readRun(result.slug) : undefined
+      if (run) witnessStart(root, run)
+    } else console.error(`ocg import: ${result.reason}`)
+    answer(result, result.ok ? 0 : 1)
+  } catch (error) {
+    console.error(`ocg import: ${why(error)}`)
+    answer({ ok: false, code: "E_INTERNAL", reason: why(error) }, 1)
   }
 }
 
@@ -793,6 +826,42 @@ if (sub === "resume") {
   console.error(`ocg resume: resumed ${slug} (run ${state.runId})`)
   writeStdout(`${JSON.stringify({ ok: true, slug, runId: state.runId, status: state.status })}\n`)
   process.exit(0)
+}
+
+// T428: this harness session takes a goal over from the session that held it, whichever harness that was and whether or
+// not it still exists. One JSON object on stdout: the hand-over, or a refusal with its code.
+if (sub === "takeover") {
+  const usageLine = "usage: cleo-goal takeover [<slug>] [--from <the session it replaces>] [--harness <name>] [--session <this harness session's id>] [--project <dir>]"
+  const slug = argv[1] !== undefined && !argv[1].startsWith("-") ? argv[1] : undefined
+  const refuseTakeover = (code: string, reason: string, exit: number, more: object = {}): never => {
+    console.error(`ocg takeover: ${reason}`)
+    return answer({ ok: false, code, reason, ...more }, exit)
+  }
+  const named: Record<string, string> = {}
+  for (let i = slug === undefined ? 1 : 2; i < argv.length; i++) {
+    const name = argv[i]!
+    if (name === "--json") continue
+    const value = argv[++i]?.trim()
+    if (!["--from", "--harness", "--session", "--project"].includes(name) || !value || value.startsWith("--")) refuseTakeover("E_USAGE", `${name} is not understood here; ${usageLine}`, 2)
+    named[name.slice(2)] = value!
+  }
+  if (slug !== undefined && !SLUG_SHAPE.test(slug)) refuseTakeover("E_USAGE", `"${slug}" is not a goal id; ${usageLine}`, 2)
+  try {
+    if (slug !== undefined) readTier(store, slug, false)
+    const amendments = new AmendmentStore(ownerStatePath(root, store.roots, ".owner-amendments.json"), ownerStateReadPaths(root, store.roots, ".owner-amendments.json").slice(1))
+    const result = takeoverCommand({ store, env: process.env, slug, from: named.from, harness: named.harness, session: named.session, startedIn, amending: (goal) => amendments.all().some((p) => p.slug === goal && p.status === "executing") })
+    if (!result.ok) {
+      const { code, reason, ok: _ok, ...more } = result
+      refuseTakeover(code, reason, 1, more)
+    } else {
+      const run = store.readRun(result.slug)
+      if (result.changed && run) witnessStart(root, run)
+      console.error(`ocg takeover: ${result.changed ? `this ${result.to.harness} session now holds` : "this session already holds"} ${result.slug} (run ${result.runId})`)
+      answer(result, 0)
+    }
+  } catch (error) {
+    refuseTakeover(error instanceof GoalStateError ? error.code : "E_INTERNAL", why(error), 1)
+  }
 }
 
 // T396: the owner's archive from any harness, through the same state machine as OpenCode's /goal archive: a terminal

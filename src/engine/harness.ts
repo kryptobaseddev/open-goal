@@ -402,6 +402,11 @@ export function tickAdapter(env: Record<string, string | undefined> = process.en
           : !otherAgent && marked(env, T3CODE_THREAD_ENV)
             ? tickAdapterFor("t3code")
             : tickAdapterFor("unknown")
+  return withDeclaredDriver(base, env)
+}
+
+/** T401: `base`, continued by the driver the environment declares when it cannot continue itself. */
+export function withDeclaredDriver(base: HarnessAdapter, env: Record<string, string | undefined>): HarnessAdapter {
   const declared = declaredDriver(env)
   if (base.capabilities.continuation || !declared) return base
   return declared.driver ? withDriver(base, declared.driver) : { ...base, continuationError: declared.error }
