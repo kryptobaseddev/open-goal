@@ -201,7 +201,7 @@ const store = (() => {
 // T428: a goal whose import was stopped half way is on disk but not in its place, so no command would find it. Said by every
 // command an agent runs; the hot and background paths stay as they are.
 if (store && !["tick", "active", "drive", "await", "mcp"].includes(sub ?? ""))
-  for (const { slug, command } of interruptedImports(root)) console.error(`ocg: an import of goal "${slug}" was stopped half way; nothing is lost. Finish it with: ${command}`)
+  for (const { message } of interruptedImports(root)) console.error(`ocg: ${message}`)
 const PROGRESS_USAGE = "cleo-goal progress --summary <text> [--next <text>] [--session <harness session id>]"
 const BLOCK_USAGE = 'cleo-goal block --key <key> --reason "<why it is blocked>" [--needs decision|credential|access|external] [--session <harness session id>]'
 const UNBLOCK_USAGE = "cleo-goal unblock [--session <harness session id>]"
@@ -214,7 +214,7 @@ const USAGE = [
   "       cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]",
   "       cleo-goal export --json [--slug <slug>] [--out <file>] [--project <dir>]   (read-only bundle of every goal folder)",
   "       cleo-goal export --verify <bundle>   (exit 1 on any mismatch with the disk)",
-  "       cleo-goal import <bundle | -> | --finish <slug> [--project <dir>]   (T428: restore one goal from export --json --slug, or finish an import that was stopped; refuses when this project holds a newer revision or another run, and moves what it replaces to goals-archive/.replaced)",
+  "       cleo-goal import <bundle | -> [--damaged] | --finish <slug> [--project <dir>]   (T428: restore one goal from export --json --slug, or finish an import that was stopped; refuses when this project holds a newer revision or another run, and moves what it replaces to goals-archive/.replaced)",
   "       cleo-goal children <lead slug> [--min N]   (T398: exit 0 only when every worker goal of the lead's run is complete, at least N of them; read-only; one JSON line {ok, code?})",
   "       cleo-goal migrate [--confirm]   (dry run by default; copies legacy goals into the active store)",
   "       cleo-goal tick   (reads the harness Stop JSON on stdin; writes JSON on stdout)",
@@ -351,18 +351,12 @@ if (sub === "export") {
 
 // T428: put one goal back from its export. One JSON object on stdout.
 if (sub === "import") {
-  if (argv[1] === "--finish") {
-    const slug = argv[2]
-    if (!slug || !SLUG_SHAPE.test(slug)) usage()
-    const result = finishImport(root, slug!)
-    if (!result.ok) console.error(`ocg import: ${result.reason}`)
-    answer(result, result.ok ? 0 : 1)
-  }
-  const path = argv[1]
-  const rest = argv.slice(2).filter((a, i, all) => a !== "--json" && a !== "--project" && all[i - 1] !== "--project")
-  if (!path || (path.startsWith("-") && path !== "-") || rest.length) usage()
+  const finish = argv[1] === "--finish"
+  const path = finish ? argv[2] : argv[1]
+  const rest = argv.slice(finish ? 3 : 2).filter((a, i, all) => a !== "--json" && a !== "--project" && all[i - 1] !== "--project" && (finish || a !== "--damaged"))
+  if (!path || (path.startsWith("-") && path !== "-") || rest.length || (finish && !SLUG_SHAPE.test(path))) usage()
   try {
-    const result = importGoal(root, readBundle(path === "-" ? path : resolve(startedIn, path!)))
+    const result = finish ? finishImport(root, path!) : importGoal(root, readBundle(path === "-" ? path : resolve(startedIn, path!)), { damaged: argv.includes("--damaged") })
     if (result.ok) {
       const run = result.goals.some((goal) => goal.result !== "same") ? store.readRun(result.slug) : undefined
       if (run) witnessStart(root, run)

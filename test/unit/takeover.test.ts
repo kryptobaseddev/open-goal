@@ -401,7 +401,7 @@ describe("cleo-goal export and import of one goal (T428)", () => {
     rmSync(f.dir("move-me"), { recursive: true })
     const outside = join(f.root, ".home", "outside")
     mkdirSync(outside)
-    for (const files of [[{ path: "a", symlink: outside }, { path: "a/b", symlink: "x" }], [{ path: "/abs", symlink: "x" }], [{ path: "a/../../b", symlink: "x" }]]) {
+    for (const files of [[{ path: "a", symlink: outside }, { path: "a/b", symlink: "x" }], [{ path: "a", symlink: outside }, { path: "A/b", symlink: "x" }], [{ path: "\u00e9", symlink: outside }, { path: "e\u0301/b", symlink: "x" }], [{ path: "/abs", symlink: "x" }], [{ path: "a/../../b", symlink: "x" }]]) {
       const bundle = JSON.parse(copy)
       bundle.goals[0].files.push(...files)
       expect(f.bin(["import", "-"], f.env, JSON.stringify(bundle)).json.code).toBe("E_IMPORT_BUNDLE")
@@ -430,6 +430,82 @@ describe("cleo-goal export and import of one goal (T428)", () => {
     expect(exported(f).json.goals).toEqual(JSON.parse(newest).goals)
     expect(f.bin(["status", "--json"], f.env).err).not.toContain("--finish")
     expect(f.bin(["import", "--finish", "move-me"], f.env).json.code).toBe("E_IMPORT_NONE")
+  }, 60_000)
+
+  test("a stopped import that the goal has overtaken is never offered or put back", () => {
+    const f = project()
+    f.start("codex", "s")
+    const copies = [exported(f).out]
+    for (const note of ["one", "two"]) {
+      f.bin(["progress", "--summary", note, "--session", "s"], f.shell("codex", "s"))
+      copies.push(exported(f).out)
+    }
+    const at = join(f.root, ".home", "copy.json")
+    const killed = (copy: string) => {
+      rmSync(f.dir("move-me"), { recursive: true, force: true })
+      expect(importGoal(f.root, copies[0]!).ok).toBe(true)
+      writeFileSync(at, copy)
+      const script = `import { importGoal } from ${JSON.stringify(join(import.meta.dir, "../../src/cli/import.ts"))}; import { readFileSync } from "node:fs"; importGoal(process.argv[1], readFileSync(process.argv[2], "utf8"), { moved: () => process.kill(process.pid, "SIGKILL") })`
+      expect(spawnSync(process.execPath, ["-e", script, f.root, at]).signal).toBe("SIGKILL")
+    }
+    const stages = () => readdirSync(join(f.root, ".cleo")).filter((name) => name.startsWith(".goal-import-ready"))
+    // two stages of one run: the newest is taken, the other is moved aside
+    killed(copies[2]!)
+    const newest = stages()[0]!
+    renameSync(join(f.root, ".cleo", newest), join(f.root, ".home", newest))
+    killed(copies[1]!)
+    renameSync(join(f.root, ".home", newest), join(f.root, ".cleo", newest))
+    expect(stages()).toHaveLength(2)
+    expect(f.bin(["import", "--finish", "move-me"], f.env).json.ok).toBe(true)
+    expect(f.run().progress?.note).toBe("two")
+    expect(stages()).toEqual([])
+    // the same import run again clears the stage it overtook
+    killed(copies[2]!)
+    expect(f.bin(["import", at], f.env).json.ok).toBe(true)
+    expect(stages()).toEqual([])
+    // a stage left behind by any other way stays out once the run is archived
+    killed(copies[2]!)
+    const stage = stages()[0]!
+    renameSync(join(f.root, ".cleo", stage), join(f.root, ".home", stage))
+    expect(f.bin(["import", at], f.env).json.ok).toBe(true)
+    f.edit((run) => Object.assign(run, { status: "paused", reason: "paused by you", activeSince: null }))
+    expect(f.bin(["archive", "move-me", "--abort"], f.env).code).toBe(0)
+    renameSync(join(f.root, ".home", stage), join(f.root, ".cleo", stage))
+    expect(f.bin(["status", "--json"], f.env).err).not.toContain("--finish")
+    expect(f.bin(["import", "--finish", "move-me"], f.env).json).toMatchObject({ ok: false, code: "E_IMPORT_NEWER", reason: expect.stringContaining("goals-archive") })
+    expect(existsSync(f.dir("move-me"))).toBe(false)
+  }, 60_000)
+
+  test("an import that is still running is not called stopped", () => {
+    const f = project()
+    f.start("codex", "s")
+    const first = exported(f).out
+    f.bin(["progress", "--summary", "one", "--session", "s"], f.shell("codex", "s"))
+    const newest = exported(f).out
+    rmSync(f.dir("move-me"), { recursive: true })
+    importGoal(f.root, first)
+    let said = ""
+    let finish: { code?: string } = {}
+    expect(importGoal(f.root, newest, { moved: () => {
+      said = f.bin(["status", "--json"], f.env).err
+      finish = f.bin(["import", "--finish", "move-me"], f.env).json
+    } }).ok).toBe(true)
+    expect(said).toContain("is running")
+    expect(finish.code).toBe("E_IMPORT_RUNNING")
+  }, 60_000)
+
+  test("a damaged copy further on replaces a good goal only when told to", () => {
+    const f = project()
+    f.start("codex", "s")
+    const good = exported(f).out
+    f.bin(["progress", "--summary", "one", "--session", "s"], f.shell("codex", "s"))
+    writeFileSync(join(f.dir("move-me"), "ledger.jsonl"), "")
+    const bad = exported(f).out
+    rmSync(f.dir("move-me"), { recursive: true })
+    importGoal(f.root, good)
+    expect(f.bin(["import", "-"], f.env, bad).json.code).toBe("E_IMPORT_DAMAGED")
+    expect(exported(f).json.goals).toEqual(JSON.parse(good).goals)
+    expect(f.bin(["import", "-", "--damaged"], f.env, bad).json).toMatchObject({ ok: true, goals: [{ result: "replaced" }] })
   }, 60_000)
 
   test("files only the replaced folder had are named", () => {

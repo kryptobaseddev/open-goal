@@ -2,12 +2,12 @@
 // byte. It never replaces newer work or another run, and what it replaces is moved aside, never deleted. The new folder is
 // written whole beside the store first; an import stopped between the two renames is finished with `import --finish`.
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
-import { dirname, isAbsolute, join, normalize, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, normalize, sep } from "node:path"
 import { SLUG_SHAPE } from "../engine/start"
 import { why } from "../util/why"
 import { canonicalJson, embeddedMismatches, EXPORT_FORMAT, EXPORT_SCHEMA_VERSION, type ExportBundle, type ExportGoal, type ExportHead, exportHead, exportRoots, type ListedFile, PRIMARY_FILES, type RawFile, readGoalFolder, type RootKind, runIn } from "./export"
 
-export type ImportCode = "E_IMPORT_BUNDLE" | "E_IMPORT_NEWER" | "E_IMPORT_ROOT" | "E_IMPORT_NONE"
+export type ImportCode = "E_IMPORT_BUNDLE" | "E_IMPORT_NEWER" | "E_IMPORT_ROOT" | "E_IMPORT_DAMAGED" | "E_IMPORT_NONE" | "E_IMPORT_RUNNING"
 export type ImportedGoal = {
   dir: string
   result: "restored" | "same" | "replaced"
@@ -47,13 +47,17 @@ function newerOnDisk(disk: ExportGoal, goal: ExportGoal): string | undefined {
   return undefined
 }
 
+/** One name for every spelling a disk may take for the same file: macOS and Windows ignore case, macOS also the Unicode form. */
+const fold = (path: string) => path.normalize("NFD").toUpperCase().toLowerCase().normalize("NFD")
+
 /** What is wrong with the paths a bundle names: every one must stay inside the goal folder, links included. */
 function unsafePath(goal: ExportGoal): string | undefined {
-  const files = filesOf(goal)
-  return [...files.keys()].find((path) => {
+  const paths = [...filesOf(goal).keys()]
+  const files = new Set(paths.map(fold))
+  return paths.find((path) => {
     if (!path || isAbsolute(path) || normalize(path) !== path || path.split(sep).includes("..")) return true
     const parts = path.split(sep)
-    return parts.some((_, i) => i > 0 && files.has(parts.slice(0, i).join(sep)))
+    return parts.some((_, i) => i > 0 && files.has(fold(parts.slice(0, i).join(sep))))
   })
 }
 
@@ -82,38 +86,111 @@ function check(roots: Map<RootKind, Root>, root: Root, goal: ExportGoal): { refu
   return { disk, same: false }
 }
 
-const READY = /^\.goal-import-ready-(canonical|canonical-archive|legacy|legacy-archive)-(\d+)-([a-z0-9][a-z0-9-]*)$/
+const READY = /^\.goal-import-ready-(canonical|canonical-archive|legacy|legacy-archive)-(\d+)-(\d+)-([a-z0-9][a-z0-9-]*)$/
+/** An import has long ended after this, even if another process now has its number. */
+const IMPORTING_MS = 10 * 60_000
 
-/** Imports that stopped after the old folder was moved away and before the new one was in place. */
-export function interruptedImports(root: string): Array<{ slug: string; stage: string; target: string; command: string }> {
-  return exportRoots(root).flatMap(({ kind, abs }) => {
-    const parent = dirname(abs)
+type Stage = { root: Root; path: string; slug: string; goal: ExportGoal; running: boolean }
+
+/** The whole goal folders that imports wrote and did not put in place. */
+function stages(root: string): Stage[] {
+  return exportRoots(root).flatMap((store) => {
+    const parent = dirname(store.abs)
     if (!existsSync(parent)) return []
     return readdirSync(parent).flatMap((name) => {
-      const found = READY.exec(name)
-      if (!found || found[1] !== kind) return []
-      const target = join(abs, found[3]!)
-      return existsSync(target) ? [] : [{ slug: found[3]!, stage: join(parent, name), target, command: `cleo-goal import --finish ${found[3]}` }]
+      const [, kind, pid, at, slug] = READY.exec(name) ?? []
+      if (kind !== store.kind || !slug) return []
+      const goal = { ...readGoalFolder({ ...store, abs: parent }, name, [], false), slug }
+      return [{ root: store, path: join(parent, name), slug, goal, running: Date.now() - Number(at) < IMPORTING_MS && alive(Number(pid)) }]
     })
   })
 }
 
-/** Put the folder of an interrupted import in place. */
-export function finishImport(root: string, slug: string): ImportResult {
-  const waiting = interruptedImports(root).filter((entry) => entry.slug === slug)
-  if (!waiting.length) return { ok: false, code: "E_IMPORT_NONE", reason: `no import of goal "${slug}" waits to be finished here` }
-  const goals = waiting.map(({ stage, target }) => {
-    if (!existsSync(target)) {
-      mkdirSync(dirname(target), { recursive: true })
-      renameSync(stage, target)
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM"
+  }
+}
+
+const revisionOf = (goal: ExportGoal) => runOf(goal)?.revision ?? 0
+/** The newest stage per place that may still be put there; with the refusals of the others. */
+function waiting(root: string, slug?: string): { ready: Stage[]; refusal?: string } {
+  const roots = new Map(exportRoots(root).map((entry) => [entry.kind, entry]))
+  const ready = new Map<string, Stage>()
+  let refusal: string | undefined
+  for (const stage of stages(root)) {
+    if ((slug !== undefined && stage.slug !== slug) || existsSync(join(stage.root.abs, stage.slug))) continue
+    const checked = check(roots, stage.root, stage.goal)
+    if ("refusal" in checked) {
+      refusal = checked.refusal
+      continue
     }
-    return { dir: target, result: "restored" as const, head: exportHead(target) ?? null }
+    const key = `${stage.root.kind}/${stage.slug}`
+    const other = ready.get(key)
+    if (!other || revisionOf(stage.goal) > revisionOf(other.goal)) ready.set(key, stage)
+  }
+  return { ready: [...ready.values()], ...(refusal ? { refusal } : {}) }
+}
+
+/** Imports that stopped, or still are, between moving the old folder away and putting the new one in place. */
+export function interruptedImports(root: string): Array<{ slug: string; running: boolean; command: string; message: string }> {
+  return waiting(root).ready.map(({ slug, running }) => {
+    const command = `cleo-goal import --finish ${slug}`
+    return { slug, running, command, message: running ? `an import of goal "${slug}" is running; try again in a moment` : `an import of goal "${slug}" was stopped half way; nothing is lost. Finish it with: ${command}` }
   })
-  return { ok: true, slug, goals }
+}
+
+/** A free place for a folder that is moved aside. */
+function asidePath(roots: Map<RootKind, Root>, kind: RootKind, slug: string, now: number): { root: Root; path: string } {
+  const archive = roots.get(kind.startsWith("legacy") ? "legacy-archive" : "canonical-archive") ?? roots.get("legacy-archive")!
+  for (let n = 0; ; n++) {
+    const root = { ...archive, abs: join(archive.abs, ".replaced", n ? `${now}-${n}` : String(now)) }
+    if (existsSync(join(root.abs, slug))) continue
+    mkdirSync(root.abs, { recursive: true })
+    return { root, path: join(root.abs, slug) }
+  }
+}
+
+/** Move the stages aside that the goal now in place has overtaken, so none is offered later. */
+function clearStages(root: string, placed: ExportGoal, now: number): void {
+  const roots = new Map(exportRoots(root).map((entry) => [entry.kind, entry]))
+  for (const stage of stages(root)) {
+    if (stage.running || stage.slug !== placed.slug || stage.root.kind !== placed.rootKind || runOf(stage.goal)?.runId !== runOf(placed)?.runId || revisionOf(stage.goal) > revisionOf(placed)) continue
+    try {
+      renameSync(stage.path, asidePath(roots, stage.root.kind, stage.slug, now).path)
+    } catch {
+      // another import moved it
+    }
+  }
+}
+
+/** Put the folder of an interrupted import in place, checked like any import. */
+export function finishImport(root: string, slug: string, now = Date.now()): ImportResult {
+  const { ready, refusal } = waiting(root, slug)
+  if (ready.some((stage) => stage.running)) return { ok: false, code: "E_IMPORT_RUNNING", reason: `the import of goal "${slug}" is still running` }
+  const goals: ImportedGoal[] = []
+  for (const { root: target, path, goal } of ready) {
+    const dir = join(target.abs, slug)
+    try {
+      mkdirSync(target.abs, { recursive: true })
+      renameSync(path, dir)
+    } catch (error) {
+      // Another --finish was quicker.
+      if (existsSync(dir)) continue
+      throw error
+    }
+    clearStages(root, goal, now)
+    goals.push({ dir: `${target.rel}/${slug}`, result: "restored", head: exportHead(dir) ?? null })
+  }
+  if (goals.length) return { ok: true, slug, goals }
+  return refusal ? { ok: false, code: "E_IMPORT_NEWER", reason: `the stopped import of goal "${slug}" is out of date and was left where it is: ${refusal}` } : { ok: false, code: "E_IMPORT_NONE", reason: `no import of goal "${slug}" waits to be finished here` }
 }
 
 /** Restore the goal of a one-goal export into this project. Checked whole before anything is written. `moved` is for tests. */
-export function importGoal(root: string, text: string, options: { now?: number; staged?: () => void; moved?: () => void } = {}): ImportResult {
+export function importGoal(root: string, text: string, options: { now?: number; /** Replace a good goal with a damaged copy. */ damaged?: boolean; staged?: () => void; moved?: () => void } = {}): ImportResult {
   const now = options.now ?? Date.now()
   const refuse = (code: ImportCode, reason: string): ImportResult => ({ ok: false, code, reason })
   let bundle: ExportBundle
@@ -144,15 +221,18 @@ export function importGoal(root: string, text: string, options: { now?: number; 
     const dir = join(target.abs, slug)
     const done = (result: ImportedGoal["result"], more: Partial<ImportedGoal> = {}) => goals.push({ dir: `${target.rel}/${slug}`, result, head: exportHead(dir) ?? null, ...more })
     const partial = join(dirname(target.abs), `.goal-import-partial-${process.pid}-${now}-${slug}`)
-    const stage = join(dirname(target.abs), `.goal-import-ready-${goal.rootKind}-${now}-${slug}`)
+    const stage = join(dirname(target.abs), `.goal-import-ready-${goal.rootKind}-${process.pid}-${now}-${slug}`)
     let keep = false
     try {
-      for (const file of filesOf(goal).values()) {
+      // Links last, so that nothing is ever written through one.
+      for (const file of [...filesOf(goal).values()].sort((a, b) => Number("symlink" in a) - Number("symlink" in b))) {
         const path = join(partial, file.path)
         mkdirSync(dirname(path), { recursive: true })
         if ("symlink" in file) symlinkSync(file.symlink, path)
         else writeFileSync(path, bytes(file), { mode: 0o600, flush: true })
       }
+      const written = { ...readGoalFolder({ ...target, abs: dirname(partial) }, basename(partial), [], false), slug }
+      if (contentOf(written) !== contentOf(goal)) return refuse("E_IMPORT_BUNDLE", "this disk cannot hold the export exactly (two of its names are one here); nothing was restored")
       options.staged?.()
       // The goal may have moved on while the copy was written: look again right before the swap.
       const checked = check(roots, target, goal)
@@ -161,17 +241,18 @@ export function importGoal(root: string, text: string, options: { now?: number; 
         done("same")
         continue
       }
+      const damage = exportHead(partial)?.damage
+      if (checked.disk && damage && !options.damaged && !exportHead(dir)?.damage)
+        return refuse("E_IMPORT_DAMAGED", `${target.rel}/${slug} was left as it is: the export is damaged (${damage}) and the goal there is not. --damaged replaces it all the same`)
       mkdirSync(target.abs, { recursive: true })
       renameSync(partial, stage)
       if (!checked.disk) {
         renameSync(stage, dir)
+        clearStages(root, goal, now)
         done("restored")
         continue
       }
-      const archive = roots.get(goal.rootKind.startsWith("legacy") ? "legacy-archive" : "canonical-archive") ?? roots.get("legacy-archive")!
-      const replaced = { ...archive, abs: join(archive.abs, ".replaced", String(now)) }
-      const replacedTo = join(replaced.abs, slug)
-      mkdirSync(replaced.abs, { recursive: true })
+      const { root: replaced, path: replacedTo } = asidePath(roots, goal.rootKind, slug, now)
       renameSync(dir, replacedTo)
       // Nobody can write to it by its name any more. A write that came in since the check wins: put it back.
       if (contentOf(readGoalFolder(replaced, slug, [], false)) !== contentOf(checked.disk) && !existsSync(dir)) {
@@ -185,6 +266,7 @@ export function importGoal(root: string, text: string, options: { now?: number; 
       } catch (error) {
         throw new Error(`the restored goal could not be put in place (${why(error)}); it is whole at ${stage}, and the folder it replaces at ${replacedTo}`)
       }
+      clearStages(root, goal, now)
       const held = filesOf(goal)
       const only = [...filesOf(checked.disk).keys()].filter((path) => !held.has(path))
       done("replaced", { replacedTo, ...(only.length ? { onlyInReplaced: only } : {}) })
