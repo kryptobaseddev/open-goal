@@ -80,7 +80,14 @@ test("dist/status.d.ts is the self-contained declaration and imports nothing", (
   expect(dts).not.toMatch(/\bfrom\s*["']|\bimport\s*\(|\/\/\/\s*<reference/)
 })
 
-test("a NodeNext consumer of the packed package type-checks against @cleocode/goal/status, and readStatus is not any", () => {
+test("no published declaration names a file outside dist, whose source a consumer's tsc would check", () => {
+  for (const name of readdirSync(join(ROOT, "dist")).filter((file) => file.endsWith(".d.ts"))) {
+    const named = [...readFileSync(join(ROOT, "dist", name), "utf8").matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*|\bpath\s*=\s*)["']([^"']+)["']/g)].map((match) => match[1]!)
+    expect(named.filter((path) => path !== "./status.js"), name).toEqual([])
+  }
+})
+
+test("a NodeNext consumer of the packed package type-checks against @cleocode/goal/status and /tick, and neither is any", () => {
   const packed = spawnSync("npm", ["pack", "--ignore-scripts", "--pack-destination", scratch], { cwd: ROOT, encoding: "utf8" })
   expect(packed.status).toBe(0)
   const tarball = readdirSync(scratch).find((name) => name.endsWith(".tgz"))!
@@ -103,7 +110,12 @@ test("a NodeNext consumer of the packed package type-checks against @cleocode/go
       "one.schemaVersion",
       "// @ts-expect-error readStatus needs the project root",
       "await readStatus()",
-      "export { version, schema, code }",
+      'import { tick, type TickOptions } from "@cleocode/goal/tick"',
+      'const options: TickOptions = { projectRoot: "/project", env: {}, log: (line) => void line.length }',
+      'const said: string = await tick("{}", options)',
+      "// @ts-expect-error tick needs its options (fails if tick were any)",
+      'await tick("{}")',
+      "export { version, schema, code, said }",
       "",
     ].join("\n"),
   )

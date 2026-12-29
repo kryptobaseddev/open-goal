@@ -35,9 +35,9 @@ export type TickOptions = {
   cleo?: CleoReader
   /** Each line the bin writes to stderr, as it happens; default dropped. */
   log?: (line: string) => void
-  /** Recovery for dead detached wait evaluators; tests may inject the same seam. */
-  revive?: typeof reviveWaits
 }
+/** Recovery for dead detached wait evaluators, for tests to replace; not part of the published options. */
+type TickSeams = { revive?: typeof reviveWaits }
 
 /** What one tick prints on stdout, exactly (empty when no goal is live), and its exit code; its stderr lines went to log. */
 export type TickOutput = { stdout: string; exit: 0 }
@@ -63,7 +63,7 @@ function workspaceOf(store: Store, slug: string, root: string): string[] {
 }
 
 /** One Stop tick for projectRoot; origin is the deadline's clock when the dispatcher states none (the bin's process start, or the call's entry). */
-export async function runTick(stdinJson: string, { projectRoot, env = process.env, log = () => {}, revive = reviveWaits }: TickOptions, origin = Date.now()): Promise<TickOutput> {
+export async function runTick(stdinJson: string, { projectRoot, env = process.env, log = () => {}, revive = reviveWaits }: TickOptions & TickSeams, origin = Date.now()): Promise<TickOutput> {
   // T210: a Stop hook that fires inside a headless verifier round (`claude -p`, `codex exec`) reaches this code with the
   // round's environment, which carries OCGOAL_VERIFIER_CHILD=1. It must start no nested tick: the outer tick still holds the
   // run in `verifying`, and a second writer here would turn the outer tick's own completion into a refused stale write.

@@ -12,6 +12,10 @@ A goal outlives its session. Any session in Claude Code, Codex, Antigravity, Kim
 - **CLEO is told after every change of a goal (T429, #239).** Each `cleo-goal` command that writes, the Stop tick and the OpenCode engine start `cleo goal store <slug>` in the background after their last write, so CLEO's own copy does not wait for the next Stop. One call at a time per goal, one more when the goal changed meanwhile. It cannot delay or fail the command. A CLEO that does not know the verb is asked once per installed version.
 - **One goal can be exported while it runs and put back (T428, #238).** `cleo-goal export --json --slug` now reads until nothing changes under it, names the run, holder, revision and the owner's words in `head`, and says in `head.damage` when the run, its contract or the start of its history is lost. `cleo-goal import` restores it byte for byte, never over newer work; an import that was killed half way is named by the next command and finished with `--finish`.
 
+### Fixed
+
+- **The published types name nothing in `src` (T429, #239).** `dist/tick.d.ts` had pointed at the TypeScript source since 0.14.10, so a consumer's `tsc` checked OpenGoal's own files. It declares its types in full again, `dist/tui.d.ts` does too, and a test type-checks both exports from the packed package.
+
 ## 0.14.10 — 2026-12-29
 
 A wait keeps working when its background checker dies. A project's next Stop, or `cleo-goal await --revive`, starts a new checker, and the goal still resumes exactly once (T425). A project where no session stops any more needs CLEO's scheduled check, which is not released yet (CLEO T16038).
