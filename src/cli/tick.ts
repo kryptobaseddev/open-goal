@@ -9,6 +9,7 @@
 import { realpathSync } from "node:fs"
 import { resolve } from "node:path"
 import type { CleoReader } from "../engine/cleo-rollup"
+import { hintOnChange } from "./store-hint"
 import { resetContractProvider } from "../contract/provider"
 import { reviveWaits } from "../engine/goal-wait"
 import { Store } from "../engine/store"
@@ -79,6 +80,7 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
   try {
     const root = projectRoot
     const store = new Store(root, undefined, { log, contract: { projectRoot: root, onWarning: (message) => log(`ocg tick: goal.yaml warning: ${message}`) } })
+    hintOnChange(store, env)
     try {
       for (const revived of revive(store, { ...env })) {
         if (revived.result === "failed") log(`ocg tick: could not revive ${revived.slug}/${revived.waitId}/${revived.generation}: ${revived.reason}`)

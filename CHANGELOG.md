@@ -5,6 +5,7 @@
 ### Added
 
 - **A goal moves to any harness session with one command (T428).** `cleo-goal takeover` lets a session in Claude Code, Codex, Antigravity, Kimi or Pi go on with a goal another session held, whether that session ended, was killed or ran in another harness. Until now only OpenCode's `/goal rebind` could move one, so a goal was stranded when its session ended. The run keeps its id, criteria, evidence, history and usage; the old session no longer drives it; the answer tells the new agent the goal, its progress and the next step. A session seen in the last 30 minutes is replaced only when named. A goal that stood still with no session at work is no longer charged that time once it is taken up again.
+- **CLEO is told after every change of a goal (T429).** Each `cleo-goal` command that writes, the Stop tick and the OpenCode engine start `cleo goal store <slug>` in the background after their last write, so CLEO's own copy does not wait for the next Stop. One call at a time per goal, one more when the goal changed meanwhile. It cannot delay or fail the command. A CLEO that does not know the verb is asked once per installed version.
 - **One goal can be exported while it runs and put back (T428).** `cleo-goal export --json --slug` now reads until nothing changes under it, names the run, holder, revision and the owner's words in `head`, and refuses to export a damaged goal. `cleo-goal import` restores it byte for byte, never over newer work.
 
 ## 0.14.10 — 2026-12-29

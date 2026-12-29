@@ -132,6 +132,9 @@ export class Store {
   private readonly logLine: (line: string) => void
   /** T307: how readContract parses: the ADR projection root and where YAML warnings go; absent means the working directory and process.emitWarning, as always. */
   private readonly contractOptions: Pick<ParseOptions, "projectRoot" | "onWarning">
+  /** T429: called after a run or its ledger was written, with the goal's slug; it must not throw or wait. */
+  onChange?: (slug: string) => void
+
   constructor(readonly root: string, roots: StoreRoots = resolveStoreRoots(root), options: { log?: (line: string) => void; contract?: Pick<ParseOptions, "projectRoot" | "onWarning"> } = {}) {
     this.roots = roots
     this.goalsDir = roots.goals
@@ -416,6 +419,7 @@ export class Store {
     state.writtenAt = now
     state.writtenBy = writtenBy
     this.lastRunWrite.set(path, { bytes, state: JSON.stringify(state) })
+    this.onChange?.(slug)
     return { written: true, revision: next }
   }
 
@@ -584,6 +588,7 @@ export class Store {
       // absent or unreadable file: append as before
     }
     appendFileSync(path, `${prefix}${JSON.stringify({ t: Date.now(), ...event })}\n`, { mode: 0o600 })
+    this.onChange?.(slug)
   }
 
   readLedger(slug: string, limit = 50): LedgerEvent[] {
