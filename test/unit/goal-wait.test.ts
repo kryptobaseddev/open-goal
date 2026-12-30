@@ -7,7 +7,7 @@ import type { GoalExternalWait, GoalWaitOutcome } from "../../src/contract/goal-
 import { initialRun, type RunState } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
 import { decide } from "../../src/engine/loop"
-import { scheduleWait } from "../../src/engine/worker-tools"
+import { scheduleWait, type WorkerToolHost } from "../../src/engine/worker-tools"
 import { applyWait, awaitWait, cancelWaitMirror, claimMarker, TAKEOVER_LOCK_STALE_MS, cleoCliMirror, markerStaleMs, type WaitPorts, continueAfterResume, evaluateWait, mirrorFromEnv, nextDelay, noopMirror, resumeWait, reviveWaits, spawnAwait, storePorts, validateDescriptor, waitLine, waitStallOf, type CleoWaitMirror, type WaitExec } from "../../src/engine/goal-wait"
 import { goalState } from "../../src/cli/goal-state"
 import { runTick } from "../../src/cli/tick"
@@ -104,7 +104,15 @@ for (const [kind, fields] of Object.entries(KINDS)) {
 test("T408: mbx and decision waits resolve to an unsupported error outcome; every gh/cleo call is an argv through the seam", async () => {
   for (const kind of ["mbx", "decision"]) {
     const p = project()
-    const wait = register(p, KINDS[kind]!)
+    // T454: it is not registered any more; one an older version registered still ends.
+    const given = descriptor(p.run, KINDS[kind]!)
+    expect(validateDescriptor(given, p.run, 1_000)).toMatchObject({ ok: false, code: "E_WAIT_UNSUPPORTED", reason: expect.stringContaining("kinds that work: timer, ci, pr, review, issue, release, check, task") })
+    expect(() => scheduleWait({} as WorkerToolHost, p.run, { descriptor: given })).toThrow("E_WAIT_UNSUPPORTED")
+    const wait = { ...given, createdAt: 1_000, checks: 0, nextCheckAt: 1_000 } as unknown as GoalExternalWait
+    applyWait(p.run, wait, 1_000)
+    expect(storePorts(p.store, "demo").write(p.run, [waitLine(wait)])).toBe(true)
+    const c = clock()
+    expect(await awaitWait({ ports: storePorts(p.store, "demo"), waitId: wait.waitId, generation: wait.generation, exec: GREEN.exec, now: c.now, sleep: c.sleep })).toMatchObject({ result: "resolved", outcome: { outcome: "error" } })
     const evaluation = await evaluateWait(wait, GREEN.exec)
     expect(evaluation).toMatchObject({ state: "terminal", outcome: "error" })
     expect(String((evaluation as { error?: string }).error)).toContain("unsupported")

@@ -45,6 +45,8 @@ test("T408 CLI: wait registers a descriptor, await evaluates it through gh and r
   // Validation and session refusals write nothing.
   const badGeneration = ocg(root, env, ["wait", "demo", "--descriptor", descriptor("w1", 2), "--no-await"])
   expect(badGeneration).toMatchObject({ code: 1, body: { ok: false, code: "E_WAIT_INVALID", currentGeneration: 0 } })
+  const mail = ocg(root, env, ["wait", "demo", "--descriptor", JSON.stringify({ ...JSON.parse(descriptor("w1", 1)), kind: "mbx", ref: "m1", refKind: "thread", awaits: "reply" }), "--no-await"])
+  expect(mail).toMatchObject({ code: 1, body: { ok: false, code: "E_WAIT_UNSUPPORTED", reason: expect.stringContaining("kinds that work: timer, ci") } })
   const otherSession = ocg(root, { ...env, CLAUDE_CODE_SESSION_ID: "s2" }, ["wait", "demo", "--descriptor", descriptor("w1", 1), "--no-await"])
   expect(otherSession).toMatchObject({ code: 1, body: { ok: false, code: "E_WAIT_SESSION" } })
   expect(store.readRun("demo")!.status).toBe("running")

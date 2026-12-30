@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { callMcpTool } from "../../src/cli/mcp"
 import { finishMove, splitGoal } from "../../src/cli/move"
 import { parseContract } from "../../src/contract/provider"
 import { heldSteps } from "../../src/engine/prerequisites"
@@ -533,6 +534,31 @@ describe("split and combine keep the order of steps (T446)", () => {
     f.edit("a", (run) => { run.steps.S2 = "done" })
     expect(step()).toMatchObject({ ok: true })
     expect(f.bin(["progress", "--summary", "n", "--step", "S3"], "n").code).toBe(0)
+  }, 60_000)
+
+  test("a goal is not claimed or completed while a step waits, whatever its checks say (T452)", async () => {
+    const f = project({ a: goal("a", { criteria: ["C1", "C2", "C3"], more: "verification: {mode: host}\n" }) })
+    for (const file of ["a-C3.txt", ".gitignore"]) writeFileSync(join(f.work, file), "x")
+    expect(f.split({ goals: [{ slug: "b", title: "b", outcome: "b", criteria: ["C3"] }] }).json.ok).toBe(true)
+    f.bin(["takeover", "b"], "n")
+    const why = 'the goal cannot be claimed yet: S3 waits for S2 of goal "a" (running)'
+    const claim = () => f.bin(["claim", "--summary", "done", "--evidence", "C3=x"], "n")
+    expect(claim()).toMatchObject({ code: 1, err: expect.stringContaining(why) })
+    const ctx = { root: f.work, store: new Store(f.work), version: "t", env: { CLEO_HOOK_PROVIDER: "claude-code", CLAUDE_CODE_SESSION_ID: "n" } }
+    await expect(callMcpTool("goal_claim", { slug: "b", summary: "done", evidence: { C3: "x" } }, ctx)).rejects.toThrow(why)
+    expect(f.run("b").claim).toBeUndefined()
+    // a claim an older version recorded is dropped by the next Stop, and the goal rests
+    f.edit("b", (run) => { run.claim = { at: 1, turn: 0, summary: "done", evidence: { C3: "x" } } })
+    expect(stop(f, "n").reason).toBe("")
+    expect(f.run("b")).toMatchObject({ status: "waiting", criteria: { C3: { status: "unknown" } } })
+    expect(f.run("b").claim).toBeUndefined()
+    expect(f.ledger("b").filter((e) => e.type === "claim-refused")).toHaveLength(1)
+    // the step before is done: the same claim is verified
+    f.edit("a", (run) => { run.steps.S1 = run.steps.S2 = "done" })
+    expect(f.bin(["takeover", "b"], "n").json.status).toBe("running")
+    expect(claim().code).toBe(0)
+    stop(f, "n")
+    expect(f.run("b")).toMatchObject({ status: "complete", criteria: { C3: { status: "pass", by: "host" } } })
   }, 60_000)
 
   test("what was done stays done when its prerequisite moves away, and a prerequisite is followed through later moves and the archive", () => {

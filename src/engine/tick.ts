@@ -12,7 +12,7 @@ import { join } from "node:path"
 import type { Contract } from "../contract/types"
 import { checkLockSettled, clipTailNote, parseContract, renderTailNote } from "../contract/provider"
 import type { TailKind } from "../contract/render"
-import { type Held, heldLine, nothingToStart, settleSteps } from "../contract/step-order"
+import { claimHeld, type Held, heldLine, nothingToStart, settleSteps } from "../contract/step-order"
 import { capabilityReport, missingCapabilities, reportingAdapter } from "./capabilities"
 import { budgetUse, holdsStopReadOnly, isTerminal, newestRun, noteLockSkew, setStatus, type RunState } from "./state"
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
@@ -791,6 +791,13 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   if (contract.plan.some((s) => s.waits_for)) settleSteps(contract, live, held)
   const nothing = nothingToStart(contract, live, held)
   if (nothing) live.counters.noProgress = 0
+  // T452: a claim from before the wait was known is not verified: a check that happens to pass is no proof of a step that may not start.
+  const waits = live.claim && claimHeld(contract, held)
+  if (waits) {
+    live.claim = undefined
+    deps.store.ledger(live.slug, { type: "claim-refused", turn: live.turn, reason: waits, source: "tick" })
+    log.push(`goal ${live.slug}: ${waits}`)
+  }
 
   // ── 2. DECIDE, with the same pure function the OpenCode adapter uses.
   const signals: LoopSignals = {
