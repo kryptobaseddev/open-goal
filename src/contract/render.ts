@@ -185,7 +185,9 @@ export function renderTailNote(state: RunState, contract: Contract, kind: TailKi
     kickoff: `Start the goal "${contract.title}". Read the contract above, inspect the current state of the repository, then begin with the first unfinished plan step. Take concrete actions now.`,
     continue: tools
       ? "Continue the goal from its current state. Choose the next concrete action toward the outcome and take it with tools."
-      : `Continue the goal from its current state. Act now. You can run \`${OCG_PROGRESS_COMMAND}\`.`,
+      : contract.plan.length
+        ? `Continue the goal from its current state. \`${OCG_PROGRESS_COMMAND}\` [--step <id> --done].`
+        : `Continue the goal from its current state. Act now. You can run \`${OCG_PROGRESS_COMMAND}\`.`,
     verdict: tools
       ? "The host checked your completion claim and it did not pass. Fix what the verdict below names, then claim again with fresh evidence."
       : `The host checked your completion claim and it did not pass. Fix what the verdict below names, then run \`${OCG_CLAIM_COMMAND}\` again with fresh evidence.`,
@@ -201,8 +203,6 @@ export function renderTailNote(state: RunState, contract: Contract, kind: TailKi
       : `The blocker "${state.blocker?.key ?? "reported"}" was reported ${state.blocker?.count ?? 0} times. The goal is NOT stopped. Unblock it now: try every workaround and independent work that serves the outcome, ask the lead or another agent for help (agentmbx / a worker / a CLEO task), and keep the goal moving until it is resolved; run \`${OCG_UNBLOCK_COMMAND}\` when it clears. Do not stop because it is blocked.`,
   }
   out.push(header[kind])
-  if (!tools && kind === "continue" && contract.plan.length)
-    out.push("Append `--step <id>` to activate a step or `--step <id> --done` to finish it.")
   // T442: a session that took the goal over, or lost its context, has nothing but this message.
   if (!tools) out.push(goalLine(state, contract))
   if (!tools && kind === "wrapup") out.push(`You can save the next action with \`${OCG_PROGRESS_COMMAND}\`.`)
