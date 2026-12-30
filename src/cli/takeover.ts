@@ -100,7 +100,7 @@ const briefOf = (contract: Contract, lock: string, goalsRel: string) =>
     .replace(/^(Criteria \(.*\)):$/m, '$1: the rows under "criteria" in this answer; I1, I2, ... are invariants, which must stay true the whole run.')
 
 /** The whole command: resolve the caller and the goal, take it over, and answer with the hand-over. */
-export function takeoverCommand(input: { store: Store; env: Env; slug?: string; harness?: string; session?: string; from?: string; amending: (slug: string) => boolean; /** Where the caller stands, when that is not the project itself. */ startedIn?: string; now?: number }) {
+export function takeoverCommand(input: { store: Store; env: Env; slug?: string; harness?: string; session?: string; from?: string; amending: (slug: string) => boolean; /** Why an open review of this goal keeps it stopped. */ review?: (slug: string) => string | undefined; /** Where the caller stands, when that is not the project itself. */ startedIn?: string; now?: number }) {
   const caller = callerOf(input.env, input)
   if (!caller.ok) return caller
   const goal = pickGoal(input.store, input.slug)
@@ -110,7 +110,7 @@ export function takeoverCommand(input: { store: Store; env: Env; slug?: string; 
   const { store } = input
   const elsewhere = goalElsewhere({ ...input, slug: goal.slug }, store.readRun(goal.slug))
   if (elsewhere) return elsewhere
-  const result = takeOver({ store, slug: goal.slug, adapter: caller.adapter, sessionID: caller.sessionID, amending: input.amending(goal.slug), ...(input.from !== undefined ? { from: input.from } : {}), ...(input.now !== undefined ? { now: input.now } : {}) })
+  const result = takeOver({ store, slug: goal.slug, adapter: caller.adapter, sessionID: caller.sessionID, amending: input.amending(goal.slug), ...(input.review?.(goal.slug) ? { review: input.review(goal.slug) } : {}), ...(input.from !== undefined ? { from: input.from } : {}), ...(input.now !== undefined ? { now: input.now } : {}) })
   if (!result.ok) return result
   const { run } = result
   const limits = [...result.limits]

@@ -1981,7 +1981,7 @@ export const matchesAny = (file: string, globs: readonly string[]) => globs.some
 
 /** T432, T434: what one `protect` entry guards: itself, the path before a note ("src/x: do not touch"), and everything in either when it is a folder. */
 const guardedBy = (entry: string): string[] =>
-  (entry.includes(": ") ? [entry, entry.slice(0, entry.indexOf(": ")).trim()] : [entry]).flatMap((path) => [path, `${path.replace(/\/+$/, "")}/**`])
+  (entry.includes(": ") ? [entry, entry.slice(0, entry.indexOf(": ")).trim()] : [entry]).flatMap((path) => (/[*?]/.test(path) ? [path] : [path, `${path.replace(/\/+$/, "")}/**`]))
 
 /** Whether a contract's `protect` list covers `file`. */
 export const isProtected = (file: string, protect: readonly string[]) => protect.some((entry) => matchesAny(file, guardedBy(entry)))

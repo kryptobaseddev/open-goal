@@ -6,7 +6,10 @@ import { dirname, join } from "node:path"
 import { importGoal } from "../../src/cli/import"
 import { callerOf } from "../../src/cli/takeover"
 import { renderSystemBlock } from "../../src/contract/provider"
+import { AmendmentStore } from "../../src/engine/amendments"
 import { adapterFor } from "../../src/engine/harness"
+import { ownerStatePath } from "../../src/engine/owner-state"
+import { repairRunState } from "../../src/engine/run-recovery"
 import { Store } from "../../src/engine/store"
 import { takeOver } from "../../src/engine/takeover"
 import type { RunState } from "../../src/engine/state"
@@ -236,7 +239,7 @@ describe("cleo-goal takeover (T428)", () => {
   }, 60_000)
 
   test("resume keeps a pause a person made, and says who made it (T433)", () => {
-    for (const [reason, who] of [["paused by you", "paused by the owner (paused by you)"], ["interrupted by you (Esc)", "paused by the owner (interrupted by you (Esc))"], ["amendment staged; awaiting owner review", "paused and waits for a decision (amendment staged; awaiting owner review)"]] as const) {
+    for (const [reason, who] of [["paused by you", "paused by the owner (paused by you)"], ["interrupted by you (Esc)", "paused by the owner (interrupted by you (Esc))"], ["amendment staged; awaiting owner review", "paused and waits for a decision (amendment staged; awaiting owner review)"], ["run state was repaired from its own ledger and evidence; resume when ready", "paused and waits for a decision (run state was repaired"]] as const) {
       const f = project()
       f.start("codex", "s")
       f.edit((run) => Object.assign(run, { status: "paused", reason, activeSince: null }))
@@ -247,6 +250,31 @@ describe("cleo-goal takeover (T428)", () => {
       expect(f.run()).toEqual(before)
       expect(f.bin(["takeover", "move-me", "--from", "s"], f.shell("claude", "n")).json).toMatchObject({ status: "paused", resumed: false, next: expect.stringContaining(who) })
     }
+  }, 60_000)
+
+  test("an owner's pause survives a damaged run.json: the repaired goal is not lifted (T433)", () => {
+    const f = project()
+    f.start("codex", "s")
+    f.edit((run) => Object.assign(run, { status: "paused", reason: "paused by you", activeSince: null }))
+    const store = new Store(f.root)
+    writeFileSync(join(f.dir("move-me"), "run.json"), "{ damaged")
+    const repaired = repairRunState({ store, notice: () => {} } as unknown as Parameters<typeof repairRunState>[0], "move-me", "{ damaged", [])
+    expect(repaired?.reason).toStartWith("run state was repaired")
+    expect(f.bin(["resume", "move-me"], f.shell("codex", "s")).code).toBe(1)
+    expect(f.bin(["takeover", "move-me", "--from", "s"], f.shell("claude", "n")).json).toMatchObject({ ok: true, status: "paused", resumed: false })
+    expect(f.run().status).toBe("paused")
+  }, 60_000)
+
+  test("a stall is not lifted while the owner has an open review of a changed contract (T433)", () => {
+    const f = project()
+    f.start("codex", "s")
+    f.edit((run) => Object.assign(run, { status: "paused", reason: "stalled: no change the host could see for 3 turns", activeSince: null }))
+    const run = f.run()
+    const store = new Store(f.root)
+    new AmendmentStore(ownerStatePath(f.root, store.roots, ".owner-amendments.json")).create({ slug: "move-me", runId: run.runId, lock: run.lock, sessionID: "s", targetSessionID: "s", nextText: goalText("move-me").replace("both files exist", "changed"), nextLock: "b".repeat(64), summary: "change" } as never)
+    const taken = f.bin(["takeover", "move-me", "--from", "s"], f.shell("claude", "n"))
+    expect(taken.json, taken.err).toMatchObject({ ok: true, status: "paused", resumed: false, limits: [expect.stringContaining("unresolved staged amendment")] })
+    expect(f.bin(["resume", "move-me"], f.shell("claude", "n")).json.reason).toContain("unresolved staged amendment")
   }, 60_000)
 
   test("a turn whose Stop hook was killed before it answered is not a quiet turn (T433)", async () => {
@@ -529,6 +557,9 @@ describe("cleo-goal export and import of one goal (T428)", () => {
     const older = () => { clear(); other(first)() }
     older()
     expect(importGoal(f.root, newest, { checked: clear })).toMatchObject({ ok: false, code: "E_IMPORT_RUNNING" })
+    older()
+    expect(importGoal(f.root, newest, { checked: other(newest) })).toMatchObject({ ok: true, goals: [{ result: "same" }] })
+    expect(exported(f).json.goals).toEqual(JSON.parse(newest).goals)
     older()
     expect(importGoal(f.root, newest, { moved: other(newest) })).toMatchObject({ ok: true, goals: [{ result: "same" }] })
     expect(stages()).toEqual([])

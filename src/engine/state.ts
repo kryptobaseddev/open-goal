@@ -321,8 +321,9 @@ export function budgetHoldRefusal(state: RunState, contract: Contract | undefine
   return undefined
 }
 
-/** T433: pauses the engine made because the run, its provider or its host failed; nobody asked for them, so any session may lift one. */
-const ENGINE_PAUSE = /^(?:stalled|host restarted|provider usage limit|provider auth error|model unavailable|context overflow|repeated errors|could not send a continuation|contract unavailable|run state was repaired|interrupted: (?:host evicted|shutdown))/
+/** T433: pauses the engine made because the run, its provider or its host failed; nobody asked for them, so any session may lift one. A repaired run
+ *  is not among them: the repair writes the same text over every state, also over a pause the owner made. */
+const ENGINE_PAUSE = /^(?:stalled|host restarted|provider usage limit|provider auth error|model unavailable|context overflow|repeated errors|could not send a continuation|contract unavailable|interrupted: (?:host evicted|shutdown))/
 
 /** Whether the engine paused this run, not a person. */
 export const pausedByEngine = (run: Pick<RunState, "status" | "reason">): boolean => run.status === "paused" && ENGINE_PAUSE.test(run.reason ?? "")

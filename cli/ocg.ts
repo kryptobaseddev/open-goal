@@ -867,7 +867,7 @@ if (sub === "takeover") {
   try {
     if (slug !== undefined) readTier(store, slug, false)
     const amendments = new AmendmentStore(ownerStatePath(root, store.roots, ".owner-amendments.json"), ownerStateReadPaths(root, store.roots, ".owner-amendments.json").slice(1))
-    const result = takeoverCommand({ store, env: process.env, slug, from: named.from, harness: named.harness, session: named.session, startedIn, amending: (goal) => amendments.all().some((p) => p.slug === goal && p.status === "executing") })
+    const result = takeoverCommand({ store, env: process.env, slug, from: named.from, harness: named.harness, session: named.session, startedIn, review: (goal) => stagedAmendmentRefusal(amendments.all().filter((p) => p.status !== "executing"), goal), amending: (goal) => amendments.all().some((p) => p.slug === goal && p.status === "executing") })
     if (!result.ok) {
       const { code, reason, ok: _ok, ...more } = result
       refuseTakeover(code, reason, 1, more)

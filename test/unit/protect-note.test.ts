@@ -55,6 +55,8 @@ test("a plain folder guards what is in it, and an entry that matches no file is 
   for (const file of ["src/keep/deep/a.ts", "src/keeper.ts", "src/a.ts", "docs/ü x.md", "lib/l.ts", "ignored.txt"]) writeFileSync(join(dir, file), "x")
   writeFileSync(join(dir, ".gitignore"), "ignored.txt\n")
   expect(["src/keep/deep/a.ts", "docs/ü x.md", "lib/l.ts", "src/keeper.ts"].map((file) => isProtected(file, entries.slice(0, 3)))).toEqual([true, true, true, false])
+  // a pattern says itself how deep it goes
+  expect([["src/a.ts", "src/*"], ["src/keep/deep/a.ts", "src/*"], ["lib/l.ts", "*"], ["a.md", "*"], ["src/keep/deep/a.ts", "src/**"]].map(([file, entry]) => isProtected(file!, [entry!]))).toEqual([true, false, false, true, true])
   Bun.spawnSync(["git", "init", "-q"], { cwd: dir })
   expect(unguarded(dir, entries)).toEqual(["Do not edit: src/a.ts", "src/a.ts, docs/x.md: note", "gone/**", "missing.txt"])
   expect(unguarded(dir, entries.slice(0, 5))).toEqual([])

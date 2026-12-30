@@ -95,9 +95,9 @@ export function removeIfSame(path: string, raw: string, mine: string): boolean {
   return same
 }
 
-/** T437: hold the lock file `path` for a short piece of work shared with other processes, or undefined when it cannot be had in `waitMs` (a
- *  read-only folder, a writer that hangs): the caller then works without it, as before there was one. A lock whose owner died is taken over. */
-export function holdFile(path: string, waitMs = 2000): { release: () => void } | undefined {
+/** T437: hold the lock file `path` for a short piece of work shared with other processes. "busy" when a live process still holds it after `waitMs`;
+ *  undefined when no lock can be made there at all. A lock whose owner died is taken over (a process of another container cannot be told from a dead one). */
+export function holdFile(path: string, waitMs = 2000): { release: () => void } | "busy" | undefined {
   const token = randomUUID()
   const from = Date.now()
   for (;;) {
@@ -108,7 +108,7 @@ export function holdFile(path: string, waitMs = 2000): { release: () => void } |
       if ((error as { code?: string }).code !== "EEXIST") return undefined
     }
     const waited = Date.now() - from
-    if (waited > waitMs) return undefined
+    if (waited > waitMs) return "busy"
     // A live owner is done within a millisecond or two; only one that is not may be dead.
     if (waited > 50) breakStale(path)
     pause(2)

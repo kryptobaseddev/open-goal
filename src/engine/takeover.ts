@@ -54,6 +54,8 @@ export type TakeoverRequest = {
   from?: string
   /** An accepted amendment is being written, so the run is not settled. */
   amending?: boolean
+  /** An amendment waits for the owner's decision: why the goal may move but not run. */
+  review?: string
   now?: number
 }
 
@@ -111,11 +113,13 @@ export function takeOver(request: TakeoverRequest): TakeoverResult {
   const forbidden = unmet.find((need) => need.capability === "humanApproval")
   if (forbidden) return refuse("E_TAKEOVER_CAPABILITY", unsupportedCapability(adapter, forbidden))
 
-  const resumed = pausedByEngine(run)
+  // A changed contract the owner has not decided yet keeps the goal stopped, as it does for `cleo-goal resume`.
+  const resumed = pausedByEngine(run) && !request.review
   const lifted = resumed ? pauseSaid(run) : undefined
   // A goal nobody worked on spends no wall time: the clock stops at the holder's last write.
   const idleMs = isActive(run.status) && run.activeSince !== null && quietMs >= HOLDER_QUIET_MS ? quietMs : 0
   const limits = unmet.map((need) => unsupportedCapability(adapter, need))
+  if (request.review) limits.push(request.review)
   if (same && !resumed && !idleMs) return { ok: true, run, from: holder, changed: false, resumed, idleMs, limits }
 
   if (idleMs) {

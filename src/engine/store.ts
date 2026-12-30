@@ -65,8 +65,8 @@ export type RunWriteOutcome =
       written: false
       /** True the first time this process refuses this (writer, disk) pair. */
       journalled: boolean
-      /** `stale`: same run, disk generation ahead. `superseded`: another run owns the row. `archived`: this run was archived (T396). */
-      reason: "stale" | "superseded" | "archived"
+      /** `stale`: same run, disk generation ahead. `superseded`: another run owns the row. `archived`: this run was archived (T396). `busy`: another process was writing it all the while (T437); try again. */
+      reason: "stale" | "superseded" | "archived" | "busy"
       mine: RunGeneration
       disk: RunGeneration
     }
@@ -397,6 +397,11 @@ export class Store {
     const held = holdFile(join(dirname(dir), `.${slug}.run.lock`))
     try {
       const again = this.readRun(slug, { fresh: true })
+      if (held === "busy") {
+        try { unlinkSync(tmp) } catch { /* already gone */ }
+        this.logLine(`open-goal: did not write run.json of "${slug}": another process holds its write lock; nothing was changed`)
+        return { written: false, journalled: false, reason: "busy", mine, disk: runGeneration(again ?? state) }
+      }
       if (again && !options.replace && (again.runId !== state.runId || (again.revision ?? 0) > (state.revision ?? 0))) {
         try { unlinkSync(tmp) } catch { /* already gone */ }
         return this.refuseStale(state, mine, runGeneration(again), again.runId !== state.runId ? "superseded" : "stale")
@@ -418,7 +423,7 @@ export class Store {
       }
       renameSync(tmp, path)
     } finally {
-      held?.release()
+      if (held !== "busy") held?.release()
     }
     state.revision = next
     state.writtenAt = now

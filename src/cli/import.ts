@@ -282,6 +282,11 @@ export function importGoal(root: string, text: string, options: { now?: number; 
       // Nobody can write to it by its name any more. A write that came in since the check wins: put it back.
       if (contentOf(readGoalFolder(replaced, slug, [], false)) !== contentOf(checked.disk) && !existsSync(dir)) {
         renameSync(replacedTo, dir)
+        const other = overtaken()
+        if (other === "same") {
+          done("same")
+          continue
+        }
         return refuse("E_IMPORT_NEWER", `${target.rel}/${slug} was left as it is: it was written to during the import; export it and compare`)
       }
       keep = true

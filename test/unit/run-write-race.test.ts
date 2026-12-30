@@ -42,6 +42,18 @@ console.log(won)`
   expect(readdirSync(goals)).toEqual(["g"])
 }, 60_000)
 
+test("a write waits for a live lock holder and says busy, never writes past it", () => {
+  const lock = join(goals, ".g.run.lock")
+  const holder = spawn("sleep", ["30"])
+  writeFileSync(lock, JSON.stringify({ pid: holder.pid, startedAt: Date.now(), token: "x" }))
+  const run = store.readRun("g")!
+  expect(store.writeRun(store.readRun("g")!)).toMatchObject({ written: false, reason: "busy" })
+  expect(store.readRun("g")).toEqual(run)
+  expect(readdirSync(join(goals, "g")).filter((name) => name.endsWith(".tmp"))).toEqual([])
+  rmSync(lock)
+  holder.kill()
+}, 20_000)
+
 test("a lock left by a killed process does not block the next write", async () => {
   const lock = join(goals, ".g.run.lock")
   const dead = spawn("true")
