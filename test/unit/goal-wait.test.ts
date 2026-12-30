@@ -385,6 +385,8 @@ console.log(JSON.stringify(result))`)
   expect(reviveWaits(p.store, {}, { spawn })).toMatchObject([{ result: "started" }])
   await Promise.all(children.map((child) => child.exited))
   expect(p.store.readRun("demo", { fresh: true })).toMatchObject({ status: "running", waitGeneration: 2 })
+  // the other process appends its ledger line just after it wrote the run
+  for (let n = 0; n < 500 && !p.store.all("demo").some((event) => event.type === "wait-resumed"); n++) await Bun.sleep(10)
   expect(p.store.all("demo").filter((event) => event.type === "wait-resumed")).toHaveLength(1)
   const evaluatorChecks = readFileSync(join(p.root, "evaluator-checks.jsonl"), "utf8").trim().split("\n")
   expect(evaluatorChecks).toHaveLength(2)
@@ -463,6 +465,8 @@ if (!existsSync(join(root, "tick-killed"))) {
   await runTick("", { projectRoot: p.root, env })
   for (let n = 0; n < 500 && p.store.readRun("demo", { fresh: true })?.status !== "running"; n++) await Bun.sleep(10)
   expect(p.store.readRun("demo", { fresh: true })).toMatchObject({ status: "running", waitGeneration: 2 })
+  // the other process appends its ledger line just after it wrote the run
+  for (let n = 0; n < 500 && !p.store.all("demo").some((event) => event.type === "wait-resumed"); n++) await Bun.sleep(10)
   expect(p.store.all("demo").filter((event) => event.type === "wait-resumed")).toHaveLength(1)
 })
 

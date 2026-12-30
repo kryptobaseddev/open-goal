@@ -9,6 +9,7 @@
 import { realpathSync } from "node:fs"
 import { resolve } from "node:path"
 import type { CleoReader } from "../engine/cleo-rollup"
+import { finishMove } from "./move"
 import { hintOnChange } from "./store-hint"
 import { resetContractProvider } from "../contract/provider"
 import { reviveWaits } from "../engine/goal-wait"
@@ -81,6 +82,13 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
     const root = projectRoot
     const store = new Store(root, undefined, { log, contract: { projectRoot: root, onWarning: (message) => log(`ocg tick: goal.yaml warning: ${message}`) } })
     hintOnChange(store, env)
+    // T430: a split or combine killed after its decision is finished before anything is read, so no goal is driven half moved.
+    try {
+      const moved = finishMove(store, root)
+      if (moved) log(`ocg tick: ${moved.ok ? "finished a split or combine that was stopped half way" : moved.reason}`)
+    } catch (error) {
+      log(`ocg tick: a split or combine that was stopped half way could not be finished (${why(error)})`)
+    }
     try {
       for (const revived of revive(store, { ...env })) {
         if (revived.result === "failed") log(`ocg tick: could not revive ${revived.slug}/${revived.waitId}/${revived.generation}: ${revived.reason}`)

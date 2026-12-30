@@ -80,8 +80,8 @@ const SETTLE: Partial<Record<RunState["status"], (slug: string) => string>> = {
   paused: (slug) => `The owner resumes it: /goal resume ${slug} in OpenCode.`,
   needs_review: (slug) => `The owner or lead decides the open point, then: /goal resume ${slug} in OpenCode.`,
   blocked: () => "When the blocker is gone: cleo-goal unblock",
-  budget_limited: (slug) => `The owner or lead raises the budget with /goal amend ${slug} in OpenCode, then: cleo-goal resume ${slug}`,
-  backstop_limited: (slug) => `The owner or lead sets a turn budget with /goal amend ${slug} in OpenCode, then: cleo-goal resume ${slug}`,
+  budget_limited: (slug) => `The owner or lead raises the budget: change it in goal.yaml, then cleo-goal amend ${slug} --reason "<why>"`,
+  backstop_limited: (slug) => `The owner or lead sets budget.turns in goal.yaml, then: cleo-goal amend ${slug} --reason "<why>"`,
 }
 
 /** What to do now, in one or two sentences. */

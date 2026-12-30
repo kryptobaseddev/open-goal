@@ -46,6 +46,8 @@ export type CriterionState = {
   /** sha256 of every file the verifier cited when this criterion was proven, keyed by path; optional so older runs still parse. */
   evidence?: { files: Record<string, string>; at?: number }
   rejections: number
+  /** T430: where this criterion stood first, when it came here by a split or combine. */
+  from?: { goal: string; run: string; criterion: string }
 }
 
 /** How a decider-given pass reads wherever a criterion is listed: the recorded decider, decision and confidence; undefined otherwise. Pure. */
@@ -149,6 +151,8 @@ export type RunState = {
   blessed?: Array<{ path: string; commit: string; blob: string; at: number }>
   amendments: Array<{ change: string; rationale: string; at: number; status: "proposed" | "accepted" | "rejected" }>
   handoff?: Handoff
+  /** T430: the goals this one's criteria moved to, one entry per split or combine and goal: the criterion's id here and its id there. */
+  became?: Array<{ move: string; goal: string; run: string; criteria: Record<string, string> }>
   /** The session that launched this run, as the host observed it; never taken from a tool argument or the contract. */
   parentSessionID?: string
   /** T398: the lead run that launched this run, and how start found it (parent-run.ts ParentRun): set whenever the run has a parent session, with id null when no single running goal of that session could be named. */
@@ -323,7 +327,11 @@ export function budgetHoldRefusal(state: RunState, contract: Contract | undefine
 
 /** T433: pauses the engine made because the run, its provider or its host failed; nobody asked for them, so any session may lift one. A repaired run
  *  is not among them: the repair writes the same text over every state, also over a pause the owner made. */
-const ENGINE_PAUSE = /^(?:stalled|host restarted|provider usage limit|provider auth error|model unavailable|context overflow|repeated errors|could not send a continuation|contract unavailable|interrupted: (?:host evicted|shutdown))/
+const ENGINE_PAUSE = /^(?:waits for its first session|stalled|host restarted|provider usage limit|provider auth error|model unavailable|context overflow|repeated errors|could not send a continuation|contract unavailable|interrupted: (?:host evicted|shutdown))/
+
+/** T430: the session a goal made by a split or combine stands under until the first one takes it. */
+export const UNHELD = "unheld:"
+export const isUnheld = (run: Pick<RunState, "bound" | "sessionID">): boolean => (run.bound?.sessionID ?? run.sessionID).startsWith(UNHELD)
 
 /** Whether the engine paused this run, not a person. */
 export const pausedByEngine = (run: Pick<RunState, "status" | "reason">): boolean => run.status === "paused" && ENGINE_PAUSE.test(run.reason ?? "")
