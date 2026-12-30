@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { callMcpTool } from "../../src/cli/mcp"
 import { finishMove, splitGoal } from "../../src/cli/move"
 import { parseContract } from "../../src/contract/provider"
 import { heldSteps } from "../../src/engine/prerequisites"
@@ -535,6 +536,58 @@ describe("split and combine keep the order of steps (T446)", () => {
     expect(f.bin(["progress", "--summary", "n", "--step", "S3"], "n").code).toBe(0)
   }, 60_000)
 
+  test("a goal is not claimed or completed while a step waits, whatever its checks say (T452)", async () => {
+    const f = project({ a: goal("a", { criteria: ["C1", "C2", "C3"], more: "verification: {mode: host}\n" }) })
+    for (const file of ["a-C3.txt", ".gitignore"]) writeFileSync(join(f.work, file), "x")
+    expect(f.split({ goals: [{ slug: "b", title: "b", outcome: "b", criteria: ["C3"] }] }).json.ok).toBe(true)
+    f.bin(["takeover", "b"], "n")
+    const why = 'the goal cannot be claimed yet: S3 waits for S2 of goal "a" (running)'
+    const claim = () => f.bin(["claim", "--summary", "done", "--evidence", "C3=x"], "n")
+    expect(claim()).toMatchObject({ code: 1, err: expect.stringContaining(why) })
+    const ctx = { root: f.work, store: new Store(f.work), version: "t", env: { CLEO_HOOK_PROVIDER: "claude-code", CLAUDE_CODE_SESSION_ID: "n" } }
+    await expect(callMcpTool("goal_claim", { slug: "b", summary: "done", evidence: { C3: "x" } }, ctx)).rejects.toThrow(why)
+    expect(f.run("b").claim).toBeUndefined()
+    // a claim an older version recorded is dropped by the next Stop, and the goal rests
+    f.edit("b", (run) => { run.claim = { at: 1, turn: 0, summary: "done", evidence: { C3: "x" } } })
+    expect(stop(f, "n").reason).toBe("")
+    expect(f.run("b")).toMatchObject({ status: "waiting", criteria: { C3: { status: "unknown" } } })
+    expect(f.run("b").claim).toBeUndefined()
+    expect(f.ledger("b").filter((e) => e.type === "claim-refused")).toHaveLength(1)
+    // the step before is done: the same claim is verified
+    f.edit("a", (run) => { run.steps.S1 = run.steps.S2 = "done" })
+    expect(f.bin(["takeover", "b"], "n").json.status).toBe("running")
+    expect(claim().code).toBe(0)
+    stop(f, "n")
+    expect(f.run("b")).toMatchObject({ status: "complete", criteria: { C3: { status: "pass", by: "host" } } })
+  }, 60_000)
+
+  test("a refused claim names how to report a finished step, and a prerequisite that will never come names the way out (T452)", () => {
+    const f = project({ a: goal("a", { more: "autonomy: {amend: [plan]}\n" }) })
+    f.split(three)
+    f.bin(["takeover", "x"], "n")
+    f.bin(["takeover", "y"], "m")
+    // x holds the first and the last step: its first step is reported by itself, and y may go on
+    expect(f.bin(["claim", "--summary", "s", "--evidence", "C1=x"], "n").err).toContain('Report a finished step of this goal (S1) by itself: cleo-goal progress --summary "<changes>" --step S1 --done')
+    expect(stop(f, "m").reason).toBe("")
+    expect(f.bin(["progress", "--summary", "s", "--step", "S1", "--done"], "n").code).toBe(0)
+    expect(f.bin(["takeover", "y"], "m").json).toMatchObject({ status: "running", next: expect.stringContaining("first criterion below") })
+    expect(f.bin(["claim", "--summary", "s", "--evidence", "C1=x"], "n").err).not.toContain("Report a finished step")
+
+    // z waits for y, which starts anew and finishes the step there
+    f.edit("y", (run) => { run.runId = "anew"; run.steps.S2 = "done" })
+    const stuck = f.bin(["takeover", "z"], "k").json.next
+    expect(stuck).toContain('S3 waits for S2 of goal "y", which has no such run here (it will not get done like this')
+    expect(stuck).toContain("cleo-goal amend --file; this needs the owner's decision unless autonomy.amend allows plan")
+    // the way out works as it is written
+    writeFileSync(join(f.root, "z.yaml"), f.file("z").replace(/\n +run: \S+/, ""))
+    expect(f.bin(["amend", "z", "--file", join(f.root, "z.yaml"), "--reason", "y was restarted"], "k")).toMatchObject({ code: 0, json: { ok: true } })
+    expect(f.contract("z").plan[0]!.waits_for).toEqual([{ goal: "y", step: "S2" }])
+    expect(f.bin(["takeover", "z"], "k").json.next).toContain("first criterion below")
+    // a goal that was given up says so too
+    f.edit("y", (run) => { run.steps.S2 = "pending"; run.status = "aborted" })
+    expect(f.bin(["takeover", "z"], "k").json.next).toContain('S2 of goal "y" (aborted; it will not get done like this')
+  }, 60_000)
+
   test("what was done stays done when its prerequisite moves away, and a prerequisite is followed through later moves and the archive", () => {
     const f = project({ a: goal("a") })
     f.edit("a", (run) => { run.steps = { S1: "done", S2: "done", S3: "active", S4: "pending" } })
@@ -551,7 +604,7 @@ describe("split and combine keep the order of steps (T446)", () => {
     expect(f.bin(["archive", "be"], "s").code).toBe(0)
     expect(held()).toEqual([])
     rmSync(new Store(f.work).archivedPath("be"), { recursive: true })
-    expect(held()).toEqual(['S2 of goal "be", which has no such run here'])
+    expect(held()).toEqual([expect.stringContaining('S2 of goal "be", which has no such run here (it will not get done like this')])
   }, 60_000)
 
   test("an order that cannot be kept is refused by name, and nothing changes", () => {

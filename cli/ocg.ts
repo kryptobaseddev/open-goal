@@ -75,6 +75,7 @@ import { holderOf } from "../src/engine/takeover"
 import { lockedContract } from "../src/engine/locked-contract"
 import { AmendmentStore, stagedAmendmentRefusal } from "../src/engine/amendments"
 import { ownerStatePath, ownerStateReadPaths } from "../src/engine/owner-state"
+import { claimHeld } from "../src/contract/step-order"
 import { heldSteps } from "../src/engine/prerequisites"
 import { clearBlocker, recordProgress, reportBlocker } from "../src/engine/worker-tools"
 import { applyWait, awaitWait, cancelWaitMirror, continueAfterResume, mirrorEvent, mirrorFromEnv, noopMirror, resumeWait, reviveWaits, spawnAwait, storePorts, validateDescriptor, waitBins, waitGeneration, waitLine } from "../src/engine/goal-wait"
@@ -715,6 +716,13 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
     const pair = argv[i + 1] ?? ""
     const eq = pair.indexOf("=")
     if (eq > 0) evidence[pair.slice(0, eq)] = pair.slice(eq + 1)
+  }
+  // T452: a step that must wait for another goal is not done, whatever its check says.
+  const contract = lockedContract(store, new Map(), live)
+  const waits = contract && claimHeld(contract, live, heldSteps(store, contract, live))
+  if (waits) {
+    console.error(`ocg claim: ${waits}`)
+    process.exit(1)
   }
   live.claim = { at: Date.now(), turn: live.turn, summary, evidence }
   account(live)

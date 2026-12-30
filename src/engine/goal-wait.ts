@@ -20,6 +20,8 @@ export type LegacyWait = { until: number; reason: string }
 export type RunWait = GoalExternalWait | LegacyWait
 
 export const WAIT_KINDS: readonly GoalExternalWaitKind[] = ["timer", "ci", "pr", "review", "issue", "mbx", "release", "decision", "check", "task"]
+/** T454: the kinds this host can evaluate. A wait of another kind would only end as an error, so it is not registered. */
+export const EVALUATED_KINDS = WAIT_KINDS.filter((kind) => kind !== "mbx" && kind !== "decision")
 export const TASK_STATUSES: readonly TaskStatus[] = ["pending", "active", "blocked", "done", "cancelled", "archived", "proposed"]
 /** goal_wait's timer cadence (and the default the design agreed for host-written descriptors). */
 export const DEFAULT_CADENCE: GoalWaitCadence = { minIntervalMs: 10_000, maxIntervalMs: 3_000_000, factor: 2 }
@@ -64,7 +66,8 @@ export function validateDescriptor(input: unknown, run: RunState, now = Date.now
   const num = (key: string) => typeof d[key] === "number" && Number.isFinite(d[key])
   const oneOf = (key: string, values: readonly string[]) => values.includes(d[key])
   if (d.version !== 1) return bad("version must be 1")
-  if (!oneOf("kind", WAIT_KINDS)) return bad(`kind must be one of ${WAIT_KINDS.join(", ")}`)
+  if (!oneOf("kind", WAIT_KINDS)) return bad(`kind must be one of ${EVALUATED_KINDS.join(", ")}`)
+  if (!oneOf("kind", EVALUATED_KINDS)) return { ok: false, code: "E_WAIT_UNSUPPORTED", reason: `this host cannot evaluate a wait of kind ${d.kind}, so it would end as an error; kinds that work: ${EVALUATED_KINDS.join(", ")}` }
   if (!text("waitId", 128) || !/^[A-Za-z0-9._:-]+$/.test(d.waitId)) return bad("waitId must be 1-128 characters of A-Z a-z 0-9 . _ : -")
   const expected = waitGeneration(run) + 1
   if (!Number.isInteger(d.generation) || d.generation !== expected) return bad(`generation must be ${expected} (the run's current generation ${expected - 1} + 1)`)

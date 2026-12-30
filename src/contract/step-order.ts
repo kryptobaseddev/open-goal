@@ -64,6 +64,19 @@ export const nothingToStart = (contract: Contract, run: Progress, held: Held): b
   contract.plan.every((s) => held.has(s.id) || stepDone(contract, run, s.id)) &&
   contract.criteria.every((c) => run.criteria[c.id]?.status === "pass" || contract.plan.some((s) => held.has(s.id) && s.proves.includes(c.id)))
 
+/** T452: the held steps that prove a criterion the goal needs: until they may start, the goal cannot be claimed or completed. */
+const heldProof = (contract: Contract, held: Held): Held =>
+  new Map([...held].filter(([id]) => contract.plan.find((s) => s.id === id)?.proves.some((c) => contract.criteria.some((x) => x.id === c && x.essential))))
+
+/** Why a claim is refused now, or undefined. */
+export function claimHeld(contract: Contract, run: Progress, held: Held): string | undefined {
+  const open = heldProof(contract, held)
+  if (!open.size) return undefined
+  // Another goal may wait for a step of this one, which cannot be shown by a claim now.
+  const own = contract.plan.filter((s) => !held.has(s.id) && !stepDone(contract, run, s.id)).map((s) => s.id)
+  return `the goal cannot be claimed yet: ${heldLine(open)}. ${own.length ? `Report a finished step of this goal (${own.join(", ")}) by itself: cleo-goal progress --summary "<changes>" --step ${own[0]} --done. ` : ""}Claim again when nothing waits any more`
+}
+
 /** What waits for what, for the agent. */
 export const heldLine = (held: Held): string => {
   const by = new Map<string, string[]>()
