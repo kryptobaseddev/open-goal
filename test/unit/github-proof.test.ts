@@ -82,6 +82,19 @@ describe("githubProof: landings of a reviewed PR (round 6)", () => {
     expect(steps).toEqual([{ sha: merge, trailers: "", github: { verified: true, pr: 1, tasks: ["T901"], reviewer: outsider } }])
     expect(w.verified(await w.prove(base, head))).toBe(true)
   })
+  test("a protected path with a note is in the protected set (T432)", async () => {
+    for (const [file, verified] of [["oracle.txt", false], ["other.txt", true]] as const) {
+      const w = world(["oracle.txt: do not touch"])
+      const base = w.commit({ "oracle.txt": "v1\n", "other.txt": "o1\n" })
+      w.sh("git checkout -qb f")
+      const head = w.commit({ "oracle.txt": "v2\n" })
+      w.sh("git checkout -q main && git merge -q --no-ff --no-edit f")
+      const merge = w.sh("git rev-parse HEAD")
+      w.prs.push({ number: 1, head, merge, commits: [head], reviewer: outsider })
+      // after the reviewed landing, a commit without a pull request may move only what is not protected
+      expect(w.verified(await w.prove(base, w.commit({ [file]: "later\n" }))), file).toBe(verified)
+    }
+  })
   test("squash landing passes", async () => {
     const w = world()
     const base = w.commit({ "oracle.txt": "v1\n", "other.txt": "o1\n" })

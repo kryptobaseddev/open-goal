@@ -88,7 +88,7 @@ const readOnlyVerifier = (agent: any) => {
 }
 
 import { ascendingId, runId as newRunId } from "../util/ids"
-import { blobAt, changedSince, commitObjects, filesBetween, gitDigest, headCommit, matchesAny, isAncestor, notAncestors, numstat, rangeCommits, resolveCommit, showPrefix, worktreeBlob } from "../util/git"
+import { blobAt, changedSince, commitObjects, filesBetween, gitDigest, headCommit, isProtected, isAncestor, notAncestors, numstat, rangeCommits, resolveCommit, showPrefix, worktreeBlob } from "../util/git"
 import { AttributionStore, opencodeDataDir, writeStartRecord, type AttributionRecord } from "../engine/attribution-store"
 import { HostGuard } from "./host-guard"
 import { githubProof, proofPrefix, proofTools, type ProofTools, type ReviewLineage } from "./github-proof"
@@ -2734,7 +2734,7 @@ export class GoalApp {
     if (!listed) return { known: false, why: "git could not list the commits in the range", ...ends, commits: [] }
     const changed = filesBetween(root, from, to)
     if (!changed) return { known: false, why: "git could not diff the target against the baseline", ...ends, commits: [] }
-    const guarded = (p: string) => path ? p === path : matchesAny(p, contract.protect)
+    const guarded = (p: string) => path ? p === path : isProtected(p, contract.protect)
     return { known: true, ...ends, protectedChange: changed.some(guarded), commits: listed.filter((c) => c.paths.some(guarded)).map((c) => ({ sha: c.sha, trailers: c.trailers })) }
   }
 
@@ -2746,7 +2746,7 @@ export class GoalApp {
     const head = headCommit(root)
     if (!base || !head || base === head) return undefined
     const blessed = (f: string) => !!state.blessed?.some((b) => b.path === f && worktreeBlob(root, f) === b.blob)
-    const touched = changedSince(root, base).filter((f) => matchesAny(f, contract.protect) && !blessed(f))
+    const touched = changedSince(root, base).filter((f) => isProtected(f, contract.protect) && !blessed(f))
     if (!touched.length) return undefined
     const commits = rangeCommits(root, base, head) ?? []
     const paths: Array<{ path: string; added: number; removed: number; commits: Array<{ sha: string; author: string; subject: string }> }> = []
@@ -2810,7 +2810,7 @@ export class GoalApp {
         choices.push({ label: `Bless ${p.path} at ${change!.head.slice(0, 12)}`, run: `/goal bless ${state.slug} ${p.path} ${change!.head} — +${p.added} -${p.removed}; ${p.commits.slice(0, 3).map((c) => `${c.sha.slice(0, 12)} ${c.author} "${c.subject.slice(0, 60)}"`).join("; ") || "no single commit"}`, act: "bless", arg: `${p.path} ${change!.head}` })
       const head = headCommit(root)
       if (head && head !== state.base.commit) {
-        const protectedFiles = state.base.commit ? filesBetween(root, state.base.commit, head)?.filter((f) => matchesAny(f, contract.protect)) : undefined
+        const protectedFiles = state.base.commit ? filesBetween(root, state.base.commit, head)?.filter((f) => isProtected(f, contract.protect)) : undefined
         const scope = !protectedFiles ? ", protected paths unknown (git could not diff the range)" : protectedFiles.length ? `, protected: ${protectedFiles.slice(0, 5).join(", ")}` : ", no protected path in range"
         choices.push({ label: `Rebase baseline to ${head.slice(0, 12)}`, run: `/goal rebase ${state.slug} ${head} — accepts every change before it${scope}`, act: "rebase", arg: head })
       }
@@ -2903,7 +2903,7 @@ export class GoalApp {
       const from = state.base.commit
       // A git error is unknown, and unknown is treated as a protected change.
       const files = from ? filesBetween(root, from, commit) : undefined
-      const touched = files ? files.some((f) => matchesAny(f, contract.protect)) : contract.protect.length > 0
+      const touched = files ? files.some((f) => isProtected(f, contract.protect)) : contract.protect.length > 0
       return { ...facts, protectedChange: touched }
     }
     return facts
@@ -3826,7 +3826,7 @@ export class GoalApp {
             throw new Error("The goal contract and run state are owned by the owner and the host. Do not edit a live goal folder, owner consent records or archived history. If a broad shell command was refused, narrow it instead: name the producer directories (e.g. `git ls-files src test`, `find src -name ...`) or use `-- <pathspec>` on git commands and xargs inputs. Run state changes go through goal_progress, goal_wait, goal_block, goal_flag, goal_claim, goal_manage or goal_recover_divergence; a contract change goes through goal_propose_amendment for native owner acceptance.")
           // A goal-less manager session may propose a diff, but it is not a
           // loophole for editing another session's protected oracle.
-          if (live.some((s) => matchesAny(rel, this.contractOf(s)?.protect ?? [])))
+          if (live.some((s) => isProtected(rel, this.contractOf(s)?.protect ?? [])))
             throw new Error(`${rel} is protected by the goal contract (an oracle the worker may not change). If it is wrong, call goal_flag.`)
         }
         // The host store (record, pinned remote, mirror), by every canonical spelling (src/server/host-guard.ts).

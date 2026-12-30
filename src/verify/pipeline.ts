@@ -6,7 +6,7 @@ import type { Check, Contract, Criterion } from "../contract/types"
 import { isHostCheck } from "../contract/types"
 import { checkLock, type ContractProvider, type LockSkew } from "../contract/provider"
 import type { RunState } from "../engine/state"
-import { changedSince, isRepo, matchesAny, storeExcludePaths, worktreeBlob, type GitEnv } from "../util/git"
+import { changedSince, isRepo, isProtected, matchesAny, storeExcludePaths, worktreeBlob, type GitEnv } from "../util/git"
 import { runShell, tail, type ShellResult } from "../util/shell"
 import { decidedPassRow } from "../engine/flag-decision"
 import type { HumanAct, HumanDecisionProof } from "../engine/human-decision"
@@ -381,7 +381,7 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
   if (contract.protect.length) {
     // An owner-blessed path is exempt only while it holds the exact blessed blob, so a later edit is caught again.
     const blessed = (f: string) => !!state.blessed?.some((b) => b.path === f && worktreeBlob(root, f, deps.env) === b.blob)
-    const touched = changedSince(root, state.base.commit, deps.env).filter((f) => matchesAny(f, contract.protect) && !blessed(f))
+    const touched = changedSince(root, state.base.commit, deps.env).filter((f) => isProtected(f, contract.protect) && !blessed(f))
     if (touched.length) integrity.push(`protected paths were modified: ${touched.slice(0, 10).join(", ")}. Restore them; do not change the oracle to make it pass.`)
   }
 

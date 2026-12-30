@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.15.2 — 2026-12-30
+
+### Fixed
+
+- **A protected path with a note is protected (T432, #241).** `- src/x: do not touch` under `protect` stood in the brief as protected, but the guards took the whole text as a path and matched no file. The path before the colon is now guarded for edits, verification, owner acts and the GitHub proof. An entry without a note works as before.
+
 ## 0.15.1 — 2026-12-30
 
 ### Fixed
