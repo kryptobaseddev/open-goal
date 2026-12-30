@@ -2,12 +2,20 @@
 
 ## Unreleased
 
+## 0.16.2 — 2026-12-30
+
+Goals with dependent steps can be split and combined again.
+
+### Added
+
+- **A plan step can be reported from the command line (T449, #246).** `cleo-goal progress --summary "…" --step S1 [--done]` starts or finishes a step, as `goal_progress` does over MCP, and the message of a Stop hook names it when the goal has a plan. Until now a session without MCP could not advance its plan.
+
 ### Fixed
 
-- **A goal is not proven while a step waits for another goal (T452).** A claim was verified even when a step had to wait for a step of another goal, so the goal could complete when its checks happened to pass. Such a claim is refused now and names what is missing, on the command line, over MCP and in OpenCode; the Stop drops one that was recorded earlier.
-- **A wait the host cannot evaluate is refused at once (T454).** A wait of kind `mbx` or `decision` was accepted and then ended as an error, so a goal that waited for mail or for the owner went on without the answer. Registering one is refused as `E_WAIT_UNSUPPORTED` with the kinds that work.
-- **Every text names the folder goals really stand in (T451).** The store has been `.cleo/goals` since the layout moved, but the write-goal skill and the README still sent new goals to `.opencode/goals`, and the message after a compaction, the post-goal summary and two notices named it too. They now name the folder of the goal at hand: `.cleo/goals`, the one configured in `.cleo/goal-store.json`, or `.opencode/goals` for a goal that is still there; such goals keep working.
-- **Split and combine keep the order of steps (T446).** A split dropped the order between steps that went to different goals, and a combine did not bring it back, so the next Stop could send the agent to the last step before the ones it builds on. A step whose prerequisite moves away now names it by goal, run and step (`waits_for` in goal.yaml), and it is followed through later splits, combines and the archive. The step is not started before the prerequisite is done: every message says what waits for what and names the first criterion that can be worked on, recording progress on a waiting step is refused, and a goal in which nothing else is open rests instead of driving its session. A combine turns these links back into the order inside the new goal. A move whose order cannot be kept is refused as `E_MOVE_ORDER`. A step that was done stays done when its prerequisite moves. Equal invariants and equal owner's words stand once after a combine, and a repeated combine names every source.
+- **A goal is not proven while a step waits for another goal (T452, #249).** A claim was verified even when a step had to wait for a step of another goal, so the goal could complete when its checks happened to pass. Such a claim is refused now and names what is missing, on the command line, over MCP and in OpenCode; the Stop drops one that was recorded earlier.
+- **A wait the host cannot evaluate is refused at once (T454, #249).** A wait of kind `mbx` or `decision` was accepted and then ended as an error, so a goal that waited for mail or for the owner went on without the answer. Registering one is refused as `E_WAIT_UNSUPPORTED` with the kinds that work.
+- **Every text names the folder goals really stand in (T451, #248).** The store has been `.cleo/goals` since the layout moved, but the write-goal skill and the README still sent new goals to `.opencode/goals`, and the message after a compaction, the post-goal summary and two notices named it too. They now name the folder of the goal at hand: `.cleo/goals`, the one configured in `.cleo/goal-store.json`, or `.opencode/goals` for a goal that is still there; such goals keep working.
+- **Split and combine keep the order of steps (T446, #247).** A split dropped the order between steps that went to different goals, and a combine did not bring it back, so the next Stop could send the agent to the last step before the ones it builds on. A step whose prerequisite moves away now names it by goal, run and step (`waits_for` in goal.yaml), and it is followed through later splits, combines and the archive. The step is not started before the prerequisite is done: every message says what waits for what and names the first criterion that can be worked on, recording progress on a waiting step is refused, and a goal in which nothing else is open rests instead of driving its session. A combine turns these links back into the order inside the new goal. A move whose order cannot be kept is refused as `E_MOVE_ORDER`. A step that was done stays done when its prerequisite moves. Equal invariants and equal owner's words stand once after a combine, and a repeated combine names every source.
 
 ## 0.16.1 — 2026-12-30
 
