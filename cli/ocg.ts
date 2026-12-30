@@ -719,7 +719,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
   }
   // T452: a step that must wait for another goal is not done, whatever its check says.
   const contract = lockedContract(store, new Map(), live)
-  const waits = contract && claimHeld(contract, heldSteps(store, contract, live))
+  const waits = contract && claimHeld(contract, live, heldSteps(store, contract, live))
   if (waits) {
     console.error(`ocg claim: ${waits}`)
     process.exit(1)

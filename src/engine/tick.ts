@@ -792,7 +792,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   const nothing = nothingToStart(contract, live, held)
   if (nothing) live.counters.noProgress = 0
   // T452: a claim from before the wait was known is not verified: a check that happens to pass is no proof of a step that may not start.
-  const waits = live.claim && claimHeld(contract, held)
+  const waits = live.claim && claimHeld(contract, live, held)
   if (waits) {
     live.claim = undefined
     deps.store.ledger(live.slug, { type: "claim-refused", turn: live.turn, reason: waits, source: "tick" })

@@ -6,7 +6,7 @@ import { parseContract } from "../contract/provider"
 import { type Held, heldBy, stepDone } from "../contract/step-order"
 import type { Contract, StepRef } from "../contract/types"
 import { why } from "../util/why"
-import type { RunState } from "./state"
+import { isTerminal, type RunState } from "./state"
 import type { Store } from "./store"
 
 type Reader = Pick<Store, "readRun" | "locate">
@@ -37,13 +37,16 @@ function lockedPlan(store: Reader, { goal, run, archived }: StepHome): Contract 
   return path ? parseContract(readFileSync(path, "utf8"), { slug: goal, tolerateUnknownBudgetKeys: true }).contract : undefined
 }
 
+/** The way out when the other goal will never finish the step as it stands. */
+const WAY_OUT = "it will not get done like this: point this step's waits_for in goal.yaml to the goal that does it now (without run: its current run), or remove it, with cleo-goal amend --file; this needs the owner's decision unless autonomy.amend allows plan"
+
 /** Why a step of another goal does not count as done yet, or undefined when it is. What cannot be read is not done. */
 export function openPrerequisite(store: Reader, ref: StepRef): string | undefined {
   try {
     const { homes, missing } = stepHomes(store, ref)
-    if (missing) return missing
+    if (missing) return `${missing} (${WAY_OUT})`
     const open = homes.find((home) => home.run.status !== "complete" && !stepDone(undefined, home.run, home.step) && !stepDone(lockedPlan(store, home), home.run, home.step))
-    return open && `${open.step} of goal "${open.goal}" (${open.run.status})`
+    return open && `${open.step} of goal "${open.goal}" (${open.run.status}${isTerminal(open.run.status) ? `; ${WAY_OUT}` : ""})`
   } catch (error) {
     return `${ref.step} of goal "${ref.goal}", which cannot be read (${why(error)})`
   }

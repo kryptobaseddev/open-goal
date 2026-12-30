@@ -69,9 +69,12 @@ const heldProof = (contract: Contract, held: Held): Held =>
   new Map([...held].filter(([id]) => contract.plan.find((s) => s.id === id)?.proves.some((c) => contract.criteria.some((x) => x.id === c && x.essential))))
 
 /** Why a claim is refused now, or undefined. */
-export function claimHeld(contract: Contract, held: Held): string | undefined {
+export function claimHeld(contract: Contract, run: Progress, held: Held): string | undefined {
   const open = heldProof(contract, held)
-  return open.size ? `the goal cannot be claimed yet: ${heldLine(open)}. Claim again when that is done` : undefined
+  if (!open.size) return undefined
+  // Another goal may wait for a step of this one, which cannot be shown by a claim now.
+  const own = contract.plan.filter((s) => !held.has(s.id) && !stepDone(contract, run, s.id)).map((s) => s.id)
+  return `the goal cannot be claimed yet: ${heldLine(open)}. ${own.length ? `Report a finished step of this goal (${own.join(", ")}) by itself: cleo-goal progress --summary "<changes>" --step ${own[0]} --done. ` : ""}Claim again when nothing waits any more`
 }
 
 /** What waits for what, for the agent. */

@@ -49,7 +49,7 @@ export function recordProgress(host: Pick<WorkerToolHost, "persist"> & Partial<P
 /** goal_claim on a run `modelCan(state, "claim")` allows. */
 export function recordClaim(host: WorkerToolHost, state: RunState, args: any) {
   const contract = host.contractOf(state)!
-  const waits = claimHeld(contract, host.held?.(state, contract) ?? new Map())
+  const waits = claimHeld(contract, state, host.held?.(state, contract) ?? new Map())
   if (waits) throw new Error(waits)
   const evidence = Object.fromEntries(Object.entries(args.evidence ?? {}).map(([k, v]) => [k.toUpperCase(), String(v).slice(0, 1000)]))
   const missing = contract.criteria.filter((c) => c.essential && !evidence[c.id]).map((c) => c.id)

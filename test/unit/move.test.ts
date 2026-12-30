@@ -561,6 +561,33 @@ describe("split and combine keep the order of steps (T446)", () => {
     expect(f.run("b")).toMatchObject({ status: "complete", criteria: { C3: { status: "pass", by: "host" } } })
   }, 60_000)
 
+  test("a refused claim names how to report a finished step, and a prerequisite that will never come names the way out (T452)", () => {
+    const f = project({ a: goal("a", { more: "autonomy: {amend: [plan]}\n" }) })
+    f.split(three)
+    f.bin(["takeover", "x"], "n")
+    f.bin(["takeover", "y"], "m")
+    // x holds the first and the last step: its first step is reported by itself, and y may go on
+    expect(f.bin(["claim", "--summary", "s", "--evidence", "C1=x"], "n").err).toContain('Report a finished step of this goal (S1) by itself: cleo-goal progress --summary "<changes>" --step S1 --done')
+    expect(stop(f, "m").reason).toBe("")
+    expect(f.bin(["progress", "--summary", "s", "--step", "S1", "--done"], "n").code).toBe(0)
+    expect(f.bin(["takeover", "y"], "m").json).toMatchObject({ status: "running", next: expect.stringContaining("first criterion below") })
+    expect(f.bin(["claim", "--summary", "s", "--evidence", "C1=x"], "n").err).not.toContain("Report a finished step")
+
+    // z waits for y, which starts anew and finishes the step there
+    f.edit("y", (run) => { run.runId = "anew"; run.steps.S2 = "done" })
+    const stuck = f.bin(["takeover", "z"], "k").json.next
+    expect(stuck).toContain('S3 waits for S2 of goal "y", which has no such run here (it will not get done like this')
+    expect(stuck).toContain("cleo-goal amend --file; this needs the owner's decision unless autonomy.amend allows plan")
+    // the way out works as it is written
+    writeFileSync(join(f.root, "z.yaml"), f.file("z").replace(/\n +run: \S+/, ""))
+    expect(f.bin(["amend", "z", "--file", join(f.root, "z.yaml"), "--reason", "y was restarted"], "k")).toMatchObject({ code: 0, json: { ok: true } })
+    expect(f.contract("z").plan[0]!.waits_for).toEqual([{ goal: "y", step: "S2" }])
+    expect(f.bin(["takeover", "z"], "k").json.next).toContain("first criterion below")
+    // a goal that was given up says so too
+    f.edit("y", (run) => { run.steps.S2 = "pending"; run.status = "aborted" })
+    expect(f.bin(["takeover", "z"], "k").json.next).toContain('S2 of goal "y" (aborted; it will not get done like this')
+  }, 60_000)
+
   test("what was done stays done when its prerequisite moves away, and a prerequisite is followed through later moves and the archive", () => {
     const f = project({ a: goal("a") })
     f.edit("a", (run) => { run.steps = { S1: "done", S2: "done", S3: "active", S4: "pending" } })
@@ -577,7 +604,7 @@ describe("split and combine keep the order of steps (T446)", () => {
     expect(f.bin(["archive", "be"], "s").code).toBe(0)
     expect(held()).toEqual([])
     rmSync(new Store(f.work).archivedPath("be"), { recursive: true })
-    expect(held()).toEqual(['S2 of goal "be", which has no such run here'])
+    expect(held()).toEqual([expect.stringContaining('S2 of goal "be", which has no such run here (it will not get done like this')])
   }, 60_000)
 
   test("an order that cannot be kept is refused by name, and nothing changes", () => {
