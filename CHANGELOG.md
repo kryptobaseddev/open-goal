@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **A running goal can be changed from any harness (T409).** Until now only OpenCode's `/goal amend` could. `cleo-goal amend <slug> --reason "<why>"` takes the new contract from `--file` or from the edited `goal.yaml`. A change inside the owner's policy (`autonomy.amend`) is applied at once. Any other change answers with one exact question for `cleo ask`, and is applied with `--decision <id>` only when CLEO shows that the owner accepted exactly this change. Unchanged criteria keep their proof, the old contract stays in the run's evidence, and a goal that waited for review or for a larger budget runs again.
+
 ## 0.15.4 — 2026-12-30
 
 ### Fixed

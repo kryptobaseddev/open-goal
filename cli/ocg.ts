@@ -58,6 +58,8 @@ import pkg from "../package.json"
 import { InstallError, installProject, PACKAGE_NAME } from "../src/cli/install"
 import { cleoRunner } from "../src/cli/cleo-runner"
 import { assertOutsideStores, exportSettled, verifyBundle } from "../src/cli/export"
+import { amendGoal } from "../src/cli/amend"
+import { HUMAN_DECISION_TIMEOUT_MS } from "../src/engine/human-decision"
 import { finishImport, importGoal, interruptedImports, readBundle } from "../src/cli/import"
 import { hintOnChange, runStoreHint, STORE_HINT_COMMAND } from "../src/cli/store-hint"
 import { activeGoalForSession, readStatus, statusRollupInput, statusSummary } from "../src/cli/status"
@@ -172,7 +174,7 @@ if (jsonOnce) {
 const liveStatus = sub === "status" && argv.includes("--json") && statusSlug === undefined
 // T289: read inside the guards, so a working directory removed before invocation still answers in JSON.
 // T428: these three may name the project they act on (`--project <dir>`), as a caller in another worktree must.
-const startedIn = sub === "takeover" || sub === "export" || sub === "import" ? process.cwd() : ""
+const startedIn = sub === "takeover" || sub === "amend" || sub === "export" || sub === "import" ? process.cwd() : ""
 const root = (() => {
   try {
     const project = startedIn && argv.includes("--project") ? flag("--project") : undefined
@@ -218,6 +220,7 @@ const USAGE = [
   "       cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]",
   "       cleo-goal export --json [--slug <slug>] [--out <file>] [--project <dir>]   (read-only bundle of every goal folder)",
   "       cleo-goal export --verify <bundle>   (exit 1 on any mismatch with the disk)",
+  "       cleo-goal amend <slug> --reason <why> [--file <new goal.yaml | ->] [--decision <cleo decision id>] [--project <dir>]   (T409: change the contract of a running goal; what the owner's policy does not allow answers with the question to ask the owner)",
   "       cleo-goal import <bundle | -> [--damaged] | --finish <slug> [--project <dir>]   (T428: restore one goal from export --json --slug, or finish an import that was stopped; refuses when this project holds a newer revision or another run, and moves what it replaces to goals-archive/.replaced)",
   "       cleo-goal children <lead slug> [--min N]   (T398: exit 0 only when every worker goal of the lead's run is complete, at least N of them; read-only; one JSON line {ok, code?})",
   "       cleo-goal migrate [--confirm]   (dry run by default; copies legacy goals into the active store)",
@@ -879,6 +882,39 @@ if (sub === "takeover") {
     }
   } catch (error) {
     refuseTakeover(error instanceof GoalStateError ? error.code : "E_INTERNAL", why(error), 1)
+  }
+}
+
+// T409: change the contract of a running goal from any harness (src/cli/amend.ts).
+if (sub === "amend") {
+  const usageLine = 'usage: cleo-goal amend <slug> --reason "<why>" [--file <new goal.yaml | ->] [--decision <cleo decision id>] [--project <dir>]'
+  const slug = argv[1]
+  const named: Record<string, string> = {}
+  const refuseAmend = (code: string, reason: string, exit: number, more: object = {}): never => {
+    console.error(`ocg amend: ${reason}`)
+    return answer({ ok: false, code, reason, ...more }, exit)
+  }
+  for (let i = 2; i < argv.length; i++) {
+    const name = argv[i]!
+    if (name === "--json") continue
+    const value = argv[++i]
+    if (!["--reason", "--file", "--decision", "--project"].includes(name) || named[name.slice(2)] !== undefined || !value?.trim() || value.startsWith("--")) refuseAmend("E_USAGE", `${name} is not understood here; ${usageLine}`, 2)
+    named[name.slice(2)] = value!
+  }
+  if (!slug || !SLUG_SHAPE.test(slug) || !named.reason) refuseAmend("E_USAGE", usageLine, 2)
+  try {
+    const amendments = new AmendmentStore(ownerStatePath(root, store.roots, ".owner-amendments.json"), ownerStateReadPaths(root, store.roots, ".owner-amendments.json").slice(1))
+    const text = named.file === undefined ? undefined : readFileSync(named.file === "-" ? 0 : resolve(startedIn, named.file), "utf8")
+    const result = await amendGoal({ store, slug: slug!, rationale: named.reason!, ...(text !== undefined ? { text } : {}), ...(named.decision ? { decision: named.decision.trim() } : {}), cleo: cleoRunner(process.env.OCGOAL_CLEO_BIN ?? "cleo", HUMAN_DECISION_TIMEOUT_MS, root), reviews: () => amendments.all() })
+    if (!result.ok) {
+      const { code, reason, ok: _ok, ...more } = result
+      refuseAmend(code, reason, 1, more)
+    } else {
+      console.error(`ocg amend: ${result.slug} (run ${result.runId}) goes on with the new contract${result.resumed ? " and runs again" : result.status === "running" ? "" : `; it is still ${result.status}`}. Read it again before you continue.`)
+      answer(result, 0)
+    }
+  } catch (error) {
+    refuseAmend(error instanceof GoalStateError ? error.code : "E_INTERNAL", why(error), 1)
   }
 }
 
