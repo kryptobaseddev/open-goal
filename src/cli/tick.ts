@@ -147,6 +147,9 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
       verify: tickVerification({ root, env, log, store }),
     })
     for (const line of result.log) log(line) // logs ONLY on stderr
+    // T441: the rest was written just now; the reviver starts the process that ends it, as it does for one that died.
+    if (result.rests)
+      for (const started of revive(store, { ...env })) if (started.result === "failed") log(`ocg tick: ${started.slug} rests, but nothing will end the rest by itself: ${started.reason}`)
     return { stdout: result.stdout ? `${result.stdout}\n` : "", exit: 0 } // JSON ONLY on stdout
   } catch (error) {
     // A crash is never the answer. Empty stdout means "no live goal" to the

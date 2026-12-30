@@ -12,6 +12,15 @@ export function unblockDelay(cooldownMs: number, attempts: number): number {
   return Math.min(Math.max(0, cooldownMs) * 2 ** Math.min(Math.max(0, attempts), 16), UNBLOCK_MAX_DELAY_MS)
 }
 
+/** T441: unblock turns in a row a Stop harness gets before a turn that changed nothing makes the goal rest. */
+export const UNBLOCK_TRIES = 3
+
+/** T441: how long the goal rests after `tries` unblock turns: 5 minutes, doubled each time, at most one hour. */
+export const restDelay = (tries: number): number => unblockDelay(5 * 60_000, tries - UNBLOCK_TRIES)
+
+/** T441: whether the run rests because of its blocker, and not for a wait the worker asked for. */
+export const restsOnBlocker = (run: Pick<RunState, "blocker" | "wait">): boolean => !!run.blocker?.rest && (run.wait as { waitId?: string } | undefined)?.waitId === run.blocker.rest
+
 /** Whether a blocker has crossed the repeat threshold and the run should schedule an unblock turn. */
 export function blockerEscalated(state: Pick<RunState, "blocker">, blockerRepeats: number): boolean {
   return !!state.blocker && state.blocker.count >= blockerRepeats

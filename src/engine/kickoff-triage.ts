@@ -8,7 +8,7 @@
 // - `named` is the direct-start rule (T439): the caller named a written goal, so other drafts are alternatives, and only a goal with
 //   the same intent words is the same work. Goals that are merely alike are listed in `similar` and never block.
 
-import { similarity } from "./similarity"
+import { similarity, tokenize } from "./similarity"
 import { isTerminal } from "./state"
 
 export const TRIAGE_DECISIONS = ["continue", "repair", "consolidate", "new"] as const
@@ -86,10 +86,14 @@ export function overlapScore(candidate: TriageCandidate, goal: TriageGoal): numb
 
 const words = (text: string | undefined): string => (text ?? "").toLowerCase().replace(/\s+/g, " ").trim()
 
-/** T439: the same work: equal intent words, or equal titles when the other goal's contract cannot be read. */
+/**
+ * T439: the same work: equal intent words. An intent that names nothing ("do it", "go on") tells no two goals apart, so then the outcome
+ * decides; and the title when the other goal's contract cannot be read.
+ */
 export function sameWords(candidate: TriageCandidate, goal: TriageGoal): boolean {
-  const intent = words(goal.intent)
-  return intent ? intent === words(candidate.intent) : words(goal.title) !== "" && words(goal.title) === words(candidate.title)
+  const pairs = goal.intent || goal.outcome ? [[candidate.intent, goal.intent], [candidate.outcome, goal.outcome]] : [[candidate.title, goal.title]]
+  const telling = pairs.find((pair) => pair.some((text) => tokenize(text ?? "").length))
+  return !!telling && words(telling[0]) === words(telling[1])
 }
 
 function invalid(goal: TriageGoal): boolean {

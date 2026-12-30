@@ -235,13 +235,25 @@ function runCli(binary: string, argv: string[], request: Pick<ReadOnlyAgentReque
       finish(failed(`${command} could not be run (${why(error)})`))
     })
     child.on("close", (code, signal) => {
-      const said = stderr.trim() ? `; stderr: ${stderr.trim().split("\n").slice(-3).join(" | ").slice(0, 400)}` : ""
+      const last = (text: string) => text.trim().split("\n").slice(-3).join(" | ").slice(0, 400)
+      // T441: claude says "Not logged in" on stdout, as its result object or as plain text.
+      const said = stderr.trim() ? `; stderr: ${last(stderr)}` : stdout.trim() ? `; it said: ${last(parse(stdout).text || resultText(stdout) || stdout)}` : ""
       if (code === 127) return finish(failed(`${command} is not on the PATH`))
       if (code !== 0) return finish(failed(`${command} ${code === null ? `was ended by signal ${signal}` : `exited with code ${code}`}${said}`))
       const parsed = parse(stdout)
       finish(parsed.failed ? failed(`${command} ${parsed.failed}`) : { done: "completed", text: parsed.text, model: null })
     })
   })
+}
+
+/** The text of a result object that reports a failure, else undefined. */
+function resultText(stdout: string): string | undefined {
+  try {
+    const { result } = JSON.parse(stdout) as { result?: unknown }
+    return typeof result === "string" ? result : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** `claude -p --output-format json` prints one result object: `result` is the final text, unless `is_error` is true or the subtype is not `success`, when it is an error's text. */

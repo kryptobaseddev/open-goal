@@ -121,6 +121,14 @@ describe.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("Claude Code's runner (T210)", () 
     expect(limited.cause).toContain("error_max_turns")
   })
 
+  test("a failed process names the reason it printed on stdout, as claude does when nobody is logged in (T441)", async () => {
+    for (const stdout of [claudeJsonResult("Not logged in · Please run /login", true), "Not logged in · Please run /login"]) {
+      const out = await run(stubEnv(stub.dir, { mode: "quiet-fail", stdout }))
+      expect(out).toMatchObject({ done: "failed", text: "" })
+      expect(out.cause).toMatch(/exited with code 1; it said: Not logged in · Please run \/login$/)
+    }
+  })
+
   test("output that is not the documented result object is a failure", async () => {
     for (const stdout of ["", "not json at all", "[1,2]", '{"type":"result","subtype":"success","is_error":false}']) {
       const out = await run(stubEnv(stub.dir, { stdout }))

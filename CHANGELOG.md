@@ -4,14 +4,17 @@
 
 ## 0.16.1 — 2026-12-30
 
+The first published version with everything listed under 0.16.0, which was not published by itself.
+
 ### Added
 
 - **The full status of any one goal (T438, T426, #245).** `readStatus` without a slug answers for the newest live goal only, so CLEO could show no criteria, budget or next step for the other goals of a project. `readStatusForGoal(root, slug)` and `status --json --full <slug>` give the same complete answer for any goal, live, finished or archived. `status --json <slug>` now carries `title`, `proven` and `total` too; when the locked contract cannot be read they are `null` with a `provenReason`, never 0 of 0.
 
 ### Fixed
 
-- **Different words are a different goal (T439, #245).** `cleo-goal start` refused a goal when its words or its outcome were 60 % like those of a running one, and it ignored short words, so "Fix issue 12" blocked "Fix issue 13". Only equal owner's words are refused now. A similar goal is named in the answer (`similar`) and both run. Goals with the same words can run side by side on purpose with `--alongside <slug>`, which stands in the history.
-- **A restart of the computer costs a goal no time (T440, #245).** The time budget counted from the last turn, so the first turn after a night with the computer off could stop the goal as out of budget. Time before the computer started is no longer counted.
+- **Different words are a different goal (T439, #245).** `cleo-goal start` refused a goal when its words or its outcome were 60 % like those of a running one, and it ignored short words, so "Fix issue 12" blocked "Fix issue 13". Only equal owner's words are refused now. A similar goal is named in the answer (`similar`) and both run. An intent that names nothing, such as "do it", tells no goals apart; then the outcome decides. Goals with the same words can run side by side on purpose with `--alongside <slug>`, which stands in the history.
+- **A restart of the computer costs a goal no time (T440, #245).** The time budget counted from the last turn, so the first turn after a night with the computer off could stop the goal as out of budget. Now every Stop and note books the time worked, and the time between a run's last write and the start of the computer is left out.
+- **A blocked goal no longer drives its session without end (T441, #245).** After the same blocker was reported three times, a Stop hook kept the session going turn after turn, although the next try was planned an hour later; one Codex session took 45 turns in five minutes. After three tries, a turn that changed nothing now lets the session end, and the goal waits 5 minutes, then longer, up to an hour. It runs again by itself when the time has come, and at once after `cleo-goal unblock`. A verifier that fails also names what it printed, such as "Not logged in".
 - **A slow CI check is no longer taken for a dead one (T416, #245).** A `ci` wait with `containsCommit` can make a hundred GitHub calls in one check, but its evaluator refreshed its claim only between checks, so another evaluator could replace it mid-check. Every external call now refreshes the claim first, and a replaced evaluator makes no further call.
 
 ## 0.16.0 — 2026-12-30

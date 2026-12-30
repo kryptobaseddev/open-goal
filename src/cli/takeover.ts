@@ -7,6 +7,7 @@ import { describeCheck, OCG_CLAIM_COMMAND, renderSystemBlock, unreadNote } from 
 import { adapterFor, HARNESS_NAMES, type HarnessAdapter, type HarnessName, tickAdapter, withDeclaredDriver } from "../engine/harness"
 import { pauseSaid, type RunState } from "../engine/state"
 import { Store } from "../engine/store"
+import { restsOnBlocker } from "../engine/unblock"
 import { resolveStoreRoots } from "../engine/store-root"
 import { TICK_LIMITS } from "../engine/tick"
 import { type Holder, holderOf, openRuns, takeOver, type TakeoverCode } from "../engine/takeover"
@@ -87,6 +88,7 @@ const SETTLE: Partial<Record<RunState["status"], (slug: string) => string>> = {
 /** What to do now, in one or two sentences. */
 function nextStep(run: RunState, limits: string[], lifted?: string): string {
   if (lifted) return `The goal was ${lifted}; it runs again. ${lifted.includes("(stalled") ? `After ${TICK_LIMITS.stallTurns} turns without a changed file or a progress note it stops again. ` : ""}${nextStep(run, limits)}`
+  if (run.status === "waiting" && restsOnBlocker(run)) return `The goal rests because of the blocker "${run.blocker!.key}" (${run.blocker!.reason}). If you can remove it or work around it, do so, then: cleo-goal unblock. Otherwise it is tried again by itself later.`
   if (run.status === "waiting") return `The goal waits on something outside${run.wait?.reason ? ` (${run.wait.reason})` : ""}. When that ends the goal is set running, and this session goes on with it at its next prompt.`
   const settle = SETTLE[run.status]
   if (settle) return `You hold the goal, but it is ${run.status === "paused" ? pauseSaid(run) : `${run.status}${run.reason ? ` (${run.reason})` : ""}`} and does not run until that is settled. ${settle(run.slug)}`

@@ -1,5 +1,5 @@
 import type { Contract } from "../contract/types"
-import type { RunState } from "./state"
+import { account, type RunState } from "./state"
 
 /** Semantic equality, not YAML bytes or object-property order. Statements,
  * essentialness and invariant role are part of the oracle, not just its check. */
@@ -46,6 +46,6 @@ export function amendedState(state: RunState, prior: Contract, next: Contract, l
   // implicit resume. The next explicit verification evaluates the new lock.
   delete result.claim
   delete result.verdict
-  result.updatedAt = at
+  account(result, at)
   return result
 }

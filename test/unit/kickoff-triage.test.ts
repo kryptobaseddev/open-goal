@@ -117,8 +117,9 @@ describe("kickoff triage (T167)", () => {
     expect(triageKickoff(again, [twelve], { named: true })).toMatchObject({ decision: "continue", targets: [{ slug: "issue-12" }] })
     expect(triageKickoff(again, [twelve], { named: true, alongside: ["issue-12"] })).toMatchObject({ decision: "new", similar: [{ slug: "issue-12" }] })
     expect(triageKickoff(again, [twelve, live({ slug: "other", intent: twelve.intent })], { named: true, alongside: ["issue-12"] })).toMatchObject({ decision: "continue", targets: [{ slug: "other" }] })
-    // words too short to compare are still equal words
-    expect(triageKickoff({ title: "x", intent: "do it", outcome: "a" }, [live({ intent: "Do it", outcome: "b" })], { named: true }).decision).toBe("continue")
+    // an intent that names nothing tells no goals apart: the outcome decides
+    const vague = (outcome: string) => triageKickoff({ title: "x", intent: "do it", outcome }, [live({ intent: "Do it", outcome: "the lamp burns" })], { named: true }).decision
+    expect([vague("the trains run"), vague("The lamp burns"), vague("a")]).toEqual(["new", "continue", "new"])
     expect(triageKickoff({ title: "x", intent: "ship the docs", outcome: "docs" }, [twelve], { named: true }).similar).toBeUndefined()
   })
 

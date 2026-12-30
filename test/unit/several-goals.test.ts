@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
-import { budgetUse, initialRun, setStatus, type RunState } from "../../src/engine/state"
+import { initialRun, setStatus, type RunState } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
 
 // Several goals of one project at once, through the built bin: each answers in full (T438), goals with different words start side by
@@ -129,30 +129,57 @@ test("goals with different words start side by side; equal words need --alongsid
   expect(events.findLast((event) => event.type === "kickoff-triage")).toMatchObject({ decision: "new", alongside: ["issue-12"] })
 })
 
-test("time the computer was off is not spent; a long turn without a restart is (T440)", () => {
+/** Let `ms` go by for a run: every instant it holds lies that much further back. */
+const age = (p: ReturnType<typeof project>, slug: string, ms: number) => {
+  const path = join(p.store.dir(slug), "run.json"), run = JSON.parse(readFileSync(path, "utf8"))
+  for (const key of ["createdAt", "updatedAt", "activeSince", "writtenAt"]) if (typeof run[key] === "number") run[key] -= ms
+  if (run.bound) run.bound.at -= ms
+  writeFileSync(path, JSON.stringify(run))
+}
+const stopOf = (p: ReturnType<typeof project>, session: string) => JSON.stringify({ session_id: session, hook_event_name: "Stop", cwd: p.root })
+const bootedAt = (ms: number) => ({ OCGOAL_BOOTED_AT: String(ms) })
+
+test("work of every turn counts and time the computer was off does not, over several Stops and two restarts (T440)", () => {
   const p = project("clock")
+  p.write("g", yaml("g").replace("wall: 3h", "wall: 9h"))
+  expect(p.bin(["start", "g", "--session", "s", "--json"]).json.ok).toBe(true)
+  const long = Date.now() - 1000 * HOUR
+  const spent = (booted: number) => p.bin(["status", "--json", "--full", "g"], bootedAt(booted)).json.budget.parts.find((part: { name: string }) => part.name === "wall").used / HOUR
+  // three turns of 0.9 h: a Stop, a progress note in the middle of a turn, a Stop
+  age(p, "g", 0.9 * HOUR)
+  expect(p.bin(["tick"], bootedAt(long), stopOf(p, "s")).exit).toBe(0)
+  age(p, "g", 0.9 * HOUR)
+  expect(p.bin(["progress", "--summary", "on it", "--session", "s"], bootedAt(long)).exit).toBe(0)
+  age(p, "g", 0.9 * HOUR)
+  p.bin(["tick"], bootedAt(long), stopOf(p, "s"))
+  expect(p.store.readRun("g")!.activeMs / HOUR).toBeCloseTo(2.7, 1)
+  expect(spent(long)).toBeCloseTo(2.7, 1)
+  // eight hours off, started a minute ago; then a turn of half an hour, and the same once more
+  for (const used of [2.7, 3.2]) {
+    age(p, "g", 8 * HOUR)
+    const minute = Date.now() - 60_000
+    expect(spent(minute)).toBeCloseTo(used, 1)
+    // a long turn without a restart counts in full, and a start later than now is no start
+    expect(spent(long)).toBeCloseTo(used + 8, 1)
+    expect(spent(Date.now() + HOUR)).toBeCloseTo(used + 8, 1)
+    p.bin(["tick"], bootedAt(minute), stopOf(p, "s"))
+    expect(p.store.readRun("g")).toMatchObject({ status: "running", wrapup: false })
+    age(p, "g", 0.5 * HOUR)
+    p.bin(["progress", "--summary", "on it", "--session", "s"], bootedAt(minute))
+    expect(spent(minute)).toBeCloseTo(used + 0.5, 1)
+  }
+})
+
+test("a run that an older version wrote keeps the work of all its turns (T440)", () => {
+  const p = project("older-clock")
+  // its clock was never booked: started 11 h ago, last written 8.3 h ago
   const now = Date.now()
-  // The last turn ended nine hours ago, two hours of the three were used; the computer started ten minutes ago.
-  const aged = (run: RunState) => Object.assign(run, { activeMs: 2 * HOUR, activeSince: now - 9 * HOUR, updatedAt: now - 9 * HOUR })
-  p.run("night", now - 11 * HOUR, aged)
-  const wall = (booted: number) => p.bin(["status", "--json", "--full", "night"], { OCGOAL_BOOTED_AT: String(booted) }).json.budget.parts.find((part: { name: string }) => part.name === "wall").used
-  expect(wall(now - HOUR / 6)).toBeWithin(2 * HOUR + HOUR / 6, 2 * HOUR + HOUR / 3)
-  expect(wall(now - 20 * HOUR)).toBeGreaterThanOrEqual(11 * HOUR)
-  expect(wall(now + HOUR)).toBeGreaterThanOrEqual(11 * HOUR)
-
-  const stop = JSON.stringify({ session_id: "ses_night", hook_event_name: "Stop", cwd: p.root })
-  const ticked = p.bin(["tick"], { OCGOAL_BOOTED_AT: String(now - HOUR / 6) }, stop)
-  expect(ticked.exit).toBe(0)
-  const after = p.store.readRun("night")!
-  expect(after).toMatchObject({ status: "running", turn: 1 })
-  expect(after.wrapup).toBe(false)
-  expect(after.activeMs).toBeLessThan(2 * HOUR + HOUR / 3)
-
-  p.store.archive("night")
-  p.run("long", now - 11 * HOUR, aged)
-  p.bin(["tick"], { OCGOAL_BOOTED_AT: String(now - 20 * HOUR) }, stop.replace("ses_night", "ses_long"))
-  const spent = p.store.readRun("long")!
-  const contract = parseContract(yaml("long"), { slug: "long" }).contract!
-  expect(budgetUse(spent, contract).ratio).toBeGreaterThan(1)
-  expect(spent.wrapup || spent.status === "budget_limited").toBe(true)
+  p.run("g", now - 11 * HOUR, (run) => Object.assign(run, { activeSince: now - 11 * HOUR, updatedAt: now - 8.3 * HOUR }))
+  p.bin(["tick"], bootedAt(now - 60_000), stopOf(p, "ses_g"))
+  expect(p.store.readRun("g")!.activeMs / HOUR).toBeCloseTo(2.7, 1)
+  // outside a test nobody can state another start of the computer
+  const used = (over: Record<string, string>) => p.bin(["status", "--json", "--full", "g"], over).json.budget.parts.find((part: { name: string }) => part.name === "wall").used / HOUR
+  age(p, "g", 5 * HOUR)
+  expect(used(bootedAt(now - 60_000))).toBeLessThan(3)
+  expect(used({ NODE_ENV: "production", ...bootedAt(Date.now() + 1) }) - used({ NODE_ENV: "production", OCGOAL_BOOTED_AT: "" })).toBeCloseTo(0, 2)
 })

@@ -121,7 +121,7 @@ export type RunState = {
   counters: { noProgress: number; failures: number }
   wrapup: boolean
   /** T407: `unblocks` counts the unblock turns already scheduled for this blocker key (drives backoff and the one-time peer request). */
-  blocker?: { key: string; count: number; reason: string; needs?: string; lastTurn: number; unblocks?: number }
+  blocker?: { key: string; count: number; reason: string; needs?: string; lastTurn: number; unblocks?: number; /** T441: the timer wait during which the goal rests because of this blocker. */ rest?: string }
   criteria: Record<string, CriterionState>
   steps: Record<string, "pending" | "active" | "done">
   progress?: { note: string; next?: string; at: number; turn: number }
@@ -223,24 +223,28 @@ export function initialRun(contract: Contract, args: { sessionID: string; runId:
   }
 }
 
-/** T440: when this computer started. OCGOAL_BOOTED_AT (ms) stands in for it in tests. */
+/** T440: when this computer started. Only a test (NODE_ENV=test) may state another time, in OCGOAL_BOOTED_AT (ms). */
 const bootedAt = (): number => {
-  const given = Number(process.env.OCGOAL_BOOTED_AT)
-  return process.env.OCGOAL_BOOTED_AT && Number.isFinite(given) ? given : Date.now() - uptime() * 1000
+  const { NODE_ENV, OCGOAL_BOOTED_AT } = process.env
+  return NODE_ENV === "test" && OCGOAL_BOOTED_AT ? Number(OCGOAL_BOOTED_AT) : Date.now() - uptime() * 1000
 }
 
-/** T440: the active time since `activeSince`, from the start of this computer at the earliest: while it was off, nobody worked. */
-export function sinceActive(state: Pick<RunState, "activeSince">, now: number): number {
+/**
+ * T440: the active time since `activeSince` that is not booked yet. When the computer was started after the run's last write, the time
+ * between the two is left out: nobody worked then. What came before that write counts, whether it was booked or not.
+ */
+export function sinceActive(state: Pick<RunState, "activeSince" | "updatedAt">, now: number): number {
   if (state.activeSince === null) return 0
-  const booted = bootedAt()
-  return Math.max(0, now - (booted <= now ? Math.max(state.activeSince, booted) : state.activeSince))
+  const booted = bootedAt(), seen = Math.max(state.activeSince, state.updatedAt ?? 0)
+  return Math.max(0, now - state.activeSince - (booted <= now ? Math.max(0, booted - seen) : 0))
 }
 
-/** Accumulate active (running/waiting/verifying) wall time. */
+/** Book the active (running/waiting/verifying) wall time up to now. Every write does this before it moves `updatedAt`, or the time off could no longer be told. */
 export function account(state: RunState, now = Date.now()): RunState {
   if (state.activeSince !== null) {
     state.activeMs += sinceActive(state, now)
-    state.activeSince = isActive(state.status) ? now : null
+    // Never back: time that is booked is not counted again.
+    state.activeSince = isActive(state.status) ? Math.max(now, state.activeSince) : null
   } else if (isActive(state.status)) state.activeSince = now
   state.updatedAt = now
   return state

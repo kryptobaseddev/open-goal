@@ -11,7 +11,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { join } from "node:path"
 import type { GoalExternalWait, GoalExternalWaitKind, GoalTimerWait, GoalWaitCadence, GoalWaitOutcome, GoalWaitResumeRefusal, GoalWaitResumeRequest, TaskStatus } from "../contract/goal-wait"
 import { type Drive, runOrca, type OrcaRun, spawnDrive, spawnOcg } from "./drive"
-import { opencodeDriven, setStatus, type RunState } from "./state"
+import { account, opencodeDriven, setStatus, type RunState } from "./state"
 import { announceAfterWrite, type LedgerEvent, type LedgerInput, type Store } from "./store"
 import { why } from "../util/why"
 
@@ -132,7 +132,7 @@ export function storePorts(store: Store, slug: string): WaitPorts {
   return {
     read: () => store.readRun(slug, { fresh: true }),
     write: (run, announce = []) => {
-      run.updatedAt = Date.now()
+      account(run)
       const outcome = store.writeRun(run)
       announceAfterWrite((event) => store.ledger(slug, event), outcome.written, announce)
       return outcome.written
