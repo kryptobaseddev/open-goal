@@ -440,7 +440,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     return { stdout: HOLD, log, harness }
   }
   if (!existsSync(storeRoots.goals) && !existsSync(storeRoots.legacy.goals)) {
-    log.push("no .opencode/goals or .cleo/goals directory; nothing to tick")
+    log.push(`no ${[...new Set([storeRoots.legacy.goalsRel, storeRoots.goalsRel])].join(" or ")} directory; nothing to tick`)
     return { stdout: "", log, harness }
   }
   // T212: the session this Stop came from (the Stop payload's own id; never the model's word) selects the run.

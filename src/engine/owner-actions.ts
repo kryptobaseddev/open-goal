@@ -22,7 +22,7 @@ export type OwnerActionHost = {
   timers: Map<string, ReturnType<typeof setTimeout>>
   runs: Map<string, RunState>
   loaded: ContractCache
-  store: Pick<Store, "archive" | "ledger"> & { recent?: Store["recent"] }
+  store: Pick<Store, "archive" | "ledger" | "relOf"> & { recent?: Store["recent"] }
   registry: Pick<Registry, "update">
   amendmentReviews: Pick<AmendmentStore, "all" | "get">
   /** The project directory and its canonical form (the registry key). */
@@ -295,7 +295,7 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
       host.registry.update(host.rootReal, state.slug, { title: state.title, status: finalStatus, ...(state.runId ? { runId: state.runId } : {}), ...(state.lock ? { lock: state.lock } : {}), archived: true, updatedAt: Date.now() })
       host.store.archive(state.slug)
       host.loaded.delete(state.slug)
-      host.notice(sessionID, M.archived(state.title, state.slug))
+      host.notice(sessionID, M.archived(state.title, `${host.store.relOf(state.slug, { archived: true })}/${state.slug}`))
       return { ok: true, message: `Goal archived: ${state.title} (${state.slug}) — /goal list all · /goal new <next>` }
     }
     case "verify":

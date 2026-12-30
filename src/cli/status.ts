@@ -292,7 +292,7 @@ export function activeGoalForSession({ sessionId, root = process.cwd(), now = Da
   try {
     // The tick holds when the store configuration cannot be resolved (resolveStoreRoots throws in the constructor).
     const store = new Store(root, undefined, { log: () => {}, contract: { projectRoot: root, onWarning: () => {} } })
-    if (!existsSync(store.roots.goals) && !existsSync(store.roots.legacy.goals)) return answer("none", "no .cleo/goals or .opencode/goals directory")
+    if (!existsSync(store.roots.goals) && !existsSync(store.roots.legacy.goals)) return answer("none", `no ${[...new Set([store.roots.goalsRel, store.roots.legacy.goalsRel])].join(" or ")} directory`)
     const log: string[] = []
     const { live, unreadable, ambiguous, elsewhere } = liveRun(store, log, String(sessionId ?? "").trim() || undefined)
     if (!live) {
