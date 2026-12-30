@@ -208,8 +208,8 @@ export const M = {
       { label: "Resume goal", run: "/goal resume", act: "resume" },
       status,
     ]),
-  archived: (title: string, slug: string) =>
-    msg("goal.archived", "success", `Goal archived: ${title} (history intact under .opencode/goals-archive/${slug}/; the registry still answers "was this ever a goal here?").`, [
+  archived: (title: string, folder: string) =>
+    msg("goal.archived", "success", `Goal archived: ${title} (history intact under ${folder}/; the registry still answers "was this ever a goal here?").`, [
       { label: "Start the next goal", run: "/goal new <what you want next>" },
       { label: "List everything", run: "/goal list all" },
     ]),

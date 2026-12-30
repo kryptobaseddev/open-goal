@@ -73,6 +73,8 @@ export const REASON_CAP = 4_000
 export type TickStore = {
   slugs: () => string[]
   readRun: (slug: string) => RunState | undefined
+  /** T451: the goals folder a goal stands in, as the messages name it (Store.relOf); absent: the project's own. */
+  relOf?: (slug: string) => string
   /** T172: a refusal (newer on-disk generation) is reported, never swallowed. */
   writeRun: (state: RunState, options?: { skipUnchanged?: boolean }) => RunWriteOutcome | void
   readContract: (slug: string) => { contract?: Contract; text: string; lock?: string } | undefined
@@ -438,7 +440,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     return { stdout: HOLD, log, harness }
   }
   if (!existsSync(storeRoots.goals) && !existsSync(storeRoots.legacy.goals)) {
-    log.push("no .opencode/goals or .cleo/goals directory; nothing to tick")
+    log.push(`no ${[...new Set([storeRoots.legacy.goalsRel, storeRoots.goalsRel])].join(" or ")} directory; nothing to tick`)
     return { stdout: "", log, harness }
   }
   // T212: the session this Stop came from (the Stop payload's own id; never the model's word) selects the run.
@@ -591,6 +593,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
                       ledgerEvents,
                       cleo,
                       scopeAudit: completionAudit(read.contract, live),
+                      goalsRel: deps.store.relOf?.(live.slug) ?? storeRoots.goalsRel,
                     })
                     const file = deps.store.evidence(live.slug, live.runId, `summary-turn-${live.turn}-${Date.now()}`, summary)
                     deps.store.ledger(live.slug, { type: "summary", turn: live.turn, status: live.status, headline: summary.headline, file })
@@ -782,6 +785,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   log.push(`recorded turn ${record.turn} for ${live.slug} (${record.progress ? "progress" : "no progress"}${record.claimHonoured ? ", claim honoured" : ""})`)
   for (const gap of record.couldNotSee) log.push(`could not see ${gap}`)
 
+  const folder = deps.store.relOf?.(live.slug) ?? storeRoots.goalsRel
   // T446: what comes after a step of another goal is not started before it; a goal with nothing else to do is not stalled.
   const held: Held = deps.held?.(contract, live) ?? new Map()
   if (contract.plan.some((s) => s.waits_for)) settleSteps(contract, live, held)
@@ -902,7 +906,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       if (!write(live)) return { stdout: HOLD, log, harness }
       log.push(`goal ${live.slug} did not pass verification: ${outcome.lines.slice(0, 2).join(" ").slice(0, 200)}`)
       if (!canContinue) return refuse("verdict")
-      return { stdout: block("verdict", clipTailNote(renderTailNote(live, contract, "verdict", now, ".opencode/goals", adapter.capabilities, held), REASON_CAP), live), log, harness }
+      return { stdout: block("verdict", clipTailNote(renderTailNote(live, contract, "verdict", now, folder, adapter.capabilities, held), REASON_CAP), live), log, harness }
     }
     case "admit":
     case "schedule": {
@@ -950,7 +954,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
         deps.store.ledger(live.slug, asked)
         log.push(`goal ${live.slug}: unblock peer request ${asked.type === "unblock-peer-requested" ? `sent (${String(asked.messageId)})` : `not sent (${asked.type})`}`)
       }
-      const reason = clipTailNote(renderTailNote(live, contract, tail, now, ".opencode/goals", adapter.capabilities, held), REASON_CAP)
+      const reason = clipTailNote(renderTailNote(live, contract, tail, now, folder, adapter.capabilities, held), REASON_CAP)
       log.push(`goal ${live.slug}: decision ${action.kind}; continuing with the ${tail} continuation (${reason.length} chars)`)
       return { stdout: block(tail, reason, live), log, harness }
     }
@@ -986,6 +990,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
           ledgerEvents: events,
           cleo,
           scopeAudit: completionAudit(contract, live),
+          goalsRel: folder,
         })
         const file = deps.store.evidence(live.slug, live.runId, `summary-turn-${live.turn}-${Date.now()}`, summary)
         if (!write(live, [{ type: "summary", turn: live.turn, status: live.status, headline: summary.headline, file }])) return { stdout: HOLD, log, harness }

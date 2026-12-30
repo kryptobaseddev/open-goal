@@ -262,7 +262,7 @@ On Claude Code and Codex the independent verifier now runs through the Stop tick
 /goal new make the checkout test suite pass on Node 24
 ```
 
-The **write-goal** skill inspects the repository (commands, failing tests, baseline), asks you only the decisions it cannot look up — a few rounds of selectable options with a recommended answer — writes `.opencode/goals/<slug>/goal.yaml`, validates it, shows you the exact contract, and asks to start. Choose **Start goal now**.
+The **write-goal** skill inspects the repository (commands, failing tests, baseline), asks you only the decisions it cannot look up — a few rounds of selectable options with a recommended answer — writes `.cleo/goals/<slug>/goal.yaml`, validates it, shows you the exact contract, and asks to start. Choose **Start goal now**.
 
 Or write a contract yourself and run `/goal start <slug>`.
 
@@ -309,7 +309,7 @@ Check kinds: `command` (exit code / output expectations, timeout, repeated runs,
 | `/goal pause` · `/goal resume` | stop / continue the loop (resume resets the stall and failure counters); after a refused resume write the reply names `/goal resume <slug>` and the stale in-memory copy is refreshed from disk |
 | `/goal verify` | run the completion checks now |
 | `/goal amend` · `/goal amend confirm` | propose / re-lock an owner-edited contract (generation-bound audit trail) |
-| `/goal archive` | demote a finished goal to `.opencode/goals-archive/` (never deleted; the registry still answers "was this ever a goal?") |
+| `/goal archive` | demote a finished goal to `.cleo/goals-archive/` (never deleted; the registry still answers "was this ever a goal?") |
 | `/goal approve C3` · `/goal reject C3 <why>` | sign off on a `human` criterion (a routine one may also be settled through CLEO: `cleo-goal approve`) |
 | `/goal abort` | stop the run for good (ledger and evidence stay) |
 | `/goal rebind <slug> <harness session id> [harness]` | owner-only: move a live run's bound harness session when the session it was started for never stops (a `rebound` ledger line; the new session's Stops drive it); naming a valid Stop `harness` applies that harness change on any goal, including handing an OpenCode-attached goal back to that Stop-tick harness session (a `harness` ledger line); any other third word stays agent text. Rebinding to a harness whose Stop cannot continue a goal (Kimi) says so instead of claiming its Stops drive the run |
@@ -332,11 +332,11 @@ Tools (only `goal_*`, visible by name): `goal_status`, `goal_progress` (step + o
   - `next` is the host's suggested next action (`Resuming requires owner authorization.`), and `historical?` is the worker's last recorded progress `{turn, at, note, next?}` (texts ≤400 characters) when one existed, unverified at the stop.
   - It is written once per budget stop; repeated Stops do not duplicate it, and if a Stop crashed after the run write and before the checkpoint or summary ledger append, the next Stop writes only the missing line(s) once (T370).
 
-While a goal runs the model cannot edit the contract, files under `.opencode/goals/`, or protected paths, and questions to you are deferred (configurable per goal).
+While a goal runs the model cannot edit the contract, files under `.cleo/goals/`, or protected paths, and questions to you are deferred (configurable per goal).
 
 ## Where things are kept
 
-`.opencode/goals/<slug>/`: `goal.yaml` (yours), `context.md` and `decisions.jsonl` (from the interview), `run.json`, `ledger.jsonl` (every transition), `evidence/<run>/` (contract snapshot, rehearsal baseline, every verdict, verifier transcripts, amendment records). Finished goals live on in `.opencode/goals-archive/<slug>/` (demoted, never deleted). A machine-level index at `~/.local/share/opencode/goal-registry.json` (override with `OCGOAL_REGISTRY`) lists goals across projects and survives archiving. Consider ignoring `run.json`, `ledger.jsonl` and `evidence/` in git.
+`.cleo/goals/<slug>/`, or the folder that `goalsDir` in `.cleo/goal-store.json` names: `goal.yaml` (yours), `context.md` and `decisions.jsonl` (from the interview), `run.json`, `ledger.jsonl` (every transition), `evidence/<run>/` (contract snapshot, rehearsal baseline, every verdict, verifier transcripts, amendment records). Finished goals live on in `.cleo/goals-archive/<slug>/` (demoted, never deleted). Goals an older version wrote to `.opencode/goals/` keep working there. A machine-level index at `~/.local/share/opencode/goal-registry.json` (override with `OCGOAL_REGISTRY`) lists goals across projects and survives archiving. Consider ignoring `run.json`, `ledger.jsonl` and `evidence/` in git.
 
 ## Plugin options
 

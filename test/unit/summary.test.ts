@@ -83,6 +83,7 @@ describe("provenance caveats", () => {
     const st = state("complete")
     st.criteria.C3 = { status: "pass", by: "decider", at: 3, rejections: 0, detail: "decided internally by system-one, decision D1, confidence 0.9" }
     const s = buildPostGoalSummary({
+      goalsRel: ".cleo/goals",
       contract: contract(),
       state: st,
       ledgerEvents: [
@@ -100,6 +101,7 @@ describe("provenance caveats", () => {
 
   test("a run the decider retired says why, in its findings and its digest", () => {
     const s = buildPostGoalSummary({
+      goalsRel: ".cleo/goals",
       contract: contract(),
       state: state("aborted"),
       ledgerEvents: [{ type: "retire-decided", criterion: "C3", reason: "retired by internal decision D2: the outcome was superseded", turn: 7 }],
@@ -135,7 +137,7 @@ describe("mid-run findings from the ledger", () => {
 
 describe("buildPostGoalSummary", () => {
   const build = (over: Partial<SummaryInput> = {}) =>
-    buildPostGoalSummary({ contract: contract(), state: state(), ledgerEvents, ...over })
+    buildPostGoalSummary({ goalsRel: ".cleo/goals", contract: contract(), state: state(), ledgerEvents, ...over })
 
   test("per-criterion outcomes carry by: provenance and caveats only where earned", () => {
     const s = build()
@@ -154,7 +156,7 @@ describe("buildPostGoalSummary", () => {
   test("a failed criterion renders with its first detail line, never a caveat", () => {
     const st = state()
     st.criteria.C3 = { status: "fail", by: "verifier", at: 3, rejections: 2, detail: "quoted text not found in done.txt\nsecond line" }
-    const s = buildPostGoalSummary({ contract: contract(), state: st, ledgerEvents })
+    const s = buildPostGoalSummary({ goalsRel: ".cleo/goals", contract: contract(), state: st, ledgerEvents })
     expect(s.text).toContain("✗ fail C3 [verifier]")
     expect(s.text).toContain("quoted text not found in done.txt")
     expect(s.criteria.find((c) => c.id === "C3")!.caveat).toBeUndefined()
@@ -188,9 +190,9 @@ describe("buildPostGoalSummary", () => {
   })
 
   test("follow-ups match the terminal status", () => {
-    const review = buildPostGoalSummary({ contract: contract(), state: state("needs_review"), ledgerEvents })
+    const review = buildPostGoalSummary({ goalsRel: ".cleo/goals", contract: contract(), state: state("needs_review"), ledgerEvents })
     expect(review.followUps.join("\n")).toContain("/goal approve")
-    const limited = buildPostGoalSummary({ contract: contract(), state: state("budget_limited"), ledgerEvents })
+    const limited = buildPostGoalSummary({ goalsRel: ".cleo/goals", contract: contract(), state: state("budget_limited"), ledgerEvents })
     expect(limited.followUps.join("\n")).toContain("budget")
     const complete = build()
     expect(complete.followUps.join("\n")).toContain("/goal new")
@@ -208,7 +210,7 @@ describe("buildPostGoalSummary", () => {
 
 describe("the human digest", () => {
   const build = (over: Partial<SummaryInput> = {}) =>
-    buildPostGoalSummary({ contract: contract(), state: state(), ledgerEvents, ...over })
+    buildPostGoalSummary({ goalsRel: ".cleo/goals", contract: contract(), state: state(), ledgerEvents, ...over })
 
   test("fits a dialog and answers the four owner questions in order", () => {
     const s = build({ scopeAudit: completionAudit(contract(), state()) })
@@ -227,7 +229,7 @@ describe("the human digest", () => {
 
   test("a clean run says so instead of showing empty headings", () => {
     const clean = state()
-    const s = buildPostGoalSummary({ contract: contract(), state: clean, scopeAudit: [] })
+    const s = buildPostGoalSummary({ goalsRel: ".cleo/goals", contract: contract(), state: clean, scopeAudit: [] })
     expect(s.digest).toContain("nothing — no failed checks")
     expect(s.digest).toContain("nothing blocking")
   })
@@ -236,7 +238,7 @@ describe("the human digest", () => {
     const broken = state()
     broken.criteria.C3 = { status: "fail", by: "verifier", at: 3, rejections: 2, detail: "quote missing\nmore" }
     broken.criteria.C1 = { status: "fail", by: "host", at: 4, rejections: 1, detail: "exit 1" }
-    const s = buildPostGoalSummary({ contract: contract(), state: broken, ledgerEvents })
+    const s = buildPostGoalSummary({ goalsRel: ".cleo/goals", contract: contract(), state: broken, ledgerEvents })
     expect(s.wentWrong.join("\n")).toContain("C3")
     expect(s.digest).toContain("C3")
     expect(s.digest).toContain("+")
@@ -246,7 +248,7 @@ describe("the human digest", () => {
   test("the completed line names the linked CLEO task", () => {
     const c = contract()
     c.cleo = { tasks: [{ id: "T042" }] }
-    const s = buildPostGoalSummary({ contract: c, state: state() })
+    const s = buildPostGoalSummary({ goalsRel: ".cleo/goals", contract: c, state: state() })
     expect(s.completed).toContain("T042")
     expect(s.digest).toContain("TASKS  CLEO T042")
     expect(s.tasks).toContain("CLEO T042")

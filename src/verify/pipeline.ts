@@ -375,8 +375,8 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
   if (!lock.ok)
     integrity.push(
       started && started !== lock.sole
-        ? `the run's lock could not be reproduced by the installed contract provider (${lock.sole}): the run's current lock was written under ${started}, which did not load here, and its lock algorithm may differ, or the contract was edited. Reinstall ${started.replace(/^cleocode-core@/, "@cleocode/core@")}; otherwise the owner re-locks${relock} with /goal amend confirm or aborts and starts fresh; a worker must never edit .opencode/goals/.`
-        : `goal.yaml changed since the run started: the contract is sha256-locked for this run. The owner re-locks an amended contract${relock} with /goal amend confirm (audit-trailed, generation-bound) or aborts and starts fresh; a worker must never edit .opencode/goals/.`,
+        ? `the run's lock could not be reproduced by the installed contract provider (${lock.sole}): the run's current lock was written under ${started}, which did not load here, and its lock algorithm may differ, or the contract was edited. Reinstall ${started.replace(/^cleocode-core@/, "@cleocode/core@")}; otherwise the owner re-locks${relock} with /goal amend confirm or aborts and starts fresh; a worker must never edit the goal's own folder.`
+        : `goal.yaml changed since the run started: the contract is sha256-locked for this run. The owner re-locks an amended contract${relock} with /goal amend confirm (audit-trailed, generation-bound) or aborts and starts fresh; a worker must never edit the goal's own folder.`,
     )
   if (contract.protect.length) {
     // An owner-blessed path is exempt only while it holds the exact blessed blob, so a later edit is caught again.

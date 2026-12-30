@@ -87,9 +87,9 @@ describe("end-state copy (T071)", () => {
   test("the post-goal summary states the loop stopped and names where follow-ups live", () => {
     for (const status of ["complete", "needs_review", "budget_limited"]) {
       state.status = status as typeof state.status
-      const summary = buildPostGoalSummary({ contract, state })
+      const summary = buildPostGoalSummary({ goalsRel: ".cleo/goals", contract, state })
       expect(summary.text).toContain("The loop has stopped")
-      expect(summary.text).toContain(`.opencode/goals/${state.slug}/`)
+      expect(summary.text).toContain(`.cleo/goals/${state.slug}/`)
       expect(summary.text).toContain("Follow-ups")
       // the digest the TUI dialog shows keeps the stopped state within its
       // screen-fit budget (it sits on the first line) and always ends with

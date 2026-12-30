@@ -86,7 +86,7 @@ test("archiving a finished goal leaves the wake timer and slot of whatever goal 
   const archived: string[] = []
   const host = {
     timers, runs: new Map([["ses_a", other]]), loaded: new Map(),
-    store: { archive: (slug: string) => archived.push(slug), ledger: () => {} },
+    store: { relOf: () => ".cleo/goals-archive", archive: (slug: string) => archived.push(slug), ledger: () => {} },
     registry: { update: () => {} }, rootReal: "/tmp/r", notice: () => {},
     transcript: async () => {}, factsOf: () => ({ busy: false }), executionRoot: () => "/tmp/r",
     persist: () => ({ written: true }), admit: async () => {},

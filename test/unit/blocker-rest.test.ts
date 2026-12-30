@@ -94,9 +94,11 @@ test("when the time has come the goal runs again, also after its background proc
   p.edit((run) => { run.wait!.until = run.wait!.nextCheckAt = Date.now() - 1000 })
   // any Stop in the project starts the process again
   p.stop("another")
-  for (let i = 0; i < 200 && p.run().status !== "running"; i++) await Bun.sleep(50)
+  // The run is written before its ledger line, so the line is what says that the resume is complete.
+  const resumed = () => p.ledger().filter((e) => e.type === "wait-resumed" && e.waitId === before.waitId)
+  for (let i = 0; i < 400 && !resumed().length; i++) await Bun.sleep(50)
+  expect(resumed()).toHaveLength(1)
   expect(p.run()).toMatchObject({ status: "running", blocker: { key: "no-token" } })
-  expect(p.ledger().filter((e) => e.type === "wait-resumed" && e.waitId === before.waitId)).toHaveLength(1)
   expect(p.stop().json).toEqual({ final: false })
   const left = p.run().wait!.until - Date.now()
   expect(left).toBeGreaterThan(9 * 60_000)

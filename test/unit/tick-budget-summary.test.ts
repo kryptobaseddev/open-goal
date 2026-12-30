@@ -84,6 +84,7 @@ describe("a Stop-tick budget stop writes the budget_limited ledger line and summ
     expect(summary.findings).toContainEqual({ kind: "budget_limited", text: "the run hit its budget", at: undefined })
     // the OpenCode engine builds its summary with the same builder over the same run + ledger: the finding and headline agree
     const opencode = buildPostGoalSummary({
+      goalsRel: ".cleo/goals",
       contract: p.parsed.contract!,
       state: after,
       ledgerEvents: events as unknown as Array<Record<string, unknown>>,
