@@ -87,7 +87,7 @@ import { runTick } from "../src/cli/tick"
 // T210 (review of #164 round 2): the bin alone ties the verifier rounds it starts to its own stop signals.
 import { endRoundsOnSignal } from "../src/verify/runner"
 // T212: and before it ends, a stop signal writes the interrupted verification of the run this bin was checking.
-import { interruptVerifyingTick, liveRun, verifyingTickGone } from "../src/engine/tick"
+import { interruptVerifyingTick, liveRun, TAKE_OVER, verifyingTickGone } from "../src/engine/tick"
 import { killRunningShells } from "../src/util/shell"
 import { executeStoreMigration, planStoreMigration } from "../src/engine/store-migration"
 import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
@@ -596,11 +596,8 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
     else if (picked.unreadable) {
       console.error(`ocg ${sub}: ${log.join("; ") || "could not read the run store"}; cannot tell which goal this ${request} is for`)
       process.exit(1)
-    } else if (picked.ambiguous?.length) {
-      console.error(`ocg ${sub}: several live goals are unbound to a session (${picked.ambiguous.join(", ")}); cannot tell which one this ${request} is for; pass --session <harness session id> to choose`)
-      process.exit(1)
     } else if (picked.elsewhere?.length) {
-      console.error(`ocg ${sub}: no live goal in this session; live goal(s) bound to another session: ${picked.elsewhere.join(", ")}; pass --session <harness session id> to choose`)
+      console.error(`ocg ${sub}: no live goal in this session; live goal(s) bound to another session: ${picked.elsewhere.join(", ")}; pass --session <harness session id> to choose. ${TAKE_OVER}`)
       process.exit(1)
     }
   }

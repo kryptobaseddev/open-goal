@@ -111,11 +111,12 @@ describe("activeGoalForSession agrees with the tick on the session binding (T355
     expect(probe.reason).toContain("bound to another session")
   }
 
-  test("a single unbound run is this session's; once bound, another session's Stop is sent to the tick and its own session's is active", async () => {
+  test("a single unbound run is its recorded session's, before and after it is bound; another session's Stop is none of its business (T456)", async () => {
     const root = project([{ slug: "solo" }])
-    await agrees(root, "ses_A", "active", "solo")
     await boundElsewhere(root, "ses_B")
-    await agrees(root, "ses_A", "active", "solo")
+    await agrees(root, "ses_x", "active", "solo")
+    await boundElsewhere(root, "ses_B")
+    await agrees(root, "ses_x", "active", "solo")
   })
 
   test("a run sealed to a session that never stopped: another session's Stop makes the tick write bound-unseen once, so the probe is unknown (T345)", async () => {
@@ -135,7 +136,7 @@ describe("activeGoalForSession agrees with the tick on the session binding (T355
     await agrees(root, "ses_B", "active", "beta")
   })
 
-  test("an unbound run recorded for the session wins over the single-unbound rule; the bound run wins over both", async () => {
+  test("an unbound run recorded for the session is that session's; the bound run wins over it", async () => {
     const root = project([
       { slug: "mine", over: { sessionID: "ses_A", updatedAt: 10 } },
       { slug: "theirs", over: { sessionID: "ses_B", updatedAt: 20 } },
@@ -147,7 +148,11 @@ describe("activeGoalForSession agrees with the tick on the session binding (T355
       { slug: "loose", over: { sessionID: "ses_A", updatedAt: 50 } },
     ])
     await agrees(withBound, "ses_A", "active", "bound")
-    await agrees(withBound, "ses_B", "active", "loose")
+    await boundElsewhere(withBound, "ses_B")
+  })
+
+  test("several unbound runs of other sessions are not this session's either (T456)", async () => {
+    await boundElsewhere(project([{ slug: "u1" }, { slug: "u2" }]), "ses_A")
   })
 
   test("a Stop naming no session keeps the newest-run rule", async () => {
@@ -216,11 +221,6 @@ describe("a budget-limited run of this session is unknown: the tick holds it (T3
 })
 
 describe("every case where the tick holds the session is unknown, never none (T355 AC2, review of #186)", () => {
-  test("several unbound runs are ambiguous", async () => {
-    const probe = await agrees(project([{ slug: "u1" }, { slug: "u2" }]), "ses_A", "unknown")
-    expect(probe.reason).toContain("several live goals are unbound to a session (u1, u2)")
-  })
-
   test("a goals path that is a file, a goal-store.json that is not JSON or has an unknown key, with a live bound run present", async () => {
     const file = mkdtempSync(join(tmpdir(), "ocg-active-file-"))
     dirs.push(file)

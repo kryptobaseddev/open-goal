@@ -77,7 +77,7 @@ function make(name: Fixture): string {
 const { CLEO_GOAL_TICK_DEADLINE_MS: _a, CLEO_GOAL_TICK_TIMEOUT_MS: _b, LOG_TOKENS: _c, LOG_STREAM: _d, GIT_DIR: _e, ...host } = process.env
 const gitIdentity = { ...host, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" }
 const env = { ...host, CLEO_HOOK_PROVIDER: "claude-code" }
-const STOP = JSON.stringify({ hook_event_name: "Stop", session_id: "ses_other" })
+const STOP = JSON.stringify({ hook_event_name: "Stop", session_id: "ses_x" })
 
 function bin(root: string, stdin: string, tickEnv: Record<string, string | undefined> = env) {
   const r = spawnSync("node", [join(ROOT, "dist", "cli.js"), "tick"], { cwd: root, env: tickEnv, input: stdin, encoding: "utf8" })

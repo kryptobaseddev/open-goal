@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.16.3 — 2026-12-30
+
+A goal is only ever driven by its own session.
+
+### Fixed
+
+- **A Stop no longer takes another session's goal (T456, #PRNUM).** When a project had exactly one open goal without a binding, the next Stop of any session took it, bound it and wrote a turn to it, although the goal names the session it was started for. This happened to goals OpenCode started before harnesses were recorded. Such a goal now belongs to the session it records; for every other session a Stop, claim, progress or blocker report writes nothing, and the text names `cleo-goal takeover <slug>`. Several such goals no longer hold every session of the project either. A goal that was already taken this way stays where it is; `cleo-goal takeover` from the right session moves it. Limit: a Stop that names no session still goes to the newest open goal.
+- **A turn records its own tool calls (T456, #PRNUM).** Every turn recorded the running total of the whole conversation, so the first turn of a goal taken over could show 1649 calls, and one progress call anywhere in the conversation made every later turn count as progress. A turn now counts what was written since the last recorded turn, and the first one after a start or takeover only what came after it. **A goal in a long conversation can therefore now be stopped as stalled where the old progress call hid that nothing moved.** Turns recorded earlier keep their numbers.
+
 ## 0.16.2 — 2026-12-30
 
 Goals with dependent steps can be split and combined again.

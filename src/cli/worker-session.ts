@@ -3,7 +3,7 @@
 // another session is refused, never claimed by slug.
 import { AGENT_SESSION_ENV, ANTIGRAVITY_CONVERSATION_ENV, PI_AGENT_ENV, T3CODE_THREAD_ENV, tickAdapter } from "../engine/harness"
 import { isTerminal, newestRun, type RunState } from "../engine/state"
-import { liveRun } from "../engine/tick"
+import { liveRun, TAKE_OVER } from "../engine/tick"
 import type { Store } from "../engine/store"
 
 type Env = Record<string, string | undefined>
@@ -52,8 +52,7 @@ export function resolveWorkerRun(store: Store, env: Env, opts: { harness?: strin
     const picked = liveRun(store, log, session)
     if (picked.live) live = picked.live
     else if (picked.unreadable) return { ok: false, reason: `${log.join("; ") || "could not read the run store"}; cannot tell which goal this worker is for` }
-    else if (picked.ambiguous?.length) return { ok: false, reason: `several live goals are unbound to a session (${picked.ambiguous.join(", ")}); cannot tell which one this worker is for` }
-    else if (picked.elsewhere?.length) return { ok: false, reason: `no live goal in this session; live goal(s) bound to another session: ${picked.elsewhere.join(", ")}. To go on with one of them here: cleo-goal takeover <slug>` }
+    else if (picked.elsewhere?.length) return { ok: false, reason: `no live goal in this session; live goal(s) bound to another session: ${picked.elsewhere.join(", ")}. ${TAKE_OVER}` }
   }
   if (!live) {
     let states: RunState[]

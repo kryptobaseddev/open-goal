@@ -33,7 +33,7 @@ criteria:
 verification: {mode: host}
 `
 const parsed = parseContract(TEXT, { slug: SLUG })
-const STOP = JSON.stringify({ hook_event_name: "Stop", session_id: "ses_verifier_child" })
+const STOP = JSON.stringify({ hook_event_name: "Stop", session_id: "ses_worker" })
 
 const dirs: string[] = []
 afterAll(() => {

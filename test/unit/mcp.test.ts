@@ -176,7 +176,8 @@ describe("cleo-goal mcp (T405)", () => {
     const other = { ...ctx, env: { CLEO_HOOK_PROVIDER: "kimi", KIMI_CODE_SESSION_ID: "ses_other" } }
     const refused = await call("goal_progress", { slug: "demo", summary: "x" }, other)
     expect(refused.isError).toBe(true)
-    expect(refused.text).toContain("belongs to another harness session")
+    expect(refused.text).toContain("bound to another session")
+    expect(refused.text).toContain("cleo-goal takeover")
     const none = { ...ctx, env: {} }
     const refusedNone = await call("goal_claim", { slug: "demo", summary: "done", evidence: { C1: "x", C2: "y" } }, none)
     expect(refusedNone.isError).toBe(true)

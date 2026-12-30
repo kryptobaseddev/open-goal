@@ -202,6 +202,25 @@ describe("cleo-goal progress on the built CLI (T366)", () => {
     expect(f.run("beta")).toEqual(other)
   }, 60_000)
 
+  test("T456: claim, progress and block of another session leave the only unbound run byte for byte the same, and name takeover", () => {
+    const f = project(["alpha"], "built")
+    f.start("alpha", "ses_A")
+    const store = new Store(f.root)
+    const { bound: _bound, ...unbound } = f.run("alpha")
+    expect(store.writeRun(unbound).written).toBe(true)
+    const bytes = () => ["run.json", "ledger.jsonl"].map((name) => readFileSync(join(store.dir("alpha"), name), "utf8"))
+    const before = bytes()
+    for (const args of [["claim", "--summary", "not mine", "--evidence", "C1=ok"], ["progress", "--summary", "not mine"], ["block", "--key", "k", "--reason", "not mine"]]) {
+      const r = f.bin(args, { CLAUDE_CODE_SESSION_ID: "ses_B" })
+      expect(r.code, args[0]).toBe(1)
+      expect(r.stderr, args[0]).toContain("alpha (ses_A)")
+      expect(r.stderr, args[0]).toContain("cleo-goal takeover <slug>")
+      expect(bytes(), args[0]).toEqual(before)
+    }
+    const own = f.bin(["progress", "--summary", "mine"], { CLAUDE_CODE_SESSION_ID: "ses_A" })
+    expect(own.code, own.stderr).toBe(0)
+  }, 60_000)
+
   test("uses the claim binding and leaves both runs untouched on ambiguous, foreign or held sessions", () => {
     const f = project(["alpha", "beta"], "built")
     f.start("alpha", "ses_A")
