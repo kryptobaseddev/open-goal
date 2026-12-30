@@ -14,7 +14,7 @@ import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import type { CommitFacts, GithubProof } from "../engine/delegation"
-import { matchesAny } from "../util/git"
+import { isProtected } from "../util/git"
 
 export type ProofRun = (command: string, args: string[], cwd: string, timeoutMs: number, env: Record<string, string>) => Promise<{ stdout: string; exit: number }>
 
@@ -177,7 +177,7 @@ async function protectedSet(git: (args: string[]) => ReturnType<ProofRun>, rev: 
     const full = entry.slice(tab + 1)
     if (prefix && !full.startsWith(prefix)) continue
     const rel = full.slice(prefix.length)
-    if (matchesAny(rel, protect as string[])) set.push(`${rel}\u0000${entry.slice(0, tab).split(" ")[2]}`)
+    if (isProtected(rel, protect)) set.push(`${rel}\u0000${entry.slice(0, tab).split(" ")[2]}`)
   }
   return set.sort().join("\n")
 }

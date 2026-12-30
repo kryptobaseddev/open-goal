@@ -1977,4 +1977,9 @@ export function globToRegExp(glob: string): RegExp {
   return new RegExp(`^${re}$`)
 }
 
-export const matchesAny = (file: string, globs: string[]) => globs.some((g) => globToRegExp(g.replace(/^\.\//, "")).test(file))
+export const matchesAny = (file: string, globs: readonly string[]) => globs.some((g) => globToRegExp(g.replace(/^\.\//, "")).test(file))
+
+/** Whether a contract's `protect` list covers `file`. T432: "src/x: do not touch" is a path with a note; as one pattern it matches nothing, so the
+ *  path before the colon is guarded too. */
+export const isProtected = (file: string, protect: readonly string[]) =>
+  matchesAny(file, protect) || matchesAny(file, protect.filter((entry) => entry.includes(": ")).map((entry) => entry.slice(0, entry.indexOf(": ")).trim()))

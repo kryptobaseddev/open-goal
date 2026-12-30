@@ -5,7 +5,7 @@
 // functions here. No Bun, no OpenCode.
 import type { Contract } from "../contract/types"
 import { M, type EngineMessage } from "../server/messages"
-import { blobAt, fingerprint, matchesAny, resolveCommit } from "../util/git"
+import { blobAt, fingerprint, isProtected, resolveCommit } from "../util/git"
 import type { AmendmentRequest, AmendmentStore } from "./amendments"
 import { repoPath } from "./delegation"
 import { adapterFor, HARNESS_NAMES, type HarnessName } from "./harness"
@@ -210,7 +210,7 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
       if (!rawPath) return { ok: false, message: "Usage: /goal bless <protected path> [commit] — the commit defaults to HEAD." }
       const path = repoPath(rawPath)
       if (!path) return { ok: false, message: `${rawPath.slice(0, 120)} is not a repository-relative path (no "..", no leading "/"). Nothing changed.` }
-      if (!matchesAny(path, contract.protect))
+      if (!isProtected(path, contract.protect))
         return { ok: false, message: `${path.slice(0, 120)} is not a protected path of ${state.slug} (protect: ${contract.protect.join(", ") || "none"}). Nothing changed.` }
       const root = host.executionRoot(contract)
       const commit = resolveCommit(root, requested)
