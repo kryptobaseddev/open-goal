@@ -106,8 +106,8 @@ describe("mining a Pi session file (T399)", () => {
   test("toolCall blocks and user messages in Pi's message entries count; its header and custom entries do not", async () => {
     const lines = [
       { type: "session", version: 3, id: "pi-ses-1", cwd: "/proj" },
-      { type: "message", id: "a", parentId: null, message: { role: "user", content: [{ type: "text", text: "start" }] } },
-      { type: "message", id: "b", parentId: "a", message: { role: "assistant", content: [{ type: "text", text: "ok" }, { type: "toolCall", id: "t1", name: "bash", arguments: {} }, { type: "toolCall", id: "t2", name: "goal_progress", arguments: {} }] } },
+      { type: "message", id: "a", parentId: null, timestamp: "2026-12-30T10:00:01.000Z", message: { role: "user", content: [{ type: "text", text: "start" }] } },
+      { type: "message", id: "b", parentId: "a", timestamp: "2026-12-30T10:00:02.000Z", message: { role: "assistant", content: [{ type: "text", text: "ok" }, { type: "toolCall", id: "t1", name: "bash", arguments: {} }, { type: "toolCall", id: "t2", name: "goal_progress", arguments: {} }] } },
       { type: "message", id: "c", parentId: "b", message: { role: "toolResult", content: [{ type: "text", text: "done" }] } },
       { type: "custom_message", id: "d", parentId: "c", customType: "cleo-goal", content: "work on C1", display: true },
     ]
@@ -115,7 +115,10 @@ describe("mining a Pi session file (T399)", () => {
     const record = await recordTurn(state, contract, {
       fingerprint: () => "fp",
       payload: JSON.stringify({ session_id: "pi-ses-1", transcript_path: "/sessions/pi.jsonl" }),
-      readTranscript: () => lines.map((l) => JSON.stringify(l)).join("\n"),
+      readTranscriptFrom: () => {
+        const bytes = new TextEncoder().encode(lines.map((l) => JSON.stringify(l)).join("\n"))
+        return { bytes, from: 0, ino: 1, before: new Uint8Array(), head: bytes.subarray(0, 4096) }
+      },
       now: 2,
     })
     expect(record.mined).toEqual({ transcriptPath: "/sessions/pi.jsonl", toolCalls: 2, ownerMessages: 1, progressCall: true })

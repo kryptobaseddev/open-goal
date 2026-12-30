@@ -21,8 +21,15 @@ const state = (over: Partial<RunState> = {}): RunState => {
 }
 
 const transcript = (lines: unknown[]) => lines.map((l) => JSON.stringify(l)).join("\n")
-const toolUse = (name: string) => ({ type: "assistant", message: { content: [{ type: "tool_use", name }] } })
-const userMsg = { type: "user", message: { content: [{ type: "text", text: "hi" }] } }
+/** T456: every real transcript entry says when it was written; these are written at 5 ms, after the run's start at 1 ms. */
+const written = (at: number) => new Date(at).toISOString()
+const toolUse = (name: string, at = 5) => ({ type: "assistant", timestamp: written(at), message: { content: [{ type: "tool_use", name }] } })
+const userMsg = { type: "user", timestamp: written(5), message: { content: [{ type: "text", text: "hi" }] } }
+/** A transcript given as text. */
+const text = (body: string) => (_path: string, offset: number) => {
+  const all = Buffer.from(body)
+  return { bytes: new Uint8Array(all.subarray(offset)), from: offset, ino: 1, before: new Uint8Array(all.subarray(0, offset)), head: new Uint8Array(all.subarray(0, 4096)) }
+}
 
 describe("recording a turn at Stop time (v0.7.0)", () => {
   test("the turn increments and the fingerprint move counts as progress", async () => {
@@ -73,7 +80,7 @@ describe("recording a turn at Stop time (v0.7.0)", () => {
     const record = await recordTurn(s, contract, {
       fingerprint: () => "fp",
       payload: JSON.stringify({ hook_event_name: "Stop", transcript_path: "/tmp/t.jsonl" }),
-      readTranscript: () => body,
+      readTranscriptFrom: text(body),
       now: 5,
     })
     expect(record.mined).toMatchObject({ transcriptPath: "/tmp/t.jsonl", toolCalls: 3, ownerMessages: 1, progressCall: true })
@@ -87,7 +94,7 @@ describe("recording a turn at Stop time (v0.7.0)", () => {
     const record = await recordTurn(s, contract, {
       fingerprint: () => "fp",
       payload: JSON.stringify({ transcript_path: "/tmp/t.jsonl" }),
-      readTranscript: () => transcript([userMsg, toolUse("shell")]),
+      readTranscriptFrom: text(transcript([userMsg, toolUse("shell")])),
       now: 5,
     })
     expect(record.mined).toMatchObject({ toolCalls: 1, progressCall: false })
@@ -105,7 +112,7 @@ describe("recording a turn at Stop time (v0.7.0)", () => {
     const noPath = await recordTurn(state(), contract, { fingerprint: () => "fp", payload: JSON.stringify({ hook_event_name: "Stop" }) })
     expect(noPath.couldNotSee.join(" ")).toContain("named no transcript")
 
-    const unreadable = await recordTurn(state(), contract, { fingerprint: () => "fp", payload: JSON.stringify({ transcript_path: "/gone" }), readTranscript: () => undefined })
+    const unreadable = await recordTurn(state(), contract, { fingerprint: () => "fp", payload: JSON.stringify({ transcript_path: "/gone" }), readTranscriptFrom: () => undefined })
     expect(unreadable.couldNotSee.join(" ")).toContain("/gone")
     expect(unreadable.mined).toBeUndefined()
 
@@ -115,7 +122,7 @@ describe("recording a turn at Stop time (v0.7.0)", () => {
   })
 
   test("an empty but readable transcript is stated rather than counted as work", async () => {
-    const record = await recordTurn(state(), contract, { fingerprint: () => "fp", payload: JSON.stringify({ transcript_path: "/tmp/empty" }), readTranscript: () => "" })
+    const record = await recordTurn(state(), contract, { fingerprint: () => "fp", payload: JSON.stringify({ transcript_path: "/tmp/empty" }), readTranscriptFrom: text("") })
     expect(record.mined).toMatchObject({ toolCalls: 0, ownerMessages: 0 })
     expect(record.couldNotSee.join(" ")).toContain("no tool calls or messages")
   })
@@ -246,8 +253,8 @@ describe("the recording against an absent or unreadable store (v0.7.0)", () => {
 })
 
 // ── T270: the tick parses only the bytes appended since the run's cursor, and
-// its totals equal a full parse of the file as it is now, except after a
-// same-inode rewrite that keeps both anchored 4 KB windows byte for byte (T274).
+// (T456) counts only what this turn added: the turns together equal a full parse.
+// A same-inode rewrite that keeps both anchored 4 KB windows byte for byte is not seen (T274).
 
 describe("incremental transcript reading (T270)", () => {
   const tdir = mkdtempSync(join(tmpdir(), "ocg-transcript-"))
@@ -265,14 +272,14 @@ describe("incremental transcript reading (T270)", () => {
     () => JSON.stringify(userMsg),
     () => JSON.stringify(toolUse("shell")),
     () => JSON.stringify(toolUse("goal_progress")),
-    () => JSON.stringify({ role: "user", content: [{ type: "tool", name: "écrire ✓ 日本" }] }),
+    () => JSON.stringify({ role: "user", timestamp: written(5), content: [{ type: "tool", name: "écrire ✓ 日本" }] }),
     () => "{not json",
     () => "",
     () => JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "multi-byte ✓ 日本語 🚀" }] } }),
   ]
   const body = (r: () => number, lines: number) => Array.from({ length: lines }, () => lineKinds[Math.floor(r() * lineKinds.length)]!()).join("\n")
 
-  const full = async (path: string) => (await recordTurn(state(), contract, { fingerprint: () => "fp", payload: payloadFor(path), readTranscript: (p) => readFileSync(p, "utf8") })).mined
+  const full = async (path: string) => (await recordTurn(state(), contract, { fingerprint: () => "fp", payload: payloadFor(path), readTranscriptFrom })).mined
   /** The incremental reader, recording what offset each read actually started at and how many bytes it returned. */
   const spy = () => {
     const reads: Array<{ offset: number; bytes: number }> = []
@@ -283,10 +290,10 @@ describe("incremental transcript reading (T270)", () => {
     }
     return { reads, read }
   }
-  const tickOn = (s: RunState, path: string, read: (p: string, o: number, ino?: number) => ReturnType<typeof readTranscriptFrom>) =>
-    recordTurn(s, contract, { fingerprint: () => "fp", payload: payloadFor(path), readTranscriptFrom: read }).then((r) => r.mined)
+  const tickOn = (s: RunState, path: string, read: (p: string, o: number, ino?: number) => ReturnType<typeof readTranscriptFrom>, now = 10) =>
+    recordTurn(s, contract, { fingerprint: () => "fp", payload: payloadFor(path), readTranscriptFrom: read, now }).then((r) => r.mined)
 
-  test("random append splits (byte-level, mid-line and mid-character) match a full parse at every tick and read only new bytes", async () => {
+  test("random append splits (byte-level, mid-line and mid-character) add up to a full parse and read only new bytes", async () => {
     for (let seed = 1; seed <= 40; seed++) {
       const r = rng(seed)
       const bytes = Buffer.from(body(r, 5 + Math.floor(r() * 60)) + (r() < 0.5 ? "\n" : ""))
@@ -295,18 +302,23 @@ describe("incremental transcript reading (T270)", () => {
       const s = state()
       const { reads, read } = spy()
       let at = 0
+      const sum = { toolCalls: 0, ownerMessages: 0, progressCall: false }
       while (at < bytes.length) {
         const next = Math.min(bytes.length, at + 1 + Math.floor(r() * 400))
         appendFileSync(path, bytes.subarray(at, next))
         at = next
         const before = s.transcript?.offset ?? 0
-        const mined = await tickOn(s, path, read)
-        expect(mined).toEqual((await full(path))!)
+        const mined = (await tickOn(s, path, read))!
+        sum.toolCalls += mined.toolCalls
+        sum.ownerMessages += mined.ownerMessages
+        sum.progressCall ||= mined.progressCall
+        expect({ transcriptPath: path, ...sum }).toEqual((await full(path))!)
         // one read, from the stored offset: nothing before it is re-read
         expect(reads.at(-1)!.offset).toBe(before)
         expect(reads.at(-1)!.bytes).toBe(at - before)
-        // the cursor stops at a line end
-        expect(s.transcript!.offset === 0 || bytes[s.transcript!.offset - 1] === 10).toBe(true)
+        // the cursor stops after a whole entry: at a line end, or at the end of the file when its last line is one
+        const end = s.transcript!.offset
+        expect(end === 0 || bytes[end - 1] === 10 || (end === at && bytes[end - 1] === 125)).toBe(true)
       }
       expect(reads.length).toBeGreaterThan(0)
     }
@@ -319,10 +331,9 @@ describe("incremental transcript reading (T270)", () => {
     const { reads, read } = spy()
     await tickOn(s, path, read)
     truncateSync(path, 10) // same inode, shorter than the cursor
-    appendFileSync(path, `\n${transcript([toolUse("shell")])}\n`)
+    appendFileSync(path, `\n${transcript([toolUse("shell", 15)])}\n`)
     expect(readFileSync(path).length).toBeLessThan(s.transcript!.offset)
-    const mined = await tickOn(s, path, read)
-    expect(mined).toEqual((await full(path))!)
+    const mined = await tickOn(s, path, read, 20)
     expect(mined).toMatchObject({ toolCalls: 1, ownerMessages: 0, progressCall: false })
     expect(reads.at(-1)!.offset).toBe(0)
   })
@@ -334,26 +345,25 @@ describe("incremental transcript reading (T270)", () => {
     const { reads, read } = spy()
     await tickOn(s, path, read)
     const next = fresh()
-    writeFileSync(next, `${transcript([userMsg, toolUse("shell"), toolUse("shell"), toolUse("write")])}\n`)
+    writeFileSync(next, `${transcript([userMsg, toolUse("goal_progress"), toolUse("shell", 15), toolUse("write", 15)])}\n`)
     renameSync(next, path)
-    const mined = await tickOn(s, path, read)
-    expect(mined).toEqual((await full(path))!)
-    expect(mined).toMatchObject({ toolCalls: 3, ownerMessages: 1, progressCall: false })
+    const mined = await tickOn(s, path, read, 20)
+    expect(mined).toMatchObject({ toolCalls: 2, ownerMessages: 0, progressCall: false }) // what was there before the last turn is not this turn's
     expect(reads.at(-1)!.offset).toBe(0)
     expect(reads.length).toBe(2) // the inode is checked before any byte is read: no wasted read from the old offset
   })
 
-  test("an OLD run (no cursor), a cursor missing its totals, or one for another transcript reads from the start", async () => {
+  test("an OLD run (no cursor), a cursor missing its anchor, or one for another transcript reads from the start", async () => {
     const path = fresh()
     writeFileSync(path, `${transcript([userMsg, toolUse("goal_progress")])}\n`)
     const want = (await full(path))!
-    const noAnchor = { path, ino: fs.statSync(path).ino, offset: 5, toolCalls: 9, ownerMessages: 9, progressCall: false }
-    for (const cursor of [undefined, { path, ino: 1, offset: 5 } as any, { path: "/elsewhere", ino: 1, offset: 5, toolCalls: 9, ownerMessages: 9, progressCall: false }, noAnchor]) {
+    const noAnchor = { path, ino: fs.statSync(path).ino, offset: 5 }
+    for (const cursor of [undefined, { path: "/elsewhere", ino: 1, offset: 5, anchor: "x" }, noAnchor]) {
       const s = state(cursor ? { transcript: cursor } : {})
       const { reads, read } = spy()
       expect(await tickOn(s, path, read)).toEqual(want)
       expect(reads.map((x) => x.offset)).toEqual([0])
-      expect(s.transcript).toMatchObject({ path, offset: readFileSync(path).length, anchor: expect.any(String), toolCalls: 1, ownerMessages: 1, progressCall: true })
+      expect(s.transcript).toMatchObject({ path, offset: readFileSync(path).length, anchor: expect.any(String), at: 10 })
     }
   })
 
@@ -369,10 +379,10 @@ describe("incremental transcript reading (T270)", () => {
     const ino = s.transcript!.ino
     copyFileSync(path, `${path}.1`)
     truncateSync(path, 0) // copytruncate: same inode, emptied, then written again
-    appendFileSync(path, `${transcript(Array.from({ length: 200 }, () => toolUse("write")))}\n`)
+    appendFileSync(path, `${transcript(Array.from({ length: 200 }, () => toolUse("write", 15)))}\n`)
     expect(fs.statSync(path).ino).toBe(ino)
     expect(readFileSync(path).length).toBeGreaterThan(s.transcript!.offset)
-    const mined = await tickOn(s, path, read)
+    const mined = await tickOn(s, path, read, 20)
     expect(mined).toEqual((await full(path))!)
     expect(mined).toMatchObject({ toolCalls: 200, ownerMessages: 0, progressCall: false })
     expect(reads.at(-1)!.offset).toBe(0)
@@ -386,12 +396,11 @@ describe("incremental transcript reading (T270)", () => {
     await tickOn(s, path, read)
     const offset = s.transcript!.offset
     truncateSync(path, longPrefix.length)
-    appendFileSync(path, `${transcript([{ type: "assistant", message: { content: [{ type: "text", text: "日本語".repeat(40) }] } }, toolUse("write"), userMsg])}\n`)
+    appendFileSync(path, `${transcript([{ type: "assistant", message: { content: [{ type: "text", text: "日本語".repeat(40) }] } }, toolUse("write", 15), userMsg])}\n`)
     expect(readFileSync(path).length).toBeGreaterThan(offset)
     expect(readFileSync(path)[offset - 1]).not.toBe(10) // an incremental read would split a line
-    const mined = await tickOn(s, path, read)
-    expect(mined).toEqual((await full(path))!)
-    expect(mined).toMatchObject({ toolCalls: 121, ownerMessages: 1, progressCall: false })
+    const mined = await tickOn(s, path, read, 20)
+    expect(mined).toMatchObject({ toolCalls: 1, ownerMessages: 0, progressCall: false })
     expect(reads.at(-1)!.offset).toBe(0)
   })
 
@@ -404,12 +413,11 @@ describe("incremental transcript reading (T270)", () => {
     expect(await tickOn(s, path, read)).toMatchObject({ toolCalls: 121, ownerMessages: 1, progressCall: true })
     const { ino, offset } = s.transcript!
     truncateSync(path, longPrefix.length)
-    appendFileSync(path, tail.replace("goal_progress", "goal_progresx")) // same length, same first 4 KB
+    appendFileSync(path, tail.replace("goal_progress", "goal_progresx").replaceAll(written(5), written(15))) // same length, same first 4 KB
     expect(fs.statSync(path).ino).toBe(ino)
     expect(readFileSync(path).length).toBe(offset)
-    const mined = await tickOn(s, path, read)
-    expect(mined).toEqual((await full(path))!)
-    expect(mined).toMatchObject({ toolCalls: 121, ownerMessages: 1, progressCall: false })
+    const mined = await tickOn(s, path, read, 20)
+    expect(mined).toMatchObject({ toolCalls: 1, ownerMessages: 1, progressCall: false })
     expect(reads.map((r) => r.offset).slice(-2)).toEqual([offset, 0]) // the empty read from the offset, then the full one
   })
 
@@ -429,12 +437,11 @@ describe("incremental transcript reading (T270)", () => {
     }) as typeof fs.fstatSync)
     let mined: Awaited<ReturnType<typeof full>>
     try {
-      mined = await tickOn(s, path, read)
+      mined = await tickOn(s, path, read, 20)
     } finally {
       fstat.mockRestore()
     }
-    expect(mined).toEqual((await full(path))!)
-    expect(mined).toMatchObject({ toolCalls: 120, ownerMessages: 0, progressCall: false })
+    expect(mined).toMatchObject({ toolCalls: 0, ownerMessages: 0, progressCall: false })
     expect(reads.at(-1)!.offset).toBe(0)
     expect(s.transcript!.offset).toBe(readFileSync(path).length)
 
@@ -470,11 +477,11 @@ describe("incremental transcript reading (T270)", () => {
     const root = goalProject()
     await tick({ root, store, fingerprint: () => "fp", payload: payloadFor(path), readTranscriptFrom: read, now: 10 })
     const first = JSON.parse(saved).transcript
-    expect(first).toMatchObject({ path, offset: readFileSync(path).length, anchor: expect.any(String), toolCalls: 1, ownerMessages: 1 })
+    expect(first).toMatchObject({ path, offset: readFileSync(path).length, anchor: expect.any(String), at: 10 })
+    expect(JSON.parse(saved).turnFacts.tools).toBe(1)
     appendFileSync(path, `${transcript([toolUse("goal_progress"), toolUse("write")])}\n`)
     await tick({ root, store, fingerprint: () => "fp", payload: payloadFor(path), readTranscriptFrom: read, now: 20 })
-    const want = (await full(path))!
-    expect(JSON.parse(saved).transcript).toMatchObject({ offset: readFileSync(path).length, toolCalls: want.toolCalls, ownerMessages: want.ownerMessages, progressCall: want.progressCall })
+    expect(JSON.parse(saved)).toMatchObject({ transcript: { offset: readFileSync(path).length, at: 20 }, turnFacts: { tools: 2, progressRecorded: true } })
     expect(reads).toEqual([
       { offset: 0, bytes: first.offset },
       { offset: first.offset, bytes: readFileSync(path).length - first.offset },
@@ -484,20 +491,19 @@ describe("incremental transcript reading (T270)", () => {
   test("a file REPLACED with one of the same size (another inode, same anchored windows) falls back to a full read", async () => {
     const path = fresh()
     // Only a middle line differs, by the same number of bytes, so the size and both anchored 4 KB windows match.
-    const lines = (progress: string) => `${longPrefix}${transcript([toolUse(progress)])}\n${longPrefix}`
+    const lines = (progress: string, at = 5) => `${longPrefix}${transcript([toolUse(progress, at)])}\n${longPrefix}`
     writeFileSync(path, lines("goal_progress"))
     const s = state()
     const { reads, read } = spy()
     expect(await tickOn(s, path, read)).toMatchObject({ toolCalls: 241, progressCall: true })
     const { ino, offset } = s.transcript!
     const next = fresh()
-    writeFileSync(next, lines("goal_progresx"))
+    writeFileSync(next, lines("goal_progresx", 15))
     renameSync(next, path)
     expect(fs.statSync(path).ino).not.toBe(ino)
     expect(readFileSync(path).length).toBe(offset)
-    const mined = await tickOn(s, path, read)
-    expect(mined).toEqual((await full(path))!)
-    expect(mined).toMatchObject({ toolCalls: 241, ownerMessages: 0, progressCall: false })
+    const mined = await tickOn(s, path, read, 20)
+    expect(mined).toMatchObject({ toolCalls: 1, ownerMessages: 0, progressCall: false })
     expect(reads.map((r) => r.offset)).toEqual([0, 0]) // the inode alone sent it back to 0, in one read
     expect(s.transcript!.ino).toBe(fs.statSync(path).ino)
   })
@@ -512,17 +518,16 @@ describe("incremental transcript reading (T270)", () => {
     const line = JSON.stringify(toolUse("goal_progress"))
     const cut = line.indexOf("goal_progress") + 4 // the tool's name is already on disk, the line is not complete
     appendFileSync(path, line.slice(0, cut))
-    expect(await tickOn(s, path, read)).toEqual({ transcriptPath: path, toolCalls: 1, ownerMessages: 1, progressCall: false })
-    expect(s.transcript).toMatchObject({ offset, toolCalls: 1, ownerMessages: 1, progressCall: false }) // the cursor stays at the last line end
+    expect(await tickOn(s, path, read)).toEqual({ transcriptPath: path, toolCalls: 0, ownerMessages: 0, progressCall: false })
+    expect(s.transcript).toMatchObject({ offset }) // the cursor stays at the last line end
     appendFileSync(path, `${line.slice(cut)}\n`)
     const mined = await tickOn(s, path, read)
-    expect(mined).toEqual((await full(path))!)
-    expect(mined).toMatchObject({ toolCalls: 2, ownerMessages: 1, progressCall: true })
+    expect(mined).toMatchObject({ toolCalls: 1, ownerMessages: 0, progressCall: true })
     expect(reads.map((r) => r.offset)).toEqual([0, offset, offset]) // the partial line was read again from the cursor, never from 0
     expect(s.transcript!.offset).toBe(readFileSync(path).length)
   })
 
-  test("a CRASH between the read and the store write gives the same totals on the next tick", async () => {
+  test("a CRASH between the read and the store write gives the same counts on the next tick", async () => {
     const path = fresh()
     writeFileSync(path, `${transcript([userMsg, toolUse("shell")])}\n`)
     let saved = JSON.stringify(state({ turn: 3, status: "running" }))
@@ -545,18 +550,64 @@ describe("incremental transcript reading (T270)", () => {
     expect(JSON.parse(saved).transcript).toEqual(first)
     crash = false
     await tickNow(40)
-    const want = (await full(path))!
-    expect(JSON.parse(saved).transcript).toMatchObject({ offset: readFileSync(path).length, toolCalls: want.toolCalls, ownerMessages: want.ownerMessages, progressCall: want.progressCall })
-    expect(want).toMatchObject({ toolCalls: 3, ownerMessages: 2, progressCall: true }) // nothing counted twice
+    expect(JSON.parse(saved)).toMatchObject({ transcript: { offset: readFileSync(path).length }, turnFacts: { tools: 2, progressRecorded: true } }) // nothing lost, nothing counted twice
     expect(reads.map((r) => r.offset)).toEqual([0, first.offset, first.offset, first.offset])
   })
 
   test("an unreadable transcript is stated and leaves the cursor as it was", async () => {
-    const cursor = { path: "/gone", ino: 1, offset: 5, toolCalls: 1, ownerMessages: 1, progressCall: false }
+    const cursor = { path: "/gone", ino: 1, offset: 5, anchor: "x", at: 1 }
     const s = state({ transcript: cursor })
     const record = await recordTurn(s, contract, { fingerprint: () => "fp", payload: payloadFor("/gone"), readTranscriptFrom })
     expect(record.mined).toBeUndefined()
     expect(record.couldNotSee.join(" ")).toContain("/gone")
     expect(s.transcript).toEqual(cursor)
+  })
+
+  test("T456: a turn records its own calls, not the running total, and one old progress call does not make every later turn progress", async () => {
+    const path = fresh()
+    writeFileSync(path, `${transcript([userMsg, toolUse("goal_progress"), toolUse("shell")])}\n`)
+    const s = state({ fingerprint: "fp" })
+    const turn = async (now: number) => (await recordTurn(s, contract, { fingerprint: () => "fp", payload: payloadFor(path), readTranscriptFrom, now }))
+    expect(await turn(10)).toMatchObject({ progress: true, mined: { toolCalls: 2, ownerMessages: 1, progressCall: true } })
+    appendFileSync(path, `${transcript([toolUse("shell", 15)])}\n`)
+    expect(await turn(20)).toMatchObject({ progress: false, mined: { toolCalls: 1, ownerMessages: 0, progressCall: false } })
+    expect(s.turnFacts).toMatchObject({ tools: 1, progressRecorded: false })
+    expect(s.counters.noProgress).toBe(1)
+    const idle = await turn(30)
+    expect(idle).toMatchObject({ progress: false, mined: { toolCalls: 0 } })
+    expect(idle.couldNotSee.join(" ")).toContain("no tool calls or messages since the last recorded turn")
+  })
+
+  test("T456: the first turn after a start or a takeover counts only what was written after the binding", async () => {
+    const path = fresh()
+    writeFileSync(path, `${transcript([userMsg, ...Array.from({ length: 50 }, () => toolUse("goal_progress")), toolUse("shell", 1_500), toolUse("write", 1_600)])}\n`)
+    const s = state({ turn: 22, bound: { harness: "claude", sessionID: "ses_new", at: 1_000 } })
+    expect(await tickOn(s, path, readTranscriptFrom, 2_000)).toMatchObject({ toolCalls: 2, ownerMessages: 0, progressCall: false })
+    // taken over by a session with another transcript: the cursor of the old one is no help, the later of the two times counts
+    const other = fresh()
+    writeFileSync(other, `${transcript([toolUse("goal_progress", 2_500), toolUse("shell", 3_500)])}\n`)
+    s.bound = { harness: "claude", sessionID: "ses_third", at: 3_000 }
+    expect(await tickOn(s, other, readTranscriptFrom, 4_000)).toMatchObject({ toolCalls: 1, progressCall: false })
+  })
+
+  test("T456: Claude Code's copies of messages it sent before are not counted again", async () => {
+    const path = fresh()
+    writeFileSync(path, `${transcript([toolUse("shell")])}\n`)
+    const s = state()
+    await tickOn(s, path, readTranscriptFrom)
+    appendFileSync(path, `${transcript([{ type: "api-request-blob", hash: "h", message: { role: "assistant", content: [{ type: "tool_use", name: "goal_progress" }] } }, toolUse("write", 15)])}\n`)
+    expect(await tickOn(s, path, readTranscriptFrom, 20)).toMatchObject({ toolCalls: 1, ownerMessages: 0, progressCall: false })
+  })
+
+  test("T456: entries that name no time are not counted on a read from the start, and that is said; after the cursor they count", async () => {
+    const path = fresh()
+    const untimed = { type: "assistant", message: { content: [{ type: "tool_use", name: "goal_progress" }] } }
+    writeFileSync(path, `${transcript([untimed, untimed])}\n`)
+    const s = state()
+    const first = await recordTurn(s, contract, { fingerprint: () => "fp", payload: payloadFor(path), readTranscriptFrom, now: 10 })
+    expect(first.mined).toMatchObject({ toolCalls: 0, progressCall: false })
+    expect(first.couldNotSee.join(" ")).toContain("whether 2 tool calls and messages in the transcript belong to this turn")
+    appendFileSync(path, `${transcript([untimed])}\n`)
+    expect(await tickOn(s, path, readTranscriptFrom, 20)).toMatchObject({ toolCalls: 1, progressCall: true })
   })
 })

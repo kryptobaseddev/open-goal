@@ -49,7 +49,7 @@ describe("the ocg tick bin (v0.6.0)", () => {
   })
 
   test("a live goal: stdin JSON in, ONLY the contract JSON out", async () => {
-    const { stdout, stderr, code } = await runBin(project({ status: "running", turn: 4 }), ["tick"], JSON.stringify({ hook_event_name: "Stop", session_id: "ses_other" }))
+    const { stdout, stderr, code } = await runBin(project({ status: "running", turn: 4 }), ["tick"], JSON.stringify({ hook_event_name: "Stop", session_id: "ses_x" }))
     expect(code).toBe(0)
     const parsed = JSON.parse(stdout) // throws if stdout is not pure JSON
     expect(parsed.decision).toBe("block")

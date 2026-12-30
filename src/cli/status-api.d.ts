@@ -113,6 +113,9 @@ export type BoundRunStatus = {
   note: string
 }
 
+/** T456: the one session whose Stops drive a live run, and the way on when it is gone or came back under another id. */
+export type RunSession = { sessionID: string; note: string }
+
 /** T401: a running run whose continuation driver has not started its next turn: the newest drive line, how long ago, and why. */
 export type DriveStall = {
   reason: "driving" | "drive-failed" | "drive-result" | "drive-skipped" | "drive-refused" | "driver-mismatch" | "drive-claim"
@@ -158,6 +161,8 @@ export type GoalStatusJson = {
   priority?: "low" | "medium" | "high"
   harness?: HarnessIdentity
   bound?: BoundRunStatus
+  /** T456: the session a live run belongs to, and how another one takes it over. */
+  session?: RunSession
   /** T421: optional and additive; a live run's Stop dispatcher, on a harness that needs one. */
   stopHook?: StopHookStatus
   recovery?: StrandedVerification
@@ -221,6 +226,8 @@ export type GoalStateJson = {
   provenReason?: string
   provenance?: StartProvenance
   bound?: BoundRunStatus
+  /** T456: the session a live run belongs to, and how another one takes it over. */
+  session?: RunSession
   /** T421: optional and additive; a live run's Stop dispatcher, on a harness that needs one. */
   stopHook?: StopHookStatus
   recovery?: StrandedVerification

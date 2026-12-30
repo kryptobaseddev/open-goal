@@ -155,7 +155,7 @@ describe("a fingerprint over 64 MiB (T289)", () => {
     expect(result.log).toContain(`could not see ${gap}`)
     expect(h.events.find((e) => e.type === "turn")).toMatchObject({ changed: false, progress: false, noProgress: 3 })
     expect(h.runs.get(SLUG)!.fingerprint).toBe("fp-A")
-    expect(JSON.stringify({ log: result.log, events: h.events, run: h.runs.get(SLUG) })).toContain(`stalled: no change the host could see for 3 turns (could not see ${gap})`)
+    expect(JSON.stringify({ log: result.log, events: h.events, run: h.runs.get(SLUG) })).toContain(`stalled: no change the host could see for 3 turns (could not see ${gap}). A progress note counts as well as a change (cleo-goal progress). To go on: cleo-goal resume ${SLUG}`)
   })
 })
 

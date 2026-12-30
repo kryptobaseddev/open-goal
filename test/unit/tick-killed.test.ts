@@ -118,8 +118,8 @@ describe("whether the tick that wrote a verify-start can still be verifying (T21
 })
 
 describe("a run is bound to the Stop session it was sealed for, and only that session's Stop drives it (T212)", () => {
-  test("the first Stop binds the single unbound run; another session's Stop is no goal for it and leaves it untouched; its own session continues it", async () => {
-    const h = storeOf(run({ bound: undefined, harness: undefined }))
+  test("the first Stop of the recorded session binds an unbound run; another session's Stop is no goal for it and leaves it untouched; its own session continues it", async () => {
+    const h = storeOf(run({ sessionID: "ses_A", bound: undefined, harness: undefined }))
     const first = await tick({ root: project(), store: h.store, recentEvents: h.recentEvents, payload: STOP_A, env: claudeEnv, fingerprint: () => "fp", now: 100 })
     const bound = h.runs.get(SLUG)!
     expect(bound.bound).toEqual({ harness: "claude", sessionID: "ses_A", at: 100 })
@@ -139,7 +139,7 @@ describe("a run is bound to the Stop session it was sealed for, and only that se
     expect(h.runs.get(SLUG)!.turn).toBe(turnBefore + 1)
   })
 
-  test("each of two bound runs is driven only by its own session; several unbound runs are ambiguous and hold; a payload with no session keeps the newest-run rule", async () => {
+  test("each of two bound runs is driven only by its own session; unbound runs of other sessions neither hold nor move (T456); a payload with no session keeps the newest-run rule", async () => {
     const a = run({ runId: "ra", bound: { harness: "claude", sessionID: "ses_A", at: 1 }, updatedAt: 10 })
     const b = { ...run({ runId: "rb", bound: { harness: "claude", sessionID: "ses_B", at: 1 }, updatedAt: 20 }) }
     const aTurn = a.turn
@@ -156,13 +156,14 @@ describe("a run is bound to the Stop session it was sealed for, and only that se
     expect(JSON.parse(stopA.stdout).decision).toBe("block")
     expect(h.runs.get(SLUG)!.turn).toBe(aTurn + 1)
 
-    // two unbound runs: cannot tell which one this Stop is for
+    // two unbound runs recorded for another session: this Stop is for neither
     const u = storeOf(run({ runId: "u1", bound: undefined, harness: undefined }))
     u.runs.set(SLUG + "-u2", { ...run({ runId: "u2", bound: undefined, harness: undefined }), slug: SLUG + "-u2" })
-    const ambiguous = await tick({ root: project(), store: u.store, recentEvents: u.recentEvents, payload: STOP_A, env: claudeEnv, fingerprint: () => "fp", now: 100 })
-    expect(JSON.parse(ambiguous.stdout)).toEqual({ final: false })
-    expect(ambiguous.log.join(" ")).toContain("cannot tell which one this Stop is for")
+    const neither = await tick({ root: project(), store: u.store, recentEvents: u.recentEvents, payload: STOP_A, env: claudeEnv, fingerprint: () => "fp", now: 100 })
+    expect(neither.stdout).toBe("")
+    expect(neither.log.join(" ")).toContain("cleo-goal takeover")
     expect(u.runs.get(SLUG)!.bound).toBeUndefined()
+    expect(u.events).toEqual([])
   })
 
   test("a run started for a recorded session is sealed at start, and two such runs are driven only by their own sessions in both orders (T212 round 1)", async () => {
@@ -186,7 +187,7 @@ describe("a run is bound to the Stop session it was sealed for, and only that se
     }
   })
 
-  test("an unbound legacy run is matched on its recorded session id before the single-unbound rule, in both orders (T212 round 1)", async () => {
+  test("an unbound legacy run is matched on its recorded session id, in both orders (T212 round 1)", async () => {
     for (const order of [["A", "B"], ["B", "A"]] as const) {
       const base = (sessionID: string, runId: string, updatedAt: number) => ({
         ...initialRun(contract, { sessionID, runId, lock: GOAL_LOCK, now: 1 }),

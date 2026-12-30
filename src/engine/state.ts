@@ -68,8 +68,8 @@ export const PARENT_RUN_SOURCES: readonly ParentRun["source"][] = ["flag", "loca
 
 export type Handoff = { fromSessionID: string; toSessionID: string; agent?: string; model?: { providerID: string; id: string; variant?: string }; fallback?: string; /** v0.8.0: the generated handoff document, relative to the goal folder. */ file?: string }
 
-/** How far a tick has parsed the transcript, with totals; `anchor` is sha256 of the first 4 KB and the 4 KB before `offset` (none: one full read). */
-export type TranscriptCursor = { path: string; ino: number; offset: number; anchor?: string; toolCalls: number; ownerMessages: number; progressCall: boolean }
+/** How far a tick has parsed the transcript, and when (`at`); `anchor` is sha256 of the first 4 KB and the 4 KB before `offset` (none: one full read). */
+export type TranscriptCursor = { path: string; ino: number; offset: number; anchor?: string; at?: number }
 
 /** Who started the run, for whom, under which delegation and from where, as the starting surface gave them; recorded, not enforced. */
 export type StartProvenance = { actor?: string; onBehalfOf?: string; delegation?: string; source?: string; agent?: string }
@@ -351,7 +351,7 @@ const ENGINE_PAUSE = /^(?:waits for its first session|stalled|host restarted|pro
 
 /** T430: the session a goal made by a split or combine stands under until the first one takes it. */
 export const UNHELD = "unheld:"
-export const isUnheld = (run: Pick<RunState, "bound" | "sessionID">): boolean => (run.bound?.sessionID ?? run.sessionID).startsWith(UNHELD)
+export const isUnheld = (run: Pick<RunState, "bound" | "sessionID">): boolean => (run.bound?.sessionID ?? run.sessionID ?? "").startsWith(UNHELD)
 
 /** Whether the engine paused this run, not a person. */
 export const pausedByEngine = (run: Pick<RunState, "status" | "reason">): boolean => run.status === "paused" && ENGINE_PAUSE.test(run.reason ?? "")

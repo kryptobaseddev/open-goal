@@ -17,9 +17,7 @@ export type RecordInputs = {
   fingerprint: (state: RunState) => FingerprintReading | Promise<FingerprintReading>
   /** The raw harness Stop payload, if the harness passed one. */
   payload?: string
-  /** Read a transcript the payload points at. Absent/unreadable is fine. */
-  readTranscript?: (path: string) => string | undefined
-  /** Reads a transcript from `offset` to its end (`readTranscriptFrom`); preferred over `readTranscript` so a tick parses only appended bytes. */
+  /** Reads the transcript the payload points at from `offset` to its end (`readTranscriptFrom`). Absent/unreadable is fine. */
   readTranscriptFrom?: (path: string, offset: number, ino?: number) => TranscriptBytes | undefined
   now?: number
 }
@@ -80,10 +78,19 @@ function anchorAt(head: Uint8Array, offset: number, ...tail: Uint8Array[]): stri
   return hash.digest("hex")
 }
 
-type Totals = Pick<TranscriptCursor, "toolCalls" | "ownerMessages" | "progressCall">
+type Mined = { toolCalls: number; ownerMessages: number; progressCall: boolean }
 
-/** Add what the transcript lines in `text` hold to `totals`. */
-function countLines(text: string, totals: Totals): void {
+/** When a transcript entry was written, in ms; undefined when it does not say. */
+function entryTime(entry: any): number | undefined {
+  const at = entry?.timestamp
+  const ms = typeof at === "string" ? Date.parse(at) : typeof at === "number" ? (at < 1e12 ? at * 1000 : at) : NaN
+  return Number.isFinite(ms) ? ms : undefined
+}
+
+/** Add what the transcript lines in `text` hold to `mined`. With `since`, only entries written after it count; returns how many tool calls
+ *  and messages were left out because they name no time. */
+function countLines(text: string, mined: Mined, since?: number): number {
+  let untimed = 0
   for (const line of text.split("\n")) {
     const trimmed = line.trim()
     if (!trimmed) continue
@@ -93,45 +100,65 @@ function countLines(text: string, totals: Totals): void {
     } catch {
       continue // a transcript line we cannot parse is skipped, not counted
     }
+    if (entry?.type === "api-request-blob") continue // T456: Claude Code's copy of a message sent before, which has its own entry
     const parts: any[] = Array.isArray(entry?.content) ? entry.content : Array.isArray(entry?.message?.content) ? entry.message.content : []
     const kind = String(entry?.type ?? entry?.role ?? entry?.message?.role ?? "")
     // T399: a Pi session line is {"type":"message","message":{"role":...}}; its tool calls are `toolCall` blocks.
-    if (kind === "user" || (kind === "message" && entry?.message?.role === "user")) totals.ownerMessages += 1
-    for (const part of parts) {
-      if (part?.type !== "tool_use" && part?.type !== "tool" && part?.type !== "toolCall") continue
-      totals.toolCalls += 1
-      if (PROGRESS_TOOLS.test(String(part?.name ?? ""))) totals.progressCall = true
+    const owner = kind === "user" || (kind === "message" && entry?.message?.role === "user") ? 1 : 0
+    const tools = parts.filter((part) => part?.type === "tool_use" || part?.type === "tool" || part?.type === "toolCall")
+    if (since !== undefined) {
+      const at = entryTime(entry)
+      if (at === undefined) untimed += owner + tools.length
+      if (at === undefined || at <= since) continue
     }
+    mined.ownerMessages += owner
+    mined.toolCalls += tools.length
+    if (tools.some((part) => PROGRESS_TOOLS.test(String(part?.name ?? "")))) mined.progressCall = true
   }
+  return untimed
 }
 
 const decoder = new TextDecoder()
 
-/** A stored cursor for `path` with all its totals, or undefined (an old run, another transcript). */
+/** A stored cursor for `path`, or undefined (an old run, another transcript). */
 function usableCursor(cursor: TranscriptCursor | undefined, path: string): TranscriptCursor | undefined {
-  if (!cursor || cursor.path !== path) return undefined
-  const ok = Number.isSafeInteger(cursor.offset) && cursor.offset >= 0 && Number.isFinite(cursor.ino) && Number.isSafeInteger(cursor.toolCalls) && Number.isSafeInteger(cursor.ownerMessages) && typeof cursor.progressCall === "boolean"
-  return ok ? cursor : undefined
+  if (!cursor || cursor.path !== path || typeof cursor.anchor !== "string") return undefined
+  return Number.isSafeInteger(cursor.offset) && cursor.offset >= 0 && Number.isFinite(cursor.ino) ? cursor : undefined
+}
+
+/** Where the last complete entry in `bytes` ends: the last newline, or the end when what follows it is a whole entry already. */
+function completeEnd(bytes: Uint8Array): number {
+  const line = bytes.lastIndexOf(10) + 1
+  try {
+    return typeof JSON.parse(decoder.decode(bytes.subarray(line))) === "object" ? bytes.length : line
+  } catch {
+    return line
+  }
 }
 
 /**
- * The transcript's totals, parsing only bytes after the run's cursor. Reads from the start on another inode, a shorter file, a shrink mid-read,
- * or a content-anchor mismatch (first 4 KB, 4 KB before the offset), as after copytruncate; a cursor lacking totals or anchor gets one full read.
- * Not detected: a same-inode rewrite only between the anchored windows. The cursor stops at the last newline, so a partial line is read again next tick.
+ * T456: what this turn added to the transcript, parsing only bytes after the run's cursor. Reads from the start without a usable cursor, on
+ * another inode, a shorter file, a shrink mid-read, or a content-anchor mismatch (first 4 KB, 4 KB before the offset), as after copytruncate.
+ * Such a read also meets work done before this turn, so there only entries written after the last recorded turn count, or after the run was
+ * bound to its session when that is later. Not detected: a same-inode rewrite only between the anchored windows. The cursor stops after the
+ * last complete entry, so a partial line is read, and counted, at the next tick.
  */
-function minedIncrementally(state: RunState, path: string, read: NonNullable<RecordInputs["readTranscriptFrom"]>): Totals | undefined {
+function minedIncrementally(state: RunState, path: string, read: NonNullable<RecordInputs["readTranscriptFrom"]>, now: number): (Mined & { untimed: number }) | undefined {
   const cursor = usableCursor(state.transcript, path)
-  let got = read(path, typeof cursor?.anchor === "string" ? cursor.offset : 0, cursor?.ino)
-  if (got && got.from > 0 && anchorAt(got.head, got.from, got.before) !== cursor!.anchor) got = read(path, 0)
+  let got = read(path, cursor?.offset ?? 0, cursor?.ino)
   if (!got) return undefined
-  const { from } = got
-  const totals: Totals = from > 0 ? { toolCalls: cursor!.toolCalls, ownerMessages: cursor!.ownerMessages, progressCall: cursor!.progressCall } : { toolCalls: 0, ownerMessages: 0, progressCall: false }
-  const complete = got.bytes.lastIndexOf(10) + 1
-  const line = got.bytes.subarray(0, complete)
-  countLines(decoder.decode(line), totals)
-  state.transcript = { path, ino: got.ino, offset: from + complete, anchor: anchorAt(got.head, from + complete, got.before, line), ...totals }
-  if (complete < got.bytes.length) countLines(decoder.decode(got.bytes.subarray(complete)), totals)
-  return totals
+  let goesOn = cursor !== undefined && got.from === cursor.offset && got.ino === cursor.ino
+  if (goesOn && got.from > 0 && anchorAt(got.head, got.from, got.before) !== cursor!.anchor) {
+    goesOn = false
+    got = read(path, 0)
+    if (!got) return undefined
+  }
+  const mined: Mined = { toolCalls: 0, ownerMessages: 0, progressCall: false }
+  const complete = got.bytes.subarray(0, completeEnd(got.bytes))
+  const untimed = countLines(decoder.decode(complete), mined, goesOn ? undefined : Math.max(state.transcript?.at ?? 0, state.bound?.at ?? state.createdAt))
+  const offset = got.from + complete.length
+  state.transcript = { path, ino: got.ino, offset, anchor: anchorAt(got.head, offset, got.before, complete), at: now }
+  return { ...mined, untimed }
 }
 
 export type TurnRecord = {
@@ -139,7 +166,7 @@ export type TurnRecord = {
   changed: boolean
   progress: boolean
   claimHonoured: boolean
-  /** What the payload mining recovered, when a readable transcript was named. */
+  /** What the payload mining recovered of this turn, when a readable transcript was named. */
   mined?: { transcriptPath: string; toolCalls: number; ownerMessages: number; progressCall: boolean }
   /** What this observer could NOT see, named rather than assumed. */
   couldNotSee: string[]
@@ -203,29 +230,23 @@ export async function recordTurn(state: RunState, _contract: Contract, inputs: R
     }
     if (!transcriptPath) {
       couldNotSee.push("the agent's tool calls and progress call (the Stop payload named no transcript)")
-    } else if (!inputs.readTranscript && !inputs.readTranscriptFrom) {
+    } else if (!inputs.readTranscriptFrom) {
       couldNotSee.push("the transcript (this build cannot read one)")
     } else {
-      let totals: Totals | undefined
+      let found: ReturnType<typeof minedIncrementally>
       try {
-        if (inputs.readTranscriptFrom) totals = minedIncrementally(state, transcriptPath, inputs.readTranscriptFrom)
-        else {
-          const text = inputs.readTranscript!(transcriptPath)
-          if (text !== undefined) {
-            totals = { toolCalls: 0, ownerMessages: 0, progressCall: false }
-            countLines(text, totals)
-          }
-        }
+        found = minedIncrementally(state, transcriptPath, inputs.readTranscriptFrom, inputs.now ?? Date.now())
       } catch {
-        totals = undefined
+        found = undefined
       }
-      if (totals === undefined) {
+      if (found === undefined) {
         couldNotSee.push(`the transcript at ${transcriptPath} (absent or unreadable)`)
       } else {
-        const { toolCalls, ownerMessages } = totals
-        progressCall = totals.progressCall
-        mined = { transcriptPath, toolCalls, ownerMessages, progressCall }
-        if (toolCalls === 0 && ownerMessages === 0) couldNotSee.push("any content in the transcript (it parsed but held no tool calls or messages)")
+        const { untimed, ...turn } = found
+        progressCall = turn.progressCall
+        mined = { transcriptPath, ...turn }
+        if (untimed > 0) couldNotSee.push(`whether ${untimed} tool calls and messages in the transcript belong to this turn (they name no time; not counted)`)
+        else if (turn.toolCalls === 0 && turn.ownerMessages === 0) couldNotSee.push("any work of this turn in the transcript (it holds no tool calls or messages since the last recorded turn)")
       }
     }
   }

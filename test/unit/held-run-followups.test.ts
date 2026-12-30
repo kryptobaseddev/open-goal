@@ -189,8 +189,8 @@ describe("after a confirmed budget amend, the run resumes and the next Stop driv
   }, 60_000)
 })
 
-describe("a held run binds to the first Stop, and a rebound held run logs no false bound-unseen line (T367 AC2)", () => {
-  test("an unbound budget_limited run binds to the first session that stops and no other session holds it", async () => {
+describe("a held run binds to the first Stop of its session, and a rebound held run logs no false bound-unseen line (T367 AC2)", () => {
+  test("an unbound budget_limited run binds to the session it records and no other session holds it", async () => {
     const p = project("1m")
     const state = initialRun(p.parsed.contract!, { sessionID: "ses_A", runId: "run1", lock: p.parsed.lock, harness: CLAUDE, now: 999_000 })
     delete state.bound
@@ -225,6 +225,25 @@ describe("a held run binds to the first Stop, and a rebound held run logs no fal
     expect(ledgerOf(p.store)).toHaveLength(eventsBefore)
     expect(ledgerOf(p.store).some((e) => e.type === "bound-unseen")).toBe(false)
     expect(scans).toBe(0)
+  })
+
+  test("T456: an unbound run of another session is left byte for byte the same by a Stop, running or held", async () => {
+    for (const status of ["running", "needs_review", "budget_limited", "paused"] as const) {
+      const p = project("1m")
+      // As OpenCode wrote it before harnesses were recorded: no harness, no binding, its own session named.
+      const state = initialRun(p.parsed.contract!, { sessionID: "ses_opencode", runId: "run1", lock: p.parsed.lock, now: 999_000 })
+      state.turn = 22
+      setStatus(state, status, "left there", 1_000_000)
+      expect(p.store.writeRun(state).written).toBe(true)
+      p.store.ledger(SLUG, { type: "start", runId: "run1", sessionID: "ses_opencode", lock: p.parsed.lock })
+      const bytes = () => ["run.json", "ledger.jsonl"].map((name) => readFileSync(join(p.store.dir(SLUG), name), "utf8"))
+      const before = bytes()
+      const deps = { root: p.root, store: p.store, recentEvents: (slug: string, n: number) => p.store.recent(slug, n).map((e) => ({ ...e })), env, fingerprint: () => "fp" }
+      const stop = await tick({ ...deps, payload: STOP_A, now: 1_000_100 })
+      expect(stop.stdout, status).toBe("")
+      expect(stop.log.join(" "), status).toContain("demo (ses_opencode). To go on with one of them here: cleo-goal takeover <slug>".replace("demo", SLUG))
+      expect(bytes(), status).toEqual(before)
+    }
   })
 
   test("a held run rebound to a new session records its one held Stop and logs no false bound-unseen line for another session", async () => {

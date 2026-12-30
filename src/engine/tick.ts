@@ -102,7 +102,6 @@ export type TickDeps = {
   payload?: string
   /** The dispatcher's environment. Defaults to the real one. */
   env?: Record<string, string | undefined>
-  readTranscript?: (path: string) => string | undefined
   /** T270: the incremental transcript reader; see RecordInputs. */
   readTranscriptFrom?: RecordInputs["readTranscriptFrom"]
   limits?: LoopLimits
@@ -289,6 +288,9 @@ export function interruptVerifyingTick(): boolean {
 
 const HOLD = JSON.stringify({ final: false })
 
+/** T456: the way on for a session that means to work on another session's goal. */
+export const TAKE_OVER = "To go on with one of them here: cleo-goal takeover <slug>"
+
 /** The newest non-terminal run in the project, by `updatedAt`.
  *
  * An absent or unreadable store is a stated degradation, never an exception: a
@@ -297,15 +299,15 @@ const HOLD = JSON.stringify({ final: false })
  * live goal, so the caller HOLDS rather than printing nothing.
  *
  * T212: when the Stop payload names a harness session (`session`), the run bound to that session drives this Stop; then
- * an unbound run whose recorded session (`state.sessionID`, from `ocg start --session`) is that session (review round 1:
- * matched before any other rule); then a single unbound run is bound to it now; several unbound runs are ambiguous (the
- * caller holds and names them); live runs bound to other sessions are not this session's goal. A payload naming no
- * session keeps the old rule: the newest run. Exported so `ocg claim` resolves its run through the same binding. */
+ * an unbound run whose recorded session (`state.sessionID`, from `ocg start --session`) is that session. T456: every
+ * other live run, bound or not, is another session's goal (`elsewhere`): every start names its session, so a run is never
+ * taken because it is the only one here; `cleo-goal takeover` moves it. A payload naming no session keeps the old rule:
+ * the newest run. Exported so `ocg claim` resolves its run through the same binding. */
 export function liveRun(
   store: Pick<TickStore, "slugs" | "readRun">,
   log: string[],
   session: string | undefined,
-): { live?: RunState; unreadable: boolean; foreign?: string[]; ambiguous?: string[]; elsewhere?: string[]; elsewhereRuns?: RunState[] } {
+): { live?: RunState; unreadable: boolean; foreign?: string[]; elsewhere?: string[]; elsewhereRuns?: RunState[] } {
   let slugs: string[]
   try {
     slugs = store.slugs()
@@ -336,13 +338,8 @@ export function liveRun(
   if (!session) return { live: newestRun(candidates), unreadable, foreign }
   const mine = candidates.filter((state) => state.bound?.sessionID === session)
   if (mine.length) return { live: newestRun(mine), unreadable, foreign }
-  const unbound = candidates.filter((state) => !state.bound)
-  // Review round 1: an unbound run started for this session is matched on its recorded session id before the
-  // single-unbound and newest rules, so two runs started for two sessions never cross over.
-  const recorded = unbound.filter((state) => state.sessionID === session)
+  const recorded = candidates.filter((state) => !state.bound && state.sessionID === session)
   if (recorded.length) return { live: newestRun(recorded), unreadable, foreign }
-  if (unbound.length === 1) return { live: unbound[0], unreadable, foreign }
-  if (unbound.length > 1) return { unreadable, foreign, ambiguous: unbound.map((state) => state.slug).sort() }
   return { unreadable, foreign, elsewhere: candidates.map((state) => `${state.slug} (${state.bound?.sessionID ?? state.sessionID ?? "unnamed"})`).sort(), elsewhereRuns: candidates }
 }
 
@@ -445,19 +442,15 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   }
   // T212: the session this Stop came from (the Stop payload's own id; never the model's word) selects the run.
   const session = payloadSession(deps.payload)
-  const { live, unreadable, foreign, ambiguous, elsewhere, elsewhereRuns } = liveRun(deps.store, log, session)
+  const { live, unreadable, foreign, elsewhere, elsewhereRuns } = liveRun(deps.store, log, session)
   for (const slug of foreign ?? []) log.push(`goal ${slug} is driven by OpenCode, which keeps its own record of the owner's approvals; not ticked`)
   if (!live && unreadable) {
     log.push("a run record could not be read; cannot rule out a live goal - holding")
     return { stdout: HOLD, log, harness }
   }
-  if (ambiguous?.length) {
-    log.push(`several live goals are unbound to a session (${ambiguous.join(", ")}); cannot tell which one this Stop is for - holding`)
-    return { stdout: HOLD, log, harness }
-  }
   if (!live) {
     if (elsewhere?.length) {
-      log.push(`no live goal in this session; live goal(s) bound to another session: ${elsewhere.join(", ")}`)
+      log.push(`no live goal in this session; live goal(s) bound to another session: ${elsewhere.join(", ")}. ${TAKE_OVER}`)
       // T345: a run bound to a session that never stops must not be silently goal-less. The first Stop from another
       // session writes one ledger line per binding on the run naming its bound session and that no Stop from it has
       // arrived since the binding; only Stops tagged with the bound session count (an untagged pre-T345 turn does not),
@@ -612,7 +605,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   // T370 round 2: while the tick that wrote run.json may still append the budget-stop lines, this Stop writes nothing at all.
   if (budgetWriterAlive) return { stdout: HOLD, log, harness }
   // T364/T367: a held run (paused, budget_limited, backstop_limited) leaves the Stop read-only: no turn, no worktree
-  // scan, no git spawn. An unbound held run still binds to the first session that stops (as before #191), once; a held
+  // scan, no git spawn. An unbound held run is bound to the session it records at that session's first Stop, once; a held
   // Stop from the bound session is recorded once per binding (a `held` line) when no turn or held line records it yet,
   // so after a rebind another session's Stop never logs a false bound-unseen line. Repeated held Stops write nothing.
   if (holdsStopReadOnly(live.status)) {
@@ -721,7 +714,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   }
 
   // ── 1. RECORD the turn, through OCG's own store, in the adapter's own shape.
-  const record = await recordTurn(live, contract, { fingerprint: deps.fingerprint ?? (() => undefined), ...(deps.payload ? { payload: deps.payload } : {}), ...(deps.readTranscript ? { readTranscript: deps.readTranscript } : {}), ...(deps.readTranscriptFrom ? { readTranscriptFrom: deps.readTranscriptFrom } : {}), now })
+  const record = await recordTurn(live, contract, { fingerprint: deps.fingerprint ?? (() => undefined), ...(deps.payload ? { payload: deps.payload } : {}), ...(deps.readTranscriptFrom ? { readTranscriptFrom: deps.readTranscriptFrom } : {}), now })
   // ── 1a. DECLARE the harness that produced this run, once. CLEO's dispatcher
   // names it (`CLEO_HOOK_PROVIDER`); absent or unrecognised is `unknown`, never a
   // guess from the payload. A run already carries its producer, so it is never
@@ -808,7 +801,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     stepsChanged: false,
     activeStalled: false,
     // T289: a fingerprint that could not be taken is named, so a repo that stays over 64 MiB says why it stalls.
-    stallReason: `stalled: no change the host could see for ${live.counters.noProgress} turns${unseenFingerprint(record.couldNotSee)}`,
+    stallReason: `stalled: no change the host could see for ${live.counters.noProgress} turns${unseenFingerprint(record.couldNotSee)}. A progress note counts as well as a change (cleo-goal progress). To go on: cleo-goal resume ${live.slug}`,
     onStall: contract.autonomy.on_stall,
     budgetRatio: budgetUse(live, contract, now).ratio,
     backstop: false,

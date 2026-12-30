@@ -15,7 +15,7 @@ import { why } from "../util/why"
 import { cleoRunner } from "./cleo-runner"
 import { stopHookOf, withStopHook, type StopHookStatus } from "./stop-hook"
 import { isExternalWait, waitEvaluatorStatus, waitStallOf, waitSummary, type WaitStall, type WaitSummary } from "../engine/goal-wait"
-import { boundStatusOf, criteriaCount, driveClaimTime, driveStallOf, goalState, GoalStateError, planStepsOf, progressOf, readLockedContract, readTier, strandedVerification, type BoundRunStatus, type DriveStall, type GoalPlanStep, type GoalProgress, type GoalStateJson, type StrandedVerification } from "./goal-state"
+import { boundStatusOf, criteriaCount, driveClaimTime, driveStallOf, goalState, GoalStateError, planStepsOf, progressOf, readLockedContract, readTier, sessionOf, strandedVerification, type BoundRunStatus, type DriveStall, type GoalPlanStep, type GoalProgress, type GoalStateJson, type RunSession, type StrandedVerification } from "./goal-state"
 
 export type { StopHookStatus } from "./stop-hook"
 export type { WaitStall, WaitSummary } from "../engine/goal-wait"
@@ -45,6 +45,8 @@ export type GoalStatusJson = {
   harness?: HarnessIdentity
   /** T345: optional and additive; present only for a run bound to a harness session. */
   bound?: BoundRunStatus
+  /** T456: optional and additive; the session a live run belongs to, and how another one takes it over. */
+  session?: RunSession
   /** T421: optional and additive; a live run's Stop dispatcher, on a harness that needs one. */
   stopHook?: StopHookStatus
   /** T249: optional and additive; present only for a run left verifying by a legacy stranded verify-start. */
@@ -179,6 +181,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     if (run.status === "verifying") recovery = strandedVerification(run, events)
     if (driven) driveStall = driveStallOf(run, events, now, driveClaimTime(store.locate(run.slug), run.runId))
   }
+  const session = moving && !isTerminal(run.status) ? sessionOf(run) : undefined
   const waitStall = moving ? waitStallOf(run, now) : undefined
   const waiting = moving && run.status === "waiting"
   const stopHook = !moving || isTerminal(run.status) ? undefined : stopHookOf(run.harness?.name, store.root, extras.env)
@@ -191,6 +194,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     ...(run.priority ? { priority: run.priority } : {}),
     ...(run.harness ? { harness: run.harness } : {}),
     ...(bound ? { bound: withStopHook(bound, stopHook) } : {}),
+    ...(session ? { session } : {}),
     ...(stopHook ? { stopHook } : {}),
     ...(recovery ? { recovery } : {}),
     ...(driveStall ? { driveStall } : {}),
@@ -283,7 +287,7 @@ export type ActiveGoalOptions = { sessionId: string; root?: string; now?: number
 
 /**
  * T355: the cheap probe CLEO's Stop fast path calls before a tick. It resolves the run exactly as the tick does (liveRun: the run bound
- * to the session, then an unbound run recorded for it, then a single unbound run) from the run.json files alone, then reads only that
+ * to the session, then an unbound run recorded for it) from the run.json files alone, then reads only that
  * run's goal.yaml for its budget, as the tick does. No git, worktree scan, ledger or CLEO read. A blank sessionId is a Stop naming no
  * session (the newest-run rule). Never throws: every case where the tick holds without a selected, readable run, may write, or anything fails, is "unknown".
  */
@@ -294,10 +298,9 @@ export function activeGoalForSession({ sessionId, root = process.cwd(), now = Da
     const store = new Store(root, undefined, { log: () => {}, contract: { projectRoot: root, onWarning: () => {} } })
     if (!existsSync(store.roots.goals) && !existsSync(store.roots.legacy.goals)) return answer("none", `no ${[...new Set([store.roots.goalsRel, store.roots.legacy.goalsRel])].join(" or ")} directory`)
     const log: string[] = []
-    const { live, unreadable, ambiguous, elsewhere } = liveRun(store, log, String(sessionId ?? "").trim() || undefined)
+    const { live, unreadable, elsewhere } = liveRun(store, log, String(sessionId ?? "").trim() || undefined)
     if (!live) {
       if (unreadable) return answer("unknown", log.join("; ") || "a run record could not be read; the tick holds")
-      if (ambiguous?.length) return answer("unknown", `several live goals are unbound to a session (${ambiguous.join(", ")}); the tick holds`)
       // T345: the tick may write a bound-unseen ledger line for a run bound elsewhere; deciding that needs the ledger, so the tick decides.
       if (elsewhere?.length) return answer("unknown", `no live goal in this session; live goal(s) bound to another session: ${elsewhere.join(", ")}; the tick may record that their session has not stopped`)
       return answer("none", "no live goal for this session")
