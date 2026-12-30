@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { existsSync, readFileSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
-import { contractProvider, contractProviderStatus, formatIssues, loadContractProvider, renderSystemBlock, renderTailNote, triggerText } from "../contract/provider"
+import { contractProvider, contractProviderStatus, formatIssues, loadContractProvider, parseContract, renderSystemBlock, renderTailNote, triggerText, unreadNote } from "../contract/provider"
 import type { TailKind } from "../contract/render"
 import type { Contract } from "../contract/types"
 import { decideThreshold, isHostCheck } from "../contract/types"
@@ -1690,7 +1690,8 @@ export class GoalApp {
     this.reflect(state)
     this.noticeM(sessionID, M.goalStarted(contract.title))
     if (!this.factsOf(sessionID).busy) await this.admit(state, "kickoff")
-    return `Goal "${contract.title}" started (run ${state.runId}). The host drives the loop from here: work toward the outcome, record progress with goal_progress, and call goal_claim when every criterion holds.`
+    const { unread } = parseContract(admitted.text, { slug })
+    return `Goal "${contract.title}" started (run ${state.runId}). The host drives the loop from here: work toward the outcome, record progress with goal_progress, and call goal_claim when every criterion holds.${unread ? ` ${unreadNote(unread)}` : ""}`
   }
 
   /** What persist does after a write it did not make: the run is accounted, indexed and shown. */
@@ -3409,7 +3410,7 @@ export class GoalApp {
         const slug = arg.split(/\s+/)[0]
         if (!slug) return say("Usage: /goal validate <slug>", "warning")
         const read = this.store.readContract(slug)
-        return say(read ? formatIssues(read.issues) : `no goal named ${slug}`, read?.contract ? "success" : "error")
+        return say(read ? [formatIssues(read.issues), unreadNote(read.unread)].filter(Boolean).join("\n") : `no goal named ${slug}`, read?.contract ? "success" : "error")
       }
       case "pause":
       case "resume":
@@ -4262,7 +4263,7 @@ export class GoalApp {
         async (args) => {
           const read = this.store.readContract(String(args.slug))
           if (!read) return `No file at ${this.store.roots.goalsRel}/${args.slug}/goal.yaml`
-          return `${formatIssues(read.issues)}${read.contract ? `\nlock ${read.lock.slice(0, 12)} · ${read.contract.criteria.length} criteria (${read.contract.criteria.filter((c) => isHostCheck(c.check)).length} host-checked), ${read.contract.invariants.length} invariants` : ""}`
+          return `${formatIssues(read.issues)}${read.unread ? `\n! ${unreadNote(read.unread)}` : ""}${read.contract ? `\nlock ${read.lock.slice(0, 12)} · ${read.contract.criteria.length} criteria (${read.contract.criteria.filter((c) => isHostCheck(c.check)).length} host-checked), ${read.contract.invariants.length} invariants` : ""}`
         },
       ),
       tool(

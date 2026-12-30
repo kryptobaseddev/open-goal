@@ -1,7 +1,7 @@
 // T428: `cleo-goal takeover`: who is calling, which goal is meant, and what a fresh agent needs to go on with it.
 import { spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
-import { OCG_CLAIM_COMMAND, renderSystemBlock } from "../contract/provider"
+import { OCG_CLAIM_COMMAND, renderSystemBlock, unreadNote } from "../contract/provider"
 import { adapterFor, HARNESS_NAMES, type HarnessAdapter, type HarnessName, tickAdapter, withDeclaredDriver } from "../engine/harness"
 import type { RunState } from "../engine/state"
 import { Store } from "../engine/store"
@@ -106,7 +106,8 @@ export function takeoverCommand(input: { store: Store; env: Env; slug?: string; 
   // The Stop hook looks for the goal in the directory the session works in.
   if (input.startedIn && resolveStoreRoots(input.startedIn).goals !== store.roots.goals)
     limits.push(`This session works in ${input.startedIn}, and its turns continue only a goal of that directory. Work in ${store.roots.root} for the goal to be driven.`)
-  const contract = readLockedContract(store, run).contract
+  const { contract, unread } = readLockedContract(store, run)
+  if (unread) limits.push(unreadNote(unread))
   const criteria = [...(contract?.criteria ?? []), ...(contract?.invariants ?? [])].map(({ id, statement }) => {
     const state = run.criteria[id]
     return { id, statement, status: state?.status ?? "pending", ...(state?.detail ? { detail: state.detail } : {}) }

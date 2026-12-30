@@ -38,7 +38,8 @@ import {
   type Workstream,
 } from "./types"
 
-export type ParseResult = { contract?: Contract; issues: Issue[]; lock: string }
+/** `unread` (T431): the path of every value in the file that the contract does not hold, so nothing the owner wrote is dropped without a word. */
+export type ParseResult = { contract?: Contract; issues: Issue[]; lock: string; unread?: string[] }
 
 export type ParseOptions = {
   slug?: string
@@ -253,6 +254,17 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
     return { issues, lock }
   }
 
+  // T431: YAML reads "- No data loss: the old path stays readable" as a mapping, and strings() would drop the owner's rule. Such
+  // an entry is read back as the text it stands for, from a parse that keeps every scalar as written. cleocode's
+  // packages/core/src/goal/contract/parse.ts does the same (T16639); the two must agree.
+  let written: unknown
+  const texts = (value: unknown, ...path: string[]): string[] => {
+    if (!Array.isArray(value) || !value.some(isRecord)) return strings(value)
+    written ??= parseDocument(text, { schema: "failsafe", logLevel: "error" }).toJS()
+    let list = written
+    for (const key of path) list = isRecord(list) ? list[key] : undefined
+    return strings(value.map((entry, i) => (isRecord(entry) ? asSentence(Array.isArray(list) ? list[i] : undefined) : entry)))
+  }
   const err = (path: string, message: string) => issues.push({ level: "error", path, message })
   const warn = (path: string, message: string) => issues.push({ level: "warning", path, message })
 
@@ -275,7 +287,7 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
     if (vague.length) warn("outcome", `vague without a number: ${vague.join(", ")}`)
   }
 
-  const nonGoals = strings(raw.non_goals)
+  const nonGoals = texts(raw.non_goals, "non_goals")
   if (!nonGoals.length) err("non_goals", "list at least one non-goal so the loop does not fill the vacuum")
 
   const criteria = parseCriteria(raw.criteria, "criteria", "C", issues)
@@ -623,25 +635,64 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
     intent: { verbatim: intent },
     outcome,
     ...(str(raw.why) ? { why: str(raw.why) } : {}),
-    scope: { in: strings(scopeRaw.in), out: strings(scopeRaw.out) },
+    scope: { in: texts(scopeRaw.in, "scope", "in"), out: texts(scopeRaw.out, "scope", "out") },
     non_goals: nonGoals,
-    constraints: strings(raw.constraints),
+    constraints: texts(raw.constraints, "constraints"),
     criteria,
     invariants,
     ...(workspace ? { workspace } : {}),
   ...(cleoTasks.length || cleoSaga || cleoEpics.length ? { cleo: { ...(cleoSaga ? { saga: cleoSaga } : {}), ...(cleoEpics.length ? { epics: cleoEpics } : {}), tasks: cleoTasks } } : {}),
     ...(workstreams.length ? { workstreams } : {}),
-    protect: strings(raw.protect),
+    protect: texts(raw.protect, "protect"),
     assumptions,
     plan,
     budget,
-    stop: { ...(str(stopRaw.when) ? { when: str(stopRaw.when) } : {}), escalate_when: strings(stopRaw.escalate_when) },
+    stop: { ...(str(stopRaw.when) ? { when: str(stopRaw.when) } : {}), escalate_when: texts(stopRaw.escalate_when, "stop", "escalate_when") },
     autonomy,
     verification: { mode, max_rejections: maxRejections, read: verifierRead, ...(verifierModel ? { model: verifierModel } : {}), ...(verifierEffort ? { effort: verifierEffort } : {}) },
     execution: str(executionRaw.agent) ? { agent: str(executionRaw.agent) } : {},
     meta: isRecord(raw.meta) ? raw.meta : {},
   }
-  return { contract, issues, lock }
+  const unread = unreadKeys(raw, contract)
+  return { contract, issues, lock, ...(unread.length ? { unread } : {}) }
+}
+
+/** The line of text behind a mapping with one key and one text, or "" for any other mapping. */
+function asSentence(entry: unknown): string {
+  const [pair, more] = isRecord(entry) ? Object.entries(entry) : []
+  return !pair || more || typeof pair[1] !== "string" ? "" : `${pair[0]}: ${pair[1]}`.trim()
+}
+
+/** Read under another name (`wall`), or as text where the contract holds a mapping. */
+const READ_OTHERWISE = /^(?:budget\.wall|intent|cleo\.tasks\[\d+\])$/
+/** Lists of mappings: an entry that is plain text is not read. */
+const MAPPINGS_ONLY = /^(?:assumptions|plan)\[\d+\]$/
+
+/** The paths of every value in the file that the parsed contract does not hold. An entry YAML read as a mapping is held when its text is in the list. */
+function unreadKeys(value: unknown, kept: unknown, path = ""): string[] {
+  const nested = (v: unknown): v is object => typeof v === "object" && v !== null
+  if (value === null || value === undefined || value === false || value === "") return []
+  if (!nested(value)) {
+    if (READ_OTHERWISE.test(path)) return []
+    if (MAPPINGS_ONLY.test(path)) return [path]
+    // One text may stand for a list of one; an entry of a list of texts is always read, unless it is `true`.
+    const lost = nested(kept) ? !Array.isArray(kept) || kept.length === 0 : kept === undefined && !path.endsWith("]")
+    return lost || (value === true && kept !== true && path.endsWith("]")) ? [path] : []
+  }
+  if (Object.keys(value).length === 0) return []
+  if (!nested(kept) || Array.isArray(value) !== Array.isArray(kept)) return [path]
+  // Assumptions and steps written as plain text are not in the kept list, so what follows them stands earlier there.
+  if (Array.isArray(value) && Array.isArray(kept) && (path === "assumptions" || path === "plan")) {
+    let next = 0
+    return value.flatMap((item, i) => unreadKeys(item, isRecord(item) ? kept[next++] : undefined, `${path}[${i}]`))
+  }
+  const held = new Map<string, unknown>(Object.entries(kept))
+  return Object.entries(value).flatMap(([key, item]) => {
+    const pairs = Array.isArray(kept) && isRecord(item) ? Object.entries(item) : []
+    const name = pairs.length === 1 && !nested(pairs[0]![1]) ? pairs[0]![0] : undefined
+    if (name && [...held.values()].some((v) => typeof v === "string" && v.startsWith(`${name}:`))) return []
+    return unreadKeys(item, held.get(key), Array.isArray(value) ? `${path}[${key}]` : path ? `${path}.${key}` : key)
+  })
 }
 
 function hasCycle(plan: Step[]): boolean {

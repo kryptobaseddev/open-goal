@@ -60,7 +60,8 @@ test("an unresolved amendment blocks resume before another impossible owner ques
     await until(async () => (await run(host)).lock === replacement.nextLock, 10000)
     expect((await Bun.file(path).json()).requests[original.id].status).toBe("cancelled")
     expect((await ledger(host)).filter((event) => event.type === "amended")).toHaveLength(1)
-    // v0.8.0 C2: the accepted replacement resumes this run in the same act.
+    // v0.8.0 C2: the accepted replacement resumes this run in the same act, in a write of its own after the new lock.
+    await until(async () => (await ledger(host)).some((event) => event.type === "amendment-resumed"), 10000)
     expect((await ledger(host)).filter((event) => event.type === "resumed")).toHaveLength(1)
     expect((await ledger(host)).filter((event) => event.type === "amendment-resumed" && event.decisionId === replacement.id)).toHaveLength(1)
     target = { ...target, lock: replacement.nextLock }
