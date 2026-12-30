@@ -510,6 +510,44 @@ describe("cleo-goal export and import of one goal (T428)", () => {
     expect(readdirSync(join(f.root, ".cleo")).filter((name) => name.startsWith(".goal-import"))).toEqual([])
   }, 60_000)
 
+  test("an import that another one overtakes says so, at every rename, and leaves nothing behind (T436)", async () => {
+    const f = project()
+    f.start("codex", "s")
+    const first = exported(f).out
+    f.bin(["progress", "--summary", "one", "--session", "s"], f.shell("codex", "s"))
+    const newest = exported(f).out
+    const clear = () => rmSync(f.dir("move-me"), { recursive: true, force: true })
+    const stages = () => readdirSync(join(f.root, ".cleo")).filter((name) => name.startsWith(".goal-import"))
+    const other = (text: string) => () => void expect(importGoal(f.root, text).ok).toBe(true)
+    // the folder is missing: the other import puts the same goal there, or a newer one
+    clear()
+    expect(importGoal(f.root, newest, { checked: other(newest) })).toMatchObject({ ok: true, goals: [{ result: "same" }] })
+    clear()
+    expect(importGoal(f.root, first, { checked: other(newest) })).toMatchObject({ ok: false, code: "E_IMPORT_NEWER", reason: expect.stringContaining("another import put") })
+    expect(f.run().progress?.note).toBe("one")
+    // an older folder is there: the other import moved it away, or already put the new one in place
+    const older = () => { clear(); other(first)() }
+    older()
+    expect(importGoal(f.root, newest, { checked: clear })).toMatchObject({ ok: false, code: "E_IMPORT_RUNNING" })
+    older()
+    expect(importGoal(f.root, newest, { moved: other(newest) })).toMatchObject({ ok: true, goals: [{ result: "same" }] })
+    expect(stages()).toEqual([])
+    // real processes at once
+    writeFileSync(join(f.root, ".home", "newest.json"), newest)
+    for (let round = 0; round < 3; round++) {
+      clear()
+      const results = await Promise.all([1, 2, 3, 4].map(() => new Promise<{ ok: boolean; code?: string }>((done) => {
+        const child = spawn("node", [CLI, "import", join(f.root, ".home", "newest.json")], { cwd: f.root, env: f.env, stdio: ["ignore", "pipe", "ignore"] })
+        let out = ""
+        child.stdout.on("data", (chunk) => (out += chunk))
+        child.once("close", () => done(JSON.parse(out)))
+      })))
+      expect(results.map(({ ok }) => ok)).toEqual([true, true, true, true])
+      expect(exported(f).json.goals).toEqual(JSON.parse(newest).goals)
+      expect(stages()).toEqual([])
+    }
+  }, 120_000)
+
   test("a goal that ended and was archived does not come back as running", () => {
     const f = project()
     f.start("codex", "s")

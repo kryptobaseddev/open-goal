@@ -7,7 +7,7 @@ import { basename, dirname, join } from "node:path"
 import type { ParseOptions, ParseResult } from "../contract/parse"
 import { checkLockSettled, contractProvider, parseContract } from "../contract/provider"
 import type { RunState, RunWriter } from "./state"
-import { type Lineage, withLineage } from "./lineage-store"
+import { holdFile, type Lineage, withLineage } from "./lineage-store"
 import type { AmendmentRequest } from "./amendments"
 import { resolveStoreRoots, type StoreRoots } from "./store-root"
 import { writeAtomic } from "../util/atomic"
@@ -391,30 +391,35 @@ export class Store {
     } finally {
       closeSync(fd)
     }
-    // One more read just before the rename closes all but the final instant: a
-    // valid newer generation that landed between the check above and this write
-    // still wins. `state` is left exactly as it was until the rename succeeds.
-    const again = this.readRun(slug, { fresh: true })
-    if (again && !options.replace && (again.runId !== state.runId || (again.revision ?? 0) > (state.revision ?? 0))) {
-      try { unlinkSync(tmp) } catch { /* already gone */ }
-      return this.refuseStale(state, mine, runGeneration(again), again.runId !== state.runId ? "superseded" : "stale")
-    }
-    // T410: an archive can land between the disk read and mkdirSync (or before this rename). Re-check the archive
-    // after mkdir and the temp write, before the rename; refuse, journal archived, drop the temp file and remove the
-    // folder this write created, so an archived goal is never resurrected as a stray live folder.
-    if (!options.replace && !again) {
-      const archived = this.archivedRunOf(state)
-      if (archived) {
+    // One more read just before the rename: a valid newer generation that landed between the check above and this write still wins. T437: the read
+    // and the rename are one step for every process, held by a lock file, or two writers could both pass the read and both believe they won.
+    // `state` is left exactly as it was until the rename succeeds.
+    const held = holdFile(join(dirname(dir), `.${slug}.run.lock`))
+    try {
+      const again = this.readRun(slug, { fresh: true })
+      if (again && !options.replace && (again.runId !== state.runId || (again.revision ?? 0) > (state.revision ?? 0))) {
         try { unlinkSync(tmp) } catch { /* already gone */ }
-        // If the archive moved this folder with the temp file inside, remove that temp beside the archived run too.
-        try { unlinkSync(join(this.archivedPath(slug), basename(tmp))) } catch { /* not there */ }
-        if (createdDir) {
-          try { rmdirSync(dir) } catch { /* not empty or already gone */ }
-        }
-        return this.refuseArchived(state, mine, archived)
+        return this.refuseStale(state, mine, runGeneration(again), again.runId !== state.runId ? "superseded" : "stale")
       }
+      // T410: an archive can land between the disk read and mkdirSync (or before this rename). Re-check the archive
+      // after mkdir and the temp write, before the rename; refuse, journal archived, drop the temp file and remove the
+      // folder this write created, so an archived goal is never resurrected as a stray live folder.
+      if (!options.replace && !again) {
+        const archived = this.archivedRunOf(state)
+        if (archived) {
+          try { unlinkSync(tmp) } catch { /* already gone */ }
+          // If the archive moved this folder with the temp file inside, remove that temp beside the archived run too.
+          try { unlinkSync(join(this.archivedPath(slug), basename(tmp))) } catch { /* not there */ }
+          if (createdDir) {
+            try { rmdirSync(dir) } catch { /* not empty or already gone */ }
+          }
+          return this.refuseArchived(state, mine, archived)
+        }
+      }
+      renameSync(tmp, path)
+    } finally {
+      held?.release()
     }
-    renameSync(tmp, path)
     state.revision = next
     state.writtenAt = now
     state.writtenBy = writtenBy

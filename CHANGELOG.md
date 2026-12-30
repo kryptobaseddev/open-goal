@@ -8,6 +8,8 @@
 
 - **A protected folder guards what is in it, and protection that guards nothing is named (T434, #243).** `src/x` under `protect` covered only a file of that name. It now covers everything in the folder. `validate`, `start` and `takeover` name every entry that matches no file of the project, such as `Do not edit: src/x`.
 - **A take-over that loses a race names the winner, and its answer is shorter (T435, #243).** The loser of two simultaneous take-overs was told the old holder and to try again; it now gets `E_TAKEOVER_HOLDER_CHANGED` with the session that holds the goal. Each criterion stands once in the answer, as a row with its state and its `check`; `brief` no longer repeats them.
+- **Two imports of one goal at the same moment (T436, #243).** The second failed with a rename error. It now answers `same` when the same goal is in place, or says that another import was quicker and what to do.
+- **Two processes can no longer both win a write of one run (T437, #243).** The last check before a write and the write itself were two steps, so at the same instant two take-overs could both answer ok, and one change was lost. A lock file now makes them one step for every writer. A lock left by a killed process is taken over.
 
 ## 0.15.3 — 2026-12-30
 
