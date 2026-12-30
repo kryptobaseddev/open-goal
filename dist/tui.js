@@ -107,20 +107,9 @@ var GoalRpc = {
 };
 
 // src/engine/state.ts
-import { uptime } from "os";
 var TERMINAL = ["complete", "failed", "aborted", "superseded"];
 var isTerminal = (s) => TERMINAL.includes(s);
 var decidedNote = (c) => c?.status === "pass" && c?.by === "decider" ? c.detail?.trim() || "decided internally" : undefined;
-var bootedAt = () => {
-  const { NODE_ENV, OCGOAL_BOOTED_AT } = process.env;
-  return NODE_ENV === "test" && OCGOAL_BOOTED_AT ? Number(OCGOAL_BOOTED_AT) : Date.now() - uptime() * 1000;
-};
-function sinceActive(state, now) {
-  if (state.activeSince === null)
-    return 0;
-  const booted = bootedAt(), seen = Math.max(state.activeSince, state.updatedAt ?? 0);
-  return Math.max(0, now - state.activeSince - (booted <= now ? Math.max(0, booted - seen) : 0));
-}
 
 // src/util/tokens.ts
 var fmtTokens = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
@@ -155,7 +144,7 @@ function fmtDuration(ms) {
   const h = Math.floor(m / 60);
   return `${h}h${m % 60 ? ` ${String(m % 60).padStart(2, "0")}m` : ""}`;
 }
-var elapsed = (view, now) => view.activeMs + sinceActive(view, now);
+var elapsed = (view, now) => view.activeMs + (view.activeSince !== null ? Math.max(0, now - view.activeSince) : 0);
 function bar(done, total, width = 10) {
   if (total <= 0)
     return "";

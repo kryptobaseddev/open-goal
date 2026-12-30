@@ -2,7 +2,7 @@
 // dashboard panel show is computed here from a GoalView, so it can be tested
 // without a terminal.
 import type { GoalView, StorePaths } from "../rpc"
-import { decidedNote, sinceActive } from "../engine/state"
+import { decidedNote } from "../engine/state"
 import { fmtTokens } from "../util/tokens"
 import { tracerLines } from "./tracer"
 
@@ -41,7 +41,7 @@ export function fmtDuration(ms: number): string {
   return `${h}h${m % 60 ? ` ${String(m % 60).padStart(2, "0")}m` : ""}`
 }
 
-export const elapsed = (view: GoalView, now: number) => view.activeMs + sinceActive(view, now)
+export const elapsed = (view: GoalView, now: number) => view.activeMs + (view.activeSince !== null ? Math.max(0, now - view.activeSince) : 0)
 
 export function bar(done: number, total: number, width = 10): string {
   if (total <= 0) return ""

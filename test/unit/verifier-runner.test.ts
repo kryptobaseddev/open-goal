@@ -130,6 +130,8 @@ describe.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("Claude Code's runner (T210)", () 
   })
 
   test("output that is not the documented result object is a failure", async () => {
+    const several = await run(stubEnv(stub.dir, { mode: "quiet-fail", stdout: "line one\ntest-key" }))
+    expect(several.cause).not.toContain("test-key")
     for (const stdout of ["", "not json at all", "[1,2]", '{"type":"result","subtype":"success","is_error":false}']) {
       const out = await run(stubEnv(stub.dir, { stdout }))
       expect(out.done, stdout).toBe("failed")
@@ -309,6 +311,25 @@ describe.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("Codex's runner (T210)", () => {
   test("the child's environment is the tick's, passed through, with OCGOAL_VERIFIER_CHILD=1 added", async () => {
     await run(stubEnv(stub.dir, { stdout: codexJsonl("ok"), OPENAI_API_KEY: "sk-test-not-real" }))
     expect(stub.recorded().childEnv).toBe("1")
+  })
+
+  test("a failed codex names its own error event, never what a file or a command said (T441)", async () => {
+    const event = (value: object) => JSON.stringify(value)
+    const noise = [
+      event({ type: "item.completed", item: { id: "item_1", type: "command_execution", aggregated_output: "API_KEY=test-key-1" } }),
+      event({ type: "item.completed", item: { id: "item_2", type: "agent_message", text: "the file holds test-key-2" } }),
+      "a stray line with test-key-3",
+    ]
+    for (const [last, says] of [
+      [event({ type: "turn.failed", error: { message: "You've hit your usage limit." } }), "it said: You've hit your usage limit."],
+      [event({ type: "error", message: "401 Unauthorized" }), "it said: 401 Unauthorized"],
+      [event({ type: "turn.completed" }), "exited with code 1"],
+    ] as const) {
+      const out = await run(stubEnv(stub.dir, { mode: "quiet-fail", stdout: [...noise, last].join("\n") }))
+      expect(out).toMatchObject({ done: "failed", text: "" })
+      expect(out.cause).toContain(says)
+      expect(out.cause).not.toContain("test-key")
+    }
   })
 
   test("an empty stream is a completed round with no text: the caller fails it closed as an answer with no verdict", async () => {
