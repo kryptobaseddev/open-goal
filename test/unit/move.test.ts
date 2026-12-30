@@ -529,8 +529,10 @@ describe("split and combine keep the order of steps (T446)", () => {
     const store = new Store(f.work)
     const step = () => recordProgress({ contractOf: () => f.contract("b"), held: (run, contract) => heldSteps(store, contract, run), persist: () => ({ written: true, revision: 1 }) }, f.run("b"), { note: "n", step: "S3" })
     expect(step).toThrow('step S3 waits for S2 of goal "a" (running)')
+    expect(f.bin(["progress", "--summary", "n", "--step", "S3"], "n")).toMatchObject({ code: 1, err: expect.stringContaining('step S3 waits for S2 of goal "a" (running)') })
     f.edit("a", (run) => { run.steps.S2 = "done" })
     expect(step()).toMatchObject({ ok: true })
+    expect(f.bin(["progress", "--summary", "n", "--step", "S3"], "n").code).toBe(0)
   }, 60_000)
 
   test("what was done stays done when its prerequisite moves away, and a prerequisite is followed through later moves and the archive", () => {
