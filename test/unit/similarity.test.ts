@@ -17,6 +17,11 @@ describe("admission similarity probe (T033)", () => {
     expect(tokenize("Make the login work for our users on the go")).toEqual(["login", "work", "users"])
   })
 
+  test("a number counts as a word, however short (T439)", () => {
+    expect(tokenize("Fix issue 12")).toEqual(["fix", "issue", "12"])
+    expect(similarity("Fix issue 12", "Fix issue 13")).toBe(0.5)
+  })
+
   test("similarity is symmetric Jaccard and zero on disjoint sets", () => {
     expect(similarity("login timeout slow networks", "login timeout on slow networks")).toBeGreaterThan(0.6)
     expect(similarity("login timeout", "login timeout")).toBe(1)

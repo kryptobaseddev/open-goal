@@ -1,6 +1,7 @@
 // `ocg start --json`: exactly one JSON object on stdout (warnings to stderr); a refusal carries its kind's stable code and the host's reason.
-import type { StartRefusalCode } from "../engine/start"
+import { SLUG_SHAPE, type StartRefusalCode } from "../engine/start"
 import type { ParentRun, StartProvenance } from "../engine/state"
+import type { TriageTarget } from "../engine/kickoff-triage"
 
 /** What the bin itself refuses before admission runs, beside admission's own codes. */
 export type StartBinCode = "E_USAGE" | "E_STATE_CORRUPT" | "E_INTERNAL"
@@ -19,7 +20,7 @@ export const START_JSON_CODES: Readonly<Record<StartJsonCode, { exit: number; me
   E_GOAL_LIVE: { exit: 1, meaning: "the goal already has a live run in another session" },
   E_CONTRACT: { exit: 1, meaning: "no goal.yaml for the slug, or it is invalid" },
   E_LOCK: { exit: 1, meaning: "the contract changed after the launch review, or during the rehearsal" },
-  E_TRIAGE: { exit: 1, meaning: "the kickoff triage found the same work already in flight" },
+  E_TRIAGE: { exit: 1, meaning: "a live goal has the same words; --alongside <slug> starts this one beside it (T439)" },
   E_CAPABILITY: { exit: 1, meaning: "the contract needs something this harness cannot provide" },
   E_SUPERSEDES: { exit: 1, meaning: "the supersedes pointer does not resolve, does not match, or its predecessor is live or changed" },
   E_WORKSPACE: { exit: 1, meaning: "the contract's workspace is not a git work-tree root inside the project, or the working directory the bin was run from no longer exists (T289)" },
@@ -31,11 +32,11 @@ export const START_JSON_CODES: Readonly<Record<StartJsonCode, { exit: number; me
   E_INTERNAL: { exit: 1, meaning: "the bin failed unexpectedly (an unresolvable goal-store config, an uncaught error); the reason says how" },
 }
 
-export type StartJsonSuccess = { ok: true; runId: string; slug: string; harness: string; lock: string; provenance?: StartProvenance; parentRun?: ParentRun; unread?: string[]; unguarded?: string[] }
+export type StartJsonSuccess = { ok: true; runId: string; slug: string; harness: string; lock: string; provenance?: StartProvenance; parentRun?: ParentRun; unread?: string[]; unguarded?: string[]; similar?: TriageTarget[] }
 export type StartJsonRefusal = { ok: false; code: StartJsonCode; reason: string }
 
-/** The success line: exactly these keys, in this order; `provenance` only when the start was given one, then T398's `parentRun` only when the run has a parent session, then T431's `unread` only when goal.yaml says something that is not read, then T434's `unguarded` only when a protect entry matches no file. */
-export const startSuccess = (slug: string, runId: string, harness: string, lock: string, provenance?: StartProvenance, parentRun?: ParentRun, unread?: string[], unguardedEntries: string[] = []): StartJsonSuccess => ({ ok: true, runId, slug, harness, lock, ...(provenance ? { provenance } : {}), ...(parentRun ? { parentRun } : {}), ...(unread ? { unread } : {}), ...(unguardedEntries.length ? { unguarded: unguardedEntries } : {}) })
+/** The success line: exactly these keys, in this order; `provenance` only when the start was given one, then T398's `parentRun` only when the run has a parent session, then T431's `unread` only when goal.yaml says something that is not read, then T434's `unguarded` only when a protect entry matches no file, then T439's `similar` only when an unfinished goal is alike. */
+export const startSuccess = (slug: string, runId: string, harness: string, lock: string, provenance?: StartProvenance, parentRun?: ParentRun, unread?: string[], unguardedEntries: string[] = [], similar: TriageTarget[] = []): StartJsonSuccess => ({ ok: true, runId, slug, harness, lock, ...(provenance ? { provenance } : {}), ...(parentRun ? { parentRun } : {}), ...(unread ? { unread } : {}), ...(unguardedEntries.length ? { unguarded: unguardedEntries } : {}), ...(similar.length ? { similar } : {}) })
 
 /** T277: the start's provenance flags, and the key each records (T281: --agent too). */
 export const PROVENANCE_FLAGS = { "--actor": "actor", "--on-behalf-of": "onBehalfOf", "--delegation": "delegation", "--source": "source", "--agent": "agent" } as const satisfies Record<string, keyof StartProvenance>
@@ -46,8 +47,18 @@ export const PARENT_FLAG = "--parent"
 /** T398: `ocg start --parent-run <runId>` names the lead run outright; absent, the parent session's running goal is resolved. */
 export const PARENT_RUN_FLAG = "--parent-run"
 
+/** T439: `ocg start --alongside <slug>`, repeatable: run beside a live goal that has the same words. */
+export const ALONGSIDE_FLAG = "--alongside"
+
+/** The goals named with `--alongside`, or why they are refused. */
+export function parseAlongside(args: readonly string[]): { ok: true; alongside: string[] } | { ok: false; reason: string } {
+  const values = args.flatMap((arg, i) => (arg === ALONGSIDE_FLAG ? [args[i + 1]] : []))
+  const alongside = values.filter((value): value is string => value !== undefined && SLUG_SHAPE.test(value))
+  return alongside.length === values.length ? { ok: true, alongside: [...new Set(alongside)] } : { ok: false, reason: `${ALONGSIDE_FLAG} needs the id of a goal` }
+}
+
 /** T281: the start's value flags. */
-export const START_VALUE_FLAGS: readonly string[] = ["--session", PARENT_FLAG, PARENT_RUN_FLAG, ...Object.keys(PROVENANCE_FLAGS)]
+export const START_VALUE_FLAGS: readonly string[] = ["--session", PARENT_FLAG, PARENT_RUN_FLAG, ALONGSIDE_FLAG, ...Object.keys(PROVENANCE_FLAGS)]
 
 /** T281: split each `--flag=value` of a start value flag into `--flag value`, so neither form is ever ignored. */
 export const splitValueFlags = (args: readonly string[]): string[] =>

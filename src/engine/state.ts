@@ -1,6 +1,7 @@
 // Run state for one goal and the rules about who may change it. The worker
 // model can report progress, claim, block, flag and wait; only the owner (or the
 // host acting on owner policy) can start, resume, pause, abort or approve.
+import { uptime } from "node:os"
 import type { Contract } from "../contract/types"
 import type { HarnessIdentity } from "./harness-identity"
 import type { LockSkew } from "../contract/provider"
@@ -222,10 +223,23 @@ export function initialRun(contract: Contract, args: { sessionID: string; runId:
   }
 }
 
+/** T440: when this computer started. OCGOAL_BOOTED_AT (ms) stands in for it in tests. */
+const bootedAt = (): number => {
+  const given = Number(process.env.OCGOAL_BOOTED_AT)
+  return process.env.OCGOAL_BOOTED_AT && Number.isFinite(given) ? given : Date.now() - uptime() * 1000
+}
+
+/** T440: the active time since `activeSince`, from the start of this computer at the earliest: while it was off, nobody worked. */
+export function sinceActive(state: Pick<RunState, "activeSince">, now: number): number {
+  if (state.activeSince === null) return 0
+  const booted = bootedAt()
+  return Math.max(0, now - (booted <= now ? Math.max(state.activeSince, booted) : state.activeSince))
+}
+
 /** Accumulate active (running/waiting/verifying) wall time. */
 export function account(state: RunState, now = Date.now()): RunState {
   if (state.activeSince !== null) {
-    state.activeMs += Math.max(0, now - state.activeSince)
+    state.activeMs += sinceActive(state, now)
     state.activeSince = isActive(state.status) ? now : null
   } else if (isActive(state.status)) state.activeSince = now
   state.updatedAt = now
@@ -294,7 +308,7 @@ export function modelCan(state: RunState | undefined, action: ModelAction): stri
 }
 
 export const budgetUse = (state: RunState, contract: Contract, now = Date.now()) => {
-  const active = state.activeMs + (state.activeSince !== null ? Math.max(0, now - state.activeSince) : 0)
+  const active = state.activeMs + sinceActive(state, now)
   const b = contract.budget
   const parts: Array<{ name: "turns" | "wall" | "tokens" | "cost"; used: number; limit: number }> = []
   if (b.turns) parts.push({ name: "turns", used: state.turn, limit: b.turns })

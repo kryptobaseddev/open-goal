@@ -9,7 +9,8 @@ export function tokenize(text: string): string[] {
   return text
     .toLowerCase()
     .split(/[^a-z0-9]+/)
-    .filter((t) => t.length > 2 && !STOP.has(t))
+    // T439: a number tells two goals apart ("issue 12", "issue 13"), however short.
+    .filter((t) => (t.length > 2 || /\d/.test(t)) && !STOP.has(t))
 }
 
 /** Jaccard overlap of token sets — cheap, order-free, good enough at goal scale. */

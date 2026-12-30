@@ -524,7 +524,7 @@ export async function mirrorEvent(ports: Pick<WaitPorts, "ledger">, mirror: Cleo
 }
 
 /** A claim marker unrefreshed for this long is dead whatever its pid: three of the wait's longest intervals, and never
- *  less than three evaluations' worth of external reads (an evaluation makes at most three, each bounded by EXEC_TIMEOUT_MS). */
+ *  less than nine external reads (each is bounded by EXEC_TIMEOUT_MS and preceded by a heartbeat). */
 export const markerStaleMs = (wait: Pick<GoalExternalWait, "cadence">) => 3 * Math.max(wait.cadence.maxIntervalMs, 3 * EXEC_TIMEOUT_MS)
 
 export type AwaitOptions = {
@@ -579,6 +579,9 @@ export async function awaitWait(options: AwaitOptions): Promise<AwaitResult> {
   const held = () => holdsMarker(dir, marker(), nonce)
   const claimLost = (): AwaitResult => ({ result: "stopped", reason: "evaluator claim was replaced", waitId, generation })
   if (!claim(first!.wait as GoalExternalWait)) return { result: "busy", waitId, generation }
+  // T416: one check may make a hundred reads (containsCommit), so each read is a heartbeat too, and a replaced evaluator makes none.
+  const exec: WaitExec = async (argv, timeoutMs) =>
+    refreshMarker(dir, marker(), nonce) ? (options.exec ?? runOrca)(argv, timeoutMs) : { exit: null, stdout: "", stderr: "evaluator claim was replaced" }
   for (;;) {
     if (!refreshMarker(dir, marker(), nonce)) return claimLost()
     const run = ports.read()
@@ -593,7 +596,7 @@ export async function awaitWait(options: AwaitOptions): Promise<AwaitResult> {
       await sleep(Math.min(wait.nextCheckAt, wait.expiresAt ?? Number.POSITIVE_INFINITY, t + wait.cadence.maxIntervalMs) - t)
       continue
     }
-    const evaluation = terminal ? undefined : await evaluateWait(wait, options.exec, options.bins, t)
+    const evaluation = terminal ? undefined : await evaluateWait(wait, exec, options.bins, t)
     if (!held()) return claimLost()
     const fresh = ports.read()
     const moved = staleWait(fresh, waitId, generation, runId)

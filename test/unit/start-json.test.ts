@@ -182,7 +182,7 @@ const snapshot = (root: string): string => {
   return out.sort().join("\n")
 }
 
-const KEYS = ["schema", "slug", "state", "status", "runId", "lock", "harness", "turn", "lastTick", "holds", "steps", "progress", "updatedAt"]
+const KEYS = ["schema", "slug", "state", "status", "runId", "lock", "harness", "turn", "lastTick", "holds", "steps", "progress", "title", "proven", "total", "updatedAt"]
 
 describe("start parent session (T263)", () => {
   test("--parent names the launching lead, --flag=value splits, else CLEO_SESSION_ID falls back; invalid or repeated --parent is refused", () => {
@@ -256,7 +256,7 @@ describe("ocg status --json <slug>: open-goal.status/v1, read-only (T266)", () =
     const before = snapshot(p.root)
     const missing = goalState(p.store, "nowhere")
     expect(Object.keys(missing)).toEqual(KEYS)
-    expect(missing).toEqual({ schema: GOAL_STATE_SCHEMA, slug: "nowhere", state: "missing", status: null, runId: null, lock: null, harness: null, turn: null, lastTick: null, holds: [], steps: [], progress: null, updatedAt: null })
+    expect(missing).toEqual({ schema: GOAL_STATE_SCHEMA, slug: "nowhere", state: "missing", status: null, runId: null, lock: null, harness: null, turn: null, lastTick: null, holds: [], steps: [], progress: null, title: null, proven: null, total: null, updatedAt: null })
     expect(goalState(p.store, "g")).toMatchObject({ state: "missing", status: "draft", runId: null })
     expect(snapshot(p.root)).toBe(before)
   })

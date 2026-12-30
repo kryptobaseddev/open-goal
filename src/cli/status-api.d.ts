@@ -187,6 +187,8 @@ export type GoalStatusJson = {
   verdict: { passed: boolean; lines: string[]; turn: number } | null
   blocker: { key: string; count: number; reason: string } | null
   updatedAt: number
+  /** T438: optional and additive; the goal asked for by slug lies in the archive, so nothing continues it. */
+  archived?: true
 }
 /** The schemaVersion 1 object `ocg status --json` prints (no slug), as CLEO names it. */
 export type GoalRuntimeStatus = GoalStatusJson
@@ -212,6 +214,11 @@ export type GoalStateJson = {
   stepsReason?: string
   progress: GoalProgress | null
   updatedAt: number | null
+  /** T426: optional and additive; as in the reply without a slug, all three null when unknown (`provenReason` says why) or missing. */
+  title?: string | null
+  proven?: number | null
+  total?: number | null
+  provenReason?: string
   provenance?: StartProvenance
   bound?: BoundRunStatus
   /** T421: optional and additive; a live run's Stop dispatcher, on a harness that needs one. */
@@ -242,6 +249,11 @@ export type ReadStatusOptions = { slug?: string; env?: Readonly<Record<string, s
 export declare function readStatus(projectRoot: string, opts: ReadStatusOptions & { slug: string }): Promise<GoalStateJson>
 export declare function readStatus(projectRoot: string, opts?: ReadStatusOptions & { slug?: undefined }): Promise<GoalRuntimeStatus>
 export declare function readStatus(projectRoot: string, opts?: ReadStatusOptions): Promise<GoalRuntimeStatus | GoalStateJson>
+/**
+ * T438: the complete status (criteria, budget, CLEO rollup) of one named goal, live, finished or archived, whichever other goals are
+ * live; what `ocg status --json --full <slug>` prints. A goal that never ran answers status "none". Throws like readStatus.
+ */
+export declare function readStatusForGoal(projectRoot: string, slug: string, opts?: Omit<ReadStatusOptions, "slug">): Promise<GoalRuntimeStatus>
 
 /**
  * T355: CLEO's Stop fast path may skip the tick only on state "none" (the tick does nothing). "active": the tick selects a live run
