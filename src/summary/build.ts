@@ -167,6 +167,8 @@ export function findingsFromLedger(events: Array<Record<string, unknown>>): Summ
 export type SummaryInput = {
   contract: Contract
   state: RunState
+  /** The goals folder this goal stands in (Store.relOf). */
+  goalsRel: string
   checkpoint?: ReturnType<typeof budgetCheckpoint>
   ledgerEvents?: Array<Record<string, unknown>>
   /** the project's cleo-linkage probe result; absent → install suggestion */
@@ -281,7 +283,7 @@ export function buildPostGoalSummary(input: SummaryInput): PostGoalSummary {
   lines.push(input.continued
     ? `This goal has stopped (${state.status}); the loop started the next ready item and kept going. This goal itself no longer runs, verifies, or spends.`
     : `The loop has stopped (${state.status}). Nothing further runs, verifies, or spends on its own.`)
-  lines.push(`Follow-ups live here: the list below, the Goal panel (F9), and .opencode/goals/${state.slug}/ (ledger, evidence, this summary).`)
+  lines.push(`Follow-ups live here: the list below, the Goal panel (F9), and ${input.goalsRel}/${state.slug}/ (ledger, evidence, this summary).`)
   lines.push("")
   lines.push("## The short version")
   lines.push(completed)

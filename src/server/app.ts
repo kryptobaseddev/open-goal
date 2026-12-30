@@ -748,6 +748,7 @@ export class GoalApp {
         ledgerEvents: this.store.recent(state.slug, 200) as unknown as Array<Record<string, unknown>>,
         cleo: await cleoFacts(this.root, defaultRunner),
         scopeAudit: completionAudit(contract, state),
+        goalsRel: this.store.relOf(state.slug),
         continued,
       })
       const file = this.store.evidence(state.slug, state.runId, `summary-turn-${state.turn}-${Date.now()}`, summary)
@@ -1788,7 +1789,7 @@ export class GoalApp {
     state.activity = { kind: "turn", since: Date.now(), detail: kind }
     const held = heldSteps(this.store, contract, state)
     if (contract.plan.some((s) => s.waits_for)) settleSteps(contract, state, held)
-    let note = renderTailNote(state, contract, kind as TailKind, Date.now(), this.store.roots.goalsRel, undefined, held)
+    let note = renderTailNote(state, contract, kind as TailKind, Date.now(), this.store.relOf(state.slug), undefined, held)
     // T408: the continuation after a resolved wait names its outcome.
     const waitNote = this.waitNotes.get(state.sessionID)
     if (waitNote) {
@@ -3402,7 +3403,7 @@ export class GoalApp {
         const slug0 = tokens[0]!
         const acknowledgeSupersede = tokens.includes("acknowledge-supersede")
         if (!this.store.slugs().includes(slug0) && this.store.archivedSlugs().includes(slug0))
-          return say(`"${slug0}" exists, archived at .opencode/goals-archive/${slug0}/ (history intact; it WAS a goal here). Move it back or write a superseding goal.`, "warning")
+          return say(`"${slug0}" exists, archived at ${this.store.relOf(slug0, { archived: true })}/${slug0}/ (history intact; it WAS a goal here). Move it back or write a superseding goal.`, "warning")
         // Start clean in a new goal-owned session; the current session is never cleared (no such API).
         if (tokens.includes("fresh") && this.store.slugs().includes(slug0)) {
           const message = await this.startClean(sessionID, slug0)
@@ -3773,7 +3774,7 @@ export class GoalApp {
         if (!state || isTerminal(state.status) || state.status === "aborted") return
         const contract = this.contractOf(state)
         if (!contract) return
-        event.system.push({ type: "text", text: renderSystemBlock(contract, state.lock, this.store.roots.goalsRel) })
+        event.system.push({ type: "text", text: renderSystemBlock(contract, state.lock, this.store.relOf(state.slug)) })
         const note = this.notes.get(event.sessionID)
         if (!note || !isActive(state.status)) return
         // Just before the turn's own prompt, so the note keeps one position for
@@ -3792,7 +3793,7 @@ export class GoalApp {
         const state = this.stateFor(event.sessionID)
         const contract = state && this.contractOf(state)
         if (!state || !contract || isTerminal(state.status)) return
-        event.system.push({ type: "text", text: `${renderSystemBlock(contract, state.lock, this.store.roots.goalsRel)}\n\nPreserve in the summary: the goal "${contract.title}" is ${state.status}; progress so far: ${state.progress?.note ?? "none recorded"}; next: ${state.progress?.next ?? "continue the plan"}.` })
+        event.system.push({ type: "text", text: `${renderSystemBlock(contract, state.lock, this.store.relOf(state.slug))}\n\nPreserve in the summary: the goal "${contract.title}" is ${state.status}; progress so far: ${state.progress?.note ?? "none recorded"}; next: ${state.progress?.next ?? "continue the plan"}.` })
       }),
     )
     this.registrations.push(

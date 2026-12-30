@@ -58,7 +58,7 @@ A **fully specified** goal therefore asks nothing in `continue`; a goal with onl
 
 **Autonomy** — "If you type while it runs?" [steer: your message guides the next turn (Recommended) · pause]
 
-**Priority** (ask only when the project already has a live goal — check the registry or `.opencode/goals/*/run.json` for a non-terminal run; a first goal needs no ordering) — "Where does this goal rank against the live one if you must choose where work goes first?" [medium (Recommended: the default lane) · high (first in /goal list, the palette and the start picker; taken ahead of the live goal) · low (lists last; the live goal keeps the attention) · skip (no field — sorts last by recency)]
+**Priority** (ask only when the project already has a live goal — check the registry or `*/run.json` in the project's goals folder, `.cleo/goals/` by default, for a non-terminal run; a first goal needs no ordering) — "Where does this goal rank against the live one if you must choose where work goes first?" [medium (Recommended: the default lane) · high (first in /goal list, the palette and the start picker; taken ahead of the live goal) · low (lists last; the live goal keeps the attention) · skip (no field — sorts last by recency)]
 
 ## Launch question
 

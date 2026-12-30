@@ -159,6 +159,13 @@ export class Store {
     return active
   }
 
+  /** T451: the project-relative goals folder a goal really stands in, for every text that names it: the project's store, or the legacy one for a goal that is still there. */
+  relOf(slug: string, options: { archived?: boolean } = {}): string {
+    const { legacy } = this.roots
+    const roots = this.locate(slug, options) === join(options.archived ? legacy.archive : legacy.goals, slug) ? legacy : this.roots
+    return options.archived ? roots.archiveRel : roots.goalsRel
+  }
+
   contractPath(slug: string) {
     return join(this.locate(slug), "goal.yaml")
   }

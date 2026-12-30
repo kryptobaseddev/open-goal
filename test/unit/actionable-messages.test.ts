@@ -42,7 +42,7 @@ const samples: Record<string, () => EngineMessage> = {
   disputed: () => M.disputed(["C1", "C4"]),
   claimRejected: () => M.claimRejected("C15 FAILED [host] output lacks \"0.3.0\""),
   attached: () => M.attached("Ship the widget", "paused"),
-  archived: () => M.archived("Ship the widget", "ship-the-widget"),
+  archived: () => M.archived("Ship the widget", ".cleo/goals-archive/ship-the-widget"),
   launchExpired: () => M.launchExpired(),
   amendmentExpired: () => M.amendmentExpired(),
   ownerOperationFailed: () => M.ownerOperationFailed("review expired"),

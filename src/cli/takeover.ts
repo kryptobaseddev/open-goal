@@ -155,6 +155,6 @@ export function takeoverCommand(input: { store: Store; env: Env; slug?: string; 
     ...(run.claim ? { claim: run.claim } : {}),
     ...(result.lifted ? { lifted: result.lifted } : {}),
     next: nextStep(run, limits, result.lifted, contract, contract ? heldSteps(store, contract, run) : undefined),
-    ...(contract ? { ownerText: ownerWords(lockedText(store.locate(run.slug), run) ?? "") ?? contract.intent.verbatim, outcome: contract.outcome, brief: briefOf(contract, run.lock, store.roots.goalsRel) } : {}),
+    ...(contract ? { ownerText: ownerWords(lockedText(store.locate(run.slug), run) ?? "") ?? contract.intent.verbatim, outcome: contract.outcome, brief: briefOf(contract, run.lock, store.relOf(run.slug)) } : {}),
   }
 }

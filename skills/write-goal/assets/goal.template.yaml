@@ -1,7 +1,7 @@
 # goal/v1 contract — fill every field marked REQUIRED; delete optional blocks you do not need.
 # Values that contain ": " must be wrapped in single quotes.
 schema: goal/v1
-id: my-goal                     # REQUIRED: equals the directory name .opencode/goals/my-goal/
+id: my-goal                     # REQUIRED: equals the directory name .cleo/goals/my-goal/
 title: One line the owner will recognise   # REQUIRED, ≤80 chars
 intent:
   verbatim: "the owner's own words, unedited"   # REQUIRED

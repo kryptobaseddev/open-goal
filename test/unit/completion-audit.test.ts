@@ -99,7 +99,7 @@ describe("completionAudit", () => {
     const c = contract(["relay mode queues for the home screen"])
     const st = state()
     st.status = "complete" as any
-    const summary = buildPostGoalSummary({ contract: c, state: st, scopeAudit: completionAudit(c, st) })
+    const summary = buildPostGoalSummary({ goalsRel: ".cleo/goals", contract: c, state: st, scopeAudit: completionAudit(c, st) })
     // the run completed with every criterion proven; the flags ride along as caveats
     expect(summary.status).toBe("complete")
     expect(summary.headline).toContain("2/2 criteria proven")

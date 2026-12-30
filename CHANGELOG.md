@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- **Every text names the folder goals really stand in (T451).** The store has been `.cleo/goals` since the layout moved, but the write-goal skill and the README still sent new goals to `.opencode/goals`, and the message after a compaction, the post-goal summary and two notices named it too. They now name the folder of the goal at hand: `.cleo/goals`, the one configured in `.cleo/goal-store.json`, or `.opencode/goals` for a goal that is still there; such goals keep working.
 - **Split and combine keep the order of steps (T446).** A split dropped the order between steps that went to different goals, and a combine did not bring it back, so the next Stop could send the agent to the last step before the ones it builds on. A step whose prerequisite moves away now names it by goal, run and step (`waits_for` in goal.yaml), and it is followed through later splits, combines and the archive. The step is not started before the prerequisite is done: every message says what waits for what and names the first criterion that can be worked on, recording progress on a waiting step is refused, and a goal in which nothing else is open rests instead of driving its session. A combine turns these links back into the order inside the new goal. A move whose order cannot be kept is refused as `E_MOVE_ORDER`. A step that was done stays done when its prerequisite moves. Equal invariants and equal owner's words stand once after a combine, and a repeated combine names every source.
 
 ## 0.16.1 — 2026-12-30

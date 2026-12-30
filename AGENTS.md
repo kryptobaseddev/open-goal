@@ -220,7 +220,7 @@ Persistent, host-verified goal mode for **OpenCode 2** (2.0.22+), shipped as a p
 - Tools the model calls by name need `options: { namespace: "goal", codemode: false }` (they appear as `goal_<name>`).
 - Keep the system block byte-stable within a run; put anything that changes per turn in the tail note (`render.ts`). Add a unit test when you touch either.
 - `setup` can run more than once per location: everything registered must be disposed in `stop()`.
-- The worker must never be able to: edit the contract or `.opencode/goals/**`, edit `protect` globs, call `goal_verdict`, resume/extend/clear a goal. Keep those guarded in code and covered by host tests.
+- The worker must never be able to: edit the contract or the goals folder (`.cleo/goals/**`, `.opencode/goals/**`), edit `protect` globs, call `goal_verdict`, resume/extend/clear a goal. Keep those guarded in code and covered by host tests.
 - Every behaviour change gets a host scenario in `test/host/goal.test.ts` when it involves the loop.
 - Commits: `type(T###): summary` — every commit references a CLEO task (the commit-msg and pre-push hooks enforce it).
 

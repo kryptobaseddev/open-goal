@@ -1,7 +1,7 @@
 # Worked examples
 
 Four complete `goal/v1` contracts, one per common class (bugfix, perf, migration,
-feature). Copy one into `.opencode/goals/<slug>/goal.yaml`, replace the placeholders
+feature). Copy one into `.cleo/goals/<slug>/goal.yaml` (or the folder `.cleo/goal-store.json` names), replace the placeholders
 with facts from your recon, and validate (`goal_validate({slug})` or the parser).
 
 Every example here parses with the plugin's own `parseContract` — treat them as
