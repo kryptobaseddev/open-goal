@@ -141,7 +141,14 @@ export function takeOver(request: TakeoverRequest): TakeoverResult {
   }
   if (resumed || (same && idleMs)) events.push({ type: "resumed", by: "agent", source: "ocg-takeover", lock: run.lock, turn: run.turn, idleMs, ...(lifted ? { lifted } : {}) })
   const written = store.writeRun(run)
-  if (!written.written) return refuse("E_TAKEOVER_STALE", `the run changed while it was being taken over (${written.reason}); nothing was changed, try again`)
+  if (!written.written) {
+    // T435: whoever won the race holds it now; the holder read at the start would send the loser after the wrong session.
+    const current = store.readRun(slug)
+    const now = current ? holderOf(current) : holder
+    if (now.sessionID !== holder.sessionID)
+      return { ok: false, code: "E_TAKEOVER_HOLDER_CHANGED", holder: now, reason: `${now.harness} session ${now.sessionID} took goal "${slug}" over at the same moment and holds it now; nothing was changed here. Leave it there, or ask that session first; to replace it all the same: cleo-goal takeover ${slug} --from ${now.sessionID}` }
+    return { ok: false, code: "E_TAKEOVER_STALE", holder: now, reason: `the run changed while it was being taken over (${written.reason}); nothing was changed and ${now.harness} session ${now.sessionID} still holds it. Read it again, then try again` }
+  }
   for (const event of events) store.ledger(slug, event)
   return { ok: true, run, from: holder, changed: true, resumed, ...(lifted ? { lifted } : {}), idleMs, limits }
 }

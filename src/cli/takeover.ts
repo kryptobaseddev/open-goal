@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
 import { resolve } from "node:path"
 import { unguarded, unguardedNote } from "../util/git"
-import { OCG_CLAIM_COMMAND, renderSystemBlock, unreadNote } from "../contract/provider"
+import { describeCheck, OCG_CLAIM_COMMAND, renderSystemBlock, unreadNote } from "../contract/provider"
 import { adapterFor, HARNESS_NAMES, type HarnessAdapter, type HarnessName, tickAdapter, withDeclaredDriver } from "../engine/harness"
 import { pauseSaid, type RunState } from "../engine/state"
 import { Store } from "../engine/store"
@@ -14,6 +14,7 @@ import { lockedText, ownerWords } from "./export"
 import { readLockedContract } from "./goal-state"
 import { interruptedImports } from "./import"
 import { stopHookOf } from "./stop-hook"
+import type { Contract } from "../contract/types"
 import { harnessSessionFromEnv } from "./worker-session"
 
 type Env = Record<string, string | undefined>
@@ -93,6 +94,11 @@ function nextStep(run: RunState, limits: string[], lifted?: string): string {
   return `${step} When every criterion holds: ${OCG_CLAIM_COMMAND}${limits.length ? " Read the limits first." : ""}`
 }
 
+/** The contract and the rules of work, as a turn's brief tells them. The criteria stand once in the answer, as rows with their state (T435). */
+const briefOf = (contract: Contract, lock: string, goalsRel: string) =>
+  renderSystemBlock({ ...contract, criteria: [], invariants: [] }, lock, goalsRel, { tools: false })
+    .replace(/^(Criteria \(.*\)):$/m, '$1: the rows under "criteria" in this answer; I1, I2, ... are invariants, which must stay true the whole run.')
+
 /** The whole command: resolve the caller and the goal, take it over, and answer with the hand-over. */
 export function takeoverCommand(input: { store: Store; env: Env; slug?: string; harness?: string; session?: string; from?: string; amending: (slug: string) => boolean; /** Where the caller stands, when that is not the project itself. */ startedIn?: string; now?: number }) {
   const caller = callerOf(input.env, input)
@@ -118,9 +124,9 @@ export function takeoverCommand(input: { store: Store; env: Env; slug?: string; 
   if (unread) limits.push(unreadNote(unread))
   const idle = contract ? unguarded(resolve(store.roots.root, contract.workspace?.trim() || "."), contract.protect) : []
   if (idle.length) limits.push(unguardedNote(idle))
-  const criteria = [...(contract?.criteria ?? []), ...(contract?.invariants ?? [])].map(({ id, statement }) => {
+  const criteria = [...(contract?.criteria ?? []), ...(contract?.invariants ?? [])].map(({ id, statement, essential, check, proves }) => {
     const state = run.criteria[id]
-    return { id, statement, status: state?.status ?? "pending", ...(state?.detail ? { detail: state.detail } : {}) }
+    return { id, statement, ...(essential ? {} : { optional: true }), check: describeCheck(check), ...(proves ? { proves } : {}), status: state?.status ?? "pending", ...(state?.detail ? { detail: state.detail } : {}) }
   })
   return {
     ok: true as const,
@@ -143,6 +149,6 @@ export function takeoverCommand(input: { store: Store; env: Env; slug?: string; 
     ...(run.claim ? { claim: run.claim } : {}),
     ...(result.lifted ? { lifted: result.lifted } : {}),
     next: nextStep(run, limits, result.lifted),
-    ...(contract ? { ownerText: ownerWords(lockedText(store.locate(run.slug), run) ?? "") ?? contract.intent.verbatim, outcome: contract.outcome, brief: renderSystemBlock(contract, run.lock, store.roots.goalsRel, { tools: false }) } : {}),
+    ...(contract ? { ownerText: ownerWords(lockedText(store.locate(run.slug), run) ?? "") ?? contract.intent.verbatim, outcome: contract.outcome, brief: briefOf(contract, run.lock, store.roots.goalsRel) } : {}),
   }
 }

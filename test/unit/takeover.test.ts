@@ -5,7 +5,10 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { importGoal } from "../../src/cli/import"
 import { callerOf } from "../../src/cli/takeover"
+import { renderSystemBlock } from "../../src/contract/provider"
+import { adapterFor } from "../../src/engine/harness"
 import { Store } from "../../src/engine/store"
+import { takeOver } from "../../src/engine/takeover"
 import type { RunState } from "../../src/engine/state"
 
 // T428: a goal goes from one harness session to another through the built bin, with the old harness gone, and nothing is lost.
@@ -306,9 +309,52 @@ require("node:module").syncBuiltinESMExports()`)
     const f = project()
     f.start("claude", "old")
     const names = ["x", "y", "z"]
-    const results = await Promise.all(names.map((session) => new Promise<number | null>((done) => spawn("node", [CLI, "takeover", "move-me", "--from", "old"], { cwd: f.root, env: f.shell("codex", session), stdio: "ignore" }).once("exit", done))))
-    expect(results.filter((code) => code === 0)).toHaveLength(1)
-    expect(f.run().bound?.sessionID).toBe(names[results.indexOf(0)]!)
+    const results = await Promise.all(names.map((session) => new Promise<{ code: number | null; out: string }>((done) => {
+      const child = spawn("node", [CLI, "takeover", "move-me", "--from", "old"], { cwd: f.root, env: f.shell("codex", session), stdio: ["ignore", "pipe", "ignore"] })
+      let out = ""
+      child.stdout.on("data", (chunk) => (out += chunk))
+      child.once("close", (code) => done({ code, out }))
+    })))
+    expect(results.filter(({ code }) => code === 0)).toHaveLength(1)
+    const winner = names[results.findIndex(({ code }) => code === 0)]!
+    expect(f.run().bound?.sessionID).toBe(winner)
+    for (const { code, out } of results) if (code !== 0) expect(JSON.parse(out)).toMatchObject({ code: "E_TAKEOVER_HOLDER_CHANGED", holder: { sessionID: winner } })
+  }, 60_000)
+
+  test("a take-over that another one overtakes just before its write names the winner (T435)", () => {
+    const f = project()
+    f.start("claude", "old")
+    const store = new Store(f.root)
+    const writeRun = store.writeRun.bind(store)
+    let overtaken = false
+    store.writeRun = ((run, options) => {
+      if (!overtaken) {
+        overtaken = true
+        expect(f.bin(["takeover", "move-me", "--from", "old"], f.shell("claude", "winner")).code).toBe(0)
+      }
+      return writeRun(run, options)
+    }) as typeof store.writeRun
+    const lost = takeOver({ store, slug: "move-me", adapter: adapterFor("codex"), sessionID: "loser", from: "old" })
+    expect(lost).toMatchObject({ ok: false, code: "E_TAKEOVER_HOLDER_CHANGED", holder: { harness: "claude", sessionID: "winner" }, reason: expect.stringContaining("winner") })
+    expect(f.run().bound?.sessionID).toBe("winner")
+  }, 60_000)
+
+  test("the answer carries every criterion once, with its check (T435)", () => {
+    const f = project()
+    const many = Array.from({ length: 254 }, (_, i) => `  - id: C${i + 1}\n    statement: "statement number ${i + 1}, as long as a real acceptance criterion usually is, with one condition and one more"\n    check: {kind: file, path: "out/${i + 1}.txt"}\n`).join("")
+    writeFileSync(join(f.dir("move-me"), "goal.yaml"), goalText("move-me").replace(/criteria:\n[\s\S]*?budget/, () => `criteria:\n${many}invariants:\n  - {id: I1, statement: the seed stays, check: {kind: file, path: .gitignore}}\nconstraints: [keep it small]\nbudget`).replace("proves: [C1, C2]", "proves: [C1]"))
+    f.start("claude", "old")
+    const taken = f.bin(["takeover", "move-me", "--from", "old"], f.shell("codex", "new"))
+    expect(taken.code, taken.err).toBe(0)
+    const { criteria, brief } = taken.json
+    expect(criteria).toHaveLength(255)
+    expect(criteria[253]).toEqual({ id: "C254", statement: expect.stringContaining("number 254,"), check: expect.stringContaining("out/254.txt"), status: "unknown" })
+    expect(taken.out.split("statement number 254,")).toHaveLength(2)
+    for (const part of ["Constraints: keep it small", 'the rows under "criteria" in this answer', "<goal_protocol>", "S1: do it (proves C1)"]) expect(brief).toContain(part)
+    // what it was: the full brief beside the rows
+    const contract = new Store(f.root).readContract("move-me")!
+    const before = JSON.stringify({ ...taken.json, criteria: criteria.map(({ check: _check, ...row }: { check: unknown }) => row), brief: renderSystemBlock(contract.contract!, contract.lock, ".cleo/goals", { tools: false }) }).length
+    expect(taken.out.length).toBeLessThan(before * (2 / 3))
   }, 60_000)
 })
 
