@@ -11,6 +11,8 @@ import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageA
 import { account, isActive, isTerminal, modelCan, noteLockSkew, opencodeDriven, ownerCan, resumeAfterBudgetAmend, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
 import { Store, announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "../engine/store"
 import { hintOnChange } from "../cli/store-hint"
+import { settleSteps } from "../contract/step-order"
+import { heldSteps } from "../engine/prerequisites"
 import { awaitWait, hostEvaluated, isExternalWait, resolvedOutcome, resumeNote, resumeWait, waitUntil, type WaitPorts } from "../engine/goal-wait"
 import type { GoalExternalWait, GoalWaitOutcome } from "../contract/goal-wait"
 import { goalStatePaths, storePathKind } from "../engine/store-root"
@@ -1784,7 +1786,9 @@ export class GoalApp {
     }
     if (state.status !== "running") setStatus(state, "running")
     state.activity = { kind: "turn", since: Date.now(), detail: kind }
-    let note = renderTailNote(state, contract, kind as TailKind, Date.now(), this.store.roots.goalsRel)
+    const held = heldSteps(this.store, contract, state)
+    if (contract.plan.some((s) => s.waits_for)) settleSteps(contract, state, held)
+    let note = renderTailNote(state, contract, kind as TailKind, Date.now(), this.store.roots.goalsRel, undefined, held)
     // T408: the continuation after a resolved wait names its outcome.
     const waitNote = this.waitNotes.get(state.sessionID)
     if (waitNote) {
@@ -4087,6 +4091,7 @@ export class GoalApp {
     }
     const workerHost: WorkerToolHost = {
       contractOf: (state) => this.contractOf(state),
+      held: (state, contract) => heldSteps(this.store, contract, state),
       persist: (state, options) => this.persist(state, options),
       notice: (sessionID, message) => this.noticeM(sessionID, message),
       blockerRepeats: this.options.blockerRepeats,

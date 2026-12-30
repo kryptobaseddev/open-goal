@@ -59,7 +59,11 @@ export type Step = {
   title: string
   proves: string[]
   depends_on: string[]
+  /** T446: steps of other goals that come first. A split writes them for a prerequisite that moved away. */
+  waits_for?: StepRef[]
 }
+/** A step of another goal; without `run` it is that goal's current run. */
+export type StepRef = { goal: string; step: string; run?: string }
 
 /** T061: optional goal priority. Absent is valid and sorts LAST. */
 export type Priority = "low" | "medium" | "high"

@@ -14,6 +14,7 @@ import { projectInventory, inventoryDigest } from "../engine/inventory"
 import { account, isTerminal, modelCan, newestRun, type RunState } from "../engine/state"
 import { endRest, recordClaim, recordProgress, reportBlocker, scheduleWait, type WorkerToolHost } from "../engine/worker-tools"
 import { lockedContract, type ContractCache } from "../engine/locked-contract"
+import { heldSteps } from "../engine/prerequisites"
 import { resolveWorkerRun } from "./worker-session"
 
 /** Protocol revisions this server implements. initialize echoes a requested revision only when it is listed here. */
@@ -41,6 +42,7 @@ const contractsOf = (ctx: McpContext): ContractCache => (ctx.contracts ??= new M
 
 const toolHost = (ctx: McpContext): WorkerToolHost => ({
   contractOf: (state) => lockedContract(ctx.store, contractsOf(ctx), state),
+  held: (state, contract) => heldSteps(ctx.store, contract, state),
   persist(state, options) {
     account(state)
     const outcome = ctx.store.writeRun(state)

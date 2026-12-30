@@ -12,6 +12,7 @@ import { join } from "node:path"
 import type { Contract } from "../contract/types"
 import { checkLockSettled, clipTailNote, parseContract, renderTailNote } from "../contract/provider"
 import type { TailKind } from "../contract/render"
+import { type Held, heldLine, nothingToStart, settleSteps } from "../contract/step-order"
 import { capabilityReport, missingCapabilities, reportingAdapter } from "./capabilities"
 import { budgetUse, holdsStopReadOnly, isTerminal, newestRun, noteLockSkew, setStatus, type RunState } from "./state"
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
@@ -91,6 +92,8 @@ export type TickDeps = {
   fingerprint?: RecordInputs["fingerprint"]
   /** T401: starts the detached reporter that hands the next prompt to an external continuation driver (default: `cleo-goal drive`). */
   drive?: Drive
+  /** T446: the steps that wait for another goal; absent: none does. */
+  held?: (contract: Contract, run: RunState) => Held
   /** Run the claim verification. Absent means the tick cannot finish a goal. The budget (T212) bounds its host checks. */
   verify?: (state: RunState, contract: Contract, contractText: string, budget: TickBudget) => Promise<VerifyOutcome>
   /** The raw harness Stop payload, when the harness passed one. */
@@ -779,6 +782,12 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   log.push(`recorded turn ${record.turn} for ${live.slug} (${record.progress ? "progress" : "no progress"}${record.claimHonoured ? ", claim honoured" : ""})`)
   for (const gap of record.couldNotSee) log.push(`could not see ${gap}`)
 
+  // T446: what comes after a step of another goal is not started before it; a goal with nothing else to do is not stalled.
+  const held: Held = deps.held?.(contract, live) ?? new Map()
+  if (contract.plan.some((s) => s.waits_for)) settleSteps(contract, live, held)
+  const nothing = nothingToStart(contract, live, held)
+  if (nothing) live.counters.noProgress = 0
+
   // ── 2. DECIDE, with the same pure function the OpenCode adapter uses.
   const signals: LoopSignals = {
     turn: "succeeded",
@@ -893,12 +902,22 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       if (!write(live)) return { stdout: HOLD, log, harness }
       log.push(`goal ${live.slug} did not pass verification: ${outcome.lines.slice(0, 2).join(" ").slice(0, 200)}`)
       if (!canContinue) return refuse("verdict")
-      return { stdout: block("verdict", clipTailNote(renderTailNote(live, contract, "verdict", now, ".opencode/goals", adapter.capabilities), REASON_CAP), live), log, harness }
+      return { stdout: block("verdict", clipTailNote(renderTailNote(live, contract, "verdict", now, ".opencode/goals", adapter.capabilities, held), REASON_CAP), live), log, harness }
     }
     case "admit":
     case "schedule": {
       const tail = continuationTail(action)!
       if (!canContinue) return refuse(tail)
+      if (nothing && tail !== "wrapup") {
+        const count = (live.orderRest?.count ?? 0) + 1, until = now + restDelay(UNBLOCK_TRIES + count - 1)
+        const wait = timerWait(live, until, `${heldLine(held)}`.slice(0, 300), now)
+        applyWait(live, wait, now)
+        live.orderRest = { waitId: wait.waitId, count }
+        if (!write(live, [waitLine(wait, { source: "order", evaluator: "detached", mirror: false })])) return { stdout: HOLD, log, harness }
+        log.push(`goal ${live.slug}: ${heldLine(held)}; nothing else is open, so it rests until ${new Date(until).toISOString()}. Once that is done: cleo-goal takeover ${live.slug}`)
+        return { stdout: HOLD, log, harness, rests: true }
+      }
+      live.orderRest = undefined
       // T441: a Stop hook cannot wait before it answers, so the delay of an unblock turn was never kept and a goal nobody could unblock
       // drove its session without end. After a few tries a turn that changed nothing lets the session end and the goal waits, for longer
       // each time; the evaluator every timer has sets it running again.
@@ -931,7 +950,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
         deps.store.ledger(live.slug, asked)
         log.push(`goal ${live.slug}: unblock peer request ${asked.type === "unblock-peer-requested" ? `sent (${String(asked.messageId)})` : `not sent (${asked.type})`}`)
       }
-      const reason = clipTailNote(renderTailNote(live, contract, tail, now, ".opencode/goals", adapter.capabilities), REASON_CAP)
+      const reason = clipTailNote(renderTailNote(live, contract, tail, now, ".opencode/goals", adapter.capabilities, held), REASON_CAP)
       log.push(`goal ${live.slug}: decision ${action.kind}; continuing with the ${tail} continuation (${reason.length} chars)`)
       return { stdout: block(tail, reason, live), log, harness }
     }
@@ -940,7 +959,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       // post-goal summary whose findings name the budget stop (summary evidence + ledger line, after the run write).
       if (action.kind === "stop") setStatus(live, action.status, action.reason)
       // T365: announce host progress only if this stop wins the run write. Keep the worker's own progress unchanged.
-      const checkpoint = action.kind === "stop" && action.status === "budget_limited" ? budgetCheckpoint(contract, live) : undefined
+      const checkpoint = action.kind === "stop" && action.status === "budget_limited" ? budgetCheckpoint(contract, live, held) : undefined
       if (!write(live, checkpoint ? [checkpoint, { type: "budget_limited" }] : [])) return { stdout: HOLD, log, harness }
       if (checkpoint) {
         const events = [...(deps.recentEvents?.(live.slug, 200) ?? [])]

@@ -1,5 +1,6 @@
 // The post-goal summary: a pure builder from contract, run state and ledger; owner-approved and fallback passes carry caveats, never equal to host-proven.
 import type { Contract } from "../contract/types"
+import { type Held, nextStep } from "../contract/step-order"
 import type { RunState } from "../engine/state"
 
 /** Who or what passed a criterion. T297: `decider` is the internal decider's pass on a routine flag. */
@@ -26,13 +27,13 @@ export type ScopeAuditFlag = {
 export type SummaryFinding = { kind: string; text: string; at?: number }
 
 /** T365: the host records what it can establish at the budget stop. A worker's last report keeps its own turn. */
-export function budgetCheckpoint(contract: Contract, state: RunState) {
+export function budgetCheckpoint(contract: Contract, state: RunState, held?: Held) {
   const criteria = [...contract.criteria, ...contract.invariants]
   const open = criteria.filter((c) => state.criteria[c.id]?.status !== "pass")
   const ids = open.slice(0, 8).map((c) => c.id).filter((id) => id.length <= 64)
   const proven = criteria.length - open.length
   const step = contract.plan.find((s) => state.steps[s.id] === "active")
-    ?? contract.plan.find((s) => state.steps[s.id] === "pending" && s.depends_on.every((id) => state.steps[id] === "done"))
+    ?? nextStep(contract, state, held)
   const { progress, blocker } = state
   // A malformed older report must not prevent the stop. Keep the worker tool's 400-character bounds.
   const historical = progress && Number.isSafeInteger(progress.turn) ? {

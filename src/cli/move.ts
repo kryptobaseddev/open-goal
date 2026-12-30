@@ -8,12 +8,14 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, w
 import { join } from "node:path"
 import { parse, stringify } from "yaml"
 import { describeCheck, formatIssues, parseContract } from "../contract/provider"
-import { AUTONOMY_LEVELS, type Budget, type Contract } from "../contract/types"
+import { heldBy, settleSteps, stepDone } from "../contract/step-order"
+import { AUTONOMY_LEVELS, type Budget, type Contract, type StepRef } from "../contract/types"
 import { amendedState, canonical } from "../engine/amendment"
 import { stagedAmendmentRefusal, type AmendmentRequest } from "../engine/amendments"
 import type { CleoRun } from "../engine/cleo-bridge"
 import { verifyOwnerAnswer } from "../engine/human-decision"
 import { holdFile, witnessStart } from "../engine/lineage-store"
+import { heldSteps, openPrerequisite, stepHomes } from "../engine/prerequisites"
 import { SLUG_SHAPE } from "../engine/start"
 import { initialRun, isActive, isTerminal, opencodeDriven, pausedByEngine, setStatus, sinceActive, UNHELD, type RunState } from "../engine/state"
 import type { Store } from "../engine/store"
@@ -23,7 +25,7 @@ import { why } from "../util/why"
 import type { AmendRequest } from "./amend"
 import { readTier } from "./goal-state"
 
-export type MoveCode = "E_MOVE_PLAN" | "E_MOVE_NO_GOAL" | "E_MOVE_STATE" | "E_MOVE_OPENCODE" | "E_MOVE_HOLDER_LIVE" | "E_MOVE_REVIEW" | "E_MOVE_CONTRACT" | "E_MOVE_EXISTS" | "E_MOVE_OWNER" | "E_MOVE_UNPROVEN" | "E_MOVE_STALE" | "E_MOVE_BUSY"
+export type MoveCode = "E_MOVE_PLAN" | "E_MOVE_NO_GOAL" | "E_MOVE_STATE" | "E_MOVE_OPENCODE" | "E_MOVE_HOLDER_LIVE" | "E_MOVE_REVIEW" | "E_MOVE_CONTRACT" | "E_MOVE_ORDER" | "E_MOVE_EXISTS" | "E_MOVE_OWNER" | "E_MOVE_UNPROVEN" | "E_MOVE_STALE" | "E_MOVE_BUSY"
 /** Where a criterion of a new goal comes from; kept in the contract's `meta.origin`, so it is locked with it. */
 export type Origin = { goal: string; run: string; lock: string; criterion: string; as: string }
 export type MovedGoal = { slug: string; runId: string; lock: string; criteria: string[]; status: string }
@@ -99,8 +101,12 @@ const put = (raw: Raw, key: string, value: unknown) => {
   else raw[key] = value
 }
 
-/** A contract that keeps only `ids` of `from`: its criteria, the steps that prove them and the tasks they serve. */
-function part(from: Loaded, ids: ReadonlySet<string>): Raw {
+/** Where a split puts criteria: a goal, its run, and the criteria it takes. */
+type Place = { goal: string; run: string; ids: ReadonlySet<string> }
+
+/** A contract that keeps only `ids` of `from`: its criteria, the steps that prove them and the tasks they serve. A step that must come first and
+ *  went to one of the `others`, whole or in part, stays a prerequisite there (T446); one that proves nothing stands in every part. */
+function part(from: Loaded, ids: ReadonlySet<string>, others: readonly Place[] = []): Raw {
   const raw = structuredClone(from.raw)
   raw.criteria = list(raw.criteria).filter((c) => ids.has(String((c as Raw).id)))
   const steps = list(raw.plan).flatMap((step): Raw[] => {
@@ -108,7 +114,15 @@ function part(from: Loaded, ids: ReadonlySet<string>): Raw {
     return proves.length || !list(s.proves).length ? [{ ...s, ...(s.proves === undefined ? {} : { proves }) }] : []
   })
   const kept = new Set(steps.map((s) => String(s.id)))
-  put(raw, "plan", steps.map((s) => ({ ...s, ...(s.depends_on === undefined ? {} : { depends_on: list(s.depends_on).filter((id) => kept.has(String(id))) }) })))
+  put(raw, "plan", steps.map(({ waits_for, ...s }) => {
+    const before = from.contract.plan.find((step) => step.id === String(s.id))?.depends_on ?? []
+    const away = before.flatMap((id): StepRef[] => {
+      const proves = from.contract.plan.find((step) => step.id === id)?.proves ?? []
+      return others.filter((other) => proves.some((c) => other.ids.has(c))).map((other) => ({ goal: other.goal, run: other.run, step: id }))
+    })
+    const waits = union(waits_for, away)
+    return { ...s, ...(s.depends_on === undefined ? {} : { depends_on: before.filter((id) => kept.has(id)) }), ...(waits.length ? { waits_for: waits } : {}) }
+  }))
   if (raw.cleo?.tasks) {
     const served = (has: (id: string) => boolean) => new Set([...from.contract.criteria.filter((c) => has(c.id)), ...from.contract.invariants].flatMap((c) => (c.proves ?? []).map((ref) => ref.split("#")[0])))
     const [mine, all] = [served((id) => ids.has(id)), served(() => true)]
@@ -132,13 +146,15 @@ function carried(from: Loaded, id: string, again: string[], as: string): RunStat
   return { ...structuredClone(state), from: state.from ?? origin }
 }
 
-function newGoal(raw: Raw, sources: Loaded[], id: string, now: number, criteria: (contract: Contract) => RunState["criteria"], shape: (state: RunState) => void = () => {}): NewGoal {
+const runIdOf = (id: string, slug: string) => createHash("sha256").update(`${id}:${slug}`).digest("hex").slice(0, 12)
+
+function newGoal(raw: Raw, sources: Loaded[], id: string, now: number, criteria: (contract: Contract) => RunState["criteria"], shape: (state: RunState) => void, open: (ref: StepRef) => string | undefined): NewGoal {
   const slug = String(raw.id)
   const text = stringify(raw, { lineWidth: 0 })
   const parsed = parseContract(text, { slug })
   if (!parsed.contract) throw new Refusal("E_MOVE_CONTRACT", `the contract of the new goal "${slug}" would not be valid:\n${formatIssues(parsed.issues)}`)
   const oldest = sources.reduce((a, b) => (a.run.createdAt <= b.run.createdAt ? a : b))
-  const runId = `${createHash("sha256").update(`${id}:${slug}`).digest("hex").slice(0, 12)}`
+  const runId = runIdOf(id, slug)
   const state = initialRun(parsed.contract, { sessionID: `${UNHELD}${id}`, runId, lock: parsed.lock, ...(oldest.run.base.commit ? { commit: oldest.run.base.commit } : {}), ...(oldest.run.harness ? { harness: oldest.run.harness } : {}), now })
   // What a person stopped stays stopped: the new goal takes the pause or the open review along, and no take-over lifts it.
   const stop = sources.map((s) => s.run).find(stoppedByPerson)
@@ -151,7 +167,10 @@ function newGoal(raw: Raw, sources: Loaded[], id: string, now: number, criteria:
   state.criteria = criteria(parsed.contract)
   const blessed = sources.flatMap((s) => s.run.blessed ?? [])
   if (blessed.length) state.blessed = blessed
+  // T446: not simply the first step, but the first one that may start.
+  for (const step of Object.keys(state.steps)) state.steps[step] = "pending"
   shape(state)
+  settleSteps(parsed.contract, state, heldBy(parsed.contract, state, open))
   return { slug, text, state, ledger: { type: "start", runId, sessionID: state.sessionID, lock: parsed.lock, ...(oldest.run.base.commit ? { commit: oldest.run.base.commit } : {}), ...(state.harness ? { harness: state.harness } : {}), ...lead, source: "ocg-move", move: id, from: sources.map((s) => ({ goal: s.slug, run: s.run.runId })) } }
 }
 
@@ -292,6 +311,10 @@ function carryOut(store: Store, root: string, journal: Journal, step: (name: str
         const slug = source.slug
         const prior = parseContract(store.lockedText(slug, run.runId, source.lock), { slug, tolerateUnknownBudgetKeys: true }).contract!
         state = amendedState(run, prior, parseContract(source.next.text, { slug }).contract!, source.next.lock, `${decision ? `owner accepted CLEO decision ${decision}` : `${kind} by ${session ?? "an agent"}`}: ${rationale}`, at)
+        // T446: a step whose prerequisite moved away is the same step, so what was done stays done.
+        const next = parseContract(source.next.text, { slug }).contract!
+        for (const step of Object.keys(state.steps)) state.steps[step] = run.steps[step] ?? "pending"
+        settleSteps(next, state, heldSteps(store, next, state))
         store.writeContractSnapshot(slug, run.runId, source.next.lock, source.next.text)
       } else setStatus(state, "superseded", source.reason, at)
       state.became = [...(state.became ?? []), ...source.became]
@@ -339,13 +362,17 @@ export function finishMove(store: Store, root: string): MoveResult | undefined {
 }
 
 /** The same command again after it was carried out: what it made then. */
-function made(store: Store, slug: string, plan: string, kind: "split" | "combine"): MoveResult | undefined {
-  if (!SLUG_SHAPE.test(slug)) return undefined
-  const done = store.recent(slug, 1000).findLast((e) => e.type === kind && e.plan === plan)
+function made(store: Store, slugs: readonly string[], plan: string, kind: "split" | "combine"): MoveResult | undefined {
+  if (!slugs.length || !slugs.every((slug) => SLUG_SHAPE.test(slug))) return undefined
+  const lines = slugs.map((slug) => store.recent(slug, 1000).findLast((e) => e.type === kind && e.plan === plan))
+  const done = lines[0]
   if (!done) return undefined
   const became = done.became as NonNullable<RunState["became"]>
-  const run = store.readRun(slug)
-  return { ok: true, id: String(done.move), kind, already: true, approveAgain: [], next: became.map((b) => `cleo-goal takeover ${b.goal}`), goals: became.map((b) => ({ slug: b.goal, runId: b.run, lock: store.readRun(b.goal)?.lock ?? "", criteria: Object.keys(store.readRun(b.goal)?.criteria ?? {}), status: store.readRun(b.goal)?.status ?? "archived" })), sources: [{ slug, runId: String(done.runId), lock: run?.lock ?? "", status: run?.status ?? "archived", left: run && !isTerminal(run.status) ? Object.keys(run.criteria) : [] }] }
+  const sources = slugs.map((slug, i) => {
+    const run = store.readRun(slug)
+    return { slug, runId: String(lines[i]?.runId ?? run?.runId ?? ""), lock: run?.lock ?? "", status: run?.status ?? "archived", left: run && !isTerminal(run.status) ? Object.keys(run.criteria) : [] }
+  })
+  return { ok: true, id: String(done.move), kind, already: true, approveAgain: [], next: became.map((b) => `cleo-goal takeover ${b.goal}`), goals: became.map((b) => ({ slug: b.goal, runId: b.run, lock: store.readRun(b.goal)?.lock ?? "", criteria: Object.keys(store.readRun(b.goal)?.criteria ?? {}), status: store.readRun(b.goal)?.status ?? "archived" })), sources }
 }
 
 const refusal = (error: unknown): MoveResult => {
@@ -376,7 +403,7 @@ export const COMBINE_PLAN = '{"title":"…","outcome":"…","budget":{"turns":40
 export async function splitGoal(input: MoveInput, slug: string, planText: string): Promise<MoveResult> {
   try {
     const planId = hash(canonical([planText, input.rationale.trim()]))
-    const before = made(input.store, slug, planId, "split")
+    const before = made(input.store, [slug], planId, "split")
     if (before) return before
     const plan = planOf(planText, ["goals", "outcome"])
     const now = input.now ?? Date.now()
@@ -413,8 +440,12 @@ export async function splitGoal(input: MoveInput, slug: string, planText: string
     const holder = [source]
     const result = await settle(input, "split", holder, owner, planId, lines, (id, at) => {
       const from = holder[0]!, again: string[] = []
+      const places: Place[] = [...parts.map((p) => ({ goal: p.to, run: runIdOf(id, p.to), ids: p.ids })), ...(left.length ? [{ goal: slug, run: from.run.runId, ids: new Set(left) }] : [])]
+      const others = (goal: string) => places.filter((place) => place.goal !== goal)
+      // The parts are not written yet, so what one waits for in another is read where it stands now.
+      const open = (ref: StepRef) => (places.some((place) => place.goal === ref.goal && place.run === ref.run) ? (stepDone(from.contract, from.run, ref.step) ? undefined : `${ref.step} of goal "${ref.goal}"`) : openPrerequisite(input.store, ref))
       const goals = parts.map((p, i) => {
-        const raw = part(from, p.ids)
+        const raw = part(from, p.ids, others(p.to))
         Object.assign(raw, { id: p.to, title: p.title, outcome: p.outcome })
         put(raw, "why", p.why ?? raw.why)
         put(raw, "budget", Object.keys(budgets.parts[i]!).length ? written(budgets.parts[i]!) : undefined)
@@ -423,12 +454,12 @@ export async function splitGoal(input: MoveInput, slug: string, planText: string
         raw.meta = { ...((raw.meta ?? {}) as Raw), origin: originOf(from, [...p.ids]), source_outcome: { [slug]: from.contract.outcome } }
         return newGoal(raw, [from], id, at, (contract) => Object.fromEntries([...contract.criteria, ...contract.invariants].map((c) => [c.id, p.ids.has(c.id) ? carried(from, c.id, again, `${p.to}#${c.id}`) : { status: "unknown" as const, rejections: 0 }])), (state) => {
           for (const step of Object.keys(state.steps)) if (from.run.steps[step] === "done") state.steps[step] = "done"
-        })
+        }, open)
       })
-      const became = parts.map((p, i) => ({ move: id, goal: p.to, run: goals[i]!.state.runId, criteria: Object.fromEntries([...p.ids].map((c) => [c, c])) }))
+      const became = parts.map((p, i) => ({ move: id, goal: p.to, run: goals[i]!.state.runId, criteria: Object.fromEntries([...p.ids].map((c) => [c, c])), steps: Object.fromEntries(Object.keys(goals[i]!.state.steps).map((s) => [s, s])) }))
       let next: Source["next"]
       if (left.length) {
-        const raw = part(from, new Set(left))
+        const raw = part(from, new Set(left), others(slug))
         if (outcome) raw.outcome = outcome
         if (raw.budget) raw.budget = written(budgets.rest)
         const body = stringify(raw, { lineWidth: 0 })
@@ -444,12 +475,58 @@ export async function splitGoal(input: MoveInput, slug: string, planText: string
   }
 }
 
+type StepIds = ReadonlyArray<{ S: ReadonlyMap<string, string> }>
+
+/** T446: what step `s` of source `i` comes after in the combined goal: its own steps, those of the other sources, and what stands in goals outside. */
+function orderOf(store: Store, sources: readonly Loaded[], maps: StepIds, s: Raw, i: number): Raw {
+  const before = list(s.depends_on).map((d) => maps[i]!.S.get(String(d))!), waits: StepRef[] = []
+  for (const ref of sources[i]!.contract.plan.find((step) => step.id === String(s.id))?.waits_for ?? []) {
+    const { homes, missing } = stepHomes(store, ref)
+    if (missing) throw new Refusal("E_MOVE_ORDER", `the order cannot be kept: ${s.id} of "${sources[i]!.slug}" comes after ${missing}. Settle that in its goal.yaml first (cleo-goal amend ${sources[i]!.slug})`)
+    for (const home of homes) {
+      const j = sources.findIndex((source) => source.slug === home.goal && source.run.runId === home.run.runId)
+      if (j < 0) waits.push({ goal: home.goal, run: home.run.runId, step: home.step })
+      else before.push(maps[j]!.S.get(home.step)!)
+    }
+  }
+  return { ...(before.length || s.depends_on !== undefined ? { depends_on: [...new Set(before)] } : {}), waits_for: waits.length ? union(waits) : undefined }
+}
+
+/** Steps that wait for each other in a circle can never be worked on, so such goals do not combine. */
+function inOrder(sources: readonly Loaded[], maps: StepIds, plan: readonly Raw[]): void {
+  let rest = [...plan]
+  for (let before = -1; before !== rest.length; ) {
+    before = rest.length
+    const ids = new Set(rest.map((s) => s.id))
+    rest = rest.filter((s) => list(s.depends_on).some((d) => ids.has(d)))
+  }
+  if (!rest.length) return
+  const names = rest.map((s) => sources.flatMap((source, i) => [...maps[i]!.S].filter(([, id]) => id === s.id).map(([was]) => `${was} of "${source.slug}"`))[0])
+  throw new Refusal("E_MOVE_ORDER", `the order cannot be kept: ${names.join(", ")} wait for each other. Settle that in one of the goals first (cleo-goal amend)`)
+}
+
+const FROM = /^From goals? ((?:"[a-z0-9-]+"(?:, )?)+):\n/
+/** The owner's words of every source, each text once, under the names of all goals that carried it (T446). */
+function wordsOf(sources: readonly Loaded[]): string {
+  const said = new Map<string, Set<string>>()
+  for (const { slug, contract } of sources) {
+    const { verbatim } = contract.intent
+    // A goal that was combined before holds several texts already.
+    for (const piece of FROM.test(verbatim) ? verbatim.split(/\n\n(?=From goals? (?:"[a-z0-9-]+"(?:, )?)+:\n)/) : [verbatim]) {
+      const names = [...(FROM.exec(piece)?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1]!)
+      const words = piece.replace(FROM, "")
+      said.set(words, new Set([...(said.get(words) ?? []), ...names, slug]))
+    }
+  }
+  return [...said].map(([words, names]) => `From goal${names.size > 1 ? "s" : ""} ${[...names].map((name) => `"${name}"`).join(", ")}:\n${words}`).join("\n\n")
+}
+
 const MODES = ["strict", "host+verifier", "host"] as const
 /** Make one goal of several. Where the sources differ, the stricter rule counts. */
 export async function combineGoals(input: MoveInput, slugs: readonly string[], into: string, planText: string): Promise<MoveResult> {
   try {
     const planId = hash(canonical([slugs, into, planText, input.rationale.trim()]))
-    const before = made(input.store, slugs[0] ?? "", planId, "combine")
+    const before = made(input.store, slugs, planId, "combine")
     if (before) return before
     const plan = planOf(planText, ["title", "outcome", "why", "budget"])
     const title = text(plan.title), outcome = text(plan.outcome)
@@ -471,9 +548,16 @@ export async function combineGoals(input: MoveInput, slugs: readonly string[], i
     const owner = needsOwner(sources, () => true, freed(sources, given ?? all))
     // Ids are given anew, in order: one map per source and kind.
     const ids = { C: 0, I: 0, S: 0, A: 0 }
+    // T446: a rule that stands in several of the goals, as after a split, stands once.
+    const known = new Map<string, string>()
+    const rules = (s: Loaded) => new Map(s.contract.invariants.map((c) => {
+      const same = canonical({ ...c, id: "" })
+      if (!known.has(same)) known.set(same, `I${++ids.I}`)
+      return [c.id, known.get(same)!] as const
+    }))
     const maps = sources.map((s) => {
       const map = (kind: keyof typeof ids, rows: Array<{ id: string }>) => new Map(rows.map((row) => [row.id, `${kind}${++ids[kind]}`]))
-      return { C: map("C", s.contract.criteria), I: map("I", s.contract.invariants), S: map("S", s.contract.plan), A: map("A", s.contract.assumptions) }
+      return { C: map("C", s.contract.criteria), I: rules(s), S: map("S", s.contract.plan), A: map("A", s.contract.assumptions) }
     })
     const lines = [
       `New goal ${into} "${title}": ${outcome} (budget ${canonical(budget)}; what the goals used so far stays used)`,
@@ -484,19 +568,20 @@ export async function combineGoals(input: MoveInput, slugs: readonly string[], i
       const first = sources[0]!.raw
       const same = (key: string) => sources.every((s) => canonical(s.raw[key]) === canonical(first[key]))
       const rows = (key: string, map: (row: Raw, i: number) => Raw) => sources.flatMap((s, i) => list(s.raw[key]).map((row) => map(row as Raw, i)))
-      const raw: Raw = { schema: first.schema, id: into, title, intent: { verbatim: sources.map((s) => `From goal "${s.slug}":\n${s.contract.intent.verbatim}`).join("\n\n") }, outcome }
-      put(raw, "why", text(plan.why) ?? (sources.map((s) => s.contract.why).filter(Boolean).join(" ") || undefined))
+      const raw: Raw = { schema: first.schema, id: into, title, intent: { verbatim: wordsOf(sources) }, outcome }
+      put(raw, "why", text(plan.why) ?? (union(sources.map((s) => s.contract.why).filter(Boolean)).join(" ") || undefined))
       put(raw, "priority", (["high", "medium", "low"] as const).find((p) => sources.some((s) => s.contract.priority === p)))
       raw.scope = { in: union(...sources.map((s) => s.raw.scope?.in)), out: union(...sources.map((s) => s.raw.scope?.out)) }
       for (const key of ["non_goals", "constraints", "protect"]) put(raw, key, union(...sources.map((s) => s.raw[key])))
       raw.criteria = rows("criteria", (c, i) => ({ ...c, id: maps[i]!.C.get(String(c.id)) }))
-      put(raw, "invariants", rows("invariants", (c, i) => ({ ...c, id: maps[i]!.I.get(String(c.id)) })))
+      put(raw, "invariants", [...new Map(rows("invariants", (c, i) => ({ ...c, id: maps[i]!.I.get(String(c.id)) })).map((c) => [c.id, c])).values()])
       put(raw, "assumptions", rows("assumptions", (a, i) => ({ ...a, id: maps[i]!.A.get(String(a.id)) ?? undefined })))
-      put(raw, "plan", rows("plan", (s, i) => ({ ...s, id: maps[i]!.S.get(String(s.id)), ...(s.proves === undefined ? {} : { proves: list(s.proves).map((c) => maps[i]!.C.get(String(c))) }), ...(s.depends_on === undefined ? {} : { depends_on: list(s.depends_on).map((d) => maps[i]!.S.get(String(d))) }) })))
+      put(raw, "plan", rows("plan", (s, i) => ({ ...s, id: maps[i]!.S.get(String(s.id)), ...(s.proves === undefined ? {} : { proves: list(s.proves).map((c) => maps[i]!.C.get(String(c))) }), ...orderOf(input.store, sources, maps, s, i) })))
+      inOrder(sources, maps, list(raw.plan) as Raw[])
       put(raw, "workstreams", rows("workstreams", (w) => w))
       put(raw, "workspace", first.workspace)
       if (Object.keys(budget).length) raw.budget = budget
-      const when = sources.map((s) => s.contract.stop.when).filter(Boolean).join("; ")
+      const when = union(sources.map((s) => s.contract.stop.when).filter(Boolean)).join("; ")
       raw.stop = { ...(when ? { when } : {}), escalate_when: union(...sources.map((s) => s.raw.stop?.escalate_when)) }
       if (sources.some((s) => s.raw.cleo)) {
         const sagas = new Set(sources.map((s) => s.contract.cleo?.saga).filter(Boolean))
@@ -515,8 +600,8 @@ export async function combineGoals(input: MoveInput, slugs: readonly string[], i
         state.activeMs = sources.reduce((n, s) => n + s.run.activeMs + sinceActive(s.run, at), 0)
         state.usage = { tokens: sources.reduce((n, s) => n + s.run.usage.tokens, 0), cost: sources.reduce((n, s) => n + s.run.usage.cost, 0), baseTokens: null, baseCost: null }
         for (const [i, s] of sources.entries()) for (const [step, value] of Object.entries(s.run.steps)) if (value === "done" && maps[i]!.S.has(step)) state.steps[maps[i]!.S.get(step)!] = value
-      })
-      return { goals: [goal], approveAgain: again, sources: sources.map((s, i) => ({ slug: s.slug, runId: s.run.runId, lock: s.run.lock, became: [{ move: id, goal: into, run: goal.state.runId, criteria: Object.fromEntries(maps[i]!.C) }], reason: `combined into ${into}` })) }
+      }, (ref) => openPrerequisite(input.store, ref))
+      return { goals: [goal], approveAgain: again, sources: sources.map((s, i) => ({ slug: s.slug, runId: s.run.runId, lock: s.run.lock, became: [{ move: id, goal: into, run: goal.state.runId, criteria: Object.fromEntries(maps[i]!.C), steps: Object.fromEntries(maps[i]!.S) }], reason: `combined into ${into}` })) }
     })
   } catch (error) {
     return refusal(error)

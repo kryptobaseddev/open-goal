@@ -153,7 +153,9 @@ export type RunState = {
   amendments: Array<{ change: string; rationale: string; at: number; status: "proposed" | "accepted" | "rejected" }>
   handoff?: Handoff
   /** T430: the goals this one's criteria moved to, one entry per split or combine and goal: the criterion's id here and its id there. */
-  became?: Array<{ move: string; goal: string; run: string; criteria: Record<string, string> }>
+  became?: Array<{ move: string; goal: string; run: string; criteria: Record<string, string>; /** T446: the same for the steps. */ steps?: Record<string, string> }>
+  /** T446: the timer wait during which the goal rests because everything open in it waits for another goal, and how often in a row it did. */
+  orderRest?: { waitId: string; count: number }
   /** The session that launched this run, as the host observed it; never taken from a tool argument or the contract. */
   parentSessionID?: string
   /** T398: the lead run that launched this run, and how start found it (parent-run.ts ParentRun): set whenever the run has a parent session, with id null when no single running goal of that session could be named. */

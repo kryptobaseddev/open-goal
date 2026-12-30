@@ -14,6 +14,7 @@ import {
   CHECK_KINDS,
   CLEO_GATES,
   type AmendClass,
+  type StepRef,
   type AutonomyLevel,
   type DecisionClass,
   type DelegableAct,
@@ -316,7 +317,14 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
     if (!isRecord(item)) return []
     const sid = str(item.id)
     if (!/^S\d+$/.test(sid)) err(`plan[${index}].id`, "id must look like S1, S2, …")
-    return [{ id: sid, title: str(item.title), proves: strings(item.proves), depends_on: strings(item.depends_on) }]
+    const waits = (item.waits_for === undefined || item.waits_for === null ? [] : Array.isArray(item.waits_for) ? item.waits_for : [item.waits_for]).flatMap((ref: unknown, i: number): StepRef[] => {
+      const [goal, step, run] = isRecord(ref) ? [str(ref.goal), str(ref.step), str(ref.run)] : ["", "", ""]
+      if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(goal) || !/^S\d+$/.test(step)) err(`plan[${index}].waits_for[${i}]`, "must name a step of another goal: {goal: its-id, step: S1}")
+      else if (goal === id) err(`plan[${index}].waits_for[${i}]`, "names a step of this goal; use depends_on")
+      else return [{ goal, step, ...(run ? { run } : {}) }]
+      return []
+    })
+    return [{ id: sid, title: str(item.title), proves: strings(item.proves), depends_on: strings(item.depends_on), ...(waits.length ? { waits_for: waits } : {}) }]
   })
   const stepIds = new Set(plan.map((s) => s.id))
   for (const step of plan) {

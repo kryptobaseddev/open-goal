@@ -3,6 +3,7 @@
 import type { Check, Contract, Criterion } from "./types"
 import { budgetUse, type RunState } from "../engine/state"
 import { fmtTokens } from "../util/tokens"
+import { type Held, heldLine, openCriterion } from "./step-order"
 
 export const describeCheck = (check: Check): string => {
   switch (check.kind) {
@@ -49,6 +50,12 @@ export function delegateLine(contract: Contract, harness?: RenderHarness): strin
 export function decideLine(contract: Contract): string | undefined {
   if (!contract.autonomy.decide?.length) return undefined
   return `Decided inside the system (owner-set): ${contract.autonomy.decide.join(", ")}. These routine decisions go to the internal decider, not the owner. A change to the outcome, scope, non-goals, protected paths, invariants, the budget ceiling or the autonomy level, an outward or destructive act, a supply blocker and a kind:human criterion still stop for the owner.`
+}
+
+/** T446: the steps that come after a step of another goal, or undefined when none does. */
+export function waitsLine(contract: Contract): string | undefined {
+  const waits = contract.plan.filter((s) => s.waits_for?.length)
+  return waits.length ? `Order across goals: ${waits.map((s) => `${s.id} comes after ${s.waits_for!.map((ref) => `${ref.step} of goal "${ref.goal}"`).join(" and ")}`).join("; ")}. Do not start such a step before that is done.` : undefined
 }
 
 export function renderSystemBlock(contract: Contract, lock: string, goalsRel = ".opencode/goals", harness?: RenderHarness): string {
@@ -114,6 +121,8 @@ export function renderSystemBlock(contract: Contract, lock: string, goalsRel = "
   if (delegated) out.push(delegated)
   const decided = decideLine(contract)
   if (decided) out.push(decided)
+  const waits = waitsLine(contract)
+  if (waits) out.push(waits)
   out.push(`Contract file: ${goalsRel}/${contract.id}/goal.yaml`)
   out.push("</goal_contract>")
   out.push("")
@@ -165,15 +174,15 @@ const oneLine = (text: string, max: number) => {
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
 }
 
-/** T442: which goal this is, the first criterion still open, and the command that reads this goal and no other. */
-function goalLine(state: RunState, contract: Contract): string {
-  const open = [...contract.criteria, ...contract.invariants].find((c) => state.criteria[c.id]?.status !== "pass")
+/** T442: which goal this is, the first criterion still open whose steps may start (T446), and the command that reads this goal and no other. */
+function goalLine(state: RunState, contract: Contract, held?: Held): string {
+  const open = openCriterion(contract, state, held)
   return `Goal "${oneLine(contract.title, 120)}" (${state.slug}), done when: ${oneLine(contract.outcome, 200)} · ${open ? `first open criterion ${open.id}: ${oneLine(open.statement, 300)}` : "every criterion is proven"} · read the whole goal: \`ocg status --json --full ${state.slug}\``
 }
 
 export type TailKind = "kickoff" | "continue" | "verdict" | "recovery" | "wrapup" | "resume" | "unblock"
 
-export function renderTailNote(state: RunState, contract: Contract, kind: TailKind, now = Date.now(), goalsRel = ".opencode/goals", harness?: RenderHarness): string {
+export function renderTailNote(state: RunState, contract: Contract, kind: TailKind, now = Date.now(), goalsRel = ".opencode/goals", harness?: RenderHarness, held?: Held): string {
   const out: string[] = []
   const tools = renderHasGoalTools(harness)
   const use = budgetUse(state, contract, now)
@@ -202,13 +211,14 @@ export function renderTailNote(state: RunState, contract: Contract, kind: TailKi
   }
   out.push(header[kind])
   // T442: a session that took the goal over, or lost its context, has nothing but this message.
-  if (!tools) out.push(goalLine(state, contract))
+  if (!tools) out.push(goalLine(state, contract, held))
   if (!tools && kind === "wrapup") out.push(`You can save the next action with \`${OCG_PROGRESS_COMMAND}\`.`)
   out.push(`Budget: ${budget}`)
   if (use.ratio >= 0.8 && use.ratio < 1 && kind !== "wrapup")
     out.push(`Budget warning: ${pct(use.ratio, 1)} used. Finish the current step and move toward ${tools ? "a claim" : `a claim (\`${OCG_CLAIM_COMMAND}\`)`} or a clean handoff.`)
   out.push(`Criteria: ${boardLine(state, contract)}`)
   if (contract.plan.length) out.push(`Plan: ${contract.plan.map((s) => `${s.id} ${state.steps[s.id] ?? "pending"}`).join(" · ")}`)
+  if (held?.size) out.push(`Not yet: ${heldLine(held)}. Do not start these before that is done; another session can work on that goal (cleo-goal takeover <goal>).`)
   if (state.progress) out.push(`Last progress (turn ${state.progress.turn}): ${state.progress.note}${state.progress.next ? ` → next: ${state.progress.next}` : ""}`)
   if (state.verdict && !state.verdict.passed && (kind === "verdict" || state.verdict.turn >= state.turn - 1)) {
     out.push(`HOST VERDICT (turn ${state.verdict.turn}):`)

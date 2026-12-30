@@ -4,8 +4,11 @@
 import { missingCapabilities, unsupportedCapability } from "./capabilities"
 import type { HarnessAdapter } from "./harness"
 import { lockedContract } from "./locked-contract"
+import { nothingToStart, settleSteps } from "../contract/step-order"
+import { waitGeneration } from "./goal-wait"
 import { processAlive } from "./owner-reviews"
-import { account, isActive, isTerminal, opencodeDriven, resumeRunState, type RunState, isUnheld, pausedByEngine, pauseSaid } from "./state"
+import { heldSteps } from "./prerequisites"
+import { account, isActive, isTerminal, opencodeDriven, resumeRunState, setStatus, type RunState, isUnheld, pausedByEngine, pauseSaid } from "./state"
 import type { LedgerInput, Store } from "./store"
 import { verifyingTickGone } from "./tick"
 
@@ -120,7 +123,10 @@ export function takeOver(request: TakeoverRequest): TakeoverResult {
   const idleMs = isActive(run.status) && run.activeSince !== null && quietMs >= HOLDER_QUIET_MS ? quietMs : 0
   const limits = unmet.map((need) => unsupportedCapability(adapter, need))
   if (request.review) limits.push(request.review)
-  if (same && !resumed && !idleMs) return { ok: true, run, from: holder, changed: false, resumed, idleMs, limits }
+  // T446: the step of another goal it rested for is done.
+  const held = heldSteps(store, contract, run)
+  const ready = run.status === "waiting" && !!run.orderRest && (run.wait as { waitId?: string } | undefined)?.waitId === run.orderRest.waitId && !nothingToStart(contract, run, held)
+  if (same && !resumed && !idleMs && !ready) return { ok: true, run, from: holder, changed: false, resumed, idleMs, limits }
 
   if (idleMs) {
     account(run, holder.lastSeenAt)
@@ -128,6 +134,14 @@ export function takeOver(request: TakeoverRequest): TakeoverResult {
     run.updatedAt = now
   } else account(run, now)
   if (resumed) resumeRunState(run, now)
+  if (ready) {
+    run.waitGeneration = waitGeneration(run) + 1
+    run.wait = undefined
+    run.orderRest = undefined
+    run.activity = undefined
+    setStatus(run, "running", undefined, now)
+  }
+  if (contract.plan.some((s) => s.waits_for)) settleSteps(contract, run, held)
   const identity = adapter.identity()
   const events: LedgerInput[] = []
   if (!same) {
@@ -143,7 +157,7 @@ export function takeOver(request: TakeoverRequest): TakeoverResult {
       { type: "harness", name: identity.name, version: identity.version, capabilities: identity.capabilities, source: "takeover", from: holder.harness, sessionID, runId: run.runId },
     )
   }
-  if (resumed || (same && idleMs)) events.push({ type: "resumed", by: "agent", source: "ocg-takeover", lock: run.lock, turn: run.turn, idleMs, ...(lifted ? { lifted } : {}) })
+  if (resumed || ready || (same && idleMs)) events.push({ type: "resumed", by: "agent", source: "ocg-takeover", lock: run.lock, turn: run.turn, idleMs, ...(lifted ? { lifted } : {}) })
   const written = store.writeRun(run)
   if (!written.written) {
     // T435: whoever won the race holds it now; the holder read at the start would send the loser after the wrong session.
