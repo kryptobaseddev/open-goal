@@ -171,6 +171,36 @@ describe("ocg claim picks the harness actually running, never another run's sess
 })
 
 describe("cleo-goal progress on the built CLI (T366)", () => {
+  test("T449: the Stop command advances only the bound plan and preserves the checks", () => {
+    const f = project(["alpha", "beta"], "built")
+    writeFileSync(join(f.root, ".opencode/goals/alpha/goal.yaml"), `${goalText("alpha")}  - {id: S2, title: review, proves: [C1], depends_on: [S1]}\n`)
+    f.start("alpha", "ses_A")
+    f.start("beta", "ses_B")
+    const env = { CLAUDE_CODE_SESSION_ID: "ses_A" }
+    const reason = JSON.parse(f.bin(["tick"], env, STOP_A).stdout).reason
+    expect(reason).toContain("ocg progress --summary")
+    expect(reason).toContain("--step <id> --done")
+    const before = f.run("alpha")
+    const other = f.run("beta")
+    const report = (...flags: string[]) => f.bin(["progress", "--summary", "Wrote proof", ...flags], env)
+    for (const bad of [["--done"], ["--step"], ["--step", "S1", "--step", "S2"], ["--step", "S1", "--done", "--done"]]) {
+      expect(report(...bad).code).toBe(2)
+    }
+    const unknown = report("--step", "S99", "--done")
+    expect(unknown.code).toBe(1)
+    expect(unknown.stderr).toContain("unknown plan step S99")
+    expect(report("--step", "S99").code).toBe(1)
+    expect(f.run("alpha")).toEqual(before)
+    expect(report("--done", "--step", "S1", "--next", "Review").code).toBe(0)
+    const status = JSON.parse(f.bin(["status", "--json", "--full", "alpha"]).stdout)
+    expect(status.steps).toMatchObject([{ id: "S1", status: "done" }, { id: "S2", status: "active" }])
+    expect(status.progress).toMatchObject({ note: "Wrote proof", next: "Review" })
+    expect(report("--step", "S2").code).toBe(0)
+    expect(f.run("alpha").steps).toEqual({ S1: "done", S2: "active" })
+    expect(f.run("alpha").criteria).toEqual(before.criteria)
+    expect(f.run("beta")).toEqual(other)
+  }, 60_000)
+
   test("uses the claim binding and leaves both runs untouched on ambiguous, foreign or held sessions", () => {
     const f = project(["alpha", "beta"], "built")
     f.start("alpha", "ses_A")
