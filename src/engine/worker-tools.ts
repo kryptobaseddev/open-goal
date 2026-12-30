@@ -1,4 +1,5 @@
 // Worker tool bodies run after their guard. A Stop harness can also record a progress note through the CLI.
+import { type Held, nextStep } from "../contract/step-order"
 import type { Contract } from "../contract/types"
 import { M, type EngineMessage } from "../server/messages"
 import { setStatus, type RunState } from "./state"
@@ -8,6 +9,8 @@ import { applyWait, hostEvaluated, timerWait, validateDescriptor, waitLine, wait
 
 export type WorkerToolHost = {
   contractOf(state: RunState): Contract | undefined
+  /** T446: the steps that wait for another goal (src/engine/prerequisites.ts); every host that can record a step gives it. */
+  held?(state: RunState, contract: Contract): Held
   persist(state: RunState, options?: { announce?: LedgerInput[] }): RunWriteOutcome
   notice(sessionID: string | undefined, message: EngineMessage): void
   /** Consecutive reports of one blocker before the goal stops (Options.blockerRepeats). */
@@ -19,16 +22,18 @@ export type WorkerToolHost = {
 type ProgressArgs = Pick<NonNullable<RunState["progress"]>, "note" | "next"> & { step?: string; step_done?: boolean }
 
 /** goal_progress and CLI notes on a run `modelCan(state, "progress")` allows. Only the tool has a contract for step changes. */
-export function recordProgress(host: Pick<WorkerToolHost, "persist"> & Partial<Pick<WorkerToolHost, "contractOf">>, state: RunState, args: ProgressArgs) {
+export function recordProgress(host: Pick<WorkerToolHost, "persist"> & Partial<Pick<WorkerToolHost, "contractOf" | "held">>, state: RunState, args: ProgressArgs) {
   if (args.step) {
     const contract = host.contractOf?.(state)
     const id = String(args.step).toUpperCase()
     if (!contract?.plan.some((s) => s.id === id)) throw new Error(`unknown plan step ${id}`)
+    const held = host.held?.(state, contract)
+    if (held?.has(id)) throw new Error(`step ${id} waits for ${held.get(id)}; it cannot start before that is done`)
     const before = state.steps[id]
     state.steps[id] = args.step_done ? "done" : "active"
     if (args.step_done) {
-      const nextStep = contract!.plan.find((s) => state.steps[s.id] === "pending" && s.depends_on.every((d) => state.steps[d] === "done"))
-      if (nextStep) state.steps[nextStep.id] = "active"
+      const next = nextStep(contract, state, held)
+      if (next) state.steps[next.id] = "active"
     }
     if (before !== state.steps[id]) state.turnFacts.stepsChanged = true
   }

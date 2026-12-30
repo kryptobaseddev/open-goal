@@ -7,6 +7,8 @@ import { describeCheck, OCG_CLAIM_COMMAND, renderSystemBlock, unreadNote } from 
 import { adapterFor, HARNESS_NAMES, type HarnessAdapter, type HarnessName, tickAdapter, withDeclaredDriver } from "../engine/harness"
 import { pauseSaid, type RunState } from "../engine/state"
 import { Store } from "../engine/store"
+import { type Held, heldLine, nothingToStart, openCriterion } from "../contract/step-order"
+import { heldSteps } from "../engine/prerequisites"
 import { restsOnBlocker } from "../engine/unblock"
 import { resolveStoreRoots } from "../engine/store-root"
 import { TICK_LIMITS } from "../engine/tick"
@@ -86,13 +88,15 @@ const SETTLE: Partial<Record<RunState["status"], (slug: string) => string>> = {
 }
 
 /** What to do now, in one or two sentences. */
-function nextStep(run: RunState, limits: string[], lifted?: string): string {
-  if (lifted) return `The goal was ${lifted}; it runs again. ${lifted.includes("(stalled") ? `After ${TICK_LIMITS.stallTurns} turns without a changed file or a progress note it stops again. ` : ""}${nextStep(run, limits)}`
+function nextStep(run: RunState, limits: string[], lifted?: string, contract?: Contract, held: Held = new Map()): string {
+  if (lifted) return `The goal was ${lifted}; it runs again. ${lifted.includes("(stalled") ? `After ${TICK_LIMITS.stallTurns} turns without a changed file or a progress note it stops again. ` : ""}${nextStep(run, limits, undefined, contract, held)}`
   if (run.status === "waiting" && restsOnBlocker(run)) return `The goal rests because of the blocker "${run.blocker!.key}" (${run.blocker!.reason}). If you can remove it or work around it, do so, then: cleo-goal unblock. Otherwise it is tried again by itself later.`
   if (run.status === "waiting") return `The goal waits on something outside${run.wait?.reason ? ` (${run.wait.reason})` : ""}. When that ends the goal is set running, and this session goes on with it at its next prompt.`
   const settle = SETTLE[run.status]
   if (settle) return `You hold the goal, but it is ${run.status === "paused" ? pauseSaid(run) : `${run.status}${run.reason ? ` (${run.reason})` : ""}`} and does not run until that is settled. ${settle(run.slug)}`
-  const step = run.progress?.next ? `Go on with: ${run.progress.next}` : "Go on with the first criterion below that is not proven."
+  // T446: what comes after a step of another goal is not the next thing to do.
+  if (contract && nothingToStart(contract, run, held)) return `Nothing of this goal can start yet: ${heldLine(held)}. The goal rests from the end of this turn and looks again by itself. A free session can work on the other goal: cleo-goal takeover <goal>`
+  const step = run.progress?.next ? `Go on with: ${run.progress.next}` : contract && held.size ? `Go on with ${openCriterion(contract, run, held)?.id ?? "what is open"}. Not yet: ${heldLine(held)}.` : "Go on with the first criterion below that is not proven."
   return `${step} When every criterion holds: ${OCG_CLAIM_COMMAND}${limits.length ? " Read the limits first." : ""}`
 }
 
@@ -150,7 +154,7 @@ export function takeoverCommand(input: { store: Store; env: Env; slug?: string; 
     ...(run.blocker ? { blocker: run.blocker } : {}),
     ...(run.claim ? { claim: run.claim } : {}),
     ...(result.lifted ? { lifted: result.lifted } : {}),
-    next: nextStep(run, limits, result.lifted),
+    next: nextStep(run, limits, result.lifted, contract, contract ? heldSteps(store, contract, run) : undefined),
     ...(contract ? { ownerText: ownerWords(lockedText(store.locate(run.slug), run) ?? "") ?? contract.intent.verbatim, outcome: contract.outcome, brief: briefOf(contract, run.lock, store.roots.goalsRel) } : {}),
   }
 }

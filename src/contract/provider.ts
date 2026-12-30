@@ -8,7 +8,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import pkg from "../../package.json"
 import { formatIssues as bundledFormat, lockOf as bundledLock, type ParseOptions, type ParseResult, parseContract as bundledParse } from "./parse"
-import { clipTailNote, decideLine, describeCheck, OCG_CLAIM_COMMAND, renderHasGoalTools, renderSystemBlock as bundledRender, renderTailNote, triggerText, type RenderHarness } from "./render"
+import { clipTailNote, decideLine, describeCheck, OCG_CLAIM_COMMAND, renderHasGoalTools, renderSystemBlock as bundledRender, renderTailNote, triggerText, waitsLine, type RenderHarness } from "./render"
 import type { Contract, Issue } from "./types"
 import { why } from "../util/why"
 
@@ -205,14 +205,27 @@ export function withTexts(result: ParseResult, text: string, options: ParseOptio
   }
 }
 
+/** T446: `waits_for` of a step, and its errors, from the bundled parse: a core that does not know the key drops it, and with it the order of steps over goals. */
+export function withWaits(result: ParseResult, text: string, options: ParseOptions): ParseResult {
+  if (!result.contract || !text.includes("waits_for") || result.contract.plan.some((s) => s.waits_for)) return result
+  const bundled = bundledParse(text, { ...options, onWarning: () => {} })
+  const errors = bundled.issues.filter((issue) => issue.level === "error" && /^plan\[\d+\]\.waits_for/.test(issue.path))
+  if (errors.length) return { ...result, contract: undefined, issues: [...result.issues, ...errors] }
+  const waits = new Map(bundled.contract?.plan.flatMap((s) => (s.waits_for ? [[s.id, s.waits_for] as const] : [])))
+  return waits.size ? { ...result, contract: { ...result.contract, plan: result.contract.plan.map((s) => (waits.has(s.id) ? { ...s, waits_for: waits.get(s.id)! } : s)) } } : result
+}
+
 /** T431: one line that names what goal.yaml says and nobody will follow; "" when everything was read. */
 export const unreadNote = (unread: readonly string[] | undefined): string =>
   unread?.length ? `goal.yaml has ${unread.length === 1 ? "a value" : `${unread.length} values`} that is not read and is not in force: ${unread.join(", ")}. Put a text with ": " in quotes, and check the spelling of the key.`.replace(/values that is not read and is/, "values that are not read and are") : ""
 
 /** T299: core renders no decide line either; the bundled line goes where the bundled renderer puts it (before the contract-file line). */
-export function withDecideLine(block: string, contract: Contract): string {
-  const line = decideLine(contract)
-  if (!line || block.includes("Decided inside the system (owner-set):")) return block
+export const withDecideLine = (block: string, contract: Contract): string =>
+  block.includes("Decided inside the system (owner-set):") ? block : withLine(block, decideLine(contract))
+/** T446: the same for the order of steps across goals. */
+export const withWaitsLine = (block: string, contract: Contract): string => (block.includes("Order across goals: ") ? block : withLine(block, waitsLine(contract)))
+function withLine(block: string, line: string | undefined): string {
+  if (!line) return block
   const lines = block.split("\n")
   let at = lines.findIndex((l) => l.startsWith("Contract file: "))
   if (at < 0) at = lines.indexOf("</goal_contract>")
@@ -230,10 +243,10 @@ export function coreProvider(mod: unknown, version: string | undefined): Contrac
     impl: {
       // Core defaults the ADR projection root to CLEO's project root; the
       // runtime has always used the working directory. Keep that.
-      parseContract: (text, options = {}) => withTexts(withDecide(impl.parseContract(text, { ...options, projectRoot: options.projectRoot ?? process.cwd() }), text, options), text, options),
+      parseContract: (text, options = {}) => withWaits(withTexts(withDecide(impl.parseContract(text, { ...options, projectRoot: options.projectRoot ?? process.cwd() }), text, options), text, options), text, options),
       lockOf: (text) => impl.lockOf(text),
       formatIssues: (issues) => impl.formatIssues(issues),
-      renderSystemBlock: (contract, lock, goalsRel) => withDecideLine(impl.renderSystemBlock(contract, lock, goalsRel), contract),
+      renderSystemBlock: (contract, lock, goalsRel) => withWaitsLine(withDecideLine(impl.renderSystemBlock(contract, lock, goalsRel), contract), contract),
     },
   }
 }

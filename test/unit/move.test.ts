@@ -5,8 +5,10 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { finishMove, splitGoal } from "../../src/cli/move"
 import { parseContract } from "../../src/contract/provider"
+import { heldSteps } from "../../src/engine/prerequisites"
 import { initialRun, type RunState } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
+import { recordProgress } from "../../src/engine/worker-tools"
 
 // T430: criteria move between goals: one home each, proof with its origin, old goals readable, all or nothing. Through the built bin, with a
 // cleo that answers `ask show` from a file.
@@ -125,7 +127,7 @@ describe("cleo-goal split (T430)", () => {
     expect(rb.criteria.C3).toMatchObject({ status: "fail", rejections: 2 })
     expect(ra.criteria.C2).toBeUndefined()
     expect([ra.turn, ra.runId, ra.steps.S1, rb.turn]).toEqual([10, before.runId, "done", 0])
-    expect(ra.became).toEqual([{ move: done.json.id, goal: "b", run: rb.runId, criteria: { C2: "C2", C3: "C3" } }])
+    expect(ra.became).toEqual([{ move: done.json.id, goal: "b", run: rb.runId, criteria: { C2: "C2", C3: "C3" }, steps: { S2: "S2", S3: "S3" } }])
     expect(f.ledger("a").at(-1)).toMatchObject({ type: "split", by: "agent", actorSessionID: "s", rationale: "too much for one session" })
     expect(f.ledger("b")[0]).toMatchObject({ type: "start", from: [{ goal: "a", run: before.runId }] })
     expect(readdirSync(join(f.work, ".cleo", "goals")).sort()).toEqual(["a", "b"])
@@ -239,12 +241,12 @@ describe("cleo-goal combine (T430)", () => {
     expect(ab.criteria.map((c) => [c.id, c.statement])).toEqual(["a C1", "a C2", "a C3", "a C4", "b C1", "b C2", "b C3", "b C4"].map((s, i) => [`C${i + 1}`, `${s} holds`]))
     expect(ab.intent.verbatim).toBe('From goal "a":\nthe lighthouse lamp burns, ünïcode and "quotes".\n\nFrom goal "b":\nrailway timetables are printed, ünïcode and "quotes".')
     expect([ab.constraints, ab.protect, ab.non_goals, ab.stop.escalate_when]).toEqual([["Never change the API: other teams use it", "only a", "only b"], ["a.lock", "b.lock"], ["not a", "not b"], ["A step needs the owner: money for a", "A step needs the owner: money for b"]])
-    expect([ab.invariants.map((c) => c.id), ab.plan.map((s) => [s.id, s.proves, s.depends_on])[5]]).toEqual([["I1", "I2"], ["S6", ["C6"], ["S5"]]])
+    expect([ab.invariants.map((c) => c.id), ab.plan.map((s) => [s.id, s.proves, s.depends_on])[5]]).toEqual([["I1"], ["S6", ["C6"], ["S5"]]])
     expect([ab.budget.turns, ab.budget.wallMs, run.turn]).toEqual([60, 330 * 60_000, 14])
     expect(Object.entries(run.criteria).filter(([, c]) => c.status === "pass").map(([id, c]) => [id, c.from])).toEqual([["C2", { goal: "a", run: a.runId, criterion: "C2" }], ["C5", { goal: "b", run: b.runId, criterion: "C1" }]])
     expect(run.criteria.C2!.evidence).toEqual({ files: { "x.txt": "abc" }, at: 5 })
     expect(run.steps.S1).toBe("done")
-    expect([f.run("a").became, f.run("b").became]).toEqual([[{ move: done.json.id, goal: "ab", run: run.runId, criteria: { C1: "C1", C2: "C2", C3: "C3", C4: "C4" } }], [{ move: done.json.id, goal: "ab", run: run.runId, criteria: { C1: "C5", C2: "C6", C3: "C7", C4: "C8" } }]])
+    expect([f.run("a").became, f.run("b").became]).toEqual([[{ move: done.json.id, goal: "ab", run: run.runId, criteria: { C1: "C1", C2: "C2", C3: "C3", C4: "C4" }, steps: { S1: "S1", S2: "S2", S3: "S3", S4: "S4" } }], [{ move: done.json.id, goal: "ab", run: run.runId, criteria: { C1: "C5", C2: "C6", C3: "C7", C4: "C8" }, steps: { S1: "S5", S2: "S6", S3: "S7", S4: "S8" } }]])
     expect(f.bin(["trace", "b#C1"]).json.criteria).toMatchObject([{ home: { goal: "ab", criterion: "C5", status: "pass" }, cameFrom: [{ goal: "b", criterion: "C1" }] }])
     expect(combine(f).json).toMatchObject({ ok: true, already: true })
     expect(f.bin(["takeover", "ab"], "n").json).toMatchObject({ ok: true, status: "running" })
@@ -473,3 +475,109 @@ test("a session that writes to its goal during the move loses nothing (T430)", a
   expect([notes, f.run("a").progress?.note, f.run("a").became?.length, f.contract("a").criteria.map((c) => c.id)]).toEqual([3, "note 3", 1, ["C1", "C4"]])
   expect(finishMove(store, f.work)).toBeUndefined()
 }, 60_000)
+
+describe("split and combine keep the order of steps (T446)", () => {
+  const idle = (f: ReturnType<typeof project>, ...slugs: string[]) => { for (const slug of slugs) f.edit(slug, (run) => { run.updatedAt -= 3_600_000; if (run.bound) run.bound.at -= 3_600_000 }) }
+  const prove = (f: ReturnType<typeof project>, slug: string, ...ids: string[]) => f.edit(slug, (run) => { for (const id of ids) run.criteria[id] = { status: "pass", by: "host", at: 5, rejections: 0 } })
+  const stop = (f: ReturnType<typeof project>, session: string) => { const r = f.bin(["tick"], session, JSON.stringify({ hook_event_name: "Stop", session_id: session })); return { reason: String(r.json?.reason ?? ""), err: r.err } }
+  const order = (f: ReturnType<typeof project>, slug: string) => f.contract(slug).plan.map((s) => [s.id, s.depends_on, (s.waits_for ?? []).map((ref) => `${ref.goal}#${ref.step}`)])
+  const combine = (f: ReturnType<typeof project>, slugs: string[], into: string) => f.bin(["combine", ...slugs, "--into", into, "--plan", "-", "--reason", "one piece of work"], "s", JSON.stringify({ title: into, outcome: `${into} is done` }))
+  const three = { goals: [{ slug: "x", title: "first and last", outcome: "x", criteria: ["C1", "C4"] }, { slug: "y", title: "second", outcome: "y", criteria: ["C2"] }, { slug: "z", title: "third", outcome: "z", criteria: ["C3"] }] }
+
+  test("first and last step in one goal, the middle in two others: nothing starts early, and a combine brings the order back", () => {
+    const f = project({ a: goal("a") })
+    expect(f.split(three).json.ok).toBe(true)
+    expect([order(f, "x"), order(f, "y"), order(f, "z")]).toEqual([[["S1", [], []], ["S4", [], ["z#S3"]]], [["S2", [], ["x#S1"]]], [["S3", [], ["y#S2"]]]])
+    expect(f.contract("y").plan[0]!.waits_for).toEqual([{ goal: "x", run: f.run("x").runId, step: "S1" }])
+    expect([f.run("x").steps, f.run("y").steps, f.run("z").steps]).toEqual([{ S1: "active", S4: "pending" }, { S2: "pending" }, { S3: "pending" }])
+    expect(f.bin(["takeover", "x"], "n").json.next).toContain('Go on with C1. Not yet: S4 waits for S3 of goal "z" (paused)')
+    expect(stop(f, "n").reason).toMatch(/first open criterion C1: a C1 holds[\s\S]*Not yet: S4 waits for S3 of goal "z"/)
+
+    // the first step is proven: the last one still waits for the middle, so the goal rests instead of doing it
+    prove(f, "x", "C1")
+    expect(stop(f, "n")).toMatchObject({ reason: "", err: expect.stringContaining("it rests until") })
+    expect(f.run("x")).toMatchObject({ status: "waiting", steps: { S4: "pending" }, counters: { noProgress: 0 } })
+    expect(f.bin(["takeover", "x"], "n").json).toMatchObject({ status: "waiting", changed: false })
+    // y may start now, z not yet
+    expect(f.bin(["takeover", "y"], "m").json.next).toContain("first criterion below")
+    expect(f.run("y").steps.S2).toBe("active")
+    prove(f, "y", "C2")
+    prove(f, "z", "C3")
+    expect(f.bin(["takeover", "x"], "n").json).toMatchObject({ status: "running", next: expect.stringContaining("first criterion below") })
+    expect(f.run("x").steps.S4).toBe("active")
+    expect(stop(f, "n").reason).toContain("first open criterion C4: a C4 holds")
+  }, 60_000)
+
+  test("the same three goals combined before the middle is done: the next Stop names the second step, not the last", () => {
+    const f = project({ a: goal("a") })
+    f.split(three)
+    prove(f, "x", "C1")
+    expect(combine(f, ["x", "y", "z"], "xyz").json).toMatchObject({ ok: true })
+    const plan = f.contract("xyz").plan, title = new Map(plan.map((s) => [s.id, s.title]))
+    expect(plan.map((s) => [s.title, s.depends_on.map((d) => title.get(d)), s.waits_for])).toEqual([["do C1", [], undefined], ["do C4", ["do C3"], undefined], ["do C2", ["do C1"], undefined], ["do C3", ["do C2"], undefined]])
+    expect(Object.entries(f.run("xyz").steps).filter(([, s]) => s === "active").map(([id]) => title.get(id))).toEqual(["do C2"])
+    f.bin(["takeover", "xyz"], "n")
+    expect(stop(f, "n").reason).toContain("a C2 holds")
+  }, 60_000)
+
+  test("one split off a chain of three: the new goal does not start its step while the one before is pending, on any surface", () => {
+    const f = project({ a: goal("a", { criteria: ["C1", "C2", "C3"] }) })
+    f.edit("a", (run) => { run.steps.S1 = "done"; run.steps.S2 = "active" })
+    expect(f.split({ goals: [{ slug: "b", title: "b", outcome: "b", criteria: ["C3"] }] }).json.ok).toBe(true)
+    expect([order(f, "b"), f.run("b").steps, f.run("a").steps]).toEqual([[["S3", [], ["a#S2"]]], { S3: "pending" }, { S1: "done", S2: "active" }])
+    expect(f.bin(["takeover", "b"], "n").json).toMatchObject({ next: expect.stringContaining('Nothing of this goal can start yet: S3 waits for S2 of goal "a" (running)'), brief: expect.stringContaining('Order across goals: S3 comes after S2 of goal "a"') })
+    const store = new Store(f.work)
+    const step = () => recordProgress({ contractOf: () => f.contract("b"), held: (run, contract) => heldSteps(store, contract, run), persist: () => ({ written: true, revision: 1 }) }, f.run("b"), { note: "n", step: "S3" })
+    expect(step).toThrow('step S3 waits for S2 of goal "a" (running)')
+    expect(f.bin(["progress", "--summary", "n", "--step", "S3"], "n")).toMatchObject({ code: 1, err: expect.stringContaining('step S3 waits for S2 of goal "a" (running)') })
+    f.edit("a", (run) => { run.steps.S2 = "done" })
+    expect(step()).toMatchObject({ ok: true })
+    expect(f.bin(["progress", "--summary", "n", "--step", "S3"], "n").code).toBe(0)
+  }, 60_000)
+
+  test("what was done stays done when its prerequisite moves away, and a prerequisite is followed through later moves and the archive", () => {
+    const f = project({ a: goal("a") })
+    f.edit("a", (run) => { run.steps = { S1: "done", S2: "done", S3: "active", S4: "pending" } })
+    f.split({ goals: [{ slug: "b", title: "b", outcome: "b", criteria: ["C1"] }] })
+    expect([f.run("a").steps, order(f, "a")[0]]).toEqual([{ S2: "done", S3: "active", S4: "pending" }, ["S2", [], ["b#S1"]]])
+    // C4 waits for S3 of a; then S3 leaves a, is combined with b, and the result is archived
+    f.split({ goals: [{ slug: "d", title: "d", outcome: "d", criteria: ["C4"] }] })
+    expect(f.split({ goals: [{ slug: "e", title: "e", outcome: "e", criteria: ["C3"] }] }).json.ok).toBe(true)
+    expect(combine(f, ["b", "e"], "be").json.ok).toBe(true)
+    const held = () => [...heldSteps(new Store(f.work), f.contract("d"), f.run("d")).values()]
+    expect(held()).toEqual(['S2 of goal "be" (paused)'])
+    prove(f, "be", "C2")
+    f.edit("be", (run) => { run.status = "complete" })
+    expect(f.bin(["archive", "be"], "s").code).toBe(0)
+    expect(held()).toEqual([])
+    rmSync(new Store(f.work).archivedPath("be"), { recursive: true })
+    expect(held()).toEqual(['S2 of goal "be", which has no such run here'])
+  }, 60_000)
+
+  test("an order that cannot be kept is refused by name, and nothing changes", () => {
+    const waits = (text: string, ref: string) => text.replace('{id: S1, title: "do C1", proves: [C1]}', `{id: S1, title: "do C1", proves: [C1], waits_for: [${ref}]}`)
+    const f = project({ a: waits(goal("a"), "{goal: b, step: S1}"), b: waits(goal("b"), "{goal: a, step: S1}") })
+    idle(f, "b")
+    const before = f.all()
+    expect(combine(f, ["a", "b"], "ab").json).toMatchObject({ code: "E_MOVE_ORDER", reason: expect.stringMatching(/S1 of "a".*S1 of "b".*wait for each other/) })
+    const g = project({ a: goal("a"), b: waits(goal("b"), "{goal: a, step: S9}") })
+    idle(g, "b")
+    expect(combine(g, ["a", "b"], "ab").json).toMatchObject({ code: "E_MOVE_ORDER", reason: expect.stringContaining('S1 of "b" comes after S9 of goal "a", which no longer has that step') })
+    expect(f.all()).toEqual(before)
+    expect(existsSync(g.dir("ab"))).toBe(false)
+  }, 60_000)
+
+  test("equal rules and equal words stand once after a combine, and a repeated combine names every source", () => {
+    const f = project({ a: goal("a"), b: goal("b") })
+    f.split({ goals: [{ slug: "c", title: "c", outcome: "c", criteria: ["C2"] }, { slug: "d", title: "d", outcome: "d", criteria: ["C3"] }] })
+    idle(f, "b")
+    const words = f.contract("a").intent.verbatim, other = f.contract("b").intent.verbatim
+    expect(combine(f, ["a", "b"], "ab").json.ok).toBe(true)
+    expect(combine(f, ["ab", "c", "d"], "abcd").json.ok).toBe(true)
+    const all = f.contract("abcd")
+    expect(all.intent.verbatim).toBe(`From goals "a", "ab", "c", "d":\n${words}\n\nFrom goals "b", "ab":\n${other}`)
+    expect(all.invariants.map((c) => [c.id, c.statement])).toEqual([["I1", "the seed stays"]])
+    expect(Object.keys(f.run("abcd").criteria).filter((id) => id.startsWith("I"))).toEqual(["I1"])
+    expect(combine(f, ["ab", "c", "d"], "abcd").json).toMatchObject({ ok: true, already: true, sources: [{ slug: "ab", status: "superseded" }, { slug: "c", status: "superseded" }, { slug: "d", status: "superseded" }] })
+  }, 60_000)
+})

@@ -13,6 +13,7 @@ import { finishMove } from "./move"
 import { hintOnChange } from "./store-hint"
 import { resetContractProvider } from "../contract/provider"
 import { reviveWaits } from "../engine/goal-wait"
+import { heldSteps } from "../engine/prerequisites"
 import { Store } from "../engine/store"
 import { tick as engineTick, TICK_LIMITS, TICK_WRITE_MARGIN_MS, tickDeadlineAt } from "../engine/tick"
 import { readTranscriptFrom } from "../engine/tick-record"
@@ -105,6 +106,7 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
       root,
       store,
       env,
+      held: (contract, run) => heldSteps(store, contract, run),
       // T339: only the tick's advance check may answer from the stat probe; T342: it is kept in the run's probe.json, so a fresh
       // process reads it, and only while the run's fingerprint is the one it was taken with.
       fingerprint: async (run) => {

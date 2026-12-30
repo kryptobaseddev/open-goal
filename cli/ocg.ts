@@ -75,6 +75,7 @@ import { holderOf } from "../src/engine/takeover"
 import { lockedContract } from "../src/engine/locked-contract"
 import { AmendmentStore, stagedAmendmentRefusal } from "../src/engine/amendments"
 import { ownerStatePath, ownerStateReadPaths } from "../src/engine/owner-state"
+import { heldSteps } from "../src/engine/prerequisites"
 import { clearBlocker, recordProgress, reportBlocker } from "../src/engine/worker-tools"
 import { applyWait, awaitWait, cancelWaitMirror, continueAfterResume, mirrorEvent, mirrorFromEnv, noopMirror, resumeWait, reviveWaits, spawnAwait, storePorts, validateDescriptor, waitBins, waitGeneration, waitLine } from "../src/engine/goal-wait"
 import { runMcpStdio } from "../src/cli/mcp"
@@ -669,6 +670,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
     try {
       const result = recordProgress({
         contractOf: (state) => lockedContract(store, new Map(), state),
+        held: (state, contract) => heldSteps(store, contract, state),
         persist(state, options) {
           account(state)
           const outcome = store.writeRun(state)
