@@ -129,6 +129,25 @@ test("goals with different words start side by side; equal words need --alongsid
   expect(events.findLast((event) => event.type === "kickoff-triage")).toMatchObject({ decision: "new", alongside: ["issue-12"] })
 })
 
+test("each session's Stop names its own goal, what is open in it, and a command that reads that goal (T442)", () => {
+  const p = project("message")
+  const long = "a very long criterion that goes on ".repeat(15)
+  p.write("big", yaml("big", "the lighthouse").replace(/criteria:[\s\S]*budget/, `criteria:\n${Array.from({ length: 700 }, (_, i) => `  - {id: C${i + 1}, statement: "${i + 1} ${long}", check: {kind: file, path: f${i}}}`).join("\n")}\nbudget`))
+  p.write("small", yaml("small", "the railway"))
+  for (const slug of ["big", "small"]) expect(p.bin(["start", slug, "--session", `s-${slug}`, "--json"]).json.ok).toBe(true)
+  // another session goes on with the older goal; the newer one stays the default of every command without a name
+  expect(p.bin(["takeover", "big", "--from", "s-big"], { CLAUDE_CODE_SESSION_ID: "fresh" }).json.ok).toBe(true)
+  const messages = Object.fromEntries([["big", "fresh"], ["small", "s-small"]].map(([slug, session]) => [slug, p.bin(["tick"], {}, stopOf(p, session!)).json.reason as string]))
+  for (const [slug, open] of [["big", "1 a very long criterion"], ["small", "small is there"]] as const) {
+    const message = messages[slug]!
+    expect(message.length).toBeLessThanOrEqual(4000)
+    expect(message).toContain(`Goal "Goal ${slug}" (${slug}), done when: the work is done · first open criterion C1: ${open}`)
+    const command = /read the whole goal: `ocg ([^`]+)`/.exec(message)![1]!
+    expect(p.bin(command.split(" ")).json).toMatchObject({ goal: slug, runId: p.store.readRun(slug)!.runId })
+  }
+  expect(messages.big).toMatch(/\nCriteria: · C1 .*\nCriteria omitted: \d+ criteria omitted \(0\/700 proven\) — run `cleo-goal status --json` for the full criteria list\.\n/)
+})
+
 /** Let `ms` go by for a run: every instant it holds lies that much further back. */
 const age = (p: ReturnType<typeof project>, slug: string, ms: number) => {
   const path = join(p.store.dir(slug), "run.json"), run = JSON.parse(readFileSync(path, "utf8"))
@@ -165,8 +184,9 @@ test("work of every turn counts and time the computer was off does not, over sev
     p.bin(["tick"], bootedAt(minute), stopOf(p, "s"))
     expect(p.store.readRun("g")).toMatchObject({ status: "running", wrapup: false })
     age(p, "g", 0.5 * HOUR)
-    p.bin(["progress", "--summary", "on it", "--session", "s"], bootedAt(minute))
-    expect(spent(minute)).toBeCloseTo(used + 0.5, 1)
+    // the start of the computer lies half an hour further back now, too
+    p.bin(["progress", "--summary", "on it", "--session", "s"], bootedAt(minute - 0.5 * HOUR))
+    expect(spent(minute - 0.5 * HOUR)).toBeCloseTo(used + 0.5, 1)
   }
 })
 

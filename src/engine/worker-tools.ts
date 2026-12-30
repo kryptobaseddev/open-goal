@@ -75,8 +75,10 @@ export function reportBlocker(host: WorkerToolHost, state: RunState, args: any) 
     : `Blocker noted (${state.blocker.count}/${host.blockerRepeats}). Continue with any work that does not depend on it.`
 }
 
-/** T441: end the rest a blocker caused; a wait the worker asked for stays. */
+/** T441: the blocker is gone: the quiet turns it caused no longer count towards a stall, and its rest ends. A wait the worker asked for stays. */
 export function endRest(state: RunState): void {
+  state.counters.noProgress = 0
+  state.unanswered = undefined
   if (!restsOnBlocker(state)) return
   state.wait = undefined
   setStatus(state, "running")

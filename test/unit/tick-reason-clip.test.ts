@@ -69,7 +69,7 @@ const okOutcome = (lines: string[]): VerifyOutcome =>
   ({ passed: false, needsHuman: [], integrity: [], results: [{ id: "C1", pass: false, by: "host", detail: "C1 fail" }], lines, required: new Set(["C1"]), demotions: [], lockSkew: undefined }) as unknown as VerifyOutcome
 
 const MARKS_329 = Array.from({ length: 329 }, (_, i) => `✓ C${i + 1}`).join("  ")
-const MARKS_1000_FIT = Array.from({ length: 436 }, (_, i) => `✓ C${i + 1}`).join("  ")
+const MARKS_1000_FIT = Array.from({ length: 416 }, (_, i) => `✓ C${i + 1}`).join("  ")
 
 /**
  * What CLEO's Stop dispatcher parses (cleocode packages/cleo/src/cli/stop-dispatch-entry.ts parseTick +
@@ -154,8 +154,8 @@ describe("the tick reason is clipped structurally, never cutting the goal_status
     expect(clipped.length).toBeLessThanOrEqual(REASON_CAP)
     const { criteriaLine, marks, omitted } = criteriaContractCheck(clipped)
     expect(criteriaLine).toBe(`Criteria: ${MARKS_1000_FIT}`)
-    expect(marks).toHaveLength(436)
-    expect(omitted).toBe(`Criteria omitted: 564 criteria omitted (600/1000 proven)${FULL_LIST_TAIL}`)
+    expect(marks).toHaveLength(416)
+    expect(omitted).toBe(`Criteria omitted: 584 criteria omitted (600/1000 proven)${FULL_LIST_TAIL}`)
     expect(clipped).toContain("Plan: S1 done · S2 active")
     expect(clipped).toContain("STOP. Await review.")
     expect(clipped.endsWith("</goal_status>")).toBe(true)

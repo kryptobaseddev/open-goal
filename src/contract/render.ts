@@ -160,6 +160,17 @@ export function boardLine(state: RunState, contract: Contract): string {
     .join("  ")
 }
 
+const oneLine = (text: string, max: number) => {
+  const flat = text.replace(/\s+/g, " ").trim()
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
+}
+
+/** T442: which goal this is, the first criterion still open, and the command that reads this goal and no other. */
+function goalLine(state: RunState, contract: Contract): string {
+  const open = [...contract.criteria, ...contract.invariants].find((c) => state.criteria[c.id]?.status !== "pass")
+  return `Goal "${oneLine(contract.title, 120)}" (${state.slug}), done when: ${oneLine(contract.outcome, 200)} · ${open ? `first open criterion ${open.id}: ${oneLine(open.statement, 300)}` : "every criterion is proven"} · read the whole goal: \`ocg status --json --full ${state.slug}\``
+}
+
 export type TailKind = "kickoff" | "continue" | "verdict" | "recovery" | "wrapup" | "resume" | "unblock"
 
 export function renderTailNote(state: RunState, contract: Contract, kind: TailKind, now = Date.now(), goalsRel = ".opencode/goals", harness?: RenderHarness): string {
@@ -190,6 +201,8 @@ export function renderTailNote(state: RunState, contract: Contract, kind: TailKi
       : `The blocker "${state.blocker?.key ?? "reported"}" was reported ${state.blocker?.count ?? 0} times. The goal is NOT stopped. Unblock it now: try every workaround and independent work that serves the outcome, ask the lead or another agent for help (agentmbx / a worker / a CLEO task), and keep the goal moving until it is resolved; run \`${OCG_UNBLOCK_COMMAND}\` when it clears. Do not stop because it is blocked.`,
   }
   out.push(header[kind])
+  // T442: a session that took the goal over, or lost its context, has nothing but this message.
+  if (!tools) out.push(goalLine(state, contract))
   if (!tools && kind === "wrapup") out.push(`You can save the next action with \`${OCG_PROGRESS_COMMAND}\`.`)
   out.push(`Budget: ${budget}`)
   if (use.ratio >= 0.8 && use.ratio < 1 && kind !== "wrapup")

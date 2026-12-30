@@ -8,14 +8,14 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, w
 import { join } from "node:path"
 import { parse, stringify } from "yaml"
 import { describeCheck, formatIssues, parseContract } from "../contract/provider"
-import type { Budget, Contract } from "../contract/types"
+import { AUTONOMY_LEVELS, type Budget, type Contract } from "../contract/types"
 import { amendedState, canonical } from "../engine/amendment"
 import { stagedAmendmentRefusal, type AmendmentRequest } from "../engine/amendments"
 import type { CleoRun } from "../engine/cleo-bridge"
 import { verifyOwnerAnswer } from "../engine/human-decision"
 import { holdFile, witnessStart } from "../engine/lineage-store"
 import { SLUG_SHAPE } from "../engine/start"
-import { initialRun, isActive, isTerminal, opencodeDriven, setStatus, sinceActive, UNHELD, type RunState } from "../engine/state"
+import { initialRun, isActive, isTerminal, opencodeDriven, pausedByEngine, setStatus, sinceActive, UNHELD, type RunState } from "../engine/state"
 import type { Store } from "../engine/store"
 import { HOLDER_QUIET_MS, holderOf } from "../engine/takeover"
 import { writeAtomic } from "../util/atomic"
@@ -140,13 +140,24 @@ function newGoal(raw: Raw, sources: Loaded[], id: string, now: number, criteria:
   const oldest = sources.reduce((a, b) => (a.run.createdAt <= b.run.createdAt ? a : b))
   const runId = `${createHash("sha256").update(`${id}:${slug}`).digest("hex").slice(0, 12)}`
   const state = initialRun(parsed.contract, { sessionID: `${UNHELD}${id}`, runId, lock: parsed.lock, ...(oldest.run.base.commit ? { commit: oldest.run.base.commit } : {}), ...(oldest.run.harness ? { harness: oldest.run.harness } : {}), now })
-  setStatus(state, "paused", `waits for its first session (from ${sources.map((s) => s.slug).join(", ")})`, now)
+  // What a person stopped stays stopped: the new goal takes the pause or the open review along, and no take-over lifts it.
+  const stop = sources.map((s) => s.run).find(stoppedByPerson)
+  if (stop) setStatus(state, stop.status, stop.reason, now)
+  else setStatus(state, "paused", `waits for its first session (from ${sources.map((s) => s.slug).join(", ")})`, now)
+  // A worker goal stays its lead's: the lead counts it, and may not finish before it.
+  const { parentSessionID, parentRun } = sources[0]!.run
+  const lead = { ...(parentSessionID ? { parentSessionID } : {}), ...(parentRun ? { parentRun } : {}) }
+  Object.assign(state, lead)
   state.criteria = criteria(parsed.contract)
   const blessed = sources.flatMap((s) => s.run.blessed ?? [])
   if (blessed.length) state.blessed = blessed
   shape(state)
-  return { slug, text, state, ledger: { type: "start", runId, sessionID: state.sessionID, lock: parsed.lock, ...(oldest.run.base.commit ? { commit: oldest.run.base.commit } : {}), ...(state.harness ? { harness: state.harness } : {}), source: "ocg-move", move: id, from: sources.map((s) => ({ goal: s.slug, run: s.run.runId })) } }
+  return { slug, text, state, ledger: { type: "start", runId, sessionID: state.sessionID, lock: parsed.lock, ...(oldest.run.base.commit ? { commit: oldest.run.base.commit } : {}), ...(state.harness ? { harness: state.harness } : {}), ...lead, source: "ocg-move", move: id, from: sources.map((s) => ({ goal: s.slug, run: s.run.runId })) } }
 }
+
+/** Stopped, and not by the engine nor by a limit: only a person lifts it. */
+const stoppedByPerson = (run: RunState): boolean => ["paused", "needs_review", "blocked"].includes(run.status) && !pausedByEngine(run)
+const leadOf = (run: RunState) => run.parentRun?.id ?? run.parentSessionID
 
 const said = (contract: Contract, ids: readonly string[]) => ids.map((id) => {
   const c = contract.criteria.find((x) => x.id === id)!
@@ -194,6 +205,7 @@ function needsOwner(sources: Loaded[], moves: (id: string) => boolean, more: str
   return [
     ...sources.flatMap((s) => s.contract.criteria.filter((c) => moves(c.id) && c.check.kind === "human" && c.check.owner).map((c) => `${s.slug}#${c.id} is the owner's own sign-off`)),
     ...sources.filter((s) => s.contract.autonomy.level === "conservative").map((s) => `${s.slug} runs at the level "conservative", where changes wait for the owner`),
+    ...sources.filter((s) => s.run.status === "budget_limited" || s.run.status === "backstop_limited").map((s) => `${s.slug} stopped at its limit (${s.run.reason ?? s.run.status}), and its criteria would go on`),
     ...more,
   ]
 }
@@ -206,7 +218,10 @@ async function settle(input: MoveInput, kind: "split" | "combine", sources: Load
   // Built once without its id, to learn whether every contract is valid and what each one's lock is.
   const id = createHash("sha256").update(canonical([kind, rationale, lines, sources.map((s) => [s.slug, s.run.runId, s.run.lock])])).digest("hex").slice(0, 12)
   const draft = build(id, now)
-  for (const goal of draft.goals) if (existsSync(store.locate(goal.slug)) || existsSync(store.archivedPath(goal.slug))) throw new Refusal("E_MOVE_EXISTS", `there is a goal "${goal.slug}" here already; choose another id`)
+  const free = () => {
+    for (const goal of draft.goals) if (existsSync(store.locate(goal.slug)) || existsSync(store.archivedPath(goal.slug))) throw new Refusal("E_MOVE_EXISTS", `there is a goal "${goal.slug}" here already; nothing was changed. Choose another id`)
+  }
+  free()
   const question = [
     kind === "split" ? `Split the goal "${sources[0]!.contract.title}" (${sources[0]!.slug}, run ${sources[0]!.run.runId})?` : `Combine ${sources.map((s) => `"${s.contract.title}" (${s.slug}, run ${s.run.runId})`).join(" and ")} into one goal?`,
     `Why: ${rationale}`,
@@ -224,6 +239,7 @@ async function settle(input: MoveInput, kind: "split" | "combine", sources: Load
     // CLEO took a while: the goals must still be as they were compared. What they proved meanwhile goes along.
     const again = sources.map((s) => load(input, s.slug, Date.now()))
     if (existsSync(journalPath(store)) || again.some((s, i) => s.run.runId !== sources[i]!.run.runId || s.run.lock !== sources[i]!.run.lock)) return { ok: false, code: "E_MOVE_STALE", reason: "a goal moved to another run or contract meanwhile; nothing was changed, look again" }
+    free()
     sources.splice(0, sources.length, ...again)
     const journal: Journal = { version: 1, id, kind, at: now, rationale, plan, by: input.decision ? "owner" : "agent", ...(input.decision ? { decision: input.decision } : {}), ...(input.session ? { session: input.session } : {}), ...build(id, now) }
     input.step?.("journal")
@@ -242,7 +258,11 @@ function carryOut(store: Store, root: string, journal: Journal, step: (name: str
   for (const name of readdirSync(store.goalsDir)) if (name.startsWith(`${JOURNAL}.`) || name.startsWith(".goal-move-")) rmSync(join(store.goalsDir, name), { recursive: true, force: true })
   for (const goal of journal.goals) {
     const dir = join(store.goalsDir, goal.slug)
-    if (existsSync(dir)) continue
+    const mine = (archived: boolean) => store.readRun(goal.slug, archived ? { archived } : { fresh: true })?.runId === goal.state.runId
+    if (mine(false) || mine(true)) continue
+    // Another goal took the id: its criteria are not these. The journal stays, so nothing is lost, and the sources are not touched yet.
+    const taken: MoveResult = { ok: false, code: "E_MOVE_EXISTS", reason: `the ${kind} of ${journal.sources.map((s) => s.slug).join(", ")} is decided but not finished: another goal took the id "${goal.slug}" meanwhile. Give that goal another place (cleo-goal archive ${goal.slug}, or rename its folder if it never ran); the next cleo-goal command then finishes the ${kind}` }
+    if (existsSync(dir)) return taken
     const stage = join(store.goalsDir, `.goal-move-${id}-${goal.slug}`)
     rmSync(stage, { recursive: true, force: true })
     const evidence = join(stage, "evidence", goal.state.runId)
@@ -253,7 +273,13 @@ function carryOut(store: Store, root: string, journal: Journal, step: (name: str
     writeFileSync(join(stage, "ledger.jsonl"), `${JSON.stringify({ t: at, ...goal.ledger })}\n`, { mode: 0o600 })
     writeFileSync(join(stage, "run.json"), `${JSON.stringify({ ...goal.state, revision: 1, writtenAt: at }, null, 2)}\n`, { mode: 0o600, flush: true })
     step(`goal ${goal.slug}`)
-    renameSync(stage, dir)
+    try {
+      renameSync(stage, dir)
+    } catch (error) {
+      rmSync(stage, { recursive: true, force: true })
+      if (existsSync(dir)) return taken
+      throw error
+    }
     witnessStart(root, goal.state)
     store.onChange?.(goal.slug)
   }
@@ -377,7 +403,7 @@ export async function splitGoal(input: MoveInput, slug: string, planText: string
     const outcome = text(plan.outcome)
     if (!left.length && outcome) throw new Refusal("E_MOVE_PLAN", "no criterion stays, so the old goal ends and needs no new outcome")
     const budgets = shares(source, parts.map((p) => ({ size: p.ids.size, ...(p.given ? { given: p.given } : {}) })), left.length, now)
-    const owner = needsOwner([source], (id) => home.has(id), [...budgets.grows, ...(outcome ? [`the outcome of ${slug} changes`] : [])])
+    const owner = needsOwner([source], (id) => home.has(id), [...budgets.grows, ...(outcome || (!left.length && parts.length === 1 && parts[0]!.outcome !== source.contract.outcome) ? [`the outcome of ${slug} changes`] : [])])
     // The owner's answer may take a while and turns go on meanwhile: the plan with its budgets written out stays the same question.
     const full = { ...plan, goals: plan.goals.map((entry: Raw, i: number) => ({ ...entry, budget: written(budgets.parts[i]!) })) }
     const lines = [
@@ -395,7 +421,9 @@ export async function splitGoal(input: MoveInput, slug: string, planText: string
         delete raw.supersedes
         if (raw.cleo?.tasks) raw.cleo.tasks = part({ ...from, slug: "" }, p.ids).cleo.tasks
         raw.meta = { ...((raw.meta ?? {}) as Raw), origin: originOf(from, [...p.ids]), source_outcome: { [slug]: from.contract.outcome } }
-        return newGoal(raw, [from], id, at, (contract) => Object.fromEntries([...contract.criteria, ...contract.invariants].map((c) => [c.id, p.ids.has(c.id) ? carried(from, c.id, again, `${p.to}#${c.id}`) : { status: "unknown" as const, rejections: 0 }])))
+        return newGoal(raw, [from], id, at, (contract) => Object.fromEntries([...contract.criteria, ...contract.invariants].map((c) => [c.id, p.ids.has(c.id) ? carried(from, c.id, again, `${p.to}#${c.id}`) : { status: "unknown" as const, rejections: 0 }])), (state) => {
+          for (const step of Object.keys(state.steps)) if (from.run.steps[step] === "done") state.steps[step] = "done"
+        })
       })
       const became = parts.map((p, i) => ({ move: id, goal: p.to, run: goals[i]!.state.runId, criteria: Object.fromEntries([...p.ids].map((c) => [c, c])) }))
       let next: Source["next"]
@@ -432,10 +460,15 @@ export async function combineGoals(input: MoveInput, slugs: readonly string[], i
     const sources = slugs.map((slug) => load(input, slug, now))
     const workspaces = new Set(sources.map((s) => s.contract.workspace ?? "."))
     if (workspaces.size > 1) throw new Refusal("E_MOVE_PLAN", `the goals work in different folders (${[...workspaces].join(", ")}), so their checks cannot stand in one goal`)
+    const held = sources.filter((s) => stoppedByPerson(s.run))
+    if (held.length && (held.length < sources.length || new Set(held.map((s) => s.run.status)).size > 1))
+      throw new Refusal("E_MOVE_STATE", `${held.map((s) => `${s.slug} is ${s.run.status} (${s.run.reason ?? "no reason recorded"})`).join(", ")}, which only a person lifts, and one goal cannot stop and run at once. Settle that first, or combine the others`)
+    const leads = new Set(sources.map((s) => leadOf(s.run)))
+    if (leads.size > 1) throw new Refusal("E_MOVE_PLAN", "the goals work for different leads, or only some for a lead, so one of the leads would miss its worker's criteria")
     const all = sum(sources.map((s) => s.contract.budget))
     const given = plan.budget === undefined ? undefined : budgetOf(plan.budget, "budget")
     const budget = written(given ?? all)
-    const owner = needsOwner(sources, () => true, given && LIMITS.some((key) => all[key] !== undefined && (given[key] ?? Number.POSITIVE_INFINITY) > all[key]!) ? ["the budget is larger than the goals had together"] : [])
+    const owner = needsOwner(sources, () => true, freed(sources, given ?? all))
     // Ids are given anew, in order: one map per source and kind.
     const ids = { C: 0, I: 0, S: 0, A: 0 }
     const maps = sources.map((s) => {
@@ -471,7 +504,8 @@ export async function combineGoals(input: MoveInput, slugs: readonly string[], i
         for (const task of sources.flatMap((s) => list(s.raw.cleo?.tasks))) if (!tasks.has(typeof task === "string" ? task : String((task as Raw).id)) || typeof task !== "string") tasks.set(typeof task === "string" ? task : String((task as Raw).id), task)
         raw.cleo = { ...(sagas.size === 1 ? { saga: [...sagas][0] } : {}), ...(sources.some((s) => s.contract.cleo?.epics?.length) ? { epics: union(...sources.map((s) => s.raw.cleo?.epics)) } : {}), tasks: [...tasks.values()] }
       }
-      put(raw, "autonomy", same("autonomy") ? first.autonomy : { questions: sources.some((s) => s.contract.autonomy.questions === "allow") ? "allow" : "defer", amend: sources[0]!.contract.autonomy.amend.filter((c) => sources.every((s) => s.contract.autonomy.amend.includes(c))), on_stall: sources.some((s) => s.contract.autonomy.on_stall === "pause") ? "pause" : "continue" })
+      const level = AUTONOMY_LEVELS.find((l) => sources.some((s) => s.contract.autonomy.level === l))
+      put(raw, "autonomy", same("autonomy") ? first.autonomy : { ...(level ? { level } : {}), questions: sources.some((s) => s.contract.autonomy.questions === "allow") ? "allow" : "defer", amend: sources[0]!.contract.autonomy.amend.filter((c) => sources.every((s) => s.contract.autonomy.amend.includes(c))), on_stall: sources.some((s) => s.contract.autonomy.on_stall === "pause") ? "pause" : "continue" })
       put(raw, "verification", same("verification") ? first.verification : { mode: MODES.find((mode) => sources.some((s) => s.contract.verification.mode === mode)), max_rejections: Math.min(...sources.map((s) => s.contract.verification.max_rejections)), read: union(...sources.map((s) => s.raw.verification?.read)) })
       if (same("execution")) put(raw, "execution", first.execution)
       raw.meta = { ...Object.assign({}, ...sources.map((s) => s.raw.meta ?? {})), origin: sources.flatMap((s, i) => originOf(s, s.contract.criteria.map((c) => c.id), (c) => maps[i]!.C.get(c)!)), source_outcome: Object.fromEntries(sources.map((s) => [s.slug, s.contract.outcome])) }
@@ -487,6 +521,17 @@ export async function combineGoals(input: MoveInput, slugs: readonly string[], i
   } catch (error) {
     return refusal(error)
   }
+}
+
+/** What a combined budget frees: a limit some goal had and the new one lacks, or one above what those goals had together. */
+function freed(sources: Loaded[], budget: Budget): string[] {
+  return LIMITS.flatMap((key) => {
+    const had = sources.filter((s) => s.contract.budget[key] !== undefined)
+    if (!had.length) return []
+    const names = had.map((s) => s.slug).join(", ")
+    if (budget[key] === undefined) return [`the limit of ${key} that ${names} had would be gone`]
+    return budget[key]! > had.reduce((n, s) => n + s.contract.budget[key]!, 0) ? [`the budget is larger than the goals had together (${key})`] : []
+  })
 }
 
 /** A limit counts only when every source has it: a goal without one had none. */

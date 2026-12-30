@@ -94,6 +94,14 @@ const worked = (run: RunState) => {
   run.criteria.C3 = { status: "fail", by: "host", at: 6, rejections: 2 }
   run.steps.S1 = "done"
 }
+/** A preload that kills the process at its nth write below a goals folder. */
+function killAt(root: string, at: number): string {
+  const preload = join(root, "kill.cjs")
+  writeFileSync(preload, `const fs = require("node:fs"); let n = 0
+for (const name of ["renameSync", "appendFileSync", "writeFileSync", "mkdirSync"]) { const real = fs[name]; fs[name] = (...args) => { if (String(args[0]).includes("/goals/") && ++n === ${at}) process.kill(process.pid, "SIGKILL"); return real(...args) } }
+require("node:module").syncBuiltinESMExports()`)
+  return preload
+}
 const PLAN = { goals: [{ slug: "b", title: "the second part", outcome: "b is done", criteria: ["C2", "C3"] }] }
 
 describe("cleo-goal split (T430)", () => {
@@ -270,6 +278,161 @@ describe("cleo-goal combine (T430)", () => {
   }, 60_000)
 })
 
+describe("what a person or a lead holds goes along (T430)", () => {
+  const combine = (f: ReturnType<typeof project>, plan: object = { title: "both", outcome: "both are done" }, more: string[] = []) => f.bin(["combine", "a", "b", "--into", "ab", "--plan", "-", "--reason", "one piece of work", ...more], "s", JSON.stringify(plan))
+  const idle = (f: ReturnType<typeof project>, slug: string) => f.edit(slug, (run) => { run.updatedAt -= 3_600_000; if (run.bound) run.bound.at -= 3_600_000 })
+  const stopped = (status: RunState["status"], reason: string) => (run: RunState) => { Object.assign(run, { status, reason, activeSince: null }) }
+
+  test("a goal a person paused, or that waits for a review, stays so in every part, and no take-over runs it", () => {
+    for (const [status, reason] of [["paused", "paused by you"], ["needs_review", "C2 was flagged as contradictory"]] as const) {
+      const f = project({ a: goal("a") })
+      f.edit("a", stopped(status, reason))
+      expect(f.split(PLAN).json, status).toMatchObject({ ok: true, goals: [{ slug: "b", status }] })
+      expect(f.bin(["takeover", "b"], "n").json, status).toMatchObject({ ok: true, status })
+      expect([f.run("a"), f.run("b")].map((run) => [run.status, run.reason])).toEqual([[status, reason], [status, reason]])
+      expect(f.bin(["resume", "b"], "n").code).not.toBe(0)
+      expect(f.run("b").status).toBe(status)
+    }
+    // a pause the engine made holds nobody
+    const g = project({ a: goal("a") })
+    g.edit("a", stopped("paused", "stalled: no change the host could see for 3 turns"))
+    g.split(PLAN)
+    expect(g.bin(["takeover", "b"], "n").json).toMatchObject({ ok: true, status: "running" })
+  }, 60_000)
+
+  test("goals of which only some are stopped by a person do not combine; when all are, the new one is stopped too", () => {
+    const f = project({ a: goal("a"), b: goal("b") })
+    idle(f, "b")
+    f.edit("b", stopped("paused", "paused by you"))
+    const before = f.all()
+    expect(combine(f).json).toMatchObject({ code: "E_MOVE_STATE", reason: expect.stringContaining("b is paused (paused by you)") })
+    expect(f.all()).toEqual(before)
+    f.edit("a", stopped("paused", "paused by you"))
+    expect(combine(f).json).toMatchObject({ ok: true, goals: [{ status: "paused" }] })
+    expect(f.bin(["takeover", "ab"], "n").json).toMatchObject({ ok: true, status: "paused" })
+  }, 60_000)
+
+  test("a limit is never lost without the owner: a goal stopped at its budget, or combined with one that has none", () => {
+    const f = project({ a: goal("a", { budget: "{turns: 10}" }), b: goal("b", { budget: "{wall: 4h}" }) })
+    idle(f, "b")
+    f.edit("a", (run) => { run.turn = 10; stopped("budget_limited", "turns 10/10")(run) })
+    const asked = combine(f).json
+    expect(asked).toMatchObject({ code: "E_MOVE_OWNER" })
+    for (const says of ["the limit of turns that a had would be gone", "the limit of wallMs that b had would be gone", "a stopped at its limit"]) expect(asked.reason).toContain(says)
+    expect(combine(f, { title: "t", outcome: "o", budget: { turns: 60, wall: "4h" } }).json.reason).toContain("larger than the goals had together (turns)")
+    f.answer("D1", asked.request.question)
+    expect(combine(f, undefined, ["--decision", "D1"]).json).toMatchObject({ ok: true })
+
+    const g = project({ a: goal("a") })
+    g.edit("a", stopped("backstop_limited", "backstop"))
+    expect(g.split(PLAN).json).toMatchObject({ code: "E_MOVE_OWNER", reason: expect.stringContaining("a stopped at its limit") })
+  }, 60_000)
+
+  test("a worker goal stays with its lead, which sees the parts instead of the goal that ended", () => {
+    const f = project({ a: goal("a"), b: goal("b"), z: goal("z") })
+    const lead = { parentSessionID: "s-z", parentRun: { id: f.run("z").runId, source: "local" as const } }
+    f.edit("a", (run) => { Object.assign(run, lead) })
+    idle(f, "b")
+    expect(combine(f).json).toMatchObject({ code: "E_MOVE_PLAN", reason: expect.stringContaining("different leads") })
+    f.edit("b", (run) => { Object.assign(run, lead) })
+    expect(combine(f).json.ok).toBe(true)
+    expect(f.run("ab")).toMatchObject(lead)
+    expect(f.ledger("ab")[0]).toMatchObject({ type: "start", ...lead })
+    const children = () => f.bin(["children", "z", "--min", "1"]).json
+    expect(children()).toMatchObject({ ok: false, total: 1, children: [{ slug: "ab", status: "paused" }] })
+    expect(children().missing).toHaveLength(1)
+
+    // everything of it split up again: the lead waits for both parts and not for the goal that is gone
+    f.bin(["takeover", "ab"], "s")
+    const ids = Object.keys(f.run("ab").criteria).filter((id) => id.startsWith("C"))
+    const parts = f.bin(["split", "ab", "--plan", "-", "--reason", "r"], "s", JSON.stringify({ goals: [{ slug: "p", title: "p", outcome: "p", criteria: ids.slice(0, 4) }, { slug: "q", title: "q", outcome: "q", criteria: ids.slice(4) }] }))
+    expect(parts.json, parts.err).toMatchObject({ ok: true, sources: [{ slug: "ab", status: "superseded" }] })
+    expect(children()).toMatchObject({ ok: false, total: 2, children: [{ slug: "p" }, { slug: "q" }] })
+    expect(children().missing.join()).not.toContain("superseded")
+  }, 60_000)
+
+  test("all criteria in one new goal with another outcome is a change of the outcome, so the owner decides", () => {
+    const f = project({ a: goal("a") })
+    const whole = (outcome: string) => ({ goals: [{ slug: "b", title: "b", outcome, criteria: ["C1", "C2", "C3", "C4"] }] })
+    expect(f.split(whole("less than before")).json).toMatchObject({ code: "E_MOVE_OWNER", reason: expect.stringContaining("the outcome of a changes") })
+    f.edit("a", worked)
+    expect(f.split(whole(WORK.a!)).json.ok).toBe(true)
+    expect(f.run("b").steps.S1).toBe("done")
+  }, 60_000)
+})
+
+test("moved proof falls when its check no longer holds (T430)", () => {
+  const f = project({ a: goal("a") })
+  for (const id of ["C2", "C3"]) writeFileSync(join(f.work, `a-${id}.txt`), "x")
+  writeFileSync(join(f.work, ".gitignore"), "x")
+  f.edit("a", (run) => { for (const id of ["C2", "C3"]) run.criteria[id] = { status: "pass", by: "host", at: 5, rejections: 0 } })
+  expect(f.split(PLAN).json.ok).toBe(true)
+  f.bin(["takeover", "b"], "n")
+  expect([f.run("b").criteria.C2!.status, f.run("b").criteria.C3!.status]).toEqual(["pass", "pass"])
+  rmSync(join(f.work, "a-C2.txt"))
+  expect(f.bin(["claim", "--summary", "all there", "--session", "n"], "n").code).toBe(0)
+  f.bin(["tick"], "n", JSON.stringify({ hook_event_name: "Stop", session_id: "n" }))
+  expect(f.run("b").criteria.C2!.status).toBe("fail")
+  expect(f.run("b").status).not.toBe("complete")
+}, 60_000)
+
+test("a new goal's id that another goal takes meanwhile loses no criterion (T430)", async () => {
+  const input = (f: ReturnType<typeof project>, step?: (name: string) => void) => ({ store: new Store(f.work), root: f.work, rationale: "r", session: "s", cleo: async () => ({ stdout: "", exit: 1 }), reviews: () => [], ...(step ? { step } : {}) })
+  const foreign = (f: ReturnType<typeof project>) => {
+    mkdirSync(f.dir("b"), { recursive: true })
+    writeFileSync(join(f.dir("b"), "goal.yaml"), goal("b"))
+  }
+  // before the journal: nothing happened
+  const f = project({ a: goal("a", { owner: true }) })
+  const asked = await splitGoal(input(f), "a", JSON.stringify(PLAN))
+  if (asked.ok || !asked.request || !asked.plan) throw new Error("the owner was not asked")
+  f.answer("D1", asked.request.question)
+  const before = f.all().a
+  const late = await splitGoal({ ...input(f), decision: "D1", cleo: async () => (foreign(f), { stdout: readFileSync(join(f.root, "answers", "D1"), "utf8"), exit: 0 }) }, "a", JSON.stringify(asked.plan))
+  expect(late).toMatchObject({ ok: false, code: "E_MOVE_EXISTS" })
+  expect(f.all().a).toEqual(before)
+  expect(finishMove(new Store(f.work), f.work)).toBeUndefined()
+
+  // after it: the decision stands, the source keeps everything, and the move is finished once the id is free
+  for (const name of ["goal b", "journal"]) {
+    const g = project({ a: goal("a") })
+    const criteria = Object.keys(g.run("a").criteria)
+    const taken = await splitGoal(input(g, (step) => { if (step === name) foreign(g) }), "a", JSON.stringify(PLAN))
+    expect(taken, name).toMatchObject({ ok: false, code: "E_MOVE_EXISTS", reason: expect.stringContaining("decided but not finished") })
+    expect(Object.keys(g.run("a").criteria)).toEqual(criteria)
+    expect(g.contract("b").criteria[0]!.statement).toBe("b C1 holds")
+    expect(finishMove(new Store(g.work), g.work)).toMatchObject({ ok: false, code: "E_MOVE_EXISTS" })
+    rmSync(g.dir("b"), { recursive: true })
+    expect(finishMove(new Store(g.work), g.work)).toMatchObject({ ok: true })
+    expect([g.contract("a"), g.contract("b")].map((c) => c.criteria.map((x) => x.statement))).toEqual([["a C1 holds", "a C4 holds"], ["a C2 holds", "a C3 holds"]])
+  }
+}, 60_000)
+
+test("a combine killed at any write is done fully or not at all (T430)", () => {
+  let decided = 0
+  for (let at = 1; at < 40; at++) {
+    const f = project({ a: goal("a"), b: goal("b") })
+    f.edit("a", worked)
+    f.edit("b", (run) => { run.updatedAt -= 3_600_000; run.bound!.at -= 3_600_000 })
+    const before = f.all()
+    const preload = killAt(f.root, at)
+    const args = ["combine", "a", "b", "--into", "ab", "--plan", "-", "--reason", "r"], plan = JSON.stringify({ title: "both", outcome: "both are done" })
+    const killed = spawnSync("node", ["--require", preload, CLI, ...args], { cwd: f.work, env: { ...f.env, CLEO_HOOK_PROVIDER: "claude-code", CLAUDE_CODE_SESSION_ID: "s" }, input: plan, encoding: "utf8" })
+    if (killed.signal !== "SIGKILL") break
+    if (existsSync(join(f.work, ".cleo", "goals", ".goal-move.json"))) {
+      decided++
+      if (at % 2) f.bin(["tick"], "s", JSON.stringify({ hook_event_name: "Stop", session_id: "s" }))
+    } else if (!f.run("b").became) expect([f.all().a, f.all().b], `kill ${at}`).toEqual([before.a!, before.b!])
+    const again = f.bin(args, "s", plan)
+    expect(again.json, `kill ${at}: ${again.err}`).toMatchObject({ ok: true })
+    expect(f.contract("ab").criteria.map((c) => c.statement), `kill ${at}`).toEqual(["a C1", "a C2", "a C3", "a C4", "b C1", "b C2", "b C3", "b C4"].map((s) => `${s} holds`))
+    for (const slug of ["a", "b"]) expect([f.run(slug).status, f.run(slug).became!.length, f.ledger(slug).filter((e) => e.type === "combine").length], `kill ${at} ${slug}`).toEqual(["superseded", 1, 1])
+    expect([f.run("ab").criteria.C2!.status, f.run("ab").turn], `kill ${at}`).toEqual(["pass", 10])
+    expect(readdirSync(join(f.work, ".cleo", "goals")).filter((name) => !name.endsWith(".lock")).sort(), `kill ${at}`).toEqual(["a", "ab", "b"])
+  }
+  expect(decided).toBeGreaterThan(8)
+}, 240_000)
+
 test("killed at any write, a move is done fully or not at all, and the next command or Stop finishes it (T430)", () => {
   const plan = { goals: [{ slug: "b", title: "b", outcome: "b", criteria: ["C2"] }, { slug: "c", title: "c", outcome: "c", criteria: ["C3"] }] }
   let decided = 0
@@ -277,10 +440,7 @@ test("killed at any write, a move is done fully or not at all, and the next comm
     const f = project({ a: goal("a") })
     f.edit("a", worked)
     const before = f.all()
-    const preload = join(f.root, "kill.cjs")
-    writeFileSync(preload, `const fs = require("node:fs"); let n = 0
-for (const name of ["renameSync", "appendFileSync", "writeFileSync", "mkdirSync"]) { const real = fs[name]; fs[name] = (...args) => { if (String(args[0]).includes("/goals/") && ++n === ${at}) process.kill(process.pid, "SIGKILL"); return real(...args) } }
-require("node:module").syncBuiltinESMExports()`)
+    const preload = killAt(f.root, at)
     const killed = spawnSync("node", ["--require", preload, CLI, "split", "a", "--plan", "-", "--reason", "too much for one session"], { cwd: f.work, env: { ...f.env, CLEO_HOOK_PROVIDER: "claude-code", CLAUDE_CODE_SESSION_ID: "s" }, input: JSON.stringify(plan), encoding: "utf8" })
     if (killed.signal !== "SIGKILL") break
     const journal = existsSync(join(f.work, ".cleo", "goals", ".goal-move.json"))
