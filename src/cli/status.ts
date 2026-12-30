@@ -8,13 +8,14 @@ import { budgetUse, isTerminal, newestRun, type CriterionStatus, type RunState, 
 import type { HarnessIdentity } from "../engine/harness-identity"
 import { aggregate, workstreamRows } from "../engine/workstreams"
 import { cleoReader, readRollup, rollupInput, type CleoReader, type CleoRollup, type CleoRollupTargets, type GoalCriterionRollup } from "../engine/cleo-rollup"
+import { SLUG_SHAPE } from "../engine/start"
 import { Store } from "../engine/store"
 import { liveRun } from "../engine/tick"
 import { why } from "../util/why"
 import { cleoRunner } from "./cleo-runner"
 import { stopHookOf, withStopHook, type StopHookStatus } from "./stop-hook"
 import { isExternalWait, waitEvaluatorStatus, waitStallOf, waitSummary, type WaitStall, type WaitSummary } from "../engine/goal-wait"
-import { boundStatusOf, driveClaimTime, driveStallOf, goalState, planStepsOf, progressOf, readLockedContract, strandedVerification, type BoundRunStatus, type DriveStall, type GoalPlanStep, type GoalProgress, type GoalStateJson, type StrandedVerification } from "./goal-state"
+import { boundStatusOf, criteriaCount, driveClaimTime, driveStallOf, goalState, GoalStateError, planStepsOf, progressOf, readLockedContract, readTier, strandedVerification, type BoundRunStatus, type DriveStall, type GoalPlanStep, type GoalProgress, type GoalStateJson, type StrandedVerification } from "./goal-state"
 
 export type { StopHookStatus } from "./stop-hook"
 export type { WaitStall, WaitSummary } from "../engine/goal-wait"
@@ -81,6 +82,8 @@ export type GoalStatusJson = {
   verdict: { passed: boolean; lines: string[]; turn: number } | null
   blocker: { key: string; count: number; reason: string } | null
   updatedAt: number
+  /** T438: optional and additive; the goal asked for by slug lies in the archive, so nothing continues it. */
+  archived?: true
 }
 
 const NONE: GoalStatusJson = {
@@ -111,21 +114,28 @@ export function selectRun(store: Store): RunState | undefined {
 /** The run and its locked contract, read once per call and shared by the rollup input and the reply. `contract` keeps
  *  the prior status read's fallback for workstreams/rollup; `stepsContract` is strict: the locked contract only, never
  *  an unlocked changed goal.yaml, with `stepsReason` when unavailable (T373 uses it for criteria text, T377 for budget). */
-export type StatusView = { run: RunState; contract: Contract | undefined; stepsContract: Contract | undefined; stepsReason?: string } | undefined
+export type StatusView = { run: RunState; contract: Contract | undefined; stepsContract: Contract | undefined; stepsReason?: string; /** T438 */ archived?: true } | undefined
 
-export function statusView(store: Store): StatusView {
-  const run = selectRun(store)
+/** T438: the run of one named goal, in the store or else archived. */
+function namedRun(store: Store, slug: string): { run: RunState | undefined; archived: boolean } {
+  if (!SLUG_SHAPE.test(slug)) throw new GoalStateError("E_STATUS", `"${slug}" is not a goal id. Use lower-case letters, digits and dashes, starting with a letter or a digit.`)
+  const active = readTier(store, slug, false)
+  return active ? { run: active, archived: false } : { run: readTier(store, slug, true), archived: true }
+}
+
+export function statusView(store: Store, slug?: string): StatusView {
+  const { run, archived } = slug === undefined ? { run: selectRun(store), archived: false } : namedRun(store, slug)
   if (!run) return undefined
-  const locked = readLockedContract(store, run)
+  const locked = readLockedContract(store, run, archived)
   let contract = locked.contract
   if (!contract) {
     try {
-      contract = store.readContract(run.slug)?.contract
+      contract = store.readContract(run.slug, archived ? { archived: true } : {})?.contract
     } catch {
       contract = undefined
     }
   }
-  return { run, contract, stepsContract: locked.contract, stepsReason: locked.reason }
+  return { run, contract, stepsContract: locked.contract, stepsReason: locked.reason, ...(archived ? { archived: true } : {}) }
 }
 
 /** Build the status reply for the project the store belongs to. */
@@ -149,7 +159,6 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
       detail: state?.detail ?? null,
     }
   })
-  const states = Object.values(run.criteria).filter((c) => c && typeof c === "object")
   const budget = lockedContract ? budgetUse(run, lockedContract, now) : undefined
   const workstreams = contract ? workstreamRows(contract, run.workstreams) : []
   let bound: BoundRunStatus | undefined
@@ -157,7 +166,9 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
   let driveStall: DriveStall | undefined
   // T401: a run started with a driver can stall before any drive binds a terminal (a first-Stop driver-mismatch).
   const driven = Boolean(run.driver || run.harness?.continuationDriver)
-  if (run.bound || run.status === "verifying" || driven) {
+  // Nothing continues an archived run, so what would hold or drive it is not asked.
+  const moving = !view.archived
+  if (moving && (run.bound || run.status === "verifying" || driven)) {
     let events: ReturnType<Store["recent"]> = []
     try {
       events = store.recent(run.slug, 5000)
@@ -168,8 +179,9 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     if (run.status === "verifying") recovery = strandedVerification(run, events)
     if (driven) driveStall = driveStallOf(run, events, now, driveClaimTime(store.locate(run.slug), run.runId))
   }
-  const waitStall = waitStallOf(run, now)
-  const stopHook = isTerminal(run.status) ? undefined : stopHookOf(run.harness?.name, store.root, extras.env)
+  const waitStall = moving ? waitStallOf(run, now) : undefined
+  const waiting = moving && run.status === "waiting"
+  const stopHook = !moving || isTerminal(run.status) ? undefined : stopHookOf(run.harness?.name, store.root, extras.env)
   return {
     schemaVersion: STATUS_SCHEMA_VERSION,
     goal: run.slug,
@@ -182,15 +194,14 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     ...(stopHook ? { stopHook } : {}),
     ...(recovery ? { recovery } : {}),
     ...(driveStall ? { driveStall } : {}),
-    ...(isExternalWait(run.wait) && run.status === "waiting" ? { wait: waitSummary(run.wait) } : {}),
-    ...(isExternalWait(run.wait) && run.status === "waiting" && run.wait.evaluation === "host" ? { waitEvaluator: waitEvaluatorStatus(join(store.locate(run.slug), "evidence", run.runId), run.wait) } : {}),
+    ...(waiting && isExternalWait(run.wait) ? { wait: waitSummary(run.wait) } : {}),
+    ...(waiting && isExternalWait(run.wait) && run.wait.evaluation === "host" ? { waitEvaluator: waitEvaluatorStatus(join(store.locate(run.slug), "evidence", run.runId), run.wait) } : {}),
     ...(waitStall ? { waitStall } : {}),
     turn: run.turn,
     reason: run.reason ?? null,
     criteria,
     ...(lockedContract ? {} : { criteriaReason: view.stepsReason ?? "the locked contract is unavailable" }),
-    proven: states.filter((c) => c.status === "pass").length,
-    total: states.length,
+    ...criteriaCount(run),
     steps,
     ...(steps === null ? { stepsReason: view.stepsReason ?? "the locked contract is unavailable" } : {}),
     progress: progressOf(run),
@@ -201,6 +212,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     verdict: run.verdict ? { passed: run.verdict.passed, lines: run.verdict.lines, turn: run.verdict.turn } : null,
     blocker: run.blocker ? { key: run.blocker.key, count: run.blocker.count, reason: run.blocker.reason } : null,
     updatedAt: run.updatedAt,
+    ...(view.archived ? { archived: true as const } : {}),
   }
 }
 
@@ -322,9 +334,23 @@ export async function readStatus(projectRoot: string, opts?: ReadStatusOptions):
 export async function readStatus(projectRoot: string, { slug, env = process.env, cleo }: ReadStatusOptions = {}): Promise<GoalRuntimeStatus | GoalStateJson> {
   const store = new Store(projectRoot)
   if (slug !== undefined) return goalState(store, slug, env)
+  return runtimeStatus(projectRoot, store, undefined, env, cleo)
+}
+
+/**
+ * T438: the complete status (criteria, budget, CLEO rollup) of one named goal, live, finished or archived, whichever other goals are
+ * live; what `ocg status --json --full <slug>` prints. A goal that never ran answers status "none". Read-only; throws like readStatus.
+ */
+export async function readStatusForGoal(projectRoot: string, slug: string, { env = process.env, cleo }: Omit<ReadStatusOptions, "slug"> = {}): Promise<GoalRuntimeStatus> {
+  return runtimeStatus(projectRoot, new Store(projectRoot), slug, env, cleo)
+}
+
+async function runtimeStatus(projectRoot: string, store: Store, slug: string | undefined, env: Readonly<Record<string, string | undefined>>, cleo: CleoReader | undefined): Promise<GoalRuntimeStatus> {
   // No cleo block: no CLI spawn. With one, re-read after the rollup's await so a run that moved meanwhile is reported as it is now.
-  const view = statusView(store)
+  const view = statusView(store, slug)
   const input = statusRollupInput(store, view)
   const rollup = input ? await readRollup(input.targets, cleo ?? cleoReader(cleoRunner(env.OCGOAL_CLEO_BIN ?? "cleo", undefined, projectRoot)), input.goal) : undefined
-  return goalStatus(store, Date.now(), { env, ...(rollup ? { cleo: rollup } : {}) }, input ? statusView(store) : view)
+  const latest = input ? statusView(store, slug) : view
+  // goalStatus takes no view as "select one", and another goal's status is no answer for this one.
+  return latest ? goalStatus(store, Date.now(), { env, ...(rollup ? { cleo: rollup } : {}) }, latest) : NONE
 }

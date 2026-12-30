@@ -58,6 +58,12 @@ describe("rendered prompts are harness-aware (T356)", () => {
       expect(providerRenderSystemBlock(contract, lock, ".opencode/goals", caps)).not.toMatch(FORBIDDEN)
       const notes = Object.fromEntries(KINDS.map((kind) => [kind, renderTailNote(state, contract, kind, 2_000, ".opencode/goals", caps)]))
       for (const kind of KINDS) expect(notes[kind], `${name} ${kind}`).not.toMatch(FORBIDDEN)
+      // T442: whoever reads only this message knows the goal, what is open and how to read the rest
+      for (const kind of KINDS) {
+        expect(notes[kind], `${name} ${kind}`).toContain(`Goal "${contract.title}" (${contract.id}), done when: `)
+        expect(notes[kind], `${name} ${kind}`).toContain(`first open criterion C1: ${contract.criteria[0]!.statement.slice(0, 40)}`)
+        expect(notes[kind], `${name} ${kind}`).toContain(`\`ocg status --json --full ${contract.id}\``)
+      }
       expect(notes.verdict).toContain(OGC_CLAIM_COMMAND)
       expect(notes.continue).toContain(OGC_PROGRESS_COMMAND)
       expect(notes.wrapup).toContain(OGC_PROGRESS_COMMAND)

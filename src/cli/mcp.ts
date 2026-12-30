@@ -11,8 +11,8 @@
 import type { Store } from "../engine/store"
 import { announceAfterWrite } from "../engine/store"
 import { projectInventory, inventoryDigest } from "../engine/inventory"
-import { isTerminal, modelCan, newestRun, type RunState } from "../engine/state"
-import { recordClaim, recordProgress, reportBlocker, scheduleWait, type WorkerToolHost } from "../engine/worker-tools"
+import { account, isTerminal, modelCan, newestRun, type RunState } from "../engine/state"
+import { endRest, recordClaim, recordProgress, reportBlocker, scheduleWait, type WorkerToolHost } from "../engine/worker-tools"
 import { lockedContract, type ContractCache } from "../engine/locked-contract"
 import { resolveWorkerRun } from "./worker-session"
 
@@ -42,7 +42,7 @@ const contractsOf = (ctx: McpContext): ContractCache => (ctx.contracts ??= new M
 const toolHost = (ctx: McpContext): WorkerToolHost => ({
   contractOf: (state) => lockedContract(ctx.store, contractsOf(ctx), state),
   persist(state, options) {
-    state.updatedAt = Date.now()
+    account(state)
     const outcome = ctx.store.writeRun(state)
     announceAfterWrite((event) => ctx.store.ledger(state.slug, event as any), outcome.written, options?.announce as any)
     return outcome
@@ -55,6 +55,7 @@ const toolHost = (ctx: McpContext): WorkerToolHost => ({
 function clearBlocker(host: WorkerToolHost, state: RunState) {
   if (!state.blocker) return "No blocker was recorded on this goal; nothing to clear."
   const key = state.blocker.key
+  endRest(state)
   state.blocker = undefined
   state.turnFacts.goalCalls += 1
   host.persist(state, { announce: [{ type: "unblocked", key, turn: state.turn }] })

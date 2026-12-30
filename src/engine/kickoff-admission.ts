@@ -16,7 +16,7 @@ export type InterviewDeps = {
 }
 
 /** Kickoff triage over the `goal_inventory` summaries, read fresh each kickoff so a goal created since the last launch can stop a duplicate. */
-export function kickoffTriage(summaries: GoalSummary[], slug: string, contract: Contract, options: { includeDrafts?: boolean } = {}): TriageAssessment {
+export function kickoffTriage(summaries: GoalSummary[], slug: string, contract: Contract, options: { named?: boolean; alongside?: readonly string[] } = {}): TriageAssessment {
   const goals: TriageGoal[] = summaries.map((g) => ({
     slug: g.slug,
     title: g.title,

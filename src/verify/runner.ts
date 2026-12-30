@@ -192,7 +192,7 @@ type Parsed = { text: string; failed?: string }
  * the text. A round that outlives its budget is killed and resolved at once, without waiting for the pipes to close: a
  * grandchild holding them open must not hold the tick past its deadline.
  */
-function runCli(binary: string, argv: string[], request: Pick<ReadOnlyAgentRequest, "prompt" | "cwd" | "budgetMs" | "env">, parse: (stdout: string) => Parsed): Promise<ReadOnlyAgentResult> {
+function runCli(binary: string, argv: string[], request: Pick<ReadOnlyAgentRequest, "prompt" | "cwd" | "budgetMs" | "env">, parse: (stdout: string) => Parsed, reasonOf?: (stdout: string) => string | undefined): Promise<ReadOnlyAgentResult> {
   const command = [binary, ...argv].join(" ")
   return new Promise((resolve) => {
     const failed = (cause: string): ReadOnlyAgentResult => ({ done: "failed", text: "", model: null, cause })
@@ -235,13 +235,38 @@ function runCli(binary: string, argv: string[], request: Pick<ReadOnlyAgentReque
       finish(failed(`${command} could not be run (${why(error)})`))
     })
     child.on("close", (code, signal) => {
-      const said = stderr.trim() ? `; stderr: ${stderr.trim().split("\n").slice(-3).join(" | ").slice(0, 400)}` : ""
+      // T441: the reason the CLI gives in its own words comes first; a CLI's whole output is never quoted, for it can hold what files say.
+      const reason = reasonOf?.(stdout)?.replace(/\s+/g, " ").trim().slice(0, 400)
+      const said = reason ? `; it said: ${reason}` : stderr.trim() ? `; stderr: ${stderr.trim().split("\n").slice(-3).join(" | ").slice(0, 400)}` : ""
       if (code === 127) return finish(failed(`${command} is not on the PATH`))
       if (code !== 0) return finish(failed(`${command} ${code === null ? `was ended by signal ${signal}` : `exited with code ${code}`}${said}`))
       const parsed = parse(stdout)
       finish(parsed.failed ? failed(`${command} ${parsed.failed}`) : { done: "completed", text: parsed.text, model: null })
     })
   })
+}
+
+/** Why claude failed: the text of its result object, or the one plain line it prints when it cannot start a turn ("Not logged in"). */
+function claudeReason(stdout: string): string | undefined {
+  try {
+    const { result } = JSON.parse(stdout) as { result?: unknown }
+    return typeof result === "string" ? result : undefined
+  } catch {
+    return stdout.trim().includes("\n") || stdout.length > 300 ? undefined : stdout
+  }
+}
+
+/** Why codex failed: the message of its last `error` or `turn.failed` event. Every other event can hold file contents or a command's output. */
+function codexReason(stdout: string): string | undefined {
+  return stdout.split("\n").flatMap((line): string[] => {
+    try {
+      const event = JSON.parse(line) as { type?: string; message?: unknown; error?: { message?: unknown } } | null
+      const message = event?.type === "error" ? event.message : event?.type === "turn.failed" ? event.error?.message : undefined
+      return typeof message === "string" && message.trim() ? [message] : []
+    } catch {
+      return []
+    }
+  }).at(-1)
 }
 
 /** `claude -p --output-format json` prints one result object: `result` is the final text, unless `is_error` is true or the subtype is not `success`, when it is an error's text. */
@@ -306,7 +331,7 @@ export function claudeVerifierArgv(readRoots: readonly string[]): string[] {
 }
 
 /** Claude Code's verifier: the default model, read, grep and glob only. */
-export const claudeVerifierRun: ReadOnlyAgentRun = (request) => runCli("claude", claudeVerifierArgv(request.readRoots), request, claudeResult)
+export const claudeVerifierRun: ReadOnlyAgentRun = (request) => runCli("claude", claudeVerifierArgv(request.readRoots), request, claudeResult, claudeReason)
 
 /** The most the listing of Codex's configured MCP servers may take; it comes out of the round's budget. */
 const CODEX_LIST_MS = 5_000
@@ -382,5 +407,5 @@ export const codexVerifierRun: ReadOnlyAgentRun = async (request) => {
     return { done: "failed", text: "", model: null, cause: `${listCmd} ${listed.done === "timeout" ? "did not answer in time" : "failed"} (${listed.cause}), so the round did not start: a configured MCP server could write` }
   const servers = codexServerNames(listed.text)
   if ("refused" in servers) return { done: "failed", text: "", model: null, cause: `${listCmd} ${servers.refused}, so the round did not start: a configured MCP server could write` }
-  return runCli("codex", codexVerifierArgv(servers.names), { ...request, budgetMs: request.budgetMs - (Date.now() - started) }, codexResult)
+  return runCli("codex", codexVerifierArgv(servers.names), { ...request, budgetMs: request.budgetMs - (Date.now() - started) }, codexResult, codexReason)
 }

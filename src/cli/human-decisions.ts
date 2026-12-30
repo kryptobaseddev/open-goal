@@ -18,7 +18,7 @@ import { parseContract } from "../contract/provider"
 import type { Contract } from "../contract/types"
 import { ACCEPTED_DECISION_AGENTS_VAR, HUMAN_DECISION_TIMEOUT_MS, acceptedDecisionAgents, humanDecisionCriterion, humanLineage, humanSettled, isHumanCriterion, pendingHumanDecisions, verifyHumanDecision, type HumanAct, type HumanCriterion, type HumanAskRequest } from "../engine/human-decision"
 import { SLUG_SHAPE } from "../engine/start"
-import { isTerminal, type RunState } from "../engine/state"
+import { account, isTerminal, type RunState } from "../engine/state"
 import type { Store } from "../engine/store"
 import { why } from "../util/why"
 import { cleoRunner } from "./cleo-runner"
@@ -187,7 +187,7 @@ export async function decideThroughCleo(options: { root: string; slug: string; a
     rejections: current.criteria[criterion.id]?.rejections ?? 0,
   }
   // T173: a read takes the disk copy as newer than what a running engine holds, so its next act on the goal resolves this receipt.
-  current.updatedAt = now
+  account(current, now)
   const written = store.writeRun(current)
   if (!written.written)
     throw new DecisionError("E_STALE_WRITE", `run.json of "${options.slug}" moved to a newer generation while the decision was being verified (disk generation ${written.disk.revision}, this receipt ${written.mine.revision}); the disk was left untouched and nothing was written.`)

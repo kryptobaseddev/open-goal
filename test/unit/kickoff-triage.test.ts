@@ -100,9 +100,27 @@ describe("kickoff triage (T167)", () => {
   test("starting a named goal ignores other drafts, but admitting a new goal surfaces them", () => {
     const draft = goal({ status: "draft" })
     expect(triageKickoff(candidate, [draft])).toMatchObject({ decision: "continue" })
-    expect(triageKickoff(candidate, [draft], { includeDrafts: false })).toMatchObject({ decision: "new", targets: [] })
+    expect(triageKickoff(candidate, [draft], { named: true })).toMatchObject({ decision: "new", targets: [] })
     // A started run still blocks even when drafts are ignored.
-    expect(triageKickoff(candidate, [goal({ status: "paused", runId: "run-1" })], { includeDrafts: false })).toMatchObject({ decision: "repair" })
+    expect(triageKickoff(candidate, [goal({ status: "paused", runId: "run-1" })], { named: true })).toMatchObject({ decision: "repair" })
+  })
+
+  test("a named goal is blocked only by equal intent words; what is alike is listed (T439)", () => {
+    const live = (over: Partial<TriageGoal>) => goal({ status: "running", runId: "run-1", ...over })
+    const twelve = live({ slug: "issue-12", intent: "Fix issue 12 in the parser", outcome: "the issue is fixed" })
+    const thirteen = { title: "x", intent: "Fix issue 13 in the parser", outcome: "the issue is fixed" }
+    const named = triageKickoff(thirteen, [twelve], { named: true })
+    expect(named).toMatchObject({ decision: "new", targets: [], similar: [{ slug: "issue-12", runId: "run-1", status: "running" }] })
+    expect(named.reason).toContain('"issue-12"')
+    // equal words, whatever the case, the spacing and the outcome
+    const again = { title: "x", intent: "fix  issue 12\nin the Parser", outcome: "something else entirely" }
+    expect(triageKickoff(again, [twelve], { named: true })).toMatchObject({ decision: "continue", targets: [{ slug: "issue-12" }] })
+    expect(triageKickoff(again, [twelve], { named: true, alongside: ["issue-12"] })).toMatchObject({ decision: "new", similar: [{ slug: "issue-12" }] })
+    expect(triageKickoff(again, [twelve, live({ slug: "other", intent: twelve.intent })], { named: true, alongside: ["issue-12"] })).toMatchObject({ decision: "continue", targets: [{ slug: "other" }] })
+    // an intent that names nothing tells no goals apart: the outcome decides
+    const vague = (outcome: string) => triageKickoff({ title: "x", intent: "do it", outcome }, [live({ intent: "Do it", outcome: "the lamp burns" })], { named: true }).decision
+    expect([vague("the trains run"), vague("The lamp burns"), vague("a")]).toEqual(["new", "continue", "new"])
+    expect(triageKickoff({ title: "x", intent: "ship the docs", outcome: "docs" }, [twelve], { named: true }).similar).toBeUndefined()
   })
 
   test("an unreadable draft falls back to the title, and an invalid one needs repair", () => {

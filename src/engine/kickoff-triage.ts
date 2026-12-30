@@ -5,9 +5,10 @@
 // - Overlap is near-identical intent OR outcome, or an identical title when neither contract is readable.
 // - One overlap routes to continue (live run or valid draft) or repair (stopped, blocked, divergent, unreadable);
 //   two or more route to consolidate, so duplicates merge before another goal is written.
-// - `includeDrafts: false` is the direct-start rule: the owner named a goal, so other drafts are alternatives, not blockers.
+// - `named` is the direct-start rule (T439): the caller named a written goal, so other drafts are alternatives, and only a goal with
+//   the same intent words is the same work. Goals that are merely alike are listed in `similar` and never block.
 
-import { similarity } from "./similarity"
+import { similarity, tokenize } from "./similarity"
 import { isTerminal } from "./state"
 
 export const TRIAGE_DECISIONS = ["continue", "repair", "consolidate", "new"] as const
@@ -50,6 +51,8 @@ export type TriageAssessment = {
   /** Every overlapping goal, most relevant first. More than one ⇒ consolidate. */
   targets: TriageTarget[]
   reason: string
+  /** T439: unfinished goals that are alike but do not block this start; only for a named goal, absent when there are none. */
+  similar?: TriageTarget[]
 }
 
 const ACTIVE = new Set(["running", "waiting", "verifying"])
@@ -81,6 +84,18 @@ export function overlapScore(candidate: TriageCandidate, goal: TriageGoal): numb
   return 0
 }
 
+const words = (text: string | undefined): string => (text ?? "").toLowerCase().replace(/\s+/g, " ").trim()
+
+/**
+ * T439: the same work: equal intent words. An intent that names nothing ("do it", "go on") tells no two goals apart, so then the outcome
+ * decides; and the title when the other goal's contract cannot be read.
+ */
+export function sameWords(candidate: TriageCandidate, goal: TriageGoal): boolean {
+  const pairs = goal.intent || goal.outcome ? [[candidate.intent, goal.intent], [candidate.outcome, goal.outcome]] : [[candidate.title, goal.title]]
+  const telling = pairs.find((pair) => pair.some((text) => tokenize(text ?? "").length))
+  return !!telling && words(telling[0]) === words(telling[1])
+}
+
 function invalid(goal: TriageGoal): boolean {
   return goal.valid === false || (Array.isArray(goal.issues) && goal.issues.length > 0)
 }
@@ -92,7 +107,7 @@ function overlapping(candidate: TriageCandidate, goals: readonly TriageGoal[], t
     .filter((goal) => !goal.archived)
     .filter((goal) => ![candidateSlug, superseded].includes(goal.slug.trim().toLowerCase()))
     .map((goal) => ({ goal, score: overlapScore(candidate, goal) }))
-    .filter((match) => match.score >= threshold)
+    .filter((match) => match.score >= threshold || sameWords(candidate, match.goal))
     .sort((a, b) => b.score - a.score || a.goal.slug.localeCompare(b.goal.slug))
 }
 
@@ -103,7 +118,7 @@ function overlapping(candidate: TriageCandidate, goals: readonly TriageGoal[], t
 export function triageKickoff(
   candidate: TriageCandidate,
   goals: readonly TriageGoal[],
-  options: { threshold?: number; includeDrafts?: boolean } = {},
+  options: { threshold?: number; named?: boolean; /** Goals this one may run beside, whatever their words; only with `named`. */ alongside?: readonly string[] } = {},
 ): TriageAssessment {
   const threshold = options.threshold ?? DEFAULT_OVERLAP
   const matches = overlapping(candidate, goals, threshold)
@@ -111,8 +126,11 @@ export function triageKickoff(
     // an existing draft to start, other drafts are alternatives, not blockers;
     // when a NEW goal is being admitted, a matching draft is the cheaper route
     // and must be surfaced instead of duplicated.
-    .filter((match) => options.includeDrafts !== false || match.goal.status !== "draft")
-  const blocking = matches.filter((match) => !isTerminal(match.goal.status))
+    .filter((match) => !options.named || match.goal.status !== "draft")
+  const open = matches.filter((match) => !isTerminal(match.goal.status))
+  const blocking = options.named ? open.filter((match) => sameWords(candidate, match.goal) && !options.alongside?.includes(match.goal.slug)) : open
+  const alike = open.filter((match) => !blocking.includes(match)).map((match) => targetOf(match.goal))
+  const similar = alike.length ? { similar: alike } : {}
   const terminal = matches.filter((match) => isTerminal(match.goal.status))
 
   const reasonForHistory = terminal.length
@@ -123,7 +141,10 @@ export function triageKickoff(
     return {
       decision: "new",
       targets: [],
-      reason: `No existing goal in this project overlaps this work; it is not a duplicate.${reasonForHistory}`,
+      ...similar,
+      reason: alike.length
+        ? `No other goal has these words; alike, and running beside it: ${alike.map(describeTriageTarget).join("; ")}.${reasonForHistory}`
+        : `No existing goal in this project overlaps this work; it is not a duplicate.${reasonForHistory}`,
     }
 
   const targets = blocking.map((match) => targetOf(match.goal))

@@ -9,6 +9,9 @@ import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
+// T440: a test that ages a run must not depend on when the computer it runs on was started.
+process.env.OCGOAL_BOOTED_AT = "0"
+
 // Assigned whatever the shell exported (T273): a store named outside the run is never a test's.
 process.env.OCGOAL_LINEAGE = join(mkdtempSync(join(tmpdir(), "ocgoal-lineage-")), "goal-lineage.json")
 

@@ -15,7 +15,8 @@ import type { TailKind } from "../contract/render"
 import { capabilityReport, missingCapabilities, reportingAdapter } from "./capabilities"
 import { budgetUse, holdsStopReadOnly, isTerminal, newestRun, noteLockSkew, setStatus, type RunState } from "./state"
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
-import { unblockPeerTarget, unblockRequestText } from "./unblock"
+import { restDelay, UNBLOCK_TRIES, unblockPeerTarget, unblockRequestText } from "./unblock"
+import { applyWait, timerWait, waitLine } from "./goal-wait"
 import { parseMessageId } from "./peer-transport"
 import { type RecordInputs, recordTurn, unseenFingerprint } from "./tick-record"
 import { CONTINUATION_DRIVER_ENV, declaredDriver, tickAdapter, type ContinuationDriver, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
@@ -126,6 +127,8 @@ export type TickResult = {
   harness: HarnessName
   /** T211: set when the harness declared no continuation and the goal needed it. Never set together with a Stop block. */
   refusal?: ContinuationRefusal
+  /** T441: the goal rests on a blocker from now on; the caller starts the process that ends the rest. */
+  rests?: true
 }
 
 /** T211: a goal the harness cannot continue, stated once for the log, the ledger and the caller. */
@@ -896,6 +899,19 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     case "schedule": {
       const tail = continuationTail(action)!
       if (!canContinue) return refuse(tail)
+      // T441: a Stop hook cannot wait before it answers, so the delay of an unblock turn was never kept and a goal nobody could unblock
+      // drove its session without end. After a few tries a turn that changed nothing lets the session end and the goal waits, for longer
+      // each time; the evaluator every timer has sets it running again.
+      const tries = live.blocker?.unblocks ?? 0
+      if (tail === "unblock" && live.blocker && tries >= UNBLOCK_TRIES && !record.changed) {
+        const until = now + restDelay(tries)
+        const wait = timerWait(live, until, `blocked on "${live.blocker.key}": ${live.blocker.reason}`.slice(0, 300), now)
+        applyWait(live, wait, now)
+        live.blocker = { ...live.blocker, unblocks: tries + 1, rest: wait.waitId }
+        if (!write(live, [waitLine(wait, { source: "blocker", evaluator: "detached", mirror: false, key: live.blocker.key, attempt: tries + 1 })])) return { stdout: HOLD, log, harness }
+        log.push(`goal ${live.slug}: ${tries} unblock turns did not remove "${live.blocker.key}"; it rests until ${new Date(until).toISOString()}. When the blocker is gone: cleo-goal unblock`)
+        return { stdout: HOLD, log, harness, rests: true }
+      }
       // T351: a wrap-up admission marks the run so the next Stop can stop it (the in-process adapter does the same in
       // turn-application). Without this flag every Stop admitted another wrap-up turn and run.json kept wrapup: false.
       const wrapup = tail === "wrapup"

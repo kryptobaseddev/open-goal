@@ -3,6 +3,7 @@ import type { Contract } from "../contract/types"
 import { M, type EngineMessage } from "../server/messages"
 import { setStatus, type RunState } from "./state"
 import type { LedgerInput, RunWriteOutcome } from "./store"
+import { restsOnBlocker } from "./unblock"
 import { applyWait, hostEvaluated, timerWait, validateDescriptor, waitLine, waitTarget } from "./goal-wait"
 
 export type WorkerToolHost = {
@@ -74,10 +75,20 @@ export function reportBlocker(host: WorkerToolHost, state: RunState, args: any) 
     : `Blocker noted (${state.blocker.count}/${host.blockerRepeats}). Continue with any work that does not depend on it.`
 }
 
+/** T441: the blocker is gone: the quiet turns it caused no longer count towards a stall, and its rest ends. A wait the worker asked for stays. */
+export function endRest(state: RunState): void {
+  state.counters.noProgress = 0
+  state.unanswered = undefined
+  if (!restsOnBlocker(state)) return
+  state.wait = undefined
+  setStatus(state, "running")
+}
+
 /** goal_unblock on a run `modelCan(state, "unblock")` allows: clear the reported blocker and its unblock counter. */
 export function clearBlocker(host: WorkerToolHost, state: RunState) {
   if (!state.blocker) return "No blocker was recorded on this goal; nothing to clear."
   const key = state.blocker.key
+  endRest(state)
   state.blocker = undefined
   state.turnFacts.goalCalls += 1
   host.persist(state, { announce: [{ type: "unblocked", key, turn: state.turn }] })

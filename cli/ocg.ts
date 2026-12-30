@@ -64,13 +64,13 @@ import { trace } from "../src/cli/trace"
 import { HUMAN_DECISION_TIMEOUT_MS } from "../src/engine/human-decision"
 import { finishImport, importGoal, interruptedImports, readBundle } from "../src/cli/import"
 import { hintOnChange, runStoreHint, STORE_HINT_COMMAND } from "../src/cli/store-hint"
-import { activeGoalForSession, readStatus, statusRollupInput, statusSummary } from "../src/cli/status"
+import { activeGoalForSession, readStatus, readStatusForGoal, statusRollupInput, statusSummary } from "../src/cli/status"
 import { cleoReader, cleoRollupReport, readRollup } from "../src/engine/cleo-rollup"
 import { TERMINAL_HANDLE, tickAdapter } from "../src/engine/harness"
 import { driveReport } from "../src/engine/drive"
 import { announceAfterWrite, Store } from "../src/engine/store"
 import { Registry } from "../src/engine/registry"
-import { budgetHoldRefusal, isTerminal, modelCan, newestRun, opencodeDriven, ownerCan, pausedByEngine, pauseSaid, resumeRunState, setStatus, type RunState } from "../src/engine/state"
+import { account, budgetHoldRefusal, isTerminal, modelCan, newestRun, opencodeDriven, ownerCan, pausedByEngine, pauseSaid, resumeRunState, setStatus, type RunState } from "../src/engine/state"
 import { holderOf } from "../src/engine/takeover"
 import { lockedContract } from "../src/engine/locked-contract"
 import { AmendmentStore, stagedAmendmentRefusal } from "../src/engine/amendments"
@@ -96,7 +96,8 @@ import { CHILDREN_USAGE, type ChildrenCode, childrenOf, clean, parseChildrenArgs
 import { type FoundRun, findRun, resolveParentRun, runsDrivenInLineage } from "../src/engine/parent-run"
 import { AttributionStore, opencodeDataDir, writeStartRecord } from "../src/engine/attribution-store"
 import { admitStart, commitStart, SLUG_SHAPE, type StartPorts } from "../src/engine/start"
-import { parseParentRun, parseParentSession, parseProvenance, splitValueFlags, START_VALUE_FLAGS, startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
+import { parseAlongside, parseParentRun, parseParentSession, parseProvenance, splitValueFlags, START_VALUE_FLAGS, startRefusal, startSuccess, type StartJsonCode } from "../src/cli/start-json"
+import { describeTriageTarget } from "../src/engine/kickoff-triage"
 import { GoalStateError, readTier } from "../src/cli/goal-state"
 import { DECISION_USAGE, decisionRefusal, decideThroughCleo, parseDecisionArgs, pendingDecisions } from "../src/cli/human-decisions"
 
@@ -126,7 +127,7 @@ const positionals = (accept: (arg: string) => boolean): string[] => {
 // status takes no flag but --json, so anything else is its slug (a "-bad" slug is refused as one).
 // T289: and at most one: any further argument (a start flag before or after the slug) is E_STATUS, never ignored.
 // T346: --summary (live goal only) prints the bounded summary instead of the full schemaVersion 1 object.
-const statusArgs = sub === "status" ? argv.slice(1).filter((a) => a !== "--json" && a !== "--summary") : []
+const statusArgs = sub === "status" ? argv.slice(1).filter((a) => a !== "--json" && a !== "--summary" && a !== "--full") : []
 const statusSlug = statusArgs[0]
 const jsonOnce = argv.includes("--json") && (sub === "start" || statusSlug !== undefined)
 // T346: every stdout write is synchronous and whole, so no process.exit below can cut it. process.stdout.write to a pipe is
@@ -217,6 +218,7 @@ const USAGE = [
   "usage: cleo-goal --version",
   "       cleo-goal status --json [<slug>]   (with a slug: that goal's open-goal.status/v1 state, read-only)",
   "       cleo-goal status --json --summary   (the live goal bounded: status, turn, proven/total, active step, blocker)",
+  "       cleo-goal status --json --full <slug>   (T438: everything status --json says, for that goal, whichever others are live)",
   "       cleo-goal active --session <harness session id> --json   (T355: is a live goal bound to that session; reads only run.json and that goal's goal.yaml)",
   "       cleo-goal rollup [--json]",
   "       cleo-goal install --project [--spec <npm-or-git spec>] [--json] [--dry-run]",
@@ -256,7 +258,7 @@ const USAGE = [
   "                OpenCode server and the tick without a listed CLEO_AGENT_ID: under one they refuse every record it names.",
   "                A stored decision's recorder is read as CLEO returns it (recorder: {sessionId, agentId}; an unbound recording call, with a",
   "                null session, is refused), and a record that names a successor is refused.",
-  "       cleo-goal start <slug> --session <harness session id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--parent <lead session id>] [--json]   (start a validated goal on this harness)",
+  "       cleo-goal start <slug> --session <harness session id> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--parent <lead session id>] [--alongside <slug>]… [--json]   (start a validated goal on this harness; --alongside: beside a live goal with the same words)",
 ]
 const usage = (): never => {
   for (const line of USAGE) console.error(line)
@@ -304,7 +306,8 @@ if (sub === "status") {
     if (statusArgs.length > 1) answer({ ok: false, code: "E_STATUS", reason: `status takes --json and at most one slug; unexpected: ${statusArgs.slice(1).join(" ")}` }, 1)
     let state: Awaited<ReturnType<typeof readStatus>>
     try {
-      state = await readStatus(root, { slug: statusSlug, env: process.env })
+      // T438: --full is the complete live-goal answer, for the goal named.
+      state = argv.includes("--full") ? await readStatusForGoal(root, statusSlug, { env: process.env }) : await readStatus(root, { slug: statusSlug, env: process.env })
     } catch (error) {
       // a bad slug or a corrupt run record by its own code; anything else (I/O, the ledger) is E_INTERNAL
       answer({ ok: false, code: error instanceof GoalStateError ? error.code : "E_INTERNAL", reason: why(error) }, 1)
@@ -443,9 +446,10 @@ if (sub === "start") {
   const parentParsed = parseParentSession(argv.slice(1), process.env, sessionID)
   // T398: the lead run, named outright; otherwise admission resolves the parent session's running goal.
   const parentRunParsed = parseParentRun(argv.slice(1))
-  if (!slug || slug.startsWith("-") || !sessionID || sessionID.startsWith("--") || !parsed.ok || !parentParsed.ok || !parentRunParsed.ok) {
-    const why = !parsed.ok ? parsed.reason : !parentParsed.ok ? parentParsed.reason : !parentRunParsed.ok ? parentRunParsed.reason : ""
-    const line = `${why ? `ocg start: ${why}\n` : ""}usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--parent <lead session id>] [--parent-run <lead runId>] [--json]`
+  const beside = parseAlongside(argv.slice(1))
+  if (!slug || slug.startsWith("-") || !sessionID || sessionID.startsWith("--") || !parsed.ok || !parentParsed.ok || !parentRunParsed.ok || !beside.ok) {
+    const why = !parsed.ok ? parsed.reason : !parentParsed.ok ? parentParsed.reason : !parentRunParsed.ok ? parentRunParsed.reason : !beside.ok ? beside.reason : ""
+    const line = `${why ? `ocg start: ${why}\n` : ""}usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--parent <lead session id>] [--parent-run <lead runId>] [--alongside <slug>]… [--json]`
     console.error(line)
     if (json) answer(startRefusal("E_USAGE", line).body, 2)
     process.exit(2)
@@ -499,7 +503,7 @@ if (sub === "start") {
     if (!checked.ok) refuse("E_USAGE", checked.reason)
   }
   const started = await (async () => {
-    const admitted = await admitStart(ports, { slug, sessionID, parentSessionID, ...(named !== undefined ? { parentRunId: named } : {}), bin: true, source: "command", adapter, actor, interrupted: () => interrupted })
+    const admitted = await admitStart(ports, { slug, sessionID, parentSessionID, ...(named !== undefined ? { parentRunId: named } : {}), ...(beside.alongside.length ? { alongside: beside.alongside } : {}), bin: true, source: "command", adapter, actor, interrupted: () => interrupted })
     if (!admitted.ok) return admitted
     const committed = commitStart(ports, admitted, { sessionID, source: "command", actor, provenance })
     return committed.ok ? admitted : committed
@@ -513,7 +517,8 @@ if (sub === "start") {
   if (unread) console.error(`ocg start: warning: ${unreadNote(unread)}`)
   const idle = unguarded(started.exec, started.contract.protect)
   if (idle.length) console.error(`ocg start: warning: ${unguardedNote(idle)}`)
-  answer(json ? startSuccess(slug, started.state.runId, harness, started.lock, provenance, recorded, unread, idle) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock, ...(provenance ? { provenance } : {}), ...(recorded ? { parentRun: recorded } : {}), ...(unread ? { unread } : {}), ...(idle.length ? { unguarded: idle } : {}) }, 0)
+  if (started.similar.length) console.error(`ocg start: note: goals that are alike and also open: ${started.similar.map(describeTriageTarget).join("; ")}`)
+  answer(json ? startSuccess(slug, started.state.runId, harness, started.lock, provenance, recorded, unread, idle, started.similar) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock, ...(provenance ? { provenance } : {}), ...(recorded ? { parentRun: recorded } : {}), ...(unread ? { unread } : {}), ...(idle.length ? { unguarded: idle } : {}), ...(started.similar.length ? { similar: started.similar } : {}) }, 0)
 }
 
 // T405: stdio MCP server for any MCP-capable harness. Worker/read tools only; nothing printed but JSON-RPC.
@@ -661,7 +666,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
     }
     const result = recordProgress({
       persist(state, options) {
-        state.updatedAt = Date.now()
+        account(state)
         const outcome = store.writeRun(state)
         announceAfterWrite((event) => store.ledger(state.slug, event), outcome.written, options?.announce)
         return outcome
@@ -679,7 +684,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
       process.exit(1)
     }
     const persist = (state: RunState, options?: { announce?: Array<Record<string, unknown> & { type: string }> }) => {
-      state.updatedAt = Date.now()
+      account(state)
       const outcome = store.writeRun(state)
       announceAfterWrite((event) => store.ledger(state.slug, event as any), outcome.written, options?.announce as any)
       return outcome
@@ -702,7 +707,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
     if (eq > 0) evidence[pair.slice(0, eq)] = pair.slice(eq + 1)
   }
   live.claim = { at: Date.now(), turn: live.turn, summary, evidence }
-  live.updatedAt = Date.now()
+  account(live)
   store.writeRun(live)
   store.ledger(live.slug, { type: "claim", turn: live.turn, source: "ocg-claim", evidence: Object.keys(evidence).length })
   console.error(`ocg claim: recorded on ${live.slug} (turn ${live.turn})`)

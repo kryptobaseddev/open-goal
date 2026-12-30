@@ -1,6 +1,7 @@
 // Run state for one goal and the rules about who may change it. The worker
 // model can report progress, claim, block, flag and wait; only the owner (or the
 // host acting on owner policy) can start, resume, pause, abort or approve.
+import { uptime } from "node:os"
 import type { Contract } from "../contract/types"
 import type { HarnessIdentity } from "./harness-identity"
 import type { LockSkew } from "../contract/provider"
@@ -120,7 +121,7 @@ export type RunState = {
   counters: { noProgress: number; failures: number }
   wrapup: boolean
   /** T407: `unblocks` counts the unblock turns already scheduled for this blocker key (drives backoff and the one-time peer request). */
-  blocker?: { key: string; count: number; reason: string; needs?: string; lastTurn: number; unblocks?: number }
+  blocker?: { key: string; count: number; reason: string; needs?: string; lastTurn: number; unblocks?: number; /** T441: the timer wait during which the goal rests because of this blocker. */ rest?: string }
   criteria: Record<string, CriterionState>
   steps: Record<string, "pending" | "active" | "done">
   progress?: { note: string; next?: string; at: number; turn: number }
@@ -222,11 +223,28 @@ export function initialRun(contract: Contract, args: { sessionID: string; runId:
   }
 }
 
-/** Accumulate active (running/waiting/verifying) wall time. */
+/** T440: when this computer started. Only a test (NODE_ENV=test) may state another time, in OCGOAL_BOOTED_AT (ms). */
+const bootedAt = (): number => {
+  const { NODE_ENV, OCGOAL_BOOTED_AT } = process.env
+  return NODE_ENV === "test" && OCGOAL_BOOTED_AT ? Number(OCGOAL_BOOTED_AT) : Date.now() - uptime() * 1000
+}
+
+/**
+ * T440: the active time since `activeSince` that is not booked yet. When the computer was started after the run's last write, the time
+ * between the two is left out: nobody worked then. What came before that write counts, whether it was booked or not.
+ */
+export function sinceActive(state: Pick<RunState, "activeSince" | "updatedAt">, now: number): number {
+  if (state.activeSince === null) return 0
+  const booted = bootedAt(), seen = Math.max(state.activeSince, state.updatedAt ?? 0)
+  return Math.max(0, now - state.activeSince - (booted <= now ? Math.max(0, booted - seen) : 0))
+}
+
+/** Book the active (running/waiting/verifying) wall time up to now. Every write does this before it moves `updatedAt`, or the time off could no longer be told. */
 export function account(state: RunState, now = Date.now()): RunState {
   if (state.activeSince !== null) {
-    state.activeMs += Math.max(0, now - state.activeSince)
-    state.activeSince = isActive(state.status) ? now : null
+    state.activeMs += sinceActive(state, now)
+    // Never back: time that is booked is not counted again.
+    state.activeSince = isActive(state.status) ? Math.max(now, state.activeSince) : null
   } else if (isActive(state.status)) state.activeSince = now
   state.updatedAt = now
   return state
@@ -294,7 +312,7 @@ export function modelCan(state: RunState | undefined, action: ModelAction): stri
 }
 
 export const budgetUse = (state: RunState, contract: Contract, now = Date.now()) => {
-  const active = state.activeMs + (state.activeSince !== null ? Math.max(0, now - state.activeSince) : 0)
+  const active = state.activeMs + sinceActive(state, now)
   const b = contract.budget
   const parts: Array<{ name: "turns" | "wall" | "tokens" | "cost"; used: number; limit: number }> = []
   if (b.turns) parts.push({ name: "turns", used: state.turn, limit: b.turns })

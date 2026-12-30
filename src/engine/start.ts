@@ -17,6 +17,7 @@ import { missingCapabilities, unsupportedCapability } from "./capabilities"
 import type { HarnessAdapter } from "./harness"
 import { decideInterviewMode } from "./interview"
 import { kickoffTriage, triageRefusal } from "./kickoff-admission"
+import type { TriageTarget } from "./kickoff-triage"
 import type { LaunchRequest } from "./launches"
 import { projectInventory } from "./inventory"
 import { loadContract, type ContractCache } from "./locked-contract"
@@ -75,6 +76,8 @@ export type StartRequest = {
   provenance?: StartProvenance
   /** The lock a launch review showed the owner; a contract changed since then refuses the start. */
   expectedLock?: string
+  /** T439: live goals with the same words this start may run beside, each named. */
+  alongside?: readonly string[]
   /** The owner's explicit acknowledgement that a live predecessor is superseded. */
   acknowledgeSupersede?: boolean
   /** Called when a live predecessor the caller holds was superseded, so the caller drops it. */
@@ -102,6 +105,8 @@ export type StartAdmitted = {
   exec: string
   state: RunState
   rehearsal: RehearsalRow[]
+  /** T439: unfinished goals that are alike and do not block this one. */
+  similar: TriageTarget[]
 }
 
 /** Stable code per refusal kind, so a caller that cannot read prose (`ocg start --json`) can branch on it; never derived from the reason text. */
@@ -187,10 +192,11 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
   if ("error" in loaded) return refuse("E_CONTRACT", loaded.error)
   const { contract, lock, text } = loaded
   if (request.expectedLock && lock !== request.expectedLock) return refuse("E_LOCK", "Refused: contract changed after launch review; review the new locked bytes before starting.")
-  // The inventory triage that gates goal_prepare_launch gates every direct start; a supersedes pointer excludes its predecessor, and drafts do not block.
-  const assessment = kickoffTriage(projectInventory(store, runs.values(), ports.launches ? { launches: ports.launches() } : {}), slug, contract, { includeDrafts: false })
-  store.ledger(slug, { type: "kickoff-triage", surface: `start:${request.source}`, decision: assessment.decision, mode: decideInterviewMode({ triage: assessment }).mode, sessionID, ...(assessment.targets.length ? { targets: assessment.targets } : {}) })
-  if (assessment.decision !== "new") return refuse("E_TRIAGE", triageRefusal(assessment))
+  // The inventory triage that gates goal_prepare_launch gates every direct start; a supersedes pointer excludes its predecessor, and only a live goal with the same words blocks (T439).
+  const assessment = kickoffTriage(projectInventory(store, runs.values(), ports.launches ? { launches: ports.launches() } : {}), slug, contract, { named: true, ...(request.alongside ? { alongside: request.alongside } : {}) })
+  store.ledger(slug, { type: "kickoff-triage", surface: `start:${request.source}`, decision: assessment.decision, mode: decideInterviewMode({ triage: assessment }).mode, sessionID, ...(assessment.targets.length ? { targets: assessment.targets } : {}), ...(assessment.similar ? { similar: assessment.similar } : {}), ...(request.alongside?.length ? { alongside: request.alongside } : {}) })
+  if (assessment.decision !== "new")
+    return refuse("E_TRIAGE", `${triageRefusal(assessment)}${request.bin ? ` To run it beside ${assessment.targets.length > 1 ? "them" : "that goal"} on purpose, start it with ${assessment.targets.map((target) => `--alongside ${target.slug}`).join(" ")}.` : ""}`)
   // A harness need this adapter cannot meet refuses the start before any work (supersession, rehearsal).
   for (const need of missingCapabilities(request.adapter, contract)) {
     store.ledger(slug, { type: "capability-unsupported", lock, harness: request.adapter.identity().name, capability: need.capability, neededBy: need.neededBy, remedy: need.remedy })
@@ -289,7 +295,7 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
     }
     store.ledger(slug, { type: "supersession", of: oldSlug, atLock: lockPrefix, acknowledged: !!request.acknowledgeSupersede })
   }
-  return { ok: true, contract, lock, text, exec, state, rehearsal }
+  return { ok: true, contract, lock, text, exec, state, rehearsal, similar: assessment.similar ?? [] }
 }
 
 /** What the caller adds to the run's first ledger line, and the events that follow it. */

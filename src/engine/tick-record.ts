@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto"
 import { closeSync, fstatSync, openSync, readSync } from "node:fs"
 import type { Contract } from "../contract/types"
-import type { RunState, TranscriptCursor } from "./state"
+import { account, type RunState, type TranscriptCursor } from "./state"
 import { GitOutputOverflow } from "../util/git"
 
 /** What a Stop-time observer can see, injected so the recorder is testable. */
@@ -239,7 +239,7 @@ export async function recordTurn(state: RunState, _contract: Contract, inputs: R
   state.counters.noProgress = progress ? 0 : Math.max(0, quiet) + (unseen ? 0 : 1)
   state.pending = undefined
   state.turnFacts = { tools: mined?.toolCalls ?? 0, goalCalls: progressRecorded ? 1 : 0, stepsChanged: false, progressRecorded }
-  state.updatedAt = inputs.now ?? Date.now()
+  account(state, inputs.now ?? Date.now())
   state.activity = { kind: "turn", since: state.updatedAt, detail: "tick" }
   return { turn: state.turn, changed, progress, claimHonoured, ...(mined ? { mined } : {}), couldNotSee }
 }

@@ -37,7 +37,8 @@ function project(slugs = ["move-me"]) {
   const root = mkdtempSync(join(tmpdir(), "ocg-t428-"))
   dirs.push(root)
   const home = join(root, ".home")
-  const env: Record<string, string> = { PATH: process.env.PATH ?? "", HOME: home, CLAUDE_CONFIG_DIR: join(home, "claude"), CODEX_HOME: join(home, "codex"), GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@test.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@test.invalid" }
+  // T440: an aged run must not depend on when the computer the tests run on was started.
+  const env: Record<string, string> = { NODE_ENV: "test", OCGOAL_BOOTED_AT: "0", PATH: process.env.PATH ?? "", HOME: home, CLAUDE_CONFIG_DIR: join(home, "claude"), CODEX_HOME: join(home, "codex"), GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@test.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@test.invalid" }
   mkdirSync(home, { recursive: true })
   writeFileSync(join(root, ".gitignore"), ".home\n")
   const codexHooks = join(home, "codex", "hooks.json")

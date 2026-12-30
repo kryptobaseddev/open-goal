@@ -1,7 +1,7 @@
 // The server→TUI view (`GoalView`) and the `/goal status`, `/goal list` and Timeline text, built from run state. Pure: no host effect, no Bun.
 import type { Contract } from "../contract/types"
 import type { GoalSummary, GoalTarget, GoalView } from "../rpc"
-import { budgetUse, decidedNote, type RunState } from "../engine/state"
+import { budgetUse, decidedNote, sinceActive, type RunState } from "../engine/state"
 import { isExternalWait, waitUntil } from "../engine/goal-wait"
 import type { Store } from "../engine/store"
 import { cleoRollupSummary, type CleoRollup } from "../engine/cleo-rollup"
@@ -21,7 +21,8 @@ export function timelineOf(store: Store, state: RunState) {
 }
 
 export function buildGoalView({ state, contract, timeline, awaitingUser, store }: { state: RunState; contract: Contract; timeline: GoalView["timeline"]; awaitingUser: boolean; store: Store }): GoalView {
-  const use = budgetUse(state, contract)
+  const now = Date.now()
+  const use = budgetUse(state, contract, now)
   const workstreams = workstreamRows(contract, state.workstreams)
   const all = [...contract.criteria.map((c) => ({ c, invariant: false })), ...contract.invariants.map((c) => ({ c, invariant: true }))]
   return {
@@ -39,7 +40,8 @@ export function buildGoalView({ state, contract, timeline, awaitingUser, store }
     turn: state.turn,
     timeline,
     activeMs: state.activeMs,
-    activeSince: state.activeSince,
+    // T440: what the panel counts from, with the time the computer was off left out.
+    activeSince: state.activeSince === null ? null : now - sinceActive(state, now),
     usage: { tokens: state.usage.tokens, cost: state.usage.cost },
     budget: use.parts,
     budgetRatio: use.ratio,
