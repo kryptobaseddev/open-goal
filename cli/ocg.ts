@@ -66,7 +66,8 @@ import { TERMINAL_HANDLE, tickAdapter } from "../src/engine/harness"
 import { driveReport } from "../src/engine/drive"
 import { announceAfterWrite, Store } from "../src/engine/store"
 import { Registry } from "../src/engine/registry"
-import { budgetHoldRefusal, isTerminal, modelCan, newestRun, opencodeDriven, ownerCan, resumeRunState, setStatus, type RunState } from "../src/engine/state"
+import { budgetHoldRefusal, isTerminal, modelCan, newestRun, opencodeDriven, ownerCan, pausedByEngine, pauseSaid, resumeRunState, setStatus, type RunState } from "../src/engine/state"
+import { holderOf } from "../src/engine/takeover"
 import { lockedContract } from "../src/engine/locked-contract"
 import { AmendmentStore, stagedAmendmentRefusal } from "../src/engine/amendments"
 import { ownerStatePath, ownerStateReadPaths } from "../src/engine/owner-state"
@@ -815,20 +816,24 @@ if (sub === "resume") {
   }
   const staged = stagedAmendmentRefusal(reviews, slug)
   if (staged) refuseResume(staged, state.runId)
-  if (state.status !== "budget_limited" && state.status !== "backstop_limited") {
+  // T433: a pause the engine made (a stall, a provider or host fault) is nobody's decision, so it is lifted here too.
+  const lifted = pausedByEngine(state) ? pauseSaid(state) : undefined
+  if (!lifted && state.status !== "budget_limited" && state.status !== "backstop_limited") {
     const why = ownerCan(state, "resume")
     if (why) refuseResume(`${why}; use /goal resume ${slug} in its session`, state.runId)
-    refuseResume(`ocg resume lifts only a budget_limited or backstop_limited hold after a confirmed amendment; goal "${slug}" is ${state.status === "paused" ? "paused by the owner" : state.status} — use /goal resume ${slug} in its session`, state.runId)
+    refuseResume(`ocg resume lifts only a pause the engine made, and a budget_limited or backstop_limited hold after a confirmed amendment; goal "${slug}" is ${state.status === "paused" ? pauseSaid(state) : state.status} — use /goal resume ${slug} in its session`, state.runId)
   }
   const contract = lockedContract(store, new Map(), state)
-  const refusal = budgetHoldRefusal(state, contract)
+  if (lifted && !contract) refuseResume(`the contract goal "${slug}" was locked with cannot be read here; restore the goal from its export first`, state.runId)
+  const refusal = lifted ? undefined : budgetHoldRefusal(state, contract)
   if (refusal) refuseResume(refusal, state.runId)
   resumeRunState(state)
   const written = store.writeRun(state)
   if (!written.written) refuseResume(`the run record changed while resuming (${written.reason}); nothing was changed; read status and try again`, state.runId)
-  store.ledger(slug, { type: "resumed", by: "owner", source: "ocg-resume", lock: state.lock, turn: state.turn })
-  console.error(`ocg resume: resumed ${slug} (run ${state.runId})`)
-  writeStdout(`${JSON.stringify({ ok: true, slug, runId: state.runId, status: state.status })}\n`)
+  store.ledger(slug, { type: "resumed", by: lifted ? "agent" : "owner", source: "ocg-resume", lock: state.lock, turn: state.turn, ...(lifted ? { lifted } : {}) })
+  const holder = holderOf(state)
+  console.error(`ocg resume: resumed ${slug} (run ${state.runId})${lifted ? `; it was ${lifted}. ${holder.harness} session ${holder.sessionID} goes on with it at its next Stop; from another session: cleo-goal takeover ${slug}` : ""}`)
+  writeStdout(`${JSON.stringify({ ok: true, slug, runId: state.runId, status: state.status, ...(lifted ? { lifted, holder } : {}) })}\n`)
   process.exit(0)
 }
 

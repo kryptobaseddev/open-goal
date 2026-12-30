@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.15.3 — 2026-12-30
+
+### Fixed
+
+- **A goal that stalled runs again in every harness (T433, #242).** After three turns without a visible change the engine pauses a goal. Outside OpenCode nothing could lift that, so the goal was dead: `takeover` left it paused and `resume` said the owner had paused it. Both now lift a pause the engine made (a stall, a provider or host fault), start the count of quiet turns anew, and say who paused it and why (`lifted`). A pause a person made stays. A turn whose Stop hook was killed before it answered no longer counts as quiet.
+- **A take-over says when the goal would stand still (T433, #242).** When CLEO's Stop hook is missing in the new harness, or Codex does not trust it yet, `limits` says so and names the fix.
+
 ## 0.15.2 — 2026-12-30
 
 ### Fixed

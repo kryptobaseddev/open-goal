@@ -769,7 +769,10 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     progress: record.progress,
     noProgress: live.counters.noProgress,
   })
+  // T433: written with a quiet turn and cleared with the answer to it (the decision's own write), so a kill in between shows at the next Stop.
+  if (live.counters.noProgress > 0) live.unanswered = true
   if (!write(live, recorded)) return { stdout: HOLD, log, harness }
+  live.unanswered = undefined
   log.push(`recorded turn ${record.turn} for ${live.slug} (${record.progress ? "progress" : "no progress"}${record.claimHonoured ? ", claim honoured" : ""})`)
   for (const gap of record.couldNotSee) log.push(`could not see ${gap}`)
 
@@ -803,6 +806,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       : undefined
   const canContinue = adapter.capabilities.continuation && !driverMismatch
   const refuse = (tail: TailKind): TickResult => {
+    write(live)
     if (driverMismatch) {
       deps.store.ledger(live.slug, { type: "driver-mismatch", turn: live.turn, kind: tail, recorded: recordedDriver, declared: declared?.driver?.kind ?? null, ...(declared?.error ? { error: declared.error } : {}), text: driverMismatch, source: "tick" })
       log.push(driverMismatch)

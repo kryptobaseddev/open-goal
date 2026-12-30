@@ -5,15 +5,12 @@ import { missingCapabilities, unsupportedCapability } from "./capabilities"
 import type { HarnessAdapter } from "./harness"
 import { lockedContract } from "./locked-contract"
 import { processAlive } from "./owner-reviews"
-import { account, isActive, isTerminal, opencodeDriven, resumeRunState, type RunState } from "./state"
+import { account, isActive, isTerminal, opencodeDriven, resumeRunState, type RunState, pausedByEngine, pauseSaid } from "./state"
 import type { LedgerInput, Store } from "./store"
 import { verifyingTickGone } from "./tick"
 
 /** A holder that wrote to its run this recently may still be working: it is replaced only when the caller names it. */
 export const HOLDER_QUIET_MS = 30 * 60_000
-
-/** Pauses no person asked for: the process or its provider stopped. A new session may simply go on. */
-const TECHNICAL_PAUSE = /^(host restarted|provider usage limit|interrupted: host evicted)/
 
 export type TakeoverCode =
   | "E_TAKEOVER_NO_GOAL"
@@ -40,6 +37,8 @@ export type TakeoverResult =
       changed: boolean
       /** The goal was stopped for a technical reason and runs again. */
       resumed: boolean
+      /** Who had stopped it and why, when it runs again. */
+      lifted?: string
       /** Time no session worked on the goal, left out of its wall budget. */
       idleMs: number
       /** What this harness cannot do for the goal, one sentence each. */
@@ -112,7 +111,8 @@ export function takeOver(request: TakeoverRequest): TakeoverResult {
   const forbidden = unmet.find((need) => need.capability === "humanApproval")
   if (forbidden) return refuse("E_TAKEOVER_CAPABILITY", unsupportedCapability(adapter, forbidden))
 
-  const resumed = run.status === "paused" && TECHNICAL_PAUSE.test(run.reason ?? "")
+  const resumed = pausedByEngine(run)
+  const lifted = resumed ? pauseSaid(run) : undefined
   // A goal nobody worked on spends no wall time: the clock stops at the holder's last write.
   const idleMs = isActive(run.status) && run.activeSince !== null && quietMs >= HOLDER_QUIET_MS ? quietMs : 0
   const limits = unmet.map((need) => unsupportedCapability(adapter, need))
@@ -139,9 +139,9 @@ export function takeOver(request: TakeoverRequest): TakeoverResult {
       { type: "harness", name: identity.name, version: identity.version, capabilities: identity.capabilities, source: "takeover", from: holder.harness, sessionID, runId: run.runId },
     )
   }
-  if (resumed || (same && idleMs)) events.push({ type: "resumed", by: "agent", source: "ocg-takeover", lock: run.lock, turn: run.turn, idleMs })
+  if (resumed || (same && idleMs)) events.push({ type: "resumed", by: "agent", source: "ocg-takeover", lock: run.lock, turn: run.turn, idleMs, ...(lifted ? { lifted } : {}) })
   const written = store.writeRun(run)
   if (!written.written) return refuse("E_TAKEOVER_STALE", `the run changed while it was being taken over (${written.reason}); nothing was changed, try again`)
   for (const event of events) store.ledger(slug, event)
-  return { ok: true, run, from: holder, changed: true, resumed, idleMs, limits }
+  return { ok: true, run, from: holder, changed: true, resumed, ...(lifted ? { lifted } : {}), idleMs, limits }
 }

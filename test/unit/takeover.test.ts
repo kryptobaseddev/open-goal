@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { importGoal } from "../../src/cli/import"
 import { callerOf } from "../../src/cli/takeover"
 import { Store } from "../../src/engine/store"
@@ -34,6 +34,12 @@ function project(slugs = ["move-me"]) {
   const env: Record<string, string> = { PATH: process.env.PATH ?? "", HOME: home, CLAUDE_CONFIG_DIR: join(home, "claude"), CODEX_HOME: join(home, "codex"), GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@test.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@test.invalid" }
   mkdirSync(home, { recursive: true })
   writeFileSync(join(root, ".gitignore"), ".home\n")
+  const codexHooks = join(home, "codex", "hooks.json")
+  const stopHook = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "cleo hook stop" }] }] } })
+  for (const [file, text] of [[join(home, "claude", "settings.json"), stopHook], [codexHooks, stopHook], [join(home, "codex", "config.toml"), `[hooks.state.${JSON.stringify(`${codexHooks}:stop:0:0`)}]\ntrusted_hash = "x"\n`]] as const) {
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, text)
+  }
   const dir = (slug: string) => join(root, ".cleo", "goals", slug)
   for (const slug of slugs) {
     mkdirSync(dir(slug), { recursive: true })
@@ -186,6 +192,81 @@ describe("cleo-goal takeover (T428)", () => {
       if (status === "paused") expect(taken.json.next).toContain(reason)
     }
   }, 120_000)
+
+  for (const name of ["claude", "codex", "antigravity", "kimi"] as const)
+    test(`a goal that stalled in ${name} runs again by a take-over and by resume, and counts its quiet turns anew (T433)`, () => {
+      for (const way of ["takeover", "same session", "resume"] as const) {
+        const f = project()
+        // Kimi cannot start a goal, only take one over
+        if (name === "kimi") {
+          f.start("codex", "first")
+          expect(f.bin(["takeover", "move-me", "--from", "first"], f.shell(name, "old")).code).toBe(0)
+        } else f.start(name, "old")
+        let stops = 0
+        while (f.run().status === "running" && stops < 10) { f.stop(name, "old"); stops++ }
+        const stalled = f.run()
+        expect([stalled.status, stalled.reason?.startsWith("stalled: ")]).toEqual(["paused", true])
+        const said = `paused by the engine, not by a person (${stalled.reason})`
+        const session = way === "takeover" ? "new" : "old"
+        const args = way === "resume" ? ["resume", "move-me"] : way === "takeover" ? ["takeover", "move-me", "--from", "old"] : ["takeover", "move-me"]
+        const lifted = f.bin(args, f.shell(name, session))
+        expect([lifted.code, lifted.json.status, lifted.json.lifted], lifted.err).toEqual([0, "running", said])
+        if (way !== "resume") expect(lifted.json.next).toContain(said)
+        expect(f.run().counters).toEqual({ noProgress: 0, failures: 0 })
+        expect(JSON.parse(f.ledger().trim().split("\n").findLast((line) => line.includes('"type":"resumed"'))!)).toMatchObject({ by: "agent", lifted: said })
+        // the next quiet turn is the first of a new count, and the goal goes on
+        f.stop(name, session)
+        expect([f.run().status, f.run().counters.noProgress, f.run().turn]).toEqual(["running", 1, stalled.turn + 1])
+      }
+    }, 120_000)
+
+  test("a take-over says when the harness's Stop hook is missing or not trusted, so the goal would stand still (T433)", () => {
+    for (const [name, file, says] of [["claude", "claude/settings.json", "cleo goal install --harness claude"], ["codex", "codex/hooks.json", "cleo goal install --harness codex"], ["codex", "codex/config.toml", "open /hooks in Codex"]] as const) {
+      const f = project()
+      f.start("claude", "old")
+      rmSync(join(f.root, ".home", file))
+      const taken = f.bin(["takeover", "move-me", "--from", "old"], f.shell(name, "new"))
+      expect(taken.code, taken.err).toBe(0)
+      expect(taken.json.limits).toEqual([expect.stringContaining(says)])
+      expect(taken.json.next).toContain("Read the limits first.")
+    }
+  }, 60_000)
+
+  test("resume keeps a pause a person made, and says who made it (T433)", () => {
+    for (const [reason, who] of [["paused by you", "paused by the owner (paused by you)"], ["interrupted by you (Esc)", "paused by the owner (interrupted by you (Esc))"], ["amendment staged; awaiting owner review", "paused and waits for a decision (amendment staged; awaiting owner review)"]] as const) {
+      const f = project()
+      f.start("codex", "s")
+      f.edit((run) => Object.assign(run, { status: "paused", reason, activeSince: null }))
+      const before = f.run()
+      const refused = f.bin(["resume", "move-me"], f.shell("codex", "s"))
+      expect([refused.code, refused.json.ok]).toEqual([1, false])
+      expect(refused.json.reason).toContain(who)
+      expect(f.run()).toEqual(before)
+      expect(f.bin(["takeover", "move-me", "--from", "s"], f.shell("claude", "n")).json).toMatchObject({ status: "paused", resumed: false, next: expect.stringContaining(who) })
+    }
+  }, 60_000)
+
+  test("a turn whose Stop hook was killed before it answered is not a quiet turn (T433)", async () => {
+    const f = project()
+    f.start("claude", "s")
+    // the hook is stopped for good right after it wrote its turn: the first write that carries the mark
+    const preload = join(f.root, ".home", "kill.cjs")
+    writeFileSync(preload, `const fs = require("node:fs"); const rename = fs.renameSync
+fs.renameSync = (from, to) => { rename(from, to); if (String(to).endsWith("run.json") && fs.readFileSync(to, "utf8").includes('"unanswered": true')) process.kill(process.pid, "SIGKILL") }
+require("node:module").syncBuiltinESMExports()`)
+    const killed = () => spawnSync("node", ["--require", preload, CLI, "tick"], { cwd: f.root, env: f.shell("claude", "s"), input: JSON.stringify({ hook_event_name: "Stop", session_id: "s" }), encoding: "utf8" })
+    f.stop("claude", "s")
+    const turn = f.run().turn
+    for (let i = 1; i <= 6; i++) {
+      expect(killed().signal).toBe("SIGKILL")
+      expect([f.run().status, f.run().turn, f.run().unanswered]).toEqual(["running", turn + i, true])
+      expect(f.run().counters.noProgress).toBeLessThanOrEqual(2)
+    }
+    // answered Stops still count, so a real stall still stops the goal
+    let answered = 0
+    while (f.run().status === "running" && answered < 5) { f.stop("claude", "s"); answered++ }
+    expect([f.run().status, f.run().unanswered, answered]).toEqual(["paused", undefined, 2])
+  }, 60_000)
 
   test("refusals name what is wrong and write nothing", () => {
     const f = project(["one", "two"])

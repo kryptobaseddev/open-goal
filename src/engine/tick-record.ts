@@ -232,7 +232,11 @@ export async function recordTurn(state: RunState, _contract: Contract, inputs: R
 
   const progressRecorded = reported || progressCall
   const progress = changed || progressRecorded
-  state.counters.noProgress = progress ? 0 : (state.counters.noProgress ?? 0) + (unseen ? 0 : 1)
+  // T433: the last Stop recorded its turn and was killed before it answered, so nobody told the agent to go on: that turn was not a quiet one.
+  const quiet = (state.counters.noProgress ?? 0) - (state.unanswered ? 1 : 0)
+  if (state.unanswered) couldNotSee.push("the last Stop hook's answer (it was killed; the turn it recorded does not count as quiet)")
+  state.unanswered = undefined
+  state.counters.noProgress = progress ? 0 : Math.max(0, quiet) + (unseen ? 0 : 1)
   state.pending = undefined
   state.turnFacts = { tools: mined?.toolCalls ?? 0, goalCalls: progressRecorded ? 1 : 0, stepsChanged: false, progressRecorded }
   state.updatedAt = inputs.now ?? Date.now()

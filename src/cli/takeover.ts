@@ -3,13 +3,15 @@ import { spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
 import { OCG_CLAIM_COMMAND, renderSystemBlock, unreadNote } from "../contract/provider"
 import { adapterFor, HARNESS_NAMES, type HarnessAdapter, type HarnessName, tickAdapter, withDeclaredDriver } from "../engine/harness"
-import type { RunState } from "../engine/state"
+import { pauseSaid, type RunState } from "../engine/state"
 import { Store } from "../engine/store"
 import { resolveStoreRoots } from "../engine/store-root"
+import { TICK_LIMITS } from "../engine/tick"
 import { type Holder, holderOf, openRuns, takeOver, type TakeoverCode } from "../engine/takeover"
 import { lockedText, ownerWords } from "./export"
 import { readLockedContract } from "./goal-state"
 import { interruptedImports } from "./import"
+import { stopHookOf } from "./stop-hook"
 import { harnessSessionFromEnv } from "./worker-session"
 
 type Env = Record<string, string | undefined>
@@ -80,10 +82,11 @@ const SETTLE: Partial<Record<RunState["status"], (slug: string) => string>> = {
 }
 
 /** What to do now, in one or two sentences. */
-function nextStep(run: RunState, limits: string[]): string {
+function nextStep(run: RunState, limits: string[], lifted?: string): string {
+  if (lifted) return `The goal was ${lifted}; it runs again. ${lifted.includes("(stalled") ? `After ${TICK_LIMITS.stallTurns} turns without a changed file or a progress note it stops again. ` : ""}${nextStep(run, limits)}`
   if (run.status === "waiting") return `The goal waits on something outside${run.wait?.reason ? ` (${run.wait.reason})` : ""}. When that ends the goal is set running, and this session goes on with it at its next prompt.`
   const settle = SETTLE[run.status]
-  if (settle) return `You hold the goal, but it is ${run.status}${run.reason ? ` (${run.reason})` : ""} and does not run until that is settled. ${settle(run.slug)}`
+  if (settle) return `You hold the goal, but it is ${run.status === "paused" ? pauseSaid(run) : `${run.status}${run.reason ? ` (${run.reason})` : ""}`} and does not run until that is settled. ${settle(run.slug)}`
   const step = run.progress?.next ? `Go on with: ${run.progress.next}` : "Go on with the first criterion below that is not proven."
   return `${step} When every criterion holds: ${OCG_CLAIM_COMMAND}${limits.length ? " Read the limits first." : ""}`
 }
@@ -106,6 +109,9 @@ export function takeoverCommand(input: { store: Store; env: Env; slug?: string; 
   // The Stop hook looks for the goal in the directory the session works in.
   if (input.startedIn && resolveStoreRoots(input.startedIn).goals !== store.roots.goals)
     limits.push(`This session works in ${input.startedIn}, and its turns continue only a goal of that directory. Work in ${store.roots.root} for the goal to be driven.`)
+  // T433: without its Stop hook the goal would stand still here without a word.
+  const hook = caller.adapter.capabilities.continuation ? stopHookOf(caller.adapter.name, input.startedIn ?? store.roots.root, input.env) : undefined
+  if (hook?.state === "missing" || hook?.trust === "awaiting") limits.push(hook.note)
   const { contract, unread } = readLockedContract(store, run)
   if (unread) limits.push(unreadNote(unread))
   const criteria = [...(contract?.criteria ?? []), ...(contract?.invariants ?? [])].map(({ id, statement }) => {
@@ -131,7 +137,8 @@ export function takeoverCommand(input: { store: Store; env: Env; slug?: string; 
     ...(run.progress ? { progress: run.progress } : {}),
     ...(run.blocker ? { blocker: run.blocker } : {}),
     ...(run.claim ? { claim: run.claim } : {}),
-    next: nextStep(run, limits),
+    ...(result.lifted ? { lifted: result.lifted } : {}),
+    next: nextStep(run, limits, result.lifted),
     ...(contract ? { ownerText: ownerWords(lockedText(store.locate(run.slug), run) ?? "") ?? contract.intent.verbatim, outcome: contract.outcome, brief: renderSystemBlock(contract, run.lock, store.roots.goalsRel, { tools: false }) } : {}),
   }
 }
