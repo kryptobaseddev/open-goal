@@ -6,7 +6,7 @@ import { lockOf, parseContract } from "../../src/contract/parse"
 import { OPENCODE_ADAPTER } from "../../src/engine/harness"
 import { initialRun } from "../../src/engine/state"
 import { GoalApp } from "../../src/server/app"
-import { isProtected } from "../../src/util/git"
+import { isProtected, unguarded, unguardedNote } from "../../src/util/git"
 import { verifyClaim } from "../../src/verify/pipeline"
 import { fakeHost } from "./fake-host"
 
@@ -31,18 +31,37 @@ protect:
   - oracle.txt: the owner's answer, do not touch
   - ./docs/**: "written by the owner: all of it"
   - plain.txt
+  - folder
 criteria:
   - {id: C1, statement: s, check: {kind: file, path: status.txt}}
 `
 const contract = parseContract(TEXT, { slug: "g", decisions: [] }).contract!
-const FILES = ["oracle.txt", "docs/a/b.md", "plain.txt", "status.txt", "oracle.txt.bak"]
+const FILES = ["oracle.txt", "docs/a/b.md", "plain.txt", "folder/in/side.txt", "status.txt", "oracle.txt.bak"]
 
 test("the path before the colon is protected; an entry without a note matches what it did", () => {
-  expect(FILES.filter((file) => isProtected(file, contract.protect))).toEqual(["oracle.txt", "docs/a/b.md", "plain.txt"])
+  expect(FILES.filter((file) => isProtected(file, contract.protect))).toEqual(["oracle.txt", "docs/a/b.md", "plain.txt", "folder/in/side.txt"])
   expect(isProtected("a:b", ["a:b"])).toBe(true)
   expect(isProtected("a", ["a:b"])).toBe(false)
   expect(isProtected("a: b", ["a: b"])).toBe(true)
   expect(isProtected("a", [])).toBe(false)
+})
+
+test("a plain folder guards what is in it, and an entry that matches no file is named (T434)", () => {
+  const entries = ["src/keep", "docs/", "lib: all of it", "src/*.ts", "ignored.txt", "Do not edit: src/a.ts", "src/a.ts, docs/x.md: note", "gone/**", "missing.txt"]
+  const dir = join(root, "t434")
+  mkdirSync(join(dir, "src", "keep", "deep"), { recursive: true })
+  mkdirSync(join(dir, "docs"))
+  mkdirSync(join(dir, "lib"))
+  for (const file of ["src/keep/deep/a.ts", "src/keeper.ts", "src/a.ts", "docs/ü x.md", "lib/l.ts", "ignored.txt"]) writeFileSync(join(dir, file), "x")
+  writeFileSync(join(dir, ".gitignore"), "ignored.txt\n")
+  expect(["src/keep/deep/a.ts", "docs/ü x.md", "lib/l.ts", "src/keeper.ts"].map((file) => isProtected(file, entries.slice(0, 3)))).toEqual([true, true, true, false])
+  // a pattern says itself how deep it goes
+  expect([["src/a.ts", "src/*"], ["src/keep/deep/a.ts", "src/*"], ["lib/l.ts", "*"], ["a.md", "*"], ["src/keep/deep/a.ts", "src/**"]].map(([file, entry]) => isProtected(file!, [entry!]))).toEqual([true, false, false, true, true])
+  Bun.spawnSync(["git", "init", "-q"], { cwd: dir })
+  expect(unguarded(dir, entries)).toEqual(["Do not edit: src/a.ts", "src/a.ts, docs/x.md: note", "gone/**", "missing.txt"])
+  expect(unguarded(dir, entries.slice(0, 5))).toEqual([])
+  expect(unguardedNote([])).toBe("")
+  rmSync(dir, { recursive: true })
 })
 
 test("the edit guard refuses it", async () => {
@@ -66,12 +85,13 @@ test("the edit guard refuses it", async () => {
   }
   const result: string[] = []
   for (const file of FILES) if (await refused(file)) result.push(file)
-  expect(result).toEqual(["oracle.txt", "docs/a/b.md", "plain.txt"])
+  expect(result).toEqual(["oracle.txt", "docs/a/b.md", "plain.txt", "folder/in/side.txt"])
 })
 
 test("verification finds a change to it", async () => {
   git("init", "-q", "-b", "main")
   mkdirSync(join(root, "docs", "a"), { recursive: true })
+  mkdirSync(join(root, "folder", "in"), { recursive: true })
   for (const file of FILES) writeFileSync(join(root, file), "v1\n")
   git("add", "-A")
   git("commit", "-q", "-m", "base")
@@ -80,5 +100,6 @@ test("verification finds a change to it", async () => {
   writeFileSync(join(root, "status.txt"), "v2\n")
   expect(await integrity()).toEqual([])
   writeFileSync(join(root, "oracle.txt"), "v2\n")
-  expect(await integrity()).toEqual([expect.stringContaining("protected paths were modified: oracle.txt.")])
+  writeFileSync(join(root, "folder", "in", "side.txt"), "v2\n")
+  expect(await integrity()).toEqual([expect.stringContaining("protected paths were modified: folder/in/side.txt, oracle.txt.")])
 })

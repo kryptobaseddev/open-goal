@@ -2,10 +2,16 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { importGoal } from "../../src/cli/import"
 import { callerOf } from "../../src/cli/takeover"
+import { renderSystemBlock } from "../../src/contract/provider"
+import { AmendmentStore } from "../../src/engine/amendments"
+import { adapterFor } from "../../src/engine/harness"
+import { ownerStatePath } from "../../src/engine/owner-state"
+import { repairRunState } from "../../src/engine/run-recovery"
 import { Store } from "../../src/engine/store"
+import { takeOver } from "../../src/engine/takeover"
 import type { RunState } from "../../src/engine/state"
 
 // T428: a goal goes from one harness session to another through the built bin, with the old harness gone, and nothing is lost.
@@ -34,6 +40,12 @@ function project(slugs = ["move-me"]) {
   const env: Record<string, string> = { PATH: process.env.PATH ?? "", HOME: home, CLAUDE_CONFIG_DIR: join(home, "claude"), CODEX_HOME: join(home, "codex"), GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@test.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@test.invalid" }
   mkdirSync(home, { recursive: true })
   writeFileSync(join(root, ".gitignore"), ".home\n")
+  const codexHooks = join(home, "codex", "hooks.json")
+  const stopHook = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "cleo hook stop" }] }] } })
+  for (const [file, text] of [[join(home, "claude", "settings.json"), stopHook], [codexHooks, stopHook], [join(home, "codex", "config.toml"), `[hooks.state.${JSON.stringify(`${codexHooks}:stop:0:0`)}]\ntrusted_hash = "x"\n`]] as const) {
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, text)
+  }
   const dir = (slug: string) => join(root, ".cleo", "goals", slug)
   for (const slug of slugs) {
     mkdirSync(dir(slug), { recursive: true })
@@ -187,6 +199,106 @@ describe("cleo-goal takeover (T428)", () => {
     }
   }, 120_000)
 
+  for (const name of ["claude", "codex", "antigravity", "kimi"] as const)
+    test(`a goal that stalled in ${name} runs again by a take-over and by resume, and counts its quiet turns anew (T433)`, () => {
+      for (const way of ["takeover", "same session", "resume"] as const) {
+        const f = project()
+        // Kimi cannot start a goal, only take one over
+        if (name === "kimi") {
+          f.start("codex", "first")
+          expect(f.bin(["takeover", "move-me", "--from", "first"], f.shell(name, "old")).code).toBe(0)
+        } else f.start(name, "old")
+        let stops = 0
+        while (f.run().status === "running" && stops < 10) { f.stop(name, "old"); stops++ }
+        const stalled = f.run()
+        expect([stalled.status, stalled.reason?.startsWith("stalled: ")]).toEqual(["paused", true])
+        const said = `paused by the engine, not by a person (${stalled.reason})`
+        const session = way === "takeover" ? "new" : "old"
+        const args = way === "resume" ? ["resume", "move-me"] : way === "takeover" ? ["takeover", "move-me", "--from", "old"] : ["takeover", "move-me"]
+        const lifted = f.bin(args, f.shell(name, session))
+        expect([lifted.code, lifted.json.status, lifted.json.lifted], lifted.err).toEqual([0, "running", said])
+        if (way !== "resume") expect(lifted.json.next).toContain(said)
+        expect(f.run().counters).toEqual({ noProgress: 0, failures: 0 })
+        expect(JSON.parse(f.ledger().trim().split("\n").findLast((line) => line.includes('"type":"resumed"'))!)).toMatchObject({ by: "agent", lifted: said })
+        // the next quiet turn is the first of a new count, and the goal goes on
+        f.stop(name, session)
+        expect([f.run().status, f.run().counters.noProgress, f.run().turn]).toEqual(["running", 1, stalled.turn + 1])
+      }
+    }, 120_000)
+
+  test("a take-over says when the harness's Stop hook is missing or not trusted, so the goal would stand still (T433)", () => {
+    for (const [name, file, says] of [["claude", "claude/settings.json", "cleo goal install --harness claude"], ["codex", "codex/hooks.json", "cleo goal install --harness codex"], ["codex", "codex/config.toml", "open /hooks in Codex"]] as const) {
+      const f = project()
+      f.start("claude", "old")
+      rmSync(join(f.root, ".home", file))
+      const taken = f.bin(["takeover", "move-me", "--from", "old"], f.shell(name, "new"))
+      expect(taken.code, taken.err).toBe(0)
+      expect(taken.json.limits).toEqual([expect.stringContaining(says)])
+      expect(taken.json.next).toContain("Read the limits first.")
+    }
+  }, 60_000)
+
+  test("resume keeps a pause a person made, and says who made it (T433)", () => {
+    for (const [reason, who] of [["paused by you", "paused by the owner (paused by you)"], ["interrupted by you (Esc)", "paused by the owner (interrupted by you (Esc))"], ["amendment staged; awaiting owner review", "paused and waits for a decision (amendment staged; awaiting owner review)"], ["run state was repaired from its own ledger and evidence; resume when ready", "paused and waits for a decision (run state was repaired"]] as const) {
+      const f = project()
+      f.start("codex", "s")
+      f.edit((run) => Object.assign(run, { status: "paused", reason, activeSince: null }))
+      const before = f.run()
+      const refused = f.bin(["resume", "move-me"], f.shell("codex", "s"))
+      expect([refused.code, refused.json.ok]).toEqual([1, false])
+      expect(refused.json.reason).toContain(who)
+      expect(f.run()).toEqual(before)
+      expect(f.bin(["takeover", "move-me", "--from", "s"], f.shell("claude", "n")).json).toMatchObject({ status: "paused", resumed: false, next: expect.stringContaining(who) })
+    }
+  }, 60_000)
+
+  test("an owner's pause survives a damaged run.json: the repaired goal is not lifted (T433)", () => {
+    const f = project()
+    f.start("codex", "s")
+    f.edit((run) => Object.assign(run, { status: "paused", reason: "paused by you", activeSince: null }))
+    const store = new Store(f.root)
+    writeFileSync(join(f.dir("move-me"), "run.json"), "{ damaged")
+    const repaired = repairRunState({ store, notice: () => {} } as unknown as Parameters<typeof repairRunState>[0], "move-me", "{ damaged", [])
+    expect(repaired?.reason).toStartWith("run state was repaired")
+    expect(f.bin(["resume", "move-me"], f.shell("codex", "s")).code).toBe(1)
+    expect(f.bin(["takeover", "move-me", "--from", "s"], f.shell("claude", "n")).json).toMatchObject({ ok: true, status: "paused", resumed: false })
+    expect(f.run().status).toBe("paused")
+  }, 60_000)
+
+  test("a stall is not lifted while the owner has an open review of a changed contract (T433)", () => {
+    const f = project()
+    f.start("codex", "s")
+    f.edit((run) => Object.assign(run, { status: "paused", reason: "stalled: no change the host could see for 3 turns", activeSince: null }))
+    const run = f.run()
+    const store = new Store(f.root)
+    new AmendmentStore(ownerStatePath(f.root, store.roots, ".owner-amendments.json")).create({ slug: "move-me", runId: run.runId, lock: run.lock, sessionID: "s", targetSessionID: "s", nextText: goalText("move-me").replace("both files exist", "changed"), nextLock: "b".repeat(64), summary: "change" } as never)
+    const taken = f.bin(["takeover", "move-me", "--from", "s"], f.shell("claude", "n"))
+    expect(taken.json, taken.err).toMatchObject({ ok: true, status: "paused", resumed: false, limits: [expect.stringContaining("unresolved staged amendment")] })
+    expect(f.bin(["resume", "move-me"], f.shell("claude", "n")).json.reason).toContain("unresolved staged amendment")
+  }, 60_000)
+
+  test("a turn whose Stop hook was killed before it answered is not a quiet turn (T433)", async () => {
+    const f = project()
+    f.start("claude", "s")
+    // the hook is stopped for good right after it wrote its turn: the first write that carries the mark
+    const preload = join(f.root, ".home", "kill.cjs")
+    writeFileSync(preload, `const fs = require("node:fs"); const rename = fs.renameSync
+fs.renameSync = (from, to) => { rename(from, to); if (String(to).endsWith("run.json") && fs.readFileSync(to, "utf8").includes('"unanswered": true')) process.kill(process.pid, "SIGKILL") }
+require("node:module").syncBuiltinESMExports()`)
+    const killed = () => spawnSync("node", ["--require", preload, CLI, "tick"], { cwd: f.root, env: f.shell("claude", "s"), input: JSON.stringify({ hook_event_name: "Stop", session_id: "s" }), encoding: "utf8" })
+    f.stop("claude", "s")
+    const turn = f.run().turn
+    for (let i = 1; i <= 6; i++) {
+      expect(killed().signal).toBe("SIGKILL")
+      expect([f.run().status, f.run().turn, f.run().unanswered]).toEqual(["running", turn + i, true])
+      expect(f.run().counters.noProgress).toBeLessThanOrEqual(2)
+    }
+    // answered Stops still count, so a real stall still stops the goal
+    let answered = 0
+    while (f.run().status === "running" && answered < 5) { f.stop("claude", "s"); answered++ }
+    expect([f.run().status, f.run().unanswered, answered]).toEqual(["paused", undefined, 2])
+  }, 60_000)
+
   test("refusals name what is wrong and write nothing", () => {
     const f = project(["one", "two"])
     writeFileSync(join(f.dir("two"), "goal.yaml"), goalText("two").replace("both files exist", "a report is sent").replace("The owner's words, kept", "Something else").replaceAll("one.txt", "three.txt").replaceAll("two.txt", "four.txt"))
@@ -225,9 +337,52 @@ describe("cleo-goal takeover (T428)", () => {
     const f = project()
     f.start("claude", "old")
     const names = ["x", "y", "z"]
-    const results = await Promise.all(names.map((session) => new Promise<number | null>((done) => spawn("node", [CLI, "takeover", "move-me", "--from", "old"], { cwd: f.root, env: f.shell("codex", session), stdio: "ignore" }).once("exit", done))))
-    expect(results.filter((code) => code === 0)).toHaveLength(1)
-    expect(f.run().bound?.sessionID).toBe(names[results.indexOf(0)]!)
+    const results = await Promise.all(names.map((session) => new Promise<{ code: number | null; out: string }>((done) => {
+      const child = spawn("node", [CLI, "takeover", "move-me", "--from", "old"], { cwd: f.root, env: f.shell("codex", session), stdio: ["ignore", "pipe", "ignore"] })
+      let out = ""
+      child.stdout.on("data", (chunk) => (out += chunk))
+      child.once("close", (code) => done({ code, out }))
+    })))
+    expect(results.filter(({ code }) => code === 0)).toHaveLength(1)
+    const winner = names[results.findIndex(({ code }) => code === 0)]!
+    expect(f.run().bound?.sessionID).toBe(winner)
+    for (const { code, out } of results) if (code !== 0) expect(JSON.parse(out)).toMatchObject({ code: "E_TAKEOVER_HOLDER_CHANGED", holder: { sessionID: winner } })
+  }, 60_000)
+
+  test("a take-over that another one overtakes just before its write names the winner (T435)", () => {
+    const f = project()
+    f.start("claude", "old")
+    const store = new Store(f.root)
+    const writeRun = store.writeRun.bind(store)
+    let overtaken = false
+    store.writeRun = ((run, options) => {
+      if (!overtaken) {
+        overtaken = true
+        expect(f.bin(["takeover", "move-me", "--from", "old"], f.shell("claude", "winner")).code).toBe(0)
+      }
+      return writeRun(run, options)
+    }) as typeof store.writeRun
+    const lost = takeOver({ store, slug: "move-me", adapter: adapterFor("codex"), sessionID: "loser", from: "old" })
+    expect(lost).toMatchObject({ ok: false, code: "E_TAKEOVER_HOLDER_CHANGED", holder: { harness: "claude", sessionID: "winner" }, reason: expect.stringContaining("winner") })
+    expect(f.run().bound?.sessionID).toBe("winner")
+  }, 60_000)
+
+  test("the answer carries every criterion once, with its check (T435)", () => {
+    const f = project()
+    const many = Array.from({ length: 254 }, (_, i) => `  - id: C${i + 1}\n    statement: "statement number ${i + 1}, as long as a real acceptance criterion usually is, with one condition and one more"\n    check: {kind: file, path: "out/${i + 1}.txt"}\n`).join("")
+    writeFileSync(join(f.dir("move-me"), "goal.yaml"), goalText("move-me").replace(/criteria:\n[\s\S]*?budget/, () => `criteria:\n${many}invariants:\n  - {id: I1, statement: the seed stays, check: {kind: file, path: .gitignore}}\nconstraints: [keep it small]\nbudget`).replace("proves: [C1, C2]", "proves: [C1]"))
+    f.start("claude", "old")
+    const taken = f.bin(["takeover", "move-me", "--from", "old"], f.shell("codex", "new"))
+    expect(taken.code, taken.err).toBe(0)
+    const { criteria, brief } = taken.json
+    expect(criteria).toHaveLength(255)
+    expect(criteria[253]).toEqual({ id: "C254", statement: expect.stringContaining("number 254,"), check: expect.stringContaining("out/254.txt"), status: "unknown" })
+    expect(taken.out.split("statement number 254,")).toHaveLength(2)
+    for (const part of ["Constraints: keep it small", 'the rows under "criteria" in this answer', "<goal_protocol>", "S1: do it (proves C1)"]) expect(brief).toContain(part)
+    // what it was: the full brief beside the rows
+    const contract = new Store(f.root).readContract("move-me")!
+    const before = JSON.stringify({ ...taken.json, criteria: criteria.map(({ check: _check, ...row }: { check: unknown }) => row), brief: renderSystemBlock(contract.contract!, contract.lock, ".cleo/goals", { tools: false }) }).length
+    expect(taken.out.length).toBeLessThan(before * (2 / 3))
   }, 60_000)
 })
 
@@ -382,6 +537,47 @@ describe("cleo-goal export and import of one goal (T428)", () => {
     expect(f.run().progress?.note).toBe("later 2")
     expect(readdirSync(join(f.root, ".cleo")).filter((name) => name.startsWith(".goal-import"))).toEqual([])
   }, 60_000)
+
+  test("an import that another one overtakes says so, at every rename, and leaves nothing behind (T436)", async () => {
+    const f = project()
+    f.start("codex", "s")
+    const first = exported(f).out
+    f.bin(["progress", "--summary", "one", "--session", "s"], f.shell("codex", "s"))
+    const newest = exported(f).out
+    const clear = () => rmSync(f.dir("move-me"), { recursive: true, force: true })
+    const stages = () => readdirSync(join(f.root, ".cleo")).filter((name) => name.startsWith(".goal-import"))
+    const other = (text: string) => () => void expect(importGoal(f.root, text).ok).toBe(true)
+    // the folder is missing: the other import puts the same goal there, or a newer one
+    clear()
+    expect(importGoal(f.root, newest, { checked: other(newest) })).toMatchObject({ ok: true, goals: [{ result: "same" }] })
+    clear()
+    expect(importGoal(f.root, first, { checked: other(newest) })).toMatchObject({ ok: false, code: "E_IMPORT_NEWER", reason: expect.stringContaining("another import put") })
+    expect(f.run().progress?.note).toBe("one")
+    // an older folder is there: the other import moved it away, or already put the new one in place
+    const older = () => { clear(); other(first)() }
+    older()
+    expect(importGoal(f.root, newest, { checked: clear })).toMatchObject({ ok: false, code: "E_IMPORT_RUNNING" })
+    older()
+    expect(importGoal(f.root, newest, { checked: other(newest) })).toMatchObject({ ok: true, goals: [{ result: "same" }] })
+    expect(exported(f).json.goals).toEqual(JSON.parse(newest).goals)
+    older()
+    expect(importGoal(f.root, newest, { moved: other(newest) })).toMatchObject({ ok: true, goals: [{ result: "same" }] })
+    expect(stages()).toEqual([])
+    // real processes at once
+    writeFileSync(join(f.root, ".home", "newest.json"), newest)
+    for (let round = 0; round < 3; round++) {
+      clear()
+      const results = await Promise.all([1, 2, 3, 4].map(() => new Promise<{ ok: boolean; code?: string }>((done) => {
+        const child = spawn("node", [CLI, "import", join(f.root, ".home", "newest.json")], { cwd: f.root, env: f.env, stdio: ["ignore", "pipe", "ignore"] })
+        let out = ""
+        child.stdout.on("data", (chunk) => (out += chunk))
+        child.once("close", () => done(JSON.parse(out)))
+      })))
+      expect(results.map(({ ok }) => ok)).toEqual([true, true, true, true])
+      expect(exported(f).json.goals).toEqual(JSON.parse(newest).goals)
+      expect(stages()).toEqual([])
+    }
+  }, 120_000)
 
   test("a goal that ended and was archived does not come back as running", () => {
     const f = project()

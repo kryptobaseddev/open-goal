@@ -6,6 +6,7 @@ import { join } from "node:path"
 import { BUNDLED_PROVIDER, type ContractImpl, coreProvider, CORE_GOAL_API_VERSION, unreadNote } from "../../src/contract/provider"
 import { OPENCODE_ADAPTER } from "../../src/engine/harness"
 import { GoalApp } from "../../src/server/app"
+import { unguardedNote } from "../../src/util/git"
 import { fakeHost } from "./fake-host"
 
 // T431: YAML reads "- No data loss: the old path stays readable" as a mapping. The parser dropped it without a word, so an owner's
@@ -95,7 +96,7 @@ budget: {turns: 5, wall: 3h}
 
 test("/goal validate and goal_validate name what is not read, and nothing for a contract that is read whole", async () => {
   const root = join(scratch, "validate")
-  for (const [slug, more] of [["lost", "constraint: [misspelt]\n"], ["whole", "constraints:\n  - Never change the API: other teams use it\n"]] as const) {
+  for (const [slug, more] of [["lost", "constraint: [misspelt]\nprotect: [\"Do not edit: goal\"]\n"], ["whole", "constraints:\n  - Never change the API: other teams use it\n"]] as const) {
     mkdirSync(join(root, ".cleo", "goals", slug), { recursive: true })
     writeFileSync(join(root, ".cleo", "goals", slug, "goal.yaml"), goal(more).replace("id: g\n", `id: ${slug}\n`))
   }
@@ -118,23 +119,26 @@ test("/goal validate and goal_validate name what is not read, and nothing for a 
   for (const text of await validate("lost")) {
     expect(text).toContain(unreadNote(["constraint"]))
     expect(text).toContain("goal.yaml is valid")
+    expect(text).toContain('no file of the project, so it guards nothing now: "Do not edit: goal"')
   }
   for (const text of await validate("whole")) {
     expect(text).toContain("goal.yaml is valid")
     expect(text).not.toContain("not in force")
+    expect(text).not.toContain("guards nothing")
   }
 })
 
 test("start and take-over tell the agent what is not read, and give it the rule with the colon", () => {
   const dir = join(scratch, ".cleo", "goals", "g")
   mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, "goal.yaml"), goal("constraints:\n  - Never change the API: other teams use it\nconstraint: [misspelt]\n"))
+  writeFileSync(join(dir, "goal.yaml"), goal("constraints:\n  - Never change the API: other teams use it\nconstraint: [misspelt]\nprotect: [nowhere.txt]\n"))
   const env = { PATH: process.env.PATH ?? "", HOME: scratch, CLAUDE_CONFIG_DIR: join(scratch, "claude"), OCGOAL_CLEO_BIN: join(scratch, "none") }
   const bin = (args: string[], more: Record<string, string>) => spawnSync("node", [join(ROOT, "dist/cli.js"), ...args], { cwd: scratch, env: { ...env, ...more }, encoding: "utf8" })
   const started = bin(["start", "g", "--session", "s", "--json"], { CLEO_HOOK_PROVIDER: "codex" })
-  expect(JSON.parse(started.stdout)).toMatchObject({ ok: true, unread: ["constraint"] })
+  expect(JSON.parse(started.stdout)).toMatchObject({ ok: true, unread: ["constraint"], unguarded: ["nowhere.txt"] })
   expect(started.stderr).toContain(unreadNote(["constraint"]))
   const taken = JSON.parse(bin(["takeover", "g", "--from", "s"], { CLAUDE_CODE_SESSION_ID: "n", CLEO_HOOK_PROVIDER: "claude-code" }).stdout)
   expect(taken.limits).toContain(unreadNote(["constraint"]))
+  expect(taken.limits).toContain(unguardedNote(["nowhere.txt"]))
   expect(taken.brief).toContain("Never change the API: other teams use it")
 }, 60_000)

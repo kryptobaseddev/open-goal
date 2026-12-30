@@ -95,6 +95,26 @@ export function removeIfSame(path: string, raw: string, mine: string): boolean {
   return same
 }
 
+/** T437: hold the lock file `path` for a short piece of work shared with other processes. "busy" when a live process still holds it after `waitMs`;
+ *  undefined when no lock can be made there at all. A lock whose owner died is taken over (a process of another container cannot be told from a dead one). */
+export function holdFile(path: string, waitMs = 2000): { release: () => void } | "busy" | undefined {
+  const token = randomUUID()
+  const from = Date.now()
+  for (;;) {
+    try {
+      const raw = claim(path, token)
+      return { release: () => void removeIfSame(path, raw, token) }
+    } catch (error) {
+      if ((error as { code?: string }).code !== "EEXIST") return undefined
+    }
+    const waited = Date.now() - from
+    if (waited > waitMs) return "busy"
+    // A live owner is done within a millisecond or two; only one that is not may be dead.
+    if (waited > 50) breakStale(path)
+    pause(2)
+  }
+}
+
 /** ps reports a start time to the second: a process started this close after a lock was taken may be its owner. */
 const START_TOLERANCE_MS = 2000
 const starts = new Map<number, { start: number | undefined; at: number }>()

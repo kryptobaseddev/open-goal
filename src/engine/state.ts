@@ -97,6 +97,8 @@ export type RunState = {
    * verdict or owner verify begins. A legacy verifying run has none.
    */
   verifyTick?: { token: string; at: number; pid?: number; deadlineAt?: number }
+  /** T433: a Stop recorded this turn and has not answered it yet. Still set at the next Stop, that hook was killed: the agent was never told to go on. */
+  unanswered?: true
   /** T401: the continuation driver and terminal the first driven Stop recorded; a later Stop naming another terminal is refused. */
   driver?: { kind: "orca"; terminal: string; at: number }
   /** T172: the process that wrote the bytes this snapshot carries. */
@@ -317,6 +319,20 @@ export function budgetHoldRefusal(state: RunState, contract: Contract | undefine
     return "The goal stopped at the turn backstop because no budget was set. Set budget.turns in goal.yaml and amend it, then resume, or abort it."
   }
   return undefined
+}
+
+/** T433: pauses the engine made because the run, its provider or its host failed; nobody asked for them, so any session may lift one. A repaired run
+ *  is not among them: the repair writes the same text over every state, also over a pause the owner made. */
+const ENGINE_PAUSE = /^(?:stalled|host restarted|provider usage limit|provider auth error|model unavailable|context overflow|repeated errors|could not send a continuation|contract unavailable|interrupted: (?:host evicted|shutdown))/
+
+/** Whether the engine paused this run, not a person. */
+export const pausedByEngine = (run: Pick<RunState, "status" | "reason">): boolean => run.status === "paused" && ENGINE_PAUSE.test(run.reason ?? "")
+
+/** T433: who stopped a paused run and why, for a reader who must know whether to ask somebody. */
+export const pauseSaid = (run: Pick<RunState, "reason">): string => {
+  const reason = run.reason || "no reason recorded"
+  if (ENGINE_PAUSE.test(run.reason ?? "")) return `paused by the engine, not by a person (${reason})`
+  return /\bby you\b|^owner sent/.test(reason) ? `paused by the owner (${reason})` : `paused and waits for a decision (${reason})`
 }
 
 /** T367: the owner's resume transition on a stopped run (the engine and `ocg resume` share it). The caller has checked

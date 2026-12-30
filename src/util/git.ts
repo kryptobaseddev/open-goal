@@ -1979,7 +1979,25 @@ export function globToRegExp(glob: string): RegExp {
 
 export const matchesAny = (file: string, globs: readonly string[]) => globs.some((g) => globToRegExp(g.replace(/^\.\//, "")).test(file))
 
-/** Whether a contract's `protect` list covers `file`. T432: "src/x: do not touch" is a path with a note; as one pattern it matches nothing, so the
- *  path before the colon is guarded too. */
-export const isProtected = (file: string, protect: readonly string[]) =>
-  matchesAny(file, protect) || matchesAny(file, protect.filter((entry) => entry.includes(": ")).map((entry) => entry.slice(0, entry.indexOf(": ")).trim()))
+/** T432, T434: what one `protect` entry guards: itself, the path before a note ("src/x: do not touch"), and everything in either when it is a folder. */
+const guardedBy = (entry: string): string[] =>
+  (entry.includes(": ") ? [entry, entry.slice(0, entry.indexOf(": ")).trim()] : [entry]).flatMap((path) => (/[*?]/.test(path) ? [path] : [path, `${path.replace(/\/+$/, "")}/**`]))
+
+/** Whether a contract's `protect` list covers `file`. */
+export const isProtected = (file: string, protect: readonly string[]) => protect.some((entry) => matchesAny(file, guardedBy(entry)))
+
+/** T434: the `protect` entries that match no file of the project, so they guard nothing there now. Without git only plain paths are judged. */
+export function unguarded(cwd: string, protect: readonly string[], env?: GitEnv): string[] {
+  if (!protect.length) return []
+  const files = isRepo(cwd, env) ? git(cwd, ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."], env) : undefined
+  const listed = files?.ok ? files.out.split("\0").filter(Boolean) : undefined
+  return protect.filter((entry) => {
+    // An ignored file is not listed, but it is there.
+    if (guardedBy(entry).some((path) => !/[*?]/.test(path) && existsSync(join(cwd, path)))) return false
+    return listed ? !listed.some((file) => isProtected(file, [entry])) : !/[*?]/.test(entry)
+  })
+}
+
+/** One line for whoever reads the contract; "" when every entry guards something. */
+export const unguardedNote = (entries: readonly string[]): string =>
+  entries.length ? `${entries.length === 1 ? "This protect entry matches" : "These protect entries match"} no file of the project, so ${entries.length === 1 ? "it guards" : "they guard"} nothing now: ${entries.map((entry) => JSON.stringify(entry)).join(", ")}. Write one path or pattern per entry, and a note only as "path: note".` : ""

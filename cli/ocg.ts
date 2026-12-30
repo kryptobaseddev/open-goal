@@ -66,7 +66,8 @@ import { TERMINAL_HANDLE, tickAdapter } from "../src/engine/harness"
 import { driveReport } from "../src/engine/drive"
 import { announceAfterWrite, Store } from "../src/engine/store"
 import { Registry } from "../src/engine/registry"
-import { budgetHoldRefusal, isTerminal, modelCan, newestRun, opencodeDriven, ownerCan, resumeRunState, setStatus, type RunState } from "../src/engine/state"
+import { budgetHoldRefusal, isTerminal, modelCan, newestRun, opencodeDriven, ownerCan, pausedByEngine, pauseSaid, resumeRunState, setStatus, type RunState } from "../src/engine/state"
+import { holderOf } from "../src/engine/takeover"
 import { lockedContract } from "../src/engine/locked-contract"
 import { AmendmentStore, stagedAmendmentRefusal } from "../src/engine/amendments"
 import { ownerStatePath, ownerStateReadPaths } from "../src/engine/owner-state"
@@ -85,6 +86,7 @@ import { killRunningShells } from "../src/util/shell"
 import { executeStoreMigration, planStoreMigration } from "../src/engine/store-migration"
 import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
 import { loadContractProvider, parseContract, unreadNote } from "../src/contract/provider"
+import { unguarded, unguardedNote } from "../src/util/git"
 import { type LineageData, LineageStore, lineageKey, lineageOf, withLineage, witnessStart } from "../src/engine/lineage-store"
 import { CHILDREN_USAGE, type ChildrenCode, childrenOf, clean, parseChildrenArgs } from "../src/cli/children"
 import { type FoundRun, findRun, resolveParentRun, runsDrivenInLineage } from "../src/engine/parent-run"
@@ -493,7 +495,9 @@ if (sub === "start") {
   const recorded = started.state.parentRun
   const { unread } = parseContract(started.text, { slug })
   if (unread) console.error(`ocg start: warning: ${unreadNote(unread)}`)
-  answer(json ? startSuccess(slug, started.state.runId, harness, started.lock, provenance, recorded, unread) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock, ...(provenance ? { provenance } : {}), ...(recorded ? { parentRun: recorded } : {}), ...(unread ? { unread } : {}) }, 0)
+  const idle = unguarded(started.exec, started.contract.protect)
+  if (idle.length) console.error(`ocg start: warning: ${unguardedNote(idle)}`)
+  answer(json ? startSuccess(slug, started.state.runId, harness, started.lock, provenance, recorded, unread, idle) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock, ...(provenance ? { provenance } : {}), ...(recorded ? { parentRun: recorded } : {}), ...(unread ? { unread } : {}), ...(idle.length ? { unguarded: idle } : {}) }, 0)
 }
 
 // T405: stdio MCP server for any MCP-capable harness. Worker/read tools only; nothing printed but JSON-RPC.
@@ -815,20 +819,24 @@ if (sub === "resume") {
   }
   const staged = stagedAmendmentRefusal(reviews, slug)
   if (staged) refuseResume(staged, state.runId)
-  if (state.status !== "budget_limited" && state.status !== "backstop_limited") {
+  // T433: a pause the engine made (a stall, a provider or host fault) is nobody's decision, so it is lifted here too.
+  const lifted = pausedByEngine(state) ? pauseSaid(state) : undefined
+  if (!lifted && state.status !== "budget_limited" && state.status !== "backstop_limited") {
     const why = ownerCan(state, "resume")
     if (why) refuseResume(`${why}; use /goal resume ${slug} in its session`, state.runId)
-    refuseResume(`ocg resume lifts only a budget_limited or backstop_limited hold after a confirmed amendment; goal "${slug}" is ${state.status === "paused" ? "paused by the owner" : state.status} — use /goal resume ${slug} in its session`, state.runId)
+    refuseResume(`ocg resume lifts only a pause the engine made, and a budget_limited or backstop_limited hold after a confirmed amendment; goal "${slug}" is ${state.status === "paused" ? pauseSaid(state) : state.status} — use /goal resume ${slug} in its session`, state.runId)
   }
   const contract = lockedContract(store, new Map(), state)
-  const refusal = budgetHoldRefusal(state, contract)
+  if (lifted && !contract) refuseResume(`the contract goal "${slug}" was locked with cannot be read here; restore the goal from its export first`, state.runId)
+  const refusal = lifted ? undefined : budgetHoldRefusal(state, contract)
   if (refusal) refuseResume(refusal, state.runId)
   resumeRunState(state)
   const written = store.writeRun(state)
   if (!written.written) refuseResume(`the run record changed while resuming (${written.reason}); nothing was changed; read status and try again`, state.runId)
-  store.ledger(slug, { type: "resumed", by: "owner", source: "ocg-resume", lock: state.lock, turn: state.turn })
-  console.error(`ocg resume: resumed ${slug} (run ${state.runId})`)
-  writeStdout(`${JSON.stringify({ ok: true, slug, runId: state.runId, status: state.status })}\n`)
+  store.ledger(slug, { type: "resumed", by: lifted ? "agent" : "owner", source: "ocg-resume", lock: state.lock, turn: state.turn, ...(lifted ? { lifted } : {}) })
+  const holder = holderOf(state)
+  console.error(`ocg resume: resumed ${slug} (run ${state.runId})${lifted ? `; it was ${lifted}. ${holder.harness} session ${holder.sessionID} goes on with it at its next Stop; from another session: cleo-goal takeover ${slug}` : ""}`)
+  writeStdout(`${JSON.stringify({ ok: true, slug, runId: state.runId, status: state.status, ...(lifted ? { lifted, holder } : {}) })}\n`)
   process.exit(0)
 }
 
@@ -859,7 +867,7 @@ if (sub === "takeover") {
   try {
     if (slug !== undefined) readTier(store, slug, false)
     const amendments = new AmendmentStore(ownerStatePath(root, store.roots, ".owner-amendments.json"), ownerStateReadPaths(root, store.roots, ".owner-amendments.json").slice(1))
-    const result = takeoverCommand({ store, env: process.env, slug, from: named.from, harness: named.harness, session: named.session, startedIn, amending: (goal) => amendments.all().some((p) => p.slug === goal && p.status === "executing") })
+    const result = takeoverCommand({ store, env: process.env, slug, from: named.from, harness: named.harness, session: named.session, startedIn, review: (goal) => stagedAmendmentRefusal(amendments.all().filter((p) => p.status !== "executing"), goal), amending: (goal) => amendments.all().some((p) => p.slug === goal && p.status === "executing") })
     if (!result.ok) {
       const { code, reason, ok: _ok, ...more } = result
       refuseTakeover(code, reason, 1, more)

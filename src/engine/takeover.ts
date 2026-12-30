@@ -5,15 +5,12 @@ import { missingCapabilities, unsupportedCapability } from "./capabilities"
 import type { HarnessAdapter } from "./harness"
 import { lockedContract } from "./locked-contract"
 import { processAlive } from "./owner-reviews"
-import { account, isActive, isTerminal, opencodeDriven, resumeRunState, type RunState } from "./state"
+import { account, isActive, isTerminal, opencodeDriven, resumeRunState, type RunState, pausedByEngine, pauseSaid } from "./state"
 import type { LedgerInput, Store } from "./store"
 import { verifyingTickGone } from "./tick"
 
 /** A holder that wrote to its run this recently may still be working: it is replaced only when the caller names it. */
 export const HOLDER_QUIET_MS = 30 * 60_000
-
-/** Pauses no person asked for: the process or its provider stopped. A new session may simply go on. */
-const TECHNICAL_PAUSE = /^(host restarted|provider usage limit|interrupted: host evicted)/
 
 export type TakeoverCode =
   | "E_TAKEOVER_NO_GOAL"
@@ -40,6 +37,8 @@ export type TakeoverResult =
       changed: boolean
       /** The goal was stopped for a technical reason and runs again. */
       resumed: boolean
+      /** Who had stopped it and why, when it runs again. */
+      lifted?: string
       /** Time no session worked on the goal, left out of its wall budget. */
       idleMs: number
       /** What this harness cannot do for the goal, one sentence each. */
@@ -55,6 +54,8 @@ export type TakeoverRequest = {
   from?: string
   /** An accepted amendment is being written, so the run is not settled. */
   amending?: boolean
+  /** An amendment waits for the owner's decision: why the goal may move but not run. */
+  review?: string
   now?: number
 }
 
@@ -112,10 +113,13 @@ export function takeOver(request: TakeoverRequest): TakeoverResult {
   const forbidden = unmet.find((need) => need.capability === "humanApproval")
   if (forbidden) return refuse("E_TAKEOVER_CAPABILITY", unsupportedCapability(adapter, forbidden))
 
-  const resumed = run.status === "paused" && TECHNICAL_PAUSE.test(run.reason ?? "")
+  // A changed contract the owner has not decided yet keeps the goal stopped, as it does for `cleo-goal resume`.
+  const resumed = pausedByEngine(run) && !request.review
+  const lifted = resumed ? pauseSaid(run) : undefined
   // A goal nobody worked on spends no wall time: the clock stops at the holder's last write.
   const idleMs = isActive(run.status) && run.activeSince !== null && quietMs >= HOLDER_QUIET_MS ? quietMs : 0
   const limits = unmet.map((need) => unsupportedCapability(adapter, need))
+  if (request.review) limits.push(request.review)
   if (same && !resumed && !idleMs) return { ok: true, run, from: holder, changed: false, resumed, idleMs, limits }
 
   if (idleMs) {
@@ -139,9 +143,16 @@ export function takeOver(request: TakeoverRequest): TakeoverResult {
       { type: "harness", name: identity.name, version: identity.version, capabilities: identity.capabilities, source: "takeover", from: holder.harness, sessionID, runId: run.runId },
     )
   }
-  if (resumed || (same && idleMs)) events.push({ type: "resumed", by: "agent", source: "ocg-takeover", lock: run.lock, turn: run.turn, idleMs })
+  if (resumed || (same && idleMs)) events.push({ type: "resumed", by: "agent", source: "ocg-takeover", lock: run.lock, turn: run.turn, idleMs, ...(lifted ? { lifted } : {}) })
   const written = store.writeRun(run)
-  if (!written.written) return refuse("E_TAKEOVER_STALE", `the run changed while it was being taken over (${written.reason}); nothing was changed, try again`)
+  if (!written.written) {
+    // T435: whoever won the race holds it now; the holder read at the start would send the loser after the wrong session.
+    const current = store.readRun(slug)
+    const now = current ? holderOf(current) : holder
+    if (now.sessionID !== holder.sessionID)
+      return { ok: false, code: "E_TAKEOVER_HOLDER_CHANGED", holder: now, reason: `${now.harness} session ${now.sessionID} took goal "${slug}" over at the same moment and holds it now; nothing was changed here. Leave it there, or ask that session first; to replace it all the same: cleo-goal takeover ${slug} --from ${now.sessionID}` }
+    return { ok: false, code: "E_TAKEOVER_STALE", holder: now, reason: `the run changed while it was being taken over (${written.reason}); nothing was changed and ${now.harness} session ${now.sessionID} still holds it. Read it again, then try again` }
+  }
   for (const event of events) store.ledger(slug, event)
-  return { ok: true, run, from: holder, changed: true, resumed, idleMs, limits }
+  return { ok: true, run, from: holder, changed: true, resumed, ...(lifted ? { lifted } : {}), idleMs, limits }
 }

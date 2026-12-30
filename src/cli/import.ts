@@ -190,7 +190,7 @@ export function finishImport(root: string, slug: string, now = Date.now()): Impo
 }
 
 /** Restore the goal of a one-goal export into this project. Checked whole before anything is written. `moved` is for tests. */
-export function importGoal(root: string, text: string, options: { now?: number; /** Replace a good goal with a damaged copy. */ damaged?: boolean; staged?: () => void; moved?: () => void } = {}): ImportResult {
+export function importGoal(root: string, text: string, options: { now?: number; /** Replace a good goal with a damaged copy. */ damaged?: boolean; staged?: () => void; checked?: () => void; moved?: () => void } = {}): ImportResult {
   const now = options.now ?? Date.now()
   const refuse = (code: ImportCode, reason: string): ImportResult => ({ ok: false, code, reason })
   let bundle: ExportBundle
@@ -246,17 +246,47 @@ export function importGoal(root: string, text: string, options: { now?: number; 
         return refuse("E_IMPORT_DAMAGED", `${target.rel}/${slug} was left as it is: the export is damaged (${damage}) and the goal there is not. --damaged replaces it all the same`)
       mkdirSync(target.abs, { recursive: true })
       renameSync(partial, stage)
+      options.checked?.()
+      // T436: another import may have been quicker since the check. The same goal in place is what was asked for; anything else stays.
+      const overtaken = (): ImportResult | "same" => {
+        const now = check(roots, target, goal)
+        if (!("refusal" in now) && now.same) return "same"
+        return "refusal" in now || now.disk
+          ? refuse("E_IMPORT_NEWER", `another import put ${target.rel}/${slug} in place at the same moment; it was left as it is${"refusal" in now ? ` (${now.refusal})` : ""}. Read the goal's status before you import again`)
+          : refuse("E_IMPORT_RUNNING", `another import is moving ${target.rel}/${slug} right now; nothing was changed here. Try again in a moment`)
+      }
       if (!checked.disk) {
-        renameSync(stage, dir)
+        try {
+          renameSync(stage, dir)
+        } catch (error) {
+          if (!existsSync(dir)) throw error
+          const other = overtaken()
+          if (other !== "same") return other
+          done("same")
+          continue
+        }
         clearStages(root, goal, now)
         done("restored")
         continue
       }
       const { root: replaced, path: replacedTo } = asidePath(roots, goal.rootKind, slug, now)
-      renameSync(dir, replacedTo)
+      try {
+        renameSync(dir, replacedTo)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+        const other = overtaken()
+        if (other !== "same") return other
+        done("same")
+        continue
+      }
       // Nobody can write to it by its name any more. A write that came in since the check wins: put it back.
       if (contentOf(readGoalFolder(replaced, slug, [], false)) !== contentOf(checked.disk) && !existsSync(dir)) {
         renameSync(replacedTo, dir)
+        const other = overtaken()
+        if (other === "same") {
+          done("same")
+          continue
+        }
         return refuse("E_IMPORT_NEWER", `${target.rel}/${slug} was left as it is: it was written to during the import; export it and compare`)
       }
       keep = true
@@ -264,6 +294,13 @@ export function importGoal(root: string, text: string, options: { now?: number; 
       try {
         renameSync(stage, dir)
       } catch (error) {
+        if (existsSync(dir)) {
+          keep = false
+          const other = overtaken()
+          if (other !== "same") return other
+          done("same", { replacedTo })
+          continue
+        }
         throw new Error(`the restored goal could not be put in place (${why(error)}); it is whole at ${stage}, and the folder it replaces at ${replacedTo}`)
       }
       clearStages(root, goal, now)

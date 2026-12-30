@@ -4,7 +4,7 @@ import type { Check, Contract, Criterion } from "./types"
 import { budgetUse, type RunState } from "../engine/state"
 import { fmtTokens } from "../util/tokens"
 
-const describeCheck = (check: Check): string => {
+export const describeCheck = (check: Check): string => {
   switch (check.kind) {
     case "command":
       return `host runs \`${check.run}\`${check.expect?.exit !== undefined ? ` → exit ${check.expect.exit}` : ""}${check.expect?.stdout_contains ? ` and output contains "${check.expect.stdout_contains}"` : ""}${check.expect?.stdout_regex ? ` and output matches /${check.expect.stdout_regex}/` : ""}${check.runs && check.runs > 1 ? ` (${check.runs} consecutive runs)` : ""}`
