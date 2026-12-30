@@ -185,7 +185,9 @@ export function renderTailNote(state: RunState, contract: Contract, kind: TailKi
     kickoff: `Start the goal "${contract.title}". Read the contract above, inspect the current state of the repository, then begin with the first unfinished plan step. Take concrete actions now.`,
     continue: tools
       ? "Continue the goal from its current state. Choose the next concrete action toward the outcome and take it with tools."
-      : `Continue the goal from its current state. Act now. You can run \`${OCG_PROGRESS_COMMAND}\`.`,
+      : contract.plan.length
+        ? `Continue the goal from its current state. \`${OCG_PROGRESS_COMMAND}\` [--step <id> --done].`
+        : `Continue the goal from its current state. Act now. You can run \`${OCG_PROGRESS_COMMAND}\`.`,
     verdict: tools
       ? "The host checked your completion claim and it did not pass. Fix what the verdict below names, then claim again with fresh evidence."
       : `The host checked your completion claim and it did not pass. Fix what the verdict below names, then run \`${OCG_CLAIM_COMMAND}\` again with fresh evidence.`,

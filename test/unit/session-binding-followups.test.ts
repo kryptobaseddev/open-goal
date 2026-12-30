@@ -34,11 +34,12 @@ function project(slugs: string[], entry: "source" | "built" = "source") {
   const runner = entry === "built" ? "node" : BUN!
   const cli = entry === "built" ? join(import.meta.dir, "../../dist/cli.js") : BIN
   const root = mkdtempSync(join(tmpdir(), "ocg-t345-"))
+  const store = new Store(root)
   dirs.push(root)
   writeFileSync(join(root, "README.md"), "# t345\n")
   for (const id of slugs) {
-    mkdirSync(join(root, ".opencode", "goals", id), { recursive: true })
-    writeFileSync(join(root, ".opencode", "goals", id, "goal.yaml"), goalText(id))
+    mkdirSync(store.dir(id), { recursive: true })
+    writeFileSync(store.contractPath(id), goalText(id))
   }
   const env = { ...(process.env as Record<string, string | undefined>) }
   for (const key of ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "KIMI_CODE_SESSION_ID", "PI_CODING_AGENT", "PI_SESSION_ID", "T3CODE_THREAD_ID", "CLEO_GOAL_TICK_DEADLINE_MS", "CLEO_GOAL_TICK_TIMEOUT_MS"]) delete env[key]
@@ -52,9 +53,9 @@ function project(slugs: string[], entry: "source" | "built" = "source") {
     const r = spawnSync("git", args, { cwd: root, env, encoding: "utf8" })
     if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`)
   }
-  const run = (slug: string) => JSON.parse(readFileSync(join(root, ".opencode", "goals", slug, "run.json"), "utf8")) as RunState
+  const run = (slug: string) => JSON.parse(readFileSync(join(store.dir(slug), "run.json"), "utf8")) as RunState
   const ledger = (slug: string) =>
-    readFileSync(join(root, ".opencode", "goals", slug, "ledger.jsonl"), "utf8")
+    readFileSync(join(store.dir(slug), "ledger.jsonl"), "utf8")
       .trim()
       .split("\n")
       .filter(Boolean)
@@ -68,7 +69,7 @@ function project(slugs: string[], entry: "source" | "built" = "source") {
     if (r.status !== 0) throw new Error(`ocg start ${slug}: ${r.stderr}${r.stdout}`)
     return JSON.parse(r.stdout) as { ok: boolean; slug: string; sessionID: string; harness: string }
   }
-  return { root, env, run, ledger, bin, start }
+  return { root, store, env, run, ledger, bin, start }
 }
 
 describe("ocg claim picks the harness actually running, never another run's session (T345 AC2)", () => {
@@ -171,6 +172,36 @@ describe("ocg claim picks the harness actually running, never another run's sess
 })
 
 describe("cleo-goal progress on the built CLI (T366)", () => {
+  test("T449: the Stop command advances only the bound plan and preserves the checks", () => {
+    const f = project(["alpha", "beta"], "built")
+    writeFileSync(f.store.contractPath("alpha"), `${goalText("alpha")}  - {id: S2, title: review, proves: [C1], depends_on: [S1]}\n`)
+    f.start("alpha", "ses_A")
+    f.start("beta", "ses_B")
+    const env = { CLAUDE_CODE_SESSION_ID: "ses_A" }
+    const reason = JSON.parse(f.bin(["tick"], env, STOP_A).stdout).reason
+    expect(reason).toContain("ocg progress --summary")
+    expect(reason).toContain("--step <id> --done")
+    const before = f.run("alpha")
+    const other = f.run("beta")
+    const report = (...flags: string[]) => f.bin(["progress", "--summary", "Wrote proof", ...flags], env)
+    for (const bad of [["--done"], ["--step"], ["--step", "S1", "--step", "S2"], ["--step", "S1", "--done", "--done"]]) {
+      expect(report(...bad).code).toBe(2)
+    }
+    const unknown = report("--step", "S99", "--done")
+    expect(unknown.code).toBe(1)
+    expect(unknown.stderr).toContain("unknown plan step S99")
+    expect(report("--step", "S99").code).toBe(1)
+    expect(f.run("alpha")).toEqual(before)
+    expect(report("--done", "--step", "S1", "--next", "Review").code).toBe(0)
+    const status = JSON.parse(f.bin(["status", "--json", "--full", "alpha"]).stdout)
+    expect(status.steps).toMatchObject([{ id: "S1", status: "done" }, { id: "S2", status: "active" }])
+    expect(status.progress).toMatchObject({ note: "Wrote proof", next: "Review" })
+    expect(report("--step", "S2").code).toBe(0)
+    expect(f.run("alpha").steps).toEqual({ S1: "done", S2: "active" })
+    expect(f.run("alpha").criteria).toEqual(before.criteria)
+    expect(f.run("beta")).toEqual(other)
+  }, 60_000)
+
   test("uses the claim binding and leaves both runs untouched on ambiguous, foreign or held sessions", () => {
     const f = project(["alpha", "beta"], "built")
     f.start("alpha", "ses_A")
@@ -326,7 +357,7 @@ describe("ocg progress while verifying and on held goals (T372 AC1)", () => {
     expect(readme).toContain("verdict write would be refused as stale")
     expect(readme).toContain("losing the verdict in flight")
     const store = new Store(f.root)
-    const bytes = () => [readFileSync(join(f.root, ".opencode", "goals", "alpha", "run.json"), "utf8"), f.ledger("alpha")]
+    const bytes = () => [readFileSync(join(f.store.dir("alpha"), "run.json"), "utf8"), f.ledger("alpha")]
 
     // Verifying: the verifying tick owns the verdict; a separate CLI write would bump the revision and lose it.
     expect(store.writeRun({ ...f.run("alpha"), status: "verifying", verifyTick: { token: "tick-token", at: Date.now(), pid: process.pid, deadlineAt: Date.now() + 60_000 } }).written).toBe(true)

@@ -29,7 +29,7 @@
 //   ocg claim   The agent-side claim surface for a harness that has no OCG tools:
 //               it records a claim on the live run through OCG's own store, so the
 //               next tick can verify it. (OpenCode agents use the goal_claim tool.)
-//   ocg progress  Record a progress note and optional next action for the next Stop.
+//   ocg progress  Record a progress note, next action or plan step for the next Stop.
 //   ocg resume <slug>
 //               lift a budget/backstop hold whose confirmed amendment raised the limit; the next Stop
 //               drives it. Refuses OpenCode-driven runs, owner pauses and other stopped runs (use /goal
@@ -211,7 +211,7 @@ if (store && sub !== STORE_HINT_COMMAND) hintOnChange(store, process.env)
 // command an agent runs; the hot and background paths stay as they are.
 if (store && !["tick", "active", "drive", "await", "mcp", STORE_HINT_COMMAND].includes(sub ?? ""))
   for (const { message } of interruptedImports(root)) console.error(`ocg: ${message}`)
-const PROGRESS_USAGE = "cleo-goal progress --summary <text> [--next <text>] [--session <harness session id>]"
+const PROGRESS_USAGE = "cleo-goal progress --summary <text> [--next <text>] [--step <id> [--done]] [--session <harness session id>]"
 const BLOCK_USAGE = 'cleo-goal block --key <key> --reason "<why it is blocked>" [--needs decision|credential|access|external] [--session <harness session id>]'
 const UNBLOCK_USAGE = "cleo-goal unblock [--session <harness session id>]"
 const USAGE = [
@@ -537,11 +537,13 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
       console.error(`usage: ${PROGRESS_USAGE}`)
       process.exit(2)
     }
-    if (!summary) invalid()
-    for (let i = 1; i < argv.length; i += 2) {
+    if (!summary || (argv.includes("--done") && !flag("--step"))) invalid()
+    for (let i = 1; i < argv.length; i++) {
       const name = argv[i]!
-      const value = argv[i + 1]
-      if (!["--summary", "--next", "--session"].includes(name) || argv.indexOf(name) !== i || !value?.trim() || value.startsWith("--")) invalid()
+      if (argv.indexOf(name) !== i) invalid()
+      if (name === "--done") continue
+      const value = argv[++i]
+      if (!["--summary", "--next", "--session", "--step"].includes(name) || !value?.trim() || value.startsWith("--")) invalid()
     }
   } else if (sub === "block") {
     const invalid = () => {
@@ -664,16 +666,22 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
       console.error(`ocg progress: ${refusal}`)
       process.exit(1)
     }
-    const result = recordProgress({
-      persist(state, options) {
-        account(state)
-        const outcome = store.writeRun(state)
-        announceAfterWrite((event) => store.ledger(state.slug, event), outcome.written, options?.announce)
-        return outcome
-      },
-    }, live, { note: summary, next: flag("--next") })
-    console.error(`ocg progress: ${result.message}`)
-    answer({ ...result, turn: live.turn }, result.ok ? 0 : 1)
+    try {
+      const result = recordProgress({
+        contractOf: (state) => lockedContract(store, new Map(), state),
+        persist(state, options) {
+          account(state)
+          const outcome = store.writeRun(state)
+          announceAfterWrite((event) => store.ledger(state.slug, event), outcome.written, options?.announce)
+          return outcome
+        },
+      }, live, { note: summary, next: flag("--next"), step: flag("--step"), step_done: argv.includes("--done") })
+      console.error(`ocg progress: ${result.message}`)
+      answer({ ...result, turn: live.turn }, result.ok ? 0 : 1)
+    } catch (error) {
+      console.error(`ocg progress: ${why(error)}`)
+      process.exit(1)
+    }
   }
   if (sub === "block" || sub === "unblock") {
     // T407: a tick harness records its blocker on the run through OCG's store; the next Stop keeps the goal live and
