@@ -4,6 +4,9 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BUNDLED_PROVIDER, type ContractImpl, coreProvider, CORE_GOAL_API_VERSION, unreadNote } from "../../src/contract/provider"
+import { OPENCODE_ADAPTER } from "../../src/engine/harness"
+import { GoalApp } from "../../src/server/app"
+import { fakeHost } from "./fake-host"
 
 // T431: YAML reads "- No data loss: the old path stays readable" as a mapping. The parser dropped it without a word, so an owner's
 // rule was never in force. It is read back as its text, also when an older core serves, and what cannot be read is named.
@@ -89,6 +92,38 @@ budget: {turns: 5, wall: 3h}
       expect(impl.parseContract(goal("budget: {turns: 5, wall: 3h}\n"), { decisions: [] }).unread).toBeUndefined()
     })
   })
+
+test("/goal validate and goal_validate name what is not read, and nothing for a contract that is read whole", async () => {
+  const root = join(scratch, "validate")
+  for (const [slug, more] of [["lost", "constraint: [misspelt]\n"], ["whole", "constraints:\n  - Never change the API: other teams use it\n"]] as const) {
+    mkdirSync(join(root, ".cleo", "goals", slug), { recursive: true })
+    writeFileSync(join(root, ".cleo", "goals", slug, "goal.yaml"), goal(more).replace("id: g\n", `id: ${slug}\n`))
+  }
+  const tools = new Map<string, { execute: (args: unknown, context: unknown) => Promise<{ content: string }> }>()
+  const transform = async (change: (editor: unknown) => void) => change({ add: (tool: { name: string; execute: never }) => tools.set(tool.name, tool) })
+  const app = new GoalApp(OPENCODE_ADAPTER, fakeHost({ location: { directory: root }, options: {}, tools: { tool: { transform }, agent: { transform: async () => {} } } as never })) as unknown as {
+    ready: boolean
+    registerTools: () => Promise<void>
+    command: (sessionID: string, text: string) => Promise<void>
+    notice: (sessionID: string, message: string, level: string) => Promise<void>
+  }
+  app.ready = true
+  await app.registerTools()
+  const said: string[] = []
+  app.notice = async (_session, message, level) => void said.push(`${level}: ${message}`)
+  const validate = async (slug: string) => {
+    await app.command("s", `validate ${slug}`)
+    return [said.at(-1)!, (await tools.get("validate")!.execute({ slug }, { sessionID: "s" })).content]
+  }
+  for (const text of await validate("lost")) {
+    expect(text).toContain(unreadNote(["constraint"]))
+    expect(text).toContain("goal.yaml is valid")
+  }
+  for (const text of await validate("whole")) {
+    expect(text).toContain("goal.yaml is valid")
+    expect(text).not.toContain("not in force")
+  }
+})
 
 test("start and take-over tell the agent what is not read, and give it the rule with the colon", () => {
   const dir = join(scratch, ".cleo", "goals", "g")
