@@ -84,7 +84,7 @@ import { interruptVerifyingTick, liveRun, verifyingTickGone } from "../src/engin
 import { killRunningShells } from "../src/util/shell"
 import { executeStoreMigration, planStoreMigration } from "../src/engine/store-migration"
 import { LEGACY_GOALS_REL, resolveStoreRoots } from "../src/engine/store-root"
-import { loadContractProvider } from "../src/contract/provider"
+import { loadContractProvider, parseContract, unreadNote } from "../src/contract/provider"
 import { type LineageData, LineageStore, lineageKey, lineageOf, withLineage, witnessStart } from "../src/engine/lineage-store"
 import { CHILDREN_USAGE, type ChildrenCode, childrenOf, clean, parseChildrenArgs } from "../src/cli/children"
 import { type FoundRun, findRun, resolveParentRun, runsDrivenInLineage } from "../src/engine/parent-run"
@@ -491,7 +491,9 @@ if (sub === "start") {
   console.error(`ocg start: started ${slug} (run ${started.state.runId}) for session ${sessionID} on ${harness}`)
   // T398: the lead run recorded, and how it was found, so a launcher can check it (absent without a parent session).
   const recorded = started.state.parentRun
-  answer(json ? startSuccess(slug, started.state.runId, harness, started.lock, provenance, recorded) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock, ...(provenance ? { provenance } : {}), ...(recorded ? { parentRun: recorded } : {}) }, 0)
+  const { unread } = parseContract(started.text, { slug })
+  if (unread) console.error(`ocg start: warning: ${unreadNote(unread)}`)
+  answer(json ? startSuccess(slug, started.state.runId, harness, started.lock, provenance, recorded, unread) : { ok: true, slug, runId: started.state.runId, sessionID, harness, lock: started.lock, ...(provenance ? { provenance } : {}), ...(recorded ? { parentRun: recorded } : {}), ...(unread ? { unread } : {}) }, 0)
 }
 
 // T405: stdio MCP server for any MCP-capable harness. Worker/read tools only; nothing printed but JSON-RPC.

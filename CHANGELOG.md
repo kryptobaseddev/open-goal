@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.15.1 — 2026-12-30
+
+### Fixed
+
+- **A rule with a colon is in force again (T431, #240).** YAML reads `- No data loss: the old path stays readable` as a mapping, and the parser dropped it without a word, so the agent never saw the rule. Such entries in `non_goals`, `constraints`, `scope`, `protect` and `stop.escalate_when` are read back as their text, also when an older `@cleocode/core` serves the contract. Anything else in `goal.yaml` that is not read is named by `validate`, `start` and `takeover`. The lock of a running goal does not change.
+
 ## 0.15.0 — 2026-12-29
 
 A goal outlives its session. Any session in Claude Code, Codex, Antigravity, Kimi or Pi can go on with a goal another one held, in the same harness or a different one, and a goal can be restored from its export.

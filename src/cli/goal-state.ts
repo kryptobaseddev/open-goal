@@ -64,7 +64,7 @@ export function progressOf(run: Pick<RunState, "progress">): GoalProgress | null
 
 /** T368: what a read-only status reply read for steps: the locked contract, or why none could be used. Never the
  *  unlocked goal.yaml when it diverged from the run's lock. */
-export type LockedContractRead = { contract?: Contract; reason?: string }
+export type LockedContractRead = { contract?: Contract; reason?: string; /** T431: what the file says and the contract does not hold. */ unread?: string[] }
 
 /** T368: the run's locked contract for status steps: the disk generation when its lock matches, else the run's
  *  recorded evidence snapshot (active or archived). An unreadable or invalid goal.yaml is a reason, not an exception;
@@ -77,7 +77,7 @@ export function readLockedContract(store: Pick<Store, "readContract" | "locate" 
   } catch (error) {
     readError = error instanceof Error ? error.message : String(error)
   }
-  if (disk?.contract && disk.lock === run.lock) return { contract: disk.contract }
+  if (disk?.contract && disk.lock === run.lock) return { contract: disk.contract, ...(disk.unread ? { unread: disk.unread } : {}) }
   const dir = archived ? store.archivedPath(run.slug) : store.locate(run.slug)
   let snapshotError: string | undefined
   for (const file of [`contract-${run.lock}.yaml`, "contract.yaml"]) {
@@ -86,7 +86,7 @@ export function readLockedContract(store: Pick<Store, "readContract" | "locate" 
     try {
       const raw = readFileSync(path, "utf8")
       const parsed = parseContract(raw, { slug: run.slug })
-      if (parsed.contract && checkLockSettled(raw, run.lock).ok) return { contract: parsed.contract }
+      if (parsed.contract && checkLockSettled(raw, run.lock).ok) return { contract: parsed.contract, ...(parsed.unread ? { unread: parsed.unread } : {}) }
       if (!parsed.contract) snapshotError ??= `locked contract snapshot ${file} is invalid`
     } catch (error) {
       snapshotError ??= `locked contract snapshot ${file} could not be read (${error instanceof Error ? error.message : String(error)})`

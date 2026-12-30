@@ -184,6 +184,30 @@ export function withDecide(result: ParseResult, text: string, options: ParseOpti
   return { ...result, issues, contract: { ...result.contract!, criteria, autonomy: { ...parsed!, ...(decide !== undefined ? { decide } : {}), ...(decideThreshold !== undefined ? { decide_threshold: decideThreshold } : {}), ...(launch !== undefined ? { launch } : {}) } } }
 }
 
+/** T431: the fields that are lists of texts, and `unread`, from the bundled parse: an installed core older than cleocode PR 4034 drops an entry with a colon
+ *  ("- No data loss: …"), and with it an owner's rule. A core that keeps them gives the same lists, and its result comes back as it is. */
+export function withTexts(result: ParseResult, text: string, options: ParseOptions): ParseResult {
+  const bundled = bundledParse(text, { ...options, onWarning: () => {} })
+  if (!bundled.contract) return result
+  // Core refuses a contract whose only non-goals have a colon as one that has none.
+  if (!result.contract) return result.issues.some((issue) => issue.level === "error" && issue.path !== "non_goals") ? result : bundled
+  const { contract } = result
+  const { scope, non_goals, constraints, protect, stop } = bundled.contract
+  const lists = (c: Contract) => JSON.stringify([c.scope, c.non_goals, c.constraints, c.protect, c.stop.escalate_when])
+  const same = lists(contract) === lists(bundled.contract)
+  if (same && JSON.stringify(result.unread) === JSON.stringify(bundled.unread)) return result
+  return {
+    contract: same ? contract : { ...contract, scope, non_goals, constraints, protect, stop: { ...contract.stop, escalate_when: stop.escalate_when } },
+    issues: result.issues,
+    lock: result.lock,
+    ...(bundled.unread ? { unread: bundled.unread } : {}),
+  }
+}
+
+/** T431: one line that names what goal.yaml says and nobody will follow; "" when everything was read. */
+export const unreadNote = (unread: readonly string[] | undefined): string =>
+  unread?.length ? `goal.yaml has ${unread.length === 1 ? "a value" : `${unread.length} values`} that is not read and is not in force: ${unread.join(", ")}. Put a text with ": " in quotes, and check the spelling of the key.`.replace(/values that is not read and is/, "values that are not read and are") : ""
+
 /** T299: core renders no decide line either; the bundled line goes where the bundled renderer puts it (before the contract-file line). */
 export function withDecideLine(block: string, contract: Contract): string {
   const line = decideLine(contract)
@@ -205,7 +229,7 @@ export function coreProvider(mod: unknown, version: string | undefined): Contrac
     impl: {
       // Core defaults the ADR projection root to CLEO's project root; the
       // runtime has always used the working directory. Keep that.
-      parseContract: (text, options = {}) => withDecide(impl.parseContract(text, { ...options, projectRoot: options.projectRoot ?? process.cwd() }), text, options),
+      parseContract: (text, options = {}) => withTexts(withDecide(impl.parseContract(text, { ...options, projectRoot: options.projectRoot ?? process.cwd() }), text, options), text, options),
       lockOf: (text) => impl.lockOf(text),
       formatIssues: (issues) => impl.formatIssues(issues),
       renderSystemBlock: (contract, lock, goalsRel) => withDecideLine(impl.renderSystemBlock(contract, lock, goalsRel), contract),

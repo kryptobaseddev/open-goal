@@ -31,11 +31,11 @@ export const START_JSON_CODES: Readonly<Record<StartJsonCode, { exit: number; me
   E_INTERNAL: { exit: 1, meaning: "the bin failed unexpectedly (an unresolvable goal-store config, an uncaught error); the reason says how" },
 }
 
-export type StartJsonSuccess = { ok: true; runId: string; slug: string; harness: string; lock: string; provenance?: StartProvenance; parentRun?: ParentRun }
+export type StartJsonSuccess = { ok: true; runId: string; slug: string; harness: string; lock: string; provenance?: StartProvenance; parentRun?: ParentRun; unread?: string[] }
 export type StartJsonRefusal = { ok: false; code: StartJsonCode; reason: string }
 
-/** The success line: exactly these keys, in this order; `provenance` only when the start was given one, then T398's `parentRun` only when the run has a parent session. */
-export const startSuccess = (slug: string, runId: string, harness: string, lock: string, provenance?: StartProvenance, parentRun?: ParentRun): StartJsonSuccess => ({ ok: true, runId, slug, harness, lock, ...(provenance ? { provenance } : {}), ...(parentRun ? { parentRun } : {}) })
+/** The success line: exactly these keys, in this order; `provenance` only when the start was given one, then T398's `parentRun` only when the run has a parent session, then T431's `unread` only when goal.yaml says something that is not read. */
+export const startSuccess = (slug: string, runId: string, harness: string, lock: string, provenance?: StartProvenance, parentRun?: ParentRun, unread?: string[]): StartJsonSuccess => ({ ok: true, runId, slug, harness, lock, ...(provenance ? { provenance } : {}), ...(parentRun ? { parentRun } : {}), ...(unread ? { unread } : {}) })
 
 /** T277: the start's provenance flags, and the key each records (T281: --agent too). */
 export const PROVENANCE_FLAGS = { "--actor": "actor", "--on-behalf-of": "onBehalfOf", "--delegation": "delegation", "--source": "source", "--agent": "agent" } as const satisfies Record<string, keyof StartProvenance>
