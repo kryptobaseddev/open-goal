@@ -217,6 +217,9 @@ describe("cleo-goal progress on the built CLI (T366)", () => {
       expect(r.stderr, args[0]).toContain("cleo-goal takeover <slug>")
       expect(bytes(), args[0]).toEqual(before)
     }
+    // After a resume under a new id nobody drives the goal; status says whose it is and how to go on.
+    for (const args of [["status", "--json", "--full", "alpha"], ["status", "--json", "alpha"]])
+      expect(JSON.parse(f.bin(args).stdout).session, args.join(" ")).toEqual({ sessionID: "ses_A", note: expect.stringContaining("cleo-goal takeover alpha") })
     const own = f.bin(["progress", "--summary", "mine"], { CLAUDE_CODE_SESSION_ID: "ses_A" })
     expect(own.code, own.stderr).toBe(0)
   }, 60_000)

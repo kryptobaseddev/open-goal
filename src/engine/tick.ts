@@ -801,7 +801,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     stepsChanged: false,
     activeStalled: false,
     // T289: a fingerprint that could not be taken is named, so a repo that stays over 64 MiB says why it stalls.
-    stallReason: `stalled: no change the host could see for ${live.counters.noProgress} turns${unseenFingerprint(record.couldNotSee)}`,
+    stallReason: `stalled: no change the host could see for ${live.counters.noProgress} turns${unseenFingerprint(record.couldNotSee)}. A progress note counts as well as a change (cleo-goal progress). To go on: cleo-goal resume ${live.slug}`,
     onStall: contract.autonomy.on_stall,
     budgetRatio: budgetUse(live, contract, now).ratio,
     backstop: false,

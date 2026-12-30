@@ -202,7 +202,7 @@ export function renderTailNote(state: RunState, contract: Contract, kind: TailKi
       : `The host checked your completion claim and it did not pass. Fix what the verdict below names, then run \`${OCG_CLAIM_COMMAND}\` again with fresh evidence.`,
     recovery: tools
       ? "Your recent turns did not change anything the host can see. Do not restate status. Write down the 1-3 next concrete actions for yourself, then execute the first one with tools now. If you are truly blocked, call goal_block: the goal stays live and you get an unblock turn."
-      : `Your recent turns did not change anything the host can see. Do not restate status. Write down the 1-3 next concrete actions for yourself, then execute the first one with tools now. If you are truly blocked, record it with \`${OCG_BLOCK_COMMAND}\`: the goal stays live.`,
+      : `Your recent turns did not change anything the host can see. Do not restate status. Write down the 1-3 next concrete actions for yourself, then execute the first one with tools now. If you are truly blocked, record it with \`${OCG_BLOCK_COMMAND}\`: the goal stays live. Work that changes no file counts once you report it with \`${OCG_PROGRESS_COMMAND}\`; a goal in which nothing moves is paused as stalled.`,
     wrapup: tools
       ? "The goal's budget is used up. Do not start new substantive work. Record where things stand with goal_progress (what is done, what remains, the exact next step), then end your turn."
       : "The goal's budget is used up. Do not start new substantive work. End your turn. The host automatically saves a checkpoint using the last recorded next action or a fallback based on open work. During the run, the tick counts commits and edits as progress. No commit or file edit is required to wrap up.",

@@ -1,5 +1,5 @@
 // `ocg status --json <slug>`: one goal's state as `open-goal.status/v1`, read-only; every case answers the same shape, inapplicable fields null, never absent.
-import { isTerminal, type RunState, type StartProvenance, type Status } from "../engine/state"
+import { isUnheld, isTerminal, type RunState, type StartProvenance, type Status } from "../engine/state"
 import { isExternalWait, waitEvaluatorStatus, waitStallOf, waitSummary, waitUntil, type WaitEvaluatorStatus, type WaitStall, type WaitSummary } from "../engine/goal-wait"
 import type { LedgerEvent, Store } from "../engine/store"
 import { SLUG_SHAPE } from "../engine/start"
@@ -120,6 +120,17 @@ export type BoundRunStatus = {
   stops: number
   seen: boolean
   note: string
+}
+
+/** T456: the one session whose Stops drive a live run, and the way on when that session is gone or came back under another id. */
+export type RunSession = { sessionID: string; note: string }
+
+/** T456: the session a run belongs to, bound or only recorded; undefined for a run OpenCode drives, which has its own hand-over. */
+export function sessionOf(run: Pick<RunState, "bound" | "sessionID" | "harness" | "slug">): RunSession | undefined {
+  const sessionID = run.bound?.sessionID ?? run.sessionID
+  if (!sessionID || run.harness?.name === "opencode") return undefined
+  const way = `cleo-goal takeover ${run.slug}`
+  return { sessionID, note: isUnheld(run) ? `no session holds this goal yet; to work on it: ${way}` : `only session ${sessionID} drives this goal; from another one, also when that session came back under a new id: ${way}` }
 }
 
 /** T345: the bound-session view of a run from its ledger; undefined when the run is not bound. */
@@ -289,6 +300,8 @@ export type GoalStateJson = {
   provenance?: StartProvenance
   /** T345: additive and optional: the bound harness session and whether a Stop from it has arrived. */
   bound?: BoundRunStatus
+  /** T456: optional and additive; the session a live run belongs to, and how another one takes it over. */
+  session?: RunSession
   /** T421: additive and optional: a live run's Stop dispatcher, on a harness that needs one. */
   stopHook?: StopHookStatus
   /** T249: additive and optional: set only for a run left verifying by a legacy stranded verify-start. */
@@ -362,6 +375,7 @@ export function goalState(store: Store, slug: string, env: Readonly<Record<strin
   const waitStall = finished ? undefined : waitStallOf(run)
   const stopHook = finished ? undefined : stopHookOf(run.harness?.name, store.root, env)
   const bound = boundStatusOf(run, ledger)
+  const session = sessionOf(run)
   return {
     schema: GOAL_STATE_SCHEMA,
     slug,
@@ -380,6 +394,7 @@ export function goalState(store: Store, slug: string, env: Readonly<Record<strin
     updatedAt: run.updatedAt,
     ...(run.provenance ? { provenance: run.provenance } : {}),
     ...(bound ? { bound: withStopHook(bound, stopHook) } : {}),
+    ...(finished || !session ? {} : { session }),
     ...(stopHook ? { stopHook } : {}),
     ...(recovery ? { recovery } : {}),
     ...(driveStall ? { driveStall } : {}),

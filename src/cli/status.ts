@@ -15,7 +15,7 @@ import { why } from "../util/why"
 import { cleoRunner } from "./cleo-runner"
 import { stopHookOf, withStopHook, type StopHookStatus } from "./stop-hook"
 import { isExternalWait, waitEvaluatorStatus, waitStallOf, waitSummary, type WaitStall, type WaitSummary } from "../engine/goal-wait"
-import { boundStatusOf, criteriaCount, driveClaimTime, driveStallOf, goalState, GoalStateError, planStepsOf, progressOf, readLockedContract, readTier, strandedVerification, type BoundRunStatus, type DriveStall, type GoalPlanStep, type GoalProgress, type GoalStateJson, type StrandedVerification } from "./goal-state"
+import { boundStatusOf, criteriaCount, driveClaimTime, driveStallOf, goalState, GoalStateError, planStepsOf, progressOf, readLockedContract, readTier, sessionOf, strandedVerification, type BoundRunStatus, type DriveStall, type GoalPlanStep, type GoalProgress, type GoalStateJson, type RunSession, type StrandedVerification } from "./goal-state"
 
 export type { StopHookStatus } from "./stop-hook"
 export type { WaitStall, WaitSummary } from "../engine/goal-wait"
@@ -45,6 +45,8 @@ export type GoalStatusJson = {
   harness?: HarnessIdentity
   /** T345: optional and additive; present only for a run bound to a harness session. */
   bound?: BoundRunStatus
+  /** T456: optional and additive; the session a live run belongs to, and how another one takes it over. */
+  session?: RunSession
   /** T421: optional and additive; a live run's Stop dispatcher, on a harness that needs one. */
   stopHook?: StopHookStatus
   /** T249: optional and additive; present only for a run left verifying by a legacy stranded verify-start. */
@@ -179,6 +181,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     if (run.status === "verifying") recovery = strandedVerification(run, events)
     if (driven) driveStall = driveStallOf(run, events, now, driveClaimTime(store.locate(run.slug), run.runId))
   }
+  const session = moving && !isTerminal(run.status) ? sessionOf(run) : undefined
   const waitStall = moving ? waitStallOf(run, now) : undefined
   const waiting = moving && run.status === "waiting"
   const stopHook = !moving || isTerminal(run.status) ? undefined : stopHookOf(run.harness?.name, store.root, extras.env)
@@ -191,6 +194,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     ...(run.priority ? { priority: run.priority } : {}),
     ...(run.harness ? { harness: run.harness } : {}),
     ...(bound ? { bound: withStopHook(bound, stopHook) } : {}),
+    ...(session ? { session } : {}),
     ...(stopHook ? { stopHook } : {}),
     ...(recovery ? { recovery } : {}),
     ...(driveStall ? { driveStall } : {}),
