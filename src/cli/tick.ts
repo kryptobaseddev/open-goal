@@ -84,7 +84,8 @@ export async function runTick(stdinJson: string, { projectRoot, env = process.en
     hintOnChange(store, env)
     // T430: a split or combine killed after its decision is finished before anything is read, so no goal is driven half moved.
     try {
-      if (finishMove(store, root)) log("ocg tick: finished a split or combine that was stopped half way")
+      const moved = finishMove(store, root)
+      if (moved) log(`ocg tick: ${moved.ok ? "finished a split or combine that was stopped half way" : moved.reason}`)
     } catch (error) {
       log(`ocg tick: a split or combine that was stopped half way could not be finished (${why(error)})`)
     }

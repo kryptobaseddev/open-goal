@@ -189,6 +189,9 @@ export function childrenOf(lead: LeadRun, lineage: LineageData, readRun: RunRead
   const missing: string[] = []
   const found = new Set<string>()
   const proven = new Set<string>()
+  // T430: goals that ended in a split or combine, and what they became.
+  const ended = new Set<string>()
+  const made = new Set<string>()
   for (const { project, slug, row } of judged) {
     const label = projectLabel(project)
     const name = `${slug} (${label.name}#${label.id})`
@@ -202,6 +205,19 @@ export function childrenOf(lead: LeadRun, lineage: LineageData, readRun: RunRead
     }
     const { run } = at
     const status = statusOf(run.status)
+    // Its criteria live on in other goals, which are judged in its place, whoever their lineage names as lead.
+    for (const next of run.became ?? []) {
+      made.add(next.run)
+      if (judged.some((other) => other.project === project && other.slug === next.goal)) continue
+      const known = lineage.projects[project]?.runs[next.goal]?.[next.run]
+      const there = known ? undefined : readRun(project, next.goal, next.run)?.run
+      judged.push({ project, slug: next.goal, row: known ?? { slug: next.goal, runId: next.run, sessionID: there?.sessionID ?? "", witnessedAt: 0, witnessedBy: 0 } })
+    }
+    if (status === "superseded" && run.became?.length && run.runId === row.runId) {
+      found.delete(row.runId)
+      ended.add(row.runId)
+      continue
+    }
     const problems: string[] = []
     if (run.slug !== slug) problems.push(`${name}: its run.json names goal "${clean(run.slug)}", not this one (a copied folder?)`)
     if (run.runId !== row.runId || run.sessionID !== row.sessionID) problems.push(`${name}: its run.json does not match the witnessed run ${runId} and its session`)
@@ -211,7 +227,9 @@ export function childrenOf(lead: LeadRun, lineage: LineageData, readRun: RunRead
     if (!problems.length) proven.add(row.runId)
     children.push({ project: label, slug, runId, status, harness: typeof run.harness?.name === "string" ? clean(run.harness.name) : null, complete: !problems.length })
   }
-  if (found.size < min) missing.unshift(`${found.size} worker goal(s) of ${lead.slug} run ${clean(lead.runId)} found; at least ${min} required`)
+  // Two workers made one by a combine still answer for two.
+  const original = [...found, ...ended].filter((run) => !made.has(run)).length
+  if (Math.max(found.size, original) < min) missing.unshift(`${found.size} worker goal(s) of ${lead.slug} run ${clean(lead.runId)} found; at least ${min} required`)
   const ok = !missing.length
   const truncated = children.length > CHILDREN_CAP || missing.length > CHILDREN_CAP
   const shownMissing = missing.length > CHILDREN_CAP ? [...missing.slice(0, CHILDREN_CAP - 1), `and ${missing.length - CHILDREN_CAP + 1} more`] : missing
