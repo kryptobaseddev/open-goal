@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **A protected folder guards what is in it, and protection that guards nothing is named (T434).** `src/x` under `protect` covered only a file of that name. It now covers everything in the folder. `validate`, `start` and `takeover` name every entry that matches no file of the project, such as `Do not edit: src/x`.
+
 ## 0.15.3 — 2026-12-30
 
 ### Fixed

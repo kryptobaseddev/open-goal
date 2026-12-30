@@ -1,6 +1,8 @@
 // T428: `cleo-goal takeover`: who is calling, which goal is meant, and what a fresh agent needs to go on with it.
 import { spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
+import { resolve } from "node:path"
+import { unguarded, unguardedNote } from "../util/git"
 import { OCG_CLAIM_COMMAND, renderSystemBlock, unreadNote } from "../contract/provider"
 import { adapterFor, HARNESS_NAMES, type HarnessAdapter, type HarnessName, tickAdapter, withDeclaredDriver } from "../engine/harness"
 import { pauseSaid, type RunState } from "../engine/state"
@@ -114,6 +116,8 @@ export function takeoverCommand(input: { store: Store; env: Env; slug?: string; 
   if (hook?.state === "missing" || hook?.trust === "awaiting") limits.push(hook.note)
   const { contract, unread } = readLockedContract(store, run)
   if (unread) limits.push(unreadNote(unread))
+  const idle = contract ? unguarded(resolve(store.roots.root, contract.workspace?.trim() || "."), contract.protect) : []
+  if (idle.length) limits.push(unguardedNote(idle))
   const criteria = [...(contract?.criteria ?? []), ...(contract?.invariants ?? [])].map(({ id, statement }) => {
     const state = run.criteria[id]
     return { id, statement, status: state?.status ?? "pending", ...(state?.detail ? { detail: state.detail } : {}) }

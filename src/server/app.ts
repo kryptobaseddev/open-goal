@@ -88,7 +88,7 @@ const readOnlyVerifier = (agent: any) => {
 }
 
 import { ascendingId, runId as newRunId } from "../util/ids"
-import { blobAt, changedSince, commitObjects, filesBetween, gitDigest, headCommit, isProtected, isAncestor, notAncestors, numstat, rangeCommits, resolveCommit, showPrefix, worktreeBlob } from "../util/git"
+import { blobAt, changedSince, commitObjects, filesBetween, gitDigest, headCommit, isProtected, isAncestor, notAncestors, numstat, rangeCommits, resolveCommit, showPrefix, unguarded, unguardedNote, worktreeBlob } from "../util/git"
 import { AttributionStore, opencodeDataDir, writeStartRecord, type AttributionRecord } from "../engine/attribution-store"
 import { HostGuard } from "./host-guard"
 import { githubProof, proofPrefix, proofTools, type ProofTools, type ReviewLineage } from "./github-proof"
@@ -1691,7 +1691,8 @@ export class GoalApp {
     this.noticeM(sessionID, M.goalStarted(contract.title))
     if (!this.factsOf(sessionID).busy) await this.admit(state, "kickoff")
     const { unread } = parseContract(admitted.text, { slug })
-    return `Goal "${contract.title}" started (run ${state.runId}). The host drives the loop from here: work toward the outcome, record progress with goal_progress, and call goal_claim when every criterion holds.${unread ? ` ${unreadNote(unread)}` : ""}`
+    const idle = unguardedNote(unguarded(exec, contract.protect))
+    return `Goal "${contract.title}" started (run ${state.runId}). The host drives the loop from here: work toward the outcome, record progress with goal_progress, and call goal_claim when every criterion holds.${unread ? ` ${unreadNote(unread)}` : ""}${idle ? ` ${idle}` : ""}`
   }
 
   /** What persist does after a write it did not make: the run is accounted, indexed and shown. */
@@ -3410,7 +3411,7 @@ export class GoalApp {
         const slug = arg.split(/\s+/)[0]
         if (!slug) return say("Usage: /goal validate <slug>", "warning")
         const read = this.store.readContract(slug)
-        return say(read ? [formatIssues(read.issues), unreadNote(read.unread)].filter(Boolean).join("\n") : `no goal named ${slug}`, read?.contract ? "success" : "error")
+        return say(read ? [formatIssues(read.issues), unreadNote(read.unread), read.contract ? unguardedNote(unguarded(this.executionRoot(read.contract), read.contract.protect)) : ""].filter(Boolean).join("\n") : `no goal named ${slug}`, read?.contract ? "success" : "error")
       }
       case "pause":
       case "resume":
@@ -4263,7 +4264,8 @@ export class GoalApp {
         async (args) => {
           const read = this.store.readContract(String(args.slug))
           if (!read) return `No file at ${this.store.roots.goalsRel}/${args.slug}/goal.yaml`
-          return `${formatIssues(read.issues)}${read.unread ? `\n! ${unreadNote(read.unread)}` : ""}${read.contract ? `\nlock ${read.lock.slice(0, 12)} · ${read.contract.criteria.length} criteria (${read.contract.criteria.filter((c) => isHostCheck(c.check)).length} host-checked), ${read.contract.invariants.length} invariants` : ""}`
+          const idle = read.contract ? unguardedNote(unguarded(this.executionRoot(read.contract), read.contract.protect)) : ""
+          return `${formatIssues(read.issues)}${read.unread ? `\n! ${unreadNote(read.unread)}` : ""}${idle ? `\n! ${idle}` : ""}${read.contract ? `\nlock ${read.lock.slice(0, 12)} · ${read.contract.criteria.length} criteria (${read.contract.criteria.filter((c) => isHostCheck(c.check)).length} host-checked), ${read.contract.invariants.length} invariants` : ""}`
         },
       ),
       tool(
