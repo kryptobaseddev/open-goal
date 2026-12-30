@@ -5,7 +5,7 @@ import { missingCapabilities, unsupportedCapability } from "./capabilities"
 import type { HarnessAdapter } from "./harness"
 import { lockedContract } from "./locked-contract"
 import { processAlive } from "./owner-reviews"
-import { account, isActive, isTerminal, opencodeDriven, resumeRunState, type RunState, pausedByEngine, pauseSaid } from "./state"
+import { account, isActive, isTerminal, opencodeDriven, resumeRunState, type RunState, isUnheld, pausedByEngine, pauseSaid } from "./state"
 import type { LedgerInput, Store } from "./store"
 import { verifyingTickGone } from "./tick"
 
@@ -98,7 +98,7 @@ export function takeOver(request: TakeoverRequest): TakeoverResult {
   const same = !inOpencode && holder.sessionID === sessionID
   if (from !== undefined && from !== holder.sessionID) return refuse("E_TAKEOVER_HOLDER_CHANGED", `goal "${slug}" is held by ${holder.harness} session ${holder.sessionID}, not by ${from}; nothing was changed`)
   const quietMs = Math.max(0, now - holder.lastSeenAt)
-  if (!same && from === undefined && quietMs < HOLDER_QUIET_MS)
+  if (!same && from === undefined && quietMs < HOLDER_QUIET_MS && !isUnheld(run))
     return refuse("E_TAKEOVER_HOLDER_LIVE", `${holder.harness} session ${holder.sessionID} wrote to goal "${slug}" ${Math.floor(quietMs / 60_000)} min ago and may still be working. If that session has ended, or you mean to replace it: cleo-goal takeover ${slug} --from ${holder.sessionID}`)
 
   // One session drives one goal: its Stop could not tell two apart.

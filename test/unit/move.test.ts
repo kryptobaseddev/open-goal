@@ -1,0 +1,315 @@
+import { afterAll, describe, expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { finishMove, splitGoal } from "../../src/cli/move"
+import { parseContract } from "../../src/contract/provider"
+import { initialRun, type RunState } from "../../src/engine/state"
+import { Store } from "../../src/engine/store"
+
+// T430: criteria move between goals: one home each, proof with its origin, old goals readable, all or nothing. Through the built bin, with a
+// cleo that answers `ask show` from a file.
+
+const CLI = join(import.meta.dir, "../../dist/cli.js")
+const dirs: string[] = []
+afterAll(() => {
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
+})
+
+type Over = { criteria?: string[]; owner?: boolean; more?: string; budget?: string }
+/** Different work, or a start refuses the second goal as a duplicate. */
+const WORK: Record<string, string> = { a: "the lighthouse lamp burns", b: "railway timetables are printed", z: "seventeen oak trees stand" }
+const goal = (id: string, over: Over = {}) => `schema: goal/v1
+id: ${id}
+title: ${WORK[id]}
+intent:
+  verbatim: "${WORK[id]}, ünïcode and \\"quotes\\"."
+outcome: ${WORK[id]}
+non_goals: [not ${id}]
+constraints:
+  - Never change the API: other teams use it
+  - only ${id}
+protect: [${id}.lock]
+criteria:
+${(over.criteria ?? ["C1", "C2", "C3", "C4"]).map((c, i) => `  - {id: ${c}, statement: "${id} ${c} holds", proves: ["T${i + 1}#AC1"], check: ${over.owner && i === 1 ? `{kind: human, owner: true, ask: "is it right?"}` : `{kind: file, path: ${id}-${c}.txt}`}}`).join("\n")}
+invariants:
+  - {id: I1, statement: the seed stays, check: {kind: file, path: .gitignore}}
+plan:
+${(over.criteria ?? ["C1", "C2", "C3", "C4"]).map((c, i) => `  - {id: S${i + 1}, title: "do ${c}", proves: [${c}]${i ? `, depends_on: [S${i}]` : ""}}`).join("\n")}
+cleo:
+  tasks: [T1, T2, T3, T4, T9]
+budget: ${over.budget ?? "{turns: 40, wall: 4h}"}
+stop:
+  escalate_when:
+    - A step needs the owner: money for ${id}
+${over.more ?? ""}`
+
+function project(goals: Record<string, string>) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "ocg-t430-")))
+  dirs.push(root)
+  const work = join(root, "work"), answers = join(root, "answers"), cleo = join(root, "cleo")
+  mkdirSync(answers)
+  writeFileSync(cleo, `#!/bin/sh\n[ "$1 $2" = "ask show" ] && [ -f '${answers}'/"$3" ] && exec cat '${answers}'/"$3"\necho '{"success":false}'; exit 4\n`)
+  chmodSync(cleo, 0o755)
+  const env = { PATH: process.env.PATH ?? "", HOME: root, CLAUDE_CONFIG_DIR: join(root, "claude"), OCGOAL_CLEO_BIN: cleo }
+  const dir = (slug: string) => join(work, ".cleo", "goals", slug)
+  const bin = (args: string[], session = "s", input = "", harness = "claude-code") => {
+    const r = spawnSync("node", [CLI, ...args], { cwd: work, env: { ...env, CLEO_HOOK_PROVIDER: harness, [harness === "codex" ? "CODEX_THREAD_ID" : "CLAUDE_CODE_SESSION_ID"]: session }, input, encoding: "utf8", timeout: 60_000 })
+    return { code: r.status, err: r.stderr, json: r.stdout.trim() ? JSON.parse(r.stdout) : undefined }
+  }
+  for (const [slug, text] of Object.entries(goals)) {
+    mkdirSync(dir(slug), { recursive: true })
+    writeFileSync(join(dir(slug), "goal.yaml"), text)
+    if (text.includes("owner: true")) {
+      // No Stop harness starts such a goal, so its run is written as OpenCode's would stand after a take-over.
+      const store = new Store(work), read = store.readContract(slug)!
+      const state = initialRun(read.contract!, { sessionID: slug === "a" ? "s" : `s-${slug}`, runId: `run-${slug}`, lock: read.lock, harness: { name: "claude", version: null, capabilities: null } })
+      store.writeContractSnapshot(slug, state.runId, state.lock, text)
+      store.writeRun(state)
+      store.ledger(slug, { type: "start", runId: state.runId, sessionID: state.sessionID, lock: state.lock })
+      continue
+    }
+    const r = bin(["start", slug, "--session", slug === "a" ? "s" : `s-${slug}`], "s")
+    if (r.code !== 0) throw new Error(r.err)
+  }
+  const run = (slug: string) => JSON.parse(readFileSync(join(dir(slug), "run.json"), "utf8")) as RunState
+  const edit = (slug: string, change: (run: RunState) => void) => {
+    const state = run(slug)
+    change(state)
+    writeFileSync(join(dir(slug), "run.json"), JSON.stringify(state))
+  }
+  const file = (slug: string) => readFileSync(join(dir(slug), "goal.yaml"), "utf8")
+  const contract = (slug: string) => parseContract(file(slug), { slug, decisions: [] }).contract!
+  const answer = (id: string, question: string, over: object = {}) => writeFileSync(join(answers, id), JSON.stringify({ success: true, data: { id, question, answer: { option: "Accept" }, answeredBy: "owner", via: "ask-tool", ...over } }))
+  const split = (plan: object, more: string[] = [], session = "s") => bin(["split", "a", "--plan", "-", "--reason", "too much for one session", ...more], session, JSON.stringify(plan))
+  const all = () => Object.fromEntries(readdirSync(join(work, ".cleo", "goals")).sort().map((slug) => [slug, existsSync(join(dir(slug), "run.json")) ? [readFileSync(join(dir(slug), "run.json"), "utf8"), file(slug), readFileSync(join(dir(slug), "ledger.jsonl"), "utf8")] : "?"]))
+  const ledger = (slug: string) => readFileSync(join(dir(slug), "ledger.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line))
+  return { root, work, env, dir, bin, run, edit, file, contract, answer, split, all, ledger }
+}
+/** As if part of the work was done: C2 proven by the host with evidence, C3 rejected once. */
+const worked = (run: RunState) => {
+  run.turn = 10
+  run.criteria.C2 = { status: "pass", by: "verifier", at: 5, detail: "seen", rejections: 1, evidence: { files: { "x.txt": "abc" }, at: 5 } }
+  run.criteria.C3 = { status: "fail", by: "host", at: 6, rejections: 2 }
+  run.steps.S1 = "done"
+}
+const PLAN = { goals: [{ slug: "b", title: "the second part", outcome: "b is done", criteria: ["C2", "C3"] }] }
+
+describe("cleo-goal split (T430)", () => {
+  test("splits a part off: every criterion has one home, its proof goes along with its origin, and the budget is shared", () => {
+    const f = project({ a: goal("a") })
+    f.edit("a", worked)
+    const before = f.run("a")
+    const done = f.split(PLAN)
+    expect(done.json, done.err).toMatchObject({ ok: true, kind: "split", approveAgain: [], goals: [{ slug: "b", criteria: ["C2", "C3", "I1"], status: "paused" }], sources: [{ slug: "a", status: "running", left: ["C1", "C4", "I1"] }] })
+    const [a, b] = [f.contract("a"), f.contract("b")]
+    expect([a.criteria.map((c) => c.id), b.criteria.map((c) => c.id)]).toEqual([["C1", "C4"], ["C2", "C3"]])
+    // the owner's words, rules, stops and protection stand whole in the new goal
+    for (const key of ["intent", "constraints", "non_goals", "protect", "stop", "invariants"] as const) expect(b[key]).toEqual(a[key])
+    expect(b.constraints).toContain("Never change the API: other teams use it")
+    expect([b.plan.map((s) => [s.id, s.depends_on]), b.cleo!.tasks.map((t) => t.id), a.cleo!.tasks.map((t) => t.id)]).toEqual([[["S2", []], ["S3", ["S2"]]], ["T2", "T3"], ["T1", "T4", "T9"]])
+    expect(b.meta.origin).toEqual(["C2", "C3"].map((c) => ({ goal: "a", run: before.runId, lock: before.lock, criterion: c, as: c })))
+    // 30 turns were left for 4 criteria: 15 go along, and the old goal gives them up
+    expect([b.budget.turns, a.budget.turns, (b.budget.wallMs ?? 0) + (a.budget.wallMs ?? 0)]).toEqual([15, 25, 4 * 3_600_000])
+    const [ra, rb] = [f.run("a"), f.run("b")]
+    expect(rb.criteria.C2).toEqual({ ...before.criteria.C2!, from: { goal: "a", run: before.runId, criterion: "C2" } })
+    expect(rb.criteria.C3).toMatchObject({ status: "fail", rejections: 2 })
+    expect(ra.criteria.C2).toBeUndefined()
+    expect([ra.turn, ra.runId, ra.steps.S1, rb.turn]).toEqual([10, before.runId, "done", 0])
+    expect(ra.became).toEqual([{ move: done.json.id, goal: "b", run: rb.runId, criteria: { C2: "C2", C3: "C3" } }])
+    expect(f.ledger("a").at(-1)).toMatchObject({ type: "split", by: "agent", actorSessionID: "s", rationale: "too much for one session" })
+    expect(f.ledger("b")[0]).toMatchObject({ type: "start", from: [{ goal: "a", run: before.runId }] })
+    expect(readdirSync(join(f.work, ".cleo", "goals")).sort()).toEqual(["a", "b"])
+
+    // the old goal goes on at its next Stop; the new one waits, and any session of any harness starts it
+    const stop = f.bin(["tick"], "s", JSON.stringify({ hook_event_name: "Stop", session_id: "s" }))
+    expect([f.run("a").turn, stop.err.includes("INTEGRITY")]).toEqual([11, false])
+    expect(f.run("b").status).toBe("paused")
+    const taken = f.bin(["takeover", "b"], "n", "", "codex")
+    expect(taken.json, taken.err).toMatchObject({ ok: true, status: "running", resumed: true })
+    f.bin(["tick"], "n", JSON.stringify({ hook_event_name: "Stop", session_id: "n" }), "codex")
+    expect([f.run("b").turn, f.run("b").status, f.run("a").turn]).toEqual([1, "running", 11])
+    // it exports whole
+    expect(f.bin(["export", "--json", "--slug", "b"]).json.goals[0].head).toMatchObject({ damage: null, ownerText: a.intent.verbatim })
+    // the same command again makes nothing twice
+    const state = f.all()
+    expect(f.split(PLAN).json).toMatchObject({ ok: true, already: true, id: done.json.id })
+    expect(f.all()).toEqual(state)
+  }, 60_000)
+
+  test("splits a whole goal: the old one ends, stays readable and names the new ones, and trace follows every criterion", () => {
+    const f = project({ a: goal("a") })
+    f.edit("a", worked)
+    const plan = { goals: [{ slug: "b", title: "b", outcome: "b", criteria: ["C1", "C2"] }, { slug: "c", title: "c", outcome: "c", criteria: ["C3", "C4"] }] }
+    expect(f.split(plan).json).toMatchObject({ ok: true, sources: [{ slug: "a", status: "superseded", left: [] }] })
+    expect(f.run("a")).toMatchObject({ status: "superseded", reason: "split into b, c" })
+    expect(f.file("a")).toContain("a C1 holds")
+    expect(f.bin(["takeover", "a"], "n").json.code).toBe("E_TAKEOVER_FINISHED")
+    // part of b goes on into d
+    expect(f.bin(["split", "b", "--plan", "-", "--reason", "again"], "s", JSON.stringify({ goals: [{ slug: "d", title: "d", outcome: "d", criteria: ["C2"] }] })).json.ok).toBe(true)
+    const of = (what: string[]) => f.bin(["trace", ...what]).json
+    expect(of(["a#C2"]).criteria).toEqual([{ home: { goal: "d", run: f.run("d").runId, criterion: "C2", status: "pass", goalStatus: "paused", archived: false }, statement: "a C2 holds", cameFrom: [{ goal: "a", run: f.run("a").runId, criterion: "C2" }, { goal: "b", run: f.run("b").runId, criterion: "C2" }], tasks: ["T2#AC1"] }])
+    expect(f.run("d").criteria.C2!.from).toEqual({ goal: "a", run: f.run("a").runId, criterion: "C2" })
+    expect(of(["d#C2"]).criteria).toEqual(of(["a#C2"]).criteria)
+    expect(of(["--task", "T2"]).criteria).toEqual(of(["a#C2"]).criteria)
+    const whole = of(["a"])
+    expect(whole.criteria.map((c: { home: { goal: string; criterion: string } }) => `${c.home.goal}#${c.home.criterion}`).sort()).toEqual(["b#C1", "c#C3", "c#C4", "d#C2"])
+    expect(whole.goals.find((g: { goal: string }) => g.goal === "a")).toMatchObject({ status: "superseded", from: [], became: ["b", "c"] })
+    expect([f.bin(["trace", "nope"]).code, f.bin(["trace", "a#C9"]).code, f.bin(["trace"]).code]).toEqual([1, 1, 2])
+  }, 60_000)
+
+  test("asks the owner only for what is the owner's: a sign-off of their own, a new outcome, a bigger budget", () => {
+    const f = project({ a: goal("a", { owner: true }) })
+    f.edit("a", (run) => { run.criteria.C2 = { status: "pass", by: "human", at: 1, rejections: 0 } })
+    const before = f.all()
+    // C2 is the owner's: it moves only with a yes to exactly this
+    const asked = f.split(PLAN).json
+    expect(asked).toMatchObject({ code: "E_MOVE_OWNER", reason: expect.stringContaining("a#C2 is the owner's own sign-off"), plan: { goals: [{ budget: { turns: 20, wall: "119m" } }] } })
+    f.answer("D1", asked.request.question, { answeredBy: "agent" })
+    f.answer("D2", asked.request.question)
+    expect(f.split(asked.plan, ["--decision", "D1"]).json.code).toBe("E_MOVE_UNPROVEN")
+    expect(f.split({ goals: [{ ...asked.plan.goals[0], outcome: "something else" }] }, ["--decision", "D2"]).json.code).toBe("E_MOVE_UNPROVEN")
+    expect(f.all()).toEqual(before)
+    // turns that go by while the owner thinks do not change the question
+    f.edit("a", (run) => { run.turn = 7 })
+    const done = f.split(asked.plan, ["--decision", "D2"])
+    expect(done.json, done.err).toMatchObject({ ok: true, approveAgain: ["b#C2"] })
+    expect(f.run("b").criteria.C2).toEqual({ status: "unknown", rejections: 0, from: { goal: "a", run: f.run("a").runId, criterion: "C2" } })
+    expect(f.ledger("a").at(-1)).toMatchObject({ type: "split", by: "owner", decision: "D2" })
+
+    const g = project({ a: goal("a", { owner: true }) })
+    // C2 stays where it is, so nobody is asked
+    expect(g.split({ goals: [{ slug: "b", title: "b", outcome: "b", criteria: ["C1"] }] }).json.ok).toBe(true)
+    const h = project({ a: goal("a") })
+    expect(h.split({ ...PLAN, outcome: "less" }).json.reason).toContain("the outcome of a changes")
+    expect(h.split({ goals: [{ ...PLAN.goals[0], budget: { turns: 60, wall: "1h" } }] }).json.reason).toContain("more turns than is left")
+    expect(h.split({ goals: [{ ...PLAN.goals[0], budget: { turns: 5 } }] }).json.reason).toContain("no limit of wallMs")
+    expect(h.split({ goals: [{ ...PLAN.goals[0], budget: { turns: 5, wall: "1h" } }] }).json.ok).toBe(true)
+    expect([h.contract("a").budget.turns, h.contract("b").budget.turns]).toEqual([35, 5])
+  }, 60_000)
+
+  test("refusals change nothing and say what is wrong", () => {
+    const f = project({ a: goal("a"), z: goal("z") })
+    const before = f.all()
+    const one = PLAN.goals[0]!
+    for (const [plan, says] of [
+      [{}, "names no new goal"],
+      [{ goals: [{ ...one, criteria: ["C9"] }] }, "has no criterion C9"],
+      [{ goals: [{ ...one, criteria: ["I1"] }] }, "stands in every part"],
+      [{ goals: [one, { ...one, slug: "c" }] }, "every criterion has one home"],
+      [{ goals: [{ ...one, slug: "z" }] }, 'a goal "z" here already'],
+      [{ goals: [{ ...one, slug: "a" }] }, "used twice"],
+      [{ goals: [{ ...one, criterias: [] }] }, "criterias, which is not understood"],
+      [{ goals: [{ ...one, budget: { turn: 3 } }] }, "unknown key"],
+    ] as const) expect(f.split(plan).json, says).toMatchObject({ ok: false, reason: expect.stringContaining(says) })
+    // another session at work on it
+    expect(f.split(PLAN, [], "stranger").json.code).toBe("E_MOVE_HOLDER_LIVE")
+    expect(f.all()).toEqual(before)
+    f.edit("a", (run) => { run.status = "verifying" })
+    expect(f.split(PLAN).json.code).toBe("E_MOVE_STATE")
+    f.edit("a", (run) => { run.status = "running" })
+    writeFileSync(join(f.dir("a"), "goal.yaml"), goal("a").replace("a C1 holds", "edited"))
+    expect(f.split(PLAN).json.code).toBe("E_MOVE_CONTRACT")
+  }, 60_000)
+})
+
+describe("cleo-goal combine (T430)", () => {
+  const combine = (f: ReturnType<typeof project>, plan: object = { title: "both", outcome: "both are done" }, more: string[] = []) => f.bin(["combine", "a", "b", "--into", "ab", "--plan", "-", "--reason", "one piece of work", ...more], "s", JSON.stringify(plan))
+  /** Goal b waits for its session, so the caller may combine it. */
+  const idle = (f: ReturnType<typeof project>, slug: string) => f.edit(slug, (run) => { run.updatedAt -= 3_600_000; if (run.bound) run.bound.at -= 3_600_000 })
+
+  test("makes one goal of two: no criterion or proof is lost or counted twice, the words of both are whole, nothing of the budget is gained", () => {
+    const f = project({ a: goal("a"), b: goal("b", { budget: "{turns: 20, wall: 90m}" }) })
+    f.edit("a", worked)
+    f.edit("b", (run) => { run.turn = 4; run.criteria.C1 = { status: "pass", by: "host", at: 3, rejections: 0 } })
+    idle(f, "b")
+    const [a, b] = [f.run("a"), f.run("b")]
+    const done = combine(f)
+    expect(done.json, done.err).toMatchObject({ ok: true, kind: "combine", goals: [{ slug: "ab" }], sources: [{ slug: "a", status: "superseded" }, { slug: "b", status: "superseded" }] })
+    const ab = f.contract("ab"), run = f.run("ab")
+    expect(ab.criteria.map((c) => [c.id, c.statement])).toEqual(["a C1", "a C2", "a C3", "a C4", "b C1", "b C2", "b C3", "b C4"].map((s, i) => [`C${i + 1}`, `${s} holds`]))
+    expect(ab.intent.verbatim).toBe('From goal "a":\nthe lighthouse lamp burns, ünïcode and "quotes".\n\nFrom goal "b":\nrailway timetables are printed, ünïcode and "quotes".')
+    expect([ab.constraints, ab.protect, ab.non_goals, ab.stop.escalate_when]).toEqual([["Never change the API: other teams use it", "only a", "only b"], ["a.lock", "b.lock"], ["not a", "not b"], ["A step needs the owner: money for a", "A step needs the owner: money for b"]])
+    expect([ab.invariants.map((c) => c.id), ab.plan.map((s) => [s.id, s.proves, s.depends_on])[5]]).toEqual([["I1", "I2"], ["S6", ["C6"], ["S5"]]])
+    expect([ab.budget.turns, ab.budget.wallMs, run.turn]).toEqual([60, 330 * 60_000, 14])
+    expect(Object.entries(run.criteria).filter(([, c]) => c.status === "pass").map(([id, c]) => [id, c.from])).toEqual([["C2", { goal: "a", run: a.runId, criterion: "C2" }], ["C5", { goal: "b", run: b.runId, criterion: "C1" }]])
+    expect(run.criteria.C2!.evidence).toEqual({ files: { "x.txt": "abc" }, at: 5 })
+    expect(run.steps.S1).toBe("done")
+    expect([f.run("a").became, f.run("b").became]).toEqual([[{ move: done.json.id, goal: "ab", run: run.runId, criteria: { C1: "C1", C2: "C2", C3: "C3", C4: "C4" } }], [{ move: done.json.id, goal: "ab", run: run.runId, criteria: { C1: "C5", C2: "C6", C3: "C7", C4: "C8" } }]])
+    expect(f.bin(["trace", "b#C1"]).json.criteria).toMatchObject([{ home: { goal: "ab", criterion: "C5", status: "pass" }, cameFrom: [{ goal: "b", criterion: "C1" }] }])
+    expect(combine(f).json).toMatchObject({ ok: true, already: true })
+    expect(f.bin(["takeover", "ab"], "n").json).toMatchObject({ ok: true, status: "running" })
+  }, 60_000)
+
+  test("a split is undone by a combine, and every criterion is back with its first origin", () => {
+    const f = project({ a: goal("a") })
+    f.edit("a", worked)
+    const first = f.run("a").runId
+    expect(f.split({ goals: [{ slug: "b", title: "b", outcome: "b", criteria: ["C2", "C3"] }] }).json.ok).toBe(true)
+    expect(combine(f, { title: "a again", outcome: "a is done" }).json.ok).toBe(true)
+    const ab = f.contract("ab")
+    expect(ab.criteria.map((c) => c.statement).sort()).toEqual(["a C1 holds", "a C2 holds", "a C3 holds", "a C4 holds"])
+    expect([ab.budget.turns, f.run("ab").turn, ab.constraints]).toEqual([40, 10, ["Never change the API: other teams use it", "only a"]])
+    const moved = Object.values(f.run("ab").criteria).find((c) => c.status === "pass")!
+    expect(moved.from).toEqual({ goal: "a", run: first, criterion: "C2" })
+  }, 60_000)
+
+  test("asks the owner for a bigger budget or a sign-off of their own, takes the stricter rules, and refuses live or different work", () => {
+    const f = project({ a: goal("a", { more: "autonomy: {amend: [budget, timeout], on_stall: continue}\nverification: {mode: host}\n" }), b: goal("b", { more: "autonomy: {amend: [timeout]}\nverification: {mode: host+verifier, max_rejections: 2}\n" }) })
+    expect(combine(f).json.code).toBe("E_MOVE_HOLDER_LIVE")
+    idle(f, "b")
+    expect(combine(f, { title: "t", outcome: "o", budget: { turns: 500, wall: "1h" } }).json).toMatchObject({ code: "E_MOVE_OWNER", reason: expect.stringContaining("larger than the goals had") })
+    expect(combine(f, { title: "t" }).json.code).toBe("E_MOVE_PLAN")
+    expect(combine(f).json.ok).toBe(true)
+    const ab = f.contract("ab")
+    expect([ab.autonomy.amend, ab.autonomy.on_stall, ab.verification.mode, ab.verification.max_rejections]).toEqual([["timeout"], "pause", "host+verifier", 2])
+    const g = project({ a: goal("a"), b: goal("b", { owner: true }) })
+    idle(g, "b")
+    expect(combine(g).json.reason).toContain("b#C2 is the owner's own sign-off")
+  }, 60_000)
+})
+
+test("killed at any write, a move is done fully or not at all, and the next command or Stop finishes it (T430)", () => {
+  const plan = { goals: [{ slug: "b", title: "b", outcome: "b", criteria: ["C2"] }, { slug: "c", title: "c", outcome: "c", criteria: ["C3"] }] }
+  let decided = 0
+  for (let at = 1; at < 40; at++) {
+    const f = project({ a: goal("a") })
+    f.edit("a", worked)
+    const before = f.all()
+    const preload = join(f.root, "kill.cjs")
+    writeFileSync(preload, `const fs = require("node:fs"); let n = 0
+for (const name of ["renameSync", "appendFileSync", "writeFileSync", "mkdirSync"]) { const real = fs[name]; fs[name] = (...args) => { if (String(args[0]).includes("/goals/") && ++n === ${at}) process.kill(process.pid, "SIGKILL"); return real(...args) } }
+require("node:module").syncBuiltinESMExports()`)
+    const killed = spawnSync("node", ["--require", preload, CLI, "split", "a", "--plan", "-", "--reason", "too much for one session"], { cwd: f.work, env: { ...f.env, CLEO_HOOK_PROVIDER: "claude-code", CLAUDE_CODE_SESSION_ID: "s" }, input: JSON.stringify(plan), encoding: "utf8" })
+    if (killed.signal !== "SIGKILL") break
+    const journal = existsSync(join(f.work, ".cleo", "goals", ".goal-move.json"))
+    if (journal) decided++
+    // either the next Stop or the same command again
+    if (at % 2) f.bin(["tick"], "s", JSON.stringify({ hook_event_name: "Stop", session_id: "s" }))
+    else if (!journal && !f.run("a").became) expect(f.all().a, `kill ${at}`).toEqual(before.a!)
+    const again = f.split(plan)
+    expect(again.json, `kill ${at}: ${again.err}`).toMatchObject({ ok: true })
+    const homes = ["a", "b", "c"].flatMap((slug) => f.contract(slug).criteria.map((c) => `${c.id}@${slug}`)).sort()
+    expect(homes, `kill ${at}`).toEqual(["C1@a", "C2@b", "C3@c", "C4@a"])
+    expect([f.run("b").criteria.C2!.status, f.run("a").became!.length, f.ledger("a").filter((e) => e.type === "split").length], `kill ${at}`).toEqual(["pass", 2, 1])
+    expect(new Store(f.work).readContract("a")!.lock).toBe(f.run("a").lock)
+    // a lock of the killed process may stay; the next writer takes it over
+    expect(readdirSync(join(f.work, ".cleo", "goals")).filter((name) => !name.endsWith(".lock")).sort(), `kill ${at}`).toEqual(["a", "b", "c"])
+  }
+  expect(decided).toBeGreaterThan(8)
+}, 240_000)
+
+test("a session that writes to its goal during the move loses nothing (T430)", async () => {
+  const f = project({ a: goal("a") })
+  const store = new Store(f.work)
+  let notes = 0
+  const result = await splitGoal({ store, root: f.work, rationale: "r", session: "s", cleo: async () => ({ stdout: "", exit: 1 }), reviews: () => [], step: (name) => {
+    if (name !== "source a" || notes >= 3) return
+    notes++
+    expect(f.bin(["progress", "--summary", `note ${notes}`, "--session", "s"]).code).toBe(0)
+  } }, "a", JSON.stringify(PLAN))
+  expect(result).toMatchObject({ ok: true })
+  expect([notes, f.run("a").progress?.note, f.run("a").became?.length, f.contract("a").criteria.map((c) => c.id)]).toEqual([3, "note 3", 1, ["C1", "C4"]])
+  expect(finishMove(store, f.work)).toBeUndefined()
+}, 60_000)

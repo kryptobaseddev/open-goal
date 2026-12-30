@@ -59,6 +59,8 @@ import { InstallError, installProject, PACKAGE_NAME } from "../src/cli/install"
 import { cleoRunner } from "../src/cli/cleo-runner"
 import { assertOutsideStores, exportSettled, verifyBundle } from "../src/cli/export"
 import { amendGoal } from "../src/cli/amend"
+import { COMBINE_PLAN, combineGoals, finishMove, SPLIT_PLAN, splitGoal } from "../src/cli/move"
+import { trace } from "../src/cli/trace"
 import { HUMAN_DECISION_TIMEOUT_MS } from "../src/engine/human-decision"
 import { finishImport, importGoal, interruptedImports, readBundle } from "../src/cli/import"
 import { hintOnChange, runStoreHint, STORE_HINT_COMMAND } from "../src/cli/store-hint"
@@ -76,7 +78,7 @@ import { ownerStatePath, ownerStateReadPaths } from "../src/engine/owner-state"
 import { clearBlocker, recordProgress, reportBlocker } from "../src/engine/worker-tools"
 import { applyWait, awaitWait, cancelWaitMirror, continueAfterResume, mirrorEvent, mirrorFromEnv, noopMirror, resumeWait, reviveWaits, spawnAwait, storePorts, validateDescriptor, waitBins, waitGeneration, waitLine } from "../src/engine/goal-wait"
 import { runMcpStdio } from "../src/cli/mcp"
-import { takeoverCommand } from "../src/cli/takeover"
+import { callerOf, takeoverCommand } from "../src/cli/takeover"
 import { harnessSessionFromEnv } from "../src/cli/worker-session"
 import { why } from "../src/util/why"
 import { runTick } from "../src/cli/tick"
@@ -174,7 +176,7 @@ if (jsonOnce) {
 const liveStatus = sub === "status" && argv.includes("--json") && statusSlug === undefined
 // T289: read inside the guards, so a working directory removed before invocation still answers in JSON.
 // T428: these three may name the project they act on (`--project <dir>`), as a caller in another worktree must.
-const startedIn = sub === "takeover" || sub === "amend" || sub === "export" || sub === "import" ? process.cwd() : ""
+const startedIn = sub === "takeover" || sub === "amend" || sub === "split" || sub === "combine" || sub === "export" || sub === "import" ? process.cwd() : ""
 const root = (() => {
   try {
     const project = startedIn && argv.includes("--project") ? flag("--project") : undefined
@@ -221,6 +223,9 @@ const USAGE = [
   "       cleo-goal export --json [--slug <slug>] [--out <file>] [--project <dir>]   (read-only bundle of every goal folder)",
   "       cleo-goal export --verify <bundle>   (exit 1 on any mismatch with the disk)",
   "       cleo-goal amend <slug> --reason <why> [--file <new goal.yaml | ->] [--decision <cleo decision id>] [--project <dir>]   (T409: change the contract of a running goal; what the owner's policy does not allow answers with the question to ask the owner)",
+  "       cleo-goal split <slug> --plan <file.json | -> --reason <why> [--decision <id>]   (T430: move criteria with their proof into new goals)",
+  "       cleo-goal combine <slug> <slug> … --into <new slug> --plan <file.json | -> --reason <why> [--decision <id>]   (T430: make one goal of several)",
+  "       cleo-goal trace <slug>[#<criterion>] | --task <id>   (T430: where criteria came from and what they became; read-only)",
   "       cleo-goal import <bundle | -> [--damaged] | --finish <slug> [--project <dir>]   (T428: restore one goal from export --json --slug, or finish an import that was stopped; refuses when this project holds a newer revision or another run, and moves what it replaces to goals-archive/.replaced)",
   "       cleo-goal children <lead slug> [--min N]   (T398: exit 0 only when every worker goal of the lead's run is complete, at least N of them; read-only; one JSON line {ok, code?})",
   "       cleo-goal migrate [--confirm]   (dry run by default; copies legacy goals into the active store)",
@@ -273,6 +278,14 @@ if (sub !== "tick" && sub !== "status" && sub !== "active" && sub !== "drive" &&
     if (jsonOnce) answer(startRefusal("E_INTERNAL", why(error)).body, 1)
     throw error
   })
+// T430: a split or combine that was killed after its decision is finished by the next command that may write; a reader changes nothing.
+if (store && ["start", "takeover", "resume", "amend", "split", "combine", "claim", "progress", "block", "unblock", "archive", "import", "approve", "reject"].includes(sub ?? "") && !waitResume)
+  try {
+    const finished = finishMove(store, root)
+    if (finished) console.error(`ocg: ${finished.ok ? `finished a ${finished.kind} that was stopped half way` : finished.reason}`)
+  } catch (error) {
+    console.error(`ocg: a split or combine that was stopped half way could not be finished (${why(error)})`)
+  }
 
 // T355: the cheap probe CLEO's Stop fast path runs before a tick; the same function @cleocode/goal/status exports. It never fails:
 // wherever the tick would hold the session, or anything fails, it answers state "unknown" (run the tick).
@@ -916,6 +929,59 @@ if (sub === "amend") {
   } catch (error) {
     refuseAmend(error instanceof GoalStateError ? error.code : "E_INTERNAL", why(error), 1)
   }
+}
+
+// T430: move criteria between goals (src/cli/move.ts), and read where they went (src/cli/trace.ts).
+if (sub === "split" || sub === "combine") {
+  const usageLine = sub === "split"
+    ? `usage: cleo-goal split <slug> --plan <file.json | -> --reason "<why>" [--decision <cleo decision id>] [--project <dir>]\nplan: ${SPLIT_PLAN}`
+    : `usage: cleo-goal combine <slug> <slug> … --into <new slug> --plan <file.json | -> --reason "<why>" [--decision <cleo decision id>] [--project <dir>]\nplan: ${COMBINE_PLAN}`
+  const refuseMove = (code: string, reason: string, exit: number, more: object = {}): never => {
+    console.error(`ocg ${sub}: ${reason}`)
+    return answer({ ok: false, code, reason, ...more }, exit)
+  }
+  const named: Record<string, string> = {}
+  const slugs: string[] = []
+  for (let i = 1; i < argv.length; i++) {
+    const name = argv[i]!
+    if (name === "--json") continue
+    if (!name.startsWith("-")) {
+      slugs.push(name)
+      continue
+    }
+    const value = argv[++i]
+    if (!["--plan", "--reason", "--decision", "--project", ...(sub === "combine" ? ["--into"] : [])].includes(name) || named[name.slice(2)] !== undefined || !value?.trim() || value.startsWith("--")) refuseMove("E_USAGE", `${name} is not understood here; ${usageLine}`, 2)
+    named[name.slice(2)] = value!
+  }
+  if (!named.plan || !named.reason || (sub === "split" ? slugs.length !== 1 : !named.into)) refuseMove("E_USAGE", usageLine, 2)
+  try {
+    const amendments = new AmendmentStore(ownerStatePath(root, store.roots, ".owner-amendments.json"), ownerStateReadPaths(root, store.roots, ".owner-amendments.json").slice(1))
+    const caller = callerOf(process.env, {})
+    const input = { store, root, rationale: named.reason!, ...(named.decision ? { decision: named.decision.trim() } : {}), ...(caller.ok ? { session: caller.sessionID } : {}), cleo: cleoRunner(process.env.OCGOAL_CLEO_BIN ?? "cleo", HUMAN_DECISION_TIMEOUT_MS, root), reviews: () => amendments.all() }
+    const plan = readFileSync(named.plan === "-" ? 0 : resolve(startedIn, named.plan!), "utf8")
+    const result = sub === "split" ? await splitGoal(input, slugs[0]!, plan) : await combineGoals(input, slugs, named.into!, plan)
+    if (!result.ok) {
+      const { code, reason, ok: _ok, ...more } = result
+      refuseMove(code, reason, 1, more)
+    } else {
+      console.error(`ocg ${sub}: ${result.goals.map((g) => `${g.slug} has ${g.criteria.join(", ")}`).join("; ")}${result.already ? " (done before)" : ""}. Each new goal waits for its first session: ${result.next.join(" ; ")}`)
+      answer(result, 0)
+    }
+  } catch (error) {
+    refuseMove(error instanceof GoalStateError ? error.code : "E_INTERNAL", why(error), 1)
+  }
+}
+
+if (sub === "trace") {
+  const task = flag("--task")
+  const [goal, criterion] = (positionals((a) => !a.startsWith("-") && a !== task)[0] ?? "").split("#")
+  if (!task === !goal || argv.includes("--task") !== (task !== undefined)) {
+    console.error("usage: cleo-goal trace <slug>[#<criterion>] | --task <CLEO task id>")
+    answer({ ok: false, code: "E_USAGE", reason: "name one goal, one of its criteria (slug#C2) or one CLEO task" }, 2)
+  }
+  const result = trace(store, task ? { task } : { goal: goal!, ...(criterion ? { criterion } : {}) })
+  if (!result.ok) console.error(`ocg trace: ${result.reason}`)
+  answer(result, result.ok ? 0 : 1)
 }
 
 // T396: the owner's archive from any harness, through the same state machine as OpenCode's /goal archive: a terminal
