@@ -8,7 +8,7 @@ import type { TailKind } from "../contract/render"
 import type { Contract } from "../contract/types"
 import { decideThreshold, isHostCheck } from "../contract/types"
 import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageAction } from "../rpc"
-import { account, isActive, isTerminal, modelCan, noteLockSkew, opencodeDriven, ownerCan, resumeAfterBudgetAmend, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
+import { account, atWork, isActive, isTerminal, modelCan, noteLockSkew, opencodeDriven, ownerCan, resumeAfterBudgetAmend, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
 import { Store, announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "../engine/store"
 import { hintOnChange } from "../cli/store-hint"
 import { criterionWaits, heldLine, type Held, nothingToStart, settleWaits } from "../contract/step-order"
@@ -1791,6 +1791,7 @@ export class GoalApp {
     settleWaits(contract, state, held)
     if (kind !== "wrapup" && nothingToStart(contract, state, held)) return this.restUntilOrder(state, held)
     state.orderRest = undefined
+    atWork(state)
     if (!state.pending || state.pending.kind !== kind) {
       state.turn += 1
       state.pending = { messageID: ascendingId("msg"), turn: state.turn, at: Date.now(), kind }

@@ -9,7 +9,7 @@ import { waitGeneration } from "./goal-wait"
 import { processAlive } from "./owner-reviews"
 import { heldSteps } from "./prerequisites"
 import { restsOnOrder } from "./unblock"
-import { account, isActive, isTerminal, opencodeDriven, resumeRunState, setStatus, type RunState, isUnheld, pausedByEngine, pauseSaid } from "./state"
+import { account, atWork, isActive, isTerminal, opencodeDriven, resumeRunState, setStatus, type RunState, isUnheld, pausedByEngine, pauseSaid } from "./state"
 import type { LedgerInput, Store } from "./store"
 import { verifyingTickGone } from "./tick"
 
@@ -129,6 +129,7 @@ export function takeOver(request: TakeoverRequest): TakeoverResult {
   const ready = run.status === "waiting" && restsOnOrder(run) && !nothingToStart(contract, run, held)
   if (same && !resumed && !idleMs && !ready) return { ok: true, run, from: holder, changed: false, resumed, idleMs, limits }
 
+  atWork(run)
   if (idleMs) {
     account(run, holder.lastSeenAt)
     run.activeSince = now

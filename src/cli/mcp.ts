@@ -11,7 +11,7 @@
 import type { Store } from "../engine/store"
 import { announceAfterWrite } from "../engine/store"
 import { projectInventory, inventoryDigest } from "../engine/inventory"
-import { account, isTerminal, modelCan, newestRun, type RunState } from "../engine/state"
+import { account, atWork, isTerminal, modelCan, newestRun, type RunState } from "../engine/state"
 import { endRest, recordClaim, recordProgress, reportBlocker, scheduleWait, type WorkerToolHost } from "../engine/worker-tools"
 import { lockedContract, type ContractCache } from "../engine/locked-contract"
 import { heldSteps } from "../engine/prerequisites"
@@ -44,7 +44,7 @@ const toolHost = (ctx: McpContext): WorkerToolHost => ({
   contractOf: (state) => lockedContract(ctx.store, contractsOf(ctx), state),
   held: (state, contract) => heldSteps(ctx.store, contract, state),
   persist(state, options) {
-    account(state)
+    account(atWork(state))
     const outcome = ctx.store.writeRun(state)
     announceAfterWrite((event) => ctx.store.ledger(state.slug, event as any), outcome.written, options?.announce as any)
     return outcome
