@@ -2,9 +2,18 @@
 
 ## Unreleased
 
+## 0.16.5 — 2026-12-31
+
+A command ends when it has answered.
+
 ### Fixed
 
 - **A command no longer hangs for ever after its answer (T460, #254).** `cleo-goal` ended through `process.exit()`, which in Node can wait for a background thread that waits for the main thread (nodejs/node#64274). The answer was written, but the process stayed, at 0 percent CPU, and SIGTERM did not end it; CLEO's own CI saw it for 23 and 29 minutes. It is rare, and most likely with Node 24 and 26. A command now sets its exit code and ends by running out of work; what still holds the process open after 2 seconds is not waited for. Answers and exit codes are unchanged. A command that is interrupted by a signal, or ends with an unexpected error, still ends the old way.
+- **A take-over killed right after it wrote the run no longer loses its records (T461).** Its ledger lines and its entry in the lineage store were never written, because the next call found the goal already held. `cleo-goal takeover` by the session that holds the goal now adds what is missing, marked `recovered`, and writes nothing when nothing is missing.
+
+### Notes
+
+- For 0.16.4 (T459): work in a session while its goal rests is not charged to the wall budget, nor is the first turn after a rest up to its first report or Stop.
 
 ## 0.16.4 — 2026-12-31
 
