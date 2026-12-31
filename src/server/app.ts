@@ -413,7 +413,7 @@ export class GoalApp {
         if (live.status === "waiting" && hostEvaluated(live.wait)) return this.hostWait(live)
         const until = waitUntil(live.wait)
         if (live.status === "waiting" && until !== undefined && until > Date.now())
-          return this.schedule(live, until - Date.now(), live.turn === 0 ? "kickoff" : "continue")
+          return this.schedule(live, until - Date.now(), "continue")
         if (live.status === "waiting") {
           live.wait = undefined
           setStatus(live, "running")
@@ -1775,6 +1775,8 @@ export class GoalApp {
     // T348: the OpenCode engine never admits or continues a run driven by a Stop-tick harness (and never pauses it for a
     // missing contract or failed prompt): its tick owns that run.
     if (!this.drivesRun(state)) return
+    // T453: a goal that rested before its first turn still gets a kickoff, with the hand-over, whatever woke it.
+    if (state.turn === 0 && kind !== "wrapup") kind = "kickoff"
     const contract = this.contractOf(state)
     if (!contract) {
       setStatus(state, "paused", "contract unavailable")
@@ -1851,7 +1853,7 @@ export class GoalApp {
     const wait = restForOrder(state, held, now)
     this.persist(state, { announce: [waitLine(wait, { source: "order" })] })
     if (state.orderRest?.count === 1) this.noticeM(state.sessionID, M.goalWait(Math.round((wait.until - now) / 1000), heldLine(held)))
-    this.schedule(state, wait.until - now, state.turn === 0 ? "kickoff" : "continue")
+    this.schedule(state, wait.until - now, "continue")
   }
 
   private schedule(state: RunState, delayMs: number, kind: PendingKind) {
