@@ -133,10 +133,10 @@ test("T124/B: a paused run whose locked bytes predate the validator can resume",
     // and the run stayed paused at turn 0 with no admission.
     const events = await until(async () => {
       const read = await ledger(host)
-      return read.some((e) => e.type === "admit" && e.kind === "resume") ? read : undefined
+      return read.some((e) => e.type === "admit") ? read : undefined
     }, 15000)
-    const admitted = events.findLast((e) => e.type === "admit" && e.kind === "resume")!
-    expect(admitted.turn).toBe(1)
+    // It never had a turn, so its first one is a kickoff (T453).
+    expect(events.findLast((e) => e.type === "admit")).toMatchObject({ kind: "kickoff", turn: 1 })
     expect(events.some((e) => e.type === "resumed")).toBe(true)
     const state = await run(host)
     expect(state.reason ?? "").not.toContain("contract unavailable")
