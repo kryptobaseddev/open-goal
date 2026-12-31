@@ -77,6 +77,8 @@ export function reportBlocker(host: WorkerToolHost, state: RunState, args: any) 
     ...(args.needs ? { needs: String(args.needs) } : {}),
     lastTurn: state.turn,
     unblocks: same ? (state.blocker!.unblocks ?? 0) : 0,
+    // T459: reported again while the goal rests because of it: it still does.
+    ...(same && state.blocker!.rest ? { rest: state.blocker!.rest } : {}),
   }
   host.persist(state, { announce: [{ type: "block", key, count: state.blocker.count, reason: state.blocker.reason }] })
   return state.blocker.count >= host.blockerRepeats

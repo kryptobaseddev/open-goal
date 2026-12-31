@@ -70,7 +70,7 @@ import { TERMINAL_HANDLE, tickAdapter } from "../src/engine/harness"
 import { driveReport } from "../src/engine/drive"
 import { announceAfterWrite, Store } from "../src/engine/store"
 import { Registry } from "../src/engine/registry"
-import { account, budgetHoldRefusal, isTerminal, modelCan, newestRun, opencodeDriven, ownerCan, pausedByEngine, pauseSaid, resumeRunState, setStatus, type RunState } from "../src/engine/state"
+import { account, atWork, budgetHoldRefusal, isTerminal, modelCan, newestRun, opencodeDriven, ownerCan, pausedByEngine, pauseSaid, resumeRunState, setStatus, type RunState } from "../src/engine/state"
 import { holderOf } from "../src/engine/takeover"
 import { lockedContract } from "../src/engine/locked-contract"
 import { AmendmentStore, stagedAmendmentRefusal } from "../src/engine/amendments"
@@ -670,7 +670,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
         contractOf: (state) => lockedContract(store, new Map(), state),
         held: (state, contract) => heldSteps(store, contract, state),
         persist(state, options) {
-          account(state)
+          account(atWork(state))
           const outcome = store.writeRun(state)
           announceAfterWrite((event) => store.ledger(state.slug, event), outcome.written, options?.announce)
           return outcome
@@ -692,7 +692,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
       process.exit(1)
     }
     const persist = (state: RunState, options?: { announce?: Array<Record<string, unknown> & { type: string }> }) => {
-      account(state)
+      account(atWork(state))
       const outcome = store.writeRun(state)
       announceAfterWrite((event) => store.ledger(state.slug, event as any), outcome.written, options?.announce as any)
       return outcome
@@ -722,7 +722,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
     process.exit(1)
   }
   live.claim = { at: Date.now(), turn: live.turn, summary, evidence }
-  account(live)
+  account(atWork(live))
   store.writeRun(live)
   store.ledger(live.slug, { type: "claim", turn: live.turn, source: "ocg-claim", evidence: Object.keys(evidence).length })
   console.error(`ocg claim: recorded on ${live.slug} (turn ${live.turn})`)

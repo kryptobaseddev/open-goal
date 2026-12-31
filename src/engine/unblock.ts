@@ -21,6 +21,9 @@ export const restDelay = (tries: number): number => unblockDelay(5 * 60_000, tri
 /** T441: whether the run rests because of its blocker, and not for a wait the worker asked for. */
 export const restsOnBlocker = (run: Pick<RunState, "blocker" | "wait">): boolean => !!run.blocker?.rest && (run.wait as { waitId?: string } | undefined)?.waitId === run.blocker.rest
 
+/** T453: whether the run rests because nothing of it may start before a step of another goal is done. */
+export const restsOnOrder = (run: Pick<RunState, "orderRest" | "wait">): boolean => !!run.orderRest && (run.wait as { waitId?: string } | undefined)?.waitId === run.orderRest.waitId
+
 /** Whether a blocker has crossed the repeat threshold and the run should schedule an unblock turn. */
 export function blockerEscalated(state: Pick<RunState, "blocker">, blockerRepeats: number): boolean {
   return !!state.blocker && state.blocker.count >= blockerRepeats

@@ -3,7 +3,8 @@ import { mkdtempSync, readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
-import { budgetUse, initialRun, modelCan, ownerCan, setStatus } from "../../src/engine/state"
+import { account, budgetUse, initialRun, resumeRunState, modelCan, ownerCan, setStatus } from "../../src/engine/state"
+import { applyWait, restForOrder, timerWait } from "../../src/engine/goal-wait"
 import { Store } from "../../src/engine/store"
 
 const contract = parseContract(readFileSync(join(import.meta.dir, "..", "fixtures", "valid.goal.yaml"), "utf8")).contract!
@@ -121,4 +122,28 @@ criteria:
     expect(c1).toMatchObject({ pass: true, by: "human" })
     expect(c1.detail).toContain("final")
   })
+})
+
+test("the wall clock stands still while a goal rests, for another goal or for a blocker, and runs while it waits as its worker asked (T459)", () => {
+  const hour = 3_600_000, order = fresh(), blocked = fresh(), asked = fresh()
+  const held = new Map([["S1", 'S1 of goal "b" (running)']])
+  restForOrder(order, held, 2000)
+  const wait = timerWait(blocked, 5000, "blocked", 2000)
+  blocked.blocker = { key: "k", count: 3, reason: "r", lastTurn: 1, rest: wait.waitId }
+  applyWait(blocked, wait, 2000)
+  applyWait(asked, timerWait(asked, 5000, "a build", 2000), 2000)
+  // written now and then while it rests, and then set running again
+  for (const run of [order, blocked, asked]) {
+    account(run, hour)
+    run.wait = undefined
+    setStatus(run, "running", undefined, 4 * hour)
+    account(run, 4 * hour + 500)
+  }
+  expect([order.activeMs, blocked.activeMs, asked.activeMs]).toEqual([1500, 1500, 4 * hour + 500 - 1000])
+  // an owner's resume starts the rests anew, so the next one is short again
+  restForOrder(order, held, 5 * hour)
+  expect(order.orderRest!.count).toBe(2)
+  setStatus(order, "paused", "paused by you", 5 * hour)
+  resumeRunState(order, 5 * hour)
+  expect(restForOrder(order, held, 5 * hour).until - 5 * hour).toBe(5 * 60_000)
 })

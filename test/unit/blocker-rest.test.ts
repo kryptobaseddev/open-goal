@@ -70,10 +70,15 @@ test("after three blocked turns and three tries the session may end, and the goa
   expect(turns).toBeLessThanOrEqual(6)
   const run = p.run(), left = run.wait!.until - Date.now()
   expect(run).toMatchObject({ status: "waiting", blocker: { key: "no-token", rest: run.wait!.waitId }, wait: { kind: "timer", reason: 'blocked on "no-token": the token is missing' } })
+  // the wall clock stands still meanwhile (T459)
+  expect(run.activeSince).toBeNull()
   expect(left).toBeGreaterThan(4 * 60_000)
   expect(left).toBeLessThanOrEqual(5 * 60_000)
   expect(p.ledger().filter((e) => e.type === "unblock")).toHaveLength(3)
   await p.evaluator()
+  // the same blocker reported again changes nothing about the rest
+  p.block()
+  expect(p.run()).toMatchObject({ activeSince: null, blocker: { rest: run.wait!.waitId } })
   // more Stops meanwhile drive nothing
   for (let i = 0; i < 3; i++) expect(p.stop().json).toEqual({ final: false })
   expect(p.run().wait!.waitId).toBe(run.wait!.waitId)
@@ -99,7 +104,12 @@ test("when the time has come the goal runs again, also after its background proc
   for (let i = 0; i < 400 && !resumed().length; i++) await Bun.sleep(50)
   expect(resumed()).toHaveLength(1)
   expect(p.run()).toMatchObject({ status: "running", blocker: { key: "no-token" } })
+  // the session comes back four hours later: nobody worked, so that time is not charged (T459)
+  const spent = p.run().activeMs, late = 4 * 3_600_000
+  p.edit((run) => { run.updatedAt -= late; if (run.activeSince) run.activeSince -= late })
   expect(p.stop().json).toEqual({ final: false })
+  expect(p.run().activeMs - spent).toBeLessThan(60_000)
+  expect(p.run().unattended).toBeUndefined()
   const left = p.run().wait!.until - Date.now()
   expect(left).toBeGreaterThan(9 * 60_000)
   expect([3, 4, 5, 6, 7, 30].map((tries) => restDelay(tries) / 60_000)).toEqual([5, 10, 20, 40, 60, 60])

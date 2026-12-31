@@ -935,8 +935,8 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       if (tail === "unblock" && live.blocker && tries >= UNBLOCK_TRIES && !record.changed) {
         const until = now + restDelay(tries)
         const wait = timerWait(live, until, `blocked on "${live.blocker.key}": ${live.blocker.reason}`.slice(0, 300), now)
-        applyWait(live, wait, now)
         live.blocker = { ...live.blocker, unblocks: tries + 1, rest: wait.waitId }
+        applyWait(live, wait, now)
         if (!write(live, [waitLine(wait, { source: "blocker", evaluator: "detached", mirror: false, key: live.blocker.key, attempt: tries + 1 })])) return { stdout: HOLD, log, harness }
         log.push(`goal ${live.slug}: ${tries} unblock turns did not remove "${live.blocker.key}"; it rests until ${new Date(until).toISOString()}. When the blocker is gone: cleo-goal unblock`)
         return { stdout: HOLD, log, harness, rests: true }

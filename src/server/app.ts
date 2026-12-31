@@ -8,11 +8,12 @@ import type { TailKind } from "../contract/render"
 import type { Contract } from "../contract/types"
 import { decideThreshold, isHostCheck } from "../contract/types"
 import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageAction } from "../rpc"
-import { account, isActive, isTerminal, modelCan, noteLockSkew, opencodeDriven, ownerCan, resumeAfterBudgetAmend, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
+import { account, atWork, isActive, isTerminal, modelCan, noteLockSkew, opencodeDriven, ownerCan, resumeAfterBudgetAmend, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
 import { Store, announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "../engine/store"
 import { hintOnChange } from "../cli/store-hint"
 import { criterionWaits, heldLine, type Held, nothingToStart, settleWaits } from "../contract/step-order"
 import { heldSteps } from "../engine/prerequisites"
+import { restsOnOrder } from "../engine/unblock"
 import { awaitWait, hostEvaluated, isExternalWait, resolvedOutcome, restForOrder, resumeNote, resumeWait, waitLine, waitUntil, type WaitPorts } from "../engine/goal-wait"
 import type { GoalExternalWait, GoalWaitOutcome } from "../contract/goal-wait"
 import { goalStatePaths, storePathKind } from "../engine/store-root"
@@ -304,6 +305,7 @@ export class GoalApp {
       notice: (sessionID, message) => this.noticeM(sessionID, message),
       transcript: (sessionID, text) => this.transcript(sessionID, text),
       resumeAccepted: (state, decisionId) => this.resumeAccepted(state, decisionId),
+      lookAgain: (state) => this.lookAgain(state),
       presentAmendment: (request) => this.presentAmendment(request),
       // T225: the six host calls of the moved code, one callback each.
       actorIsLive: async (sessionID) => { const info: any = await this.host.session.get({ sessionID } as any); return !!(info?.data ?? info)?.id },
@@ -1750,6 +1752,7 @@ export class GoalApp {
     await this.transcript(state.sessionID, `◎ owner amended the contract (generation ${generation}): ${summary}. Changed criteria reset to unknown and re-verify on the next claim; re-read the contract before acting.${resumes ? " The amended budget allows the run to continue." : ""}`)
     // T367 round 2: the same busy check as /goal resume: while a turn is still busy its end admits once.
     if (resumes && !this.factsOf(state.sessionID).busy) await this.admit(state, "resume")
+    this.lookAgain(state)
     return `Amended ${state.slug} (generation ${generation}): ${summary}. Changed criteria reset to unknown and re-verify on the next claim.${resumes ? " The amended budget allows the run to continue; the goal is running again." : ""}`
   }
 
@@ -1759,6 +1762,7 @@ export class GoalApp {
     if (!live || !this.drivesRun(live) || live.runId !== state.runId || isTerminal(live.status) || live.status === "verifying") return false
     if (!this.contractOf(live)) return false
     live.wait = undefined
+    live.orderRest = undefined
     setStatus(live, "running", "owner accepted an amendment")
     this.persist(live, { announce: [
       { type: "resumed", by: "owner amendment", decisionId, lock: live.lock, turn: live.turn },
@@ -1787,6 +1791,7 @@ export class GoalApp {
     settleWaits(contract, state, held)
     if (kind !== "wrapup" && nothingToStart(contract, state, held)) return this.restUntilOrder(state, held)
     state.orderRest = undefined
+    atWork(state)
     if (!state.pending || state.pending.kind !== kind) {
       state.turn += 1
       state.pending = { messageID: ascendingId("msg"), turn: state.turn, at: Date.now(), kind }
@@ -1843,6 +1848,18 @@ export class GoalApp {
       } else this.schedule(state, 2000 * 2 ** state.counters.failures, kind)
       this.persist(state)
     }
+  }
+
+  /** T459: an amendment may have lifted the wait a goal rests for, so it does not sleep on until its timer. A busy turn's end admits by itself. */
+  private lookAgain(state: RunState) {
+    if (state.status !== "waiting" || !restsOnOrder(state) || !this.drivesRun(state)) return
+    state.wait = undefined
+    state.orderRest = undefined
+    setStatus(state, "running")
+    this.persist(state)
+    clearTimeout(this.timers.get(state.sessionID))
+    this.timers.delete(state.sessionID)
+    if (!this.factsOf(state.sessionID).busy) this.schedule(state, 0, "continue")
   }
 
   /** T453: no model turn for a goal in which nothing may start; it looks again by itself, as on a Stop harness. */

@@ -11,7 +11,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { join } from "node:path"
 import type { GoalExternalWait, GoalExternalWaitKind, GoalTimerWait, GoalWaitCadence, GoalWaitOutcome, GoalWaitResumeRefusal, GoalWaitResumeRequest, TaskStatus } from "../contract/goal-wait"
 import { type Held, heldLine } from "../contract/step-order"
-import { restDelay, UNBLOCK_TRIES } from "./unblock"
+import { restDelay, restsOnBlocker, restsOnOrder, UNBLOCK_TRIES } from "./unblock"
 import { type Drive, runOrca, type OrcaRun, spawnDrive, spawnOcg } from "./drive"
 import { account, opencodeDriven, setStatus, type RunState } from "./state"
 import { announceAfterWrite, type LedgerEvent, type LedgerInput, type Store } from "./store"
@@ -125,8 +125,8 @@ export function applyWait(run: RunState, wait: GoalExternalWait, now = Date.now(
 export function restForOrder(run: RunState, held: Held, now = Date.now()): GoalTimerWait {
   const count = (run.orderRest?.count ?? 0) + 1
   const wait = timerWait(run, now + restDelay(UNBLOCK_TRIES + count - 1), heldLine(held).slice(0, 300), now)
-  applyWait(run, wait, now)
   run.orderRest = { waitId: wait.waitId, count }
+  applyWait(run, wait, now)
   return wait
 }
 
@@ -757,6 +757,8 @@ export async function resumeWait(ports: WaitPorts, request: { waitId: string; ge
     for (let attempt = 0; ; attempt++) {
       const wait = target.wait as GoalExternalWait
       target.waitGeneration = generation + 1
+      // T459: nobody works yet when a rest ends on a Stop harness without a driver.
+      if ((restsOnBlocker(target) || restsOnOrder(target)) && !target.driver && !opencodeDriven(target, lines)) target.unattended = true
       target.wait = undefined
       setStatus(target, "running", `wait ${waitId} ${outcome.outcome}`, now)
       target.activity = undefined
