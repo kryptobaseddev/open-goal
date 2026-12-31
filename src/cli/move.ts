@@ -15,7 +15,7 @@ import { stagedAmendmentRefusal, type AmendmentRequest } from "../engine/amendme
 import type { CleoRun } from "../engine/cleo-bridge"
 import { verifyOwnerAnswer } from "../engine/human-decision"
 import { holdFile, witnessStart } from "../engine/lineage-store"
-import { heldSteps, openPrerequisite, stepHomes } from "../engine/prerequisites"
+import { heldSteps, openBefore, openPrerequisite, stepHomes } from "../engine/prerequisites"
 import { SLUG_SHAPE } from "../engine/start"
 import { initialRun, isActive, isTerminal, opencodeDriven, pausedByEngine, setStatus, sinceActive, UNHELD, type RunState } from "../engine/state"
 import type { Store } from "../engine/store"
@@ -492,17 +492,26 @@ function orderOf(store: Store, sources: readonly Loaded[], maps: StepIds, s: Raw
   return { ...(before.length || s.depends_on !== undefined ? { depends_on: [...new Set(before)] } : {}), waits_for: waits.length ? union(waits) : undefined }
 }
 
-/** Steps that wait for each other in a circle can never be worked on, so such goals do not combine. */
-function inOrder(sources: readonly Loaded[], maps: StepIds, plan: readonly Raw[]): void {
+/** Steps that wait for each other in a circle can never be worked on, so such goals do not combine; the circle may lead through goals outside (T453). */
+function inOrder(store: Store, sources: readonly Loaded[], maps: StepIds, plan: readonly Raw[]): void {
+  const through = new Map(plan.map((s) => {
+    const away = (list(s.waits_for) as StepRef[]).map((ref) => ({ ref, back: openBefore(store, ref).flatMap(({ goal, run, step }) => {
+      const j = sources.findIndex((source) => source.slug === goal && source.run.runId === run.runId)
+      return j < 0 ? [] : [maps[j]!.S.get(step)]
+    }) }))
+    return [s.id, away.filter(({ back }) => back.length)] as const
+  }))
+  const before = (s: Raw): unknown[] => [...list(s.depends_on), ...through.get(s.id)!.flatMap(({ back }) => back)]
   let rest = [...plan]
-  for (let before = -1; before !== rest.length; ) {
-    before = rest.length
+  for (let size = -1; size !== rest.length; ) {
+    size = rest.length
     const ids = new Set(rest.map((s) => s.id))
-    rest = rest.filter((s) => list(s.depends_on).some((d) => ids.has(d)))
+    rest = rest.filter((s) => before(s).some((d) => ids.has(d)))
   }
   if (!rest.length) return
   const names = rest.map((s) => sources.flatMap((source, i) => [...maps[i]!.S].filter(([, id]) => id === s.id).map(([was]) => `${was} of "${source.slug}"`))[0])
-  throw new Refusal("E_MOVE_ORDER", `the order cannot be kept: ${names.join(", ")} wait for each other. Settle that in one of the goals first (cleo-goal amend)`)
+  const outside = [...new Set(rest.flatMap((s) => through.get(s.id)!.map(({ ref }) => `${ref.step} of goal "${ref.goal}"`)))]
+  throw new Refusal("E_MOVE_ORDER", `the order cannot be kept: ${names.join(", ")} wait for each other${outside.length ? `, through ${outside.join(", ")}` : ""}. Settle that in one of the goals first (cleo-goal amend)`)
 }
 
 const FROM = /^From goals? ((?:"[a-z0-9-]+"(?:, )?)+):\n/
@@ -577,7 +586,7 @@ export async function combineGoals(input: MoveInput, slugs: readonly string[], i
       put(raw, "invariants", [...new Map(rows("invariants", (c, i) => ({ ...c, id: maps[i]!.I.get(String(c.id)) })).map((c) => [c.id, c])).values()])
       put(raw, "assumptions", rows("assumptions", (a, i) => ({ ...a, id: maps[i]!.A.get(String(a.id)) ?? undefined })))
       put(raw, "plan", rows("plan", (s, i) => ({ ...s, id: maps[i]!.S.get(String(s.id)), ...(s.proves === undefined ? {} : { proves: list(s.proves).map((c) => maps[i]!.C.get(String(c))) }), ...orderOf(input.store, sources, maps, s, i) })))
-      inOrder(sources, maps, list(raw.plan) as Raw[])
+      inOrder(input.store, sources, maps, list(raw.plan) as Raw[])
       put(raw, "workstreams", rows("workstreams", (w) => w))
       put(raw, "workspace", first.workspace)
       if (Object.keys(budget).length) raw.budget = budget

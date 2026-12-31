@@ -52,5 +52,22 @@ export function openPrerequisite(store: Reader, ref: StepRef): string | undefine
   }
 }
 
+/** Every step that is still open and has to come before `ref` is done, `ref` itself included, over all goals (T453). */
+export function openBefore(store: Reader, ref: StepRef): StepHome[] {
+  const found = new Map<string, StepHome>()
+  const visit = (home: StepHome) => {
+    const key = `${home.run.runId}#${home.step}`
+    if (found.has(key) || home.run.status === "complete") return
+    const plan = lockedPlan(store, home)
+    if (stepDone(plan, home.run, home.step)) return
+    found.set(key, home)
+    const step = plan?.plan.find((s) => s.id === home.step)
+    for (const id of step?.depends_on ?? []) visit({ ...home, step: id })
+    for (const next of step?.waits_for ?? []) stepHomes(store, next).homes.forEach(visit)
+  }
+  stepHomes(store, ref).homes.forEach(visit)
+  return [...found.values()]
+}
+
 /** The steps of this goal that must not start yet because of another goal. */
 export const heldSteps = (store: Reader, contract: Pick<Contract, "plan">, run: Pick<RunState, "steps" | "criteria">): Held => heldBy(contract, run, (ref) => openPrerequisite(store, ref))

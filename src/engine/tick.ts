@@ -12,12 +12,12 @@ import { join } from "node:path"
 import type { Contract } from "../contract/types"
 import { checkLockSettled, clipTailNote, parseContract, renderTailNote } from "../contract/provider"
 import type { TailKind } from "../contract/render"
-import { claimHeld, type Held, heldLine, nothingToStart, settleSteps } from "../contract/step-order"
+import { claimHeld, type Held, heldLine, nothingToStart, settleWaits } from "../contract/step-order"
 import { capabilityReport, missingCapabilities, reportingAdapter } from "./capabilities"
 import { budgetUse, holdsStopReadOnly, isTerminal, newestRun, noteLockSkew, setStatus, type RunState } from "./state"
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
 import { restDelay, UNBLOCK_TRIES, unblockPeerTarget, unblockRequestText } from "./unblock"
-import { applyWait, timerWait, waitLine } from "./goal-wait"
+import { applyWait, restForOrder, timerWait, waitLine } from "./goal-wait"
 import { parseMessageId } from "./peer-transport"
 import { type RecordInputs, recordTurn, unseenFingerprint } from "./tick-record"
 import { CONTINUATION_DRIVER_ENV, declaredDriver, STOP_NAMES_SESSION, tickAdapter, type ContinuationDriver, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
@@ -575,7 +575,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
                   log.push(`could not read the contract for ${live.slug} (${why(error)}); cannot recover the budget-stop ledger lines`)
                 }
                 if (read?.contract) {
-                  const checkpoint = budgetCheckpoint(read.contract, live)
+                  const checkpoint = budgetCheckpoint(read.contract, live, deps.held?.(read.contract, live))
                   const ledgerEvents = [...events]
                   if (!current.hasCheckpoint) {
                     deps.store.ledger(live.slug, checkpoint)
@@ -790,7 +790,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   const folder = deps.store.relOf?.(live.slug) ?? storeRoots.goalsRel
   // T446: what comes after a step of another goal is not started before it; a goal with nothing else to do is not stalled.
   const held: Held = deps.held?.(contract, live) ?? new Map()
-  if (contract.plan.some((s) => s.waits_for)) settleSteps(contract, live, held)
+  settleWaits(contract, live, held)
   const nothing = nothingToStart(contract, live, held)
   if (nothing) live.counters.noProgress = 0
   // T452: a claim from before the wait was known is not verified: a check that happens to pass is no proof of a step that may not start.
@@ -922,12 +922,9 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       const tail = continuationTail(action)!
       if (!canContinue) return refuse(tail)
       if (nothing && tail !== "wrapup") {
-        const count = (live.orderRest?.count ?? 0) + 1, until = now + restDelay(UNBLOCK_TRIES + count - 1)
-        const wait = timerWait(live, until, `${heldLine(held)}`.slice(0, 300), now)
-        applyWait(live, wait, now)
-        live.orderRest = { waitId: wait.waitId, count }
+        const wait = restForOrder(live, held, now)
         if (!write(live, [waitLine(wait, { source: "order", evaluator: "detached", mirror: false })])) return { stdout: HOLD, log, harness }
-        log.push(`goal ${live.slug}: ${heldLine(held)}; nothing else is open, so it rests until ${new Date(until).toISOString()}. Once that is done: cleo-goal takeover ${live.slug}`)
+        log.push(`goal ${live.slug}: ${heldLine(held)}; nothing else is open, so it rests until ${new Date(wait.until).toISOString()}. Once that is done: cleo-goal takeover ${live.slug}`)
         return { stdout: HOLD, log, harness, rests: true }
       }
       live.orderRest = undefined

@@ -10,6 +10,8 @@ import { randomBytes } from "node:crypto"
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, utimesSync, writeSync } from "node:fs"
 import { join } from "node:path"
 import type { GoalExternalWait, GoalExternalWaitKind, GoalTimerWait, GoalWaitCadence, GoalWaitOutcome, GoalWaitResumeRefusal, GoalWaitResumeRequest, TaskStatus } from "../contract/goal-wait"
+import { type Held, heldLine } from "../contract/step-order"
+import { restDelay, UNBLOCK_TRIES } from "./unblock"
 import { type Drive, runOrca, type OrcaRun, spawnDrive, spawnOcg } from "./drive"
 import { account, opencodeDriven, setStatus, type RunState } from "./state"
 import { announceAfterWrite, type LedgerEvent, type LedgerInput, type Store } from "./store"
@@ -117,6 +119,15 @@ export function applyWait(run: RunState, wait: GoalExternalWait, now = Date.now(
   setStatus(run, "waiting", wait.reason, now)
   run.activity = { kind: "waiting", since: now, until: waitUntil(wait) ?? wait.nextCheckAt, detail: wait.reason }
   return run
+}
+
+/** Nothing of the goal may start before a step of another goal is done (T446): it rests, for longer each time. The caller persists it. */
+export function restForOrder(run: RunState, held: Held, now = Date.now()): GoalTimerWait {
+  const count = (run.orderRest?.count ?? 0) + 1
+  const wait = timerWait(run, now + restDelay(UNBLOCK_TRIES + count - 1), heldLine(held).slice(0, 300), now)
+  applyWait(run, wait, now)
+  run.orderRest = { waitId: wait.waitId, count }
+  return wait
 }
 
 /** What the evaluator and the resume read and write: run.json and the ledger of one goal (disk for the bin, the engine's

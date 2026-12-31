@@ -620,6 +620,59 @@ describe("split and combine keep the order of steps (T446)", () => {
     expect(existsSync(g.dir("ab"))).toBe(false)
   }, 60_000)
 
+  test("a circle that leads through a goal outside the combine is refused by name, and an open circle is not (T453)", () => {
+    const waits = (id: string, ref: string) => goal(id).replace('{id: S1, title: "do C1", proves: [C1]}', `{id: S1, title: "do C1", proves: [C1], waits_for: [${ref}]}`)
+    // a waits for the second step of z, z for the first of b, and b for the first of a
+    const f = project({ a: waits("a", "{goal: z, step: S2}"), b: waits("b", "{goal: a, step: S1}"), z: waits("z", "{goal: b, step: S1}") })
+    idle(f, "b", "z")
+    const before = f.all()
+    expect(combine(f, ["a", "b"], "ab").json).toMatchObject({ ok: false, code: "E_MOVE_ORDER", reason: expect.stringMatching(/S1 of "a".*S1 of "b".*wait for each other, through S2 of goal "z"\. Settle that/) })
+    expect(f.all()).toEqual(before)
+    // the step outside is done, so nothing waits in a circle any more
+    f.edit("z", (run) => { run.steps.S1 = run.steps.S2 = "done" })
+    expect(combine(f, ["a", "b"], "ab").json).toMatchObject({ ok: true })
+  }, 60_000)
+
+  test("goals split with 0.16.1, whose links are lost, can be split and combined again (T453)", () => {
+    const f = project({ a: goal("a") })
+    expect(f.split(PLAN).json.ok).toBe(true)
+    // What 0.16.1 left behind: no waits_for in goal.yaml, and a `became` that does not say which steps moved.
+    const store = new Store(f.work)
+    for (const slug of ["a", "b"]) {
+      const text = f.file(slug).replace(/\n    waits_for:\n(?: {6,}.*\n)+/g, "\n")
+      expect(text).not.toContain("waits_for")
+      writeFileSync(join(f.dir(slug), "goal.yaml"), text)
+      const { lock } = parseContract(text, { slug, decisions: [] })
+      store.writeContractSnapshot(slug, f.run(slug).runId, lock, text)
+      f.edit(slug, (run) => { run.lock = lock; for (const row of run.became ?? []) delete row.steps })
+    }
+    expect([order(f, "a"), order(f, "b")]).toEqual([[["S1", [], []], ["S4", [], []]], [["S2", [], []], ["S3", ["S2"], []]]])
+    const again = f.bin(["split", "b", "--plan", "-", "--reason", "smaller"], "s", JSON.stringify({ goals: [{ slug: "c", title: "c", outcome: "c", criteria: ["C3"] }] }))
+    expect(again.json, again.err).toMatchObject({ ok: true })
+    expect(order(f, "c")).toEqual([["S3", [], ["b#S2"]]])
+    expect(combine(f, ["a", "b", "c"], "abc").json).toMatchObject({ ok: true })
+    const plan = f.contract("abc").plan, title = new Map(plan.map((s) => [s.id, s.title]))
+    expect(plan.map((s) => [s.title, s.depends_on.map((d) => title.get(d)), s.waits_for])).toEqual([["do C1", [], undefined], ["do C4", [], undefined], ["do C2", [], undefined], ["do C3", ["do C2"], undefined]])
+  }, 60_000)
+
+  test("a start activates no step that waits, and a resting goal goes on once an amendment lifts the wait (T453)", () => {
+    const first = goal("a", { criteria: ["C1", "C2"], more: "autonomy: {amend: [plan]}\n" })
+    const waiting = first.replace('proves: [C1]}', 'proves: [C1], waits_for: [{goal: b, step: S1}]}')
+    const f = project({ a: waiting })
+    expect(f.run("a").steps).toEqual({ S1: "pending", S2: "pending" })
+    const free = project({ a: waiting.replace(", depends_on: [S1]", "") })
+    expect(free.run("a").steps).toEqual({ S1: "pending", S2: "active" })
+    expect(stop(free, "s").reason).toContain("first open criterion C2")
+    // nothing may start: the goal rests, then the wait is taken out of its contract
+    expect(stop(f, "s").reason).toBe("")
+    expect(f.run("a").status).toBe("waiting")
+    writeFileSync(join(f.root, "a.yaml"), first)
+    expect(f.bin(["amend", "a", "--file", join(f.root, "a.yaml"), "--reason", "b was dropped"], "s")).toMatchObject({ code: 0, json: { ok: true } })
+    expect(f.bin(["takeover", "a"], "s").json).toMatchObject({ status: "running" })
+    expect(f.run("a").steps.S1).toBe("active")
+    expect(stop(f, "s").reason).toContain("first open criterion C1")
+  }, 60_000)
+
   test("equal rules and equal words stand once after a combine, and a repeated combine names every source", () => {
     const f = project({ a: goal("a"), b: goal("b") })
     f.split({ goals: [{ slug: "c", title: "c", outcome: "c", criteria: ["C2"] }, { slug: "d", title: "d", outcome: "d", criteria: ["C3"] }] })

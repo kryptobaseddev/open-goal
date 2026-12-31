@@ -8,6 +8,7 @@
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { contractProvider } from "../contract/provider"
+import { settleWaits } from "../contract/step-order"
 import type { Contract } from "../contract/types"
 import { fingerprint, headCommit, topLevel } from "../util/git"
 import { runId } from "../util/ids"
@@ -22,6 +23,7 @@ import type { LaunchRequest } from "./launches"
 import { projectInventory } from "./inventory"
 import { loadContract, type ContractCache } from "./locked-contract"
 import { continuedRun, resolveParentRun } from "./parent-run"
+import { heldSteps } from "./prerequisites"
 import { initialRun, isTerminal, setStatus, type ParentRun, type RunState, type StartProvenance } from "./state"
 import type { LedgerInput, Store } from "./store"
 
@@ -249,6 +251,8 @@ export async function admitStart(ports: StartPorts, request: StartRequest): Prom
   // The seam names the producer: the adapter knows its own identity, so the
   // run and the adapter can never disagree.
   const state = initialRun(contract, { sessionID, runId: runId(), lock, commit: headCommit(exec), harness: request.adapter.identity() })
+  // T453: the first step may come after a step of another goal.
+  settleWaits(contract, state, heldSteps(store, contract, state))
   // T401: a start under a declared continuation driver binds the run to its terminal now, not at the first Stop.
   if (request.adapter.driver) state.driver = { ...request.adapter.driver, at: state.createdAt }
   // T263 round 2: one self-parent guard shared by the bin and the in-process start: a session is never its own parent.
