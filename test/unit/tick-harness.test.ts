@@ -189,7 +189,7 @@ describe("the dispatcher names the harness (C3)", () => {
   test("a run that already carries its producer is never renamed by a later tick", async () => {
     const state = run({ harness: { name: "claude", version: null, capabilities: null } })
     const h = storeOf(state)
-    const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "codex" } })
+    const result = await tick({ root: project(), store: h.store, payload: JSON.stringify({ session_id: "ses_x" }), fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "codex" } })
     expect(h.runs.get(SLUG)!.harness).toEqual({ name: "claude", version: null, capabilities: null })
     expect(harnessEvent(h.events)).toBeUndefined()
     expect(result.log.join(" ")).toContain("keeping the producer")

@@ -139,7 +139,7 @@ describe("a run is bound to the Stop session it was sealed for, and only that se
     expect(h.runs.get(SLUG)!.turn).toBe(turnBefore + 1)
   })
 
-  test("each of two bound runs is driven only by its own session; unbound runs of other sessions neither hold nor move (T456); a payload with no session keeps the newest-run rule", async () => {
+  test("each of two bound runs is driven only by its own session; unbound runs of other sessions neither hold nor move (T456)", async () => {
     const a = run({ runId: "ra", bound: { harness: "claude", sessionID: "ses_A", at: 1 }, updatedAt: 10 })
     const b = { ...run({ runId: "rb", bound: { harness: "claude", sessionID: "ses_B", at: 1 }, updatedAt: 20 }) }
     const aTurn = a.turn

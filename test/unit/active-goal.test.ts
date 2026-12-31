@@ -7,6 +7,7 @@ import { activeGoalForSession, type ActiveGoal } from "../../src/cli/status"
 import { runTick } from "../../src/cli/tick"
 import { parseContract } from "../../src/contract/parse"
 import { resetContractProvider } from "../../src/contract/provider"
+import { HARNESS_NAMES, STOP_NAMES_SESSION, type HarnessName } from "../../src/engine/harness"
 import { budgetUse, initialRun, type RunState } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
 
@@ -155,8 +156,17 @@ describe("activeGoalForSession agrees with the tick on the session binding (T355
     await boundElsewhere(project([{ slug: "u1" }, { slug: "u2" }]), "ses_A")
   })
 
-  test("a Stop naming no session keeps the newest-run rule", async () => {
-    await agrees(project([{ slug: "old", over: { updatedAt: 10 } }, { slug: "new", over: { updatedAt: 20 } }]), undefined, "active", "new")
+  test("a Stop naming no session drives the only live goal of a harness that may name none, never one of several and never a goal whose harness always names its session (T457)", async () => {
+    const harness = (name: HarnessName) => ({ harness: { name, version: null, capabilities: null }, bound: { harness: name, sessionID: "ses_x", at: 1 } })
+    for (const name of HARNESS_NAMES.filter((each) => each !== "opencode")) {
+      const always = STOP_NAMES_SESSION.has(name)
+      await agrees(project([{ slug: "only", over: harness(name) }]), undefined, always ? "none" : "active", always ? undefined : "only")
+    }
+    await agrees(project([{ slug: "legacy", over: { harness: undefined } }]), undefined, "active", "legacy")
+    await agrees(project([{ slug: "old", over: { ...harness("unknown"), updatedAt: 10 } }, { slug: "new", over: { ...harness("unknown"), updatedAt: 20 } }]), undefined, "none")
+    await agrees(project([{ slug: "claude", over: harness("claude") }, { slug: "hermes", over: harness("hermes") }]), undefined, "none")
+    const { result } = await both(project([{ slug: "only", over: harness("claude") }]), undefined)
+    expect(result).toEqual({ stdout: "", exit: 0 })
   })
 
   test("no store, ended runs and an OpenCode-driven run are none: the tick does nothing", async () => {

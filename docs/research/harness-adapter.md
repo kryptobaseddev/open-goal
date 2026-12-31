@@ -235,6 +235,25 @@ Notes that keep the table honest:
 - **The TUI stays OpenCode-specific** (assumption A1/A4): no harness is asked to
   invent an abstraction for a UI it does not have.
 
+## Whether a Stop names its session (T457)
+
+`STOP_NAMES_SESSION` in `src/engine/harness.ts` is this list. A Stop that names no session is never one of the harnesses
+marked "always", so it does not touch their goals; it drives another goal only when that is the only live one.
+
+| Harness | Its Stop names the session | Source |
+|---|---|---|
+| Claude Code | always, `session_id` | recorded payload, `docs/proofs/claude/2b01ce92c001/hook-observations.jsonl` |
+| Codex | always, `session_id` | recorded payload, `docs/proofs/codex/2b01d5d35001/hook-observations.jsonl` |
+| Kimi | always, `session_id` | recorded payloads, `docs/proofs/kimi/2b01f308d001` and `2b0e249b8001` |
+| Antigravity | always, `conversationId` | recorded payload, `docs/proofs/agy/2b01e106d001/hook-observations.jsonl` |
+| Pi | always, `session_id` | written by this package's extension, `cli/pi-extension.js` |
+| Hermes | no Stop of its own reaches the tick | no dispatcher value; no payload seen |
+| T3 Code | no Stop of its own | it has no turn-end hook; the inner agent's Stop names that agent's session |
+| unknown | not known | nothing names the harness, so nothing can be said about its Stop |
+| OpenCode | not used | its own engine drives the goal; a tick never does |
+
+"Always" rests on the payloads recorded in the proofs, not on a promise by the vendor.
+
 ## The signal, and what is never sniffed
 
 ```ts

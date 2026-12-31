@@ -20,7 +20,7 @@ import { restDelay, UNBLOCK_TRIES, unblockPeerTarget, unblockRequestText } from 
 import { applyWait, timerWait, waitLine } from "./goal-wait"
 import { parseMessageId } from "./peer-transport"
 import { type RecordInputs, recordTurn, unseenFingerprint } from "./tick-record"
-import { CONTINUATION_DRIVER_ENV, declaredDriver, tickAdapter, type ContinuationDriver, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
+import { CONTINUATION_DRIVER_ENV, declaredDriver, STOP_NAMES_SESSION, tickAdapter, type ContinuationDriver, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
 import { breakStale, claim, removeIfSame, startedAfter } from "./lineage-store"
 import { resolveStoreRoots } from "./store-root"
 import { announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "./store"
@@ -301,8 +301,8 @@ export const TAKE_OVER = "To go on with one of them here: cleo-goal takeover <sl
  * T212: when the Stop payload names a harness session (`session`), the run bound to that session drives this Stop; then
  * an unbound run whose recorded session (`state.sessionID`, from `ocg start --session`) is that session. T456: every
  * other live run, bound or not, is another session's goal (`elsewhere`): every start names its session, so a run is never
- * taken because it is the only one here; `cleo-goal takeover` moves it. A payload naming no session keeps the old rule:
- * the newest run. Exported so `ocg claim` resolves its run through the same binding. */
+ * taken because it is the only one here; `cleo-goal takeover` moves it. T457: a payload naming no session drives the only
+ * live run, and only when that run's harness is not one whose Stop always names its session (STOP_NAMES_SESSION). Exported so `ocg claim` resolves its run through the same binding. */
 export function liveRun(
   store: Pick<TickStore, "slugs" | "readRun">,
   log: string[],
@@ -335,12 +335,17 @@ export function liveRun(
     }
     candidates.push(state)
   }
-  if (!session) return { live: newestRun(candidates), unreadable, foreign }
+  const names = () => candidates.map((state) => `${state.slug} (${state.bound?.sessionID ?? state.sessionID ?? "unnamed"})`).sort()
+  if (!session) {
+    const only = candidates.length === 1 ? candidates[0] : undefined
+    if (only && !STOP_NAMES_SESSION.has(only.harness?.name ?? "unknown")) return { live: only, unreadable, foreign }
+    return { unreadable, foreign, elsewhere: names() }
+  }
   const mine = candidates.filter((state) => state.bound?.sessionID === session)
   if (mine.length) return { live: newestRun(mine), unreadable, foreign }
   const recorded = candidates.filter((state) => !state.bound && state.sessionID === session)
   if (recorded.length) return { live: newestRun(recorded), unreadable, foreign }
-  return { unreadable, foreign, elsewhere: candidates.map((state) => `${state.slug} (${state.bound?.sessionID ?? state.sessionID ?? "unnamed"})`).sort(), elsewhereRuns: candidates }
+  return { unreadable, foreign, elsewhere: names(), elsewhereRuns: candidates }
 }
 
 export async function tick(deps: TickDeps): Promise<TickResult> {
@@ -450,7 +455,11 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   }
   if (!live) {
     if (elsewhere?.length) {
-      log.push(`no live goal in this session; live goal(s) bound to another session: ${elsewhere.join(", ")}. ${TAKE_OVER}`)
+      log.push(
+        session
+          ? `no live goal in this session; live goal(s) bound to another session: ${elsewhere.join(", ")}. ${TAKE_OVER}`
+          : `this Stop names no session, so it drives none of the live goals: ${elsewhere.join(", ")}`,
+      )
       // T345: a run bound to a session that never stops must not be silently goal-less. The first Stop from another
       // session writes one ledger line per binding on the run naming its bound session and that no Stop from it has
       // arrived since the binding; only Stops tagged with the bound session count (an untagged pre-T345 turn does not),

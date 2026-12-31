@@ -64,6 +64,7 @@ function storeOf(state: RunState, evidenceDir = temp()) {
 }
 const running = (extra: Partial<RunState> = {}): RunState => ({ ...initialRun(contract, { sessionID: "ses_x", runId: "r1", lock: "a".repeat(64), now: 1 }), turn: 3, status: "running", ...extra })
 const KIMI_ORCA = { CLEO_HOOK_PROVIDER: "kimi", OCGOAL_CONTINUATION_DRIVER: "orca", ORCA_TERMINAL_HANDLE: "term_abc123" }
+const STOP = JSON.stringify({ hook_event_name: "Stop", session_id: "ses_k" })
 const KIMI_IDENTITY = { name: "kimi" as const, version: null, capabilities: [], continuationLimit: 1, continuationDriver: "orca" as const }
 
 // The real answers of Orca's CLI with --json, as Orca.app builds them (app.asar.unpacked/out/cli): printResult
@@ -407,10 +408,10 @@ describe("T401 round 3: one reporter per turn, rebinding, start binding", () => 
       started.push(request.turn)
       return { ok: true as const, pid: 1, command: [] }
     }
-    const first = await tick({ root, store, fingerprint: () => undefined, now: 10, env: KIMI_ORCA, drive })
+    const first = await tick({ root, store, payload: STOP, fingerprint: () => undefined, now: 10, env: KIMI_ORCA, drive })
     // The racing tick read run.json before the first one wrote it, and its unlocked revision check passed too.
     const stale: TickStore = { slugs: () => store.slugs(), readRun: () => structuredClone(snapshot), writeRun: () => ({ written: true, revision: 1 }), readContract: (s) => store.readContract(s), ledger: (s, e) => store.ledger(s, e), evidence: (s, r, n, d) => store.evidence(s, r, n, d), claimOnce: (s, r, n) => store.claimOnce(s, r, n) }
-    const second = await tick({ root, store: stale, fingerprint: () => undefined, now: 11, env: KIMI_ORCA, drive })
+    const second = await tick({ root, store: stale, payload: STOP, fingerprint: () => undefined, now: 11, env: KIMI_ORCA, drive })
     expect(first.stdout).toBe(HOLD)
     expect(second.stdout).toBe(HOLD)
     expect(started).toEqual([4])
@@ -428,7 +429,7 @@ import { tick } from ${JSON.stringify(join(SRC, "engine", "tick"))}
 const [root, at, out] = process.argv.slice(2)
 const store = new Store(root)
 while (Date.now() < Number(at)) {}
-const result = await tick({ root, store, fingerprint: () => undefined, env: ${JSON.stringify(KIMI_ORCA)}, drive: (request) => {
+const result = await tick({ root, store, payload: ${JSON.stringify(STOP)}, fingerprint: () => undefined, env: ${JSON.stringify(KIMI_ORCA)}, drive: (request) => {
   appendFileSync(out, request.turn + "\\n")
   return { ok: true, pid: process.pid, command: [] }
 } })
