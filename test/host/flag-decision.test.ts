@@ -387,6 +387,20 @@ describe("the flag path's internal decision (T297)", () => {
     }
   }, 150000)
 
+  test("a flag on a criterion that waits for another goal goes to the owner; the decider is not asked (T453)", async () => {
+    const goal = FLAG_GOAL().replace("proves: [C1, C2]}", "proves: [C1]}\n  - {id: S2, title: Cite it, proves: [C2], waits_for: [{goal: other, step: S1}]}")
+    const host = await flagHost(flagWorker(), {}, goal)
+    try {
+      const sessionID = await newSession(host)
+      await host.client.session.command({ sessionID, name: "goal", text: "start demo" } as any)
+      const stopped = await waitStatus(host, ["needs_review"], 60000)
+      expect(stopped.criteria.C2.status).not.toBe("pass")
+      expect((await cleoCalls(host)).filter(isDeciderCall)).toEqual([])
+    } finally {
+      await host.stop()
+    }
+  }, 150000)
+
   test("AC4: a decided moot flag ends the run retired, with its summary, and no owner form", async () => {
     const host = await flagHost(flagWorker(), { CLEO_FIXTURE_Q2: "no 0.9", CLEO_FIXTURE_Q3: "yes 0.85" })
     try {

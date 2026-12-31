@@ -11,6 +11,8 @@ export type WorkerToolHost = {
   contractOf(state: RunState): Contract | undefined
   /** T446: the steps that wait for another goal (src/engine/prerequisites.ts); every host that can record a step gives it. */
   held?(state: RunState, contract: Contract): Held
+  /** The call that reports a finished step here; without it, the command line's. */
+  reportStep?(step: string): string
   persist(state: RunState, options?: { announce?: LedgerInput[] }): RunWriteOutcome
   notice(sessionID: string | undefined, message: EngineMessage): void
   /** Consecutive reports of one blocker before the goal stops (Options.blockerRepeats). */
@@ -49,7 +51,7 @@ export function recordProgress(host: Pick<WorkerToolHost, "persist"> & Partial<P
 /** goal_claim on a run `modelCan(state, "claim")` allows. */
 export function recordClaim(host: WorkerToolHost, state: RunState, args: any) {
   const contract = host.contractOf(state)!
-  const waits = claimHeld(contract, state, host.held?.(state, contract) ?? new Map())
+  const waits = claimHeld(contract, state, host.held?.(state, contract) ?? new Map(), host.reportStep)
   if (waits) throw new Error(waits)
   const evidence = Object.fromEntries(Object.entries(args.evidence ?? {}).map(([k, v]) => [k.toUpperCase(), String(v).slice(0, 1000)]))
   const missing = contract.criteria.filter((c) => c.essential && !evidence[c.id]).map((c) => c.id)

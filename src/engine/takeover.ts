@@ -4,7 +4,7 @@
 import { missingCapabilities, unsupportedCapability } from "./capabilities"
 import type { HarnessAdapter } from "./harness"
 import { lockedContract } from "./locked-contract"
-import { nothingToStart, settleSteps } from "../contract/step-order"
+import { nothingToStart, settleWaits } from "../contract/step-order"
 import { waitGeneration } from "./goal-wait"
 import { processAlive } from "./owner-reviews"
 import { heldSteps } from "./prerequisites"
@@ -141,7 +141,7 @@ export function takeOver(request: TakeoverRequest): TakeoverResult {
     run.activity = undefined
     setStatus(run, "running", undefined, now)
   }
-  if (contract.plan.some((s) => s.waits_for)) settleSteps(contract, run, held)
+  settleWaits(contract, run, held)
   const identity = adapter.identity()
   const events: LedgerInput[] = []
   if (!same) {

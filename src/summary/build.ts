@@ -1,6 +1,6 @@
 // The post-goal summary: a pure builder from contract, run state and ledger; owner-approved and fallback passes carry caveats, never equal to host-proven.
 import type { Contract } from "../contract/types"
-import { type Held, nextStep } from "../contract/step-order"
+import { type Held, heldLine, nextStep, openCriterion } from "../contract/step-order"
 import type { RunState } from "../engine/state"
 
 /** Who or what passed a criterion. T297: `decider` is the internal decider's pass on a routine flag. */
@@ -34,6 +34,7 @@ export function budgetCheckpoint(contract: Contract, state: RunState, held?: Hel
   const proven = criteria.length - open.length
   const step = contract.plan.find((s) => state.steps[s.id] === "active")
     ?? nextStep(contract, state, held)
+  const missing = openCriterion(contract, state, held)
   const { progress, blocker } = state
   // A malformed older report must not prevent the stop. Keep the worker tool's 400-character bounds.
   const historical = progress && Number.isSafeInteger(progress.turn) ? {
@@ -44,7 +45,8 @@ export function budgetCheckpoint(contract: Contract, state: RunState, held?: Hel
   const review = blocker ? `Review blocker ${quote(blocker.key)} from turn ${blocker.lastTurn} (${quote(blocker.reason)}).`
     : historical?.next ? `Recheck the proposed next action from turn ${historical.turn} with the owner.`
     : step ? `Review plan step ${step.id.length <= 64 ? step.id : "in goal.yaml"} (${quote(step.title)}).`
-    : open[0] ? `Check the missing proof for ${open[0].id.length <= 64 ? open[0].id : "the first open criterion"} (${quote(open[0].statement)}).`
+    : missing ? `Check the missing proof for ${missing.id.length <= 64 ? missing.id : "the first open criterion"} (${quote(missing.statement)}).`
+    : held?.size ? `Nothing else is open: ${heldLine(held)}.`
     : "Review the recorded proofs with the owner."
   return {
     type: "progress", source: "host", kind: "budget_limited", runId: state.runId, turn: state.turn, done: false,

@@ -192,6 +192,7 @@ export const opencodeDriven = (state: Pick<RunState, "harness">, events: readonl
 
 export function initialRun(contract: Contract, args: { sessionID: string; runId: string; lock: string; commit?: string; harness?: HarnessIdentity; now?: number }): RunState {
   const now = args.now ?? Date.now()
+  const first = contract.plan.find((s) => !s.depends_on?.length)
   return {
     version: 1,
     slug: contract.id,
@@ -216,7 +217,7 @@ export function initialRun(contract: Contract, args: { sessionID: string; runId:
     counters: { noProgress: 0, failures: 0 },
     wrapup: false,
     criteria: Object.fromEntries([...contract.criteria, ...contract.invariants].map((c) => [c.id, { status: "unknown", rejections: 0 } as CriterionState])),
-    steps: Object.fromEntries(contract.plan.map((s, i) => [s.id, i === 0 ? "active" : "pending"])),
+    steps: Object.fromEntries(contract.plan.map((s) => [s.id, s === first ? "active" : "pending"])),
     turnFacts: { tools: 0, goalCalls: 0, stepsChanged: false, progressRecorded: false },
     steers: 0,
     compacted: false,

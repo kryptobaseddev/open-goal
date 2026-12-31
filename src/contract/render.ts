@@ -177,7 +177,7 @@ const oneLine = (text: string, max: number) => {
 /** T442: which goal this is, the first criterion still open whose steps may start (T446), and the command that reads this goal and no other. */
 function goalLine(state: RunState, contract: Contract, held?: Held): string {
   const open = openCriterion(contract, state, held)
-  return `Goal "${oneLine(contract.title, 120)}" (${state.slug}), done when: ${oneLine(contract.outcome, 200)} · ${open ? `first open criterion ${open.id}: ${oneLine(open.statement, 300)}` : "every criterion is proven"} · read the whole goal: \`ocg status --json --full ${state.slug}\``
+  return `Goal "${oneLine(contract.title, 120)}" (${state.slug}), done when: ${oneLine(contract.outcome, 200)} · ${open ? `first open criterion ${open.id}: ${oneLine(open.statement, 300)}` : contract.criteria.some((c) => state.criteria[c.id]?.status !== "pass") ? "no open criterion can be worked on yet" : "every criterion is proven"} · read the whole goal: \`ocg status --json --full ${state.slug}\``
 }
 
 export type TailKind = "kickoff" | "continue" | "verdict" | "recovery" | "wrapup" | "resume" | "unblock"

@@ -11,9 +11,9 @@ import { GoalRpc, type GoalSummary, type GoalTarget, type GoalView, type ManageA
 import { account, isActive, isTerminal, modelCan, noteLockSkew, opencodeDriven, ownerCan, resumeAfterBudgetAmend, setStatus, type Handoff, type PendingKind, type RunState, type Status } from "../engine/state"
 import { Store, announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "../engine/store"
 import { hintOnChange } from "../cli/store-hint"
-import { settleSteps } from "../contract/step-order"
+import { criterionWaits, heldLine, type Held, nothingToStart, settleWaits } from "../contract/step-order"
 import { heldSteps } from "../engine/prerequisites"
-import { awaitWait, hostEvaluated, isExternalWait, resolvedOutcome, resumeNote, resumeWait, waitUntil, type WaitPorts } from "../engine/goal-wait"
+import { awaitWait, hostEvaluated, isExternalWait, resolvedOutcome, restForOrder, resumeNote, resumeWait, waitLine, waitUntil, type WaitPorts } from "../engine/goal-wait"
 import type { GoalExternalWait, GoalWaitOutcome } from "../contract/goal-wait"
 import { goalStatePaths, storePathKind } from "../engine/store-root"
 import { targetPaths } from "../engine/write-guard"
@@ -413,7 +413,7 @@ export class GoalApp {
         if (live.status === "waiting" && hostEvaluated(live.wait)) return this.hostWait(live)
         const until = waitUntil(live.wait)
         if (live.status === "waiting" && until !== undefined && until > Date.now())
-          return this.schedule(live, until - Date.now(), "continue")
+          return this.schedule(live, until - Date.now(), live.turn === 0 ? "kickoff" : "continue")
         if (live.status === "waiting") {
           live.wait = undefined
           setStatus(live, "running")
@@ -1781,14 +1781,16 @@ export class GoalApp {
       this.persist(state)
       return
     }
+    const held = heldSteps(this.store, contract, state)
+    settleWaits(contract, state, held)
+    if (kind !== "wrapup" && nothingToStart(contract, state, held)) return this.restUntilOrder(state, held)
+    state.orderRest = undefined
     if (!state.pending || state.pending.kind !== kind) {
       state.turn += 1
       state.pending = { messageID: ascendingId("msg"), turn: state.turn, at: Date.now(), kind }
     }
     if (state.status !== "running") setStatus(state, "running")
     state.activity = { kind: "turn", since: Date.now(), detail: kind }
-    const held = heldSteps(this.store, contract, state)
-    if (contract.plan.some((s) => s.waits_for)) settleSteps(contract, state, held)
     let note = renderTailNote(state, contract, kind as TailKind, Date.now(), this.store.relOf(state.slug), undefined, held)
     // T408: the continuation after a resolved wait names its outcome.
     const waitNote = this.waitNotes.get(state.sessionID)
@@ -1839,6 +1841,17 @@ export class GoalApp {
       } else this.schedule(state, 2000 * 2 ** state.counters.failures, kind)
       this.persist(state)
     }
+  }
+
+  /** T453: no model turn for a goal in which nothing may start; it looks again by itself, as on a Stop harness. */
+  private restUntilOrder(state: RunState, held: Held) {
+    const now = Date.now()
+    state.pending = undefined
+    state.counters.noProgress = 0
+    const wait = restForOrder(state, held, now)
+    this.persist(state, { announce: [waitLine(wait, { source: "order" })] })
+    if (state.orderRest?.count === 1) this.noticeM(state.sessionID, M.goalWait(Math.round((wait.until - now) / 1000), heldLine(held)))
+    this.schedule(state, wait.until - now, state.turn === 0 ? "kickoff" : "continue")
   }
 
   private schedule(state: RunState, delayMs: number, kind: PendingKind) {
@@ -3946,6 +3959,8 @@ export class GoalApp {
     const flag = decidableFlag(contract, args)
     if (!flag.ok || !contract) return flagCriterion(host, state, args)
     const { criterion } = flag
+    // T453: a pass from the decider would count a step as done that may not start yet, so the owner looks at this one.
+    if (criterionWaits(contract, heldSteps(this.store, contract, state), criterion.id)) return flagCriterion(host, state, args)
     // T322: a confirmation the owner started on this run, still pending in any session, stands: the decider is not asked.
     const held = this.heldDecisionForRun(targetOf(state), state)
     if (held) return `Decision ${held.id} is a confirmation on this run that the owner started and that is still pending. The internal decider never decides past it, so this goal_flag on ${criterion.id} was refused: nothing was recorded or decided. It stands until the owner answers it.`
@@ -4093,6 +4108,7 @@ export class GoalApp {
     const workerHost: WorkerToolHost = {
       contractOf: (state) => this.contractOf(state),
       held: (state, contract) => heldSteps(this.store, contract, state),
+      reportStep: (step) => `goal_progress with step "${step}" and step_done true`,
       persist: (state, options) => this.persist(state, options),
       notice: (sessionID, message) => this.noticeM(sessionID, message),
       blockerRepeats: this.options.blockerRepeats,

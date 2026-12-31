@@ -45,7 +45,19 @@ export function settleSteps(contract: Pick<Contract, "plan">, run: Progress, hel
   if (next) run.steps[next.id] = "active"
 }
 
-/** The first criterion still open that can be worked on now; when all of them come later, the first one open. */
+/** The same for a goal at work. A goal without a wait is left as it is, unless none of its steps is active: an amendment may have lifted its last wait (T453). */
+export function settleWaits(contract: Pick<Contract, "plan">, run: Progress, held: Held): void {
+  if (contract.plan.some((s) => s.waits_for) || !Object.values(run.steps).includes("active")) settleSteps(contract, run, held)
+}
+
+/** What a criterion waits for: every step that proves it stands behind a step of another goal. Undefined when one may start, or none proves it. */
+export function criterionWaits(contract: Pick<Contract, "plan">, held: Held, id: string): string | undefined {
+  const by = contract.plan.filter((s) => s.proves.includes(id))
+  return by.length && by.every((s) => held.has(s.id)) ? held.get(by[0]!.id) : undefined
+}
+
+/** The first criterion still open that can be worked on now; when all of them come later in this goal, the first one open. Never one that
+ *  waits for another goal (T453): undefined when only such are left. */
 export function openCriterion(contract: Contract, run: Progress, held: Held = NONE) {
   const open = [...contract.criteria, ...contract.invariants].filter((c) => run.criteria[c.id]?.status !== "pass")
   const steps = new Map(contract.plan.map((s) => [s.id, s]))
@@ -55,7 +67,7 @@ export function openCriterion(contract: Contract, run: Progress, held: Held = NO
     if (contract.invariants.includes(c)) return false
     const by = contract.plan.filter((s) => s.proves.includes(c.id))
     return !by.length || by.some((s) => stepDone(contract, run, s.id) || !early(s.id))
-  }) ?? open[0]
+  }) ?? open.find((c) => !contract.invariants.includes(c) && !criterionWaits(contract, held, c.id)) ?? (contract.invariants.includes(open[0]!) ? open[0] : undefined)
 }
 
 /** Every open criterion and every open step waits for another goal. */
@@ -68,13 +80,14 @@ export const nothingToStart = (contract: Contract, run: Progress, held: Held): b
 const heldProof = (contract: Contract, held: Held): Held =>
   new Map([...held].filter(([id]) => contract.plan.find((s) => s.id === id)?.proves.some((c) => contract.criteria.some((x) => x.id === c && x.essential))))
 
-/** Why a claim is refused now, or undefined. */
-export function claimHeld(contract: Contract, run: Progress, held: Held): string | undefined {
+const REPORT = (step: string) => `cleo-goal progress --summary "<changes>" --step ${step} --done`
+/** Why a claim is refused now, or undefined. `report` writes the call that reports a finished step where the agent runs. */
+export function claimHeld(contract: Contract, run: Progress, held: Held, report = REPORT): string | undefined {
   const open = heldProof(contract, held)
   if (!open.size) return undefined
   // Another goal may wait for a step of this one, which cannot be shown by a claim now.
   const own = contract.plan.filter((s) => !held.has(s.id) && !stepDone(contract, run, s.id)).map((s) => s.id)
-  return `the goal cannot be claimed yet: ${heldLine(open)}. ${own.length ? `Report a finished step of this goal (${own.join(", ")}) by itself: cleo-goal progress --summary "<changes>" --step ${own[0]} --done. ` : ""}Claim again when nothing waits any more`
+  return `the goal cannot be claimed yet: ${heldLine(open)}. ${own.length ? `Report a finished step of this goal (${own.join(", ")}) by itself: ${report(own[0]!)}. ` : ""}Claim again when nothing waits any more`
 }
 
 /** What waits for what, for the agent. */
