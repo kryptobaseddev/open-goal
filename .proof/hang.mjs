@@ -1,0 +1,21 @@
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path'; import { tmpdir } from 'node:os';
+const [cli, runsS, widthS, limitS, ...flags] = process.argv.slice(2);
+const dir = mkdtempSync(join(tmpdir(), 'hang-')), p = join(dir, 'p');
+mkdirSync(join(p, '.cleo/goals/ship-a'), { recursive: true }); mkdirSync(join(dir, 'home')); execFileSync('git', ['init', '-q', p]);
+writeFileSync(join(p, '.cleo/goals/ship-a/goal.yaml'), 'schema: goal/v1\nid: ship-a\ntitle: Ship A\nintent: {verbatim: Ship A}\noutcome: done.txt exists\nnon_goals: [anything else]\ncriteria:\n  - {id: C1, statement: done.txt exists, check: {kind: file, path: done.txt}}\nverification: {mode: host}\n');
+const env = { PATH: process.env.PATH, HOME: join(dir, 'home'), XDG_CACHE_HOME: join(dir, 'cache') };
+const st = spawnSync(process.execPath, [cli, 'start', 'ship-a', '--session', 's1', '--json'], { cwd: p, env, encoding: 'utf8' });
+if (!st.stdout.includes('"ok":true')) throw new Error(st.stdout + st.stderr);
+let n = 0, hung = 0, answered = 0, bad = 0; const times = [];
+const lane = async () => { while (n < Number(runsS)) { n++; const t0 = Date.now();
+  const c = spawn(process.execPath, [...flags, cli, 'export', '--json', '--slug', 'ship-a'], { cwd: p, env, stdio: ['ignore', 'pipe', 'ignore'] });
+  let out = ''; c.stdout.on('data', (d) => (out += d));
+  let timer; const r = await Promise.race([new Promise((r) => c.on('close', (code) => r({ code }))), new Promise((r) => (timer = setTimeout(() => r({ hung: true }), Number(limitS))))]); clearTimeout(timer);
+  if (r.hung) { hung++; if (out.includes('ship-a')) answered++; c.kill('SIGKILL'); } else { times.push(Date.now() - t0); if (r.code !== 0 || !out.includes('ship-a')) bad++; }
+} };
+await Promise.all(Array.from({ length: Number(widthS) }, lane));
+times.sort((a, b) => a - b);
+console.log(JSON.stringify({ node: process.version, flags, runs: n, hung, answered, bad, median: times[times.length >> 1], max: times.at(-1) }));
+rmSync(dir, { recursive: true, force: true });
