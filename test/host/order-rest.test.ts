@@ -36,3 +36,20 @@ test("a goal in which nothing may start rests without a turn, and starts once th
     expect(works.orderRest).toBeUndefined()
   } finally { await host.stop() }
 }, 60000)
+
+test("an amendment that lifts the wait of a resting goal starts it at once (T459)", async () => {
+  const path = ".opencode/goals/demo/goal.yaml"
+  const host = await goalHost(script((_req, turn) => (turn.results === 0 ? { toolCalls: [{ name: "goal_wait", args: { seconds: 300, reason: "the test looks" } }] } : { text: "Waiting." })), {
+    [path]: DEMO_GOAL.replace("proves: [C1, C2, C3]}", "proves: [C1, C2, C3], waits_for: [{goal: gone, step: S1}]}"),
+  })
+  try {
+    const sid = await newSession(host)
+    await host.client.session.command({ sessionID: sid, name: "goal", text: "start demo" } as any)
+    expect(await waitStatus(host, ["waiting"], 20000)).toMatchObject({ turn: 0, activeSince: null, orderRest: { count: 1 } })
+    writeFileSync(join(host.project, path), DEMO_GOAL)
+    await host.client.session.command({ sessionID: sid, name: "goal", text: "amend confirm" } as any)
+    const events = await waitLedger(host, "demo", (all) => all.some((e) => e.type === "admit"))
+    expect(events.find((e) => e.type === "admit")).toMatchObject({ kind: "kickoff", turn: 1 })
+    expect(await run(host)).toMatchObject({ turn: 1, steps: { S1: "active" } })
+  } finally { await host.stop() }
+}, 60000)

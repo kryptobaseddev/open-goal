@@ -125,8 +125,8 @@ export function applyWait(run: RunState, wait: GoalExternalWait, now = Date.now(
 export function restForOrder(run: RunState, held: Held, now = Date.now()): GoalTimerWait {
   const count = (run.orderRest?.count ?? 0) + 1
   const wait = timerWait(run, now + restDelay(UNBLOCK_TRIES + count - 1), heldLine(held).slice(0, 300), now)
-  applyWait(run, wait, now)
   run.orderRest = { waitId: wait.waitId, count }
+  applyWait(run, wait, now)
   return wait
 }
 

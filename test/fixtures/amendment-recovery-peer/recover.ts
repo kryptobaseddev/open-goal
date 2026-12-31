@@ -27,7 +27,7 @@ const host: AmendmentHost = {
   },
   persist: (state) => store.writeRun(state),
   journal: (slug, outcome, events = []) => announceAfterWrite((event) => store.ledger(slug, event), outcome.written, events),
-  emitUpdate: () => {}, notice: () => {}, transcript: async () => {}, resumeAccepted: async () => undefined,
+  emitUpdate: () => {}, notice: () => {}, transcript: async () => {}, resumeAccepted: async () => undefined, lookAgain: () => {},
   presentAmendment: async () => {}, actorIsLive: async () => false, ownerMessages: async () => [],
   sendRevisionPrompt: async () => {}, cancelForm: async () => {}, interruptSession: async () => undefined, formState: async () => undefined,
   heldDecision: () => undefined,

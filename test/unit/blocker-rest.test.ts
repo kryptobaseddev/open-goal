@@ -70,6 +70,8 @@ test("after three blocked turns and three tries the session may end, and the goa
   expect(turns).toBeLessThanOrEqual(6)
   const run = p.run(), left = run.wait!.until - Date.now()
   expect(run).toMatchObject({ status: "waiting", blocker: { key: "no-token", rest: run.wait!.waitId }, wait: { kind: "timer", reason: 'blocked on "no-token": the token is missing' } })
+  // the wall clock stands still meanwhile (T459)
+  expect(run.activeSince).toBeNull()
   expect(left).toBeGreaterThan(4 * 60_000)
   expect(left).toBeLessThanOrEqual(5 * 60_000)
   expect(p.ledger().filter((e) => e.type === "unblock")).toHaveLength(3)

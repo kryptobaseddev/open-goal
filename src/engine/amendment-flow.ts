@@ -47,6 +47,8 @@ export type AmendmentHost = {
   notice(sessionID: string | undefined, message: EngineMessage): void
   transcript(sessionID: string, text: string): Promise<void>
   resumeAccepted(state: RunState, decisionId: string): Promise<unknown>
+  /** T459: a goal that rests for another goal looks at once whether it may go on. */
+  lookAgain(state: RunState): void
   /** The native form or question-tool presentation; stays in the runtime. */
   presentAmendment(request: AmendmentRequest): Promise<void>
   /** session.get: does the authoring session still exist? Throws when unknown. */
@@ -81,7 +83,9 @@ export class AmendmentFlow {
     delete state.verdict
     if (!contract.priority) delete state.priority
     this.host.loaded.set(state.slug, { contract, lock, text })
-    return this.host.persist(state)
+    const written = this.host.persist(state)
+    this.host.lookAgain(state)
+    return written
   }
 
   async proposeAmendment(sessionID: string, input: { slug: string; expectedLock: string; yaml: string; rationale: string }) {

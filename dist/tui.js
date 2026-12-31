@@ -106,6 +106,9 @@ var GoalRpc = {
   }
 };
 
+// src/engine/unblock.ts
+var UNBLOCK_MAX_DELAY_MS = 60 * 60000;
+
 // src/engine/state.ts
 var TERMINAL = ["complete", "failed", "aborted", "superseded"];
 var isTerminal = (s) => TERMINAL.includes(s);

@@ -7,6 +7,7 @@ import type { HarnessIdentity } from "./harness-identity"
 import type { LockSkew } from "../contract/provider"
 import type { LedgerInput } from "./store"
 import type { GoalExternalWait } from "../contract/goal-wait"
+import { restsOnBlocker, restsOnOrder } from "./unblock"
 
 export type Status =
   | "running"
@@ -242,13 +243,16 @@ export function sinceActive(state: Pick<RunState, "activeSince" | "updatedAt">, 
   return Math.max(0, now - state.activeSince - (booted <= now ? Math.max(0, booted - seen) : 0))
 }
 
+/** T459: whether wall time counts now. Time a goal rests, for a blocker or for another goal, is nobody's work; a wait the worker asked for counts. */
+const clockRuns = (state: RunState): boolean => isActive(state.status) && !(state.status === "waiting" && (restsOnBlocker(state) || restsOnOrder(state)))
+
 /** Book the active (running/waiting/verifying) wall time up to now. Every write does this before it moves `updatedAt`, or the time off could no longer be told. */
 export function account(state: RunState, now = Date.now()): RunState {
   if (state.activeSince !== null) {
     state.activeMs += sinceActive(state, now)
     // Never back: time that is booked is not counted again.
-    state.activeSince = isActive(state.status) ? Math.max(now, state.activeSince) : null
-  } else if (isActive(state.status)) state.activeSince = now
+    state.activeSince = clockRuns(state) ? Math.max(now, state.activeSince) : null
+  } else if (clockRuns(state)) state.activeSince = now
   state.updatedAt = now
   return state
 }
@@ -258,7 +262,7 @@ export function setStatus(state: RunState, status: Status, reason?: string, now 
   account(state, now)
   state.status = status
   state.reason = reason
-  state.activeSince = isActive(status) ? now : null
+  state.activeSince = clockRuns(state) ? now : null
   if (!isActive(status)) state.pending = undefined
   return state
 }
@@ -368,6 +372,7 @@ export const pauseSaid = (run: Pick<RunState, "reason">): string => {
  *  the guards; the fingerprint, persistence and continuation admission stay with the caller. */
 export function resumeRunState(state: RunState, now = Date.now()): RunState {
   state.wait = undefined
+  state.orderRest = undefined
   state.counters = { noProgress: 0, failures: 0 }
   state.blocker = undefined
   state.wrapup = false

@@ -501,8 +501,9 @@ function inOrder(store: Store, sources: readonly Loaded[], maps: StepIds, plan: 
     }) }))
     return [s.id, away.filter(({ back }) => back.length)] as const
   }))
+  const done = new Set(sources.flatMap(({ contract, run }, i) => contract.plan.filter((s) => stepDone(contract, run, s.id)).map((s) => maps[i]!.S.get(s.id))))
   const before = (s: Raw): unknown[] => [...list(s.depends_on), ...through.get(s.id)!.flatMap(({ back }) => back)]
-  let rest = [...plan]
+  let rest = plan.filter((s) => !done.has(s.id))
   for (let size = -1; size !== rest.length; ) {
     size = rest.length
     const ids = new Set(rest.map((s) => s.id))

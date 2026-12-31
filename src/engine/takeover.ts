@@ -8,6 +8,7 @@ import { nothingToStart, settleWaits } from "../contract/step-order"
 import { waitGeneration } from "./goal-wait"
 import { processAlive } from "./owner-reviews"
 import { heldSteps } from "./prerequisites"
+import { restsOnOrder } from "./unblock"
 import { account, isActive, isTerminal, opencodeDriven, resumeRunState, setStatus, type RunState, isUnheld, pausedByEngine, pauseSaid } from "./state"
 import type { LedgerInput, Store } from "./store"
 import { verifyingTickGone } from "./tick"
@@ -125,7 +126,7 @@ export function takeOver(request: TakeoverRequest): TakeoverResult {
   if (request.review) limits.push(request.review)
   // T446: the step of another goal it rested for is done.
   const held = heldSteps(store, contract, run)
-  const ready = run.status === "waiting" && !!run.orderRest && (run.wait as { waitId?: string } | undefined)?.waitId === run.orderRest.waitId && !nothingToStart(contract, run, held)
+  const ready = run.status === "waiting" && restsOnOrder(run) && !nothingToStart(contract, run, held)
   if (same && !resumed && !idleMs && !ready) return { ok: true, run, from: holder, changed: false, resumed, idleMs, limits }
 
   if (idleMs) {

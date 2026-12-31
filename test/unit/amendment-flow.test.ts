@@ -82,6 +82,7 @@ function fixture() {
     notice: (sessionID, message) => { notices.push({ sessionID, message }) },
     transcript: async () => {},
     resumeAccepted: async () => undefined,
+    lookAgain: () => {},
     presentAmendment: async () => {},
     actorIsLive: async () => false,
     ownerMessages: async () => [],

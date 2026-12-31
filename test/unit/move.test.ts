@@ -628,9 +628,16 @@ describe("split and combine keep the order of steps (T446)", () => {
     const before = f.all()
     expect(combine(f, ["a", "b"], "ab").json).toMatchObject({ ok: false, code: "E_MOVE_ORDER", reason: expect.stringMatching(/S1 of "a".*S1 of "b".*wait for each other, through S2 of goal "z"\. Settle that/) })
     expect(f.all()).toEqual(before)
-    // the step outside is done, so nothing waits in a circle any more
-    f.edit("z", (run) => { run.steps.S1 = run.steps.S2 = "done" })
+    // a step in the circle that is done waits for nothing, wherever it stands
+    f.edit("b", (run) => { run.steps.S1 = "done" })
+    f.edit("z", (run) => { run.steps.S1 = "done" })
+    expect(heldSteps(new Store(f.work), f.contract("b"), f.run("b")).has("S1")).toBe(false)
     expect(combine(f, ["a", "b"], "ab").json).toMatchObject({ ok: true })
+    // the same when the last step outside is done
+    const g = project({ a: waits("a", "{goal: z, step: S2}"), b: waits("b", "{goal: a, step: S1}"), z: waits("z", "{goal: b, step: S1}") })
+    idle(g, "b", "z")
+    g.edit("z", (run) => { run.steps.S1 = run.steps.S2 = "done" })
+    expect(combine(g, ["a", "b"], "ab").json).toMatchObject({ ok: true })
   }, 60_000)
 
   test("goals split with 0.16.1, whose links are lost, can be split and combined again (T453)", () => {
@@ -665,7 +672,7 @@ describe("split and combine keep the order of steps (T446)", () => {
     expect(stop(free, "s").reason).toContain("first open criterion C2")
     // nothing may start: the goal rests, then the wait is taken out of its contract
     expect(stop(f, "s").reason).toBe("")
-    expect(f.run("a").status).toBe("waiting")
+    expect(f.run("a")).toMatchObject({ status: "waiting", activeSince: null })
     writeFileSync(join(f.root, "a.yaml"), first)
     expect(f.bin(["amend", "a", "--file", join(f.root, "a.yaml"), "--reason", "b was dropped"], "s")).toMatchObject({ code: 0, json: { ok: true } })
     expect(f.bin(["takeover", "a"], "s").json).toMatchObject({ status: "running" })
