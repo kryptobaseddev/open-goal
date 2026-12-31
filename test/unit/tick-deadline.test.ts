@@ -66,6 +66,8 @@ function storeOf(state?: RunState, goal: { contract: Contract; text: string } = 
 }
 
 const CLAUDE = { name: "claude" as const, version: null, capabilities: null }
+/** Claude Code's Stop always names its session (T457). */
+const STOP = JSON.stringify({ hook_event_name: "Stop", session_id: "ses_x" })
 const OPENCODE = { name: "opencode" as const, version: "0.13.1", capabilities: ["start"] }
 const ok = (ms = 0): ShellResult => ({ exit: 0, stdout: "", stderr: "", timedOut: false, ms })
 const BUDGET_RAN_OUT = "the goal tick's time budget ran out"
@@ -115,6 +117,7 @@ describe("the tick's deadline is the dispatcher's own rule (T212)", () => {
     const result = await tick({
       root,
       store: h.store,
+      payload: STOP,
       fingerprint: () => "fp",
       now: 10,
       clock: () => clock,
@@ -209,6 +212,7 @@ describe("a host check that outlives the tick deadline (T212)", () => {
     const result = await tick({
       root,
       store: h.store,
+      payload: STOP,
       fingerprint: () => "fp",
       now: 10,
       clock: () => clock,
@@ -244,6 +248,7 @@ describe("a host check that outlives the tick deadline (T212)", () => {
     await tick({
       root,
       store: h.store,
+      payload: STOP,
       fingerprint: () => "fp",
       now: 10,
       clock: () => clock,
@@ -271,6 +276,7 @@ describe("a host check that outlives the tick deadline (T212)", () => {
     const result = await tick({
       root,
       store: h.store,
+      payload: STOP,
       fingerprint: () => "fp",
       now: 10,
       clock: () => clock,
@@ -296,7 +302,7 @@ describe("a run left verifying by a dead tick (T212)", () => {
   const stale = 1 + TICK_STALE_VERIFY_MS + 1
   const leftAlone = async (name: string, state: RunState, seed: Event[], now = stale, withLedger = true) => {
     const h = storeOf(state, DEMO, seed)
-    const result = await tick({ root: project(), store: h.store, fingerprint: () => "fp", now, ...(withLedger ? { recentEvents: h.recentEvents } : {}) })
+    const result = await tick({ root: project(), store: h.store, payload: STOP, fingerprint: () => "fp", now, ...(withLedger ? { recentEvents: h.recentEvents } : {}) })
     expect(h.runs.get(SLUG)!.status, name).toBe("verifying")
     expect(h.events.some((e) => e.type === "verify-interrupted"), name).toBe(false)
     expect(JSON.parse(result.stdout), name).toEqual({ final: false })
@@ -308,7 +314,7 @@ describe("a run left verifying by a dead tick (T212)", () => {
     const state = verifying({ harness: CLAUDE })
     const h = storeOf(state, DEMO, [tickStarted])
     const interruptedTurn = state.turn // the tick increments the turn as it records this one
-    const result = await tick({ root: project(), store: h.store, recentEvents: h.recentEvents, fingerprint: () => "fp", now: stale })
+    const result = await tick({ root: project(), store: h.store, payload: STOP, recentEvents: h.recentEvents, fingerprint: () => "fp", now: stale })
     const saved = h.runs.get(SLUG)!
     expect(saved.status).toBe("running")
     expect(saved.reason).toBe("verification interrupted")
@@ -327,7 +333,7 @@ describe("a run left verifying by a dead tick (T212)", () => {
   test("a run produced by OpenCode is never driven by a tick: it is neither verified nor recovered by one, and nothing of it is touched", async () => {
     const h = storeOf(verifying({ harness: OPENCODE }), DEMO, [tickStarted])
     const before = JSON.stringify(h.runs.get(SLUG))
-    const result = await tick({ root: project(), store: h.store, recentEvents: h.recentEvents, fingerprint: () => "fp", now: stale })
+    const result = await tick({ root: project(), store: h.store, payload: STOP, recentEvents: h.recentEvents, fingerprint: () => "fp", now: stale })
     expect(result.stdout).toBe("") // for this Stop there is no goal
     expect(result.log.join(" ")).toContain(`goal ${SLUG} is driven by OpenCode`)
     expect(JSON.stringify(h.runs.get(SLUG))).toBe(before)

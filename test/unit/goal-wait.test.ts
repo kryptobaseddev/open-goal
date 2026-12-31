@@ -501,7 +501,7 @@ if (!existsSync(join(root, "tick-killed"))) {
   const killed = Number(readFileSync(join(p.root, "tick-killed"), "utf8"))
   process.kill(first.pid, "SIGKILL")
   process.kill(killed, "SIGKILL")
-  await runTick("", { projectRoot: p.root, env })
+  await runTick(JSON.stringify({ session_id: "s1" }), { projectRoot: p.root, env })
   for (let n = 0; n < 500 && p.store.readRun("demo", { fresh: true })?.status !== "running"; n++) await Bun.sleep(10)
   expect(p.store.readRun("demo", { fresh: true })).toMatchObject({ status: "running", waitGeneration: 2 })
   // the other process appends its ledger line just after it wrote the run

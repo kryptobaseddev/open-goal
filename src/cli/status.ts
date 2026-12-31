@@ -289,7 +289,7 @@ export type ActiveGoalOptions = { sessionId: string; root?: string; now?: number
  * T355: the cheap probe CLEO's Stop fast path calls before a tick. It resolves the run exactly as the tick does (liveRun: the run bound
  * to the session, then an unbound run recorded for it) from the run.json files alone, then reads only that
  * run's goal.yaml for its budget, as the tick does. No git, worktree scan, ledger or CLEO read. A blank sessionId is a Stop naming no
- * session (the newest-run rule). Never throws: every case where the tick holds without a selected, readable run, may write, or anything fails, is "unknown".
+ * session (it drives only a single live run whose harness may name none, T457). Never throws: every case where the tick holds without a selected, readable run, may write, or anything fails, is "unknown".
  */
 export function activeGoalForSession({ sessionId, root = process.cwd(), now = Date.now() }: ActiveGoalOptions): ActiveGoal {
   const answer = (state: "none" | "unknown", reason: string, runId: string | null = null): ActiveGoal => ({ state, active: false, runId, budgetRatio: null, reason })
@@ -298,11 +298,12 @@ export function activeGoalForSession({ sessionId, root = process.cwd(), now = Da
     const store = new Store(root, undefined, { log: () => {}, contract: { projectRoot: root, onWarning: () => {} } })
     if (!existsSync(store.roots.goals) && !existsSync(store.roots.legacy.goals)) return answer("none", `no ${[...new Set([store.roots.goalsRel, store.roots.legacy.goalsRel])].join(" or ")} directory`)
     const log: string[] = []
-    const { live, unreadable, elsewhere } = liveRun(store, log, String(sessionId ?? "").trim() || undefined)
+    const session = String(sessionId ?? "").trim() || undefined
+    const { live, unreadable, elsewhere } = liveRun(store, log, session)
     if (!live) {
       if (unreadable) return answer("unknown", log.join("; ") || "a run record could not be read; the tick holds")
       // T345: the tick may write a bound-unseen ledger line for a run bound elsewhere; deciding that needs the ledger, so the tick decides.
-      if (elsewhere?.length) return answer("unknown", `no live goal in this session; live goal(s) bound to another session: ${elsewhere.join(", ")}; the tick may record that their session has not stopped`)
+      if (session && elsewhere?.length) return answer("unknown", `no live goal in this session; live goal(s) bound to another session: ${elsewhere.join(", ")}; the tick may record that their session has not stopped`)
       return answer("none", "no live goal for this session")
     }
     // T364 (CLEO #191): a Stop on a budget-limited run returns the tick's hold before any contract read; CLEO must keep that hold.

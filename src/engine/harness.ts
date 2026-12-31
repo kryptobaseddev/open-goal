@@ -15,6 +15,13 @@ export type HarnessName = "opencode" | "claude" | "codex" | "hermes" | "kimi" | 
 export const HARNESS_NAMES: readonly HarnessName[] = ["opencode", "claude", "codex", "hermes", "kimi", "antigravity", "pi", "t3code", "unknown"]
 
 /**
+ * T457: the harnesses whose Stop always names its session, so a Stop that names none is never one of theirs. From recorded
+ * Stop payloads (docs/proofs: `session_id` for Claude Code, Codex and Kimi, `conversationId` for Antigravity) and from this
+ * package's own Pi extension (`session_id`). Not here: Hermes and T3 Code, which have no Stop of their own, and `unknown`.
+ */
+export const STOP_NAMES_SESSION: ReadonlySet<HarnessName> = new Set(["claude", "codex", "kimi", "antigravity", "pi"])
+
+/**
  * What a harness can deliver. Every key is a claim the adapter must be able to
  * back with a surface; `true` with no surface is the bug this model exists to
  * prevent.

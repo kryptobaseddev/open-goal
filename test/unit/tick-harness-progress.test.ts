@@ -37,7 +37,7 @@ test("a tick harness agent records where things stand by editing/committing, and
   run.turn = 1
   expect(store.writeRun(run).written).toBe(true)
   // baseline fingerprint after the first Stop
-  await runTick("{}", { projectRoot: root, env, log: () => {} })
+  await runTick(JSON.stringify({ session_id: "ses_x" }), { projectRoot: root, env, log: () => {} })
   const before = store.readRun("demo")!
   before.counters.noProgress = 2
   before.wrapup = true
@@ -53,7 +53,7 @@ test("a tick harness agent records where things stand by editing/committing, and
   git(root, "add", "handoff.txt")
   git(root, "commit", "-qm", "chore: record where things stand")
 
-  await runTick("{}", { projectRoot: root, env, log: () => {} })
+  await runTick(JSON.stringify({ session_id: "ses_x" }), { projectRoot: root, env, log: () => {} })
   const after = store.readRun("demo")!
   expect(after.counters.noProgress).toBe(0)
   expect(after.status).toBe("running")
