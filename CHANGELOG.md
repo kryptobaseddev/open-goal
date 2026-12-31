@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **A command no longer hangs for ever after its answer (T460).** `cleo-goal` ended through `process.exit()`, which in Node can wait for a background thread that waits for the main thread (nodejs/node#64274). The answer was written, but the process stayed, at 0 percent CPU, and SIGTERM did not end it; CLEO's own CI saw it for 23 and 29 minutes. It is rare, and most likely with Node 24 and 26. A command now sets its exit code and ends by running out of work; what still holds the process open after 2 seconds is not waited for. Answers and exit codes are unchanged. A command that is interrupted by a signal, or ends with an unexpected error, still ends the old way.
+
 ## 0.16.4 — 2026-12-31
 
 A goal that waits for another goal rests instead of using up its budget.
