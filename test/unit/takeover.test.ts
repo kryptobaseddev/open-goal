@@ -187,6 +187,39 @@ describe("cleo-goal takeover (T428)", () => {
     expect([f.run(), f.ledger()]).toEqual(before as never)
   }, 60_000)
 
+  test("a take-over killed right after it wrote the run gets its ledger lines and its lineage on the next call, once (T461)", () => {
+    const f = project()
+    const lineage = join(f.root, "lineage.json")
+    const as = (name: Name, session: string) => ({ ...f.shell(name, session), OCGOAL_LINEAGE: lineage })
+    expect(f.bin(["start", "move-me", "--session", "old"], as("codex", "old")).code).toBe(0)
+    const seen = () => JSON.stringify(JSON.parse(readFileSync(lineage, "utf8")).projects)
+    const kill = join(f.root, ".home", "kill.cjs")
+    writeFileSync(kill, `const fs = require("node:fs"); const real = fs.renameSync
+fs.renameSync = (from, to) => { real(from, to); if (String(to).endsWith("/run.json")) process.kill(process.pid, "SIGKILL") }
+require("node:module").syncBuiltinESMExports()`)
+    const lines = f.ledger(), args = ["takeover", "move-me", "--from", "old"]
+    const killed = spawnSync("node", ["--require", kill, CLI, ...args], { cwd: f.root, env: as("claude", "new"), encoding: "utf8" })
+    expect([killed.signal, f.run().bound?.sessionID, f.ledger()]).toEqual(["SIGKILL", "new", lines])
+    expect(seen()).not.toContain("new")
+
+    const again = f.bin(["takeover", "move-me"], as("claude", "new"))
+    expect([again.code, again.json.changed]).toEqual([0, false])
+    const added = f.ledger().slice(lines.length).trim().split("\n").map((line) => JSON.parse(line))
+    expect(added.map((e) => [e.type, e.recovered])).toEqual([["rebound", true], ["harness", true]])
+    expect(added[0]).toMatchObject({ fromSessionID: "old", toSessionID: "new", harness: "claude", fromHarness: "codex", runId: f.run().runId })
+    expect(added[1]).toMatchObject({ name: "claude", from: "codex", sessionID: "new" })
+    expect(seen()).toContain("new")
+
+    // nothing is missing any more, so nothing is written
+    const before = [f.run(), f.ledger(), readFileSync(lineage, "utf8")]
+    expect(f.bin(["takeover", "move-me"], as("claude", "new")).code).toBe(0)
+    expect([f.run(), f.ledger(), readFileSync(lineage, "utf8")]).toEqual(before as never)
+    // killed between its two lines: only the second one is missing
+    writeFileSync(join(f.dir("move-me"), "ledger.jsonl"), f.ledger().trimEnd().split("\n").slice(0, -1).join("\n").replace('"recovered":true', '"named":true') + "\n")
+    f.bin(["takeover", "move-me"], as("claude", "new"))
+    expect(f.ledger().trimEnd().split("\n").slice(-2).map((line) => JSON.parse(line).type)).toEqual(["rebound", "harness"])
+  }, 60_000)
+
   test("a technical pause runs again; an owner's pause moves but stays", () => {
     for (const [reason, status] of [["host restarted; resume when ready", "running"], ["provider usage limit: no credits", "running"], ["paused by you", "paused"], ["interrupted by you (Esc)", "paused"]] as const) {
       const f = project()

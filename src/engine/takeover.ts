@@ -10,7 +10,7 @@ import { processAlive } from "./owner-reviews"
 import { heldSteps } from "./prerequisites"
 import { restsOnOrder } from "./unblock"
 import { account, atWork, isActive, isTerminal, opencodeDriven, resumeRunState, setStatus, type RunState, isUnheld, pausedByEngine, pauseSaid } from "./state"
-import type { LedgerInput, Store } from "./store"
+import type { LedgerEvent, LedgerInput, Store } from "./store"
 import { verifyingTickGone } from "./tick"
 
 /** A holder that wrote to its run this recently may still be working: it is replaced only when the caller names it. */
@@ -50,7 +50,7 @@ export type TakeoverResult =
     }
 
 export type TakeoverRequest = {
-  store: Pick<Store, "slugs" | "readRun" | "writeRun" | "ledger" | "recent" | "readContract" | "locate" | "roots">
+  store: Pick<Store, "slugs" | "readRun" | "writeRun" | "ledger" | "recent" | "all" | "readContract" | "locate" | "roots">
   slug: string
   adapter: HarnessAdapter
   sessionID: string
@@ -82,6 +82,22 @@ export function openRuns(store: Pick<Store, "slugs" | "readRun">): RunState[] {
       return []
     }
   })
+}
+
+/** T461: the ledger lines of the take-over that gave this session the goal, when it was killed after it wrote the run and before it wrote them. */
+function lostLines(run: RunState, events: readonly LedgerEvent[], adapter: HarnessAdapter): LedgerInput[] {
+  const sessionID = holderOf(run).sessionID
+  const mine = events.filter((e) => e.runId === run.runId)
+  const at = mine.findLastIndex((e) => e.type === "start" || e.type === "bound" || e.type === "rebound")
+  const last = mine[at]
+  if (!last) return []
+  const from = String(last.toSessionID ?? last.sessionID ?? "")
+  const { name, version, capabilities } = run.harness ?? adapter.identity()
+  const fromHarness = String((last.harness as { name?: string } | undefined)?.name ?? last.harness ?? "unknown")
+  const harness = { type: "harness", name, version, capabilities, source: "takeover", sessionID, runId: run.runId, recovered: true }
+  if (from !== sessionID)
+    return [{ type: "rebound", runId: run.runId, fromSessionID: from, toSessionID: sessionID, harness: name, fromHarness, by: "agent", actorSessionID: sessionID, source: "ocg-takeover", turn: run.turn, recovered: true }, { ...harness, from: fromHarness }]
+  return last.source === "ocg-takeover" && !mine.slice(at).some((e) => e.type === "harness" && e.source === "takeover") ? [{ ...harness, from: String(last.fromHarness ?? "unknown") }] : []
 }
 
 /** Move the goal to the calling session, or say why not. Nothing is written on a refusal. */
@@ -127,7 +143,11 @@ export function takeOver(request: TakeoverRequest): TakeoverResult {
   // T446: the step of another goal it rested for is done.
   const held = heldSteps(store, contract, run)
   const ready = run.status === "waiting" && restsOnOrder(run) && !nothingToStart(contract, run, held)
-  if (same && !resumed && !idleMs && !ready) return { ok: true, run, from: holder, changed: false, resumed, idleMs, limits }
+  const lost = same ? lostLines(run, store.all(slug), adapter) : []
+  if (same && !resumed && !idleMs && !ready) {
+    for (const event of lost) store.ledger(slug, event)
+    return { ok: true, run, from: holder, changed: false, resumed, idleMs, limits }
+  }
 
   atWork(run)
   if (idleMs) {
@@ -145,7 +165,7 @@ export function takeOver(request: TakeoverRequest): TakeoverResult {
   }
   settleWaits(contract, run, held)
   const identity = adapter.identity()
-  const events: LedgerInput[] = []
+  const events: LedgerInput[] = [...lost]
   if (!same) {
     run.bound = { harness: identity.name, sessionID, at: now }
     run.harness = identity
