@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- **A Stop that names no session no longer drives the newest open goal (T457).** Such a Stop went to the newest open goal, also when several were open or the goal belonged to a named session. Now it writes nothing when several goals are open, and nothing to a goal of Claude Code, Codex, Kimi, Antigravity or Pi, whose Stops always name their session. The only open goal of any other harness, or one with no recorded harness, is still driven.
+- **A Stop that names no session no longer drives the newest open goal (T457, #251).** Such a Stop went to the newest open goal, also when several were open or the goal belonged to a named session. Now it writes nothing when several goals are open, and nothing to a goal of Claude Code, Codex, Kimi, Antigravity or Pi, whose Stops always name their session. The only open goal of any other harness, or one with no recorded harness, is still driven.
 
 ## 0.16.3 — 2026-12-30
 
