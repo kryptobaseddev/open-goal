@@ -9,7 +9,6 @@ import { join } from "node:path"
 const CLI = join(import.meta.dir, "../../dist/cli.js")
 const root = mkdtempSync(join(tmpdir(), "ocg-t460-"))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
-const NODE = Number(spawnSync("node", ["-p", "process.versions.node.split('.')[0]"], { encoding: "utf8" }).stdout)
 
 let made = 0
 function project() {
@@ -27,9 +26,8 @@ const preload = (name: string, text: string) => {
 }
 
 // The pressure of Node's own regression test, laid on the real command as it answers: a thread-pool job is under way and the old
-// generation is full, so a background allocation waits for a garbage collection. In Node 22 the compilers this hits are off by
-// default, and the stress flag alone can block a process there.
-test.skipIf(NODE < 24)("a command ends after its answer while a worker thread waits for a garbage collection", () => {
+// generation is full, so a background allocation waits for a garbage collection. The command of 0.16.4 hung in every such run.
+test("a command ends after its answer while a worker thread waits for a garbage collection", () => {
   const press = preload("press.mjs", `import { pbkdf2, pbkdf2Sync } from "node:crypto"
 import fs from "node:fs"
 import { syncBuiltinESMExports } from "node:module"
