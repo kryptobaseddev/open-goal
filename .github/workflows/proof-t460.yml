@@ -7,12 +7,12 @@ permissions:
 jobs:
   measure:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        node: ["24.16.0", "22.14.0"]
-        part: [1, 2]
+        node: ["22.14.0", "22", "24.16.0", "24"]
+        part: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0}
@@ -20,14 +20,11 @@ jobs:
       - uses: actions/setup-node@v4
         with: {node-version: "${{ matrix.node }}"}
       - run: bun install --frozen-lockfile
-      - name: old and new side by side
+      - run: sudo apt-get install -y -q gdb >/dev/null
+      - name: where it hangs
         run: |
           mkdir -p node_modules/.old164 && git archive v0.16.4 dist package.json | tar -x -C node_modules/.old164
-          mkdir -p /tmp/p60/.cleo/goals && git -C /tmp/p60 init -q
-          nproc; node --version
-          echo "forced old: $(node .proof/tune.mjs $PWD/node_modules/.old164/dist/cli.js $PWD/.proof/press.mjs 15 --max-old-space-size=100)"
-          echo "forced new: $(node .proof/tune.mjs $PWD/dist/cli.js $PWD/.proof/press.mjs 40 --max-old-space-size=100)"
-          for round in 1 2 3; do
-            echo "plain old: $(node .proof/hang.mjs $PWD/node_modules/.old164/dist/cli.js 500 4 20000)"
-            echo "plain new: $(node .proof/hang.mjs $PWD/dist/cli.js 500 4 20000)"
-          done
+          nproc; grep -m1 "model name" /proc/cpuinfo
+          node .proof/diag.mjs $PWD/node_modules/.old164/dist/cli.js old real 4
+          node .proof/diag.mjs $PWD/dist/cli.js new real 25
+          node .proof/diag.mjs $PWD/dist/cli.js new noop 25
