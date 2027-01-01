@@ -82,6 +82,7 @@ import { applyWait, awaitWait, cancelWaitMirror, continueAfterResume, mirrorEven
 import { runMcpStdio } from "../src/cli/mcp"
 import { callerOf, takeoverCommand } from "../src/cli/takeover"
 import { harnessSessionFromEnv } from "../src/cli/worker-session"
+import { end, hasEnded, passEnd, run as runCommand } from "../src/cli/ending"
 import { why } from "../src/util/why"
 import { runTick } from "../src/cli/tick"
 // T210 (review of #164 round 2): the bin alone ties the verifier rounds it starts to its own stop signals.
@@ -103,6 +104,8 @@ import { describeTriageTarget } from "../src/engine/kickoff-triage"
 import { GoalStateError, readTier } from "../src/cli/goal-state"
 import { DECISION_USAGE, decisionRefusal, decideThroughCleo, parseDecisionArgs, pendingDecisions } from "../src/cli/human-decisions"
 
+// T460: the whole command, so that it can end by unwinding (src/cli/ending.ts). Its body is not indented.
+await runCommand(async () => {
 // T281: `--session=id` and the like are the same flags as `--session id`.
 const argv = splitValueFlags(process.argv.slice(2))
 const sub = argv[0]
@@ -132,7 +135,7 @@ const positionals = (accept: (arg: string) => boolean): string[] => {
 const statusArgs = sub === "status" ? argv.slice(1).filter((a) => a !== "--json" && a !== "--summary" && a !== "--full") : []
 const statusSlug = statusArgs[0]
 const jsonOnce = argv.includes("--json") && (sub === "start" || statusSlug !== undefined)
-// T346: every stdout write is synchronous and whole, so no process.exit below can cut it. process.stdout.write to a pipe is
+// T346: every stdout write is synchronous and whole, so no end below can cut it. process.stdout.write to a pipe is
 // asynchronous on macOS, and process.exit right after it dropped whatever the 64 KiB pipe buffer had not taken: a 71,536-byte
 // status --json arrived as exactly 65,536 bytes. A full non-blocking pipe (EAGAIN) waits for the reader; a closed one (EPIPE)
 // has no one left to read.
@@ -150,20 +153,26 @@ function writeStdout(text: string): void {
   }
 }
 let answered = false
+function say(body: unknown): void {
+  if (answered) return
+  answered = true
+  writeStdout(`${JSON.stringify(body)}\n`)
+}
 function answer(body: unknown, exit: number): never {
-  if (!answered) {
-    answered = true
-    writeStdout(`${JSON.stringify(body)}\n`)
-  }
-  process.exit(exit)
+  say(body)
+  end(exit)
 }
 let interrupted = false
 if (jsonOnce) {
   const fail = (code: StartJsonCode, reason: string) => {
     // T289: end a running rehearsal command (and what it started) before exiting, so nothing it does lands after this answer.
     killRunningShells()
+    // T460: once the command has ended, its answer and exit code stand, and it is already on its way out; process.exit() here could hang it.
+    if (hasEnded()) return
     console.error(`ocg ${sub}: ${reason}`)
-    answer(startRefusal(code, reason).body, startRefusal(code, reason).exit)
+    const { body, exit } = startRefusal(code, reason)
+    say(body)
+    process.exit(exit)
   }
   process.on("uncaughtException", (error) => fail("E_INTERNAL", why(error)))
   process.on("unhandledRejection", (error) => fail("E_INTERNAL", why(error)))
@@ -264,12 +273,12 @@ const USAGE = [
 ]
 const usage = (): never => {
   for (const line of USAGE) console.error(line)
-  process.exit(2)
+  end(2)
 }
 
 if (sub === "--version" || sub === "-v" || sub === "version") {
   writeStdout(`cleo-goal ${pkg.version}\n`)
-  process.exit(0)
+  end(0)
 }
 
 // T239: the goal/v1 contract runtime is @cleocode/core/goal when installed, else bundled.
@@ -288,6 +297,7 @@ if (store && ["start", "takeover", "resume", "amend", "split", "combine", "claim
     const finished = finishMove(store, root)
     if (finished) console.error(`ocg: ${finished.ok ? `finished a ${finished.kind} that was stopped half way` : finished.reason}`)
   } catch (error) {
+    passEnd(error)
     console.error(`ocg: a split or combine that was stopped half way could not be finished (${why(error)})`)
   }
 
@@ -297,7 +307,7 @@ if (sub === "active") {
   const session = flag("--session")
   if (!argv.includes("--json") || session === undefined) usage()
   writeStdout(`${JSON.stringify(activeGoalForSession({ sessionId: session!, root }))}\n`)
-  process.exit(0)
+  end(0)
 }
 
 if (sub === "status") {
@@ -311,6 +321,7 @@ if (sub === "status") {
       // T438: --full is the complete live-goal answer, for the goal named.
       state = argv.includes("--full") ? await readStatusForGoal(root, statusSlug, { env: process.env }) : await readStatus(root, { slug: statusSlug, env: process.env })
     } catch (error) {
+      passEnd(error)
       // a bad slug or a corrupt run record by its own code; anything else (I/O, the ledger) is E_INTERNAL
       answer({ ok: false, code: error instanceof GoalStateError ? error.code : "E_INTERNAL", reason: why(error) }, 1)
     }
@@ -319,10 +330,11 @@ if (sub === "status") {
   try {
     // T290: the same reader CLEO imports from @cleocode/goal/status.
     writeStdout(`${JSON.stringify(argv.includes("--summary") ? statusSummary(store) : await readStatus(root, { env: process.env }))}\n`)
-    process.exit(0)
+    end(0)
   } catch (error) {
+    passEnd(error)
     writeStdout(`${JSON.stringify({ schemaVersion: 1, error: why(error) })}\n`)
-    process.exit(1)
+    end(1)
   }
 }
 
@@ -331,11 +343,11 @@ if (sub === "rollup") {
   const input = statusRollupInput(store)
   if (!input) {
     writeStdout("No CLEO rollup: the live goal's contract has no cleo saga/epics/tasks.\n")
-    process.exit(0)
+    end(0)
   }
   const rollup = await readRollup(input.targets, cleoReader(cleoRunner()), input.goal)
   writeStdout(argv.includes("--json") ? `${JSON.stringify(rollup)}\n` : `${cleoRollupReport(rollup)}\n`)
-  process.exit(0)
+  end(0)
 }
 
 if (sub === "export") {
@@ -350,12 +362,13 @@ if (sub === "export") {
     try {
       text = readFileSync(resolve(startedIn, verify), "utf8")
     } catch (error) {
+      passEnd(error)
       console.error(`ocg export --verify: cannot read ${verify}: ${why(error)}`)
-      process.exit(1)
+      end(1)
     }
     const result = verifyBundle(root, text)
     writeStdout(`${JSON.stringify(result)}\n`)
-    process.exit(result.ok ? 0 : 1)
+    end(result.ok ? 0 : 1)
   }
   if (!argv.includes("--json") || (argv.includes("--slug") && (!slug || slug.startsWith("--"))) || (argv.includes("--out") && (!out || out.startsWith("--")))) usage()
   try {
@@ -367,10 +380,11 @@ if (sub === "export") {
       const bundle = JSON.parse(text)
       writeStdout(`${JSON.stringify({ ok: true, out: target, goals: bundle.goals.length, bytes: Buffer.byteLength(text) })}\n`)
     }
-    process.exit(0)
+    end(0)
   } catch (error) {
+    passEnd(error)
     console.error(`ocg export: ${why(error)}`)
-    process.exit(1)
+    end(1)
   }
 }
 
@@ -388,6 +402,7 @@ if (sub === "import") {
     } else console.error(`ocg import: ${result.reason}`)
     answer(result, result.ok ? 0 : 1)
   } catch (error) {
+    passEnd(error)
     console.error(`ocg import: ${why(error)}`)
     answer({ ok: false, code: "E_INTERNAL", reason: why(error) }, 1)
   }
@@ -403,10 +418,11 @@ if (sub === "migrate") {
       ? executeStoreMigration(source, target, { confirm: true })
       : planStoreMigration(source, target)
     writeStdout(`${JSON.stringify(result, null, 2)}\n`)
-    process.exit(0)
+    end(0)
   } catch (error) {
+    passEnd(error)
     console.error(`ocg migrate: ${why(error)}`)
-    process.exit(1)
+    end(1)
   }
 }
 
@@ -417,12 +433,13 @@ if (sub === "install") {
   try {
     const result = installProject(root, spec, { dryRun: argv.includes("--dry-run") })
     writeStdout(json ? `${JSON.stringify(result)}\n` : `${result.action}: ${result.spec} in ${result.file}\n`)
-    process.exit(0)
+    end(0)
   } catch (error) {
+    passEnd(error)
     const message = why(error)
     if (!(error instanceof InstallError)) console.error(`cleo-goal install: ${message}`)
     writeStdout(json ? `${JSON.stringify({ schemaVersion: 1, error: message })}\n` : `error: ${message}\n`)
-    process.exit(1)
+    end(1)
   }
 }
 
@@ -454,7 +471,7 @@ if (sub === "start") {
     const line = `${why ? `ocg start: ${why}\n` : ""}usage: cleo-goal start <slug> --session <the harness session id that will do the work> [--actor <id>] [--on-behalf-of <id>] [--delegation <ref>] [--source <text>] [--agent <name>] [--parent <lead session id>] [--parent-run <lead runId>] [--alongside <slug>]… [--json]`
     console.error(line)
     if (json) answer(startRefusal("E_USAGE", line).body, 2)
-    process.exit(2)
+    end(2)
   }
   const provenance = parsed.provenance
   // A refusal here is never journaled as a start: admission has journaled what
@@ -470,6 +487,7 @@ if (sub === "start") {
     try {
       readTier(store, slug, false)
     } catch (error) {
+      passEnd(error)
       if (error instanceof GoalStateError) refuse("E_STATE_CORRUPT", `${error.message}; nothing was started. Inspect or move it, then start again. The engine may repair run.json on its next load; moving the file aside prevents that.`)
       throw error
     }
@@ -527,7 +545,7 @@ if (sub === "start") {
 if (sub === "mcp") {
   if (argv.length > 1) usage()
   await runMcpStdio({ root, store, version: pkg.version })
-  process.exit(0)
+  end(0)
 }
 
 if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock") {
@@ -537,7 +555,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
     // A missing or repeated session must not silently select a run from the environment.
     const invalid = () => {
       console.error(`usage: ${PROGRESS_USAGE}`)
-      process.exit(2)
+      end(2)
     }
     if (!summary || (argv.includes("--done") && !flag("--step"))) invalid()
     for (let i = 1; i < argv.length; i++) {
@@ -550,7 +568,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
   } else if (sub === "block") {
     const invalid = () => {
       console.error(`usage: ${BLOCK_USAGE}`)
-      process.exit(2)
+      end(2)
     }
     if (!flag("--key")?.trim() || !flag("--reason")?.trim()) invalid()
     if (needsValue !== undefined && !["decision", "credential", "access", "external"].includes(needsValue)) invalid()
@@ -565,12 +583,12 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
       const value = argv[i + 1]
       if (name !== "--session" || argv.indexOf(name) !== i || !value?.trim() || value.startsWith("--")) {
         console.error(`usage: ${UNBLOCK_USAGE}`)
-        process.exit(2)
+        end(2)
       }
     }
   } else if (!summary) {
     console.error("usage: ocg claim --summary <text> [--evidence C1=<note> ...] [--session <harness session id>]")
-    process.exit(2)
+    end(2)
   }
   const request = sub === "claim" ? "claim" : sub === "block" ? "blocker report" : sub === "unblock" ? "unblock report" : "progress report"
   const action = sub === "claim" ? "claim" : sub === "block" ? "report a blocker on" : sub === "unblock" ? "clear the blocker on" : "record progress on"
@@ -585,7 +603,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
   const envPick = harnessSessionFromEnv(declaredHarness)
   if (!explicit && envPick.ambiguous) {
     console.error(`ocg ${sub}: ambiguous harness session: ${envPick.ambiguous} are all set and CLEO_HOOK_PROVIDER names no harness; pass --session <harness session id> or set CLEO_HOOK_PROVIDER to the harness running this ${request}`)
-    process.exit(1)
+    end(1)
   }
   const envSession = explicit ? undefined : envPick.session
   let live: RunState | undefined
@@ -595,10 +613,10 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
     if (picked.live) live = picked.live
     else if (picked.unreadable) {
       console.error(`ocg ${sub}: ${log.join("; ") || "could not read the run store"}; cannot tell which goal this ${request} is for`)
-      process.exit(1)
+      end(1)
     } else if (picked.elsewhere?.length) {
       console.error(`ocg ${sub}: no live goal in this session; live goal(s) bound to another session: ${picked.elsewhere.join(", ")}; pass --session <harness session id> to choose. ${TAKE_OVER}`)
-      process.exit(1)
+      end(1)
     }
   }
   if (!live && !explicit) {
@@ -614,7 +632,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
       })
     if (states.length > 1) {
       console.error(`ocg ${sub}: several live goals here (${states.map((state) => state.slug).sort().join(", ")}); pass --session <harness session id> to choose`)
-      process.exit(1)
+      end(1)
     }
     // T345/T348 review: a declared harness whose own session variable is unset (Kimi always; Codex with only an inherited
     // CLAUDE_CODE_SESSION_ID; Claude Code with only CODEX_THREAD_ID; or any other declared harness with a foreign session
@@ -630,14 +648,14 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
             ? "set CLAUDE_CODE_SESSION_ID to this run's session or pass --session <harness session id>"
             : "pass --session <harness session id>"
       console.error(`ocg ${sub}: CLEO_HOOK_PROVIDER=${declaredHarness} names no harness session for this ${request} and the only live goal ${bound.slug} is bound to another session (${bound.bound!.sessionID}); ${fix} to ${action} your run`)
-      process.exit(1)
+      end(1)
     }
     live = newestRun(states)
   }
   const tickSurface = sub === "progress" || sub === "block" || sub === "unblock"
   if (!live || (tickSurface && live.harness?.name === "opencode")) {
     console.error(sub === "claim" ? "no live goal here; nothing to claim" : `ocg ${sub}: no live Stop goal here; nothing recorded`)
-    process.exit(1)
+    end(1)
   }
   // T373 round 3: a separate CLI write during verification would invalidate a live verifying tick's revision, so claim
   // refuses while verifying unless the verifier is provably gone: only a tick marker whose pid/deadline is gone (the
@@ -655,7 +673,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
     const verifierGone = tickStart !== undefined && verifyingTickGone(tickStart, Date.now(), live.updatedAt ?? 0, process.pid)
     if (!verifierGone) {
       console.error("ocg claim: the goal is verifying; wait for its verdict")
-      process.exit(1)
+      end(1)
     }
   }
   if (sub === "progress") {
@@ -663,7 +681,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
     const refusal = modelCan(live, "progress") ?? (live.status === "verifying" ? "the goal is verifying; wait for its verdict" : undefined)
     if (refusal) {
       console.error(`ocg progress: ${refusal}`)
-      process.exit(1)
+      end(1)
     }
     try {
       const result = recordProgress({
@@ -679,8 +697,9 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
       console.error(`ocg progress: ${result.message}`)
       answer({ ...result, turn: live.turn }, result.ok ? 0 : 1)
     } catch (error) {
+      passEnd(error)
       console.error(`ocg progress: ${why(error)}`)
-      process.exit(1)
+      end(1)
     }
   }
   if (sub === "block" || sub === "unblock") {
@@ -689,7 +708,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
     const refusal = modelCan(live, sub === "block" ? "block" : "unblock") ?? (live.status === "verifying" ? "the goal is verifying; wait for its verdict" : undefined)
     if (refusal) {
       console.error(`ocg ${sub}: ${refusal}`)
-      process.exit(1)
+      end(1)
     }
     const persist = (state: RunState, options?: { announce?: Array<Record<string, unknown> & { type: string }> }) => {
       account(atWork(state))
@@ -719,7 +738,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
   const waits = contract && claimHeld(contract, live, heldSteps(store, contract, live))
   if (waits) {
     console.error(`ocg claim: ${waits}`)
-    process.exit(1)
+    end(1)
   }
   live.claim = { at: Date.now(), turn: live.turn, summary, evidence }
   account(atWork(live))
@@ -727,7 +746,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
   store.ledger(live.slug, { type: "claim", turn: live.turn, source: "ocg-claim", evidence: Object.keys(evidence).length })
   console.error(`ocg claim: recorded on ${live.slug} (turn ${live.turn})`)
   writeStdout(`${JSON.stringify({ ok: true, slug: live.slug, turn: live.turn, criteria: Object.keys(evidence) })}\n`)
-  process.exit(0)
+  end(0)
 }
 
 // T408: durable external waits (src/engine/goal-wait.ts). Each answers one JSON line: {ok: true, ...} or {ok: false, code, reason}.
@@ -768,6 +787,7 @@ if (sub === "wait") {
   try {
     descriptor = JSON.parse(raw!.startsWith("@") ? readFileSync(raw!.slice(1), "utf8") : raw!)
   } catch (error) {
+    passEnd(error)
     waitFail("E_WAIT_INVALID", `the descriptor is not readable JSON (${why(error)})`)
   }
   const run = store.readRun(slug!)
@@ -819,6 +839,7 @@ if (waitResume) {
     const text = flag("--outcome") ?? (flag("--outcome-file") ? readFileSync(flag("--outcome-file")!, "utf8") : undefined)
     outcome = text === undefined ? undefined : JSON.parse(text)
   } catch (error) {
+    passEnd(error)
     waitFail("E_WAIT_NOT_TERMINAL", `the outcome is not readable JSON (${why(error)})`)
   }
   const result = await resumeAndContinue(slug, waitId, generation, outcome)
@@ -833,12 +854,12 @@ if (sub === "resume") {
   const slug = positionals((a) => !a.startsWith("-"))[0]
   if (!slug) {
     console.error("usage: ocg resume <slug>")
-    process.exit(2)
+    end(2)
   }
   const refuseResume = (reason: string, runId?: string): never => {
     console.error(`ocg resume: ${reason}`)
     writeStdout(`${JSON.stringify({ ok: false, slug, ...(runId ? { runId } : {}), reason })}\n`)
-    process.exit(1)
+    end(1)
   }
   if (!SLUG_SHAPE.test(slug)) refuseResume(`"${slug}" is not a goal id`)
   const found = store.readRun(slug)
@@ -851,6 +872,7 @@ if (sub === "resume") {
     const amendments = new AmendmentStore(ownerStatePath(root, store.roots, ".owner-amendments.json"), ownerStateReadPaths(root, store.roots, ".owner-amendments.json").slice(1))
     reviews = amendments.all()
   } catch (error) {
+    passEnd(error)
     refuseResume(`cannot read staged amendments (${why(error)}); nothing was changed`, state.runId)
   }
   const staged = stagedAmendmentRefusal(reviews, slug)
@@ -873,13 +895,13 @@ if (sub === "resume") {
   const holder = holderOf(state)
   console.error(`ocg resume: resumed ${slug} (run ${state.runId})${lifted ? `; it was ${lifted}. ${holder.harness} session ${holder.sessionID} goes on with it at its next Stop; from another session: cleo-goal takeover ${slug}` : ""}`)
   writeStdout(`${JSON.stringify({ ok: true, slug, runId: state.runId, status: state.status, ...(lifted ? { lifted, holder } : {}) })}\n`)
-  process.exit(0)
+  end(0)
 }
 
 // T429: started in the background after a change (src/cli/store-hint.ts); it answers nothing.
 if (sub === STORE_HINT_COMMAND) {
   if (argv[1] && SLUG_SHAPE.test(argv[1])) await runStoreHint(store, argv[1], process.env).catch(() => {})
-  process.exit(0)
+  end(0)
 }
 
 // T428: this harness session takes a goal over from the session that held it, whichever harness that was and whether or
@@ -909,11 +931,13 @@ if (sub === "takeover") {
       refuseTakeover(code, reason, 1, more)
     } else {
       const run = store.readRun(result.slug)
-      if (result.changed && run) witnessStart(root, run)
+      // T461: also on a repeat, for a take-over that was killed before this; it writes only what the store lacks.
+      if (run) witnessStart(root, run)
       console.error(`ocg takeover: ${result.changed ? `this ${result.to.harness} session now holds` : "this session already holds"} ${result.slug} (run ${result.runId})`)
       answer(result, 0)
     }
   } catch (error) {
+    passEnd(error)
     refuseTakeover(error instanceof GoalStateError ? error.code : "E_INTERNAL", why(error), 1)
   }
 }
@@ -947,6 +971,7 @@ if (sub === "amend") {
       answer(result, 0)
     }
   } catch (error) {
+    passEnd(error)
     refuseAmend(error instanceof GoalStateError ? error.code : "E_INTERNAL", why(error), 1)
   }
 }
@@ -988,6 +1013,7 @@ if (sub === "split" || sub === "combine") {
       answer(result, 0)
     }
   } catch (error) {
+    passEnd(error)
     refuseMove(error instanceof GoalStateError ? error.code : "E_INTERNAL", why(error), 1)
   }
 }
@@ -1014,12 +1040,12 @@ if (sub === "archive") {
   const abort = argv.includes("--abort")
   if (!slug) {
     console.error("usage: cleo-goal archive <slug> [--abort]")
-    process.exit(2)
+    end(2)
   }
   const refuseArchive = (reason: string): never => {
     console.error(`ocg archive: ${reason}`)
     writeStdout(`${JSON.stringify({ ok: false, slug, reason })}\n`)
-    process.exit(1)
+    end(1)
   }
   if (!SLUG_SHAPE.test(slug)) refuseArchive(`"${slug}" is not a goal id`)
   // Who is asking: the calling shell's harness session (resolved as claim resolves it), or OpenCode's. An ambiguous
@@ -1037,6 +1063,7 @@ if (sub === "archive") {
     try {
       new Registry().update(realpathSync(root), slug, { title: run.title, status: run.status, runId: run.runId, ...(run.lock ? { lock: run.lock } : {}), archived: true, updatedAt: Date.now() })
     } catch (error) {
+      passEnd(error)
       console.error(`ocg archive: the machine-level registry was not updated (${why(error)}); it is a derived index and rebuilds`)
     }
   }
@@ -1072,7 +1099,7 @@ if (sub === "archive") {
       if (!archivedLedgerHas("archived", archivedRun.runId)) store.ledger(slug, { type: "archived", from: archivedRun.status, runId: archivedRun.runId, recovered: true, ...actor }, { archived: true })
       registryUpdate(archivedRun)
       writeStdout(`${JSON.stringify({ ok: true, slug, already: true, from: archivedRun.status, runId: archivedRun.runId })}\n`)
-      process.exit(0)
+      end(0)
     }
     refuseArchive(`no goal run "${slug}" here`)
   }
@@ -1103,7 +1130,7 @@ if (sub === "archive") {
     registryUpdate(archivedRun)
     console.error(`ocg archive: ${slug} was already archived; a live copy written back by an engine that still held it (status ${run.status}) moved into the archive beside it`)
     writeStdout(`${JSON.stringify({ ok: true, slug, recovered: true, from: run.status, runId: run.runId })}\n`)
-    process.exit(0)
+    end(0)
   }
   if (!isTerminal(run.status) && !abort) refuseArchive(`goal "${slug}" is ${run.status}; abort it before archiving: cleo-goal archive ${slug} --abort`)
   if (archivedRun || existsSync(store.archivedPath(slug))) refuseArchive(`an archived goal "${slug}" (another run) already exists in goals-archive; nothing was changed`)
@@ -1124,7 +1151,7 @@ if (sub === "archive") {
   registryUpdate(run)
   console.error(`ocg archive: archived ${slug} (${from === run.status ? `was ${from}` : `was ${from}, aborted`}); history is intact in the archive`)
   writeStdout(`${JSON.stringify({ ok: true, slug, from, status: run.status, runId: run.runId })}\n`)
-  process.exit(0)
+  end(0)
 }
 
 // T398: the recursive goal check: are all of a lead run's worker goals complete? Read-only (the lineage store is never
@@ -1156,6 +1183,7 @@ if (sub === "children") {
     for (const line of report.missing) console.error(`ocg children: ${line}`)
     answer(report, report.ok ? 0 : 1)
   } catch (error) {
+    passEnd(error)
     refuseChildren("E_INTERNAL", clean(why(error)))
   }
 }
@@ -1176,7 +1204,7 @@ if (sub === "rebind-driver") {
   const fail = (reason: string, exit = 1): never => {
     console.error(`ocg rebind-driver: ${reason}`)
     writeStdout(`${JSON.stringify({ ok: false, slug: slug ?? null, reason })}\n`)
-    process.exit(exit)
+    end(exit)
   }
   if (!slug || !SLUG_SHAPE.test(slug)) fail("usage: cleo-goal rebind-driver <slug> [--terminal <term_...>]", 2)
   const terminal = (flag("--terminal") ?? process.env.ORCA_TERMINAL_HANDLE ?? "").trim()
@@ -1205,6 +1233,7 @@ if (sub === "pending") {
   try {
     answer({ ok: true, pending: pendingDecisions(store) }, 0)
   } catch (error) {
+    passEnd(error)
     const refusal = decisionRefusal(error)
     console.error(`ocg pending: ${refusal.reason}`)
     answer(refusal, 1)
@@ -1215,13 +1244,14 @@ if (sub === "approve" || sub === "reject") {
   const parsed = parseDecisionArgs(argv.slice(1))
   if (!parsed.ok) {
     console.error(`ocg ${sub}: ${parsed.reason}\n${DECISION_USAGE}`)
-    process.exit(2)
+    end(2)
   }
   try {
     const receipt = await decideThroughCleo({ root, slug: parsed.slug, act: sub, flags: parsed.flags, store, env: process.env })
     console.error(`ocg ${sub}: ${receipt.criterion} ${receipt.act === "approve" ? "approved" : "rejected"} on ${parsed.slug} (run ${parsed.flags.run.trim()}) through CLEO decision ${receipt.decision} by ${receipt.decider}. A running engine takes the receipt at the goal's next verify or resume (/goal reload mirrors it first).`)
     answer(receipt, 0)
   } catch (error) {
+    passEnd(error)
     const refusal = decisionRefusal(error)
     console.error(`ocg ${sub}: ${refusal.reason}`)
     answer(refusal, 1)
@@ -1242,12 +1272,13 @@ if (sub === "drive") {
     if (typeof parsed?.prompt !== "string" || !parsed.prompt) throw new Error("it holds no prompt")
     prompt = parsed.prompt
   } catch (error) {
+    passEnd(error)
     store.ledger(slug!, { type: "drive-result", ok: false, stage: "error", step: "prompt", exit: null, stderrTail: `the prompt file could not be read (${why(error)})`.slice(-500), turn, terminal, source: "drive" })
-    process.exit(1)
+    end(1)
   }
   const line = await driveReport({ store, slug: slug!, runId: runId!, turn, terminal: terminal!, prompt: prompt!, env: process.env })
   console.error(`ocg drive: ${JSON.stringify(line)}`)
-  process.exit(line.type === "drive-result" && line.ok !== true ? 1 : 0)
+  end(line.type === "drive-result" && line.ok !== true ? 1 : 0)
 }
 
 if (sub !== "tick") usage()
@@ -1277,4 +1308,5 @@ try {
   endRounds()
 }
 if (out.stdout) writeStdout(out.stdout) // JSON ONLY on stdout
-process.exit(out.exit)
+end(out.exit)
+})

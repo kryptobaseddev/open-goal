@@ -4,7 +4,20 @@
 
 ### Fixed
 
-- **After an amendment a step is active again (T450).** An amendment set every changed step to pending, also one whose title alone had changed, and then no step was active: `status` showed `activeStep: null` until the next Stop. A step whose title alone changed now keeps its state, and when no step is active the first one that may start becomes active at once. A step that waits for another goal is still started by the next Stop or turn.
+- **After an amendment a step is active again (T450, #258).** An amendment set every changed step to pending, also one whose title alone had changed, and then no step was active: `status` showed `activeStep: null` until the next Stop. A step whose title alone changed now keeps its state, and when no step is active the first one that may start becomes active at once. A step that waits for another goal counts when that goal has done its part.
+- **A take-over killed right after it wrote the run no longer loses its records (T461, #255).** Its ledger lines and its entry in the lineage store were never written, because the next call found the goal already held. The run now carries these lines itself, so the next `cleo-goal takeover`, by whichever session, adds the ledger lines that are missing, once, marked `recovered` and with `takeoverAt`, the time of the take-over they tell of; a repeat by the session that holds the goal also adds its lineage entry. Nothing is written when nothing is missing. Take-overs of one goal now wait for each other, up to 10 seconds. Limits: nothing is repaired when the goal finishes before the next take-over, nor for a take-over that 0.16.5 or older left half written.
+
+## 0.16.5 — 2027-01-01
+
+On Node 24 and later a command ends when it has answered.
+
+### Fixed
+
+- **On Node 24 and later a command no longer hangs for ever after its answer (T460, #254).** `cleo-goal` ended through `process.exit()`, which in Node can wait for a background thread that waits for the main thread (nodejs/node#64274). The answer was written, but the process stayed, at 0 percent CPU, and SIGTERM did not end it; CLEO's own CI saw it for 23 and 29 minutes. It is rare. A command now sets its exit code and ends by running out of work; what still holds the process open after 2 seconds is not waited for. Answers and exit codes are unchanged. SIGTERM after the answer: the answer is complete, and the command ends with its exit code or by the signal. Limits: a command that a signal interrupts before it has answered, or that meets an unexpected error, still ends the old way and can hang. So can the end after those 2 seconds, when something else holds the process open and such a thread waits at the same time. Node 22 itself waits for such a thread when a process runs out of work, so there the hang is less likely but still possible; use Node 24 or later.
+
+### Notes
+
+- For 0.16.4 (T459): work in a session while its goal rests is not charged to the wall budget, nor is the first turn after a rest up to its first report or Stop.
 
 ## 0.16.4 — 2026-12-31
 

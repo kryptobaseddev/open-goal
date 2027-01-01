@@ -25,6 +25,9 @@ plan:
   - {id: S1, title: marker, proves: [C1]}
 `
 
+/** No other goal is here. */
+const ALONE = { readRun: () => undefined, locate: () => "/nowhere" }
+
 test("amendment invalidation covers statement, check, essentialness and invariant role, but not key ordering", () => {
   const prior = parseContract(yaml).contract!
   for (const mutate of [
@@ -56,7 +59,7 @@ test("accepted diff retains unchanged evidence, updates plan/title/priority, and
   next.priority = "high"
   next.criteria[0]!.statement += " revised"
   next.plan[0]!.title += " revised"
-  const result = amendedState(state, prior, next, "new-lock", "owner accepted", 2)
+  const result = amendedState(ALONE, state, prior, next, "new-lock", "owner accepted", 2)
   expect(result.status).toBe("paused")
   expect(result.title).toBe(next.title)
   expect(result.priority).toBe("high")
@@ -72,10 +75,12 @@ test("an amendment keeps a step active, and a step whose title alone changed kee
   const parsed = parseContract(text), prior = parsed.contract!
   const state = initialRun(prior, { sessionID: "s", runId: "r", lock: parsed.lock })
   state.steps = { S1: "done", S2: "active", S3: "pending" }
+  const other = initialRun(parseContract(yaml).contract!, { sessionID: "o", runId: "other", lock: "l" })
+  const others = { readRun: () => other, locate: () => "/nowhere" }
   const after = (change: (next: typeof prior) => void, from = state) => {
     const next = structuredClone(prior)
     change(next)
-    return amendedState(from, prior, next, "new", "why", 2).steps
+    return amendedState(others, from, prior, next, "new", "why", 2).steps
   }
   expect(after((n) => { n.plan[0]!.title = "ONE"; n.plan[1]!.title = "TWO" })).toEqual({ S1: "done", S2: "active", S3: "pending" })
   // the active step is another one now: it starts again
@@ -83,8 +88,13 @@ test("an amendment keeps a step active, and a step whose title alone changed kee
   // a new step comes before it, or it is gone
   expect(after((n) => { n.plan.splice(1, 0, { id: "S0", title: "zero", proves: [], depends_on: [] }); n.plan[2]!.depends_on = ["S1", "S0"] })).toEqual({ S1: "done", S0: "active", S2: "pending", S3: "pending" })
   expect(after((n) => { n.plan.splice(1, 1); n.plan[1]!.depends_on = ["S1"] })).toEqual({ S1: "done", S3: "active" })
-  // a step that waits for another goal is not started from here, nor is one behind it
-  expect(after((n) => { n.plan[1]!.waits_for = [{ goal: "other", step: "S9" }] })).toEqual({ S1: "done", S2: "pending", S3: "pending" })
+  // a step that waits for another goal is not started while that step is open, and is once it is done, before a later one that is free
+  const waits = (n: typeof prior) => { n.plan[1]!.waits_for = [{ goal: "other", step: "S1" }]; n.plan[2]!.depends_on = [] }
+  expect(after((n) => { waits(n); n.plan[2]!.depends_on = ["S2"] })).toEqual({ S1: "done", S2: "pending", S3: "pending" })
+  expect(after(waits)).toEqual({ S1: "done", S2: "pending", S3: "active" })
+  other.steps.S1 = "done"
+  expect(after(waits)).toEqual({ S1: "done", S2: "active", S3: "pending" })
+  expect(after((n) => { waits(n); n.plan.pop() })).toEqual({ S1: "done", S2: "active" })
   // nothing is left to start
   expect(after((n) => { n.plan[2]!.title = "THREE" }, { ...state, steps: { S1: "done", S2: "done", S3: "done" } })).toEqual({ S1: "done", S2: "done", S3: "done" })
 })
@@ -106,7 +116,7 @@ test("accepted amendment recovers a torn contract/run write from its journal wit
     const p = reviews.create({ sessionID: state.sessionID, targetSessionID: state.sessionID, slug: state.slug, runId: state.runId, lock: state.lock, nextLock: next.lock, nextText, rationale: "owner asked for revised semantics", diff: amendmentDiff(parsed.contract!, next.contract!), title: "Review marker", question: "Review exact diff", createdAt: Date.now(), expiresAt: Date.now() + 60000, issuerPID: process.pid })
     expect(() => store.commitAmendment(p)).toThrow("no host-recorded acceptance")
     reviews.reserve(p.id)
-    const approved = reviews.writeAhead(p.id, { state: amendedState(state, parsed.contract!, next.contract!, next.lock, "owner accepted", 3), acceptedAt: 3 })
+    const approved = reviews.writeAhead(p.id, { state: amendedState(store, state, parsed.contract!, next.contract!, next.lock, "owner accepted", 3), acceptedAt: 3 })
     const writeRun = store.writeRun.bind(store)
     store.writeRun = () => { throw new Error("simulated crash after contract rename") }
     expect(() => store.commitAmendment(approved)).toThrow("simulated crash")
