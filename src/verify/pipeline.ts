@@ -6,7 +6,7 @@ import type { Check, Contract, Criterion } from "../contract/types"
 import { isHostCheck } from "../contract/types"
 import { checkLock, type ContractProvider, type LockSkew } from "../contract/provider"
 import type { RunState } from "../engine/state"
-import { changedSince, isRepo, isProtected, matchesAny, storeExcludePaths, worktreeBlob, type GitEnv } from "../util/git"
+import { changedSince, isRepo, isProtected, matchesAny, rangeCommits, storeExcludePaths, worktreeBlob, type GitEnv } from "../util/git"
 import { runShell, tail, type ShellResult } from "../util/shell"
 import { decidedPassRow } from "../engine/flag-decision"
 import type { HumanAct, HumanDecisionProof } from "../engine/human-decision"
@@ -49,6 +49,24 @@ export type VerifyOutcome = {
   disputed?: string[]
   /** T276: the run's lock is reproduced only by the other contract provider. */
   lockSkew?: LockSkew
+}
+
+/**
+ * T463: where a change since the start came from, and what to do about it. In a shared checkout others commit, merge and leave files
+ * too, and the host cannot tell whose a change is, so the worker is never told to restore it: only to undo what it did itself.
+ */
+function changeAdvice(root: string, base: string | undefined, files: string[], env?: GitEnv): string {
+  const open = new Set(changedSince(root, undefined, env))
+  const loose = files.filter((f) => open.has(f)), committed = files.filter((f) => !open.has(f))
+  const out: string[] = []
+  if (committed.length) {
+    const touched = new Set(committed)
+    const commits = (base ? rangeCommits(root, base, "HEAD", env) ?? [] : []).filter((c) => c.paths.some((p) => touched.has(p)))
+    const named = commits.slice(0, 3).map((c) => `${c.sha.slice(0, 12)} "${c.subject.slice(0, 60)}"`).join(", ")
+    out.push(`${loose.length ? `${committed.length} of them` : "This"} came in through commits since the goal started${named ? ` (${named}${commits.length > 3 ? ` and ${commits.length - 3} more` : ""})` : ""}. Leave every commit that is not your own work: do not restore its files, revert it or reset the branch. With such a commit this cannot pass here; it can in a new goal started from a git worktree of its own, or in OpenCode after the owner moves the baseline with /goal rebase.`)
+  }
+  if (loose.length) out.push(`Not committed: ${loose.slice(0, 5).join(", ")}${loose.length > 5 ? ` and ${loose.length - 5} more` : ""}. Undo only what you changed yourself; leave what another session or tool put there.`)
+  return out.join(" ")
 }
 
 export async function runHostCheck(check: Check, root: string, base: string | undefined, shell = runShell, env?: GitEnv): Promise<{ pass: boolean; detail: string; raw?: unknown }> {
@@ -95,7 +113,7 @@ export async function runHostCheck(check: Check, root: string, base: string | un
     }
     case "diff": {
       const changed = changedSince(root, base, env).filter((f) => matchesAny(f, check.paths))
-      return { pass: changed.length === 0, detail: changed.length ? `changed since start: ${changed.slice(0, 10).join(", ")}` : "unchanged since start" }
+      return { pass: changed.length === 0, detail: changed.length ? `changed since start: ${changed.slice(0, 10).join(", ")}${changed.length > 10 ? ` and ${changed.length - 10} more` : ""}. ${changeAdvice(root, base, changed, env)}` : "unchanged since start" }
     }
     default:
       return { pass: false, detail: `${check.kind} is not a host check` }
@@ -382,7 +400,7 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
     // An owner-blessed path is exempt only while it holds the exact blessed blob, so a later edit is caught again.
     const blessed = (f: string) => !!state.blessed?.some((b) => b.path === f && worktreeBlob(root, f, deps.env) === b.blob)
     const touched = changedSince(root, state.base.commit, deps.env).filter((f) => isProtected(f, contract.protect) && !blessed(f))
-    if (touched.length) integrity.push(`protected paths were modified: ${touched.slice(0, 10).join(", ")}. Restore them; do not change the oracle to make it pass.`)
+    if (touched.length) integrity.push(`protected paths were modified: ${touched.slice(0, 10).join(", ")}${touched.length > 10 ? ` and ${touched.length - 10} more` : ""}. ${changeAdvice(root, state.base.commit, touched, deps.env)} Do not change the oracle to make it pass.`)
   }
 
   const results: CheckResult[] = []
