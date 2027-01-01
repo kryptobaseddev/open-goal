@@ -105,6 +105,8 @@ export type RunState = {
   unanswered?: true
   /** T401: the continuation driver and terminal the first driven Stop recorded; a later Stop naming another terminal is refused. */
   driver?: { kind: "orca"; terminal: string; at: number }
+  /** T461: the ledger lines of the last take-over, each with its `takeoverAt`. They are appended after the run is written; what a killed take-over left out is added by the next one. */
+  takeoverLines?: LedgerInput[]
   /** T172: the process that wrote the bytes this snapshot carries. */
   writtenBy?: RunWriter
   /** T172: wall clock of the accepted write that produced these bytes. */
