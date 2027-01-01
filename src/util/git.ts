@@ -1859,9 +1859,9 @@ export function filesBetween(cwd: string, from: string, to: string): string[] | 
 /** The commits in `from..to` (newest first) with author, subject, raw trailers and project-relative files touched. A merge is diffed
  *  against EACH parent (`-m`), so an evil merge's paths are listed; undefined when git fails: the range is unknown, never empty. */
 export type RangeCommit = { sha: string; author: string; subject: string; trailers: string; paths: string[] }
-export function rangeCommits(cwd: string, from: string, to: string): RangeCommit[] | undefined {
-  if (from.startsWith("-") || to.startsWith("-") || !isRepo(cwd)) return undefined
-  const r = git(cwd, ["log", "--no-color", "-m", "--no-renames", "--relative", "--name-only", "--format=%x1e%H%x1f%an%x1f%s%x1f%(trailers:only,unfold)%x1d", "--end-of-options", `${from}..${to}`, "--"])
+export function rangeCommits(cwd: string, from: string, to: string, env?: GitEnv): RangeCommit[] | undefined {
+  if (from.startsWith("-") || to.startsWith("-") || !isRepo(cwd, env)) return undefined
+  const r = git(cwd, ["log", "--no-color", "-m", "--no-renames", "--relative", "--name-only", "--format=%x1e%H%x1f%an%x1f%s%x1f%(trailers:only,unfold)%x1d", "--end-of-options", `${from}..${to}`, "--"], env)
   if (!r.ok) return undefined
   const bySha = new Map<string, RangeCommit>()
   for (const chunk of r.out.split("\x1e")) {
