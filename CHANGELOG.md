@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.17.0 — 2027-01-01
+
+The independent verifier in Claude Code and Codex has the time it needs.
+
 ### Fixed
 
 - **In Claude Code and Codex the independent verifier has the time it needs (T462, #257).** It ran inside the Stop hook and was killed with it: a goal got 10.8 seconds for a review, and every criterion counted as failed, so a goal with `verifier` criteria could hardly ever finish there. The verifier now has a process of its own and up to 240 seconds, as in OpenCode. When the Stop is over before it is done, the claim stays open, the worker is told to run the new `cleo-goal verdict <slug>`, which waits for it, and the next Stop takes the verdict. A new claim, an amendment, a pause or an abort ends the verifier at once. A verdict is void when any file of the project changed after the verifier had begun, also by a commit, or when it is older than 30 minutes; in a checkout where others work too, such a goal needs a git worktree of its own. A Stop that only waits for the verifier is no turn. After two rounds in a row without a verdict that counts the goal pauses and names the file that changed. Limits: without git only the files it quotes are compared; further edits in a submodule that had changes already are not noticed, nor is a change made while the host checks of the last Stop run, also by the worker's own background commands and sub-agents. A verifier that did not finish leaves a criterion not judged instead of failed. It is no longer started for a claim that another required check already fails.
