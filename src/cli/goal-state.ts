@@ -1,5 +1,5 @@
 // `ocg status --json <slug>`: one goal's state as `open-goal.status/v1`, read-only; every case answers the same shape, inapplicable fields null, never absent.
-import { isUnheld, isTerminal, type RunState, type StartProvenance, type Status } from "../engine/state"
+import { sinceBinding, isUnheld, isTerminal, type RunState, type StartProvenance, type Status } from "../engine/state"
 import { isExternalWait, waitEvaluatorStatus, waitStallOf, waitSummary, waitUntil, type WaitEvaluatorStatus, type WaitStall, type WaitSummary } from "../engine/goal-wait"
 import type { LedgerEvent, Store } from "../engine/store"
 import { SLUG_SHAPE } from "../engine/start"
@@ -137,13 +137,9 @@ export function sessionOf(run: Pick<RunState, "bound" | "sessionID" | "harness" 
 export function boundStatusOf(run: Pick<RunState, "bound" | "turn" | "runId">, ledger: readonly LedgerEvent[]): BoundRunStatus | undefined {
   const bound = run.bound
   if (!bound) return undefined
-  const started = ledger.findLastIndex((e) => e.type === "start" && e.runId === run.runId)
-  const sinceStart = started === -1 ? ledger : ledger.slice(started + 1)
   // T345 review: count only Stops tagged with the bound session, and only since the latest rebinding: an untagged turn
   // from before T345 or a turn of the previous session never counts as a Stop of the new binding.
-  const rebound = sinceStart.findLastIndex((e) => e.type === "rebound" && e.runId === run.runId)
-  const since = rebound >= 0 ? sinceStart.slice(rebound + 1) : sinceStart
-  const stops = since.filter((e) => (e.type === "turn" && e.kind === "tick" && e.boundSessionID === bound.sessionID) || (e.type === "held" && e.boundSessionID === bound.sessionID)).length
+  const stops = sinceBinding(ledger, run.runId).filter((e) => (e.type === "turn" && e.kind === "tick" && e.boundSessionID === bound.sessionID) || (e.type === "held" && e.boundSessionID === bound.sessionID)).length
   const seen = stops > 0
   return {
     harness: bound.harness,

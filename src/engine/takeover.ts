@@ -1,11 +1,13 @@
 // T428: a harness session takes over a goal from the session that held it. The old harness need not be there: a run is a
 // file, and its Stops follow `run.bound`. The run keeps its id, criteria, evidence, ledger, turns and usage; only the
 // holder and what belongs to the holder's process (transcript cursor, terminal driver, pending prompt) change.
+import { dirname, join } from "node:path"
 import { missingCapabilities, unsupportedCapability } from "./capabilities"
 import type { HarnessAdapter } from "./harness"
 import { lockedContract } from "./locked-contract"
 import { nothingToStart, settleWaits } from "../contract/step-order"
 import { waitGeneration } from "./goal-wait"
+import { holdFile } from "./lineage-store"
 import { processAlive } from "./owner-reviews"
 import { heldSteps } from "./prerequisites"
 import { restsOnOrder } from "./unblock"
@@ -84,15 +86,30 @@ export function openRuns(store: Pick<Store, "slugs" | "readRun">): RunState[] {
   })
 }
 
-/** T461: what the last take-over said in its run but not in the ledger: it was killed after it wrote the one and before it wrote the other. */
+/** How long one take-over waits for another of the same goal. */
+const LOCK_WAIT_MS = 10_000
+
+/** T461: what the last take-over said in its run but not in the ledger: it was killed after it wrote the one and before it wrote the other. Read under the
+ *  take-over lock, or a take-over that is still at work would look like a killed one. */
 function lostLines(run: RunState, store: Pick<Store, "all">): LedgerInput[] {
   if (!run.takeoverLines?.length) return []
   const there = new Set(store.all(run.slug).map((e) => `${e.type} ${e.takeoverAt}`))
   return run.takeoverLines.filter((line) => !there.has(`${line.type} ${line.takeoverAt}`)).map((line) => ({ ...line, recovered: true }))
 }
 
-/** Move the goal to the calling session, or say why not. Nothing is written on a refusal. */
+/** Move the goal to the calling session, or say why not. Nothing is written on a refusal. One take-over of a goal at a time (T461). */
 export function takeOver(request: TakeoverRequest): TakeoverResult {
+  const held = holdFile(join(dirname(request.store.locate(request.slug)), `.${request.slug}.takeover.lock`), LOCK_WAIT_MS)
+  if (held === "busy") return { ok: false, code: "E_TAKEOVER_STALE", reason: `another take-over of goal "${request.slug}" is at work right now; nothing was changed. Try again` }
+  try {
+    return takeOverAlone(request, held !== undefined)
+  } finally {
+    held?.release()
+  }
+}
+
+/** `locked`: false where no lock file can be made; what a killed take-over left out then stays for a later one. */
+function takeOverAlone(request: TakeoverRequest, locked: boolean): TakeoverResult {
   const { store, slug, adapter, sessionID, from } = request
   const now = request.now ?? Date.now()
   const run = store.readRun(slug)
@@ -134,7 +151,7 @@ export function takeOver(request: TakeoverRequest): TakeoverResult {
   // T446: the step of another goal it rested for is done.
   const held = heldSteps(store, contract, run)
   const ready = run.status === "waiting" && restsOnOrder(run) && !nothingToStart(contract, run, held)
-  const lost = lostLines(run, store)
+  const lost = locked ? lostLines(run, store) : []
   if (same && !resumed && !idleMs && !ready) {
     for (const event of lost) store.ledger(slug, event)
     return { ok: true, run, from: holder, changed: false, resumed, idleMs, limits }
@@ -172,7 +189,7 @@ export function takeOver(request: TakeoverRequest): TakeoverResult {
   }
   if (resumed || ready || (same && idleMs)) events.push({ type: "resumed", by: "agent", source: "ocg-takeover", lock: run.lock, turn: run.turn, idleMs, ...(lifted ? { lifted } : {}) })
   // Written with the run, so a kill before the ledger is written loses none of them.
-  run.takeoverLines = [...lost, ...events.map((event) => ({ ...event, takeoverAt: now }))]
+  run.takeoverLines = [...(locked ? lost : run.takeoverLines ?? []), ...events.map((event) => ({ ...event, takeoverAt: now }))]
   const written = store.writeRun(run)
   if (!written.written) {
     // T435: whoever won the race holds it now; the holder read at the start would send the loser after the wrong session.
@@ -182,6 +199,6 @@ export function takeOver(request: TakeoverRequest): TakeoverResult {
       return { ok: false, code: "E_TAKEOVER_HOLDER_CHANGED", holder: now, reason: `${now.harness} session ${now.sessionID} took goal "${slug}" over at the same moment and holds it now; nothing was changed here. Leave it there, or ask that session first; to replace it all the same: cleo-goal takeover ${slug} --from ${now.sessionID}` }
     return { ok: false, code: "E_TAKEOVER_STALE", holder: now, reason: `the run changed while it was being taken over (${written.reason}); nothing was changed and ${now.harness} session ${now.sessionID} still holds it. Read it again, then try again` }
   }
-  for (const event of run.takeoverLines) store.ledger(slug, event)
+  for (const event of run.takeoverLines.filter((line) => locked || line.takeoverAt === now)) store.ledger(slug, event)
   return { ok: true, run, from: holder, changed: true, resumed, ...(lifted ? { lifted } : {}), idleMs, limits }
 }

@@ -247,6 +247,50 @@ describe("cleo-goal takeover (T428)", () => {
     }
   }, 120_000)
 
+  const killedTakeover = () => {
+    const f = project()
+    f.start("codex", "old")
+    const kill = join(f.root, ".home", "kill.cjs")
+    writeFileSync(kill, KILL_AFTER_RUN)
+    spawnSync("node", ["--require", kill, CLI, "takeover", "move-me", "--from", "old"], { cwd: f.root, env: f.shell("claude", "new") })
+    return f
+  }
+  const later = (f: ReturnType<typeof project>, args: string[], session = "new") =>
+    new Promise<number | null>((resolve) => spawn("node", [...args, "takeover", "move-me", ...(session === "new" && args.length > 1 ? ["--from", "old"] : [])], { cwd: f.root, env: f.shell("claude", session), stdio: "ignore" }).on("close", resolve))
+  const moves = (f: ReturnType<typeof project>) => f.ledger().trim().split("\n").map((line) => JSON.parse(line)).filter((e) => e.type === "rebound" || (e.type === "harness" && e.source === "takeover")).map((e) => [e.type, e.recovered])
+
+  test("repeats at the same moment add what is missing once, and none takes a take-over still at work for a killed one (T461)", async () => {
+    for (let i = 0; i < 4; i++) {
+      const f = killedTakeover()
+      expect(moves(f)).toEqual([])
+      expect(await Promise.all([later(f, [CLI]), later(f, [CLI]), later(f, [CLI])])).toEqual([0, 0, 0])
+      expect(moves(f)).toEqual([["rebound", true], ["harness", true]])
+    }
+    const f = project()
+    f.start("codex", "old")
+    const slow = join(f.root, ".home", "slow.cjs")
+    writeFileSync(slow, KILL_AFTER_RUN.replace('process.kill(process.pid, "SIGKILL")', "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500)"))
+    const first = later(f, ["--require", slow, CLI])
+    while (f.run().bound?.sessionID !== "new") await Bun.sleep(5)
+    expect(moves(f)).toEqual([])
+    expect(await Promise.all([first, later(f, [CLI])])).toEqual([0, 0])
+    expect(moves(f)).toEqual([["rebound", undefined], ["harness", undefined]])
+  }, 120_000)
+
+  test("lines recovered late do not hide the Stops that came before them (T461)", () => {
+    const f = killedTakeover()
+    f.stop("claude", "new")
+    const bound = () => f.bin(["status", "--json", "--full", "move-me"], f.shell("claude", "new")).json.bound
+    const before = bound()
+    expect(before.stops).toBe(1)
+    expect(f.bin(["takeover", "move-me"], f.shell("claude", "new")).code).toBe(0)
+    expect(moves(f)).toEqual([["rebound", true], ["harness", true]])
+    expect(bound()).toEqual(before)
+    // a later take-over counts anew
+    expect(f.bin(["takeover", "move-me", "--from", "new"], f.shell("codex", "third")).code).toBe(0)
+    expect(bound().stops).toBe(0)
+  }, 60_000)
+
   test("a technical pause runs again; an owner's pause moves but stays", () => {
     for (const [reason, status] of [["host restarted; resume when ready", "running"], ["provider usage limit: no credits", "running"], ["paused by you", "paused"], ["interrupted by you (Esc)", "paused"]] as const) {
       const f = project()
@@ -419,7 +463,8 @@ require("node:module").syncBuiltinESMExports()`)
     store.writeRun = ((run, options) => {
       if (!overtaken) {
         overtaken = true
-        expect(f.bin(["takeover", "move-me", "--from", "old"], f.shell("claude", "winner")).code).toBe(0)
+        // T461: a second take-over waits for this one; what can still come in between is the owner's rebind or an older version
+        f.edit((run) => { run.bound = { harness: "claude", sessionID: "winner", at: Date.now() }; run.revision = (run.revision ?? 0) + 1 })
       }
       return writeRun(run, options)
     }) as typeof store.writeRun
