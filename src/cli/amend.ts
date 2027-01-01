@@ -146,7 +146,7 @@ export async function amendGoal(input: AmendInput): Promise<AmendResult> {
   if (current.runId !== run.runId || current.lock !== run.lock) return refuse("E_AMEND_STALE", `goal "${slug}" moved to another run or contract meanwhile; nothing was changed`)
   const at = input.now ?? Date.now()
   const said = by === "owner" ? `owner accepted CLEO decision ${input.decision}: ${rationale}` : `agent policy (${change.classes.join(", ")}): ${rationale}`
-  const state = amendedState(current, prior, next, nextLock, said, at)
+  const state = amendedState(store, current, prior, next, nextLock, said, at)
   // The owner has just looked at the goal and changed what stopped it. A pause the owner made themselves stays.
   const held = budgetHoldRefusal(state, next, at)
   const budget = state.status === "budget_limited" || state.status === "backstop_limited"

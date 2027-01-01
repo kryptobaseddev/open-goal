@@ -1,4 +1,6 @@
-import type { Contract } from "../contract/types"
+import { nextStep } from "../contract/step-order"
+import type { Contract, Step } from "../contract/types"
+import { heldSteps } from "./prerequisites"
 import { account, type RunState } from "./state"
 
 /** Semantic equality, not YAML bytes or object-property order. Statements,
@@ -29,7 +31,7 @@ export function amendmentDiff(prior: Contract, next: Contract) {
   return { unchanged, changed, added, removed, sections, summary, details }
 }
 
-export function amendedState(state: RunState, prior: Contract, next: Contract, lock: string, rationale: string, at = Date.now()): RunState {
+export function amendedState(store: Parameters<typeof heldSteps>[0], state: RunState, prior: Contract, next: Contract, lock: string, rationale: string, at = Date.now()): RunState {
   const result = structuredClone(state)
   const diff = amendmentDiff(prior, next)
   result.amendments = result.amendments.map((a) => a.status === "proposed" ? { ...a, status: "rejected", rationale: "replaced by accepted amendment" } : a)
@@ -40,8 +42,14 @@ export function amendedState(state: RunState, prior: Contract, next: Contract, l
   else delete result.priority
   for (const id of diff.changed.concat(diff.added)) result.criteria[id] = { status: "unknown", rejections: 0 }
   for (const id of diff.removed) delete result.criteria[id]
-  const previousSteps = new Map(prior.plan.map((s) => [s.id, canonical(s)]))
-  result.steps = Object.fromEntries(next.plan.map((s) => [s.id, previousSteps.get(s.id) === canonical(s) ? result.steps[s.id] ?? "pending" : "pending"]))
+  // T450: a step whose title alone changed is the same step. One that got new words and a changed criterion starts again.
+  const same = (a: Step | undefined, b: Step) => a !== undefined && (canonical(a) === canonical(b) || (canonical({ ...a, title: "" }) === canonical({ ...b, title: "" }) && !b.proves.some((id) => diff.changed.includes(id))))
+  result.steps = Object.fromEntries(next.plan.map((s) => [s.id, same(prior.plan.find((p) => p.id === s.id), s) ? result.steps[s.id] ?? "pending" : "pending"]))
+  // And one step stays active: the first that may start, also behind a step of another goal that is done.
+  if (!Object.values(result.steps).includes("active")) {
+    const first = nextStep(next, result, heldSteps(store, next, result))
+    if (first) result.steps[first.id] = "active"
+  }
   // An accepted generation is not a claim or a verdict, and is never an
   // implicit resume. The next explicit verification evaluates the new lock.
   delete result.claim

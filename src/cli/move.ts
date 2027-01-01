@@ -310,7 +310,7 @@ function carryOut(store: Store, root: string, journal: Journal, step: (name: str
       if (source.next) {
         const slug = source.slug
         const prior = parseContract(store.lockedText(slug, run.runId, source.lock), { slug, tolerateUnknownBudgetKeys: true }).contract!
-        state = amendedState(run, prior, parseContract(source.next.text, { slug }).contract!, source.next.lock, `${decision ? `owner accepted CLEO decision ${decision}` : `${kind} by ${session ?? "an agent"}`}: ${rationale}`, at)
+        state = amendedState(store, run, prior, parseContract(source.next.text, { slug }).contract!, source.next.lock, `${decision ? `owner accepted CLEO decision ${decision}` : `${kind} by ${session ?? "an agent"}`}: ${rationale}`, at)
         // T446: a step whose prerequisite moved away is the same step, so what was done stays done.
         const next = parseContract(source.next.text, { slug }).contract!
         for (const step of Object.keys(state.steps)) state.steps[step] = run.steps[step] ?? "pending"

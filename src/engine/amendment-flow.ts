@@ -177,7 +177,7 @@ export class AmendmentFlow {
       appliedBy: "agent-policy", policyClasses: classes,
     }, { keepOthers: true })
     if (!this.host.amendmentReviews.reserve(p.id)) throw new Error("Could not reserve the policy amendment; nothing applied")
-    const result = amendedState(state, prior, next, nextLock, `agent policy (${classes.join(", ")}): ${recovery ? "adopted out-of-band disk contract" : rationale} [${p.id}]`, now)
+    const result = amendedState(this.host.store, state, prior, next, nextLock, `agent policy (${classes.join(", ")}): ${recovery ? "adopted out-of-band disk contract" : rationale} [${p.id}]`, now)
     const approved = this.host.amendmentReviews.writeAhead(p.id, { state: result, acceptedAt: now })
     let adopted: RunWriteOutcome
     try {
@@ -288,7 +288,7 @@ export class AmendmentFlow {
         const acceptedAt = Date.now()
         const stopped = structuredClone(state)
         setStatus(stopped, "paused", "owner adopted the disk contract; resume when ready")
-        const result = amendedState(stopped, locked, next.contract!, request.nextLock, `owner adopted out-of-band disk contract (recovery ${request.id})`, acceptedAt)
+        const result = amendedState(this.host.store, stopped, locked, next.contract!, request.nextLock, `owner adopted out-of-band disk contract (recovery ${request.id})`, acceptedAt)
         const approved = this.host.amendmentReviews.writeAhead(request.id, { state: result, acceptedAt })
         try {
           const adopted = this.commitGeneration(state, approved, next.contract!, next.lock, request.nextText)
@@ -341,7 +341,7 @@ export class AmendmentFlow {
       expiryPolicy: "target", issuerPID: process.pid, question: `Owner revert of agent-policy change ${last.id}.`, appliedBy: "owner-revert",
     }, { keepOthers: true })
     this.host.amendmentReviews.reserve(p.id)
-    const result = amendedState(state, current, prior.contract, prior.lock, `owner reverted agent-policy change ${last.id}`, now)
+    const result = amendedState(this.host.store, state, current, prior.contract, prior.lock, `owner reverted agent-policy change ${last.id}`, now)
     const approved = this.host.amendmentReviews.writeAhead(p.id, { state: result, acceptedAt: now })
     // T311: the same supersede hooks as commitGeneration.
     const cancelled: AmendmentRequest[] = []
@@ -494,7 +494,7 @@ export class AmendmentFlow {
       const acceptedAt = Date.now()
       const stopped = structuredClone(state)
       setStatus(stopped, "paused", "owner accepted amendment; resume when ready")
-      const result = amendedState(stopped, prior, next.contract, request.nextLock, `owner accepted decision ${request.id}`, acceptedAt)
+      const result = amendedState(this.host.store, stopped, prior, next.contract, request.nextLock, `owner accepted decision ${request.id}`, acceptedAt)
       const approved = this.host.amendmentReviews.writeAhead(request.id, { state: result, acceptedAt, resumes: true })
       try {
         const amended = this.commitGeneration(state, approved, next.contract, next.lock, request.nextText)
