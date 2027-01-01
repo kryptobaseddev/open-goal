@@ -79,11 +79,15 @@ test.skipIf(unrepaired)("SIGTERM after the answer does not bring that hang back"
         resolve({ code, signal, out })
       })
     })
-  const started = await go(["start", "g", "--session", "s", "--json"])
-  expect({ ...started, out: JSON.parse(started.out).ok }).toEqual({ code: 0, signal: null, out: true })
+  // Node takes its signal handlers away as it ends, so a late signal may still end the command itself.
+  const ended: Array<{ code: number | null; signal: NodeJS.Signals | null }> = [{ code: 0, signal: null }, { code: null, signal: "SIGTERM" }]
+  const { out, ...started } = await go(["start", "g", "--session", "s", "--json"])
+  expect(ended).toContainEqual(started)
+  expect(JSON.parse(out).ok).toBe(true)
   for (let i = 0; i < 2; i++) {
-    const read = await go(["status", "--json", "g"])
-    expect({ ...read, out: JSON.parse(read.out).slug }).toEqual({ code: 0, signal: null, out: "g" })
+    const { out, ...read } = await go(["status", "--json", "g"])
+    expect(ended).toContainEqual(read)
+    expect(JSON.parse(out).slug).toBe("g")
   }
 }, 90_000)
 

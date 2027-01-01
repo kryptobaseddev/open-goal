@@ -6,7 +6,7 @@
 class Ended extends Error {}
 let ended: Ended | undefined
 
-/** What still holds the process open this long after its command ended holds it for nothing. */
+/** What still holds the process open this long after its command ended holds it for nothing. The process.exit() then can still hang, as above, when a thread waits just then. */
 const LINGER_MS = 2_000
 
 /** End the command with this exit code; the first one stands. Nothing after it runs: it throws, and every `catch` around it calls {@link passEnd} first. */
