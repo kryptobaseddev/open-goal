@@ -69,6 +69,19 @@ test("files that others merged into the shared checkout are named with their com
   expect(g.git("rev-parse", "HEAD")).toBe(sha)
 }, 120_000)
 
+test("a file with both another's commit and the worker's own edit names both", () => {
+  const g = goal()
+  g.put("src/a.txt", "a\ntheirs\n")
+  g.git("commit", "-q", "-am", "work of another agent")
+  const sha = g.git("rev-parse", "HEAD").slice(0, 12)
+  g.put("src/a.txt", "a\ntheirs\nmine\n")
+  const text = g.claimed()
+  expect(text).toContain(`This came in through commits since the goal started (${sha} "work of another agent")`)
+  expect(text).toContain("If a commit is yours, revert it with a new commit")
+  expect(text).toContain("Not committed: src/a.txt. Undo only what you changed yourself")
+  expect(text).toContain("src/a.txt also changed in a commit named above: take out your own lines only, and do not put the file back to what it was at the start")
+}, 120_000)
+
 test("the worker's own edit is still caught, and undoing it lets the goal complete", () => {
   const g = goal()
   g.put("src/a.txt", "mine\n")

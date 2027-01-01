@@ -57,15 +57,18 @@ export type VerifyOutcome = {
  */
 function changeAdvice(root: string, base: string | undefined, files: string[], env?: GitEnv): string {
   const open = new Set(changedSince(root, undefined, env))
-  const loose = files.filter((f) => open.has(f)), committed = files.filter((f) => !open.has(f))
+  const loose = files.filter((f) => open.has(f))
   const out: string[] = []
+  // A file can have both: a commit since the start, and an edit on top of it that is not committed.
+  const changed = new Set(files)
+  const commits = (base ? rangeCommits(root, base, "HEAD", env) ?? [] : []).filter((c) => c.paths.some((p) => changed.has(p)))
+  const committed = files.filter((f) => !open.has(f) || commits.some((c) => c.paths.includes(f)))
+  const both = loose.filter((f) => committed.includes(f))
   if (committed.length) {
-    const touched = new Set(committed)
-    const commits = (base ? rangeCommits(root, base, "HEAD", env) ?? [] : []).filter((c) => c.paths.some((p) => touched.has(p)))
     const named = commits.slice(0, 3).map((c) => `${c.sha.slice(0, 12)} "${c.subject.slice(0, 60)}"`).join(", ")
-    out.push(`${loose.length ? `${committed.length} of them` : "This"} came in through commits since the goal started${named ? ` (${named}${commits.length > 3 ? ` and ${commits.length - 3} more` : ""})` : ""}. Leave every commit that is not your own work: do not restore its files, revert it or reset the branch. With such a commit this cannot pass here; it can in a new goal started from a git worktree of its own, or in OpenCode after the owner moves the baseline with /goal rebase.`)
+    out.push(`${committed.length < files.length ? `${committed.length} of them` : "This"} came in through commits since the goal started${named ? ` (${named}${commits.length > 3 ? ` and ${commits.length - 3} more` : ""})` : ""}. Leave every commit that is not your own work: do not restore its files, revert it or reset the branch. If a commit is yours, revert it with a new commit. With another's a commit this cannot pass here; it can in a new goal started from a git worktree of its own, or in OpenCode after the owner moves the baseline with /goal rebase.`)
   }
-  if (loose.length) out.push(`Not committed: ${loose.slice(0, 5).join(", ")}${loose.length > 5 ? ` and ${loose.length - 5} more` : ""}. Undo only what you changed yourself; leave what another session or tool put there.`)
+  if (loose.length) out.push(`Not committed: ${loose.slice(0, 5).join(", ")}${loose.length > 5 ? ` and ${loose.length - 5} more` : ""}. Undo only what you changed yourself; leave what another session or tool put there.${both.length ? ` ${both.slice(0, 5).join(", ")}${both.length > 5 ? ` and ${both.length - 5} more` : ""} also changed in a commit named above: take out your own lines only, and do not put the file back to what it was at the start.` : ""}`)
   return out.join(" ")
 }
 
