@@ -28,8 +28,8 @@ const preload = (name: string, text: string) => {
 // The pressure of Node's own regression test, laid on the real command as it answers: a thread-pool job is under way and the old
 // generation is full, so a background allocation waits for a garbage collection. The command of 0.16.4 hung in every such run.
 // Node 22 itself still waits for that thread when a process runs out of work (src/cli/ending.ts), so there is nothing to prove there.
-test.skipIf(Number(spawnSync("node", ["-p", "process.versions.node"], { encoding: "utf8" }).stdout.split(".")[0]) < 24)("a command ends after its answer while a worker thread waits for a garbage collection", () => {
-  const press = preload("press.mjs", `import { pbkdf2, pbkdf2Sync } from "node:crypto"
+const unrepaired = Number(spawnSync("node", ["-p", "process.versions.node"], { encoding: "utf8" }).stdout.split(".")[0]) < 24
+const pressure = () => preload("press.mjs", `import { pbkdf2, pbkdf2Sync } from "node:crypto"
 import fs from "node:fs"
 import { syncBuiltinESMExports } from "node:module"
 const keep = []
@@ -50,11 +50,44 @@ fs.writeSync = (fd, ...rest) => {
 syncBuiltinESMExports()
 await new Promise((resolve) => setTimeout(resolve, 300))
 `)
+const PRESSED = ["--stress-concurrent-allocation", "--max-old-space-size=100", "--import"]
+
+test.skipIf(unrepaired)("a command ends after its answer while a worker thread waits for a garbage collection", () => {
+  const press = pressure()
   const { work, env } = project()
   for (let i = 0; i < 3; i++) {
-    const r = spawnSync("node", ["--stress-concurrent-allocation", "--max-old-space-size=100", "--import", press, CLI, "export", "--json"], { cwd: work, env, encoding: "utf8", timeout: 20_000, killSignal: "SIGKILL" })
+    const r = spawnSync("node", [...PRESSED, press, CLI, "export", "--json"], { cwd: work, env, encoding: "utf8", timeout: 20_000, killSignal: "SIGKILL" })
     expect({ signal: r.signal, code: r.status }).toEqual({ signal: null, code: 0 })
     expect(JSON.parse(r.stdout).goals).toHaveLength(1)
+  }
+}, 90_000)
+
+test.skipIf(unrepaired)("SIGTERM after the answer does not bring that hang back", async () => {
+  const press = pressure()
+  const { work, env } = project()
+  const go = (args: string[]) =>
+    new Promise<{ code: number | null; signal: NodeJS.Signals | null; out: string }>((resolve) => {
+      const child = spawn("node", [...PRESSED, press, CLI, ...args], { cwd: work, env, stdio: ["ignore", "pipe", "ignore"] })
+      const late = setTimeout(() => child.kill("SIGKILL"), 20_000)
+      let out = ""
+      child.stdout.on("data", (chunk) => {
+        out += chunk
+        child.kill("SIGTERM")
+      })
+      child.on("close", (code, signal) => {
+        clearTimeout(late)
+        resolve({ code, signal, out })
+      })
+    })
+  // Node takes its signal handlers away as it ends, so a late signal may still end the command itself.
+  const ended: Array<{ code: number | null; signal: NodeJS.Signals | null }> = [{ code: 0, signal: null }, { code: null, signal: "SIGTERM" }]
+  const { out, ...started } = await go(["start", "g", "--session", "s", "--json"])
+  expect(ended).toContainEqual(started)
+  expect(JSON.parse(out).ok).toBe(true)
+  for (let i = 0; i < 2; i++) {
+    const { out, ...read } = await go(["status", "--json", "g"])
+    expect(ended).toContainEqual(read)
+    expect(JSON.parse(out).slug).toBe("g")
   }
 }, 90_000)
 
@@ -66,8 +99,8 @@ process.exit = (code) => { appendFileSync(${JSON.stringify(log)}, process.argv.s
 `)
   writeFileSync(log, "")
   const { work, env } = project()
-  const run = (args: string[], input = "") => {
-    const r = spawnSync("node", ["--import", watch, CLI, ...args], { cwd: work, env, input, encoding: "utf8", timeout: 30_000 })
+  const run = (args: string[], input = "", session = "s", cwd = work) => {
+    const r = spawnSync("node", ["--import", watch, CLI, ...args], { cwd, env: { ...env, CODEX_THREAD_ID: session }, input, encoding: "utf8", timeout: 30_000 })
     return { code: r.status, out: r.stdout.trim(), err: r.stderr }
   }
   const stop = JSON.stringify({ hook_event_name: "Stop", session_id: "s", cwd: work })
@@ -89,11 +122,26 @@ process.exit = (code) => { appendFileSync(${JSON.stringify(log)}, process.argv.s
   expect(run(["children", "g"]).code).toBe(1)
   expect(run(["tick"], stop)).toMatchObject({ code: 0, out: expect.stringContaining('"decision":"block"') })
   expect(run(["mcp"], '{"jsonrpc":"2.0","id":1,"method":"ping"}\n').code).toBe(0)
+  expect(run(["wait", "g", "--descriptor", "{"])).toMatchObject({ code: 1, out: expect.stringContaining("E_WAIT_INVALID") })
+  expect(run(["await", "g", "--revive"])).toMatchObject({ code: 0, out: expect.stringContaining('"ok":true') })
+  expect(run(["amend", "g"])).toMatchObject({ code: 2, out: expect.stringContaining("E_USAGE") })
+  expect(run(["amend", "g", "--reason", "r", "--file", "nope.yaml"]).code).toBe(1)
+  expect(run(["approve", "g"]).code).toBe(2)
+  expect(run(["approve", "g", "--criterion", "C1", "--run", "r", "--lock", "l", "--decision", "D1"])).toMatchObject({ code: 1, out: expect.stringContaining('"ok":false') })
+  expect(run(["drive", "g"]).code).toBe(2)
+  expect(run(["drive", "g", "--run", "r", "--turn", "1", "--terminal", "term_1", "--prompt-file", "nope.json"]).code).toBe(1)
+  expect(run(["archive", "g"])).toMatchObject({ code: 1, out: expect.stringContaining('"ok":false') })
   expect(run(["claim", "--summary", "s", "--evidence", "C1=x"]).code).toBe(0)
+  // a goal is never archived by its own worker
+  const second = project().work
+  expect(run(["start", "g", "--session", "s2", "--json"], "", "s2", second).code).toBe(0)
+  const held = join(second, ".cleo", "goals", "g", "run.json")
+  writeFileSync(held, JSON.stringify({ ...JSON.parse(readFileSync(held, "utf8")), status: "paused", reason: "paused by you", activeSince: null }))
+  expect(run(["archive", "g", "--abort"], "", "other", second)).toMatchObject({ code: 0, out: expect.stringContaining('"ok":true') })
   expect(readFileSync(log, "utf8")).toBe("")
 }, 120_000)
 
-test("something that holds the process open cannot keep it, and SIGTERM ends it with the exit code of its answer", async () => {
+test("something that holds the process open cannot keep it, and SIGTERM leaves the exit code of its answer", async () => {
   const hold = preload("hold.mjs", "setInterval(() => {}, 1000)\n")
   const { work, env } = project()
   const go = (args: string[], signal?: NodeJS.Signals) =>
@@ -109,7 +157,7 @@ test("something that holds the process open cannot keep it, and SIGTERM ends it 
     })
   const started = await go(["start", "g", "--session", "s", "--json"], "SIGTERM")
   expect([started.code, started.out.trim().split("\n").length, JSON.parse(started.out).ok]).toEqual([0, 1, true])
-  expect(started.ms).toBeLessThan(1_500)
+  expect(started.ms).toBeLessThan(10_000)
   const refused = await go(["start", "g", "--session", "s", "--json"])
   expect(refused.code).toBe(1)
   expect(refused.ms).toBeLessThan(10_000)

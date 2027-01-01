@@ -93,6 +93,11 @@ const quiet = (run: RunState, minutes: number) => {
   if (run.bound) run.bound.at -= minutes * MINUTE
 }
 
+/** Kills the command right after it has written the run. */
+const KILL_AFTER_RUN = `const fs = require("node:fs"); const real = fs.renameSync
+fs.renameSync = (from, to) => { real(from, to); if (String(to).endsWith("/run.json")) process.kill(process.pid, "SIGKILL") }
+require("node:module").syncBuiltinESMExports()`
+
 describe("cleo-goal takeover (T428)", () => {
   for (const ending of ["clean", "killed"] as const)
     test(`a goal goes Claude Code, Codex, Antigravity, Kimi and back, holders ${ending}, and keeps every field`, async () => {
@@ -194,9 +199,7 @@ describe("cleo-goal takeover (T428)", () => {
     expect(f.bin(["start", "move-me", "--session", "old"], as("codex", "old")).code).toBe(0)
     const seen = () => JSON.stringify(JSON.parse(readFileSync(lineage, "utf8")).projects)
     const kill = join(f.root, ".home", "kill.cjs")
-    writeFileSync(kill, `const fs = require("node:fs"); const real = fs.renameSync
-fs.renameSync = (from, to) => { real(from, to); if (String(to).endsWith("/run.json")) process.kill(process.pid, "SIGKILL") }
-require("node:module").syncBuiltinESMExports()`)
+    writeFileSync(kill, KILL_AFTER_RUN)
     const lines = f.ledger(), args = ["takeover", "move-me", "--from", "old"]
     const killed = spawnSync("node", ["--require", kill, CLI, ...args], { cwd: f.root, env: as("claude", "new"), encoding: "utf8" })
     expect([killed.signal, f.run().bound?.sessionID, f.ledger()]).toEqual(["SIGKILL", "new", lines])
@@ -218,6 +221,74 @@ require("node:module").syncBuiltinESMExports()`)
     writeFileSync(join(f.dir("move-me"), "ledger.jsonl"), f.ledger().trimEnd().split("\n").slice(0, -1).join("\n").replace('"recovered":true', '"named":true') + "\n")
     f.bin(["takeover", "move-me"], as("claude", "new"))
     expect(f.ledger().trimEnd().split("\n").slice(-2).map((line) => JSON.parse(line).type)).toEqual(["rebound", "harness"])
+  }, 60_000)
+
+  test("a killed take-over of a goal the engine had paused loses nothing either, whoever calls next (T461)", () => {
+    for (const next of ["new", "third"]) {
+      const f = project()
+      f.start("codex", "old")
+      f.edit((run) => Object.assign(run, { status: "paused", reason: "host restarted; resume when ready", activeSince: null }))
+      const kill = join(f.root, ".home", "kill.cjs")
+      writeFileSync(kill, KILL_AFTER_RUN)
+      const lines = f.ledger()
+      const killed = spawnSync("node", ["--require", kill, CLI, "takeover", "move-me", "--from", "old"], { cwd: f.root, env: f.shell("claude", "new"), encoding: "utf8" })
+      expect([killed.signal, f.run().status, f.ledger()]).toEqual(["SIGKILL", "running", lines])
+
+      const again = f.bin(["takeover", "move-me", ...(next === "new" ? [] : ["--from", "new"])], f.shell("claude", next))
+      expect([again.code, again.json.changed], again.err).toEqual([0, next !== "new"])
+      const added = f.ledger().slice(lines.length).trim().split("\n").map((line) => JSON.parse(line))
+      const own = next === "new" ? [] : [["rebound", undefined], ["harness", undefined]]
+      expect(added.map((e) => [e.type, e.recovered])).toEqual([["rebound", true], ["harness", true], ["resumed", true], ...own])
+      expect(added[0]).toMatchObject({ fromSessionID: "old", toSessionID: "new" })
+      expect(added[2].lifted).toContain("host restarted")
+      const before = [f.run(), f.ledger()]
+      expect(f.bin(["takeover", "move-me"], f.shell("claude", next)).code).toBe(0)
+      expect([f.run(), f.ledger()]).toEqual(before as never)
+    }
+  }, 120_000)
+
+  const killedTakeover = () => {
+    const f = project()
+    f.start("codex", "old")
+    const kill = join(f.root, ".home", "kill.cjs")
+    writeFileSync(kill, KILL_AFTER_RUN)
+    spawnSync("node", ["--require", kill, CLI, "takeover", "move-me", "--from", "old"], { cwd: f.root, env: f.shell("claude", "new") })
+    return f
+  }
+  const later = (f: ReturnType<typeof project>, args: string[], session = "new") =>
+    new Promise<number | null>((resolve) => spawn("node", [...args, "takeover", "move-me", ...(session === "new" && args.length > 1 ? ["--from", "old"] : [])], { cwd: f.root, env: f.shell("claude", session), stdio: "ignore" }).on("close", resolve))
+  const moves = (f: ReturnType<typeof project>) => f.ledger().trim().split("\n").map((line) => JSON.parse(line)).filter((e) => e.type === "rebound" || (e.type === "harness" && e.source === "takeover")).map((e) => [e.type, e.recovered])
+
+  test("repeats at the same moment add what is missing once, and none takes a take-over still at work for a killed one (T461)", async () => {
+    for (let i = 0; i < 4; i++) {
+      const f = killedTakeover()
+      expect(moves(f)).toEqual([])
+      expect(await Promise.all([later(f, [CLI]), later(f, [CLI]), later(f, [CLI])])).toEqual([0, 0, 0])
+      expect(moves(f)).toEqual([["rebound", true], ["harness", true]])
+    }
+    const f = project()
+    f.start("codex", "old")
+    const slow = join(f.root, ".home", "slow.cjs")
+    writeFileSync(slow, KILL_AFTER_RUN.replace('process.kill(process.pid, "SIGKILL")', "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500)"))
+    const first = later(f, ["--require", slow, CLI])
+    while (f.run().bound?.sessionID !== "new") await Bun.sleep(5)
+    expect(moves(f)).toEqual([])
+    expect(await Promise.all([first, later(f, [CLI])])).toEqual([0, 0])
+    expect(moves(f)).toEqual([["rebound", undefined], ["harness", undefined]])
+  }, 120_000)
+
+  test("lines recovered late do not hide the Stops that came before them (T461)", () => {
+    const f = killedTakeover()
+    f.stop("claude", "new")
+    const bound = () => f.bin(["status", "--json", "--full", "move-me"], f.shell("claude", "new")).json.bound
+    const before = bound()
+    expect(before.stops).toBe(1)
+    expect(f.bin(["takeover", "move-me"], f.shell("claude", "new")).code).toBe(0)
+    expect(moves(f)).toEqual([["rebound", true], ["harness", true]])
+    expect(bound()).toEqual(before)
+    // a later take-over counts anew
+    expect(f.bin(["takeover", "move-me", "--from", "new"], f.shell("codex", "third")).code).toBe(0)
+    expect(bound().stops).toBe(0)
   }, 60_000)
 
   test("a technical pause runs again; an owner's pause moves but stays", () => {
@@ -392,7 +463,8 @@ require("node:module").syncBuiltinESMExports()`)
     store.writeRun = ((run, options) => {
       if (!overtaken) {
         overtaken = true
-        expect(f.bin(["takeover", "move-me", "--from", "old"], f.shell("claude", "winner")).code).toBe(0)
+        // T461: a second take-over waits for this one; what can still come in between is the owner's rebind or an older version
+        f.edit((run) => { run.bound = { harness: "claude", sessionID: "winner", at: Date.now() }; run.revision = (run.revision ?? 0) + 1 })
       }
       return writeRun(run, options)
     }) as typeof store.writeRun

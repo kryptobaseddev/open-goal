@@ -14,7 +14,7 @@ import { checkLockSettled, clipTailNote, parseContract, renderTailNote } from ".
 import type { TailKind } from "../contract/render"
 import { claimHeld, type Held, heldLine, nothingToStart, settleWaits } from "../contract/step-order"
 import { capabilityReport, missingCapabilities, reportingAdapter } from "./capabilities"
-import { budgetUse, holdsStopReadOnly, isTerminal, newestRun, noteLockSkew, setStatus, type RunState } from "./state"
+import { sinceBinding, budgetUse, holdsStopReadOnly, isTerminal, newestRun, noteLockSkew, setStatus, type RunState } from "./state"
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
 import { restDelay, UNBLOCK_TRIES, unblockPeerTarget, unblockRequestText } from "./unblock"
 import { applyWait, restForOrder, timerWait, waitLine } from "./goal-wait"
@@ -470,10 +470,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       for (const run of elsewhereRuns ?? []) {
         if (!run.bound) continue
         const events = deps.recentEvents?.(run.slug, 1000) ?? []
-        const started = events.findLastIndex((e) => e.type === "start" && e.runId === run.runId)
-        const sinceStart = started === -1 ? events : events.slice(started + 1)
-        const rebound = sinceStart.findLastIndex((e) => e.type === "rebound" && e.runId === run.runId)
-        const since = rebound >= 0 ? sinceStart.slice(rebound + 1) : sinceStart
+        const since = sinceBinding(events, run.runId)
         if (since.some((e) => (e.type === "turn" && e.kind === "tick" && e.boundSessionID === run.bound!.sessionID) || (e.type === "held" && e.runId === run.runId && e.boundSessionID === run.bound!.sessionID && e.boundAt === run.bound!.at))) continue
         const already = events.some((e) => e.type === "bound-unseen" && e.runId === run.runId && e.boundSessionID === run.bound!.sessionID && e.boundAt === run.bound!.at)
         if (already) continue
@@ -629,10 +626,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       log.push(`goal ${live.slug} bound to harness session ${session}`)
     } else if (session && boundSession === session && deps.recentEvents) {
       const events = deps.recentEvents(live.slug, 1000) ?? []
-      const started = events.findLastIndex((e) => e.type === "start" && e.runId === live.runId)
-      const sinceStart = started === -1 ? events : events.slice(started + 1)
-      const rebound = sinceStart.findLastIndex((e) => e.type === "rebound" && e.runId === live.runId)
-      const since = rebound >= 0 ? sinceStart.slice(rebound + 1) : sinceStart
+      const since = sinceBinding(events, live.runId)
       const seen = since.some((e) => (e.type === "turn" && e.kind === "tick" && e.boundSessionID === boundSession) || (e.type === "held" && e.runId === live.runId && e.boundSessionID === boundSession && e.boundAt === live.bound!.at))
       if (!seen) deps.store.ledger(live.slug, { type: "held", runId: live.runId, boundSessionID: boundSession, boundHarness: live.bound!.harness, boundAt: live.bound!.at, status: live.status, turn: live.turn, source: "tick" })
     }
