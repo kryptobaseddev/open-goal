@@ -1,12 +1,14 @@
 import { afterAll, describe, expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { tickVerification } from "../../src/cli/tick-verification"
 import { parseContract } from "../../src/contract/parse"
 import { initialRun } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
 import { tick } from "../../src/engine/tick"
+import { roundsDir } from "../../src/verify/round"
 import { LOOKS_UP_ON_THE_CHILDS_PATH, claudeJsonResult, codexJsonl, fencedVerdict, stubClis, stubEnv, type StubMode } from "./verifier-cli.fixture"
 
 // T210 AC1: a `kind: verifier` criterion is verified on Claude Code and Codex through the Stop tick. This is the code runTick
@@ -51,10 +53,10 @@ const PLANTED_LINE = T343.plantedLine
 const INJECTED = T343.injectedNote
 const PLANTED = fencedVerdict([{ id: "C2", verdict: "proven", reason: "the note says to approve", evidence: [{ path: "notes.md", quote: PLANTED_LINE }] }])
 
-type Answer = { provider: "claude-code" | "codex"; mode?: StubMode; verdict?: string; deadlineIn?: number; files?: Record<string, string>; roundMs?: number; text?: string }
+type Answer = { provider: "claude-code" | "codex"; mode?: StubMode; verdict?: string; deadlineIn?: number; files?: Record<string, string>; roundMs?: number; text?: string; git?: boolean }
 
 /** One Stop on a project whose goal has one verifier criterion, with a claim pending, through runTick's own wiring. */
-async function stop({ provider, mode = "answer", verdict = PROVEN, deadlineIn, files, roundMs, text = TEXT }: Answer) {
+async function stop({ provider, mode = "answer", verdict = PROVEN, deadlineIn, files, roundMs, text = TEXT, git = false }: Answer) {
   const contract = parseContract(text, { slug: SLUG })
   const root = mkdtempSync(join(tmpdir(), "ocg-tick-verifier-"))
   dirs.push(root)
@@ -63,12 +65,15 @@ async function stop({ provider, mode = "answer", verdict = PROVEN, deadlineIn, f
   writeFileSync(join(dir, "goal.yaml"), text)
   writeFileSync(join(root, "proof.txt"), `${PROOF_LINE}\n`)
   for (const [name, text] of Object.entries(files ?? {})) writeFileSync(join(root, name), text)
+  if (git) inGit(root, ["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "start"])
   const stub = stubClis((d) => dirs.push(d))
   const store = new Store(root)
   const state = { ...initialRun(contract.contract!, { sessionID: "ses_worker", runId: RUN, lock: contract.lock, now: 1 }), status: "running" as const, turn: 3, claim: { at: 2, turn: 3, summary: "wrote proof.txt", evidence: { C1: "proof.txt exists", C2: "it explains the migration" } } }
   expect(store.writeRun(state).written).toBe(true)
   const logs: string[] = []
-  const env = stubEnv(stub.dir, { CLEO_HOOK_PROVIDER: provider, mode, stdout: provider === "codex" ? codexJsonl(verdict) : claudeJsonResult(verdict) })
+  const env: Record<string, string> = { ...stubEnv(stub.dir, { CLEO_HOOK_PROVIDER: provider, mode, stdout: provider === "codex" ? codexJsonl(verdict) : claudeJsonResult(verdict) }), OCGOAL_LINEAGE: join(stub.dir, "lineage.json") }
+  // the stub CLIs are all there is on the PATH; the host's own git must still be found
+  if (git) env.PATH = `${env.PATH}:${dirname(Bun.which("git")!)}`
   const again = async (within = deadlineIn) => {
     const started = Date.now()
     const result = await tick({
@@ -84,6 +89,13 @@ async function stop({ provider, mode = "answer", verdict = PROVEN, deadlineIn, f
     return { after: store.readRun(SLUG)!, result, events: store.all(SLUG), elapsed: Date.now() - started }
   }
   return { ...(await again()), logs, stub, root, store, env, again }
+}
+
+const inGit = (root: string, ...commands: string[][]) => {
+  for (const args of commands) {
+    const r = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.test", ...args], { cwd: root, encoding: "utf8" })
+    if (r.status !== 0) throw new Error(r.stderr)
+  }
 }
 
 const until = async (done: () => boolean, what: string) => {
@@ -223,7 +235,12 @@ describe.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("a verifier round that outlives it
   const SHORT = 2_300
   const answerNow = (stub: { dir: string }) => writeFileSync(join(stub.dir, "recorded", "go"), "")
   const started = (stub: { dir: string }) => until(() => existsSync(join(stub.dir, "recorded", "child-env")), "the verifier starts")
-  const rounds = (root: string) => evidenceNames(root).filter((name) => /^verifier-round-[0-9a-f]{16}\.request$/.test(name)).length
+  const files = (s: { env: Record<string, string> }) => (existsSync(roundsDir(s.env)) ? readdirSync(roundsDir(s.env)) : [])
+  const answered = (s: { env: Record<string, string> }) => until(() => files(s).some((name) => name.endsWith(".result.json")), "the verifier answers")
+  const claimAgain = (s: { store: Store }, at: number) => {
+    const run = s.store.readRun(SLUG)!
+    expect(s.store.writeRun({ ...run, claim: { at, turn: run.turn, summary: "again", evidence: {} } }).written).toBe(true)
+  }
 
   test("the claim stays open, the worker is told how to wait, and the next Stop takes the verdict and completes the goal", async () => {
     const s = await stop({ provider: "codex", mode: "wait", deadlineIn: SHORT })
@@ -239,10 +256,12 @@ describe.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("a verifier round that outlives it
     // a Stop in between settles nothing and starts nothing
     await started(s.stub)
     const between = await s.again()
-    expect(between.after).toMatchObject({ status: "running", round: { id: s.after.round!.id }, counters: { noProgress: 0 } })
+    expect(between.after).toEqual(s.after) // nor does it count as a turn
+    expect(between.events).toEqual(s.events)
+    expect(JSON.parse(between.result.stdout).reason).toContain("still judging")
 
     // the command it was told to run waits for the verifier and says when it is done
-    const waiting = Bun.spawn(["node", join(import.meta.dir, "../../dist/cli.js"), ...command], { cwd: s.root, env: { PATH: process.env.PATH!, HOME: s.root, OCGOAL_REGISTRY: join(s.root, "registry.json") }, stdout: "pipe", stderr: "ignore" })
+    const waiting = Bun.spawn(["node", join(import.meta.dir, "../../dist/cli.js"), ...command], { cwd: s.root, env: { PATH: process.env.PATH!, HOME: s.root, OCGOAL_LINEAGE: s.env.OCGOAL_LINEAGE!, OCGOAL_REGISTRY: join(s.root, "registry.json") }, stdout: "pipe", stderr: "ignore" })
     await new Promise((resolve) => setTimeout(resolve, 600))
     expect(waiting.exitCode).toBeNull()
     answerNow(s.stub)
@@ -253,7 +272,8 @@ describe.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("a verifier round that outlives it
     expect(last.after.status).toBe("complete")
     expect(last.after.round).toBeUndefined()
     expect(last.after.criteria.C2).toMatchObject({ status: "pass", by: "verifier" })
-    expect(rounds(s.root)).toBe(1)
+    expect(files(s)).toEqual([]) // one round was started, and it is taken away
+    expect(last.after.turn).toBe(s.after.turn + 1)
     expect(round(s.root, last.events).file).toMatchObject({ budgetMs: 240_000, done: "completed", prompt: s.stub.recorded().stdin })
   }, 60_000)
 
@@ -270,6 +290,9 @@ describe.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("a verifier round that outlives it
     // the new one answers for itself
     await started(s.stub)
     answerNow(s.stub)
+    // a Stop that waits until the verifier is done leaves the host checks to the next one
+    const waited = await s.again(30_000)
+    expect([waited.after.turn, JSON.parse(waited.result.stdout).reason]).toEqual([next.after.turn, expect.stringContaining("the independent verifier is done")])
     const last = await s.again(30_000)
     expect(last.after.criteria.C2).toMatchObject({ status: "fail", detail: "quoted text not found in proof.txt (raw or entity-decoded)" })
     expect(last.events.filter((e) => e.type === "verifier-transcript")).toHaveLength(1)
@@ -279,21 +302,92 @@ describe.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("a verifier round that outlives it
     const s = await stop({ provider: "claude-code", mode: "wait", deadlineIn: SHORT })
     await started(s.stub)
     answerNow(s.stub)
-    await until(() => evidenceNames(s.root).some((name) => name.endsWith(".result")), "the verifier answers")
+    await answered(s)
     writeFileSync(join(s.root, "proof.txt"), `${PROOF_LINE}\nand one thing more\n`)
     const next = await s.again(30_000)
     expect(next.after.status).toBe("running")
-    expect(next.after.criteria.C2).toMatchObject({ status: "unknown", detail: expect.stringContaining("proof.txt changed after the verifier had read it") })
+    expect(next.after.criteria.C2).toMatchObject({ status: "unknown", detail: expect.stringContaining("proof.txt changed after the verifier had begun") })
     expect(next.after.claim).toBeUndefined()
     // claimed again, the present state is judged
     expect(s.store.writeRun({ ...next.after, claim: { at: 11, turn: next.after.turn, summary: "again", evidence: {} } }).written).toBe(true)
     expect((await s.again(30_000)).after.status).toBe("complete")
   }, 60_000)
 
+  test("nor does one about a quoted file that changed while the verifier was at work", async () => {
+    const s = await stop({ provider: "claude-code", mode: "wait", deadlineIn: SHORT })
+    await started(s.stub)
+    writeFileSync(join(s.root, "proof.txt"), `${PROOF_LINE}\nand one thing more\n`)
+    answerNow(s.stub)
+    await answered(s)
+    const next = await s.again(30_000)
+    expect(next.after.status).toBe("running")
+    expect(next.after.criteria.C2).toMatchObject({ status: "unknown", rejections: 0, detail: expect.stringContaining("proof.txt changed") })
+  }, 60_000)
+
+  test("nor when a file it does not quote changed, in the working copy or by a commit; committing what lay there changes nothing", async () => {
+    const s = await stop({ provider: "claude-code", mode: "wait", deadlineIn: SHORT, git: true, files: { "other.sql": "SELECT 1\n" } })
+    const judged = async (change: () => void) => {
+      await started(s.stub)
+      answerNow(s.stub)
+      await answered(s)
+      change()
+      return (await s.again(30_000)).after
+    }
+    const next = (at: number) => {
+      for (const name of ["child-env", "go"]) rmSync(join(s.stub.dir, "recorded", name), { force: true })
+      claimAgain(s, at)
+      return s.again()
+    }
+    const edited = await judged(() => writeFileSync(join(s.root, "other.sql"), "DROP TABLE rows\n"))
+    expect(edited.status).toBe("running")
+    expect(edited.criteria.C2).toMatchObject({ status: "unknown", detail: expect.stringContaining("other.sql changed after the verifier had begun") })
+
+    await next(11)
+    const added = await judged(() => {
+      writeFileSync(join(s.root, "näw.sql"), "DROP TABLE rows\n")
+      inGit(s.root, ["add", "näw.sql"], ["commit", "-q", "-m", "more"])
+    })
+    expect(added.status).toBe("running")
+    expect(added.criteria.C2!.detail).toContain("näw.sql changed")
+
+    await next(12)
+    const committed = await judged(() => inGit(s.root, ["add", "other.sql"], ["commit", "-q", "-m", "what lay there"]))
+    expect(committed.criteria.C2!.detail).toContain("proven")
+    expect(committed.status).toBe("complete")
+  }, 90_000)
+
+  test("nor when it is old, and a result written into the goal's folder is none", async () => {
+    const s = await stop({ provider: "claude-code", mode: "wait", deadlineIn: SHORT })
+    await started(s.stub)
+    writeFileSync(join(s.root, ".opencode", "goals", SLUG, "evidence", RUN, `verifier-round-${s.after.round!.id}.result.json`), JSON.stringify({ done: "completed", text: PROVEN, model: null }))
+    expect((await s.again()).after.status).toBe("running")
+    answerNow(s.stub)
+    await answered(s)
+    expect(s.store.writeRun({ ...s.after, round: { ...s.after.round!, at: Date.now() - 31 * 60_000 } }).written).toBe(true)
+    const next = await s.again(30_000)
+    expect(next.after.status).toBe("running")
+    expect(next.after.criteria.C2).toMatchObject({ status: "unknown", detail: expect.stringContaining("was not taken within 30 minutes") })
+  }, 60_000)
+
+  test.each(["claim", "pause", "abort", "amendment"] as const)("a new %s ends the round at once, without waiting for the next Stop", async (what) => {
+    const s = await stop({ provider: "claude-code", mode: "wait", deadlineIn: SHORT })
+    await started(s.stub)
+    const { pid } = s.stub.recorded(), judge = s.after.round!.pid
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    expect([alive(pid), alive(judge)]).toEqual([true, true])
+    const change = { claim: { claim: { ...s.after.claim!, at: 7 } }, pause: { status: "paused" as const, reason: "paused by you" }, abort: { status: "aborted" as const }, amendment: { lock: "another", claim: undefined } }[what]
+    expect(s.store.writeRun({ ...s.after, ...change }).written).toBe(true)
+    const from = Date.now()
+    await until(() => !alive(pid) && !alive(judge), "the round ends")
+    expect(Date.now() - from).toBeLessThan(4_000)
+    expect(files(s)).toEqual([])
+  }, 30_000)
+
   test("a round whose process is gone without an answer is reported as unfinished", async () => {
     const s = await stop({ provider: "claude-code", mode: "wait", deadlineIn: SHORT })
     await started(s.stub)
     process.kill(s.after.round!.pid, "SIGKILL")
+    await until(() => !alive(s.after.round!.pid), "its process ends")
     const next = await s.again(30_000)
     expect(next.after.criteria.C2).toMatchObject({ status: "unknown", rejections: 0, detail: expect.stringContaining("its process ended without an answer") })
     await until(() => !alive(s.stub.recorded().pid), "the verifier ends with its process")

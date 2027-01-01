@@ -25,7 +25,7 @@ import { breakStale, claim, removeIfSame, startedAfter } from "./lineage-store"
 import { resolveStoreRoots } from "./store-root"
 import { announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "./store"
 import type { VerifyOutcome } from "../verify/pipeline"
-import { pendingText } from "../verify/round"
+import { awaitRound, doneText, pendingText, roundsDir } from "../verify/round"
 import { why } from "../util/why"
 import { type Drive, spawnDrive } from "./drive"
 import { budgetCheckpoint, buildPostGoalSummary } from "../summary/build"
@@ -717,6 +717,18 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     // Nothing is recorded, the run is left as it was, and the session is held.
     log.push(`goal ${live.slug}: not driven from ${identity.name} - ${capabilityReport(reporting, unapproved).text}`)
     return { stdout: HOLD, log, harness }
+  }
+
+  // T462: the verifier of the open claim is still at work. This Stop only waits for it: no turn is counted, no check is run again and
+  // nothing is written. A driver that types into a terminal takes one prompt a turn, so there the Stop goes on as any other.
+  const judging = live.round
+  if (judging && live.status === "running" && live.claim?.at === judging.claimAt && judging.lock === live.lock && adapter.capabilities.continuation && adapter.continuation("verdict", "").kind === "stop-block") {
+    const dir = roundsDir(deps.env ?? process.env)
+    if (!(await awaitRound(dir, judging, 0))) {
+      const done = await awaitRound(dir, judging, tickBudget(deadlineAt, clock, deadlineMs).remainingMs())
+      log.push(`goal ${live.slug}: the verifier ${done ? "is done; the next Stop takes its verdict" : "is still judging the claim"}`)
+      return { stdout: block("verdict", done ? doneText(live.slug) : pendingText(live.slug, judging), live), log, harness }
+    }
   }
 
   // ── 1. RECORD the turn, through OCG's own store, in the adapter's own shape.

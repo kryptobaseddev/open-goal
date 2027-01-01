@@ -86,7 +86,7 @@ import { end, hasEnded, passEnd, run as runCommand } from "../src/cli/ending"
 import { why } from "../src/util/why"
 import { runTick } from "../src/cli/tick"
 // T210 (review of #164 round 2): the bin alone ties the verifier rounds it starts to its own stop signals.
-import { awaitRound, runRound, VERDICT_WAIT_MS, verdictCommand } from "../src/verify/round"
+import { awaitRound, roundsDir, runRound, VERDICT_WAIT_MS, verdictCommand } from "../src/verify/round"
 import { endRoundsOnSignal } from "../src/verify/runner"
 // T212: and before it ends, a stop signal writes the interrupted verification of the run this bin was checking.
 import { interruptVerifyingTick, liveRun, TAKE_OVER, verifyingTickGone } from "../src/engine/tick"
@@ -841,7 +841,7 @@ if (sub === "judge") {
   if (!SLUG_SHAPE.test(slug) || !/^[0-9a-f]{16}$/.test(id) || surface.kind !== "detached-read-only") end(2)
   const stop = endRoundsOnSignal()
   try {
-    await runRound({ root, dir: storePorts(store, slug).evidenceDir(runId), id, named: () => store.readRun(slug, { fresh: true })?.round?.id === id, run: surface.run, env: process.env })
+    await runRound({ root, dir: roundsDir(process.env), id, goal: () => { const run = store.readRun(slug, { fresh: true }); return run?.runId === runId ? run : undefined }, run: surface.run, env: process.env })
   } finally {
     stop()
   }
@@ -857,7 +857,7 @@ if (sub === "verdict") {
   }
   const round = run.round
   if (!round || run.claim?.at !== round.claimAt) answer({ ok: true, slug, judging: false, next: "No verifier is judging a claim of this goal." }, 0)
-  const done = await awaitRound(storePorts(store, slug).evidenceDir(run.runId), round, VERDICT_WAIT_MS)
+  const done = await awaitRound(roundsDir(process.env), round, VERDICT_WAIT_MS)
   answer({ ok: true, slug, judging: !done, next: done ? "The verifier is done. End your turn now; the goal takes its verdict when you stop." : `The verifier is still judging, until ${new Date(round.until).toISOString()} at most. Run ${verdictCommand(slug)} again.` }, 0)
 }
 

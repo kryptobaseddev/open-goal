@@ -5,12 +5,11 @@
 // so runTick itself holds every Stop for a run whose contract has a kind:human criterion before any verification
 // (src/engine/tick.ts, step 0), and the decision port below is otherwise never reached with a stored decision
 // (test/unit/tick-decision-call-site.test.ts).
-import { relative, resolve } from "node:path"
+import { isAbsolute, relative, resolve } from "node:path"
 import { coreLockProvider } from "../contract/provider"
 import { capabilityReport, missingCapabilities, reportingAdapter } from "../engine/capabilities"
 import { HUMAN_DECISION_TIMEOUT_MS, humanDecisionRequest, verifyHumanDecision } from "../engine/human-decision"
 import { hasWriteGuard, tickAdapter } from "../engine/harness"
-import { storePorts } from "../engine/goal-wait"
 import { lockProviderOf } from "../engine/locked-contract"
 import type { RunState } from "../engine/state"
 import type { Store } from "../engine/store"
@@ -18,7 +17,7 @@ import type { TickBudget, TickDeps } from "../engine/tick"
 import { boundedShell, runShell } from "../util/shell"
 import { gitDigest } from "../util/git"
 import { verifyClaim, type VerifierRun } from "../verify/pipeline"
-import { awaitRound, cancelRound, movedSince, promptOf, startRound } from "../verify/round"
+import { awaitRound, cancelRound, forgetRound, outdated, promptOf, roundsDir, startRound } from "../verify/round"
 import { parseFallbackVerdicts } from "../verify/verifier-transcript"
 import { verifierPrompt } from "../verify/verifier-prompt"
 import { cleoRunner } from "./cleo-runner"
@@ -53,7 +52,7 @@ export function tickVerification({
     const surface = adapter.verification
     if (surface.kind !== "detached-read-only") return undefined
     return async ({ contract, criteria, host, blocked }) => {
-      const dir = storePorts(store, state.slug).evidenceDir(state.runId)
+      const dir = roundsDir(env)
       const claimAt = budget.claimAt ?? 0
       let round = state.round
       state.round = undefined
@@ -77,7 +76,9 @@ export function tickVerification({
         const readRoots = contract.verification.read.map((p) => resolve(root, p))
         // There is no goal_verdict tool on this path, so the fenced JSON block is the only answer shape. The worker's claim was consumed before verification (src/engine/tick.ts), so the prompt carries none.
         const prompt = verifierPrompt({ contract, criteria, host, claim: state.claim, digest, digestRel, readRoots, verdictTool: false }).join("\n")
-        const started = startRound({ root, dir, slug: state.slug, runId: state.runId, lock: state.lock, claimAt, env, request: { prompt, readRoots, criteria: criteria.map((c) => c.id) }, ...(roundMs ? { budgetMs: roundMs } : {}) })
+        // Every checkout the verifier reads in: the project, and what lies outside it.
+        const outside = [...readRoots, ...(contract.workspace ? [resolve(root, contract.workspace)] : [])].filter((path) => { const rel = relative(root, path); return rel.startsWith("..") || isAbsolute(rel) })
+        const started = startRound({ root, roots: [root, ...outside], dir, slug: state.slug, runId: state.runId, lock: state.lock, claimAt, env, request: { prompt, readRoots, criteria: criteria.map((c) => c.id) }, ...(roundMs ? { budgetMs: roundMs } : {}) })
         if ("error" in started) return { verdicts: [], by: "verifier", error: `the verifier round could not be started: ${started.error}` }
         round = started
       }
@@ -88,12 +89,12 @@ export function tickVerification({
       state.round = undefined
       // The final text in the message shape the existing fallback reader takes: no second parser.
       const messages = [{ type: "assistant", role: "assistant", parts: [{ type: "text", text: run.text }] }]
-      const moved = movedSince(root, run)
-      const verdicts = run.done === "completed" && !moved.length ? parseFallbackVerdicts(messages, new Set(criteria.map((c) => c.id))) : []
+      const stale = run.done === "completed" ? outdated(root, dir, round, run, env) : undefined
+      const verdicts = run.done === "completed" && !stale ? parseFallbackVerdicts(messages, new Set(criteria.map((c) => c.id))) : []
       const unjudged = run.done === "timeout"
         ? `the verifier round did not finish: ${run.cause}. That is no failure of the criterion; claim again to have it judged`
-        : moved.length
-          ? `${moved.join(", ")} changed after the verifier had read it, so its verdict does not count; claim again to have the present state judged`
+        : stale
+          ? `${stale}, so its verdict does not count. Claim again to have the present state judged, and change nothing until it is. Where others work in this checkout too, a goal with a verifier needs a git worktree of its own`
           : undefined
       // A round that failed, or answered with no verdict block, fails closed and says which.
       const error = verdicts.length || unjudged
@@ -103,10 +104,12 @@ export function tickVerification({
           : run.text.trim()
             ? "the verifier answered without a verdict block"
             : "the verifier returned no text"
+      const prompt = promptOf(dir, round)
+      forgetRound(dir, round)
       // Recorded as the in-process child's transcript is, so a silent or prose-answering verifier is diagnosable.
       const record = { runner: surface.runner, done: run.done, by: "verifier", model: run.model }
-      const file = store.evidence(state.slug, state.runId, `verifier-transcript-turn-${state.turn}-${round.at}`, { ...record, round: round.id, budgetMs: round.until - round.at, prompt: promptOf(dir, round), ...(run.cause ? { cause: run.cause } : {}), messages })
-      store.ledger(state.slug, { type: "verifier-transcript", turn: state.turn, by: "verifier", rounds: 1, retried: false, model: run.model, file, source: "tick", runner: surface.runner, done: run.done, ...(moved.length ? { moved } : {}), ...(run.cause ? { cause: run.cause } : {}) })
+      const file = store.evidence(state.slug, state.runId, `verifier-transcript-turn-${state.turn}-${round.at}`, { ...record, round: round.id, budgetMs: round.until - round.at, prompt, ...(run.cause ? { cause: run.cause } : {}), messages })
+      store.ledger(state.slug, { type: "verifier-transcript", turn: state.turn, by: "verifier", rounds: 1, retried: false, model: run.model, file, source: "tick", runner: surface.runner, done: run.done, ...(stale ? { stale } : {}), ...(run.cause ? { cause: run.cause } : {}) })
       return { verdicts, by: "verifier", ...(unjudged ? { unjudged } : {}), ...(error ? { error } : {}) }
     }
   }

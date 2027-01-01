@@ -1961,6 +1961,35 @@ export function changedSince(cwd: string, base: string | undefined, env?: GitEnv
   return [...files].sort()
 }
 
+/** T462: the state of the files of a checkout at one moment: its commit, and a stamp of every file that differs from it. */
+export type WorkState = { head: string; open: Record<string, string> }
+
+/** Uncommitted files as they are now; undefined when git cannot say. Ignored files and the goal store are left out. */
+function openFiles(cwd: string, head: string, env?: GitEnv): string[] | undefined {
+  const scope = ["--", ".", LEGACY_GOAL_STATE, ...storePathspecs(cwd)]
+  const tracked = git(cwd, ["diff", "--name-only", "--no-renames", "--relative", head, ...scope], env)
+  const others = git(cwd, ["ls-files", "--others", "--exclude-standard", ...scope], env)
+  return tracked.ok && others.ok ? [...new Set(`${tracked.out}\n${others.out}`.split("\n").filter(Boolean))] : undefined
+}
+
+/** Size and times, not the bytes: cheap for any number of files, and a commit does not change them. */
+const stampOf = (path: string): string => {
+  const s = lstatSync(path, { throwIfNoEntry: false })
+  return s ? `${s.size}:${s.mtimeMs}:${s.ctimeMs}` : "gone"
+}
+
+export function workState(cwd: string, env?: GitEnv): WorkState | undefined {
+  const head = isRepo(cwd, env) ? git(cwd, ["rev-parse", "--verify", "HEAD"], env) : undefined
+  const open = head?.ok ? openFiles(cwd, head.out.trim(), env) : undefined
+  return open && { head: head!.out.trim(), open: Object.fromEntries(open.map((file) => [file, stampOf(join(cwd, file))])) }
+}
+
+/** The files that are not what they were at `was`, committed since or not; a commit of what already lay there changes none. Undefined when git cannot say. */
+export function changedFrom(cwd: string, was: WorkState, env?: GitEnv): string[] | undefined {
+  const open = openFiles(cwd, was.head, env)
+  return open && [...new Set([...open, ...Object.keys(was.open)])].filter((file) => was.open[file] !== (file in was.open ? stampOf(join(cwd, file)) : "")).sort()
+}
+
 /** Minimal glob → RegExp (supports **, *, ?). */
 export function globToRegExp(glob: string): RegExp {
   let re = ""
