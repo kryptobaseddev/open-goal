@@ -20,7 +20,7 @@ jobs:
       - uses: actions/setup-node@v4
         with: {node-version: "${{ matrix.node }}"}
       - run: bun install --frozen-lockfile
-      - run: sudo apt-get install -y -q gdb >/dev/null
+      - run: sudo apt-get update -q >/dev/null && sudo apt-get install -y -q gdb >/dev/null
       - name: where it hangs
         run: |
           mkdir -p node_modules/.old164 && git archive v0.16.4 dist package.json | tar -x -C node_modules/.old164
