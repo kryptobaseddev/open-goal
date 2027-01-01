@@ -25,7 +25,7 @@ import { breakStale, claim, removeIfSame, startedAfter } from "./lineage-store"
 import { resolveStoreRoots } from "./store-root"
 import { announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "./store"
 import type { VerifyOutcome } from "../verify/pipeline"
-import { awaitRound, doneText, pendingText, roundsDir } from "../verify/round"
+import { awaitRound, cancelRound, doneText, pendingText, roundsDir, VOID_ROUNDS, voidText } from "../verify/round"
 import { why } from "../util/why"
 import { type Drive, spawnDrive } from "./drive"
 import { budgetCheckpoint, buildPostGoalSummary } from "../summary/build"
@@ -859,6 +859,11 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
       }
       const claim = live.claim
       live.claim = undefined
+      // T462: a round of another claim or contract ends here. Were it still named while this Stop verifies, the next round would take itself for an old one.
+      if (live.round && (live.round.claimAt !== claim?.at || live.round.lock !== live.lock)) {
+        cancelRound(roundsDir(deps.env ?? process.env), live.round)
+        live.round = undefined
+      }
       setStatus(live, "verifying", "tick verification")
       // T212: `by: "tick"` lets a later tick tell its own dead verification from one still running elsewhere; the pid and
       // the deadline let the next Stop of this run's session recover it as soon as this tick is certainly gone.
@@ -931,6 +936,16 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
         if (!write(live, [{ type: "complete", turn: live.turn }])) return { stdout: HOLD, log, harness }
         log.push(`goal ${live.slug} complete: ${outcome.lines[0] ?? "all required criteria verified"}`)
         return { stdout: "", log, harness } // no live goal remains; the harness session may end
+      }
+      // T462: each round costs model use, so the same obstacle is not paid for again and again.
+      if (outcome.void) live.counters.voids = (live.counters.voids ?? 0) + 1
+      else if (!outcome.results.some((r) => r.unjudged)) live.counters.voids = undefined
+      if (outcome.void && live.counters.voids! >= VOID_ROUNDS) {
+        setStatus(live, "paused", `no verdict could count, ${live.counters.voids} times in a row: ${outcome.void}`)
+        if (!write(live, [{ type: "paused", reason: live.reason }])) return { stdout: HOLD, log, harness }
+        log.push(`goal ${live.slug} paused: ${live.reason}`)
+        if (!canContinue) return { stdout: HOLD, log, harness }
+        return { stdout: block("verdict", voidText(live.slug, live.reason!), live), log, harness }
       }
       // Not proven: keep the run going and hand the agent the verdict.
       setStatus(live, "running")

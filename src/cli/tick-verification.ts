@@ -48,13 +48,17 @@ export function tickVerification({
    * otherwise says it is pending. A harness without a runner gets no port: verifyClaim then fails the verifier criteria closed, here
    * with the report that names the harness.
    */
-  const detachedVerifier = (state: RunState, budget: TickBudget): VerifierRun | undefined => {
+  const detachedVerifier = async (state: RunState, budget: TickBudget): Promise<VerifierRun | undefined> => {
     const surface = adapter.verification
     if (surface.kind !== "detached-read-only") return undefined
+    // An answer that is there already is compared with the work now, before the host checks of this Stop write anything.
+    const ready = state.round && (await awaitRound(roundsDir(env), state.round, 0))
+    const staleBefore = ready?.done === "completed" ? outdated(root, roundsDir(env), state.round!, ready, env) : undefined
     return async ({ contract, criteria, host, blocked }) => {
       const dir = roundsDir(env)
       const claimAt = budget.claimAt ?? 0
-      let round = state.round
+      const asked = state.round
+      let round = asked
       state.round = undefined
       // A round answers the claim and the contract it was started for, no other.
       if (round && (blocked || round.claimAt !== claimAt || round.lock !== state.lock)) {
@@ -89,7 +93,7 @@ export function tickVerification({
       state.round = undefined
       // The final text in the message shape the existing fallback reader takes: no second parser.
       const messages = [{ type: "assistant", role: "assistant", parts: [{ type: "text", text: run.text }] }]
-      const stale = run.done === "completed" ? outdated(root, dir, round, run, env) : undefined
+      const stale = run.done !== "completed" ? undefined : ready && round === asked ? staleBefore : outdated(root, dir, round, run, env)
       const verdicts = run.done === "completed" && !stale ? parseFallbackVerdicts(messages, new Set(criteria.map((c) => c.id))) : []
       const unjudged = run.done === "timeout"
         ? `the verifier round did not finish: ${run.cause}. That is no failure of the criterion; claim again to have it judged`
@@ -110,15 +114,15 @@ export function tickVerification({
       const record = { runner: surface.runner, done: run.done, by: "verifier", model: run.model }
       const file = store.evidence(state.slug, state.runId, `verifier-transcript-turn-${state.turn}-${round.at}`, { ...record, round: round.id, budgetMs: round.until - round.at, prompt, ...(run.cause ? { cause: run.cause } : {}), messages })
       store.ledger(state.slug, { type: "verifier-transcript", turn: state.turn, by: "verifier", rounds: 1, retried: false, model: run.model, file, source: "tick", runner: surface.runner, done: run.done, ...(stale ? { stale } : {}), ...(run.cause ? { cause: run.cause } : {}) })
-      return { verdicts, by: "verifier", ...(unjudged ? { unjudged } : {}), ...(error ? { error } : {}) }
+      return { verdicts, by: "verifier", ...(unjudged ? { unjudged, void: stale ?? `the verifier round did not finish: ${run.cause}` } : {}), ...(error ? { error } : {}) }
     }
   }
   // Host checks, each with the time left before the dispatcher's kill; the tick has no journaled approval or write guard, so no human pass counts.
-  return (state, contract, contractText, budget) => {
+  return async (state, contract, contractText, budget) => {
     // T210: on a harness with no verifier, each criterion the verifier was asked about carries the report that names the harness:
     // the run's recorded one when the dispatcher declared nothing recognizable, as the tick's own ledger event does.
     const verifierNeed = adapter.capabilities.verifier ? undefined : missingCapabilities(adapter, contract).find((need) => need.capability === "verifier")
-    const verifier = detachedVerifier(state, budget)
+    const verifier = await detachedVerifier(state, budget)
     return verifyClaim(contract, state, {
       root,
       contractText,

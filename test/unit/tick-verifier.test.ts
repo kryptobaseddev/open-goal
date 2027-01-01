@@ -5,10 +5,11 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { tickVerification } from "../../src/cli/tick-verification"
 import { parseContract } from "../../src/contract/parse"
-import { initialRun } from "../../src/engine/state"
+import { initialRun, pausedByEngine, resumeRunState } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
 import { tick } from "../../src/engine/tick"
-import { roundsDir } from "../../src/verify/round"
+import { changedFrom, workState } from "../../src/util/git"
+import { roundsDir, startRound } from "../../src/verify/round"
 import { LOOKS_UP_ON_THE_CHILDS_PATH, claudeJsonResult, codexJsonl, fencedVerdict, stubClis, stubEnv, type StubMode } from "./verifier-cli.fixture"
 
 // T210 AC1: a `kind: verifier` criterion is verified on Claude Code and Codex through the Stop tick. This is the code runTick
@@ -239,7 +240,7 @@ describe.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("a verifier round that outlives it
   const answered = (s: { env: Record<string, string> }) => until(() => files(s).some((name) => name.endsWith(".result.json")), "the verifier answers")
   const claimAgain = (s: { store: Store }, at: number) => {
     const run = s.store.readRun(SLUG)!
-    expect(s.store.writeRun({ ...run, claim: { at, turn: run.turn, summary: "again", evidence: {} } }).written).toBe(true)
+    expect(s.store.writeRun({ ...(run.status === "paused" ? resumeRunState(run) : run), claim: { at, turn: run.turn, summary: "again", evidence: {} } }).written).toBe(true)
   }
 
   test("the claim stays open, the worker is told how to wait, and the next Stop takes the verdict and completes the goal", async () => {
@@ -283,9 +284,11 @@ describe.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("a verifier round that outlives it
     const old = s.after.round!, { pid } = s.stub.recorded()
     rmSync(join(s.stub.dir, "recorded", "child-env"))
     expect(s.store.writeRun({ ...s.after, ...(what === "claim" ? { claim: { ...s.after.claim!, at: 7 } } : { round: { ...old, lock: "another" } }) }).written).toBe(true)
-    const next = await s.again()
+    // long enough for the new round to look at the run more than once while this Stop still verifies
+    const next = await s.again(4_500)
     expect(next.after.round!.id).not.toBe(old.id)
     expect(next.after.status).toBe("running")
+    expect(alive(next.after.round!.pid)).toBe(true)
     await until(() => !alive(pid) && !alive(old.pid), "the old round ends")
     // the new one answers for itself
     await started(s.stub)
@@ -347,7 +350,7 @@ describe.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("a verifier round that outlives it
       writeFileSync(join(s.root, "näw.sql"), "DROP TABLE rows\n")
       inGit(s.root, ["add", "näw.sql"], ["commit", "-q", "-m", "more"])
     })
-    expect(added.status).toBe("running")
+    expect(added.status).toBe("paused") // the second in a row
     expect(added.criteria.C2!.detail).toContain("näw.sql changed")
 
     await next(12)
@@ -355,6 +358,62 @@ describe.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("a verifier round that outlives it
     expect(committed.criteria.C2!.detail).toContain("proven")
     expect(committed.status).toBe("complete")
   }, 90_000)
+
+  test("what the goal's own check writes, and the same bytes written anew, change nothing", async () => {
+    const text = TEXT.replace("check: {kind: file, path: proof.txt}", () => "check: {kind: command, run: 'echo \"$$\" > report.xml'}")
+    const s = await stop({ provider: "claude-code", mode: "wait", deadlineIn: 4_000, git: true, text }) // time for the command check
+    writeFileSync(join(s.root, "late.txt"), "late\n")
+    await started(s.stub)
+    answerNow(s.stub)
+    await answered(s)
+    const voided = await s.again(30_000)
+    expect(voided.after.criteria.C2!.detail).toContain("late.txt changed after the verifier had begun") // and not report.xml
+    expect(voided.after.criteria.C2!.detail).not.toContain("report.xml")
+
+    for (const name of ["child-env", "go"]) rmSync(join(s.stub.dir, "recorded", name), { force: true })
+    claimAgain(s, 11)
+    await s.again()
+    await started(s.stub)
+    writeFileSync(join(s.root, "late.txt"), "late\n")
+    answerNow(s.stub)
+    await answered(s)
+    expect((await s.again(30_000)).after).toMatchObject({ status: "complete", counters: {} })
+  }, 60_000)
+
+  test("after two rounds in a row without a verdict that counts the goal pauses and names the file; no third one is paid for", async () => {
+    const s = await stop({ provider: "claude-code", mode: "wait", deadlineIn: SHORT, git: true })
+    const spoil = async (n: number) => {
+      await started(s.stub)
+      writeFileSync(join(s.root, "growing.log"), "x".repeat(n))
+      answerNow(s.stub)
+      await answered(s)
+      return s.again(30_000)
+    }
+    expect((await spoil(1)).after).toMatchObject({ status: "running", counters: { voids: 1 } })
+    for (const name of ["child-env", "go"]) rmSync(join(s.stub.dir, "recorded", name), { force: true })
+    claimAgain(s, 11)
+    await s.again()
+    const { after, result, events } = await spoil(2)
+    expect(after.status).toBe("paused")
+    expect(after.reason).toStartWith("no verdict could count, 2 times in a row: growing.log changed after the verifier had begun")
+    expect(pausedByEngine(after)).toBe(true) // the worker may lift it with cleo-goal resume, which counts anew
+    expect(events.at(-1)).toMatchObject({ type: "paused" })
+    expect(JSON.parse(result.stdout).reason).toContain("Let git ignore such a file")
+    expect(resumeRunState(after).counters.voids).toBeUndefined()
+  }, 60_000)
+
+  test("before the first commit a change counts too; when git does not answer no round is started", async () => {
+    const s = await stop({ provider: "claude-code" })
+    inGit(s.root, ["init", "-q"])
+    const before = workState(s.root)!
+    expect(changedFrom(s.root, before)).toEqual([])
+    writeFileSync(join(s.root, "proof.txt"), "other\n")
+    writeFileSync(join(s.root, "new.txt"), "new\n")
+    expect(changedFrom(s.root, before)).toEqual(["new.txt", "proof.txt"])
+    rmSync(join(s.root, ".git", "HEAD"))
+    const round = startRound({ root: s.root, roots: [s.root], dir: roundsDir(s.env), slug: SLUG, runId: RUN, lock: "l", claimAt: 1, env: s.env, request: { prompt: "", readRoots: [], criteria: [] } })
+    expect(round).toEqual({ error: expect.stringContaining("git did not answer") })
+  }, 30_000)
 
   test("nor when it is old, and a result written into the goal's folder is none", async () => {
     const s = await stop({ provider: "claude-code", mode: "wait", deadlineIn: SHORT })

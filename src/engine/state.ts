@@ -121,7 +121,8 @@ export type RunState = {
   usage: { tokens: number; cost: number; baseTokens: number | null; baseCost: number | null }
   base: { commit?: string }
   fingerprint?: string
-  counters: { noProgress: number; failures: number }
+  /** T462: `voids`: verifier rounds in a row that gave no verdict that counts. */
+  counters: { noProgress: number; failures: number; voids?: number }
   wrapup: boolean
   /** T407: `unblocks` counts the unblock turns already scheduled for this blocker key (drives backoff and the one-time peer request). */
   blocker?: { key: string; count: number; reason: string; needs?: string; lastTurn: number; unblocks?: number; /** T441: the timer wait during which the goal rests because of this blocker. */ rest?: string }
@@ -363,7 +364,7 @@ export function budgetHoldRefusal(state: RunState, contract: Contract | undefine
 
 /** T433: pauses the engine made because the run, its provider or its host failed; nobody asked for them, so any session may lift one. A repaired run
  *  is not among them: the repair writes the same text over every state, also over a pause the owner made. */
-const ENGINE_PAUSE = /^(?:waits for its first session|stalled|host restarted|provider usage limit|provider auth error|model unavailable|context overflow|repeated errors|could not send a continuation|contract unavailable|interrupted: (?:host evicted|shutdown))/
+const ENGINE_PAUSE = /^(?:waits for its first session|stalled|no verdict could count|host restarted|provider usage limit|provider auth error|model unavailable|context overflow|repeated errors|could not send a continuation|contract unavailable|interrupted: (?:host evicted|shutdown))/
 
 /** T430: the session a goal made by a split or combine stands under until the first one takes it. */
 export const UNHELD = "unheld:"

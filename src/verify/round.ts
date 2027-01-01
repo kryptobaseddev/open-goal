@@ -58,8 +58,13 @@ const verdictsOf = (text: string, criteria: readonly string[]) =>
 
 /** Start the round's own process; the caller records the round in the run while it waits for it. */
 export function startRound(input: { root: string; dir: string; slug: string; runId: string; lock: string; claimAt: number; env: Record<string, string | undefined>; request: Pick<RoundRequest, "prompt" | "readRoots" | "criteria">; roots: string[]; budgetMs?: number }): VerifierRound | { error: string } {
-  // First of all: what changes from here on, the verifier may have read before the change.
-  const seen = Object.fromEntries([...new Set(input.roots)].flatMap((root) => { const state = workState(root, input.env); return state ? [[root, state] as const] : [] }))
+  let seen: RoundRequest["seen"]
+  try {
+    // First of all: what changes from here on, the verifier may have read before the change.
+    seen = Object.fromEntries([...new Set(input.roots)].flatMap((root) => { const state = workState(root, input.env); return state ? [[root, state] as const] : [] }))
+  } catch (error) {
+    return { error: why(error) }
+  }
   const now = Date.now(), budgetMs = input.budgetMs ?? ROUND_MS
   const id = createHash("sha256").update(`${input.runId}:${input.lock}:${input.claimAt}:${now}:${Math.random()}`).digest("hex").slice(0, 16)
   try {
@@ -155,7 +160,7 @@ export async function awaitRound(dir: string, round: VerifierRound, ms: number):
 /**
  * Why the verdict is not about the work as it stands now, or undefined when it is. Any file of the project counts, quoted or not, for a
  * criterion can be about all of them; and a commit counts like an edit, for the host cannot tell whose it is. A quoted file is looked at
- * by itself too: git does not list an ignored one.
+ * by itself too: git does not list an ignored one. Asked before the host checks run, whose own output is no change of the work.
  */
 export function outdated(root: string, dir: string, round: VerifierRound, result: RoundResult, env?: Readonly<Record<string, string | undefined>>): string | undefined {
   if (Date.now() > round.at + VERDICT_AGE_MS) return `the verdict was not taken within ${VERDICT_AGE_MS / 60_000} minutes`
@@ -182,6 +187,11 @@ export function outdated(root: string, dir: string, round: VerifierRound, result
 /** The command that waits for a round; it returns well before a harness's own limit for one command (Claude Code: 120 s). */
 export const VERDICT_WAIT_MS = 100_000
 export const verdictCommand = (slug: string): string => `cleo-goal verdict ${slug}`
+
+/** After so many rounds in a row without a verdict that counts the goal pauses. */
+export const VOID_ROUNDS = 2
+export const voidText = (slug: string, reason: string): string =>
+  `◎ GOAL ${slug} is paused: ${reason}. Every round costs a model run, so none is started again by itself. Find out what changes the named files: a check or a tool that writes them, a log that grows, or others at work in this checkout. Let git ignore such a file, write it somewhere else, or work in a git worktree of your own; an unfinished round may only need another try. Then run \`cleo-goal resume ${slug}\` and claim again.`
 
 /** What the worker reads when the verifier finished during a Stop that has no time left for the host checks. */
 export const doneText = (slug: string): string => `◎ GOAL ${slug}: the independent verifier is done. Change nothing and end your turn now; the goal takes its verdict when you stop.`
