@@ -167,8 +167,8 @@ if (jsonOnce) {
   const fail = (code: StartJsonCode, reason: string) => {
     // T289: end a running rehearsal command (and what it started) before exiting, so nothing it does lands after this answer.
     killRunningShells()
-    // T460: called from a handler, so nothing can unwind; and once the command has ended, its answer and exit code stand.
-    if (hasEnded()) process.exit()
+    // T460: once the command has ended, its answer and exit code stand, and it is already on its way out; process.exit() here could hang it.
+    if (hasEnded()) return
     console.error(`ocg ${sub}: ${reason}`)
     const { body, exit } = startRefusal(code, reason)
     say(body)
