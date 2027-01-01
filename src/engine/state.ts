@@ -105,6 +105,8 @@ export type RunState = {
   unanswered?: true
   /** T401: the continuation driver and terminal the first driven Stop recorded; a later Stop naming another terminal is refused. */
   driver?: { kind: "orca"; terminal: string; at: number }
+  /** T461: the ledger lines of the last take-over, each with its `takeoverAt`. They are appended after the run is written; what a killed take-over left out is added by the next one. */
+  takeoverLines?: LedgerInput[]
   /** T172: the process that wrote the bytes this snapshot carries. */
   writtenBy?: RunWriter
   /** T172: wall clock of the accepted write that produced these bytes. */
@@ -373,6 +375,16 @@ export const pauseSaid = (run: Pick<RunState, "reason">): string => {
   const reason = run.reason || "no reason recorded"
   if (ENGINE_PAUSE.test(run.reason ?? "")) return `paused by the engine, not by a person (${reason})`
   return /\bby you\b|^owner sent/.test(reason) ? `paused by the owner (${reason})` : `paused and waits for a decision (${reason})`
+}
+
+/** T461: what the ledger holds since the session of this run got it: after the last start and the last rebinding. A recovered rebinding was written late,
+ *  so it counts from the time of its take-over, and only when none came after that. */
+export function sinceBinding<E extends LedgerInput>(events: readonly E[], runId: string): E[] {
+  const own = events.slice(events.findLastIndex((e) => e.type === "start" && e.runId === runId) + 1)
+  const rebound = (e: E) => e.type === "rebound" && e.runId === runId
+  const at = own.findLastIndex((e) => rebound(e) && !e.recovered)
+  const late = Math.max(...own.filter((e) => rebound(e) && e.recovered).map((e) => Number(e.takeoverAt) || 0), 0)
+  return late > (own[at]?.t ?? 0) ? own.filter((e) => (e.t ?? 0) >= late) : own.slice(at + 1)
 }
 
 /** T367: the owner's resume transition on a stopped run (the engine and `ocg resume` share it). The caller has checked

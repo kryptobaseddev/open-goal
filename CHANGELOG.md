@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **A take-over killed right after it wrote the run no longer loses its records (T461, #255).** Its ledger lines and its entry in the lineage store were never written, because the next call found the goal already held. The run now carries these lines itself, so the next `cleo-goal takeover`, by whichever session, adds the ledger lines that are missing, once, marked `recovered` and with `takeoverAt`, the time of the take-over they tell of; a repeat by the session that holds the goal also adds its lineage entry. Nothing is written when nothing is missing. Take-overs of one goal now wait for each other, up to 10 seconds. Limits: nothing is repaired when the goal finishes before the next take-over, nor for a take-over that 0.16.5 or older left half written.
+
 ## 0.16.5 — 2027-01-01
 
 On Node 24 and later a command ends when it has answered.

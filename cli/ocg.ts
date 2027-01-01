@@ -931,7 +931,8 @@ if (sub === "takeover") {
       refuseTakeover(code, reason, 1, more)
     } else {
       const run = store.readRun(result.slug)
-      if (result.changed && run) witnessStart(root, run)
+      // T461: also on a repeat, for a take-over that was killed before this; it writes only what the store lacks.
+      if (run) witnessStart(root, run)
       console.error(`ocg takeover: ${result.changed ? `this ${result.to.harness} session now holds` : "this session already holds"} ${result.slug} (run ${result.runId})`)
       answer(result, 0)
     }
