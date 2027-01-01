@@ -62,9 +62,31 @@ test("accepted diff retains unchanged evidence, updates plan/title/priority, and
   expect(result.priority).toBe("high")
   expect(result.criteria.C1).toEqual({ status: "unknown", rejections: 0 })
   expect(result.criteria.C2).toEqual(state.criteria.C2)
-  expect(result.steps.S1).toBe("pending")
+  expect(result.steps.S1).toBe("active") // open again, and the first that may start (T450)
   expect(result.verdict).toBeUndefined()
   expect(state.criteria.C1.status).toBe("pass") // calculation is not an in-place approval
+})
+
+test("an amendment keeps a step active, and a step whose title alone changed keeps its state (T450)", () => {
+  const text = yaml.replace("  - {id: S1, title: marker, proves: [C1]}\n", "  - {id: S1, title: one}\n  - {id: S2, title: two, proves: [C1], depends_on: [S1]}\n  - {id: S3, title: three, proves: [C2], depends_on: [S2]}\n")
+  const parsed = parseContract(text), prior = parsed.contract!
+  const state = initialRun(prior, { sessionID: "s", runId: "r", lock: parsed.lock })
+  state.steps = { S1: "done", S2: "active", S3: "pending" }
+  const after = (change: (next: typeof prior) => void, from = state) => {
+    const next = structuredClone(prior)
+    change(next)
+    return amendedState(from, prior, next, "new", "why", 2).steps
+  }
+  expect(after((n) => { n.plan[0]!.title = "ONE"; n.plan[1]!.title = "TWO" })).toEqual({ S1: "done", S2: "active", S3: "pending" })
+  // the active step is another one now: it starts again
+  expect(after((n) => { n.plan[1]!.proves = ["C1", "C2"] })).toEqual({ S1: "done", S2: "active", S3: "pending" })
+  // a new step comes before it, or it is gone
+  expect(after((n) => { n.plan.splice(1, 0, { id: "S0", title: "zero", proves: [], depends_on: [] }); n.plan[2]!.depends_on = ["S1", "S0"] })).toEqual({ S1: "done", S0: "active", S2: "pending", S3: "pending" })
+  expect(after((n) => { n.plan.splice(1, 1); n.plan[1]!.depends_on = ["S1"] })).toEqual({ S1: "done", S3: "active" })
+  // a step that waits for another goal is not started from here, nor is one behind it
+  expect(after((n) => { n.plan[1]!.waits_for = [{ goal: "other", step: "S9" }] })).toEqual({ S1: "done", S2: "pending", S3: "pending" })
+  // nothing is left to start
+  expect(after((n) => { n.plan[2]!.title = "THREE" }, { ...state, steps: { S1: "done", S2: "done", S3: "done" } })).toEqual({ S1: "done", S2: "done", S3: "done" })
 })
 
 test("accepted amendment recovers a torn contract/run write from its journal without duplicate acceptance or lost evidence", () => {

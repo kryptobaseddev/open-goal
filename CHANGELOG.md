@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **After an amendment a step is active again (T450).** An amendment set every changed step to pending, also one whose title alone had changed, and then no step was active: `status` showed `activeStep: null` until the next Stop. A step whose title alone changed now keeps its state, and when no step is active the first one that may start becomes active at once. A step that waits for another goal is still started by the next Stop or turn.
+
 ## 0.16.4 — 2026-12-31
 
 A goal that waits for another goal rests instead of using up its budget.
