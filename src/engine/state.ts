@@ -134,6 +134,8 @@ export type RunState = {
    */
   environment?: { at: number; packageVersion?: string; head?: string; tagCommit?: string; tagOnHead?: boolean }
   claim?: { at: number; turn: number; summary: string; evidence: Record<string, string> }
+  /** T462: the verifier round that still judges the open claim, in a process of its own; the Stop after it takes its verdict. */
+  round?: { id: string; claimAt: number; lock: string; at: number; until: number; pid: number }
   /** T408: the CLEO T15869 descriptor (goal_wait writes a timer one); a run.json from before T408 may hold the legacy {until, reason}. */
   wait?: GoalExternalWait | { until: number; reason: string }
   /** T408: the run's wait generation fence: set to a registered wait's generation, bumped by the resume that wins. */

@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- **In Claude Code and Codex the independent verifier has the time it needs (T462).** It ran inside the Stop hook and was killed with it: a goal got 10.8 seconds for a review, and every criterion counted as failed, so a goal with `verifier` criteria could hardly ever finish there. The verifier now has a process of its own and up to 240 seconds, as in OpenCode. When the Stop is over before it is done, the claim stays open, the worker is told to run the new `cleo-goal verdict <slug>`, which waits for it, and the next Stop takes the verdict. A new claim, an amendment or a change of a file it quotes makes a verdict void. A verifier that did not finish leaves a criterion not judged instead of failed. It is no longer started for a claim that another required check already fails.
 - **A goal in a shared checkout no longer asks to undo what others merged (T463, #256).** When a `diff` check or a `protect` entry failed, the worker was told to restore the files, also when they had come in through commits of others after the start; following that would have rewound their work. The message now names those commits and says to leave them, and asks the worker to undo only its own uncommitted changes. The checks themselves are as strict as before. Once somebody else's commit touches such files, the goal cannot pass in that checkout: start a new one from a git worktree of its own, or, in OpenCode, let the owner move the baseline with `/goal rebase`.
 
 ## 0.16.5 — 2027-01-01

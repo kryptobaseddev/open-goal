@@ -347,7 +347,7 @@ describe.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("Codex's runner (T210)", () => {
     // The whole run had 700 ms; the list came out of it first, so the round itself had somewhat less.
     const out = await run(stubEnv(stub.dir, { mode: "hang" }), { budgetMs: 700 })
     expect(out.done).toBe("timeout")
-    expect(out.cause).toMatch(/was killed after \d+ ms, the whole budget the tick had for the round$/)
+    expect(out.cause).toMatch(/was killed after \d+ ms, the whole time the round had$/)
     const budget = Number(/was killed after (\d+) ms/.exec(out.cause ?? "")?.[1])
     expect(budget).toBeGreaterThanOrEqual(400)
     expect(budget).toBeLessThanOrEqual(700)

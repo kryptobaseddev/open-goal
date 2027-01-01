@@ -25,6 +25,7 @@ import { breakStale, claim, removeIfSame, startedAfter } from "./lineage-store"
 import { resolveStoreRoots } from "./store-root"
 import { announceAfterWrite, type LedgerInput, type RunWriteOutcome } from "./store"
 import type { VerifyOutcome } from "../verify/pipeline"
+import { pendingText } from "../verify/round"
 import { why } from "../util/why"
 import { type Drive, spawnDrive } from "./drive"
 import { budgetCheckpoint, buildPostGoalSummary } from "../summary/build"
@@ -213,6 +214,8 @@ export type TickBudget = {
   deadlineMs: number
   /** Milliseconds left for checks, after the write margin. Never negative. */
   remainingMs(): number
+  /** T462: when the claim being verified was made; a verifier round belongs to one claim. */
+  claimAt?: number
 }
 
 /** T212: the budget of a tick the dispatcher kills at `deadlineAt` (epoch ms), by `clock`. */
@@ -848,6 +851,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
         log.push("a claim is pending but this tick cannot verify; holding")
         return { stdout: HOLD, log, harness }
       }
+      const claim = live.claim
       live.claim = undefined
       setStatus(live, "verifying", "tick verification")
       // T212: `by: "tick"` lets a later tick tell its own dead verification from one still running elsewhere; the pid and
@@ -871,26 +875,38 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
         stopped = true
         live.verifyTick = undefined
         setStatus(live, "running", "verification interrupted")
-        live.verdict = { passed: false, lines: [VERIFY_INTERRUPTED], at: now, turn: live.turn }
-        write(live, [{ type: "verify-interrupted", turn: live.turn, since: now, killed: true }])
+        // T462: a verifier round goes on by itself, so its claim stays open for the next Stop.
+        if (live.round) live.claim = claim
+        else live.verdict = { passed: false, lines: [VERIFY_INTERRUPTED], at: now, turn: live.turn }
+        write(live, [{ type: "verify-interrupted", turn: live.turn, since: now, killed: true, ...(live.round ? { round: live.round.id } : {}) }])
       }
       let outcome: VerifyOutcome
       try {
         // T212: the checks get only the time this tick has left, so a slow one fails by name instead of being cut off with the tick.
         // T373: with the locked snapshot contract, pass the diverged disk text so the lock check still reports INTEGRITY.
-        outcome = await deps.verify(live, contract, read.editedText ?? read.text, tickBudget(deadlineAt, clock, deadlineMs))
+        outcome = await deps.verify(live, contract, read.editedText ?? read.text, { ...tickBudget(deadlineAt, clock, deadlineMs), ...(claim ? { claimAt: claim.at } : {}) })
       } finally {
         interrupting = undefined
       }
       if (stopped) return { stdout: HOLD, log, harness }
       live.verifyTick = undefined
       noteLockSkew(live, outcome.lockSkew, deps.store, "tick")
+      // T462: the verifier needs longer than this Stop has. The claim stays open and the worker is told how to wait; the next Stop checks again and takes the verdict.
+      if (outcome.pending && live.round && claim) {
+        live.claim = claim
+        setStatus(live, "running")
+        live.counters.noProgress = 0
+        if (!write(live, [{ type: "verify-pending", turn: live.turn, round: live.round.id, until: live.round.until }])) return { stdout: HOLD, log, harness }
+        log.push(`goal ${live.slug}: the verifier is still judging the claim; the next Stop takes its verdict`)
+        if (!canContinue) return refuse("verdict")
+        return { stdout: block("verdict", pendingText(live.slug, live.round), live), log, harness }
+      }
       const demoted = new Set((outcome.demotions ?? []).map((d) => d.criterion))
       for (const r of outcome.results) {
         const prev = live.criteria[r.id]
         // A human pass verification would not honour is retired to `unknown`, never kept as a pass or written as an owner `fail`.
         const refused = !r.pass && r.by === "human" && prev?.by === "human" && prev.status === "pass"
-        const status = r.pass ? "pass" : refused ? "unknown" : r.by === "disputed" ? "disputed" : demoted.has(r.id) ? "stale" : "fail"
+        const status = r.pass ? "pass" : refused ? "unknown" : r.by === "disputed" ? "disputed" : r.unjudged ? "unknown" : demoted.has(r.id) ? "stale" : "fail"
         live.criteria[r.id] = { status, by: r.by, at: now, detail: r.detail.slice(0, 600), rejections: prev?.rejections ?? 0, ...(r.evidence ? { evidence: r.evidence } : !r.pass && prev?.evidence ? { evidence: prev.evidence } : {}) }
       }
       live.verdict = { passed: outcome.passed, lines: outcome.lines.slice(0, 20), at: now, turn: live.turn }

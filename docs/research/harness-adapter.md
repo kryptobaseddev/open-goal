@@ -393,7 +393,12 @@ its own, `verification` is `{kind:"detached-read-only", run, runner}` and `run`
 What every runner keeps to: the prompt goes in on stdin and never on the command
 line; the tick's environment is passed through with `OCGOAL_VERIFIER_CHILD=1`;
 the working directory is the project root; the process, with all it spawned, is
-killed when the budget passes. A run is read-only because of what the host
+killed when the budget passes. Since T462 the budget is 240 s and the round runs
+in a process of its own, `cleo-goal judge` (`src/verify/round.ts`), because a
+Stop has 30 to 60 s: the tick waits for it as long as it can, then leaves the
+claim open and names the round in `run.json`, and a later Stop takes the verdict.
+The round ends early when it is cancelled (a new claim, another lock, a failed
+host check), or when its tick is gone and the run does not name it. A run is read-only because of what the host
 enforces, never an instruction in the prompt, and exactly this:
 
 - **Claude Code:** the tool list leaves read, grep and glob; every MCP tool is
