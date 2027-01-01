@@ -1731,7 +1731,7 @@ export class GoalApp {
     const at = Date.now()
     const oldLock = state.lock
     // atomic, generation-bound record + evidence snapshot
-    Object.assign(state, amendedState(state, prior, next, nextLock, "owner-confirmed via /goal amend confirm", at))
+    Object.assign(state, amendedState(this.store, state, prior, next, nextLock, "owner-confirmed via /goal amend confirm", at))
     delete state.claim
     delete state.verdict
     if (!next.priority) delete state.priority

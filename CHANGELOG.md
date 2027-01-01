@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- **After an amendment a step is active again (T450, #258).** An amendment set every changed step to pending, also one whose title alone had changed, and then no step was active: `status` showed `activeStep: null` until the next Stop. A step whose title alone changed now keeps its state, and when no step is active the first one that may start becomes active at once. A step that waits for another goal counts when that goal has done its part.
 - **A take-over killed right after it wrote the run no longer loses its records (T461, #255).** Its ledger lines and its entry in the lineage store were never written, because the next call found the goal already held. The run now carries these lines itself, so the next `cleo-goal takeover`, by whichever session, adds the ledger lines that are missing, once, marked `recovered` and with `takeoverAt`, the time of the take-over they tell of; a repeat by the session that holds the goal also adds its lineage entry. Nothing is written when nothing is missing. Take-overs of one goal now wait for each other, up to 10 seconds. Limits: nothing is repaired when the goal finishes before the next take-over, nor for a take-over that 0.16.5 or older left half written.
 
 ## 0.16.5 — 2027-01-01
