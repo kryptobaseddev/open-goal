@@ -53,6 +53,11 @@ jobs:
           PATH="$nobun" cleo-goal status --json
           PATH="$nobun" cleo-goal install --project --json --dry-run
           PATH="$nobun" ocg --version
+      # T460: the hang after an answer is repaired from Node 24 on; its forced test skips on the Node 22 of the steps above.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - run: bun test test/unit/command-end.test.ts --timeout 120000
 
   # T198: the OpenCode-driven host suite. It never ran in CI before, so OpenCode
   # releases changed behavior unseen. Sharded by file; the pinned version is the

@@ -1,7 +1,7 @@
 // T460: how a command ends. process.exit() joins Node's worker threads while the main thread no longer serves them; when one of them
 // just waits for a garbage collection, neither side goes on and the process hangs for ever, its answer already written
-// (nodejs/node#64274; Node 24 and 26, whose background compilers are on by default). A process that runs out of work ends without that
-// join, so a command sets its exit code and unwinds.
+// (nodejs/node#64274). From Node 24 on a process that runs out of work waits for no such thread before its exit, so a command sets its
+// exit code and unwinds. Node 22 waits for all of them there too (NodePlatform::DrainTasks, read from a stack): less often, but it can hang.
 
 class Ended extends Error {}
 let ended: Ended | undefined
