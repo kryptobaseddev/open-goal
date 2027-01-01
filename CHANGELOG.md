@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- **A goal in a shared checkout no longer asks to undo what others merged (T463).** When a `diff` check or a `protect` entry failed, the worker was told to restore the files, also when they had come in through commits of others after the start; following that would have rewound their work. The message now names those commits and says to leave them, and asks the worker to undo only its own uncommitted changes. The checks themselves are as strict as before. Once somebody else's commit touches such files, the goal cannot pass in that checkout: start a new one from a git worktree of its own, or, in OpenCode, let the owner move the baseline with `/goal rebase`.
+- **A goal in a shared checkout no longer asks to undo what others merged (T463, #256).** When a `diff` check or a `protect` entry failed, the worker was told to restore the files, also when they had come in through commits of others after the start; following that would have rewound their work. The message now names those commits and says to leave them, and asks the worker to undo only its own uncommitted changes. The checks themselves are as strict as before. Once somebody else's commit touches such files, the goal cannot pass in that checkout: start a new one from a git worktree of its own, or, in OpenCode, let the owner move the baseline with `/goal rebase`.
 
 ## 0.16.5 — 2027-01-01
 
