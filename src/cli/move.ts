@@ -18,6 +18,7 @@ import { holdFile, witnessStart } from "../engine/lineage-store"
 import { heldSteps, openBefore, openPrerequisite, stepHomes } from "../engine/prerequisites"
 import { SLUG_SHAPE } from "../engine/start"
 import { initialRun, isActive, isTerminal, opencodeDriven, pausedByEngine, setStatus, sinceActive, UNHELD, type RunState } from "../engine/state"
+import { ownerStallRule } from "../engine/owner-stall"
 import type { Store } from "../engine/store"
 import { HOLDER_QUIET_MS, holderOf } from "../engine/takeover"
 import { writeAtomic } from "../util/atomic"
@@ -187,6 +188,10 @@ function newGoal(raw: Raw, sources: Loaded[], id: string, now: number, criteria:
 }
 
 /** Stopped, and not by the engine nor by a limit: only a person lifts it. */
+/** T444: a combine keeps the owner's stall rule when a source has one (ownerStallRule), and "continue" when every source continues. Otherwise it
+ *  writes none: the parsed default "pause" is no rule of the owner's, and written out it would read as one. */
+const onStallOf = (sources: readonly Loaded[]): { on_stall?: "pause" | "continue" } =>
+  sources.some((s) => ownerStallRule(s.raw.autonomy)) ? { on_stall: "pause" } : sources.every((s) => s.contract.autonomy.on_stall === "continue") ? { on_stall: "continue" } : {}
 const stoppedByPerson = (run: RunState): boolean => ["paused", "needs_review", "blocked"].includes(run.status) && !pausedByEngine(run)
 const leadOf = (run: RunState) => run.parentRun?.id ?? run.parentSessionID
 
@@ -614,7 +619,7 @@ export async function combineGoals(input: MoveInput, slugs: readonly string[], i
         raw.cleo = { ...(sagas.size === 1 ? { saga: [...sagas][0] } : {}), ...(sources.some((s) => s.contract.cleo?.epics?.length) ? { epics: union(...sources.map((s) => s.raw.cleo?.epics)) } : {}), tasks: [...tasks.values()] }
       }
       const level = AUTONOMY_LEVELS.find((l) => sources.some((s) => s.contract.autonomy.level === l))
-      put(raw, "autonomy", same("autonomy") ? first.autonomy : { ...(level ? { level } : {}), questions: sources.some((s) => s.contract.autonomy.questions === "allow") ? "allow" : "defer", amend: sources[0]!.contract.autonomy.amend.filter((c) => sources.every((s) => s.contract.autonomy.amend.includes(c))), on_stall: sources.some((s) => s.contract.autonomy.on_stall === "pause") ? "pause" : "continue" })
+      put(raw, "autonomy", same("autonomy") ? first.autonomy : { ...(level ? { level } : {}), questions: sources.some((s) => s.contract.autonomy.questions === "allow") ? "allow" : "defer", amend: sources[0]!.contract.autonomy.amend.filter((c) => sources.every((s) => s.contract.autonomy.amend.includes(c))), ...onStallOf(sources) })
       // T445: the verifier's model and effort, and the agent that works, stand when every goal that names one names the same; else they are named.
       const one = (what: string, of: (s: Loaded) => string | undefined) => {
         const named = sources.filter((s) => of(s) !== undefined)
