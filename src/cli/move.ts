@@ -31,11 +31,11 @@ export type Origin = { goal: string; run: string; lock: string; criterion: strin
 export type MovedGoal = { slug: string; runId: string; lock: string; criteria: string[]; status: string }
 export type MoveResult =
   | { ok: false; code: MoveCode; reason: string; request?: AmendRequest; summary?: string[]; /** The plan with every budget written out; give this one with --decision. */ plan?: object }
-  | { ok: true; id: string; kind: "split" | "combine"; goals: MovedGoal[]; sources: Array<{ slug: string; runId: string; lock: string; status: string; left: string[] }>; /** Sign-offs of the owner that must be given again. */ approveAgain: string[]; next: string[]; already?: boolean }
+  | { ok: true; id: string; kind: "split" | "combine"; goals: MovedGoal[]; sources: Array<{ slug: string; runId: string; lock: string; status: string; left: string[] }>; /** Sign-offs of the owner that must be given again. */ approveAgain: string[]; next: string[]; /** T445: what went along or was left out without its own field. */ notes: string[]; already?: boolean }
 
 type NewGoal = { slug: string; text: string; state: RunState; ledger: object }
 type Source = { slug: string; runId: string; lock: string; became: NonNullable<RunState["became"]>; /** What it goes on with; absent: it ends. */ next?: { lock: string; text: string }; reason: string }
-type Journal = { version: 1; id: string; kind: "split" | "combine"; at: number; rationale: string; decision?: string; plan: string; by: "owner" | "agent"; session?: string; sources: Source[]; goals: NewGoal[]; approveAgain: string[] }
+type Journal = { version: 1; id: string; kind: "split" | "combine"; at: number; rationale: string; decision?: string; plan: string; by: "owner" | "agent"; session?: string; sources: Source[]; goals: NewGoal[]; approveAgain: string[]; notes?: string[] }
 
 export const ACCEPT_MOVE = "Accept"
 const KEEP = "Leave the goals as they are"
@@ -146,6 +146,15 @@ function carried(from: Loaded, id: string, again: string[], as: string): RunStat
   return { ...structuredClone(state), from: state.from ?? origin }
 }
 
+/** T445: the blocker a source reported goes along to a new goal, counted again from its first turn; with several, the first, and every one is named. */
+function carriedBlocker(sources: readonly Loaded[], state: RunState, goal: string, notes: string[]): void {
+  const reported = sources.filter((s) => s.run.blocker)
+  if (!reported.length) return
+  const { key, count, reason, needs } = reported[0]!.run.blocker!
+  state.blocker = { key, count, reason, ...(needs ? { needs } : {}), lastTurn: 0 }
+  notes.push(`${goal} carries the blocker "${key}" that ${reported[0]!.slug} reported (${clip(reason, 160)}); clear it there with cleo-goal unblock ${goal} if it does not apply${reported.length > 1 ? `. Also reported, not carried: ${reported.slice(1).map((s) => `"${s.run.blocker!.key}" of ${s.slug}`).join(", ")}` : ""}`)
+}
+
 const runIdOf = (id: string, slug: string) => createHash("sha256").update(`${id}:${slug}`).digest("hex").slice(0, 12)
 
 function newGoal(raw: Raw, sources: Loaded[], id: string, now: number, criteria: (contract: Contract) => RunState["criteria"], shape: (state: RunState) => void, open: (ref: StepRef) => string | undefined): NewGoal {
@@ -230,7 +239,7 @@ function needsOwner(sources: Loaded[], moves: (id: string) => boolean, more: str
 }
 
 /** Ask the owner where that is needed, then write the journal and carry it out. */
-async function settle(input: MoveInput, kind: "split" | "combine", sources: Loaded[], owner: string[], plan: string, lines: string[], build: (id: string, now: number) => { sources: Source[]; goals: NewGoal[]; approveAgain: string[] }): Promise<MoveResult> {
+async function settle(input: MoveInput, kind: "split" | "combine", sources: Loaded[], owner: string[], plan: string, lines: string[], build: (id: string, now: number) => { sources: Source[]; goals: NewGoal[]; approveAgain: string[]; notes?: string[] }): Promise<MoveResult> {
   const { store } = input
   const now = input.now ?? Date.now()
   const rationale = input.rationale.trim()
@@ -343,6 +352,7 @@ function carryOut(store: Store, root: string, journal: Journal, step: (name: str
     }),
     approveAgain: journal.approveAgain,
     next: journal.goals.map(({ slug }) => `cleo-goal takeover ${slug}`),
+    notes: journal.notes ?? [],
   }
   step("done")
   rmSync(journalPath(store), { force: true })
@@ -372,7 +382,7 @@ function made(store: Store, slugs: readonly string[], plan: string, kind: "split
     const run = store.readRun(slug)
     return { slug, runId: String(lines[i]?.runId ?? run?.runId ?? ""), lock: run?.lock ?? "", status: run?.status ?? "archived", left: run && !isTerminal(run.status) ? Object.keys(run.criteria) : [] }
   })
-  return { ok: true, id: String(done.move), kind, already: true, approveAgain: [], next: became.map((b) => `cleo-goal takeover ${b.goal}`), goals: became.map((b) => ({ slug: b.goal, runId: b.run, lock: store.readRun(b.goal)?.lock ?? "", criteria: Object.keys(store.readRun(b.goal)?.criteria ?? {}), status: store.readRun(b.goal)?.status ?? "archived" })), sources }
+  return { ok: true, id: String(done.move), kind, already: true, approveAgain: [], notes: [], next: became.map((b) => `cleo-goal takeover ${b.goal}`), goals: became.map((b) => ({ slug: b.goal, runId: b.run, lock: store.readRun(b.goal)?.lock ?? "", criteria: Object.keys(store.readRun(b.goal)?.criteria ?? {}), status: store.readRun(b.goal)?.status ?? "archived" })), sources }
 }
 
 const refusal = (error: unknown): MoveResult => {
@@ -439,7 +449,7 @@ export async function splitGoal(input: MoveInput, slug: string, planText: string
     ]
     const holder = [source]
     const result = await settle(input, "split", holder, owner, planId, lines, (id, at) => {
-      const from = holder[0]!, again: string[] = []
+      const from = holder[0]!, again: string[] = [], notes: string[] = []
       const places: Place[] = [...parts.map((p) => ({ goal: p.to, run: runIdOf(id, p.to), ids: p.ids })), ...(left.length ? [{ goal: slug, run: from.run.runId, ids: new Set(left) }] : [])]
       const others = (goal: string) => places.filter((place) => place.goal !== goal)
       // The parts are not written yet, so what one waits for in another is read where it stands now.
@@ -454,6 +464,7 @@ export async function splitGoal(input: MoveInput, slug: string, planText: string
         raw.meta = { ...((raw.meta ?? {}) as Raw), origin: originOf(from, [...p.ids]), source_outcome: { [slug]: from.contract.outcome } }
         return newGoal(raw, [from], id, at, (contract) => Object.fromEntries([...contract.criteria, ...contract.invariants].map((c) => [c.id, p.ids.has(c.id) ? carried(from, c.id, again, `${p.to}#${c.id}`) : { status: "unknown" as const, rejections: 0 }])), (state) => {
           for (const step of Object.keys(state.steps)) if (from.run.steps[step] === "done") state.steps[step] = "done"
+          carriedBlocker([from], state, p.to, notes)
         }, open)
       })
       const became = parts.map((p, i) => ({ move: id, goal: p.to, run: goals[i]!.state.runId, criteria: Object.fromEntries([...p.ids].map((c) => [c, c])), steps: Object.fromEntries(Object.keys(goals[i]!.state.steps).map((s) => [s, s])) }))
@@ -467,7 +478,7 @@ export async function splitGoal(input: MoveInput, slug: string, planText: string
         if (!parsed.contract) throw new Refusal("E_MOVE_CONTRACT", `what stays in "${slug}" would not be a valid contract:\n${formatIssues(parsed.issues)}`)
         next = { lock: parsed.lock, text: body }
       }
-      return { goals, approveAgain: again, sources: [{ slug, runId: from.run.runId, lock: from.run.lock, became, ...(next ? { next } : {}), reason: `split into ${parts.map((p) => p.to).join(", ")}` }] }
+      return { goals, approveAgain: again, notes, sources: [{ slug, runId: from.run.runId, lock: from.run.lock, became, ...(next ? { next } : {}), reason: `split into ${parts.map((p) => p.to).join(", ")}` }] }
     })
     return result.ok || result.code !== "E_MOVE_OWNER" ? result : { ...result, plan: full }
   } catch (error) {
@@ -574,7 +585,7 @@ export async function combineGoals(input: MoveInput, slugs: readonly string[], i
       ...sources.flatMap((s, i) => [`From ${s.slug}, which ends as superseded:`, ...s.contract.criteria.map((c) => `  ${maps[i]!.C.get(c.id)} (was ${c.id}): ${clip(c.statement, 160)} [${clip(describeCheck(c.check), 100)}]`)]),
     ]
     return await settle(input, "combine", sources, owner, planId, lines, (id, at) => {
-      const again: string[] = []
+      const again: string[] = [], notes: string[] = []
       const first = sources[0]!.raw
       const same = (key: string) => sources.every((s) => canonical(s.raw[key]) === canonical(first[key]))
       const rows = (key: string, map: (row: Raw, i: number) => Raw) => sources.flatMap((s, i) => list(s.raw[key]).map((row) => map(row as Raw, i)))
@@ -601,17 +612,33 @@ export async function combineGoals(input: MoveInput, slugs: readonly string[], i
       }
       const level = AUTONOMY_LEVELS.find((l) => sources.some((s) => s.contract.autonomy.level === l))
       put(raw, "autonomy", same("autonomy") ? first.autonomy : { ...(level ? { level } : {}), questions: sources.some((s) => s.contract.autonomy.questions === "allow") ? "allow" : "defer", amend: sources[0]!.contract.autonomy.amend.filter((c) => sources.every((s) => s.contract.autonomy.amend.includes(c))), on_stall: sources.some((s) => s.contract.autonomy.on_stall === "pause") ? "pause" : "continue" })
-      put(raw, "verification", same("verification") ? first.verification : { mode: MODES.find((mode) => sources.some((s) => s.contract.verification.mode === mode)), max_rejections: Math.min(...sources.map((s) => s.contract.verification.max_rejections)), read: union(...sources.map((s) => s.raw.verification?.read)) })
+      // T445: the verifier's model and effort, and the agent that works, stand when every goal that names one names the same; else they are named.
+      const one = (what: string, of: (s: Loaded) => string | undefined) => {
+        const named = sources.filter((s) => of(s) !== undefined)
+        const values = new Set(named.map(of))
+        if (values.size === 1 && named.length === sources.length) return [...values][0]
+        if (named.length) notes.push(`${what} is left out: ${named.map((s) => `${s.slug} names ${of(s)}`).join(", ")}${named.length < sources.length ? `, ${sources.filter((s) => of(s) === undefined).map((s) => s.slug).join(", ")} none` : ""}; set it in ${into} with cleo-goal amend if it matters`)
+        return undefined
+      }
+      const model = one("the verifier model", (s) => s.contract.verification.model), effort = one("the verifier effort", (s) => s.contract.verification.effort)
+      put(raw, "verification", same("verification") ? first.verification : { mode: MODES.find((mode) => sources.some((s) => s.contract.verification.mode === mode)), max_rejections: Math.min(...sources.map((s) => s.contract.verification.max_rejections)), read: union(...sources.map((s) => s.raw.verification?.read)), ...(model ? { model } : {}), ...(effort ? { effort } : {}) })
       if (same("execution")) put(raw, "execution", first.execution)
-      raw.meta = { ...Object.assign({}, ...sources.map((s) => s.raw.meta ?? {})), origin: sources.flatMap((s, i) => originOf(s, s.contract.criteria.map((c) => c.id), (c) => maps[i]!.C.get(c)!)), source_outcome: Object.fromEntries(sources.map((s) => [s.slug, s.contract.outcome])) }
+      else one("execution.agent", (s) => s.contract.execution.agent)
+      // T445: each different plan of the goals stands (one when they are equal); any other meta key whose value differs is named.
+      const metas = sources.map((s) => (s.raw.meta ?? {}) as Raw)
+      const plans = union(...metas.map((m) => (m.plan === undefined ? [] : [m.plan])))
+      const differ = [...new Set(metas.flatMap((m) => Object.keys(m)))].filter((key) => !["plan", "origin", "source_outcome"].includes(key) && new Set(metas.map((m) => canonical(m[key]))).size > 1)
+      if (differ.length) notes.push(`meta ${differ.join(", ")} differ between the goals; ${into} keeps the value of the last one that has it`)
+      raw.meta = { ...Object.assign({}, ...metas), ...(plans.length ? { plan: plans.length === 1 ? plans[0] : plans } : {}), origin: sources.flatMap((s, i) => originOf(s, s.contract.criteria.map((c) => c.id), (c) => maps[i]!.C.get(c)!)), source_outcome: Object.fromEntries(sources.map((s) => [s.slug, s.contract.outcome])) }
       const goal = newGoal(raw, sources, id, at, () => Object.fromEntries(sources.flatMap((s, i) => [...s.contract.criteria.map((c) => [maps[i]!.C.get(c.id)!, carried(s, c.id, again, `${into}#${maps[i]!.C.get(c.id)}`)] as const), ...s.contract.invariants.map((c) => [maps[i]!.I.get(c.id)!, { status: "unknown" as const, rejections: 0 }] as const)])), (state) => {
         // What was used stays used, so combining gains no budget.
         state.turn = sources.reduce((n, s) => n + s.run.turn, 0)
         state.activeMs = sources.reduce((n, s) => n + s.run.activeMs + sinceActive(s.run, at), 0)
         state.usage = { tokens: sources.reduce((n, s) => n + s.run.usage.tokens, 0), cost: sources.reduce((n, s) => n + s.run.usage.cost, 0), baseTokens: null, baseCost: null }
         for (const [i, s] of sources.entries()) for (const [step, value] of Object.entries(s.run.steps)) if (value === "done" && maps[i]!.S.has(step)) state.steps[maps[i]!.S.get(step)!] = value
+        carriedBlocker(sources, state, into, notes)
       }, (ref) => openPrerequisite(input.store, ref))
-      return { goals: [goal], approveAgain: again, sources: sources.map((s, i) => ({ slug: s.slug, runId: s.run.runId, lock: s.run.lock, became: [{ move: id, goal: into, run: goal.state.runId, criteria: Object.fromEntries(maps[i]!.C), steps: Object.fromEntries(maps[i]!.S) }], reason: `combined into ${into}` })) }
+      return { goals: [goal], approveAgain: again, notes, sources: sources.map((s, i) => ({ slug: s.slug, runId: s.run.runId, lock: s.run.lock, became: [{ move: id, goal: into, run: goal.state.runId, criteria: Object.fromEntries(maps[i]!.C), steps: Object.fromEntries(maps[i]!.S) }], reason: `combined into ${into}` })) }
     })
   } catch (error) {
     return refusal(error)

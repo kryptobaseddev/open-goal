@@ -76,7 +76,8 @@ describe("cleo-goal amend (T409)", () => {
       const run = f.run()
       expect([run.lock, run.criteria.C1?.status, run.criteria.C2?.status, run.turn]).toEqual([done.json.nextLock, "pass", "unknown", (before[0] as RunState).turn])
       expect(f.file()).toBe(next)
-      expect(f.ledger().findLast((line) => line.type === "amended")).toMatchObject({ by: "owner", decision: "D5", oldLock: done.json.lock, newLock: done.json.nextLock, source: "ocg-amend" })
+      // T445: the session that asked is recorded with the change
+      expect(f.ledger().findLast((line) => line.type === "amended")).toMatchObject({ by: "owner", decision: "D5", oldLock: done.json.lock, newLock: done.json.nextLock, source: "ocg-amend", actorSessionID: "s" })
       // the old contract stays readable, and the goal goes on with the new one
       const evidence = join(f.dir, "evidence", run.runId)
       expect(readFileSync(join(evidence, "contract.yaml"), "utf8")).toContain(String(before[1]))

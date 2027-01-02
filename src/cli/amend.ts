@@ -73,6 +73,8 @@ export type AmendInput = {
   text?: string
   rationale: string
   decision?: string
+  /** T445: the session that asks, recorded with the change. */
+  session?: string
   cleo: CleoRun
   reviews: () => readonly Pick<AmendmentRequest, "slug" | "status">[]
   now?: number
@@ -161,8 +163,8 @@ export async function amendGoal(input: AmendInput): Promise<AmendResult> {
   const written = store.writeRun(state)
   if (!written.written) return refuse("E_AMEND_STALE", `the run changed while it was being amended (${written.reason}); nothing was changed, try again`)
   writeAtomic(path, text)
-  store.evidence(slug, run.runId, `amendment-${generation}-${at}`, { generation, oldLock: run.lock, newLock: nextLock, at, by, rationale, ...(input.decision ? { decision: input.decision } : {}), summary, changes, contract: text })
-  const events: LedgerInput[] = [{ type: "amended", runId: run.runId, turn: state.turn, generation, oldLock: run.lock, newLock: nextLock, summary, by, source: "ocg-amend", ...(input.decision ? { decision: input.decision } : { policyClasses: change.classes }) }]
+  store.evidence(slug, run.runId, `amendment-${generation}-${at}`, { generation, oldLock: run.lock, newLock: nextLock, at, by, rationale, ...(input.decision ? { decision: input.decision } : {}), ...(input.session ? { actorSessionID: input.session } : {}), summary, changes, contract: text })
+  const events: LedgerInput[] = [{ type: "amended", runId: run.runId, turn: state.turn, generation, oldLock: run.lock, newLock: nextLock, summary, by, source: "ocg-amend", ...(input.session ? { actorSessionID: input.session } : {}), ...(input.decision ? { decision: input.decision } : { policyClasses: change.classes }) }]
   if (resumed) events.push({ type: "resumed", by: by === "owner" ? "owner amendment" : "agent", source: "ocg-amend", lock: nextLock, turn: state.turn })
   for (const event of events) store.ledger(slug, event)
   return { ok: true, slug, runId: run.runId, lock: run.lock, nextLock, by, status: state.status, resumed, changes, reset: [...changed, ...added], notes }

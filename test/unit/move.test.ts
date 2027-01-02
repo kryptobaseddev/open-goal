@@ -262,6 +262,8 @@ describe("cleo-goal combine (T430)", () => {
     const ab = f.contract("ab")
     expect(ab.criteria.map((c) => c.statement).sort()).toEqual(["a C1 holds", "a C2 holds", "a C3 holds", "a C4 holds"])
     expect([ab.budget.turns, f.run("ab").turn, ab.constraints]).toEqual([40, 10, ["Never change the API: other teams use it", "only a"]])
+    // T445 (fixed by T446): the rule that stood in both parts stands once again
+    expect(ab.invariants.map((c) => [c.id, c.statement])).toEqual([["I1", "the seed stays"]])
     const moved = Object.values(f.run("ab").criteria).find((c) => c.status === "pass")!
     expect(moved.from).toEqual({ goal: "a", run: first, criterion: "C2" })
   }, 60_000)
@@ -693,4 +695,50 @@ describe("split and combine keep the order of steps (T446)", () => {
     expect(Object.keys(f.run("abcd").criteria).filter((id) => id.startsWith("I"))).toEqual(["I1"])
     expect(combine(f, ["ab", "c", "d"], "abcd").json).toMatchObject({ ok: true, already: true, sources: [{ slug: "ab", status: "superseded" }, { slug: "c", status: "superseded" }, { slug: "d", status: "superseded" }] })
   }, 60_000)
+})
+
+describe("what a split, combine or wait takes along or names (T445)", () => {
+  const combine = (f: ReturnType<typeof project>) => f.bin(["combine", "a", "b", "--into", "ab", "--plan", "-", "--reason", "one piece of work"], "s", JSON.stringify({ title: "both", outcome: "both are done" }))
+  const idle = (f: ReturnType<typeof project>, slug: string) => f.edit(slug, (run) => { run.updatedAt -= 3_600_000; if (run.bound) run.bound.at -= 3_600_000 })
+
+  test("a split carries the reported blocker, counted from the new goal's first turn, and says so", () => {
+    const f = project({ a: goal("a") })
+    f.edit("a", (run) => { worked(run); run.blocker = { key: "no-access", count: 3, reason: "the staging database refuses the login", needs: "a login", lastTurn: 9, unblocks: 2 } })
+    const done = f.split(PLAN)
+    expect(done.json, done.err).toMatchObject({ ok: true, notes: [expect.stringContaining('b carries the blocker "no-access" that a reported')] })
+    expect(f.run("b").blocker).toEqual({ key: "no-access", count: 3, reason: "the staging database refuses the login", needs: "a login", lastTurn: 0 })
+    expect(done.err).toContain("Note: b carries the blocker")
+  }, 60_000)
+
+  test("a combine keeps what every goal agrees on, names the verifier model, effort and agent it leaves out, and keeps every plan", () => {
+    const f = project({ a: goal("a", { more: "verification: {model: prov/one, effort: high}\nexecution: {agent: builder}\nmeta: {plan: {from: a}, team: red}\n" }), b: goal("b", { more: "verification: {model: prov/two, effort: high}\nmeta: {plan: {from: b}, team: blue}\n" }) })
+    idle(f, "b")
+    const done = combine(f)
+    expect(done.json, done.err).toMatchObject({ ok: true })
+    const notes: string[] = done.json.notes
+    expect(notes).toEqual([
+      "the verifier model is left out: a names prov/one, b names prov/two; set it in ab with cleo-goal amend if it matters",
+      "execution.agent is left out: a names builder, b none; set it in ab with cleo-goal amend if it matters",
+      "meta team differ between the goals; ab keeps the value of the last one that has it",
+    ])
+    const ab = f.contract("ab")
+    expect([ab.verification.model, ab.verification.effort, ab.execution.agent, ab.meta.plan, ab.meta.team]).toEqual([undefined, "high", undefined, [{ from: "a" }, { from: "b" }], "blue"])
+  }, 60_000)
+
+  test("cleo-goal wait finishes a split that was stopped half way before it waits", () => {
+    const plan = { goals: [{ slug: "b", title: "b", outcome: "b", criteria: ["C2"] }] }
+    for (let at = 1; at < 40; at++) {
+      const f = project({ a: goal("a") })
+      f.edit("a", worked)
+      const killed = spawnSync("node", ["--require", killAt(f.root, at), CLI, "split", "a", "--plan", "-", "--reason", "too much for one session"], { cwd: f.work, env: { ...f.env, CLEO_HOOK_PROVIDER: "claude-code", CLAUDE_CODE_SESSION_ID: "s" }, input: JSON.stringify(plan), encoding: "utf8" })
+      if (killed.signal !== "SIGKILL") throw new Error("no kill left a journal")
+      if (!existsSync(join(f.work, ".cleo", "goals", ".goal-move.json"))) continue
+      const waited = f.bin(["wait", "a", "--descriptor", "{}"], "s")
+      expect(waited.err).toContain("finished a split that was stopped half way")
+      expect(existsSync(join(f.work, ".cleo", "goals", ".goal-move.json"))).toBe(false)
+      expect([f.contract("b").criteria.map((c) => c.id), f.run("a").became?.length]).toEqual([["C2"], 1])
+      return
+    }
+    throw new Error("no kill left a journal")
+  }, 240_000)
 })
