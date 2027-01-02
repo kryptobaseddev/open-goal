@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **A worktree folder renamed away and back while git runs no longer leaves a stale kept answer (T386, #259).** The process memo keeps git's worktree listing, rev-parse and attribute answers only when what they rest on reads the same before and after git ran; a real path that resolves the same afterwards could still have moved during the run (an ancestor of the git directory, the common directory or a linked worktree's gitdir target renamed away and back, or a symlink on the way swapped and restored), and git's output then named the moved path. Each of those paths' ancestors is now lstat'd before and after the run, along the path as written and along its real path, and a folder whose inode changed, whose ctime moved without its mtime, or whose ctime moved while the folder above it changed its names (a rename), and a symlink that changed at all, keep nothing. A name added to or removed from an ancestor, such as the temp or home folder, moves both and still keeps the answer. The ancestry is compared only around a run, never on reuse.
+
 ## 0.17.0 — 2027-01-01
 
 The independent verifier in Claude Code and Codex has the time it needs.
