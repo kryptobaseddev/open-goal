@@ -119,7 +119,8 @@ export type RunState = {
   activeMs: number
   activeSince: number | null
   usage: { tokens: number; cost: number; baseTokens: number | null; baseCost: number | null }
-  base: { commit?: string }
+  /** `startedAt`: T448, when the work this run measures began (epoch ms); a split or combine carries its oldest source's, absent: `createdAt`. */
+  base: { commit?: string; startedAt?: number }
   fingerprint?: string
   /** T462: `voids`: verifier rounds in a row that gave no verdict that counts. */
   counters: { noProgress: number; failures: number; voids?: number }

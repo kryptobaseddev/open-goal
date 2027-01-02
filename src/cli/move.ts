@@ -165,6 +165,9 @@ function newGoal(raw: Raw, sources: Loaded[], id: string, now: number, criteria:
   const oldest = sources.reduce((a, b) => (a.run.createdAt <= b.run.createdAt ? a : b))
   const runId = runIdOf(id, slug)
   const state = initialRun(parsed.contract, { sessionID: `${UNHELD}${id}`, runId, lock: parsed.lock, ...(oldest.run.base.commit ? { commit: oldest.run.base.commit } : {}), ...(oldest.run.harness ? { harness: oldest.run.harness } : {}), now })
+  // T448: the new goal measures the work since its oldest source began, as its base commit does, so a file made before the move is no
+  // file that was there before the start.
+  state.base.startedAt = Math.min(...sources.map((s) => s.run.base.startedAt ?? s.run.createdAt))
   // What a person stopped stays stopped: the new goal takes the pause or the open review along, and no take-over lifts it.
   const stop = sources.map((s) => s.run).find(stoppedByPerson)
   if (stop) setStatus(state, stop.status, stop.reason, now)
