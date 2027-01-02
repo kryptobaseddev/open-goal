@@ -1022,7 +1022,7 @@ function ancestryOf(path: string, seen: Map<string, string>): string {
     if (known !== undefined) return known
     try {
       const s = lstatSync(p, { bigint: true })
-      known = `${s.dev}:${s.ino}:${s.mtimeNs}:${s.ctimeNs}`
+      known = `${s.isDirectory() ? "d" : "l"}:${s.dev}:${s.ino}:${s.mtimeNs}:${s.ctimeNs}`
     } catch {
       known = "-"
     }
@@ -1044,8 +1044,9 @@ const ancestries = (paths: string[]) => {
   const seen = new Map<string, string>()
   return paths.map((path) => ancestryOf(path, seen))
 }
-/** Whether an ancestry moved between two reads: an entry that appeared, vanished or is another file (device or inode), or whose ctime
- *  moved while its mtime did not. Renaming a directory (or changing its mode or owner) moves its ctime alone; adding or removing a name
+/** Whether an ancestry moved between two reads: an entry that appeared, vanished or is another file (device or inode), a symlink that
+ *  changed at all (a symlink replaced by another can get the freed inode back, as on ext4), or a directory whose ctime moved while its
+ *  mtime did not. Renaming a directory (or changing its mode or owner) moves its ctime alone; adding or removing a name
  *  in it moves both, which is the everyday churn of a home or temp directory and is not a move of the path (the stat set sees a
  *  change that matters inside the repository). */
 function ancestryMoved(was: string, now: string): boolean {
@@ -1055,9 +1056,9 @@ function ancestryMoved(was: string, now: string): boolean {
   if (a.length !== b.length) return true
   for (let i = 0; i < a.length; i++) {
     if (a[i] === b[i]) continue
-    const [devA, inoA, mA, cA] = a[i]!.split(":")
-    const [devB, inoB, mB, cB] = b[i]!.split(":")
-    if (cA === undefined || cB === undefined || devA !== devB || inoA !== inoB) return true
+    const [kindA, devA, inoA, mA, cA] = a[i]!.split(":")
+    const [kindB, devB, inoB, mB, cB] = b[i]!.split(":")
+    if (cA === undefined || cB === undefined || kindA !== "d" || kindB !== "d" || devA !== devB || inoA !== inoB) return true
     if (cA !== cB && mA === mB) return true
   }
   return false
