@@ -49,7 +49,7 @@ test.skipIf(!Bun.which("node"))("start is served by core; a live goal's claim is
     const stop = JSON.stringify({ session_id: "s1", hook_event_name: "Stop", cwd })
     expect(ocg(cwd, ["tick"], stop)).toMatchObject({ status: 0, imported: false })
     writeFileSync(join(cwd, "proof.txt"), "ok\n")
-    expect(ocg(cwd, ["claim", "--summary", "wrote proof.txt"]).status).toBe(0)
+    expect(ocg(cwd, ["claim", "--summary", "wrote proof.txt", "--session", "s1"]).status).toBe(0)
     const verified = ocg(cwd, ["tick"], stop)
     expect(verified).toMatchObject({ status: 0, stdout: "", imported: false })
     expect(JSON.parse(readFileSync(join(goalDir, "run.json"), "utf8")).status).toBe("complete")

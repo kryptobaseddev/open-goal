@@ -653,6 +653,13 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
       end(1)
     }
     live = newestRun(states)
+    // T458: a shell that names no session at all never writes a run that records a session, as the MCP server refuses it
+    // (resolveWorkerRun, T405): the only live goal is then another agent's, not this shell's.
+    const owner = live && !envSession ? (live.bound?.sessionID ?? live.sessionID) : undefined
+    if (owner) {
+      console.error(`ocg ${sub}: no harness session names this ${request}, and the only live goal ${live!.slug} belongs to session ${owner}; pass --session <harness session id> or run it in that goal's session. ${TAKE_OVER}`)
+      end(1)
+    }
   }
   const tickSurface = sub === "progress" || sub === "block" || sub === "unblock"
   if (!live || (tickSurface && live.harness?.name === "opencode")) {
