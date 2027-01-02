@@ -264,6 +264,8 @@ describe("cleo-goal combine (T430)", () => {
     expect([ab.budget.turns, f.run("ab").turn, ab.constraints]).toEqual([40, 10, ["Never change the API: other teams use it", "only a"]])
     const moved = Object.values(f.run("ab").criteria).find((c) => c.status === "pass")!
     expect(moved.from).toEqual({ goal: "a", run: first, criterion: "C2" })
+    // T448: each new goal measures the work since its oldest source began, not since the move
+    expect([f.run("b").base.startedAt, f.run("ab").base.startedAt]).toEqual([f.run("a").createdAt, f.run("a").createdAt])
   }, 60_000)
 
   test("asks the owner for a bigger budget or a sign-off of their own, takes the stricter rules, and refuses live or different work", () => {
