@@ -294,7 +294,7 @@ if (sub !== "tick" && sub !== "status" && sub !== "active" && sub !== "drive" &&
     throw error
   })
 // T430: a split or combine that was killed after its decision is finished by the next command that may write; a reader changes nothing.
-if (store && ["start", "takeover", "resume", "amend", "split", "combine", "claim", "progress", "block", "unblock", "archive", "import", "approve", "reject"].includes(sub ?? "") && !waitResume)
+if (store && ["start", "takeover", "resume", "amend", "split", "combine", "claim", "progress", "block", "unblock", "archive", "import", "approve", "reject", "wait"].includes(sub ?? "") && !waitResume)
   try {
     const finished = finishMove(store, root)
     if (finished) console.error(`ocg: ${finished.ok ? `finished a ${finished.kind} that was stopped half way` : finished.reason}`)
@@ -991,7 +991,8 @@ if (sub === "amend") {
   try {
     const amendments = new AmendmentStore(ownerStatePath(root, store.roots, ".owner-amendments.json"), ownerStateReadPaths(root, store.roots, ".owner-amendments.json").slice(1))
     const text = named.file === undefined ? undefined : readFileSync(named.file === "-" ? 0 : resolve(startedIn, named.file), "utf8")
-    const result = await amendGoal({ store, slug: slug!, rationale: named.reason!, ...(text !== undefined ? { text } : {}), ...(named.decision ? { decision: named.decision.trim() } : {}), cleo: cleoRunner(process.env.OCGOAL_CLEO_BIN ?? "cleo", HUMAN_DECISION_TIMEOUT_MS, root), reviews: () => amendments.all() })
+    const caller = callerOf(process.env, {})
+    const result = await amendGoal({ store, slug: slug!, rationale: named.reason!, ...(caller.ok ? { session: caller.sessionID } : {}), ...(text !== undefined ? { text } : {}), ...(named.decision ? { decision: named.decision.trim() } : {}), cleo: cleoRunner(process.env.OCGOAL_CLEO_BIN ?? "cleo", HUMAN_DECISION_TIMEOUT_MS, root), reviews: () => amendments.all() })
     if (!result.ok) {
       const { code, reason, ok: _ok, ...more } = result
       refuseAmend(code, reason, 1, more)
@@ -1038,7 +1039,7 @@ if (sub === "split" || sub === "combine") {
       const { code, reason, ok: _ok, ...more } = result
       refuseMove(code, reason, 1, more)
     } else {
-      console.error(`ocg ${sub}: ${result.goals.map((g) => `${g.slug} has ${g.criteria.join(", ")}`).join("; ")}${result.already ? " (done before)" : ""}. Each new goal waits for its first session: ${result.next.join(" ; ")}`)
+      console.error(`ocg ${sub}: ${result.goals.map((g) => `${g.slug} has ${g.criteria.join(", ")}`).join("; ")}${result.already ? " (done before)" : ""}. Each new goal waits for its first session: ${result.next.join(" ; ")}${result.notes.length ? `\nNote: ${result.notes.join("\nNote: ")}` : ""}`)
       answer(result, 0)
     }
   } catch (error) {
