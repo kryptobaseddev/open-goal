@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- **A goal can wait for the owner's decision, or for a mail to be acknowledged (T455).**
+  - **Decision.** A `decision` wait ends once the owner has answered it in CLEO (`cleo ask show`), with the answer and its note in what the agent reads. With `onOption: {resolve: [...], postpone: [...]}` a postponing answer ends the wait and keeps the goal open and idle, paused as the owner's, and an answer in neither list resolves and says it was not listed. Without lists every owner answer resolves.
+  - **Acknowledgement.** An `mbx` wait waits for an acknowledgement, read with the message's receipt token, which is kept in a 0600 file beside the goal and never in the run, ledger, status, export or what CLEO is given. The file is removed once the wait is over in any way, and whatever AgentMBX prints is read with the token replaced. A token AgentMBX does not know ends the wait with that reason. Limit: the token is an argument of `agentmbx receipts`, so it is visible in the process list for the moment that call runs.
+  - **Reply.** Waiting for a reply is refused with what to do instead: the process that checks a wait holds no mailbox lease, so it cannot read a thread.
+
 ### Fixed
 
 - **The contract copy follows @cleocode/core 2027.1.2, and the worker's every-turn commands do not pay for it (T467).**
