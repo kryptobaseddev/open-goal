@@ -157,6 +157,14 @@ export function storePorts(store: Store, slug: string): WaitPorts {
   }
 }
 
+/** T416: when the system says process `pid` started, as text (ps lstart, fixed for the life of the process); undefined when it cannot say. */
+export const processStart = (pid: number): string | undefined => {
+  if (process.platform === "win32") return undefined
+  const r = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 1000 })
+  const text = r.status === 0 ? r.stdout.trim() : ""
+  return text || undefined
+}
+
 const alive = (pid: number) => {
   try {
     process.kill(pid, 0)
@@ -216,14 +224,16 @@ function createMarker(path: string, pid: number): boolean {
     throw error
   }
   try {
-    writeSync(fd, JSON.stringify({ pid, startedAt: Date.now(), nonce: randomBytes(12).toString("hex") }))
+    // T416: the holder's own start, as the system reports it, tells it apart from a later process that reuses its pid.
+    const started = processStart(pid)
+    writeSync(fd, JSON.stringify({ pid, startedAt: Date.now(), nonce: randomBytes(12).toString("hex"), ...(started ? { processStart: started } : {}) }))
   } finally {
     closeSync(fd)
   }
   return true
 }
 
-type MarkerSeen = { id: string; pid?: number; mtimeMs: number }
+type MarkerSeen = { id: string; pid?: number; mtimeMs: number; processStart?: string }
 /** The marker's identity: its nonce; a pre-nonce marker by pid and claim time; a marker not yet written by its mtime. */
 function readMarker(path: string): MarkerSeen | undefined {
   try {
@@ -234,7 +244,7 @@ function readMarker(path: string): MarkerSeen | undefined {
     } catch {}
     const pid = Number(body.pid) || undefined
     const id = typeof body.nonce === "string" && /^[0-9a-f]{8,64}$/.test(body.nonce) ? body.nonce : pid ? `legacy-${pid}-${Number(body.startedAt ?? body.at) || 0}` : `blank-${Math.floor(mtimeMs)}`
-    return { id, ...(pid ? { pid } : {}), mtimeMs }
+    return { id, ...(pid ? { pid } : {}), mtimeMs, ...(typeof body.processStart === "string" ? { processStart: body.processStart } : {}) }
   } catch {
     return undefined
   }
@@ -245,7 +255,10 @@ function readMarker(path: string): MarkerSeen | undefined {
  *  process keeps its marker however old, because it may only be slow. */
 function markerDead(seen: MarkerSeen, pid: number, staleMs?: number, liveHolds = false): boolean {
   if (liveHolds && seen.pid && seen.pid !== pid) return !alive(seen.pid)
-  if (staleMs !== undefined && Date.now() - seen.mtimeMs > staleMs) return true
+  // T416: unrefreshed past staleMs is dead, unless the very process that made the marker still runs: its pid is alive and the system
+  // reports the same start for it. A wall clock set forward ages every marker at once and must not replace a live holder; a reused pid
+  // has another start, and a marker made before this check (no processStart) is judged by its age as before.
+  if (staleMs !== undefined && Date.now() - seen.mtimeMs > staleMs) return !(seen.pid && seen.processStart && alive(seen.pid) && processStart(seen.pid) === seen.processStart)
   return !!seen.pid && seen.pid !== pid && !alive(seen.pid)
 }
 
