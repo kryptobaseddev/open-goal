@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test"
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { measuredFingerprint, type ProbeSlot } from "../../src/util/git"
@@ -237,12 +237,12 @@ test("T381: from a linked worktree, moving main's parent behind a compat symlink
 })
 
 /** A git wrapper first on PATH that logs like the default one, may give git a compiled-in system config of its own (`system`, used
- *  when GIT_CONFIG_SYSTEM is unset), and may run `after` once git printed for a command matching `match`, before it exits. */
-function wrapped(name: string, opts: { system?: string; match?: string; after?: string }): Record<string, string | undefined> {
+ *  when GIT_CONFIG_SYSTEM is unset), and may run `before` just before git runs and `after` once git printed, for a command matching `match`, before it exits. */
+function wrapped(name: string, opts: { system?: string; match?: string; before?: string; after?: string }): Record<string, string | undefined> {
   const dir = join(scratch, `bin-${name}`)
   mkdirSync(dir)
   const system = opts.system ? `if [ -z "\${GIT_CONFIG_SYSTEM+x}" ]; then GIT_CONFIG_SYSTEM='${opts.system}'; export GIT_CONFIG_SYSTEM; fi\n` : ""
-  const after = opts.after ? `case "$*" in *'${opts.match}'*) out=$('${realGit}' "$@"); rc=$?; ${opts.after}; printf '%s\\n' "$out"; exit $rc;; esac\n` : ""
+  const after = opts.after ? `case "$*" in *'${opts.match}'*) ${opts.before ?? ":"}; out=$('${realGit}' "$@"); rc=$?; ${opts.after}; printf '%s\\n' "$out"; exit $rc;; esac\n` : ""
   writeFileSync(join(dir, "git"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\n${system}${after}exec '${realGit}' "$@"\n`)
   chmodSync(join(dir, "git"), 0o755)
   return { ...env, PATH: `${dir}:${env.PATH}` }
@@ -270,6 +270,95 @@ test("T381: main's parent moved behind a compat symlink while git lists the work
   writeFileSync(join(d, "par2", "main", "a.txt"), "EDITED\n")
   await settle()
   expect((await warm(wt, e)).fp).toBe(cold(wt, e))
+})
+
+test("T386: main's parent renamed away and back while git lists the worktrees keeps nothing: each real path's ancestors are lstat'd before and after", async () => {
+  const d = join(scratch, `aba-${++n}`)
+  mkdirSync(join(d, "par"), { recursive: true })
+  const root = join(d, "par", "main")
+  git(d, "init", "-q", "-b", "main", root)
+  writeFileSync(join(root, "a.txt"), "a\n")
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "init")
+  const wt = join(d, "wt")
+  git(root, "worktree", "add", "-q", "-b", `aba-${n}`, wt)
+  const trigger = join(d, "trigger")
+  const par = join(d, "par")
+  const par2 = join(d, "par2")
+  // While this one listing runs, main's parent is at par2 behind a compat symlink, so git prints main as par2/main; once git
+  // printed, the move is undone. Every real path reads the same before and after git ran; only the ancestor's stat line moved.
+  const e = wrapped(`aba-${n}`, {
+    match: "worktree list",
+    before: `if [ -f '${trigger}' ]; then mv '${par}' '${par2}'; ln -s par2 '${par}'; fi`,
+    after: `if [ -f '${trigger}' ]; then rm -f '${trigger}'; rm '${par}'; mv '${par2}' '${par}'; fi`,
+  })
+  await settle()
+  writeFileSync(trigger, "")
+  await warm(wt, e)
+  expect(existsSync(trigger)).toBe(false)
+  expect(existsSync(par2)).toBe(false)
+  await settle()
+  expect((await warm(wt, e)).fp).toBe(cold(wt, e))
+  writeFileSync(join(par, "main", "a.txt"), "EDITED\n")
+  await settle()
+  expect((await warm(wt, e)).fp).toBe(cold(wt, e))
+})
+
+test("T386: a linked worktree's .git symlink swapped to another main and restored while git lists the worktrees keeps nothing", async () => {
+  const d = join(scratch, `aba-${++n}`)
+  mkdirSync(d, { recursive: true })
+  const mk = (name: string) => {
+    const root = join(d, name, "main")
+    git(d, "init", "-q", "-b", "main", root)
+    writeFileSync(join(root, "a.txt"), `${name}\n`)
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "init")
+    return root
+  }
+  const root = mk("real1")
+  mk("real2")
+  const wt = join(d, "wt")
+  git(root, "worktree", "add", "-q", "-b", `aba-${n}`, wt)
+  // The second main gets a worktree entry of the same name, so git run through the swapped link still answers.
+  cpSync(join(root, ".git", "worktrees", "wt"), join(d, "real2", "main", ".git", "worktrees", "wt"), { recursive: true })
+  symlinkSync("real1", join(d, "link"))
+  writeFileSync(join(wt, ".git"), `gitdir: ${join(d, "link", "main", ".git", "worktrees", "wt")}\n`)
+  const trigger = join(d, "trigger")
+  const link = join(d, "link")
+  const e = wrapped(`aba-${n}`, {
+    match: "worktree list",
+    before: `if [ -f '${trigger}' ]; then rm '${link}'; ln -s real2 '${link}'; fi`,
+    after: `if [ -f '${trigger}' ]; then rm -f '${trigger}'; rm '${link}'; ln -s real1 '${link}'; fi`,
+  })
+  await settle()
+  writeFileSync(trigger, "")
+  await warm(wt, e)
+  expect(existsSync(trigger)).toBe(false)
+  await settle()
+  expect((await warm(wt, e)).fp).toBe(cold(wt, e))
+  writeFileSync(join(root, "a.txt"), "EDITED\n")
+  await settle()
+  expect((await warm(wt, e)).fp).toBe(cold(wt, e))
+})
+
+test("T386: a name added to and removed from a busy ancestor while git runs still keeps the listing", async () => {
+  const d = join(scratch, `aba-${++n}`)
+  mkdirSync(d, { recursive: true })
+  const root = join(d, "main")
+  git(d, "init", "-q", "-b", "main", root)
+  writeFileSync(join(root, "a.txt"), "a\n")
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "init")
+  const wt = join(d, "wt")
+  git(root, "worktree", "add", "-q", "-b", `aba-${n}`, wt)
+  // The everyday churn of a home or temp folder: its mtime and ctime both move, which is not a move of the path.
+  const noise = join(d, "noise")
+  const e = wrapped(`aba-${n}`, { match: "worktree list", before: `: > '${noise}'`, after: `rm -f '${noise}'` })
+  await settle()
+  await warm(wt, e)
+  const second = await warm(wt, e)
+  expect(kept(second.ran)).toEqual([])
+  expect(second.fp).toBe(cold(wt, e))
 })
 
 test("T381: the system config git reads is told per GIT_CONFIG_SYSTEM: a Stop that named another one leaves later Stops on git's own", async () => {

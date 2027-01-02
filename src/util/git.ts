@@ -982,11 +982,15 @@ function keepOutput(id: string | undefined, inputs: Taken | undefined, out: stri
     if (!s || s.line !== lines[i] || !settled(s, pass) || statOf(paths[i]!, lines[i])?.line !== lines[i]) return
   }
   for (let i = 0; i < reals.length; i++) if (realOrMissing(reals[i]!) !== resolved[i]) return
+  // T386: a real path that reads the same after git ran can still have moved while it ran (an ancestor renamed away and back, a
+  // symlink retargeted and restored); each ancestor's lstat moves then, so the ancestry must read the same too.
+  const now = ancestries(reals)
+  for (let i = 0; i < reals.length; i++) if (ancestryMoved(inputs.ancestry[i]!, now[i]!)) return
   outputMemo.set(id, { paths, lines, reals, resolved, out, at: Date.now(), hits: 0 }, paths.length + reals.length + 1)
 }
 
-/** Inputs read before git runs: each path's stat line and each real path as they were then. */
-type Taken = Inputs & { lines: string[]; resolved: string[] }
+/** Inputs read before git runs: each path's stat line, each real path and each real path's ancestry as they were then. */
+type Taken = Inputs & { lines: string[]; resolved: string[]; ancestry: string[] }
 function before(inputs: Inputs | undefined, pass: Pass): Taken | undefined {
   if (!inputs) return undefined
   const lines: string[] = []
@@ -995,7 +999,7 @@ function before(inputs: Inputs | undefined, pass: Pass): Taken | undefined {
     if (!s) return undefined
     lines.push(s.line)
   }
-  return { ...inputs, lines, resolved: inputs.reals.map(realOrMissing) }
+  return { ...inputs, lines, resolved: inputs.reals.map(realOrMissing), ancestry: ancestries(inputs.reals) }
 }
 
 /** What a kept output rests on: paths whose stat lines must read the same, and paths whose real path must resolve the same. */
@@ -1006,6 +1010,57 @@ const realOrMissing = (path: string) => {
   } catch {
     return "\0missing"
   }
+}
+/** T386: the lstat (device, inode, mtime, ctime) of every directory above `path` up to the root, along the path as written and along
+ *  its real path (the path itself is in the stat set already, and git writes inside it while it runs). Compared before and after one
+ *  git run by `ancestryMoved`, it catches a move that the real path alone (the same before and after) misses: an ancestor renamed
+ *  away and back, or a symlink on the way swapped and restored. It is never compared on reuse. */
+function ancestryOf(path: string, seen: Map<string, string>): string {
+  // Linked worktrees' gitdir targets share their ancestors (the common directory's worktrees folder and up): each is lstat'd once.
+  const line = (p: string) => {
+    let known = seen.get(p)
+    if (known !== undefined) return known
+    try {
+      const s = lstatSync(p, { bigint: true })
+      known = `${s.dev}:${s.ino}:${s.mtimeNs}:${s.ctimeNs}`
+    } catch {
+      known = "-"
+    }
+    seen.set(p, known)
+    return known
+  }
+  const walk = (start: string) => {
+    const parts: string[] = []
+    for (let p = dirname(resolve(start)); ; p = dirname(p)) {
+      parts.push(line(p))
+      if (dirname(p) === p) break
+    }
+    return parts.join(",")
+  }
+  const real = realOrMissing(path)
+  return `${walk(path)}|${real.startsWith("\0") ? real : walk(real)}`
+}
+const ancestries = (paths: string[]) => {
+  const seen = new Map<string, string>()
+  return paths.map((path) => ancestryOf(path, seen))
+}
+/** Whether an ancestry moved between two reads: an entry that appeared, vanished or is another file (device or inode), or whose ctime
+ *  moved while its mtime did not. Renaming a directory (or changing its mode or owner) moves its ctime alone; adding or removing a name
+ *  in it moves both, which is the everyday churn of a home or temp directory and is not a move of the path (the stat set sees a
+ *  change that matters inside the repository). */
+function ancestryMoved(was: string, now: string): boolean {
+  if (was === now) return false
+  const a = was.split(/[,|]/)
+  const b = now.split(/[,|]/)
+  if (a.length !== b.length) return true
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] === b[i]) continue
+    const [devA, inoA, mA, cA] = a[i]!.split(":")
+    const [devB, inoB, mB, cB] = b[i]!.split(":")
+    if (cA === undefined || cB === undefined || devA !== devB || inoA !== inoB) return true
+    if (cA !== cB && mA === mB) return true
+  }
+  return false
 }
 
 /** T381: the system config file git reads (`git config --system` names it, in its origin or in the error for an absent one), asked once
@@ -1467,6 +1522,7 @@ async function conversionAnswers(top: string, self: TreeDetail, trees: { path: s
   // The real git and common directories as they were before git ran (see `before`).
   const preDirs = id === undefined ? undefined : gitDirsOf(top, pass)
   const preReals = preDirs && [preDirs.gitDir, preDirs.commonDir].map(realOrMissing)
+  const preAncestry = preDirs && ancestries([preDirs.gitDir, preDirs.commonDir])
   const root = await configFacts(top, env)
   if (isUnsupported(root)) return root
   const perTreeAttrs = Boolean(root.relativeAttrs || root.attrTree) || treeAttrs
@@ -1484,7 +1540,7 @@ async function conversionAnswers(top: string, self: TreeDetail, trees: { path: s
     const paths = dirs && system && [...dirs.paths, ...root.files, ...userConfigs(env), ...(xdg ? [join(xdg, "git", "attributes")] : []), join(dirs.commonDir, "info", "attributes"), join(dirs.commonDir, "config"), join(dirs.gitDir, "config.worktree"), system, join(dirname(system), "gitattributes")]
     // The config files git named are known only after it ran; they are stat'd now and kept only when settled and unchanged after.
     const taken = paths && preReals && !includesConfig([join(dirs.commonDir, "config"), join(dirs.gitDir, "config.worktree"), ...userConfigs(env), system], pass) ? before({ paths, reals: [dirs.gitDir, dirs.commonDir] }, pass) : undefined
-    const inputs = taken && preReals ? { ...taken, resolved: preReals } : undefined
+    const inputs = taken && preReals && preAncestry ? { ...taken, resolved: preReals, ancestry: preAncestry } : undefined
     keepOutput(id, inputs, JSON.stringify(root.files), pass)
     return [{ files: root.files }]
   }
