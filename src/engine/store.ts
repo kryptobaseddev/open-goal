@@ -119,6 +119,18 @@ function readText(path: string): string | undefined {
   }
 }
 
+/** T455: an mbx wait's receipt token is kept in the goal's folder under this prefix (goal-wait.ts keepReceiptToken). */
+export const RECEIPT_TOKEN_PREFIX = ".receipt-"
+/** T455: remove every kept receipt token but the one of the wait the run still waits on, so none outlives its wait. Never throws. */
+export function dropReceiptTokens(dir: string, state?: Pick<RunState, "status" | "wait">): void {
+  try {
+    const keep = state?.status === "waiting" && state.wait && typeof (state.wait as { waitId?: unknown }).waitId === "string" ? `${RECEIPT_TOKEN_PREFIX}${(state.wait as { waitId: string }).waitId}.token` : undefined
+    for (const name of readdirSync(dir)) if (name.startsWith(RECEIPT_TOKEN_PREFIX) && name !== keep) rmSync(join(dir, name), { force: true })
+  } catch {
+    // a folder that cannot be read keeps what it has; the next write tries again
+  }
+}
+
 export class Store {
   readonly goalsDir: string
   readonly archiveDir: string
@@ -201,6 +213,8 @@ export class Store {
     mkdirSync(dirname(to), { recursive: true })
     // The stat probe is a cache of this checkout's run, never history: it does not travel into the archive.
     for (const name of PROBE_FILES) rmSync(join(from, name), { force: true })
+    // T455: a receipt token does not travel into the archive either.
+    dropReceiptTokens(from)
     renameSync(from, to)
   }
 
@@ -436,6 +450,8 @@ export class Store {
     state.writtenAt = now
     state.writtenBy = writtenBy
     this.lastRunWrite.set(path, { bytes, state: JSON.stringify(state) })
+    // T455: only a write after a wait that kept a receipt token looks for tokens to drop; every other write stays a plain write.
+    if ((disk?.wait as { receiptTokenKept?: boolean } | undefined)?.receiptTokenKept) dropReceiptTokens(dirname(path), state)
     this.onChange?.(slug)
     return { written: true, revision: next }
   }

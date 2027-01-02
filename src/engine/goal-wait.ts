@@ -14,7 +14,7 @@ import { type Held, heldLine } from "../contract/step-order"
 import { restDelay, restsOnBlocker, restsOnOrder, UNBLOCK_TRIES } from "./unblock"
 import { type Drive, runOrca, type OrcaRun, spawnDrive, spawnOcg } from "./drive"
 import { account, opencodeDriven, setStatus, type RunState } from "./state"
-import { announceAfterWrite, type LedgerEvent, type LedgerInput, type Store } from "./store"
+import { announceAfterWrite, type LedgerEvent, type LedgerInput, RECEIPT_TOKEN_PREFIX, type Store } from "./store"
 import { why } from "../util/why"
 
 /** The pre-T408 wait (goal_wait before the descriptor); still read wherever a run.json carries one. */
@@ -24,8 +24,9 @@ export type RunWait = GoalExternalWait | LegacyWait
 export const WAIT_KINDS: readonly GoalExternalWaitKind[] = ["timer", "ci", "pr", "review", "issue", "mbx", "release", "decision", "check", "task"]
 /** T454: the kinds this host can evaluate. A wait of another kind would only end as an error, so it is not registered. */
 export const EVALUATED_KINDS = WAIT_KINDS
-/** T455: where a wait's receipt token is kept: a file of the goal's own, at the top of its folder, which export leaves out. */
-export const RECEIPT_TOKEN_PREFIX = ".receipt-"
+/** T455: where a wait's receipt token is kept: a file of the goal's own, at the top of its folder, which export leaves out (store.ts drops
+ *  every one whose wait is over at each run write). */
+export { RECEIPT_TOKEN_PREFIX }
 export const receiptTokenPath = (goalDir: string, waitId: string) => join(goalDir, `${RECEIPT_TOKEN_PREFIX}${waitId}.token`)
 /** Move an mbx wait's receipt token out of the descriptor into its file (mode 0600); the wait keeps only that one is there. */
 export function keepReceiptToken(goalDir: string, wait: GoalExternalWait): GoalExternalWait {
@@ -488,7 +489,10 @@ export async function evaluateWait(wait: GoalExternalWait, exec: WaitExec = runO
         if (wait.awaits !== "ack") return unsupported("an mbx wait can only wait for an acknowledgement: the process that checks it holds no mailbox lease")
         const token = wait.receiptTokenKept ? receiptToken?.() : undefined
         if (!token) return { state: "terminal", outcome: "error", error: "the receipt token of this wait is gone from the goal's folder; register the wait again with the message's receipt token" }
-        const r = await run([bins.mbx ?? "agentmbx", "receipts", wait.ref, "--token", token, "--json"])
+        // The token never leaves this call: whatever AgentMBX prints (and may repeat) is read with it replaced.
+        const redact = (text: string) => text.split(token).join("rt_…")
+        const raw = await run([bins.mbx ?? "agentmbx", "receipts", wait.ref, "--token", token, "--json"])
+        const r = { ...raw, stdout: redact(raw.stdout ?? ""), stderr: redact(raw.stderr ?? "") }
         const body = r.exit === 0 ? json(r.stdout) : undefined
         if (!body) {
           // A token AgentMBX does not know, or no longer knows, never turns valid: the wait ends with that reason instead of waiting for ever.

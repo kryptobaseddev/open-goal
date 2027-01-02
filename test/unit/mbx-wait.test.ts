@@ -82,7 +82,9 @@ test("an ack wait ends once the mail is acknowledged; the token is only in its o
   expect(decoded).toContain("receiptTokenKept")
   expect(goal.files.some((f: { path: string }) => f.path.includes(".receipt-"))).toBe(false)
   for (const [where, text] of [["goal folder", everything(store.locate("demo"))], ["status", status], ["export", decoded + exported]] as const) expect(text.includes(TOKEN), where).toBe(false)
-  expect(existsSync(kept)).toBe(true)
+  // the wait is over: its token is gone
+  expect(existsSync(kept)).toBe(false)
+  expect(readdirSync(store.locate("demo")).filter((name) => name.startsWith(".receipt-"))).toEqual([])
 }, 60_000)
 
 test("a token AgentMBX does not know ends the wait with that reason instead of waiting for ever", async () => {
@@ -91,4 +93,53 @@ test("a token AgentMBX does not know ends the wait with that reason instead of w
   const done = await awaitAsync(root, env, "w1", 1)
   expect(done).toMatchObject({ ok: true, outcome: { outcome: "error", error: expect.stringContaining("AgentMBX refused the receipt token") } })
   expect(store.readRun("demo")!.status).toBe("running")
+  expect(readdirSync(store.locate("demo")).filter((name) => name.startsWith(".receipt-"))).toEqual([])
+}, 60_000)
+
+test("the token goes when the wait expires, when the wait is cleared, and when the goal is aborted and archived", async () => {
+  const tokens = (dir: string) => (existsSync(dir) ? readdirSync(dir).filter((name) => name.startsWith(".receipt-")) : [])
+  // expired
+  const a = project()
+  a.receipts("read")
+  expect(ocg(a.root, a.env, ["wait", "demo", "--descriptor", descriptor("w1", 1, { expiresAt: Date.now() + 1500 }), "--no-await"]).body).toMatchObject({ ok: true })
+  expect(tokens(a.store.locate("demo"))).toHaveLength(1)
+  expect(await awaitAsync(a.root, a.env, "w1", 1)).toMatchObject({ ok: true, outcome: { outcome: "expired" } })
+  expect(tokens(a.store.locate("demo"))).toEqual([])
+  // cleared by a write that drops the wait (an owner's pause does that)
+  const b = project()
+  expect(ocg(b.root, b.env, ["wait", "demo", "--descriptor", descriptor("w1", 1), "--no-await"]).body).toMatchObject({ ok: true })
+  const run = b.store.readRun("demo")!
+  run.wait = undefined
+  run.status = "paused"
+  run.reason = "paused by you"
+  expect(b.store.writeRun(run).written).toBe(true)
+  expect(tokens(b.store.locate("demo"))).toEqual([])
+  // aborted and archived
+  const c = project()
+  expect(ocg(c.root, c.env, ["wait", "demo", "--descriptor", descriptor("w1", 1), "--no-await"]).body).toMatchObject({ ok: true })
+  const dir = c.store.locate("demo")
+  // an abort ends the wait with the goal, even when the write leaves the wait in place
+  const aborted = c.store.readRun("demo")!
+  aborted.status = "aborted"
+  aborted.reason = "aborted by you"
+  expect(c.store.writeRun(aborted).written).toBe(true)
+  expect(tokens(dir)).toEqual([])
+  // and a token left behind by anything does not travel into the archive
+  writeFileSync(join(dir, ".receipt-stray.token"), TOKEN)
+  const archived = ocg(c.root, { ...c.env, CLAUDE_CODE_SESSION_ID: "owner" }, ["archive", "demo"])
+  expect(archived.code, archived.stderr).toBe(0)
+  expect(tokens(c.store.archivedPath("demo"))).toEqual([])
+}, 60_000)
+
+test("what AgentMBX prints is read with the token replaced, so no error line carries it", async () => {
+  const { root, store, env } = project()
+  const loud = join(root, "loud-mbx")
+  writeFileSync(loud, `#!/bin/sh\necho "agentmbx: store busy while reading receipts for $2 with token $4" >&2; exit 5\n`)
+  chmodSync(loud, 0o755)
+  const e = { ...env, OCGOAL_MBX_BIN: loud }
+  expect(ocg(root, e, ["wait", "demo", "--descriptor", descriptor("w1", 1, { maxChecks: 2 }), "--no-await"]).body).toMatchObject({ ok: true })
+  await awaitAsync(root, e, "w1", 1)
+  const ledger = readFileSync(join(store.locate("demo"), "ledger.jsonl"), "utf8")
+  expect(ledger).toContain("with token rt_…")
+  expect(ledger.includes(TOKEN)).toBe(false)
 }, 60_000)

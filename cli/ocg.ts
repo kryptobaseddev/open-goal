@@ -51,7 +51,7 @@
 //
 // We deliberately do NOT install our own Stop hook in any harness: CLEO's
 // dispatcher owns Stop, and a second entry would tick twice.
-import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync, writeSync } from "node:fs"
+import { rmSync, existsSync, readFileSync, realpathSync, renameSync, writeFileSync, writeSync } from "node:fs"
 import { basename, join, resolve } from "node:path"
 import { writeAtomic } from "../src/util/atomic"
 import pkg from "../package.json"
@@ -78,7 +78,7 @@ import { ownerStatePath, ownerStateReadPaths } from "../src/engine/owner-state"
 import { claimHeld } from "../src/contract/step-order"
 import { heldSteps } from "../src/engine/prerequisites"
 import { clearBlocker, recordProgress, reportBlocker } from "../src/engine/worker-tools"
-import { keepReceiptToken, applyWait, awaitWait, cancelWaitMirror, continueAfterResume, mirrorEvent, mirrorFromEnv, noopMirror, resumeWait, reviveWaits, spawnAwait, storePorts, validateDescriptor, waitBins, waitGeneration, waitLine } from "../src/engine/goal-wait"
+import { keepReceiptToken, receiptTokenPath, applyWait, awaitWait, cancelWaitMirror, continueAfterResume, mirrorEvent, mirrorFromEnv, noopMirror, resumeWait, reviveWaits, spawnAwait, storePorts, validateDescriptor, waitBins, waitGeneration, waitLine } from "../src/engine/goal-wait"
 import { runMcpStdio } from "../src/cli/mcp"
 import { callerOf, takeoverCommand } from "../src/cli/takeover"
 import { harnessSessionFromEnv } from "../src/cli/worker-session"
@@ -815,8 +815,11 @@ if (sub === "wait") {
   applyWait(run!, wait)
   const detached = !argv.includes("--no-await")
   const mirror = mirrorFromEnv(process.env)
-  if (!storePorts(store, slug!).write(run!, [waitLine(wait, { source: "ocg-wait", evaluator: detached ? "detached" : "none", mirror: mirror !== noopMirror, ...(caller ? { sessionID: caller } : {}) })]))
+  if (!storePorts(store, slug!).write(run!, [waitLine(wait, { source: "ocg-wait", evaluator: detached ? "detached" : "none", mirror: mirror !== noopMirror, ...(caller ? { sessionID: caller } : {}) })])) {
+    // T455: a wait that was not registered keeps no token.
+    rmSync(receiptTokenPath(store.locate(slug!), wait.waitId), { force: true })
     waitFail("E_WAIT_STALE", "run.json changed underneath this wait; nothing was registered, read status and try again", { runId })
+  }
   await mirrorEvent(storePorts(store, slug!), mirror, wait, (m) => m.record(wait))
   const evaluator = detached ? spawnAwait(root, slug!, wait, process.env) : null
   if (evaluator && !evaluator.ok) store.ledger(slug!, { type: "wait-evaluator-failed", waitId: wait.waitId, generation: wait.generation, error: evaluator.error, source: "ocg-wait" })
