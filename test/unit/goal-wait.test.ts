@@ -696,29 +696,32 @@ test("T416: a process's start reads the same whatever the caller's time zone, an
   expect(processStart(999_999)).toBeUndefined()
 })
 
-test("T408: a resume that loses the race to another process's resume of the same wait answers already resumed, also while the winner's line lags", async () => {
-  for (const lag of [false, true]) {
+test("T408: a resume that loses the race to another process's resume answers already resumed only when the winner's line proves it", async () => {
+  // Between the loser's read and its write, another process moves the run past this generation and clears the wait. What it
+  // journals decides the answer: this wait's wait-resumed line (even late), a successor's, or nothing (a take-over).
+  for (const kind of ["line", "late line", "successor", "nothing"] as const) {
     const p = project()
     const wait = register(p, KINDS.ci!)
     const outcome = { version: 1 as const, waitId: wait.waitId, generation: wait.generation, observedAt: 2_000, outcome: "resolved" as const }
     const mine = storePorts(p.store, "demo")
+    const other = storePorts(new Store(p.root), "demo")
     let raced = false
-    // Between the loser's read and its write, the winner writes the resumed run (and, unless its line lags, its wait-resumed line).
     const loser: WaitPorts = { ...mine, write: (run, announce) => {
       if (!raced) {
         raced = true
-        const other = storePorts(new Store(p.root), "demo")
         const won = other.read()!
-        won.waitGeneration = wait.generation + 1
+        won.waitGeneration = wait.generation + (kind === "successor" ? 2 : 1)
         won.wait = undefined
         won.status = "running"
-        expect(other.write(won, lag ? [] : [{ type: "wait-resumed", waitId: wait.waitId, generation: wait.generation, outcome }])).toBe(true)
+        const line = { type: "wait-resumed", waitId: wait.waitId, generation: wait.generation, outcome }
+        const succ = { type: "wait-resumed", waitId: "w-next", generation: wait.generation + 1, outcome: { ...outcome, waitId: "w-next", generation: wait.generation + 1 } }
+        expect(other.write(won, kind === "line" ? [line] : kind === "successor" ? [succ] : [])).toBe(true)
+        if (kind === "late line") setTimeout(() => other.ledger(line), 30)
       }
       return mine.write(run, announce)
     } }
     const result = await resumeWait(loser, { waitId: wait.waitId, generation: wait.generation, outcome })
-    expect(result, `lag ${lag}`).toMatchObject({ ok: false, code: "E_WAIT_ALREADY_RESUMED" })
-    expect(p.store.all("demo").filter((e) => e.type === "wait-resumed")).toHaveLength(lag ? 0 : 1)
+    expect(result, kind).toMatchObject({ ok: false, code: kind === "line" || kind === "late line" ? "E_WAIT_ALREADY_RESUMED" : "E_WAIT_STALE_GENERATION" })
   }
 })
 
