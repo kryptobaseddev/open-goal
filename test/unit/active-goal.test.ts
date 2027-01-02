@@ -7,7 +7,7 @@ import { activeGoalForSession, type ActiveGoal } from "../../src/cli/status"
 import { runTick } from "../../src/cli/tick"
 import { parseContract } from "../../src/contract/parse"
 import { resetContractProvider } from "../../src/contract/provider"
-import { HARNESS_NAMES, STOP_NAMES_SESSION, type HarnessName } from "../../src/engine/harness"
+import { HARNESS_NAMES, STOP_NAMES_SESSION, tickAdapter, type HarnessName } from "../../src/engine/harness"
 import { budgetUse, initialRun, type RunState } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
 
@@ -69,11 +69,12 @@ function snapshot(root: string): Map<string, { run?: string; ledger?: string }> 
 }
 
 /** The probe's answer and the state the tick's own outcome implies for the same Stop. */
-async function both(root: string, session: string | undefined) {
-  const probe = activeGoalForSession({ sessionId: session ?? "", root })
+async function both(root: string, session: string | undefined, provider = ENV.CLEO_HOOK_PROVIDER) {
+  const env = { ...ENV, CLEO_HOOK_PROVIDER: provider }
+  const probe = activeGoalForSession({ sessionId: session ?? "", root, harness: tickAdapter(env).identity().name })
   const before = snapshot(root)
   const payload = JSON.stringify(session ? { hook_event_name: "Stop", session_id: session } : { hook_event_name: "Stop" })
-  const result = await runTick(payload, { projectRoot: root, env: ENV })
+  const result = await runTick(payload, { projectRoot: root, env })
   const stdout = result.stdout.trim()
   const after = snapshot(root)
   const driven = [...after].find(([slug, files]) => files.run !== before.get(slug)?.run)?.[0]
@@ -84,8 +85,8 @@ async function both(root: string, session: string | undefined) {
   return { probe, expected, driven, prior, result }
 }
 
-async function agrees(root: string, session: string | undefined, expected: ActiveGoal["state"], slug?: string) {
-  const { probe, expected: fromTick, driven, prior } = await both(root, session)
+async function agrees(root: string, session: string | undefined, expected: ActiveGoal["state"], slug?: string, provider?: string) {
+  const { probe, expected: fromTick, driven, prior } = await both(root, session, provider)
   expect(fromTick).toBe(expected)
   expect(probe.state).toBe(expected)
   expect(probe.active).toBe(expected === "active")
@@ -158,15 +159,26 @@ describe("activeGoalForSession agrees with the tick on the session binding (T355
 
   test("a Stop naming no session drives the only live goal of a harness that may name none, never one of several and never a goal whose harness always names its session (T457)", async () => {
     const harness = (name: HarnessName) => ({ harness: { name, version: null, capabilities: null }, bound: { harness: name, sessionID: "ses_x", at: 1 } })
+    // The Stop here comes from a hook that names no harness (CLEO_HOOK_PROVIDER unset), so only the goal's own harness decides.
     for (const name of HARNESS_NAMES.filter((each) => each !== "opencode")) {
       const always = STOP_NAMES_SESSION.has(name)
-      await agrees(project([{ slug: "only", over: harness(name) }]), undefined, always ? "none" : "active", always ? undefined : "only")
+      await agrees(project([{ slug: "only", over: harness(name) }]), undefined, always ? "none" : "active", always ? undefined : "only", "")
     }
-    await agrees(project([{ slug: "legacy", over: { harness: undefined } }]), undefined, "active", "legacy")
-    await agrees(project([{ slug: "old", over: { ...harness("unknown"), updatedAt: 10 } }, { slug: "new", over: { ...harness("unknown"), updatedAt: 20 } }]), undefined, "none")
-    await agrees(project([{ slug: "claude", over: harness("claude") }, { slug: "hermes", over: harness("hermes") }]), undefined, "none")
+    await agrees(project([{ slug: "legacy", over: { harness: undefined } }]), undefined, "active", "legacy", "")
+    await agrees(project([{ slug: "old", over: { ...harness("unknown"), updatedAt: 10 } }, { slug: "new", over: { ...harness("unknown"), updatedAt: 20 } }]), undefined, "none", undefined, "")
+    await agrees(project([{ slug: "claude", over: harness("claude") }, { slug: "hermes", over: harness("hermes") }]), undefined, "none", undefined, "")
     const { result } = await both(project([{ slug: "only", over: harness("claude") }]), undefined)
     expect(result).toEqual({ stdout: "", exit: 0 })
+  })
+
+  test("a Stop naming no session from a harness whose Stop always names one drives nothing, also a goal recorded as unknown or unrecorded (T458)", async () => {
+    const recorded = (name: HarnessName) => ({ harness: { name, version: null, capabilities: null }, bound: { harness: name, sessionID: "ses_x", at: 1 } })
+    for (const provider of ["claude-code", "codex"]) {
+      for (const over of [recorded("unknown"), recorded("hermes"), { harness: undefined }]) {
+        const probe = await agrees(project([{ slug: "only", over }]), undefined, "none", undefined, provider)
+        expect(probe.reason).toBe("no live goal for this session")
+      }
+    }
   })
 
   test("no store, ended runs and an OpenCode-driven run are none: the tick does nothing", async () => {

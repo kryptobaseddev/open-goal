@@ -11,6 +11,9 @@
 
 ### Fixed
 
+- **A worker command or a Stop that names no session no longer acts on another session's goal (T458).**
+  - `claim`, `progress`, `block` and `unblock` with no `--session` and no harness session variable fell back to the only live run even when it recorded another session. They now refuse it and name the fix, as the MCP tools already did.
+  - A Stop that names no session drove the only live goal whose recorded harness may name none (T457), even when the Stop came from Claude Code or Codex, whose Stops always name their session. The harness the Stop comes from now decides too, and `activeGoalForSession` takes it as `harness` and agrees.
 - **Rests cost no turns, a clock set back stops no count, and refused writes say so (T447).**
   - A goal that only rested (on a blocker, for another goal, or on a wait) spent a turn of its budget at every Stop, so after six rests it ended as `budget_limited`. Now a Stop that finds the goal resting or waiting counts as a rest turn (`restTurns`), which the turn budget does not count. The Stop that starts a rest did work and counts as before, and so does a Stop after progress was recorded for the goal. A split does not charge a goal's rest turns, and a combine keeps them as rest turns. `status` shows `restTurns` beside `turn`, so the two do not seem to contradict each other.
   - An `activeSince` later than now, after a clock correction, is set to now, so the wall count goes on instead of standing until the clock catches up.

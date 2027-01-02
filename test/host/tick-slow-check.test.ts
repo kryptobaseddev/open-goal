@@ -87,7 +87,7 @@ describe.each(RUNNERS)("a slow check cannot outlive the tick's deadline (T212, %
     const first = await ocg(p.root, ["tick"], stop)
     expect(JSON.parse(first.stdout).decision).toBe("block")
     writeFileSync(join(p.root, "proof.txt"), "status: ok\n")
-    const claim = await ocg(p.root, ["claim", "--summary", "ran the slow check and wrote proof.txt", "--evidence", "C1=it printed done", "--evidence", "C2=proof.txt exists"])
+    const claim = await ocg(p.root, ["claim", "--summary", "ran the slow check and wrote proof.txt", "--evidence", "C1=it printed done", "--evidence", "C2=proof.txt exists", "--session", "ses_worker"])
     expect(JSON.parse(claim.stdout)).toMatchObject({ ok: true, slug: SLUG })
 
     const started = Date.now()

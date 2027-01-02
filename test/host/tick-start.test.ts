@@ -114,7 +114,7 @@ describe.each(RUNNERS)("ocg start: a goal starts through the runtime (T213, %s)"
     expect(JSON.parse(first.stdout).decision).toBe("block") // the kickoff keeps the agent on the goal
 
     writeFileSync(join(p.root, "proof.txt"), "status: ok\n")
-    const claim = await ocg(p.root, ["claim", "--summary", "wrote proof.txt", "--evidence", "C1=proof.txt exists", "--evidence", "C2=status: ok"])
+    const claim = await ocg(p.root, ["claim", "--summary", "wrote proof.txt", "--evidence", "C1=proof.txt exists", "--evidence", "C2=status: ok", "--session", "ses_worker"])
     expect(JSON.parse(claim.stdout)).toMatchObject({ ok: true, slug: SLUG })
 
     const last = await ocg(p.root, ["tick"], stop)
