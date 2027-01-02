@@ -23,7 +23,9 @@ export type RunWait = GoalExternalWait | LegacyWait
 
 export const WAIT_KINDS: readonly GoalExternalWaitKind[] = ["timer", "ci", "pr", "review", "issue", "mbx", "release", "decision", "check", "task"]
 /** T454: the kinds this host can evaluate. A wait of another kind would only end as an error, so it is not registered. */
-export const EVALUATED_KINDS = WAIT_KINDS.filter((kind) => kind !== "mbx" && kind !== "decision")
+export const EVALUATED_KINDS = WAIT_KINDS.filter((kind) => kind !== "mbx")
+/** T455: the evidence a postponing decision answer starts with; resumeWait keeps such a goal open and idle instead of running it. */
+export const POSTPONED = "postponed by the owner: "
 export const TASK_STATUSES: readonly TaskStatus[] = ["pending", "active", "blocked", "done", "cancelled", "archived", "proposed"]
 /** goal_wait's timer cadence (and the default the design agreed for host-written descriptors). */
 export const DEFAULT_CADENCE: GoalWaitCadence = { minIntervalMs: 10_000, maxIntervalMs: 3_000_000, factor: 2 }
@@ -100,7 +102,11 @@ export function validateDescriptor(input: unknown, run: RunState, now = Date.now
       case "issue": return need(text("ref") && repo() && oneOf("awaits", ["closed", "reopened"]), "ref, repository, awaits closed|reopened")
       case "mbx": return need(text("ref") && oneOf("refKind", ["thread", "message"]) && oneOf("awaits", ["reply", "ack"]), "ref, refKind thread|message, awaits reply|ack")
       case "release": return need(repo() && text("tag", 200), "repository and tag")
-      case "decision": return need(text("decisionId", 128), "decisionId")
+      case "decision": {
+        const labels = (value: unknown) => value === undefined || (Array.isArray(value) && value.every((label) => typeof label === "string" && label.trim().length > 0 && label.length <= 200))
+        const lists = d.onOption === undefined || (typeof d.onOption === "object" && d.onOption !== null && !Array.isArray(d.onOption) && Object.keys(d.onOption).every((key) => key === "resolve" || key === "postpone") && labels(d.onOption.resolve) && labels(d.onOption.postpone))
+        return need(text("decisionId", 128) && lists, "decisionId (and onOption, when given, as {resolve?: [labels], postpone?: [labels]})")
+      }
       case "check": return need(repo() && text("checkName", 200) && text("headSha", 80) && oneOf("awaits", ["success", "completed"]), "repository, checkName, headSha, awaits success|completed")
       case "task": return need(text("ref", 64) && Array.isArray(d.awaits) && d.awaits.length > 0 && d.awaits.every((s: unknown) => TASK_STATUSES.includes(s as TaskStatus)), `ref and a non-empty awaits of ${TASK_STATUSES.join("|")}`)
     }
@@ -432,8 +438,21 @@ export async function evaluateWait(wait: GoalExternalWait, exec: WaitExec = runO
         if (r.exit === 1 && /"unmet"|\bunmet\b/.test(r.stdout)) return wait.awaits === "any-verdict" ? { state: "terminal", outcome: "resolved", evidence } : { state: "terminal", outcome: "failed", evidence }
         return r.exit === 1 ? { state: "pending" } : { state: "pending", error: tailOf(r) }
       }
-      case "decision":
-        return unsupported("this cleo has no decision lookup to read a decision wait")
+      case "decision": {
+        // T455: the owner's answer, as cleo ask show gives it; anything else (no answer yet, an agent's answer) keeps waiting.
+        const r = await run([bins.cleo, "ask", "show", wait.decisionId])
+        const body = r.exit === 0 ? json(r.stdout) : undefined
+        if (!body) return { state: "pending", ...(r.exit === 0 ? { error: "cleo ask show printed no JSON" } : r.exit === 4 ? {} : { error: tailOf(r) }) }
+        const data = (body as { data?: Record<string, any> }).data ?? {}
+        const option = typeof data.answer?.option === "string" ? data.answer.option : undefined
+        if (!option || data.answeredBy !== "owner") return { state: "pending" }
+        const note = typeof data.answer?.note === "string" ? data.answer.note : typeof data.note === "string" ? data.note : undefined
+        const said = [`decision ${wait.decisionId} answered "${option}" by the owner`, ...(note ? [`note: ${note.slice(0, 500)}`] : [])]
+        const lists = wait.onOption
+        if (lists?.postpone?.includes(option)) return { state: "terminal", outcome: "cancelled", evidence: [`${POSTPONED}${said[0]}`, ...said.slice(1)] }
+        const listed = !lists || (!lists.resolve && !lists.postpone) || lists.resolve?.includes(option)
+        return { state: "terminal", outcome: "resolved", evidence: listed ? said : [...said, `"${option}" is in neither onOption list; taken as resolve`] }
+      }
       case "mbx":
         return unsupported("AgentMBX waits are not evaluated by this host yet")
       default:
@@ -760,7 +779,10 @@ export async function resumeWait(ports: WaitPorts, request: { waitId: string; ge
       // T459: nobody works yet when a rest ends on a Stop harness without a driver.
       if ((restsOnBlocker(target) || restsOnOrder(target)) && !target.driver && !opencodeDriven(target, lines)) target.unattended = true
       target.wait = undefined
-      setStatus(target, "running", `wait ${waitId} ${outcome.outcome}`, now)
+      // T455: the owner postponed the work: the goal stays open and idle, paused as the owner's, and nothing runs it again.
+      const postponed = wait.kind === "decision" && outcome.outcome === "cancelled" && outcome.evidence?.[0]?.startsWith(POSTPONED)
+      if (postponed) setStatus(target, "paused", `${outcome.evidence![0]} (wait ${waitId}); the owner resumes it when the time has come`, now)
+      else setStatus(target, "running", `wait ${waitId} ${outcome.outcome}`, now)
       target.activity = undefined
       won = ports.write(target, [{ type: "wait-resumed", waitId, generation, outcome }])
       if (won) return { ok: true, run: target, wait, outcome }
@@ -803,6 +825,8 @@ export function resumeNote(wait: GoalExternalWait, outcome: GoalWaitOutcome): st
  *  engine (in-process, or when it next loads the run); a Stop harness without a driver continues on its next prompt. */
 export function continueAfterResume(input: { store: Store; root: string; run: RunState; wait: GoalExternalWait; outcome: GoalWaitOutcome; env?: Record<string, string | undefined>; drive?: Drive }): { via: "drive"; pid?: number; error?: string } | { via: "opencode" | "none" } {
   const { store, run, wait, outcome } = input
+  // T455: a postponed goal is not continued: it waits for the owner.
+  if (run.status !== "running") return { via: "none" }
   if (run.driver) {
     const prompt = resumeNote(wait, outcome)
     let promptFile: string

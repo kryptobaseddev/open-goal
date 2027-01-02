@@ -200,6 +200,11 @@ export interface GoalDecisionWait extends GoalWaitBase {
   kind: 'decision';
   /** Stable CLEO decision identity. */
   decisionId: string;
+  /**
+   * T455: which of the owner's option labels resolve the wait and which postpone the work. Without lists every owner answer
+   * resolves; with them, a postponing answer ends the wait and keeps the goal open and idle, and an answer in neither list resolves.
+   */
+  onOption?: { resolve?: readonly string[]; postpone?: readonly string[] };
 }
 
 /** A wait on a named check at an exact source revision. */
