@@ -21,6 +21,7 @@ import { applyWait, isExternalWait, restForOrder, timerWait, waitLine, waitUntil
 import { ownerStall } from "./owner-stall"
 import { parseMessageId } from "./peer-transport"
 import { type RecordInputs, recordTurn, unseenFingerprint } from "./tick-record"
+import { withRunSession } from "./worker-commands"
 import { CONTINUATION_DRIVER_ENV, declaredDriver, STOP_NAMES_SESSION, tickAdapter, type ContinuationDriver, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
 import { breakStale, claim, removeIfSame, startedAfter } from "./lineage-store"
 import { resolveStoreRoots } from "./store-root"
@@ -372,7 +373,8 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   // tick and the in-process path share the mechanism as well as the decision.
   // T401: a driver surface starts the detached reporter that types the prompt into the worker's terminal once it is idle,
   // and holds the session ({"final":false}), so CLEO's dispatcher runs nothing else on this Stop and the harness's own Stop ends.
-  const block = (tail: TailKind, reason: string, run: RunState): string => {
+  const block = (tail: TailKind, said: string, run: RunState): string => {
+    const reason = withRunSession(said, run)
     const surface = adapter.continuation(tail, reason)
     if (surface.kind === "driver") return drive(surface.driver, tail, reason, run)
     if (surface.kind !== "stop-block") throw new Error(`${adapter.name} cannot continue a session through the Stop dispatcher`)

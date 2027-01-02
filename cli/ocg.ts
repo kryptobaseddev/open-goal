@@ -602,7 +602,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
   // Codex launched from a Claude Code shell inherits CLAUDE_CODE_SESSION_ID and also exports CODEX_THREAD_ID, and its
   // claim must resolve its Codex session (or refuse as ambiguous), never another run's session. Without a declared
   // harness, distinct session variables at once are refused with the fix (--session or CLEO_HOOK_PROVIDER); without any
-  // session, a single live run may be claimed and several are refused rather than guessed.
+  // session, a single live run may be claimed only when it records no session (T458), and several are refused rather than guessed.
   const explicit = flag("--session")?.trim() || undefined
   const declaredHarness = tickAdapter(process.env).identity().name
   const envPick = harnessSessionFromEnv(declaredHarness)
@@ -642,7 +642,7 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
     // T345/T348 review: a declared harness whose own session variable is unset (Kimi always; Codex with only an inherited
     // CLAUDE_CODE_SESSION_ID; Claude Code with only CODEX_THREAD_ID; or any other declared harness with a foreign session
     // variable in the environment) must never fall back to the only live run when that run is bound to another session;
-    // refuse it and name the fix. With no session variable set at all the single-run fallback stays as main had it.
+    // refuse it and name the fix. With no session variable set at all the single run is taken only when it records no session (T458, below).
     const foreignSessionEnv = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "PI_SESSION_ID", "T3CODE_THREAD_ID"].some((key) => (process.env[key] ?? "").trim())
     if (states.length === 1 && states[0]!.bound && (declaredHarness === "kimi" || (declaredHarness !== "unknown" && foreignSessionEnv))) {
       const bound = states[0]!
