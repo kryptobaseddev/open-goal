@@ -2,14 +2,6 @@
 
 ## Unreleased
 
-### Notes
-
-- Work in a session while its goal rests, and the first turn after a rest up to its first report, is not charged to the wall budget (T459, T458).
-- Known limit (T462): a verifier round with a real `claude` or `codex` that outlives its Stop has not been seen yet; both real runs so far ended within their first Stop.
-
-### Fixed
-
-- **A take-over that was slow but not killed no longer hides the Stop before its ledger line (T458).** A rebinding that names its take-over time counts from that time, not only a recovered one. An owner rebind, or a rebinding by an older version, counts from its own line, and the latest rebinding wins.
 ### Added
 
 - **A goal can wait for the owner's decision, or for a mail to be acknowledged (T455).**
@@ -19,6 +11,7 @@
 
 ### Fixed
 
+- **A take-over that was slow but not killed no longer hides the Stop before its ledger line (T458).** A rebinding that names its take-over time counts from that time, not only a recovered one. An owner rebind, or a rebinding by an older version, counts from its own line, and the latest rebinding wins.
 - **The contract copy follows @cleocode/core 2027.1.2, and the worker's every-turn commands do not pay for it (T467).**
   - The system block and tail note now name `.cleo/goals` when no folder is given, as core does since 2027.1.2. Every caller passes the folder its goal lives in, so a goal in `.opencode/goals` still names its own.
   - The pinned core moves to 2027.1.2. It takes about half a second to import, against 0.14 s before, so `progress`, `claim`, `block` and `unblock` now use the bundled contract as `tick` and `status` do. Contract parity proves the bundled copy equal, and a lock core wrote is still accepted.
@@ -34,6 +27,13 @@
 - **An untracked file that was there before the run started no longer counts as a change to a protected path (T448, #261).** Verification counted every untracked file under a protected path as modified, so with `protect: .cleo/**` the files `cleo init` leaves there failed every claim and the goal could never pass. An untracked file that the base commit does not have, whose ctime and mtime both lie before the work began, is now left out. The work began at the run's start, or for a goal made by a split or combine at its oldest source's start, which the run now carries as `base.startedAt`. One created or changed after that still counts, also with its mtime set back, since that moves its ctime, and so does a tracked file taken out of git with `git rm --cached`. Documented limits: a folder moved into a protected path keeps its files' old times, and a system clock set back during the run.
 - **A worktree folder renamed away and back while git runs no longer leaves a stale kept answer (T386, #259).** The process memo keeps git's worktree listing, rev-parse and attribute answers only when what they rest on reads the same before and after git ran; a real path that resolves the same afterwards could still have moved during the run (an ancestor of the git directory, the common directory or a linked worktree's gitdir target renamed away and back, or a symlink on the way swapped and restored), and git's output then named the moved path. Each of those paths' ancestors is now lstat'd before and after the run, along the path as written and along its real path, and a folder whose inode changed, whose ctime moved without its mtime, or whose ctime moved while the folder above it changed its names (a rename), and a symlink that changed at all, keep nothing. A name added to or removed from an ancestor, such as the temp or home folder, moves both and still keeps the answer. The ancestry is compared only around a run, never on reuse.
 - **The Stop bench passes again with a current CLEO installed (T464, #260).** `scripts/bench-cleo-stop.ts` failed with "the priming Stop kept no probe.json" on every path, also on T381's own head. The cause was not in open-goal: the installed CLEO's Stop hook, which the bench's CLEO column runs, now writes its database, the goal copy and its lock in the fixture's `.cleo`, and a background CLEO process keeps rewriting the lock, so every later Stop of every other path fell inside the racy window and no probe was kept. The CLEO column now runs in a repository of its own, built the same way with the `.cleo/.gitignore` `cleo init` leaves. It also prints how many of its `active-probed` samples answered from the probe: 1 of 21 in the README run, because CLEO's writes in `.cleo` make the probe miss through CLEO's hook. The README Stop cost table is re-measured with T386 in: the warm active-goal turn whose probe misses takes 25.0 ms (103.8x) and a would-pause Stop 17.2 ms (127.5x).
+
+### Notes
+
+- Work in a session while its goal rests, and the first turn after a rest up to its first report, is not charged to the wall budget (T459, T458).
+- Known limit (T462): a verifier round with a real `claude` or `codex` that outlives its Stop has not been seen yet; both real runs so far ended within their first Stop.
+- Correction to 0.16.3 (T456): only the pause names `cleo-goal resume <slug>`; the warning turn before it says that a progress note counts too.
+- Known limit (T458): CLEO's Stop dispatcher hands over an empty payload for a Stop above 1 MiB, so that turn end drives nothing.
 
 ## 0.17.0 — 2027-01-01
 
