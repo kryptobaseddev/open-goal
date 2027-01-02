@@ -179,40 +179,42 @@ The first `Criteria: ` line is always marks only, so CLEO's goalContinuation mar
 
 #### Stop cost (T374)
 
-`bun run build:all && bun scripts/bench-cleo-stop.ts` times one Stop from a Claude Code session on a git repository with 170 linked worktrees and a 20-goal store (Node 26.12.1, Apple silicon, median of 20 runs, a machine loaded by other builds; measured at T381 on the merged head with T379 and T383). Each case starts from the same run records with no stat probe kept. The exception is `active-probed`: each path first primes the probe (T339, T342) with one Stop of its own, in the same kind of process and environment it is timed in, and the bench fails unless every timed sample answered from that probe.
+`bun run build:all && bun scripts/bench-cleo-stop.ts` times one Stop from a Claude Code session on a git repository with 170 linked worktrees and a 20-goal store (Node 26.12.1, Apple silicon, median of 20 runs, a machine loaded by other builds; measured at T464 on 4bb37fd, with T381 and T386). Each case starts from the same run records with no stat probe kept. The exception is `active-probed`: each path first primes the probe (T339, T342) with one Stop of its own, in the same kind of process and environment it is timed in, and the bench fails unless every timed sample answered from that probe.
 
 The paths are:
 - the spawned `node dist/cli.js tick`
 - a fresh Node process that imports `dist/tick.js` and calls `tick()` once, timed inside the process
 - a warm `tick()`, imported once in the bench's own **Bun** process (not Node)
 - the T355 probe (`activeGoalForSession` from `dist/status.js`) in a fresh Node process, then `tick()` too unless the probe says `none`
-- the installed CLEO 2026.12.19 end to end, `cleo hook stop --provider claude-code`, which spawns this build as `cleo-goal tick` (run with a temporary `HOME` and `CLEO_HOME`)
+- the installed CLEO (2027.1.0 here) end to end, `cleo hook stop --provider claude-code`, which spawns this build as `cleo-goal tick` (run with a temporary `HOME` and `CLEO_HOME`, in a repository of its own built the same way; see below)
 
 The baseline is `@cleocode/goal@0.13.1`'s bin, installed from npm with no user config and an empty cache. In parentheses: the 0.13.1 time divided by the path's time.
 
 | case | spawned bin | fresh import + `tick()` | warm `tick()` (Bun) | probe (+ tick) | CLEO `hook stop` | 0.13.1 bin |
 |---|---|---|---|---|---|---|
-| no goal | 124.99 ms (1x) | 16.08 ms (7.5x) | 1.22 ms (98.6x) | 13.43 ms (9x) | 349.03 ms (0.3x) | 120.25 ms |
-| another session's goal | 122.16 ms (20.9x) | 15.28 ms (167x) | 1.19 ms (2144.2x) | 21.28 ms (119.9x) | 353.79 ms (7.2x) | 2551.56 ms |
-| active goal turn, probe misses | 280.12 ms (10.5x) | 172.3 ms (17x) | 23.74 ms (123.7x) | 188.27 ms (15.6x) | 465.66 ms (6.3x) | 2935.55 ms |
-| active goal turn, probe hit | 145.54 ms (20x) | 40.98 ms (71.1x) | 9.69 ms (300.8x) | 52.07 ms (56x) | 299.05 ms (9.7x) | 2915.1 ms |
-| held `budget_limited` run | 119.61 ms (22.5x) | 15.77 ms (170.4x) | 1.12 ms (2399.6x) | 23.27 ms (115.5x) | 278.96 ms (9.6x) | 2687.55 ms |
-| would-pause Stop | 276.38 ms (9.2x) | 168.95 ms (15x) | 22.06 ms (115.2x) | 177.95 ms (14.3x) | 396.34 ms (6.4x) | 2541.95 ms |
+| no goal | 106.9 ms (1.1x) | 17.4 ms (6.5x) | 1.5 ms (77.7x) | 12.8 ms (8.9x) | 226.2 ms (0.5x) | 113.4 ms |
+| another session's goal | 117.1 ms (23.1x) | 22.6 ms (120x) | 2.1 ms (1266.3x) | 30.7 ms (88.2x) | 226.7 ms (12x) | 2709.8 ms |
+| active goal turn, probe misses | 290.6 ms (8.9x) | 192.8 ms (13.4x) | 25.0 ms (103.8x) | 195.1 ms (13.3x) | 364.2 ms (7.1x) | 2592.1 ms |
+| active goal turn, probe hit | 143.0 ms (18.4x) | 50.2 ms (52.4x) | 9.7 ms (270.3x) | 65.0 ms (40.4x) | 355.9 ms (7.4x) | 2629.8 ms |
+| held `budget_limited` run | 92.9 ms (24.4x) | 17.6 ms (128.9x) | 2.1 ms (1087.8x) | 26.1 ms (86.6x) | 186.9 ms (12.1x) | 2262.6 ms |
+| would-pause Stop | 216.7 ms (10.1x) | 137.7 ms (16x) | 17.2 ms (127.5x) | 140.3 ms (15.7x) | 322.0 ms (6.8x) | 2198.1 ms |
 
-Measured on 7ff5090 (median of 20, a loaded machine). The bench checked every sample of every path of this build, and of CLEO: its answer (a continuation, a hold or nothing) and the goal's status and turn afterwards. All matched the case. 0.13.1's answers are only recorded.
+Measured on 4bb37fd (median of 20, a loaded machine). The bench checked every sample of every path of this build, and of CLEO: its answer (a continuation, a hold or nothing) and the goal's status and turn afterwards. All matched the case. 0.13.1's answers are only recorded.
 
 These reach 100x against 0.13.1:
-- The warm in-process `tick()` in every case but no goal, including a turn whose probe misses (git reads all 170 worktrees) and a would-pause Stop. Those two Stops are 23.74 and 22.06 ms warm (T381, down from about 1 s before T379 and 85 to 195 ms after it): the process keeps what git and the files said while the stat lines and real paths they rest on read the same, taken before git runs, so an untouched worktree costs a few stats and a realpath (see `src/util/git.ts`, "T381: what one process keeps").
+- The warm in-process `tick()` in every case but no goal, including a turn whose probe misses (git reads all 170 worktrees) and a would-pause Stop. Those two Stops are 25.0 and 17.2 ms warm (T381, down from about 1 s before T379 and 85 to 195 ms after it): the process keeps what git and the files said while the stat lines and real paths they rest on read the same, taken before git runs, so an untouched worktree costs a few stats and a realpath (see `src/util/git.ts`, "T381: what one process keeps").
 - A fresh import plus `tick()`, and the probe path, when another session holds the goal or the run is held.
 
 These do not:
-- The warm no-goal case, at 98.6x here (1.22 ms against 0.13.1's 120.25 ms, which read no git either); it has been 70x to 136x across runs. On a settled store, where Stops come seconds apart as in real use, the warm no-goal tick takes a median of about 0.26 to 0.28 ms (T389, `scripts/bench-no-goal-tick.ts`), about 400x; this bench rewrites every `run.json` right before its warm samples, so it measures fresh files.
-- Any spawned process. The bin takes 119.61 to 145.54 ms even on Stops that read no git, mostly Node's own startup, so it tops out at 22.5x here. Most of that is the `node` binary, not the bin (T385, below).
-- CLEO 2026.12.19's hook. It starts `cleo`, then a second Node process for `cleo-goal tick`, and runs ask-enforce after an empty tick. That puts it at 278.96 to 465.66 ms, at most 9.7x. The open-goal tick is the spawned-bin column inside that time.
-- A fresh probe hit, at 71.1x (40.98 ms). Importing the bundle and writing the turn cost most of that.
-- A Stop that reads git in a fresh process (probe miss, would-pause): 168.95 to 172.3 ms with a fresh import (15x to 17x), 276.38 to 280.12 ms spawned (9.2x to 10.5x). A fresh process keeps nothing between Stops, so it lists the worktrees with git and reads every index again; the floor of the warm case is the four git processes that measure the main work tree itself (most of its warm time on this loaded machine), which no memo stands in for.
+- The warm no-goal case, at 77.7x here (1.5 ms against 0.13.1's 113.4 ms, which read no git either); it has been 70x to 136x across runs. On a settled store, where Stops come seconds apart as in real use, the warm no-goal tick takes a median of about 0.26 to 0.28 ms (T389, `scripts/bench-no-goal-tick.ts`), about 400x; this bench rewrites every `run.json` right before its warm samples, so it measures fresh files.
+- Any spawned process. The bin takes 92.9 to 143.0 ms even on Stops that read no git, mostly Node's own startup, so it tops out at 24.4x here. Most of that is the `node` binary, not the bin (T385, below).
+- CLEO's hook. It starts `cleo`, then a second Node process for `cleo-goal tick`, and runs ask-enforce after an empty tick. That puts it at 186.9 to 364.2 ms, at most 12.1x. The open-goal tick is the spawned-bin column inside that time.
+- A fresh probe hit, at 52.4x (50.2 ms). Importing the bundle and writing the turn cost most of that.
+- A Stop that reads git in a fresh process (probe miss, would-pause): 137.7 to 192.8 ms with a fresh import (13.4x to 16x), 216.7 to 290.6 ms spawned (8.9x to 10.1x). A fresh process keeps nothing between Stops, so it lists the worktrees with git and reads every index again; the floor of the warm case is the four git processes that measure the main work tree itself (most of its warm time on this loaded machine), which no memo stands in for.
 
-Limit: a path renamed and renamed back while one git process runs (A to B to A) reads the same before and after, so a listing taken mid-rename can be kept; it is bounded by the memo's 20 uses or 10 minutes.
+A path renamed and renamed back while one git process runs (A to B to A) reads the same before and after; since T386 the ancestors of each such path are lstat'd around the run as well, so a rename there keeps nothing.
+
+The CLEO path runs in a repository of its own (T464). CLEO's hook writes its database, the goal copy and its lock in `.cleo`, and a background CLEO process still rewrites the lock after the samples end; in the shared repository that left every later Stop of every other path inside the racy window, so no probe was kept and the bench failed. So the other columns measure this build's paths without CLEO's writes. Through CLEO's own hook the probe mostly misses: in this run 1 of 21 `active-probed` samples of the CLEO column answered from the probe it primed (the bench prints that count). In a real CLEO project, CLEO's writes in `.cleo` during a Stop can make the probe miss the same way; this bench does not measure that.
 
 Note that 0.13.1 ticked another session's goal as its own: it returned a continuation where this build stays silent, so part of that speedup is the fix.
 

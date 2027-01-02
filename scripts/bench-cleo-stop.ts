@@ -100,18 +100,27 @@ try {
   const probeExport = existsSync(STATUS_JS) && typeof ((await import(STATUS_JS)) as Record<string, unknown>).activeGoalForSession === "function"
 
   // The repository: one commit, WORKTREES linked worktrees beside it, the goal store inside it.
-  const root = join(scratch, "repo")
+  // T464: the cleo path gets a repository of its own, built the same way. CLEO's Stop hook writes its database, the goal copy and its
+  // lock in .cleo, and a background CLEO process still rewrites the lock after its samples end; in a shared repository that made every
+  // later Stop of every other path racy, so no probe was ever kept. The paths of this build are thus measured without CLEO's writes.
+  // In a real CLEO project CLEO's hook runs in the same repository and its writes in .cleo can make the probe miss; this bench does not
+  // measure that.
+  const fixture = async (name: string) => {
+  const root = join(scratch, name)
   mkdirSync(root)
   writeFileSync(join(root, "src.txt"), "0\n")
   git(root, "init", "-q", "-b", "main")
   git(root, "add", ".")
   git(root, "commit", "-qm", "seed")
-  for (let i = 0; i < WORKTREES; i++) git(root, "worktree", "add", "-q", "--detach", join(scratch, "wt", `T${i}`))
+  for (let i = 0; i < WORKTREES; i++) git(root, "worktree", "add", "-q", "--detach", join(scratch, `wt-${name}`, `T${i}`))
   const STOP = JSON.stringify({ hook_event_name: "Stop", session_id: SESSION, cwd: root })
   if (STORE === "opencode") {
     mkdirSync(join(root, ".cleo"))
     writeFileSync(join(root, ".cleo", "goal-store.json"), `${JSON.stringify({ goalsDir: ".opencode/goals", archiveDir: ".opencode/goals-archive" })}\n`)
   }
+  // T464: .cleo as `cleo init` leaves it: everything in it but the tracked config is ignored.
+  mkdirSync(join(root, ".cleo"), { recursive: true })
+  writeFileSync(join(root, ".cleo", ".gitignore"), "*\n!.gitignore\n!goal-store.json\n!project-id\n!project.json\n")
   const store = new Store(root)
   const slugs = Array.from({ length: GOALS }, (_, i) => `goal-${String(i).padStart(2, "0")}`)
   const parsed = slugs.map((slug) => {
@@ -124,8 +133,7 @@ try {
 
   /** Writes every goal's run.json and ledger.jsonl back to the case's state. A quarter of the goals are finished; the
    *  other live ones are bound to their own sessions, each with a tick from that session on its ledger. */
-  let probed: Record<string, string> = {}
-  const reset = (name: Case) => {
+  const reset = (name: Case, probed: Record<string, string>) => {
     for (let i = 0; i < GOALS; i++) {
       const slug = slugs[i]!
       const mine = i === target && name !== "other-session"
@@ -155,6 +163,16 @@ try {
       if (mine && name === "active-probed") for (const [file, text] of Object.entries(probed)) writeFileSync(join(store.dir(slug), file), text)
     }
   }
+  return { root, STOP, store, slugs, parsed, fingerprint, target, reset, targetDir: () => store.dir(slugs[target]!) }
+  }
+  const main = await fixture("repo")
+  const own = cleoBin !== undefined && STORE === "opencode" ? await fixture("repo-cleo") : main
+  const { root, STOP } = main
+  /** The repository a path runs in. */
+  const fx = (path: Path) => (path === "cleo" ? own : main)
+  let probed: Record<string, string> = {}
+  /** Whether each active-probed sample through CLEO's hook answered from the probe it primed. */
+  const cleoProbeHits: boolean[] = []
 
   const stub = join(scratch, "cleo")
   writeFileSync(stub, `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(JSON.stringify({ success: false }))})\nprocess.exit(1)\n`)
@@ -166,7 +184,7 @@ try {
   symlinkSync(join(ROOT, "dist", "cli.js"), join(pathDir, "cleo-goal"))
   const home = join(scratch, "home")
   mkdirSync(home)
-  const cleoEnv = { ...gitEnv, HOME: home, CLEO_HOME: join(home, ".cleo"), CLAUDE_PROJECT_DIR: root, PATH: `${pathDir}:${gitEnv.PATH}`, OCGOAL_CLEO_BIN: stub }
+  const cleoEnv = { ...gitEnv, HOME: home, CLEO_HOME: join(home, ".cleo"), CLAUDE_PROJECT_DIR: own.root, PATH: `${pathDir}:${gitEnv.PATH}`, OCGOAL_CLEO_BIN: stub }
   const cleoVersion = (() => {
     if (!cleoBin) return null
     const out = spawnSync(cleoBin, ["--version"], { cwd: root, env: cleoEnv, encoding: "utf8" }).stdout.trim()
@@ -176,8 +194,8 @@ try {
       return out || null
     }
   })()
-  const node = (args: string[], input?: string, file = "node", withEnv: Record<string, string | undefined> = env) => {
-    const r = spawnSync(file, args, { cwd: root, env: withEnv, input, encoding: "utf8" })
+  const node = (args: string[], input?: string, file = "node", withEnv: Record<string, string | undefined> = env, cwd = root) => {
+    const r = spawnSync(file, args, { cwd, env: withEnv, input, encoding: "utf8" })
     if (r.status !== 0) throw new Error(`node ${args.slice(0, 2).join(" ")} exited ${r.status}: ${r.stderr}`)
     return r.stdout
   }
@@ -205,7 +223,7 @@ try {
     },
     cleo: async () => {
       const t = performance.now()
-      const out = node(["hook", "stop", "--provider", "claude-code"], STOP, cleoBin!, cleoEnv)
+      const out = node(["hook", "stop", "--provider", "claude-code"], own.STOP, cleoBin!, cleoEnv, own.root)
       return { ms: performance.now() - t, out }
     },
     baseline: async () => {
@@ -226,13 +244,13 @@ try {
     "budget-held": { out: "hold", status: "budget_limited", turn: 2 },
     "would-pause": { out: "hold", status: "paused", turn: 3 },
   }
-  const targetDir = () => store.dir(slugs[target]!)
   /** Throws unless this sample answered and left the run as the case requires; CLEO turns a hold or an empty tick into no output. */
   const check = (name: Case, path: Path, out: string) => {
     const want = EXPECT[name]
     const answer = kind(out)
     const wantAnswer = path === "cleo" && want.out !== "block" ? "empty" : want.out
     if (answer !== wantAnswer) throw new Error(`${name}/${path}: answered ${answer} (${JSON.stringify(out.slice(0, 200))}), expected ${wantAnswer}`)
+    const { store, slugs, target, targetDir } = fx(path)
     const run = store.readRun(slugs[target]!)
     if (run?.status !== want.status || run.turn !== want.turn) throw new Error(`${name}/${path}: left the run ${run?.status} at turn ${run?.turn}, expected ${want.status} at turn ${want.turn}`)
     if (name === "active-probed") {
@@ -244,7 +262,9 @@ try {
       } catch {
         hits = undefined
       }
-      if (hits !== 1) throw new Error(`active-probed/${path}: the sample did not answer from the primed probe (probe.json hits ${String(hits)}; files ${readdirSync(targetDir()).join(",")})`)
+      // T464: through CLEO's hook the probe may miss (CLEO writes in .cleo while the tick runs); that is recorded, not refused.
+      if (path === "cleo") cleoProbeHits.push(hits === 1)
+      else if (hits !== 1) throw new Error(`active-probed/${path}: the sample did not answer from the primed probe (probe.json hits ${String(hits)}; files ${readdirSync(targetDir()).join(",")})`)
     }
   }
 
@@ -262,15 +282,19 @@ try {
         // One Stop of this very path keeps the probe it built, in the process and environment the samples run in (a node shim may
         // rewrite PATH, which the probe key hashes); every sample starts from those bytes (no hits yet, inside its 10 minutes).
         probed = {}
-        reset("active-turn")
+        fx(path).reset("active-turn", probed)
         await sample[path]()
+        const targetDir = fx(path).targetDir
         probed = Object.fromEntries(readdirSync(targetDir()).filter((n) => n.startsWith("probe")).map((n) => [n, readFileSync(join(targetDir(), n), "utf8")]))
-        if (!probed["probe.json"]) throw new Error(`active-probed/${path}: the priming Stop kept no probe.json`)
+        if (!probed["probe.json"]) {
+          if (path !== "cleo") throw new Error(`active-probed/${path}: the priming Stop kept no probe.json`)
+          cleoProbeHits.push(false) // CLEO's writes in .cleo left no probe to answer from (recorded, see T464)
+        }
       }
       const answers = new Set<string>()
       const ms: number[] = []
       for (let i = 0; i <= RUNS; i++) {
-        reset(name)
+        fx(path).reset(name, probed)
         const s = await sample[path]()
         if (path === "baseline") answers.add(kind(s.out))
         else check(name, path, s.out)
@@ -298,7 +322,7 @@ try {
     node: spawnSync("node", ["--version"], { encoding: "utf8" }).stdout.trim(),
     baseline: { version: BASELINE, available: base.bin !== undefined, ...(base.reason ? { reason: base.reason } : {}) },
     store: STORE === "opencode" ? ".opencode/goals" : ".cleo/goals",
-    cleo: { available: cleoOn, bin: cleoBin ?? null, version: cleoVersion, ...(cleoBin && !cleoOn ? { reason: "CLEO 2026.12.19 runs no tick on a .cleo/goals store (--store cleo)" } : {}) },
+    cleo: { available: cleoOn, bin: cleoBin ?? null, version: cleoVersion, probeHits: cleoOn ? `${cleoProbeHits.filter(Boolean).length}/${cleoProbeHits.length}` : null, ...(cleoBin && !cleoOn ? { reason: "CLEO 2026.12.19 runs no tick on a .cleo/goals store (--store cleo)" } : {}) },
     probe: { available: probeExport, statusJs: STATUS_JS, ...(probeExport ? {} : { reason: "this dist/status.js has no activeGoalForSession export (T355 not merged)" }) },
     cases: results,
   }
@@ -313,6 +337,8 @@ try {
     if (!base.bin) console.log(`  baseline n/a: ${base.reason}`)
     if (!probeExport) console.log(`  probe n/a: ${result.probe.reason}`)
     console.log(`  store ${result.store}; cleo ${cleoOn ? `${cleoBin} ${cleoVersion}` : `n/a: ${result.cleo.reason ?? "no cleo on PATH"}`}; warm tick() runs in this bench's bun process`)
+    // T464: the cleo path runs in a repository of its own; through CLEO's hook its probe may miss, which this counts.
+    if (cleoOn) console.log(`  cleo hook: its own repository; active-probed samples that answered from the primed probe: ${result.cleo.probeHits}`)
     console.log(`  ${"case".padEnd(14)}${["spawned bin", "fresh import+tick()", "warm tick()", "probe (+tick)", "cleo hook stop", `${BASELINE} bin`].map((h) => h.padStart(22)).join("")}  output`)
     for (const name of CASES) {
       const row = results[name]
