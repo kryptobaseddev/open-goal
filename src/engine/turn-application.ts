@@ -42,7 +42,6 @@ export type LoopHost = {
   requestUnblock?(state: RunState, contract: Contract): Promise<void> | void
 }
 
-/** A prompt entered the session: ours (tagged) or the owner's (a steer). */
 /** The contract text this run is locked to; undefined when it cannot be read. */
 function lockedTextOf(store: Partial<Pick<Store, "lockedText">>, state: RunState): string | undefined {
   try {
@@ -52,6 +51,7 @@ function lockedTextOf(store: Partial<Pick<Store, "lockedText">>, state: RunState
   }
 }
 
+/** A prompt entered the session: ours (tagged) or the owner's (a steer). */
 export async function onEnqueued(host: LoopHost, state: RunState, data: any) {
   const meta = data.item?.payload?.metadata?.goal
   if (meta) return

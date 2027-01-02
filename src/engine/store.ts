@@ -537,10 +537,12 @@ export class Store {
     this.evidence(request.slug, request.runId, `amendment-${generation}-${request.id}`, {
       decisionId: request.id, generation, oldLock: request.lock, newLock: request.nextLock,
       by: request.appliedBy ?? "owner", ...(request.policyClasses ? { policyClasses: request.policyClasses } : {}), at: request.commit.acceptedAt, rationale: request.rationale,
+      // T465: the session the change was asked in.
+      ...(request.sessionID ? { actorSessionID: request.sessionID } : {}),
       ...request.diff, contract: request.nextText,
     })
     if (!this.recent(request.slug, 1000).some((e) => e.type === "amended" && e.decisionId === request.id))
-      this.ledger(request.slug, { type: "amended", decisionId: request.id, generation, oldLock: request.lock, newLock: request.nextLock, summary: request.diff.summary, contractProvider: contractProvider(), by: request.appliedBy ?? "owner", ...(request.policyClasses ? { policyClasses: request.policyClasses } : {}), ...(request.recovery ? { recovery: true } : {}) })
+      this.ledger(request.slug, { type: "amended", decisionId: request.id, generation, oldLock: request.lock, newLock: request.nextLock, summary: request.diff.summary, contractProvider: contractProvider(), by: request.appliedBy ?? "owner", ...(request.policyClasses ? { policyClasses: request.policyClasses } : {}), ...(request.recovery ? { recovery: true } : {}), ...(request.sessionID ? { actorSessionID: request.sessionID } : {}) })
     return result
   }
 

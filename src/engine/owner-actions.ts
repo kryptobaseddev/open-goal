@@ -37,7 +37,8 @@ export type OwnerActionHost = {
   executionRoot(contract: Contract | undefined): string
   admit(state: RunState, kind: PendingKind): Promise<unknown>
   verify(state: RunState, contract: Contract, source: "claim" | "owner"): Promise<unknown>
-  amendGoal(state: RunState, confirmed: boolean): Promise<string>
+  /** T465: `sessionID` is the session that asked, recorded with the change. */
+  amendGoal(state: RunState, confirmed: boolean, sessionID?: string): Promise<string>
   revertPolicyChange(state: RunState): OwnerActionResult
   reviewAmendment(sessionID: string, request: AmendmentRequest): Promise<string>
   /** Sends the composer amendment-interview prompt for the goal (an OpenCode prompt). */
@@ -165,7 +166,7 @@ export async function applyOwnerAction(host: OwnerActionHost, input: { sessionID
         return { ok: true, message: "Composer amendment interview started for the selected goal; no contract change or acceptance authorized." }
       }
       const confirmed = (arg?.split(/\s+/) ?? []).includes("confirm")
-      const message = await host.amendGoal(state, confirmed)
+      const message = await host.amendGoal(state, confirmed, sessionID)
       return { ok: message.startsWith("Amended") || message.startsWith("Proposed"), message }
     }
     case "revert":

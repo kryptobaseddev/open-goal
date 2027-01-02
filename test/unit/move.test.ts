@@ -784,4 +784,31 @@ describe("a combine keeps the owner's stall rule, and makes none (T444)", () => 
     expect(written(rule)).toMatchObject({ on_stall: "pause" })
     expect(ownerStallRule(written(rule))).toBe(true)
   }, 60_000)
+
+  test("the turns a goal rested are not charged by a split, and a combine keeps them as rest turns (T447)", () => {
+    const f = project({ a: goal("a") })
+    f.edit("a", (run) => { worked(run); run.restTurns = 6 })
+    expect(f.split(PLAN).json).toMatchObject({ ok: true })
+    // 40 turns, 10 counted of which 6 rested: 36 are left for 4 criteria, and b takes 2 of them
+    expect([f.contract("b").budget.turns, f.contract("a").budget.turns]).toEqual([18, 22])
+    const g = project({ a: goal("a"), b: goal("b") })
+    g.edit("a", (run) => { run.turn = 10; run.restTurns = 6 })
+    g.edit("b", (run) => { run.turn = 4; run.restTurns = 1 })
+    idle(g, "b")
+    expect(combine(g).json).toMatchObject({ ok: true })
+    expect([g.run("ab").turn, g.run("ab").restTurns]).toEqual([14, 7])
+  }, 60_000)
+
+  test("a level one source has and the other lacks is not written, so the combine widens nothing (T447)", () => {
+    const f = project({ a: goal("a", { more: "autonomy: {level: standard}\n" }), b: goal("b") })
+    idle(f, "b")
+    expect(combine(f).json).toMatchObject({ ok: true })
+    expect(written(f)?.level).toBeUndefined()
+    expect(f.contract("ab").autonomy.on_stall).toBe("pause")
+    // both with a level: the stricter one stands
+    const g = project({ a: goal("a", { more: "autonomy: {level: full}\n" }), b: goal("b", { more: "autonomy: {level: standard}\n" }) })
+    idle(g, "b")
+    expect(combine(g).json).toMatchObject({ ok: true })
+    expect(written(g)?.level).toBe("standard")
+  }, 60_000)
 })

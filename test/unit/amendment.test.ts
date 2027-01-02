@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { applyOwnerAction, type OwnerActionHost } from "../../src/engine/owner-actions"
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -130,8 +131,19 @@ test("accepted amendment recovers a torn contract/run write from its journal wit
     store.commitAmendment(approved) // replay/redo cannot duplicate generation
     expect(store.readRun(state.slug)?.amendments.filter((a) => a.status === "accepted")).toHaveLength(1)
     expect(store.recent(state.slug, 100).filter((e) => e.type === "amended")).toHaveLength(1)
+    // T465: the session the change was asked in is recorded with it
+    expect(store.recent(state.slug, 100).find((e) => e.type === "amended")).toMatchObject({ actorSessionID: "ses_owner" })
     expect(readFileSync(join(store.dir(state.slug), "evidence", state.runId, `contract-${state.lock}.yaml`), "utf8")).toBe(yaml)
     writeFileSync(store.contractPath(state.slug), yaml.replace("title: Review the marker", "title: An unrelated generation"))
     expect(() => store.commitAmendment(approved)).toThrow("changed outside the reviewed generation")
   } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test("/goal amend confirm hands the session that asked to the amendment, which records it (T465)", async () => {
+  const parsed = parseContract(yaml, { slug: "amend-demo" })
+  const state = initialRun(parsed.contract!, { sessionID: "ses_owner", runId: "r", lock: parsed.lock })
+  const asked: unknown[][] = []
+  const host = { amendGoal: async (...args: unknown[]) => { asked.push(args); return "Amended: x" } } as unknown as OwnerActionHost
+  expect(await applyOwnerAction(host, { sessionID: "ses_asking", action: "amend", arg: "confirm", state, contract: parsed.contract })).toMatchObject({ ok: true })
+  expect(asked).toEqual([[state, true, "ses_asking"]])
 })

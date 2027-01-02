@@ -174,6 +174,8 @@ export type GoalStatusJson = {
   /** T408: optional and additive; a waiting run's host-evaluated wait nobody is checking. */
   waitStall?: WaitStall
   turn: number
+  /** T447: of `turn`, the Stops that found the goal resting or waiting; the turn budget does not count them. Present only when there are any. */
+  restTurns?: number
   reason: string | null
   criteria: StatusCriterion[]
   /** T373: why `criteria` carries no text; absent when the locked contract was read. */
@@ -213,6 +215,8 @@ export type GoalStateJson = {
   lock: string | null
   harness: string | null
   turn: number | null
+  /** T447: of `turn`, the Stops that found the goal resting or waiting; the turn budget does not count them. Present only when there are any. */
+  restTurns?: number
   lastTick: { at: number; turn: number } | null
   holds: GoalHold[]
   steps: GoalPlanStep[] | null
