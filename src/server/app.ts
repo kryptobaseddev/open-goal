@@ -1709,7 +1709,9 @@ export class GoalApp {
   }
 
   /** Owner-approved amendment: propose, then confirm re-locks; evidence is kept for unchanged oracle semantics, changed ones reset to unknown. */
-  private async amendGoal(state: RunState, confirmed: boolean): Promise<string> {
+  private async amendGoal(state: RunState, confirmed: boolean, sessionID?: string): Promise<string> {
+    // T465: the session that asked is recorded with the change, as cleo-goal amend does.
+    const actor = sessionID ? { actorSessionID: sessionID } : {}
     const read = this.store.readContract(state.slug)
     if (!read) return `no contract on disk for ${state.slug}`
     if (!read.contract) return `goal.yaml for "${state.slug}" is invalid:\n${formatIssues(read.issues)}\nThe run keeps its current lock; fix goal.yaml and amend again.`
@@ -1735,7 +1737,7 @@ export class GoalApp {
     delete state.claim
     delete state.verdict
     if (!next.priority) delete state.priority
-    this.store.evidence(state.slug, state.runId, `amendment-${generation}-${at}`, { generation, oldLock, newLock: nextLock, at, by: "owner", summary, changed, added, removed, unchanged, contract: read.text })
+    this.store.evidence(state.slug, state.runId, `amendment-${generation}-${at}`, { generation, oldLock, newLock: nextLock, at, by: "owner", ...actor, summary, changed, added, removed, unchanged, contract: read.text })
     this.store.writeContractSnapshot(state.slug, state.runId, nextLock, read.text)
     // the in-memory contract cache must serve the amended contract from the next request on
     this.loaded.set(state.slug, { contract: next, lock: nextLock, text: read.text })
@@ -1743,7 +1745,7 @@ export class GoalApp {
     // `/goal resume` drives it. An amendment that leaves the limit spent keeps the run held.
     const resumes = resumeAfterBudgetAmend(state, next, at)
     this.persist(state, { announce: [
-      { type: "amended", turn: state.turn, generation, oldLock, newLock: nextLock, summary, contractProvider: contractProvider() },
+      { type: "amended", turn: state.turn, generation, oldLock, newLock: nextLock, summary, contractProvider: contractProvider(), ...actor },
       ...(resumes ? [{ type: "resumed", by: "owner amendment", lock: nextLock, turn: state.turn } as LedgerInput] : []),
     ] })
     this.emitUpdate(state)
@@ -2976,7 +2978,7 @@ export class GoalApp {
       executionRoot: (contract) => this.executionRoot(contract),
       admit: (state, kind) => this.admit(state, kind),
       verify: (state, contract, source) => this.verify(state, contract, source),
-      amendGoal: (state, confirmed) => this.amendGoal(state, confirmed),
+      amendGoal: (state, confirmed, sessionID) => this.amendGoal(state, confirmed, sessionID),
       revertPolicyChange: (state) => this.amendmentFlow.revertPolicyChange(state),
       reviewAmendment: (sessionID, request) => this.amendmentFlow.reviewAmendment(sessionID, request),
       startAmendmentInterview: (sessionID, slug) => this.goalIntent(sessionID, `amend the check for goal ${slug}; interview me about the change, then stage a validated diff with goal_propose_amendment. Do not edit the live contract or infer acceptance.`),
