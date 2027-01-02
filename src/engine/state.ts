@@ -387,14 +387,18 @@ export const pauseSaid = (run: Pick<RunState, "reason">): string => {
   return /\bby you\b|^owner sent/.test(reason) ? `paused by the owner (${reason})` : `paused and waits for a decision (${reason})`
 }
 
-/** T461: what the ledger holds since the session of this run got it: after the last start and the last rebinding. A recovered rebinding was written late,
- *  so it counts from the time of its take-over, and only when none came after that. */
+/** T461: what the ledger holds since the session of this run got it: after the last start and the last rebinding. A rebinding that
+ *  names its take-over time (takeoverAt) counts from that time, whether it was recovered late or only written late by a slow take-over:
+ *  a Stop between the take-over and its ledger line belongs to the new session. One without a time (an owner rebind, an older version)
+ *  counts from its line; the latest of them wins. */
 export function sinceBinding<E extends LedgerInput>(events: readonly E[], runId: string): E[] {
   const own = events.slice(events.findLastIndex((e) => e.type === "start" && e.runId === runId) + 1)
   const rebound = (e: E) => e.type === "rebound" && e.runId === runId
-  const at = own.findLastIndex((e) => rebound(e) && !e.recovered)
-  const late = Math.max(...own.filter((e) => rebound(e) && e.recovered).map((e) => Number(e.takeoverAt) || 0), 0)
-  return late > (own[at]?.t ?? 0) ? own.filter((e) => (e.t ?? 0) >= late) : own.slice(at + 1)
+  // T458: every rebinding from the moment it took effect: its takeoverAt when it names one, else the time of its line.
+  const from = (e: E) => Number(e.takeoverAt) || Number(e.t) || 0
+  const at = own.findLastIndex((e) => rebound(e) && !e.recovered && !e.takeoverAt)
+  const late = Math.max(...own.filter((e) => rebound(e) && (e.recovered || e.takeoverAt)).map(from), 0)
+  return late && late >= (own[at]?.t ?? 0) ? own.filter((e) => (e.t ?? 0) >= late) : own.slice(at + 1)
 }
 
 /** T367: the owner's resume transition on a stopped run (the engine and `ocg resume` share it). The caller has checked

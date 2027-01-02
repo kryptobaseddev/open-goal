@@ -2,8 +2,14 @@
 
 ## Unreleased
 
+### Notes
+
+- Work in a session while its goal rests, and the first turn after a rest up to its first report, is not charged to the wall budget (T459, T458).
+- Known limit (T462): a verifier round with a real `claude` or `codex` that outlives its Stop has not been seen yet; both real runs so far ended within their first Stop.
+
 ### Fixed
 
+- **A take-over that was slow but not killed no longer hides the Stop before its ledger line (T458).** A rebinding that names its take-over time counts from that time, not only a recovered one. An owner rebind, or a rebinding by an older version, counts from its own line, and the latest rebinding wins.
 - **An amendment made in OpenCode records the session that asked for it, as `cleo-goal amend` does (T465).** `/goal amend confirm` passes the owner's session, and an amendment accepted through the owner review records the session it was asked in, as `actorSessionID` on the `amended` ledger line and in the amendment evidence. The MCP server has no amend tool: owner acts stay on the owner surfaces.
 - **The owner's pause on a stalled goal, and `on_stall: pause`, wait for the owner (T444).** `/goal pause` on a goal the engine had paused (as stalled, or for a provider or host fault) was refused, so the engine's reason stayed and a take-over or `cleo-goal resume` by an agent lifted it. Now the owner's pause replaces it ("paused by you"), and nothing but the owner lifts it. A goal whose contract sets `autonomy.on_stall: pause` (or `level: conservative`) and stalls, in a Stop harness or in OpenCode, is paused with a reason that says it waits for the owner. A take-over keeps it paused and says why, and an agent's resume is refused. The full set of written-out defaults, as CLEO's generated goals and a combine write it, is no such rule. A combine writes `on_stall: pause` only when a source has the rule, so the rule survives it. A stall pause without the rule is still lifted as before (T433).
 - **Split, combine, wait and amend close the small gaps found in review (T445).** A split or combine now carries the blocker a source reported to each new goal, counted from that goal's first turn, and says so. A combine keeps the verifier's model and effort and the working agent when every goal names the same one; otherwise it leaves them out and names what it left out in a new `notes` list in its answer and on stderr. It keeps every different `meta.plan` (one when they are equal) and names any other `meta` key whose values differ. `cleo-goal wait` finishes a split or combine that was stopped half way before it waits, as the other writing commands do. `cleo-goal amend` records the session that asked with the change (`actorSessionID` in the ledger and the amendment evidence). A split undone by a combine already kept a shared rule once (T446); a test now says so.
