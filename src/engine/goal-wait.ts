@@ -194,6 +194,29 @@ const readToken = (path: string): string | undefined => {
   }
 }
 
+/** T416: when process `pid` started, as text that stays the same for the life of the process whatever the clock does; undefined when
+ *  it cannot be told. On Linux the start in ticks since boot (field 22 of /proc/<pid>/stat) with the boot's id, so a restart cannot
+ *  match (ps works lstart out from the present clock there). Elsewhere ps lstart in UTC and the C locale, so the holder and the checker
+ *  read the same text whatever their time zone or language. */
+export const processStart = (pid: number): string | undefined => {
+  if (process.platform === "win32") return undefined
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
+      // The command name (field 2) is in parentheses and may hold spaces; the fields after it start at field 3.
+      const after = stat.slice(stat.lastIndexOf(")") + 2).split(" ")
+      const ticks = after[19]
+      const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()
+      return ticks && /^\d+$/.test(ticks) ? `linux:${boot}:${ticks}` : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const r = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 1000, env: { ...process.env, TZ: "UTC", LC_ALL: "C" } })
+  const text = r.status === 0 ? r.stdout.trim() : ""
+  return text || undefined
+}
+
 const alive = (pid: number) => {
   try {
     process.kill(pid, 0)
@@ -253,14 +276,16 @@ function createMarker(path: string, pid: number): boolean {
     throw error
   }
   try {
-    writeSync(fd, JSON.stringify({ pid, startedAt: Date.now(), nonce: randomBytes(12).toString("hex") }))
+    // T416: the holder's own start, as the system reports it, tells it apart from a later process that reuses its pid.
+    const started = processStart(pid)
+    writeSync(fd, JSON.stringify({ pid, startedAt: Date.now(), nonce: randomBytes(12).toString("hex"), ...(started ? { processStart: started } : {}) }))
   } finally {
     closeSync(fd)
   }
   return true
 }
 
-type MarkerSeen = { id: string; pid?: number; mtimeMs: number }
+type MarkerSeen = { id: string; pid?: number; mtimeMs: number; processStart?: string }
 /** The marker's identity: its nonce; a pre-nonce marker by pid and claim time; a marker not yet written by its mtime. */
 function readMarker(path: string): MarkerSeen | undefined {
   try {
@@ -271,7 +296,7 @@ function readMarker(path: string): MarkerSeen | undefined {
     } catch {}
     const pid = Number(body.pid) || undefined
     const id = typeof body.nonce === "string" && /^[0-9a-f]{8,64}$/.test(body.nonce) ? body.nonce : pid ? `legacy-${pid}-${Number(body.startedAt ?? body.at) || 0}` : `blank-${Math.floor(mtimeMs)}`
-    return { id, ...(pid ? { pid } : {}), mtimeMs }
+    return { id, ...(pid ? { pid } : {}), mtimeMs, ...(typeof body.processStart === "string" ? { processStart: body.processStart } : {}) }
   } catch {
     return undefined
   }
@@ -282,7 +307,10 @@ function readMarker(path: string): MarkerSeen | undefined {
  *  process keeps its marker however old, because it may only be slow. */
 function markerDead(seen: MarkerSeen, pid: number, staleMs?: number, liveHolds = false): boolean {
   if (liveHolds && seen.pid && seen.pid !== pid) return !alive(seen.pid)
-  if (staleMs !== undefined && Date.now() - seen.mtimeMs > staleMs) return true
+  // T416: unrefreshed past staleMs is dead, unless the very process that made the marker still runs: its pid is alive and the system
+  // reports the same start for it. A wall clock set forward ages every marker at once and must not replace a live holder; a reused pid
+  // has another start, and a marker made before this check (no processStart) is judged by its age as before.
+  if (staleMs !== undefined && Date.now() - seen.mtimeMs > staleMs) return !(seen.pid && seen.processStart && alive(seen.pid) && processStart(seen.pid) === seen.processStart)
   return !!seen.pid && seen.pid !== pid && !alive(seen.pid)
 }
 
@@ -766,6 +794,20 @@ function resumedForUs(held: MirrorRecord | undefined, wait: GoalExternalWait, ou
 /** How old a resume marker with no other process's pid (0.14.8's empty ones, or our own pid reused) must be to be a dead one's. */
 const RESUME_MARKER_STALE_MS = 60_000
 
+/** Whether another process's resume of (waitId, generation) is journalled. Only its wait-resumed line proves it: a later generation
+ *  alone does not (a take-over, a successor wait or a cleared wait raise it too). The winner writes the run before that line, so
+ *  when the run has moved past this generation, look again a few times briefly; `checked` skips the first look already done. */
+async function resumedBySomebody(ports: WaitPorts, run: RunState | undefined, waitId: string, generation: number, checked = false): Promise<boolean> {
+  const journalled = () => ports.lines().some((e) => e.type === "wait-resumed" && e.waitId === waitId && e.generation === generation)
+  if (!checked && journalled()) return true
+  if (!run || waitGeneration(run) <= generation) return false
+  for (let look = 0; look < 5; look++) {
+    await new Promise((done) => setTimeout(done, 20))
+    if (journalled()) return true
+  }
+  return false
+}
+
 /** The compare-and-swap resume. Refused with E_WAIT_ALREADY_RESUMED once a resume of (runId, turn, waitId, generation) was
  *  claimed, E_WAIT_STALE_GENERATION when the run does not wait on that wait at that generation, E_WAIT_NOT_TERMINAL without
  *  a terminal outcome (given, or journalled by the evaluator). The winner bumps the generation, clears the wait, sets the
@@ -783,7 +825,8 @@ export async function resumeWait(ports: WaitPorts, request: { waitId: string; ge
   // While the run still waits, a marker is a claim in progress or a dead process's, judged by claimMarker below.
   if (lines.some((e) => e.type === "wait-resumed" && e.waitId === waitId && e.generation === generation) || (stale && run && existsSync(join(ports.evidenceDir(run.runId), marker))))
     return refuse("E_WAIT_ALREADY_RESUMED", `wait ${waitId} generation ${generation} was already resumed`)
-  if (stale) return refuse("E_WAIT_STALE_GENERATION", stale)
+  // The ledger was searched just above; a winner whose line still lags gets a short second look.
+  if (stale) return (await resumedBySomebody(ports, run, waitId, generation, true)) ? refuse("E_WAIT_ALREADY_RESUMED", `wait ${waitId} generation ${generation} was already resumed`) : refuse("E_WAIT_STALE_GENERATION", stale)
   // Judged before CLEO is asked: CLEO's resume cannot be taken back.
   const outcome = request.outcome ?? resolvedOutcome(lines, waitId, generation)
   if (!isTerminalOutcome(outcome, waitId, generation))
@@ -810,8 +853,9 @@ export async function resumeWait(ports: WaitPorts, request: { waitId: string; ge
       ports.ledger({ type: "wait-resume-recovered", waitId, generation, attempt })
     } else if (!answer.ok) ports.ledger({ type: "wait-mirror-refused", waitId, generation, code: answer.code, reason: answer.reason })
     // The mirror's await yielded: the run may have moved meanwhile.
-    const moved = staleWait(ports.read(), waitId, generation, run!.runId)
-    if (moved) return refuse("E_WAIT_STALE_GENERATION", moved)
+    const after = ports.read()
+    const moved = staleWait(after, waitId, generation, run!.runId)
+    if (moved) return (await resumedBySomebody(ports, after, waitId, generation)) ? refuse("E_WAIT_ALREADY_RESUMED", `wait ${waitId} generation ${generation} was already resumed`) : refuse("E_WAIT_STALE_GENERATION", moved)
   }
   // Claim, write, and on a lost revision fence release the claim (a stranded marker would refuse every later resume) and
   // retry once against a fresh read: a run still waiting on this wait at this generation lost the revision only to a
@@ -838,6 +882,8 @@ export async function resumeWait(ports: WaitPorts, request: { waitId: string; ge
       const fresh = ports.read()
       const moved = staleWait(fresh, waitId, generation, run!.runId) ?? (fresh!.turn !== run!.turn ? `the run moved to turn ${fresh!.turn}` : undefined)
       if (attempt > 0 || moved) {
+        // Another process resumed this very wait between our read and our write: it was resumed, not made stale.
+        if (await resumedBySomebody(ports, fresh, waitId, generation)) return refuse("E_WAIT_ALREADY_RESUMED", `wait ${waitId} generation ${generation} was already resumed`, fresh ? waitGeneration(fresh) : current)
         const reason = moved ?? "run.json changed underneath the resume twice"
         ports.ledger({ type: "wait-resume-refused", waitId, generation, reason })
         return refuse("E_WAIT_STALE_GENERATION", `${reason}; nothing was resumed`, fresh ? waitGeneration(fresh) : current)
