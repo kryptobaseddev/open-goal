@@ -81,6 +81,12 @@ test("Stops that find the goal resting spend none of its turns, the Stop that st
   expect(later.turn).toBeGreaterThan(12)
   expect(budgetUse(later, parseContract(GOAL("g")).contract!).parts.find((part) => part.name === "turns")?.used).toBe(later.turn - 15)
   expect(p.bin(["status", "--json", "g"]).json).toMatchObject({ turn: later.turn, restTurns: 15 })
+  // a Stop after progress was recorded for this goal did work on it: no rest turn
+  expect(p.bin(["progress", "--summary", "worked around it in the docs"]).code).toBe(0)
+  expect(p.stop().json).toEqual({ final: false })
+  expect([p.run().restTurns, p.run().turn]).toEqual([15, later.turn + 1])
+  expect(p.stop().json).toEqual({ final: false })
+  expect(p.run().restTurns).toBe(16)
 }, 120_000)
 
 test("a Stop of a session that holds another goal leaves a waiting goal alone", () => {

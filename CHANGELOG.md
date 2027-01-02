@@ -5,7 +5,7 @@
 ### Fixed
 
 - **Rests cost no turns, a clock set back stops no count, and refused writes say so (T447).**
-  - A goal that only rested (on a blocker, for another goal, or on a wait) spent a turn of its budget at every Stop, so after six rests it ended as `budget_limited`. Now a Stop that finds the goal resting or waiting counts as a rest turn (`restTurns`), which the turn budget does not count. The Stop that starts a rest did work and counts as before. `status` shows `restTurns` beside `turn`, so the two do not seem to contradict each other.
+  - A goal that only rested (on a blocker, for another goal, or on a wait) spent a turn of its budget at every Stop, so after six rests it ended as `budget_limited`. Now a Stop that finds the goal resting or waiting counts as a rest turn (`restTurns`), which the turn budget does not count. The Stop that starts a rest did work and counts as before, and so does a Stop after progress was recorded for the goal. A split does not charge a goal's rest turns, and a combine keeps them as rest turns. `status` shows `restTurns` beside `turn`, so the two do not seem to contradict each other.
   - An `activeSince` later than now, after a clock correction, is set to now, so the wall count goes on instead of standing until the clock catches up.
   - `cleo-goal claim`, `block` and `unblock` answered ok although their run write was refused; now they answer `ok: false` with the reason and exit 1, as `progress` does. The MCP tools and OpenCode say so too.
   - A combine writes an autonomy level only when every source has one (the strictest), or when one is `conservative`, so it never widens a goal that had no level.

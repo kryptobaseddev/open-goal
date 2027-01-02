@@ -212,7 +212,8 @@ function budgetOf(raw: unknown, at: string): Budget {
 /** Share what is left of a goal's budget among its parts, by their number of criteria, so a split gains none. A budget the plan gives counts as given. */
 function shares(source: Loaded, parts: Array<{ size: number; given?: Budget }>, stays: number, now: number): { parts: Budget[]; rest: Budget; grows: string[] } {
   const { run, contract } = source
-  const used = { turns: run.turn, wallMs: run.activeMs + sinceActive(run, now), tokens: run.usage.tokens, cost_usd: run.usage.cost }
+  // T447: the turns it rested are no work, so a split does not charge them.
+  const used = { turns: run.turn - (run.restTurns ?? 0), wallMs: run.activeMs + sinceActive(run, now), tokens: run.usage.tokens, cost_usd: run.usage.cost }
   const unit = { turns: 1, wallMs: 60_000, tokens: 1, cost_usd: 0.01 }
   const out: Budget[] = parts.map((p) => ({ ...p.given })), rest: Budget = { ...contract.budget }, grows: string[] = []
   for (const key of LIMITS) {
@@ -645,6 +646,9 @@ export async function combineGoals(input: MoveInput, slugs: readonly string[], i
       const goal = newGoal(raw, sources, id, at, () => Object.fromEntries(sources.flatMap((s, i) => [...s.contract.criteria.map((c) => [maps[i]!.C.get(c.id)!, carried(s, c.id, again, `${into}#${maps[i]!.C.get(c.id)}`)] as const), ...s.contract.invariants.map((c) => [maps[i]!.I.get(c.id)!, { status: "unknown" as const, rejections: 0 }] as const)])), (state) => {
         // What was used stays used, so combining gains no budget.
         state.turn = sources.reduce((n, s) => n + s.run.turn, 0)
+        // T447: and the turns they rested stay rest turns, so the combined goal's budget counts only work.
+        const rested = sources.reduce((n, s) => n + (s.run.restTurns ?? 0), 0)
+        if (rested) state.restTurns = rested
         state.activeMs = sources.reduce((n, s) => n + s.run.activeMs + sinceActive(s.run, at), 0)
         state.usage = { tokens: sources.reduce((n, s) => n + s.run.usage.tokens, 0), cost: sources.reduce((n, s) => n + s.run.usage.cost, 0), baseTokens: null, baseCost: null }
         for (const [i, s] of sources.entries()) for (const [step, value] of Object.entries(s.run.steps)) if (value === "done" && maps[i]!.S.has(step)) state.steps[maps[i]!.S.get(step)!] = value
