@@ -17,7 +17,7 @@ import { capabilityReport, missingCapabilities, reportingAdapter } from "./capab
 import { sinceBinding, budgetUse, holdsStopReadOnly, isTerminal, newestRun, noteLockSkew, setStatus, type RunState } from "./state"
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
 import { restDelay, UNBLOCK_TRIES, unblockPeerTarget, unblockRequestText } from "./unblock"
-import { applyWait, restForOrder, timerWait, waitLine } from "./goal-wait"
+import { applyWait, isExternalWait, restForOrder, timerWait, waitLine, waitUntil } from "./goal-wait"
 import { parseMessageId } from "./peer-transport"
 import { type RecordInputs, recordTurn, unseenFingerprint } from "./tick-record"
 import { CONTINUATION_DRIVER_ENV, declaredDriver, STOP_NAMES_SESSION, tickAdapter, type ContinuationDriver, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
@@ -965,6 +965,17 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
         return { stdout: HOLD, log, harness, rests: true }
       }
       live.orderRest = undefined
+      // T443: a Stop hook cannot wait before it answers either, so a goal_wait timer drove the session turn after turn until its time
+      // had come. Now the session may end: the goal waits, and the evaluator every timer has sets it running again when the time is up.
+      const asked = live.wait
+      if (action.kind === "schedule" && action.waiting && isExternalWait(asked) && asked.kind === "timer" && (waitUntil(asked) ?? 0) > now) {
+        applyWait(live, asked, now)
+        // The turn that asked for the wait did what it meant to: it is no quiet turn towards a stall.
+        live.counters.noProgress = Math.max(0, live.counters.noProgress - 1)
+        if (!write(live, [waitLine(asked, { source: "goal_wait", evaluator: "detached", mirror: false })])) return { stdout: HOLD, log, harness }
+        log.push(`goal ${live.slug}: it waits as its worker asked until ${new Date(waitUntil(asked)!).toISOString()} (${asked.reason}); the session may end, and the goal runs again then`)
+        return { stdout: HOLD, log, harness, rests: true }
+      }
       // T441: a Stop hook cannot wait before it answers, so the delay of an unblock turn was never kept and a goal nobody could unblock
       // drove its session without end. After a few tries a turn that changed nothing lets the session end and the goal waits, for longer
       // each time; the evaluator every timer has sets it running again.
