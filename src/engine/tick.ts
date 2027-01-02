@@ -14,10 +14,11 @@ import { checkLockSettled, clipTailNote, parseContract, renderTailNote } from ".
 import type { TailKind } from "../contract/render"
 import { claimHeld, type Held, heldLine, nothingToStart, settleWaits } from "../contract/step-order"
 import { capabilityReport, missingCapabilities, reportingAdapter } from "./capabilities"
-import { sinceBinding, budgetUse, holdsStopReadOnly, isTerminal, newestRun, noteLockSkew, setStatus, type RunState } from "./state"
+import { sinceBinding, budgetUse, holdsStopReadOnly, isTerminal, newestRun, noteLockSkew, setStatus, type RunState , OWNER_STALL } from "./state"
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
 import { restDelay, UNBLOCK_TRIES, unblockPeerTarget, unblockRequestText } from "./unblock"
 import { applyWait, restForOrder, timerWait, waitLine } from "./goal-wait"
+import { parse as parseYaml } from "yaml"
 import { parseMessageId } from "./peer-transport"
 import { type RecordInputs, recordTurn, unseenFingerprint } from "./tick-record"
 import { CONTINUATION_DRIVER_ENV, declaredDriver, STOP_NAMES_SESSION, tickAdapter, type ContinuationDriver, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
@@ -189,6 +190,17 @@ export const TICK_KILL_GRACE_MS = 250
 export const VERIFY_INTERRUPTED = "the previous verification ended without a verdict: the goal tick was stopped before its checks finished. Claim again to verify."
 
 /** The deadline the dispatcher kills this tick at, from its start: the rule stop-dispatch-entry.ts applies. */
+/** T444: whether the contract text itself sets `autonomy.on_stall: pause` or `level: conservative`: the parsed contract cannot tell it from the default. */
+function ownerStall(text: string | undefined): boolean {
+  if (!text) return false
+  try {
+    const autonomy = (parseYaml(text) as { autonomy?: { on_stall?: unknown; level?: unknown } } | null)?.autonomy
+    return autonomy?.on_stall === "pause" || autonomy?.level === "conservative"
+  } catch {
+    return false
+  }
+}
+
 export function tickDeadlineMs(env: Record<string, string | undefined> = process.env): number {
   return Math.min(Number(env.CLEO_GOAL_TICK_TIMEOUT_MS) || TICK_DEFAULT_DEADLINE_MS, TICK_MAX_DEADLINE_MS)
 }
@@ -819,7 +831,8 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
     stepsChanged: false,
     activeStalled: false,
     // T289: a fingerprint that could not be taken is named, so a repo that stays over 64 MiB says why it stalls.
-    stallReason: `stalled: no change the host could see for ${live.counters.noProgress} turns${unseenFingerprint(record.couldNotSee)}. A progress note counts as well as a change (cleo-goal progress). To go on: cleo-goal resume ${live.slug}`,
+    // T444: a stall pause the owner's autonomy.on_stall: pause (or level: conservative) asks for waits for the owner; read only when it may pause.
+    stallReason: `${live.counters.noProgress >= limits.stallTurns && ownerStall(read?.text) ? OWNER_STALL : ""}stalled: no change the host could see for ${live.counters.noProgress} turns${unseenFingerprint(record.couldNotSee)}. A progress note counts as well as a change (cleo-goal progress). To go on: cleo-goal resume ${live.slug}`,
     onStall: contract.autonomy.on_stall,
     budgetRatio: budgetUse(live, contract, now).ratio,
     backstop: false,

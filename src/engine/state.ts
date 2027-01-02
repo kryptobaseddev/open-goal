@@ -286,7 +286,8 @@ export type OwnerAction = "pause" | "resume" | "abort" | "verify" | "approve" | 
 export function ownerCan(state: RunState, action: OwnerAction): string | undefined {
   switch (action) {
     case "pause":
-      return isActive(state.status) ? undefined : `goal is ${state.status}`
+      // T444: a pause the engine made becomes the owner's, so no take-over or agent resume lifts it any more.
+      return isActive(state.status) || pausedByEngine(state) ? undefined : `goal is ${state.status}`
     case "resume":
       return ["paused", "blocked", "needs_review", "budget_limited", "backstop_limited"].includes(state.status) ? undefined : `goal is ${state.status}; only a stopped goal can resume`
     case "abort":
@@ -367,6 +368,10 @@ export function budgetHoldRefusal(state: RunState, contract: Contract | undefine
  *  is not among them: the repair writes the same text over every state, also over a pause the owner made. */
 const ENGINE_PAUSE = /^(?:waits for its first session|stalled|no verdict could count|host restarted|provider usage limit|provider auth error|model unavailable|context overflow|repeated errors|could not send a continuation|contract unavailable|interrupted: (?:host evicted|shutdown))/
 
+/** T444: the start of a stall pause the owner's `autonomy.on_stall: pause` (or `level: conservative`) asks for. It is not an engine pause, so only
+ *  the owner lifts it; a stall pause without that rule still is one. */
+export const OWNER_STALL = "waits for the owner (autonomy.on_stall: pause): "
+
 /** T430: the session a goal made by a split or combine stands under until the first one takes it. */
 export const UNHELD = "unheld:"
 export const isUnheld = (run: Pick<RunState, "bound" | "sessionID">): boolean => (run.bound?.sessionID ?? run.sessionID ?? "").startsWith(UNHELD)
@@ -377,6 +382,7 @@ export const pausedByEngine = (run: Pick<RunState, "status" | "reason">): boolea
 /** T433: who stopped a paused run and why, for a reader who must know whether to ask somebody. */
 export const pauseSaid = (run: Pick<RunState, "reason">): string => {
   const reason = run.reason || "no reason recorded"
+  if (reason.startsWith(OWNER_STALL)) return `paused as stalled, and its contract says so (autonomy.on_stall: pause), so it waits for the owner (${reason})`
   if (ENGINE_PAUSE.test(run.reason ?? "")) return `paused by the engine, not by a person (${reason})`
   return /\bby you\b|^owner sent/.test(reason) ? `paused by the owner (${reason})` : `paused and waits for a decision (${reason})`
 }
