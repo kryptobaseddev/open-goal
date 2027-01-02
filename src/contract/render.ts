@@ -58,7 +58,7 @@ export function waitsLine(contract: Contract): string | undefined {
   return waits.length ? `Order across goals: ${waits.map((s) => `${s.id} comes after ${s.waits_for!.map((ref) => `${ref.step} of goal "${ref.goal}"`).join(" and ")}`).join("; ")}. Do not start such a step before that is done.` : undefined
 }
 
-export function renderSystemBlock(contract: Contract, lock: string, goalsRel = ".opencode/goals", harness?: RenderHarness): string {
+export function renderSystemBlock(contract: Contract, lock: string, goalsRel = ".cleo/goals", harness?: RenderHarness): string {
   const out: string[] = []
   const tools = renderHasGoalTools(harness)
   out.push(`<goal_contract id="${contract.id}" lock="${lock.slice(0, 12)}">`)
@@ -182,7 +182,7 @@ function goalLine(state: RunState, contract: Contract, held?: Held): string {
 
 export type TailKind = "kickoff" | "continue" | "verdict" | "recovery" | "wrapup" | "resume" | "unblock"
 
-export function renderTailNote(state: RunState, contract: Contract, kind: TailKind, now = Date.now(), goalsRel = ".opencode/goals", harness?: RenderHarness, held?: Held): string {
+export function renderTailNote(state: RunState, contract: Contract, kind: TailKind, now = Date.now(), goalsRel = ".cleo/goals", harness?: RenderHarness, held?: Held): string {
   const out: string[] = []
   const tools = renderHasGoalTools(harness)
   const use = budgetUse(state, contract, now)
