@@ -14,6 +14,7 @@ import { checkLockSettled } from "../contract/provider"
 import { isTerminal, type RunState } from "../engine/state"
 import { LEGACY_ARCHIVE_REL, LEGACY_GOALS_REL, resolveStoreRoots } from "../engine/store-root"
 import { why } from "../util/why"
+import { RECEIPT_TOKEN_PREFIX } from "../engine/goal-wait"
 
 export const EXPORT_SCHEMA_VERSION = 1
 export const EXPORT_FORMAT = "cleo-goal-export"
@@ -140,7 +141,8 @@ const rawFile = (path: string): RawFile => {
 function listFiles(dir: string, base: string, special: NonRegularEntry[], skip: ReadonlySet<string> = new Set(), prefix = ""): ListedFile[] {
   const out: ListedFile[] = []
   for (const name of readdirSync(dir).sort(byName)) {
-    if (!prefix && skip.has(name)) continue
+    // T455: a wait's receipt token is a capability, kept beside the goal and never exported; the run says that one is kept.
+    if (!prefix && (skip.has(name) || name.startsWith(RECEIPT_TOKEN_PREFIX))) continue
     const abs = join(dir, name)
     const rel = prefix ? `${prefix}/${name}` : name
     const stat = lstatSync(abs)

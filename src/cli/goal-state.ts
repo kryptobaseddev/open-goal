@@ -275,6 +275,8 @@ export type GoalStateJson = {
   lock: string | null
   harness: string | null
   turn: number | null
+  /** T447: of `turn`, the Stops that found the goal resting or waiting; the turn budget does not count them. Present only when there are any. */
+  restTurns?: number
   /** The newest Stop tick the ledger recorded for the run. */
   lastTick: { at: number; turn: number } | null
   holds: GoalHold[]
@@ -381,6 +383,7 @@ export function goalState(store: Store, slug: string, env: Readonly<Record<strin
     lock: run.lock,
     harness: run.harness?.name ?? null,
     turn: run.turn,
+    ...(run.restTurns ? { restTurns: run.restTurns } : {}),
     lastTick: tick ? { at: tick.t, turn: Number(tick.turn) } : null,
     holds: holdsOf(run, finished),
     steps,

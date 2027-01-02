@@ -85,6 +85,9 @@ describe("cleo goal store is called after a change (T429)", () => {
   test("a slow or failing cleo delays and fails nothing, and changes meanwhile lead to one more call", async () => {
     const f = project("sleep 5; exit 3")
     f.bin(["start", "g", "--session", "s"])
+    // The first background call has begun before the changes come (progress is fast since T467; waiting for the line, not for time).
+    for (let i = 0; i < 100 && !f.lines().some((line) => line.startsWith("begin")); i++) await Bun.sleep(50)
+    expect(f.lines()).toHaveLength(1)
     const before = Date.now()
     for (let i = 0; i < 6; i++) expect(f.bin(["progress", "--summary", `n${i}`]).status).toBe(0)
     const { revision } = f.run()

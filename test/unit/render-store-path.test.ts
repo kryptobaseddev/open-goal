@@ -10,7 +10,8 @@ import { initialRun } from "../../src/engine/state"
 // protect the wrong folder once the canonical store is the default. The block
 // takes the resolved `goalsRel` now; the tail note's compaction reminder takes
 // it too. These cases pin both, and pin that omitting the argument keeps the
-// exact bytes older callers expect.
+// exact bytes older callers expect. T467: the default follows @cleocode/core 2027.1.2 to .cleo/goals; every caller passes the folder
+// its goal lives in, so a legacy goal still names .opencode/goals.
 
 const GOAL = (slug: string) => `schema: goal/v1
 id: ${slug}
@@ -49,8 +50,8 @@ describe("the rendered contract names the resolved store", () => {
     expect(custom).toContain(`lock="${lock.slice(0, 12)}"`)
   })
 
-  test("omitting the argument keeps the pre-flip bytes", () => {
-    expect(renderSystemBlock(contract, lock)).toBe(renderSystemBlock(contract, lock, ".opencode/goals"))
+  test("omitting the argument names the canonical store, as @cleocode/core 2027.1.2 does (T467)", () => {
+    expect(renderSystemBlock(contract, lock)).toBe(renderSystemBlock(contract, lock, ".cleo/goals"))
   })
 
   test("the block stays byte-stable for the same inputs", () => {
@@ -68,8 +69,8 @@ describe("the tail note's compaction reminder names the resolved store", () => {
     expect(note).not.toContain(".opencode/goals")
   })
 
-  test("omitting the argument keeps the pre-flip bytes", () => {
-    expect(renderTailNote(state, contract, "continue", 2000)).toBe(renderTailNote(state, contract, "continue", 2000, ".opencode/goals"))
+  test("omitting the argument names the canonical store (T467)", () => {
+    expect(renderTailNote(state, contract, "continue", 2000)).toBe(renderTailNote(state, contract, "continue", 2000, ".cleo/goals"))
   })
 
   test("an un-compacted run has no reminder at all, whatever the store", () => {

@@ -576,11 +576,13 @@ describe("cleo-goal export and import of one goal (T428)", () => {
     const f = project()
     f.start("codex", "s")
     let writing = true
+    const seen = new Set<string>()
+    // The writer goes on until the exports have seen at least two notes (with a limit), so a fast writer cannot finish before a
+    // second export is taken (progress needs no core since T467).
     const writer = (async () => {
-      for (let n = 0; n < 12; n++) await new Promise((done) => spawn("node", [CLI, "progress", "--summary", `note ${n}`, "--session", "s"], { cwd: f.root, env: f.shell("codex", "s"), stdio: "ignore" }).once("exit", done))
+      for (let n = 0; n < 400 && (n < 12 || seen.size < 2); n++) await new Promise((done) => spawn("node", [CLI, "progress", "--summary", `note ${n}`, "--session", "s"], { cwd: f.root, env: f.shell("codex", "s"), stdio: "ignore" }).once("exit", done))
       writing = false
     })()
-    const seen = new Set<string>()
     let revision = 0
     while (writing) {
       const out = await new Promise<string>((done) => {

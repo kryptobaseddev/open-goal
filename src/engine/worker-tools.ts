@@ -1,5 +1,6 @@
 // Worker tool bodies run after their guard. A Stop harness can also record a progress note through the CLI.
 import { claimHeld, type Held, nextStep } from "../contract/step-order"
+import type { GoalExternalWait } from "../contract/goal-wait"
 import type { Contract } from "../contract/types"
 import { M, type EngineMessage } from "../server/messages"
 import { setStatus, type RunState } from "./state"
@@ -19,6 +20,13 @@ export type WorkerToolHost = {
   blockerRepeats: number
   /** T408: start the host's evaluation of a just-registered descriptor wait (the OpenCode engine evaluates in-process). */
   hostWait?(state: RunState): void
+  /** T455: keep an mbx wait's receipt token in a file of the goal's own; a host without it refuses such a wait. */
+  keepReceiptToken?(state: RunState, wait: GoalExternalWait): GoalExternalWait
+}
+
+/** T447: a tool whose run write was refused says so instead of answering as if it had been recorded. */
+function written(result: RunWriteOutcome, what: string): void {
+  if (!result.written) throw new Error(`${what} not recorded: the run write was refused (${(result as { reason?: string }).reason ?? "unknown reason"} run). Read the goal's status and try again.`)
 }
 
 type ProgressArgs = Pick<NonNullable<RunState["progress"]>, "note" | "next"> & { step?: string; step_done?: boolean }
@@ -58,7 +66,7 @@ export function recordClaim(host: WorkerToolHost, state: RunState, args: any) {
   if (missing.length) throw new Error(`Give evidence for every essential criterion; missing: ${missing.join(", ")}`)
   state.claim = { at: Date.now(), turn: state.turn, summary: String(args.summary).slice(0, 2000), evidence }
   for (const id of Object.keys(evidence)) if (state.criteria[id] && state.criteria[id]!.status !== "pass") state.criteria[id]!.status = "claimed"
-  host.persist(state, { announce: [{ type: "claim", turn: state.turn, summary: state.claim.summary }] })
+  written(host.persist(state, { announce: [{ type: "claim", turn: state.turn, summary: state.claim.summary }] }), "Claim")
   return "Claim recorded. End your turn now; the host will verify it and either complete the goal or return a verdict."
 }
 
@@ -80,7 +88,7 @@ export function reportBlocker(host: WorkerToolHost, state: RunState, args: any) 
     // T459: reported again while the goal rests because of it: it still does.
     ...(same && state.blocker!.rest ? { rest: state.blocker!.rest } : {}),
   }
-  host.persist(state, { announce: [{ type: "block", key, count: state.blocker.count, reason: state.blocker.reason }] })
+  written(host.persist(state, { announce: [{ type: "block", key, count: state.blocker.count, reason: state.blocker.reason }] }), "Blocker")
   return state.blocker.count >= host.blockerRepeats
     ? `Blocker recorded (${state.blocker.count}/${host.blockerRepeats}): the goal stays live. The host will schedule an unblock turn and ask the lead/peer agents for help. Keep independent work moving, try a workaround, and call goal_unblock when it is resolved.`
     : `Blocker noted (${state.blocker.count}/${host.blockerRepeats}). Continue with any work that does not depend on it.`
@@ -102,7 +110,7 @@ export function clearBlocker(host: WorkerToolHost, state: RunState) {
   endRest(state)
   state.blocker = undefined
   state.turnFacts.goalCalls += 1
-  host.persist(state, { announce: [{ type: "unblocked", key, turn: state.turn }] })
+  written(host.persist(state, { announce: [{ type: "unblocked", key, turn: state.turn }] }), "Unblock")
   return `Blocker "${key}" cleared. The goal continues toward the outcome; no unblock turns will be scheduled unless a blocker is reported again.`
 }
 
@@ -123,11 +131,14 @@ export function scheduleWait(host: WorkerToolHost, state: RunState, args: any) {
     const parsed = typeof args.descriptor === "string" ? JSON.parse(args.descriptor) : args.descriptor
     const checked = validateDescriptor(parsed, state)
     if (!checked.ok) throw new Error(`${checked.code}: ${checked.reason}`)
-    applyWait(state, checked.wait)
-    const outcome = host.persist(state, { announce: [waitLine(checked.wait, { source: "goal_wait" })] })
+    const token = checked.wait.kind === "mbx" && typeof checked.wait.receiptToken === "string"
+    if (token && !host.keepReceiptToken) throw new Error("E_WAIT_UNSUPPORTED: this host cannot keep a receipt token; register the mbx wait with cleo-goal wait")
+    const wait = token ? host.keepReceiptToken!(state, checked.wait) : checked.wait
+    applyWait(state, wait)
+    const outcome = host.persist(state, { announce: [waitLine(wait, { source: "goal_wait" })] })
     if (!outcome.written) return `Wait not recorded: ${outcome.reason} run. Check the current goal status.`
-    if (hostEvaluated(checked.wait)) host.hostWait?.(state)
-    return `Waiting on the ${checked.wait.kind} wait ${waitTarget(checked.wait)} (${checked.wait.waitId}, generation ${checked.wait.generation}); the host checks it without model turns and resumes the goal when it settles. End your turn now.`
+    if (hostEvaluated(wait)) host.hostWait?.(state)
+    return `Waiting on the ${wait.kind} wait ${waitTarget(wait)} (${wait.waitId}, generation ${wait.generation}); the host checks it without model turns and resumes the goal when it settles. End your turn now.`
   }
   const seconds = Math.max(10, Math.min(3000, Number(args.seconds) || 60))
   const now = Date.now()

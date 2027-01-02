@@ -54,13 +54,13 @@ describe("contract provider (T239)", () => {
   test("with the pinned @cleocode/core installed, the real loader selects it and goal_status names it (T252)", async () => {
     const pkg = require("../../package.json") as { devDependencies: Record<string, string> }
     const pinned = pkg.devDependencies["@cleocode/core"]
-    expect(pinned).toBe("2026.12.18")
+    expect(pinned).toBe("2027.1.2")
     const provider = await loadContractProvider()
     expect(provider.name).toBe(`cleocode-core@${pinned}`)
-    expect(contractProvider()).toBe("cleocode-core@2026.12.18")
+    expect(contractProvider()).toBe(`cleocode-core@${pinned}`)
     expect(contractFallback()).toBeUndefined()
     // The fields goal_status and the snapshot spread.
-    expect(contractProviderStatus()).toEqual({ contractProvider: "cleocode-core@2026.12.18" })
+    expect(contractProviderStatus()).toEqual({ contractProvider: `cleocode-core@${pinned}` })
     expect(lockOf("schema: goal/v1\n")).toBe(BUNDLED_PROVIDER.impl.lockOf("schema: goal/v1\n"))
   })
 
