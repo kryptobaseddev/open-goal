@@ -334,6 +334,8 @@ Tools (only `goal_*`, visible by name): `goal_status`, `goal_progress` (step + o
 
 While a goal runs the model cannot edit the contract, files under `.cleo/goals/`, or protected paths, and questions to you are deferred (configurable per goal).
 
+Verification counts a protected path as modified when git shows it changed since the run's base commit, or when it is untracked. An untracked file whose last change (both its ctime and its mtime) lies before the run started was already there, as the files `cleo init` leaves under `.cleo/` are, so it is not counted (T448). One created or changed after the start is counted, also when its mtime was set back, because that moves its ctime. Limit: a system clock set back while the run is live can date a new file before the start. A protected untracked file deleted during the run is not seen either, as before.
+
 ## Where things are kept
 
 `.cleo/goals/<slug>/`, or the folder that `goalsDir` in `.cleo/goal-store.json` names: `goal.yaml` (yours), `context.md` and `decisions.jsonl` (from the interview), `run.json`, `ledger.jsonl` (every transition), `evidence/<run>/` (contract snapshot, rehearsal baseline, every verdict, verifier transcripts, amendment records). Finished goals live on in `.cleo/goals-archive/<slug>/` (demoted, never deleted). Goals an older version wrote to `.opencode/goals/` keep working there. A machine-level index at `~/.local/share/opencode/goal-registry.json` (override with `OCGOAL_REGISTRY`) lists goals across projects and survives archiving. Consider ignoring `run.json`, `ledger.jsonl` and `evidence/` in git.

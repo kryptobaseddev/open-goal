@@ -2025,6 +2025,12 @@ export function changedSince(cwd: string, base: string | undefined, env?: GitEnv
   return [...files].sort()
 }
 
+/** T448: the untracked files of `cwd` (not ignored), project-relative, as `changedSince` lists them. */
+export function untrackedFiles(cwd: string, env?: GitEnv): string[] {
+  if (!isRepo(cwd, env)) return []
+  return git(cwd, ["ls-files", "--others", "--exclude-standard", "--", ".", LEGACY_GOAL_STATE], env).out.split("\n").filter(Boolean)
+}
+
 /** T462: the state of the files of a checkout at one moment: its commit, and a stamp of every file that differs from it. */
 export type WorkState = { head: string; open: Record<string, string> }
 
