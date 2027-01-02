@@ -11,6 +11,9 @@
 
 ### Fixed
 
+- **The contract copy follows @cleocode/core 2027.1.2, and the worker's every-turn commands do not pay for it (T467).**
+  - The system block and tail note now name `.cleo/goals` when no folder is given, as core does since 2027.1.2. Every caller passes the folder its goal lives in, so a goal in `.opencode/goals` still names its own.
+  - The pinned core moves to 2027.1.2. It takes about half a second to import, against 0.14 s before, so `progress`, `claim`, `block` and `unblock` now use the bundled contract as `tick` and `status` do. Contract parity proves the bundled copy equal, and a lock core wrote is still accepted.
 - **Rests cost no turns, a clock set back stops no count, and refused writes say so (T447).**
   - A goal that only rested (on a blocker, for another goal, or on a wait) spent a turn of its budget at every Stop, so after six rests it ended as `budget_limited`. Now a Stop that finds the goal resting or waiting counts as a rest turn (`restTurns`), which the turn budget does not count. The Stop that starts a rest did work and counts as before, and so does a Stop after progress was recorded for the goal. A split does not charge a goal's rest turns, and a combine keeps them as rest turns. `status` shows `restTurns` beside `turn`, so the two do not seem to contradict each other.
   - An `activeSince` later than now, after a clock correction, is set to now, so the wall count goes on instead of standing until the clock catches up.

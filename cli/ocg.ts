@@ -287,8 +287,11 @@ if (sub === "--version" || sub === "-v" || sub === "version") {
 // T272 (owner decision D002): the Stop-hook tick and `status` are hot paths, so
 // they keep the bundled copy and never import @cleocode/core.
 // T408: wait, await and a wait's resume read no contract.
+// T467: progress, claim, block and unblock are what a worker calls every turn; they read only the locked contract's steps and essential
+// criteria, which the bundled copy parses as core does (contract parity), and @cleocode/core 2027.1.2 alone takes half a second to import.
 const waitResume = sub === "resume" && argv.includes("--wait")
-if (sub !== "tick" && sub !== "status" && sub !== "active" && sub !== "drive" && sub !== "wait" && sub !== "await" && sub !== "mcp" && !waitResume)
+const bundledOnly = ["tick", "status", "active", "drive", "wait", "await", "mcp", "progress", "claim", "block", "unblock"]
+if (!bundledOnly.includes(sub ?? "") && !waitResume)
   await loadContractProvider().catch((error: unknown) => {
     if (jsonOnce) answer(startRefusal("E_INTERNAL", why(error)).body, 1)
     throw error
