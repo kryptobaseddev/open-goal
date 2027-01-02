@@ -74,3 +74,24 @@ test("a tracked protected file changed after the start still fails, whatever its
   utimesSync(join(root, "oracle.txt"), before, before)
   expect(await integrity()).toEqual([expect.stringContaining("protected paths were modified: oracle.txt.")])
 })
+
+test("a split or combine measures from its oldest source's start: a file made before the move is no file that was there before", async () => {
+  const made = join(root, ".cleo", "before-split.json")
+  writeFileSync(made, "{}\n")
+  await Bun.sleep(20)
+  const moved = { ...state, createdAt: Date.now(), base: { ...state.base, startedAt: state.createdAt } }
+  const integrityOf = async (s: typeof state) => (await verifyClaim(contract, s, { root, contractText: TEXT, shell: async () => ({ exit: 0, stdout: "", stderr: "", ms: 1, timedOut: false }) })).integrity
+  expect(await integrityOf(moved)).toEqual([expect.stringContaining("protected paths were modified: .cleo/before-split.json")])
+  // without the carried start the move's own time would excuse it
+  expect(await integrityOf({ ...moved, base: { commit: state.base.commit } })).toEqual([expect.stringContaining("protected paths were modified: oracle.txt.")])
+  rmSync(made)
+})
+
+test("a tracked file taken out of git with rm --cached is judged as a tracked file, with its old times", async () => {
+  git("checkout", "-q", "--", "oracle.txt")
+  const before = (state.createdAt - 60_000) / 1000
+  utimesSync(join(root, "oracle.txt"), before, before)
+  expect(await integrity()).toEqual([])
+  git("rm", "-q", "--cached", "oracle.txt")
+  expect(await integrity()).toEqual([expect.stringContaining("protected paths were modified: oracle.txt.")])
+})

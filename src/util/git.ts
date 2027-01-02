@@ -2025,6 +2025,14 @@ export function changedSince(cwd: string, base: string | undefined, env?: GitEnv
   return [...files].sort()
 }
 
+/** T448: which of `files` (project-relative) the commit `rev` has; undefined when git cannot say. */
+export function inCommit(cwd: string, rev: string, files: readonly string[], env?: GitEnv): Set<string> | undefined {
+  if (!files.length) return new Set()
+  if (rev.startsWith("-")) return undefined
+  const r = git(cwd, ["ls-tree", "-r", "--name-only", rev, "--", ...files.map((f) => `:(literal)${f}`)], env)
+  return r.ok ? new Set(r.out.split("\n").filter(Boolean)) : undefined
+}
+
 /** T448: the untracked files of `cwd` (not ignored), project-relative, as `changedSince` lists them. */
 export function untrackedFiles(cwd: string, env?: GitEnv): string[] {
   if (!isRepo(cwd, env)) return []
