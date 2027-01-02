@@ -719,14 +719,17 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
       return outcome
     }
     const host = { contractOf: () => undefined, persist, notice: () => {}, blockerRepeats: 3 }
-    if (sub === "block") {
-      const message = reportBlocker(host, live, { key: flag("--key"), reason: flag("--reason"), ...(needsValue ? { needs: needsValue } : {}) })
-      console.error(`ocg block: ${message}`)
-      answer({ ok: true, slug: live.slug, turn: live.turn, blocker: live.blocker ?? null, message }, 0)
+    // T447: a refused run write answers ok: false with its reason, never a recorded blocker that is not on disk.
+    let message: string
+    try {
+      message = sub === "block" ? reportBlocker(host, live, { key: flag("--key"), reason: flag("--reason"), ...(needsValue ? { needs: needsValue } : {}) }) : clearBlocker(host, live)
+    } catch (error) {
+      passEnd(error)
+      console.error(`ocg ${sub}: ${why(error)}`)
+      answer({ ok: false, slug: live.slug, turn: live.turn, reason: why(error) }, 1)
     }
-    const message = clearBlocker(host, live)
-    console.error(`ocg unblock: ${message}`)
-    answer({ ok: true, slug: live.slug, turn: live.turn, blocker: null, message }, 0)
+    console.error(`ocg ${sub}: ${message!}`)
+    answer({ ok: true, slug: live.slug, turn: live.turn, blocker: sub === "block" ? live.blocker ?? null : null, message: message! }, 0)
   }
   const evidence: Record<string, string> = {}
   for (let i = 0; i < argv.length; i++) {
@@ -744,7 +747,13 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
   }
   live.claim = { at: Date.now(), turn: live.turn, summary, evidence }
   account(atWork(live))
-  store.writeRun(live)
+  const claimed = store.writeRun(live)
+  // T447: a refused write is no claim: say so, and write no claim line.
+  if (!claimed.written) {
+    const reason = `the claim was not recorded: the run write was refused (${(claimed as { reason?: string }).reason ?? "unknown reason"} run). Read the goal's status and claim again.`
+    console.error(`ocg claim: ${reason}`)
+    answer({ ok: false, slug: live.slug, turn: live.turn, reason }, 1)
+  }
   store.ledger(live.slug, { type: "claim", turn: live.turn, source: "ocg-claim", evidence: Object.keys(evidence).length })
   console.error(`ocg claim: recorded on ${live.slug} (turn ${live.turn})`)
   writeStdout(`${JSON.stringify({ ok: true, slug: live.slug, turn: live.turn, criteria: Object.keys(evidence) })}\n`)

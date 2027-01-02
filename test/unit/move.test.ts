@@ -784,4 +784,17 @@ describe("a combine keeps the owner's stall rule, and makes none (T444)", () => 
     expect(written(rule)).toMatchObject({ on_stall: "pause" })
     expect(ownerStallRule(written(rule))).toBe(true)
   }, 60_000)
+
+  test("a level one source has and the other lacks is not written, so the combine widens nothing (T447)", () => {
+    const f = project({ a: goal("a", { more: "autonomy: {level: standard}\n" }), b: goal("b") })
+    idle(f, "b")
+    expect(combine(f).json).toMatchObject({ ok: true })
+    expect(written(f)?.level).toBeUndefined()
+    expect(f.contract("ab").autonomy.on_stall).toBe("pause")
+    // both with a level: the stricter one stands
+    const g = project({ a: goal("a", { more: "autonomy: {level: full}\n" }), b: goal("b", { more: "autonomy: {level: standard}\n" }) })
+    idle(g, "b")
+    expect(combine(g).json).toMatchObject({ ok: true })
+    expect(written(g)?.level).toBe("standard")
+  }, 60_000)
 })

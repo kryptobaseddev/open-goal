@@ -21,6 +21,11 @@ export type WorkerToolHost = {
   hostWait?(state: RunState): void
 }
 
+/** T447: a tool whose run write was refused says so instead of answering as if it had been recorded. */
+function written(result: RunWriteOutcome, what: string): void {
+  if (!result.written) throw new Error(`${what} not recorded: the run write was refused (${(result as { reason?: string }).reason ?? "unknown reason"} run). Read the goal's status and try again.`)
+}
+
 type ProgressArgs = Pick<NonNullable<RunState["progress"]>, "note" | "next"> & { step?: string; step_done?: boolean }
 
 /** goal_progress and CLI notes on a run `modelCan(state, "progress")` allows. Only the tool has a contract for step changes. */
@@ -58,7 +63,7 @@ export function recordClaim(host: WorkerToolHost, state: RunState, args: any) {
   if (missing.length) throw new Error(`Give evidence for every essential criterion; missing: ${missing.join(", ")}`)
   state.claim = { at: Date.now(), turn: state.turn, summary: String(args.summary).slice(0, 2000), evidence }
   for (const id of Object.keys(evidence)) if (state.criteria[id] && state.criteria[id]!.status !== "pass") state.criteria[id]!.status = "claimed"
-  host.persist(state, { announce: [{ type: "claim", turn: state.turn, summary: state.claim.summary }] })
+  written(host.persist(state, { announce: [{ type: "claim", turn: state.turn, summary: state.claim.summary }] }), "Claim")
   return "Claim recorded. End your turn now; the host will verify it and either complete the goal or return a verdict."
 }
 
@@ -80,7 +85,7 @@ export function reportBlocker(host: WorkerToolHost, state: RunState, args: any) 
     // T459: reported again while the goal rests because of it: it still does.
     ...(same && state.blocker!.rest ? { rest: state.blocker!.rest } : {}),
   }
-  host.persist(state, { announce: [{ type: "block", key, count: state.blocker.count, reason: state.blocker.reason }] })
+  written(host.persist(state, { announce: [{ type: "block", key, count: state.blocker.count, reason: state.blocker.reason }] }), "Blocker")
   return state.blocker.count >= host.blockerRepeats
     ? `Blocker recorded (${state.blocker.count}/${host.blockerRepeats}): the goal stays live. The host will schedule an unblock turn and ask the lead/peer agents for help. Keep independent work moving, try a workaround, and call goal_unblock when it is resolved.`
     : `Blocker noted (${state.blocker.count}/${host.blockerRepeats}). Continue with any work that does not depend on it.`
@@ -102,7 +107,7 @@ export function clearBlocker(host: WorkerToolHost, state: RunState) {
   endRest(state)
   state.blocker = undefined
   state.turnFacts.goalCalls += 1
-  host.persist(state, { announce: [{ type: "unblocked", key, turn: state.turn }] })
+  written(host.persist(state, { announce: [{ type: "unblocked", key, turn: state.turn }] }), "Unblock")
   return `Blocker "${key}" cleared. The goal continues toward the outcome; no unblock turns will be scheduled unless a blocker is reported again.`
 }
 

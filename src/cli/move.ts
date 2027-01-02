@@ -187,11 +187,11 @@ function newGoal(raw: Raw, sources: Loaded[], id: string, now: number, criteria:
   return { slug, text, state, ledger: { type: "start", runId, sessionID: state.sessionID, lock: parsed.lock, ...(oldest.run.base.commit ? { commit: oldest.run.base.commit } : {}), ...(state.harness ? { harness: state.harness } : {}), ...lead, source: "ocg-move", move: id, from: sources.map((s) => ({ goal: s.slug, run: s.run.runId })) } }
 }
 
-/** Stopped, and not by the engine nor by a limit: only a person lifts it. */
 /** T444: a combine keeps the owner's stall rule when a source has one (ownerStallRule), and "continue" when every source continues. Otherwise it
  *  writes none: the parsed default "pause" is no rule of the owner's, and written out it would read as one. */
 const onStallOf = (sources: readonly Loaded[]): { on_stall?: "pause" | "continue" } =>
   sources.some((s) => ownerStallRule(s.raw.autonomy)) ? { on_stall: "pause" } : sources.every((s) => s.contract.autonomy.on_stall === "continue") ? { on_stall: "continue" } : {}
+/** Stopped, and not by the engine nor by a limit: only a person lifts it. */
 const stoppedByPerson = (run: RunState): boolean => ["paused", "needs_review", "blocked"].includes(run.status) && !pausedByEngine(run)
 const leadOf = (run: RunState) => run.parentRun?.id ?? run.parentSessionID
 
@@ -618,7 +618,10 @@ export async function combineGoals(input: MoveInput, slugs: readonly string[], i
         for (const task of sources.flatMap((s) => list(s.raw.cleo?.tasks))) if (!tasks.has(typeof task === "string" ? task : String((task as Raw).id)) || typeof task !== "string") tasks.set(typeof task === "string" ? task : String((task as Raw).id), task)
         raw.cleo = { ...(sagas.size === 1 ? { saga: [...sagas][0] } : {}), ...(sources.some((s) => s.contract.cleo?.epics?.length) ? { epics: union(...sources.map((s) => s.raw.cleo?.epics)) } : {}), tasks: [...tasks.values()] }
       }
-      const level = AUTONOMY_LEVELS.find((l) => sources.some((s) => s.contract.autonomy.level === l))
+      // The strictest level any source has; a level only when every source has one, or one is conservative: a goal without a level never had
+      // the ceiling a level gives (standard lets an active stall go on), so a combine may not widen it that way.
+      const strictest = AUTONOMY_LEVELS.find((l) => sources.some((s) => s.contract.autonomy.level === l))
+      const level = strictest === "conservative" || sources.every((s) => s.contract.autonomy.level) ? strictest : undefined
       put(raw, "autonomy", same("autonomy") ? first.autonomy : { ...(level ? { level } : {}), questions: sources.some((s) => s.contract.autonomy.questions === "allow") ? "allow" : "defer", amend: sources[0]!.contract.autonomy.amend.filter((c) => sources.every((s) => s.contract.autonomy.amend.includes(c))), ...onStallOf(sources) })
       // T445: the verifier's model and effort, and the agent that works, stand when every goal that names one names the same; else they are named.
       const one = (what: string, of: (s: Loaded) => string | undefined) => {
