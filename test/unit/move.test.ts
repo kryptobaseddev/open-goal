@@ -1,10 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test"
+import { parse } from "yaml"
 import { spawnSync } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { callMcpTool } from "../../src/cli/mcp"
 import { finishMove, splitGoal } from "../../src/cli/move"
+import { ownerStallRule } from "../../src/engine/owner-stall"
 import { parseContract } from "../../src/contract/provider"
 import { heldSteps } from "../../src/engine/prerequisites"
 import { initialRun, type RunState } from "../../src/engine/state"
@@ -16,9 +18,10 @@ import { recordProgress } from "../../src/engine/worker-tools"
 
 const CLI = join(import.meta.dir, "../../dist/cli.js")
 const dirs: string[] = []
+// Many projects, each with its goals and evidence: removing them takes longer than a hook's default 5 s on a loaded machine.
 afterAll(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
-})
+}, 60_000)
 
 type Over = { criteria?: string[]; owner?: boolean; more?: string; budget?: string }
 /** Different work, or a start refuses the second goal as a duplicate. */
@@ -262,6 +265,8 @@ describe("cleo-goal combine (T430)", () => {
     const ab = f.contract("ab")
     expect(ab.criteria.map((c) => c.statement).sort()).toEqual(["a C1 holds", "a C2 holds", "a C3 holds", "a C4 holds"])
     expect([ab.budget.turns, f.run("ab").turn, ab.constraints]).toEqual([40, 10, ["Never change the API: other teams use it", "only a"]])
+    // T445 (fixed by T446): the rule that stood in both parts stands once again
+    expect(ab.invariants.map((c) => [c.id, c.statement])).toEqual([["I1", "the seed stays"]])
     const moved = Object.values(f.run("ab").criteria).find((c) => c.status === "pass")!
     expect(moved.from).toEqual({ goal: "a", run: first, criterion: "C2" })
     // T448: each new goal measures the work since its oldest source began, not since the move
@@ -694,5 +699,89 @@ describe("split and combine keep the order of steps (T446)", () => {
     expect(all.invariants.map((c) => [c.id, c.statement])).toEqual([["I1", "the seed stays"]])
     expect(Object.keys(f.run("abcd").criteria).filter((id) => id.startsWith("I"))).toEqual(["I1"])
     expect(combine(f, ["ab", "c", "d"], "abcd").json).toMatchObject({ ok: true, already: true, sources: [{ slug: "ab", status: "superseded" }, { slug: "c", status: "superseded" }, { slug: "d", status: "superseded" }] })
+  }, 60_000)
+})
+
+describe("what a split, combine or wait takes along or names (T445)", () => {
+  const combine = (f: ReturnType<typeof project>) => f.bin(["combine", "a", "b", "--into", "ab", "--plan", "-", "--reason", "one piece of work"], "s", JSON.stringify({ title: "both", outcome: "both are done" }))
+  const idle = (f: ReturnType<typeof project>, slug: string) => f.edit(slug, (run) => { run.updatedAt -= 3_600_000; if (run.bound) run.bound.at -= 3_600_000 })
+
+  test("a split carries the reported blocker, counted from the new goal's first turn, and says so", () => {
+    const f = project({ a: goal("a") })
+    f.edit("a", (run) => { worked(run); run.blocker = { key: "no-access", count: 3, reason: "the staging database refuses the login", needs: "a login", lastTurn: 9, unblocks: 2 } })
+    const done = f.split(PLAN)
+    expect(done.json, done.err).toMatchObject({ ok: true, notes: [expect.stringContaining('b carries the blocker "no-access" that a reported')] })
+    expect(f.run("b").blocker).toEqual({ key: "no-access", count: 3, reason: "the staging database refuses the login", needs: "a login", lastTurn: 0 })
+    expect(done.err).toContain("Note: b carries the blocker")
+  }, 60_000)
+
+  test("a combine keeps what every goal agrees on, names the verifier model, effort and agent it leaves out, and keeps every plan", () => {
+    const f = project({ a: goal("a", { more: "verification: {model: prov/one, effort: high}\nexecution: {agent: builder}\nmeta: {plan: {from: a}, team: red}\n" }), b: goal("b", { more: "verification: {model: prov/two, effort: high}\nmeta: {plan: {from: b}, team: blue}\n" }) })
+    idle(f, "b")
+    const done = combine(f)
+    expect(done.json, done.err).toMatchObject({ ok: true })
+    const notes: string[] = done.json.notes
+    expect(notes).toEqual([
+      "the verifier model is left out: a names prov/one, b names prov/two; set it in ab with cleo-goal amend if it matters",
+      "execution.agent is left out: a names builder, b none; set it in ab with cleo-goal amend if it matters",
+      "meta team differ between the goals; ab keeps the value of the last one that has it",
+    ])
+    const ab = f.contract("ab")
+    expect([ab.verification.model, ab.verification.effort, ab.execution.agent, ab.meta.plan, ab.meta.team]).toEqual([undefined, "high", undefined, [{ from: "a" }, { from: "b" }], "blue"])
+  }, 60_000)
+
+  test("a second combine keeps the plans one flat list, and a split and combine again adds none twice", () => {
+    WORK.c = "copper kettles are polished"
+    const f = project({ a: goal("a", { more: "meta: {plan: {from: a}}\n" }), b: goal("b", { more: "meta: {plan: {from: b}}\n" }), c: goal("c", { more: "meta: {plan: {from: c}}\n" }) })
+    idle(f, "b")
+    idle(f, "c")
+    expect(combine(f).json).toMatchObject({ ok: true })
+    expect(f.contract("ab").meta.plan).toEqual([{ from: "a" }, { from: "b" }])
+    const more = f.bin(["combine", "ab", "c", "--into", "abc", "--plan", "-", "--reason", "all of it"], "s", JSON.stringify({ title: "all", outcome: "all are done" }))
+    expect(more.json, more.err).toMatchObject({ ok: true })
+    expect(f.contract("abc").meta.plan).toEqual([{ from: "a" }, { from: "b" }, { from: "c" }])
+    const split = f.bin(["split", "abc", "--plan", "-", "--reason", "too much"], "s", JSON.stringify({ goals: [{ slug: "x", title: "x", outcome: "x", criteria: ["C1"] }] }))
+    expect(split.json, split.err).toMatchObject({ ok: true })
+    idle(f, "x")
+    const again = f.bin(["combine", "abc", "x", "--into", "y", "--plan", "-", "--reason", "one again"], "s", JSON.stringify({ title: "y", outcome: "y is done" }))
+    expect(again.json, again.err).toMatchObject({ ok: true })
+    expect(f.contract("y").meta.plan).toEqual([{ from: "a" }, { from: "b" }, { from: "c" }])
+  }, 120_000)
+
+  test("cleo-goal wait finishes a split that was stopped half way before it waits", () => {
+    const plan = { goals: [{ slug: "b", title: "b", outcome: "b", criteria: ["C2"] }] }
+    for (let at = 1; at < 40; at++) {
+      const f = project({ a: goal("a") })
+      f.edit("a", worked)
+      const killed = spawnSync("node", ["--require", killAt(f.root, at), CLI, "split", "a", "--plan", "-", "--reason", "too much for one session"], { cwd: f.work, env: { ...f.env, CLEO_HOOK_PROVIDER: "claude-code", CLAUDE_CODE_SESSION_ID: "s" }, input: JSON.stringify(plan), encoding: "utf8" })
+      if (killed.signal !== "SIGKILL") throw new Error("no kill left a journal")
+      if (!existsSync(join(f.work, ".cleo", "goals", ".goal-move.json"))) continue
+      const waited = f.bin(["wait", "a", "--descriptor", "{}"], "s")
+      expect(waited.err).toContain("finished a split that was stopped half way")
+      expect(existsSync(join(f.work, ".cleo", "goals", ".goal-move.json"))).toBe(false)
+      expect([f.contract("b").criteria.map((c) => c.id), f.run("a").became?.length]).toEqual([["C2"], 1])
+      return
+    }
+    throw new Error("no kill left a journal")
+  }, 240_000)
+})
+
+describe("a combine keeps the owner's stall rule, and makes none (T444)", () => {
+  const combine = (f: ReturnType<typeof project>) => f.bin(["combine", "a", "b", "--into", "ab", "--plan", "-", "--reason", "one piece of work"], "s", JSON.stringify({ title: "both", outcome: "both are done" }))
+  const idle = (f: ReturnType<typeof project>, slug: string) => f.edit(slug, (run) => { run.updatedAt -= 3_600_000; if (run.bound) run.bound.at -= 3_600_000 })
+  const written = (f: ReturnType<typeof project>) => (parse(f.file("ab")) as { autonomy?: Record<string, unknown> }).autonomy
+
+  test("two goals without the rule give a goal without it; one with it keeps it", () => {
+    const none = project({ a: goal("a", { more: "autonomy: {questions: allow}\n" }), b: goal("b") })
+    idle(none, "b")
+    expect(combine(none).json).toMatchObject({ ok: true })
+    expect(written(none)).toMatchObject({ questions: "allow" })
+    expect(written(none)?.on_stall).toBeUndefined()
+    expect(ownerStallRule(written(none))).toBe(false)
+    const rule = project({ a: goal("a", { more: "autonomy: {on_stall: pause}\n" }), b: goal("b", { more: "autonomy: {questions: allow}\n" }) })
+    idle(rule, "b")
+    expect(combine(rule).json).toMatchObject({ ok: true })
+    expect(written(rule)).toMatchObject({ on_stall: "pause" })
+    expect(ownerStallRule(written(rule))).toBe(true)
   }, 60_000)
 })

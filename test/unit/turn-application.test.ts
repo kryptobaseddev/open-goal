@@ -3,7 +3,8 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseContract } from "../../src/contract/parse"
-import { initialRun, setStatus } from "../../src/engine/state"
+import { initialRun, OWNER_STALL, setStatus } from "../../src/engine/state"
+import { measuredFingerprint } from "../../src/util/git"
 import type { LedgerInput } from "../../src/engine/store"
 import { liveChecks, onTurnEnd, type LoopHost, type SessionFacts } from "../../src/engine/turn-application"
 import { DEFAULTS } from "../../src/server/app"
@@ -122,6 +123,47 @@ describe("turn application (T224)", () => {
       })
     }
   }
+  test("T444: a stall under the owner's on_stall: pause waits for the owner in OpenCode too; one under the written-out defaults does not", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ocgoal-turn-owner-stall-"))
+    roots.push(root)
+    const env = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" }
+    writeFileSync(join(root, "a.txt"), "a\n")
+    for (const args of [["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "init"]]) Bun.spawnSync(["git", ...args], { cwd: root, env, stdout: "pipe", stderr: "pipe" })
+    const fingerprint = await measuredFingerprint(root)
+    const base = readFileSync(join(import.meta.dir, "..", "fixtures", "valid.goal.yaml"), "utf8").replace(/\nautonomy:[\s\S]*?(?=\n\S|$)/, "")
+    const reasonWith = async (text: string) => {
+      const state = initialRun(contract, { sessionID: "ses", runId: "r1", lock: "x".repeat(64) })
+      setStatus(state, "running")
+      state.turn = 4
+      state.fingerprint = fingerprint
+      state.counters.noProgress = DEFAULTS.stallTurns - 1
+      state.turnFacts = { tools: 0, goalCalls: 0, stepsChanged: false, progressRecorded: false }
+      const host: LoopHost = {
+        options: { ...DEFAULTS, liveChecks: false },
+        store: { recent: () => [], lockedText: () => text },
+        notes: new Map(),
+        timers: new Map(),
+        factsOf: () => ({ busy: false, forms: new Set(), deferred: [] }) as SessionFacts,
+        contractOf: () => contract,
+        executionRoot: () => root,
+        persist: () => ({ written: true, revision: 1 }) as any,
+        notice: () => {},
+        transcript: async () => {},
+        decide: () => {},
+        summarize: async () => {},
+        admit: async () => {},
+        schedule: () => {},
+        verify: async () => {},
+      }
+      await onTurnEnd(host, state)
+      return [state.status, state.reason]
+    }
+    const owner = await reasonWith(`${base}\nautonomy: {on_stall: pause}\n`)
+    expect([owner[0], owner[1]?.startsWith(`${OWNER_STALL}stalled: no change the host could see`)]).toEqual(["paused", true])
+    const defaults = await reasonWith(`${base}\nautonomy:\n  questions: defer\n  on_user_message: steer\n  on_interrupt: pause\n  amend: []\n  on_stall: pause\n`)
+    expect([defaults[0], defaults[1]?.startsWith("stalled: no change the host could see")]).toEqual(["paused", true])
+  }, 60000)
+
   test("T289: a fingerprint over 64 MiB is no change, keeps the last fingerprint, and the stall reason names it", async () => {
     const root = mkdtempSync(join(tmpdir(), "ocgoal-turn-overflow-"))
     roots.push(root)

@@ -14,11 +14,11 @@ import { checkLockSettled, clipTailNote, parseContract, renderTailNote } from ".
 import type { TailKind } from "../contract/render"
 import { claimHeld, type Held, heldLine, nothingToStart, settleWaits } from "../contract/step-order"
 import { capabilityReport, missingCapabilities, reportingAdapter } from "./capabilities"
-import { sinceBinding, budgetUse, holdsStopReadOnly, isTerminal, newestRun, noteLockSkew, setStatus, type RunState , OWNER_STALL } from "./state"
+import { sinceBinding, budgetUse, holdsStopReadOnly, isTerminal, newestRun, noteLockSkew, setStatus, type RunState, OWNER_STALL } from "./state"
 import { continuationTail, decide, type LoopLimits, type LoopSignals } from "./loop"
 import { restDelay, UNBLOCK_TRIES, unblockPeerTarget, unblockRequestText } from "./unblock"
-import { applyWait, restForOrder, timerWait, waitLine } from "./goal-wait"
-import { parse as parseYaml } from "yaml"
+import { applyWait, isExternalWait, restForOrder, timerWait, waitLine, waitUntil } from "./goal-wait"
+import { ownerStall } from "./owner-stall"
 import { parseMessageId } from "./peer-transport"
 import { type RecordInputs, recordTurn, unseenFingerprint } from "./tick-record"
 import { CONTINUATION_DRIVER_ENV, declaredDriver, STOP_NAMES_SESSION, tickAdapter, type ContinuationDriver, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
@@ -190,17 +190,6 @@ export const TICK_KILL_GRACE_MS = 250
 export const VERIFY_INTERRUPTED = "the previous verification ended without a verdict: the goal tick was stopped before its checks finished. Claim again to verify."
 
 /** The deadline the dispatcher kills this tick at, from its start: the rule stop-dispatch-entry.ts applies. */
-/** T444: whether the contract text itself sets `autonomy.on_stall: pause` or `level: conservative`: the parsed contract cannot tell it from the default. */
-function ownerStall(text: string | undefined): boolean {
-  if (!text) return false
-  try {
-    const autonomy = (parseYaml(text) as { autonomy?: { on_stall?: unknown; level?: unknown } } | null)?.autonomy
-    return autonomy?.on_stall === "pause" || autonomy?.level === "conservative"
-  } catch {
-    return false
-  }
-}
-
 export function tickDeadlineMs(env: Record<string, string | undefined> = process.env): number {
   return Math.min(Number(env.CLEO_GOAL_TICK_TIMEOUT_MS) || TICK_DEFAULT_DEADLINE_MS, TICK_MAX_DEADLINE_MS)
 }
@@ -978,6 +967,17 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
         return { stdout: HOLD, log, harness, rests: true }
       }
       live.orderRest = undefined
+      // T443: a Stop hook cannot wait before it answers either, so a goal_wait timer drove the session turn after turn until its time
+      // had come. Now the session may end: the goal waits, and the evaluator every timer has sets it running again when the time is up.
+      const asked = live.wait
+      if (action.kind === "schedule" && action.waiting && isExternalWait(asked) && asked.kind === "timer" && (waitUntil(asked) ?? 0) > now) {
+        applyWait(live, asked, now)
+        // The turn that asked for the wait did what it meant to: it is no quiet turn towards a stall.
+        live.counters.noProgress = Math.max(0, live.counters.noProgress - 1)
+        if (!write(live, [waitLine(asked, { source: "goal_wait", evaluator: "detached", mirror: false })])) return { stdout: HOLD, log, harness }
+        log.push(`goal ${live.slug}: it waits as its worker asked until ${new Date(waitUntil(asked)!).toISOString()} (${asked.reason}); the session may end, and the goal runs again then`)
+        return { stdout: HOLD, log, harness, rests: true }
+      }
       // T441: a Stop hook cannot wait before it answers, so the delay of an unblock turn was never kept and a goal nobody could unblock
       // drove its session without end. After a few tries a turn that changed nothing lets the session end and the goal waits, for longer
       // each time; the evaluator every timer has sets it running again.

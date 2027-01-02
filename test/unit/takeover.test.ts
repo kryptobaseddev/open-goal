@@ -397,6 +397,15 @@ describe("cleo-goal takeover (T428)", () => {
     expect(f.run()).toMatchObject({ status: "paused", reason: stalled.reason })
   }, 60_000)
 
+  test("a stalled goal whose contract writes the defaults out, as CLEO's generated ones do, is lifted by a take-over (T444)", () => {
+    const f = project()
+    writeFileSync(join(f.dir("move-me"), "goal.yaml"), `${goalText("move-me")}autonomy:\n  questions: defer\n  on_user_message: steer\n  on_interrupt: pause\n  amend: []\n  on_stall: pause\n`)
+    f.start("codex", "old")
+    const stalled = stall(f)
+    expect(stalled.reason).toStartWith("stalled: ")
+    expect(f.bin(["takeover", "move-me", "--from", "old"], f.shell("claude", "n")).json).toMatchObject({ status: "running", lifted: `paused by the engine, not by a person (${stalled.reason})` })
+  }, 60_000)
+
   test("an owner's pause survives a damaged run.json: the repaired goal is not lifted (T433)", () => {
     const f = project()
     f.start("codex", "s")

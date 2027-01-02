@@ -138,5 +138,12 @@ export function scheduleWait(host: WorkerToolHost, state: RunState, args: any) {
   state.activity = { kind: "waiting", since: now, until: wait.until, detail: wait.reason }
   host.persist(state, { announce: [{ type: "wait", seconds, reason: wait.reason, waitId: wait.waitId, generation: wait.generation, kind: "timer" }] })
   host.notice(state.sessionID, M.goalWait(seconds, state.wait.reason))
-  return `The goal will resume in ${seconds}s. End your turn now.`
+  return `The goal will resume in ${seconds}s. End your turn now.${timerGoesOn(state)}`
+}
+
+/** T443: on a Stop harness the session may end while the timer runs; what brings it back when the time has come. */
+function timerGoesOn(state: RunState): string {
+  if (!state.harness || state.harness.name === "opencode") return ""
+  if (state.driver) return ` The session may end; when the time has come the goal runs again, and ${state.driver.kind === "orca" ? "Orca" : state.driver.kind} types its continuation into terminal ${state.driver.terminal}.`
+  return ` The session may end; when the time has come the goal runs again, but nothing prompts this session by itself: send it any prompt then, or take the goal over from another session (cleo-goal takeover ${state.slug}).`
 }
