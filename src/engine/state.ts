@@ -121,7 +121,8 @@ export type RunState = {
   usage: { tokens: number; cost: number; baseTokens: number | null; baseCost: number | null }
   base: { commit?: string }
   fingerprint?: string
-  counters: { noProgress: number; failures: number }
+  /** T462: `voids`: verifier rounds in a row that gave no verdict that counts. */
+  counters: { noProgress: number; failures: number; voids?: number }
   wrapup: boolean
   /** T407: `unblocks` counts the unblock turns already scheduled for this blocker key (drives backoff and the one-time peer request). */
   blocker?: { key: string; count: number; reason: string; needs?: string; lastTurn: number; unblocks?: number; /** T441: the timer wait during which the goal rests because of this blocker. */ rest?: string }
@@ -136,6 +137,8 @@ export type RunState = {
    */
   environment?: { at: number; packageVersion?: string; head?: string; tagCommit?: string; tagOnHead?: boolean }
   claim?: { at: number; turn: number; summary: string; evidence: Record<string, string> }
+  /** T462: the verifier round that still judges the open claim, in a process of its own; the Stop after it takes its verdict. */
+  round?: { id: string; claimAt: number; lock: string; at: number; until: number; pid: number }
   /** T408: the CLEO T15869 descriptor (goal_wait writes a timer one); a run.json from before T408 may hold the legacy {until, reason}. */
   wait?: GoalExternalWait | { until: number; reason: string }
   /** T408: the run's wait generation fence: set to a registered wait's generation, bumped by the resume that wins. */
@@ -361,7 +364,7 @@ export function budgetHoldRefusal(state: RunState, contract: Contract | undefine
 
 /** T433: pauses the engine made because the run, its provider or its host failed; nobody asked for them, so any session may lift one. A repaired run
  *  is not among them: the repair writes the same text over every state, also over a pause the owner made. */
-const ENGINE_PAUSE = /^(?:waits for its first session|stalled|host restarted|provider usage limit|provider auth error|model unavailable|context overflow|repeated errors|could not send a continuation|contract unavailable|interrupted: (?:host evicted|shutdown))/
+const ENGINE_PAUSE = /^(?:waits for its first session|stalled|no verdict could count|host restarted|provider usage limit|provider auth error|model unavailable|context overflow|repeated errors|could not send a continuation|contract unavailable|interrupted: (?:host evicted|shutdown))/
 
 /** T430: the session a goal made by a split or combine stands under until the first one takes it. */
 export const UNHELD = "unheld:"

@@ -78,6 +78,10 @@ case "$STUB_MODE" in
     /usr/bin/printf '%s\\n' "$!" > "$record/sleep-pid"
     wait
     ;;
+  wait)
+    while [ ! -e "$record/go" ]; do /bin/sleep 0.05; done
+    /usr/bin/printf '%s\\n' "$STUB_STDOUT"
+    ;;
   quiet-fail)
     /usr/bin/printf '%s\\n' "$STUB_STDOUT"
     exit 1
@@ -92,8 +96,8 @@ case "$STUB_MODE" in
 esac
 `
 
-/** How a stub answers: `answer` prints STUB_STDOUT, `fail` exits 3, `quiet-fail` prints STUB_STDOUT and exits 1, `hang` ignores TERM and waits on a child of its own. */
-export type StubMode = "answer" | "fail" | "quiet-fail" | "hang"
+/** How a stub answers: `answer` prints STUB_STDOUT, `fail` exits 3, `quiet-fail` prints STUB_STDOUT and exits 1, `hang` ignores TERM and waits on a child of its own, `wait` answers once a file `go` stands among its records. */
+export type StubMode = "answer" | "fail" | "quiet-fail" | "hang" | "wait"
 
 export type StubClis = {
   /** The directory holding `claude` and `codex`; the whole PATH a stub is spawned with. */

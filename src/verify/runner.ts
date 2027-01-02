@@ -23,7 +23,7 @@
 //   - no model is passed: the harness's default is used, and `model` is reported as null.
 // A round ends one of three ways, and none leaves the CLI running. The CLI exits by itself: the watchdog that leads its
 // process group exits with the CLI's status. The budget passes: the runner kills the whole group. The process that started
-// the round dies: the bin (`ocg tick`) installs the stop-signal handler (endRoundsOnSignal) that kills every live round's
+// the round dies (since T462 that is `cleo-goal judge`, a process of its own that outlives the Stop: src/verify/round.ts): the bin installs the stop-signal handler (endRoundsOnSignal) that kills every live round's
 // group before it ends as the signal asked; the in-process export (runTick) installs nothing, so a host's own signal
 // listeners are never touched; and when no handler runs, because the process was SIGKILLed, each round's watchdog sees its
 // parent gone (exited, or a zombie where `ps` can tell) within about 200 ms and kills its own group, itself included.
@@ -219,7 +219,7 @@ function runCli(binary: string, argv: string[], request: Pick<ReadOnlyAgentReque
     }
     timer = setTimeout(() => {
       killRound(child)
-      finish({ done: "timeout", text: "", model: null, cause: `${command} was killed after ${ms} ms, the whole budget the tick had for the round` })
+      finish({ done: "timeout", text: "", model: null, cause: `${command} was killed after ${ms} ms, the whole time the round had` })
     }, ms)
     child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
       if (stdout.length < OUTPUT_CAP) stdout += chunk

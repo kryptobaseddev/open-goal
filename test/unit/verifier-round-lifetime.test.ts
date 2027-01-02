@@ -8,13 +8,15 @@ import { initialRun } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
 import { LOOKS_UP_ON_THE_CHILDS_PATH, stubClis, stubEnv } from "./verifier-cli.fixture"
 
-// T210, review of #164: a verifier round must not outlive its tick. CLEO's dispatcher ends a tick that overruns its deadline
+// T210, review of #164: a verifier round must not run on with nobody to read it. T462: a round is meant to outlive the Stop that
+// started it, so it lives on while the run names it, and ends when it does not. CLEO's dispatcher ends a tick that overruns its deadline
 // with SIGTERM and then SIGKILL. A round runs detached, in its own process group, so that the budget kill can signal the whole
 // group; that is also why it would outlive a killed tick, spending model credits with nobody to read it. Two guards, both
 // proved here with real processes and real signals:
-//   - the tick process kills every live round's process group when it is told to stop, then dies as the signal asked;
-//   - each round's watchdog, a POSIX shell that leads the group, watches for the tick (its parent) and kills its own group
-//     when the tick is gone, which is what holds when the tick was SIGKILLed and no handler could run.
+//   - a tick that is told to stop names its round in the run and keeps the claim open, then dies as the signal asked; the round's
+//     own process (`cleo-goal judge`) ends the round once its tick is gone and the run does not name it;
+//   - each round's watchdog, a POSIX shell that leads the group, watches for its parent and kills its own group
+//     when that is gone, which is what holds when it was SIGKILLed and no handler could run.
 // The tick is a real process: `bun cli/ocg.ts tick`, and the published bin `node dist/cli.js` on plain Node. The CLI is a
 // stub that sleeps, on a PATH of its own, so nothing real can be reached. No `ps` flags: processes are probed with kill(pid, 0).
 
@@ -141,8 +143,8 @@ function ended(tick: ChildProcess, withinMs: number): Promise<{ code: number | n
 const ASKED: Record<string, number | null> = { SIGTERM: 143, SIGINT: 130, SIGHUP: 129 }
 const endedAsAsked = (signal: NodeJS.Signals | null, code: number | null, asked: string) => signal === asked || (signal === null && code === ASKED[asked])
 
-describe.each(RUNNERS)("a verifier round ends with its tick (%s)", (_name, cmd) => {
-  test.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("SIGTERM to the tick: every round's process group is killed at once, the run is returned to running with its interrupted verdict, and the tick ends as the signal asked", async () => {
+describe.each(RUNNERS)("a verifier round and the end of its tick (%s)", (_name, cmd) => {
+  test.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("SIGTERM to the tick: it ends as the signal asked, the round goes on for the next Stop with the claim open, and ends once the run no longer names it", async () => {
     const { tick, stub, runFile, root, said } = await tickInARound(cmd)
     const { pid, watchdog, sleepPid } = stub.recorded()
     expect(alive(pid)).toBe(true)
@@ -154,17 +156,21 @@ describe.each(RUNNERS)("a verifier round ends with its tick (%s)", (_name, cmd) 
     const end = await ended(tick, 10_000)
     expect(end, `the tick did not end:\n${said()}`).not.toBeNull()
     expect(endedAsAsked(end!.signal, end!.code, "SIGTERM")).toBe(true)
-    // the stub, the child it spawned and the watchdog are gone within two seconds of the signal
-    const gone = await allGone([pid, sleepPid!, watchdog], 2_000)
-    expect(gone, `the round outlived its tick (stub ${alive(pid)}, watchdog ${alive(watchdog)})`).not.toBeNull()
-    // T212: the signal handler wrote the interruption before the tick ended: the run is not left verifying, and its verdict says why
-    const after = JSON.parse(readFileSync(join(root, ".opencode", "goals", SLUG, "run.json"), "utf8"))
-    expect(after.status).toBe("running")
-    expect(after.verdict.lines[0]).toBe("the previous verification ended without a verdict: the goal tick was stopped before its checks finished. Claim again to verify.")
+    // T212: the signal handler wrote the interruption before the tick ended, so the run is not left verifying; T462: nor is its claim lost
+    const file = join(root, ".opencode", "goals", SLUG, "run.json")
+    const after = JSON.parse(readFileSync(file, "utf8"))
+    expect(after).toMatchObject({ status: "running", claim: { at: 2, summary: "wrote proof.txt" }, round: { claimAt: 2 } })
+    expect(after.verdict).toBeUndefined()
+    await new Promise((resolve) => setTimeout(resolve, 1_500))
+    expect([alive(pid), alive(watchdog), alive(after.round.pid)]).toEqual([true, true, true])
+    const { round, ...without } = after
+    writeFileSync(file, JSON.stringify(without))
+    const gone = await allGone([pid, sleepPid!, watchdog, round.pid], 3_000)
+    expect(gone, `the round goes on with nobody to read it (stub ${alive(pid)}, watchdog ${alive(watchdog)})`).not.toBeNull()
     expect(readFileSync(join(root, ".opencode", "goals", SLUG, "ledger.jsonl"), "utf8")).toContain('"type":"verify-interrupted"')
   }, 60_000)
 
-  test.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("SIGKILL to the tick, so no handler can run: the round's watchdog sees its parent gone and kills its own group within two seconds", async () => {
+  test.skipIf(!LOOKS_UP_ON_THE_CHILDS_PATH)("SIGKILL to the tick, so no handler can run and the run does not name the round: it ends within three seconds", async () => {
     const { tick, stub } = await tickInARound(cmd)
     const { pid, watchdog, sleepPid } = stub.recorded()
     expect(alive(pid)).toBe(true)
@@ -172,7 +178,7 @@ describe.each(RUNNERS)("a verifier round ends with its tick (%s)", (_name, cmd) 
     process.kill(tick.pid!, "SIGKILL")
     const end = await ended(tick, 10_000)
     expect(end).toEqual({ code: null, signal: "SIGKILL" })
-    const gone = await allGone([pid, sleepPid!, watchdog], 2_000)
+    const gone = await allGone([pid, sleepPid!, watchdog], 3_000)
     expect(gone, `the round outlived its tick (stub ${alive(pid)}, watchdog ${alive(watchdog)})`).not.toBeNull()
   }, 60_000)
 })

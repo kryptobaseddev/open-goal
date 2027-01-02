@@ -5,7 +5,7 @@
 // so runTick itself holds every Stop for a run whose contract has a kind:human criterion before any verification
 // (src/engine/tick.ts, step 0), and the decision port below is otherwise never reached with a stored decision
 // (test/unit/tick-decision-call-site.test.ts).
-import { relative, resolve } from "node:path"
+import { isAbsolute, relative, resolve } from "node:path"
 import { coreLockProvider } from "../contract/provider"
 import { capabilityReport, missingCapabilities, reportingAdapter } from "../engine/capabilities"
 import { HUMAN_DECISION_TIMEOUT_MS, humanDecisionRequest, verifyHumanDecision } from "../engine/human-decision"
@@ -17,6 +17,7 @@ import type { TickBudget, TickDeps } from "../engine/tick"
 import { boundedShell, runShell } from "../util/shell"
 import { gitDigest } from "../util/git"
 import { verifyClaim, type VerifierRun } from "../verify/pipeline"
+import { awaitRound, cancelRound, forgetRound, outdated, promptOf, roundsDir, startRound } from "../verify/round"
 import { parseFallbackVerdicts } from "../verify/verifier-transcript"
 import { verifierPrompt } from "../verify/verifier-prompt"
 import { cleoRunner } from "./cleo-runner"
@@ -30,62 +31,98 @@ export function tickVerification({
   env,
   log,
   store,
+  roundMs,
 }: {
   root: string
   env: Readonly<Record<string, string | undefined>>
   log: (line: string) => void
   store: Store
+  /** What a verifier round may take; for tests. */
+  roundMs?: number
 }): NonNullable<TickDeps["verify"]> {
   const shellHost = { env, log }
   const adapter = tickAdapter(env)
   /**
-   * T210: the verifier port where the declared harness runs one detached and read-only (src/verify/runner.ts). `budget` is
-   * read when the round runs, so the round gets what the tick has left after its host checks, never more. A harness without a
-   * runner gets no port: verifyClaim then fails the verifier criteria closed, here with the report that names the harness.
+   * T210: the verifier port where the declared harness runs one detached and read-only (src/verify/runner.ts). T462: the round has a
+   * process and a time limit of its own (src/verify/round.ts); the tick waits for it with what it has left after its host checks and
+   * otherwise says it is pending. A harness without a runner gets no port: verifyClaim then fails the verifier criteria closed, here
+   * with the report that names the harness.
    */
-  const detachedVerifier = (state: RunState, budget: TickBudget): VerifierRun | undefined => {
+  const detachedVerifier = async (state: RunState, budget: TickBudget): Promise<VerifierRun | undefined> => {
     const surface = adapter.verification
     if (surface.kind !== "detached-read-only") return undefined
-    return async ({ contract, criteria, host }) => {
-      const at = Date.now()
-      // The verifier cannot run git, so the host supplies a commit digest in the prompt and a quotable copy inside the project, as the in-process path does.
-      const digest = await gitDigest(root)
-      let digestRel: string | undefined
-      try {
-        digestRel = relative(root, store.evidence(state.slug, state.runId, `git-history-turn-${state.turn}-${at}`, { schema: "opencode-goal/git-history/v1", digest }))
-      } catch {
-        digestRel = undefined
+    // An answer that is there already is compared with the work now, before the host checks of this Stop write anything.
+    const ready = state.round && (await awaitRound(roundsDir(env), state.round, 0))
+    const staleBefore = ready?.done === "completed" ? outdated(root, roundsDir(env), state.round!, ready, env) : undefined
+    return async ({ contract, criteria, host, blocked }) => {
+      const dir = roundsDir(env)
+      const claimAt = budget.claimAt ?? 0
+      const asked = state.round
+      let round = asked
+      state.round = undefined
+      // A round answers the claim and the contract it was started for, no other.
+      if (round && (blocked || round.claimAt !== claimAt || round.lock !== state.lock)) {
+        cancelRound(dir, round)
+        round = undefined
       }
-      const readRoots = contract.verification.read.map((p) => resolve(root, p))
-      // There is no goal_verdict tool on this path, so the fenced JSON block is the only answer shape. The worker's claim was consumed before verification (src/engine/tick.ts), so the prompt carries none.
-      const prompt = verifierPrompt({ contract, criteria, host, claim: state.claim, digest, digestRel, readRoots, verdictTool: false }).join("\n")
-      const budgetMs = budget.remainingMs()
-      const run = await surface.run({ prompt, cwd: root, readRoots, budgetMs, env: { ...env } })
+      // A review takes minutes and costs model use: none is started for a claim that fails anyway.
+      if (blocked) return { verdicts: [], by: "verifier", unjudged: `the verifier was not asked, because ${blocked}; it is asked once the rest passes` }
+      if (!round) {
+        const at = Date.now()
+        // The verifier cannot run git, so the host supplies a commit digest in the prompt and a quotable copy inside the project, as the in-process path does.
+        const digest = await gitDigest(root)
+        let digestRel: string | undefined
+        try {
+          digestRel = relative(root, store.evidence(state.slug, state.runId, `git-history-turn-${state.turn}-${at}`, { schema: "opencode-goal/git-history/v1", digest }))
+        } catch {
+          digestRel = undefined
+        }
+        const readRoots = contract.verification.read.map((p) => resolve(root, p))
+        // There is no goal_verdict tool on this path, so the fenced JSON block is the only answer shape. The worker's claim was consumed before verification (src/engine/tick.ts), so the prompt carries none.
+        const prompt = verifierPrompt({ contract, criteria, host, claim: state.claim, digest, digestRel, readRoots, verdictTool: false }).join("\n")
+        // Every checkout the verifier reads in: the project, and what lies outside it.
+        const outside = [...readRoots, ...(contract.workspace ? [resolve(root, contract.workspace)] : [])].filter((path) => { const rel = relative(root, path); return rel.startsWith("..") || isAbsolute(rel) })
+        const started = startRound({ root, roots: [root, ...outside], dir, slug: state.slug, runId: state.runId, lock: state.lock, claimAt, env, request: { prompt, readRoots, criteria: criteria.map((c) => c.id) }, ...(roundMs ? { budgetMs: roundMs } : {}) })
+        if ("error" in started) return { verdicts: [], by: "verifier", error: `the verifier round could not be started: ${started.error}` }
+        round = started
+      }
+      // Named in the run while it is waited for, so a Stop that is stopped here leaves it to the next one.
+      state.round = round
+      const run = await awaitRound(dir, round, budget.remainingMs())
+      if (!run) return { verdicts: [], by: "verifier", unjudged: "the verifier is still judging it", pending: true }
+      state.round = undefined
       // The final text in the message shape the existing fallback reader takes: no second parser.
       const messages = [{ type: "assistant", role: "assistant", parts: [{ type: "text", text: run.text }] }]
-      const verdicts = run.done === "completed" ? parseFallbackVerdicts(messages, new Set(criteria.map((c) => c.id))) : []
-      // A round that did not finish, failed, or answered with no verdict block, fails closed and says which.
-      const error = verdicts.length
+      const stale = run.done !== "completed" ? undefined : ready && round === asked ? staleBefore : outdated(root, dir, round, run, env)
+      const verdicts = run.done === "completed" && !stale ? parseFallbackVerdicts(messages, new Set(criteria.map((c) => c.id))) : []
+      const unjudged = run.done === "timeout"
+        ? `the verifier round did not finish: ${run.cause}. That is no failure of the criterion; claim again to have it judged`
+        : stale
+          ? `${stale}, so its verdict does not count. Claim again to have the present state judged, and change nothing until it is. Where others work in this checkout too, a goal with a verifier needs a git worktree of its own`
+          : undefined
+      // A round that failed, or answered with no verdict block, fails closed and says which.
+      const error = verdicts.length || unjudged
         ? undefined
-        : run.done === "timeout"
-          ? `the verifier round did not finish: ${run.cause}`
-          : run.done === "failed"
-            ? `the verifier round failed: ${run.cause}`
-            : run.text.trim()
-              ? "the verifier answered without a verdict block"
-              : "the verifier returned no text"
+        : run.done === "failed"
+          ? `the verifier round failed: ${run.cause}`
+          : run.text.trim()
+            ? "the verifier answered without a verdict block"
+            : "the verifier returned no text"
+      const prompt = promptOf(dir, round)
+      forgetRound(dir, round)
       // Recorded as the in-process child's transcript is, so a silent or prose-answering verifier is diagnosable.
-      const file = store.evidence(state.slug, state.runId, `verifier-transcript-turn-${state.turn}-${at}`, { runner: surface.runner, done: run.done, by: "verifier", model: run.model, budgetMs, prompt, ...(run.cause ? { cause: run.cause } : {}), messages })
-      store.ledger(state.slug, { type: "verifier-transcript", turn: state.turn, by: "verifier", rounds: 1, retried: false, model: run.model, file, source: "tick", runner: surface.runner, done: run.done, ...(run.cause ? { cause: run.cause } : {}) })
-      return { verdicts, by: "verifier", ...(error ? { error } : {}) }
+      const record = { runner: surface.runner, done: run.done, by: "verifier", model: run.model }
+      const file = store.evidence(state.slug, state.runId, `verifier-transcript-turn-${state.turn}-${round.at}`, { ...record, round: round.id, budgetMs: round.until - round.at, prompt, ...(run.cause ? { cause: run.cause } : {}), messages })
+      store.ledger(state.slug, { type: "verifier-transcript", turn: state.turn, by: "verifier", rounds: 1, retried: false, model: run.model, file, source: "tick", runner: surface.runner, done: run.done, ...(stale ? { stale } : {}), ...(run.cause ? { cause: run.cause } : {}) })
+      return { verdicts, by: "verifier", ...(unjudged ? { unjudged, void: stale ?? `the verifier round did not finish: ${run.cause}` } : {}), ...(error ? { error } : {}) }
     }
   }
   // Host checks, each with the time left before the dispatcher's kill; the tick has no journaled approval or write guard, so no human pass counts.
-  return (state, contract, contractText, budget) => {
+  return async (state, contract, contractText, budget) => {
     // T210: on a harness with no verifier, each criterion the verifier was asked about carries the report that names the harness:
     // the run's recorded one when the dispatcher declared nothing recognizable, as the tick's own ledger event does.
     const verifierNeed = adapter.capabilities.verifier ? undefined : missingCapabilities(adapter, contract).find((need) => need.capability === "verifier")
-    const verifier = detachedVerifier(state, budget)
+    const verifier = await detachedVerifier(state, budget)
     return verifyClaim(contract, state, {
       root,
       contractText,

@@ -29,10 +29,13 @@ export type CheckResult = {
   evidence?: { files: Record<string, string>; at?: number }
   /** T179: present only when the host passed and the verifier did not. */
   dispute?: Dispute
+  /** T462: nobody judged it this round (no time, or not asked), which is no failure of the criterion. */
+  unjudged?: true
 }
 
 export type VerifierVerdict = { id: string; verdict: "proven" | "not_proven" | "contradicted"; reason?: string; evidence: Array<{ path: string; quote: string }> }
-export type VerifierRun = (input: { contract: Contract; state: RunState; criteria: Criterion[]; host: CheckResult[] }) => Promise<{ verdicts: VerifierVerdict[]; by?: "verifier" | "verifier-fallback"; error?: string }>
+/** `blocked`: why this claim cannot pass whatever the verifier says. T462: `unjudged` says why there is no verdict without that being anybody's judgement, `pending` that the round still runs, `void` why a round that ran gave no verdict that counts. */
+export type VerifierRun = (input: { contract: Contract; state: RunState; criteria: Criterion[]; host: CheckResult[]; blocked?: string }) => Promise<{ verdicts: VerifierVerdict[]; by?: "verifier" | "verifier-fallback"; error?: string; unjudged?: string; pending?: true; void?: string }>
 
 /** T278: what verification re-verifies through the cleo CLI for a word routed through CLEO: the decision its ledger line names, the act, and the criterion as the contract states it. */
 export type HumanDecisionCheck = { decisionId: string; act: HumanAct; criterion: Criterion }
@@ -49,6 +52,10 @@ export type VerifyOutcome = {
   disputed?: string[]
   /** T276: the run's lock is reproduced only by the other contract provider. */
   lockSkew?: LockSkew
+  /** T462: the verifier round still runs; this outcome settles nothing. */
+  pending?: true
+  /** T462: why a verifier round that ran gave no verdict that counts. */
+  void?: string
 }
 
 /**
@@ -66,7 +73,7 @@ function changeAdvice(root: string, base: string | undefined, files: string[], e
   const both = loose.filter((f) => committed.includes(f))
   if (committed.length) {
     const named = commits.slice(0, 3).map((c) => `${c.sha.slice(0, 12)} "${c.subject.slice(0, 60)}"`).join(", ")
-    out.push(`${committed.length < files.length ? `${committed.length} of them` : "This"} came in through commits since the goal started${named ? ` (${named}${commits.length > 3 ? ` and ${commits.length - 3} more` : ""})` : ""}. Leave every commit that is not your own work: do not restore its files, revert it or reset the branch. If a commit is yours, revert it with a new commit. With another's a commit this cannot pass here; it can in a new goal started from a git worktree of its own, or in OpenCode after the owner moves the baseline with /goal rebase.`)
+    out.push(`${committed.length < files.length ? `${committed.length} of them` : "This"} came in through commits since the goal started${named ? ` (${named}${commits.length > 3 ? ` and ${commits.length - 3} more` : ""})` : ""}. Leave every commit that is not your own work: do not restore its files, revert it or reset the branch. If a commit is yours, revert it with a new commit. With somebody else's commit this cannot pass here; it can in a new goal started from a git worktree of its own, or in OpenCode after the owner moves the baseline with /goal rebase.`)
   }
   if (loose.length) out.push(`Not committed: ${loose.slice(0, 5).join(", ")}${loose.length > 5 ? ` and ${loose.length - 5} more` : ""}. Undo only what you changed yourself; leave what another session or tool put there.${both.length ? ` ${both.slice(0, 5).join(", ")}${both.length > 5 ? ` and ${both.length - 5} more` : ""} also changed in a commit named above: take out your own lines only, and do not put the file back to what it was at the start.` : ""}`)
   return out.join(" ")
@@ -533,16 +540,29 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
     if (ownerFinal(c.id)) results.push({ id: c.id, pass: true, by: "human", detail: "approved by the owner (final)" })
     else if (deciderFinal(c.id)) results.push(deciderPassed(c.id))
   }
+  let pending = false
+  let voided: string | undefined
   if (toVerify.length) {
     if (!deps.verifier) {
       for (const c of toVerify) results.push({ id: c.id, pass: false, by: "verifier", detail: deps.verifierUnavailable ?? "verifier unavailable; failing closed" })
     } else {
-      const run = await deps.verifier({ contract, state, criteria: toVerify, host: results }).catch((error) => ({ verdicts: [] as VerifierVerdict[], by: "verifier" as const, error: String(error) }))
+      const needed = new Set([...contract.criteria.filter((c) => c.essential), ...contract.invariants].map((c) => c.id))
+      const red = results.filter((r) => !r.pass && needed.has(r.id)).map((r) => r.id)
+      const blocked = integrity.length ? "the goal's integrity check failed" : red.length ? `${red.join(", ")} failed` : undefined
+      const run: Awaited<ReturnType<VerifierRun>> = await deps.verifier({ contract, state, criteria: toVerify, host: results, ...(blocked ? { blocked } : {}) }).catch((error) => ({ verdicts: [] as VerifierVerdict[], by: "verifier" as const, error: String(error) }))
+      pending = run.pending === true
+      voided = run.void
       const ids = contract.criteria.map((x) => x.id)
       for (const c of toVerify) {
         const v = run.verdicts.find((x) => x.id === c.id)
         const checked = v ? checkQuotes(root, v, ids) : { ok: false, why: run.error ? `verifier failed: ${run.error}` : "verifier returned no verdict" }
         const prior = results.findIndex((r) => r.id === c.id)
+        if (!v && run.unjudged) {
+          const open: CheckResult = { id: c.id, pass: false, by: "verifier", detail: run.unjudged, unjudged: true }
+          if (prior >= 0) results[prior] = open
+          else results.push(open)
+          continue
+        }
         const by: CheckResult["by"] = run.by === "verifier-fallback" ? "verifier-fallback" : "verifier"
         // A proven verdict is bound to the bytes the host just re-read; the digests ride in the result. T343: only the
         // untainted quotes count (checkQuotes drops a quote from a file that addresses the verifier when a clean one stands).
@@ -624,7 +644,7 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
   for (const r of results) {
     if (r.pass || r.by === "disputed") continue
     const c = [...contract.criteria, ...contract.invariants].find((x) => x.id === r.id)
-    lines.push(`${r.id} ${required.has(r.id) ? "FAILED" : "not met (optional)"} [${r.by}] ${c?.statement ?? ""}\n    ${r.detail.replace(/\n/g, "\n    ")}`)
+    lines.push(`${r.id} ${r.unjudged ? "NOT JUDGED" : required.has(r.id) ? "FAILED" : "not met (optional)"} [${r.by}] ${c?.statement ?? ""}\n    ${r.detail.replace(/\n/g, "\n    ")}`)
   }
   // A recorded decider pass that was not honoured is named, never silently skipped.
   for (const c of [...contract.criteria, ...contract.invariants]) {
@@ -638,5 +658,5 @@ export async function verifyClaim(contract: Contract, state: RunState, deps: { r
     )
   }
   if (!lines.length) lines.push("All required criteria passed.")
-  return { passed, needsHuman, results, integrity, lines, demotions, disputed, ...(lock.skew ? { lockSkew: lock.skew } : {}) }
+  return { passed, needsHuman, results, integrity, lines, demotions, disputed, ...(pending ? { pending: true as const } : {}), ...(voided ? { void: voided } : {}), ...(lock.skew ? { lockSkew: lock.skew } : {}) }
 }

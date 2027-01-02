@@ -86,6 +86,7 @@ import { end, hasEnded, passEnd, run as runCommand } from "../src/cli/ending"
 import { why } from "../src/util/why"
 import { runTick } from "../src/cli/tick"
 // T210 (review of #164 round 2): the bin alone ties the verifier rounds it starts to its own stop signals.
+import { awaitRound, roundsDir, runRound, VERDICT_WAIT_MS, verdictCommand } from "../src/verify/round"
 import { endRoundsOnSignal } from "../src/verify/runner"
 // T212: and before it ends, a stop signal writes the interrupted verification of the run this bin was checking.
 import { interruptVerifyingTick, liveRun, TAKE_OVER, verifyingTickGone } from "../src/engine/tick"
@@ -220,7 +221,7 @@ const store = (() => {
 if (store && sub !== STORE_HINT_COMMAND) hintOnChange(store, process.env)
 // T428: a goal whose import was stopped half way is on disk but not in its place, so no command would find it. Said by every
 // command an agent runs; the hot and background paths stay as they are.
-if (store && !["tick", "active", "drive", "await", "mcp", STORE_HINT_COMMAND].includes(sub ?? ""))
+if (store && !["tick", "active", "drive", "await", "judge", "mcp", STORE_HINT_COMMAND].includes(sub ?? ""))
   for (const { message } of interruptedImports(root)) console.error(`ocg: ${message}`)
 const PROGRESS_USAGE = "cleo-goal progress --summary <text> [--next <text>] [--step <id> [--done]] [--session <harness session id>]"
 const BLOCK_USAGE = 'cleo-goal block --key <key> --reason "<why it is blocked>" [--needs decision|credential|access|external] [--session <harness session id>]'
@@ -252,6 +253,7 @@ const USAGE = [
   "       cleo-goal claim --summary <text> [--evidence C1=<note> ...] [--session <harness session id>]",
   `       ${PROGRESS_USAGE}`,
   "       cleo-goal mcp   (T405: stdio MCP server exposing the worker/read goal tools to any MCP-capable harness: Kimi, Claude Code, Codex, Antigravity, OpenCode; owner acts stay on owner surfaces)",
+  "       cleo-goal verdict <slug>   (T462: waits, at most 100 s, for the independent verifier that judges an open claim, and says whether it is done; the next Stop takes its verdict)",
   `       ${BLOCK_USAGE}`,
   `       ${UNBLOCK_USAGE}`,
   "       cleo-goal resume <slug>   (lift a budget/backstop hold whose confirmed amendment raised the limit; the next Stop drives it; other stops and OpenCode runs use /goal resume)",
@@ -830,6 +832,33 @@ if (sub === "await") {
   const result = await awaitWait({ ports: storePorts(store, slug), waitId, generation, bins: waitBins(process.env), mirror: mirrorFromEnv(process.env), resume: (outcome) => resumeAndContinue(slug, outcome.waitId, outcome.generation, outcome) })
   if (result.result === "stopped") waitFail("E_WAIT_STALE_GENERATION", result.reason, { slug, waitId: result.waitId, generation: result.generation })
   answer({ ok: true, slug, ...result }, 0)
+}
+
+// T462: the process of one verifier round, started by the tick and left behind by it.
+if (sub === "judge") {
+  const slug = positionals((a) => !a.startsWith("-"))[0] ?? "", runId = flag("--run") ?? "", id = flag("--round") ?? ""
+  const surface = tickAdapter(process.env).verification
+  if (!SLUG_SHAPE.test(slug) || !/^[0-9a-f]{16}$/.test(id) || surface.kind !== "detached-read-only") end(2)
+  const stop = endRoundsOnSignal()
+  try {
+    await runRound({ root, dir: roundsDir(process.env), id, goal: () => { const run = store.readRun(slug, { fresh: true }); return run?.runId === runId ? run : undefined }, run: surface.run, env: process.env })
+  } finally {
+    stop()
+  }
+  end(0)
+}
+
+if (sub === "verdict") {
+  const slug = positionals((a) => !a.startsWith("-"))[0] ?? ""
+  const run = SLUG_SHAPE.test(slug) ? store.readRun(slug, { fresh: true }) : undefined
+  if (!run) {
+    console.error(slug ? `ocg verdict: no run for "${slug}" here` : "usage: cleo-goal verdict <slug>")
+    end(slug ? 1 : 2)
+  }
+  const round = run.round
+  if (!round || run.claim?.at !== round.claimAt) answer({ ok: true, slug, judging: false, next: "No verifier is judging a claim of this goal." }, 0)
+  const done = await awaitRound(roundsDir(process.env), round, VERDICT_WAIT_MS)
+  answer({ ok: true, slug, judging: !done, next: done ? "The verifier is done. End your turn now; the goal takes its verdict when you stop." : `The verifier is still judging, until ${new Date(round.until).toISOString()} at most. Run ${verdictCommand(slug)} again.` }, 0)
 }
 
 if (waitResume) {

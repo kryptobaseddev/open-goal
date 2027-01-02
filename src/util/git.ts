@@ -1961,6 +1961,51 @@ export function changedSince(cwd: string, base: string | undefined, env?: GitEnv
   return [...files].sort()
 }
 
+/** T462: the state of the files of a checkout at one moment: its commit, and a stamp of every file that differs from it. */
+export type WorkState = { head: string; open: Record<string, string> }
+
+/** Uncommitted files as they are now; undefined when git cannot say. Ignored files and the goal store are left out. */
+function openFiles(cwd: string, head: string, env?: GitEnv): string[] | undefined {
+  const scope = ["--", ".", LEGACY_GOAL_STATE, ...storePathspecs(cwd)]
+  const tracked = git(cwd, ["diff", "--name-only", "--no-renames", "--relative", head, ...scope], env)
+  const others = git(cwd, ["ls-files", "--others", "--exclude-standard", ...scope], env)
+  return tracked.ok && others.ok ? [...new Set(`${tracked.out}\n${others.out}`.split("\n").filter(Boolean))] : undefined
+}
+
+/** Size and times, then the bytes: a file is read again only when the first part differs, and one that was written anew with the same bytes did not change. */
+const stampOf = (path: string, was?: string): string => {
+  const s = lstatSync(path, { throwIfNoEntry: false })
+  if (!s) return "gone"
+  const quick = `${s.size}:${s.mtimeMs}:${s.ctimeMs}`
+  if (was?.startsWith(`${quick} `)) return was
+  const bytes = s.isSymbolicLink() ? readlinkSync(path) : s.isFile() && s.size <= STAMP_BYTES ? readFileSync(path) : undefined
+  return `${quick} ${bytes === undefined ? quick : createHash("sha256").update(bytes).digest("hex")}`
+}
+/** A larger file is told apart by its size and times alone. */
+const STAMP_BYTES = 64 * 1024 * 1024
+const sameStamp = (a: string, b: string): boolean => a === b || (a !== "gone" && b !== "gone" && a.split(" ")[1] === b.split(" ")[1])
+
+/** Undefined outside a git checkout; throws when there is one and git does not answer. */
+export function workState(cwd: string, env?: GitEnv): WorkState | undefined {
+  const failed = () => new Error(`git did not answer about ${cwd}`)
+  if (!isRepo(cwd, env)) {
+    if (existsSync(join(cwd, ".git"))) throw failed()
+    return undefined
+  }
+  const named = git(cwd, ["rev-parse", "--verify", "-q", "HEAD"], env)
+  // Before the first commit everything is compared with the empty tree.
+  const from = named.ok || named.code !== 1 ? named : git(cwd, ["hash-object", "-t", "tree", "/dev/null"], env)
+  const head = from.out.trim(), open = from.ok && head ? openFiles(cwd, head, env) : undefined
+  if (!open) throw failed()
+  return { head, open: Object.fromEntries(open.map((file) => [file, stampOf(join(cwd, file))])) }
+}
+
+/** The files that are not what they were at `was`, committed since or not; a commit of what already lay there changes none. Undefined when git cannot say. */
+export function changedFrom(cwd: string, was: WorkState, env?: GitEnv): string[] | undefined {
+  const open = openFiles(cwd, was.head, env)
+  return open && [...new Set([...open, ...Object.keys(was.open)])].filter((file) => was.open[file] === undefined || !sameStamp(was.open[file]!, stampOf(join(cwd, file), was.open[file]))).sort()
+}
+
 /** Minimal glob → RegExp (supports **, *, ?). */
 export function globToRegExp(glob: string): RegExp {
   let re = ""
