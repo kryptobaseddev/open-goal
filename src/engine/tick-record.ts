@@ -88,9 +88,10 @@ function entryTime(entry: any): number | undefined {
 }
 
 /** Add what the transcript lines in `text` hold to `mined`. With `since`, only entries written after it count; returns how many tool calls
- *  and messages were left out because they name no time. */
-function countLines(text: string, mined: Mined, since?: number): number {
+ *  and messages were left out because they name no time, and the newest time an entry names (T458), counted or not. */
+function countLines(text: string, mined: Mined, since?: number): { untimed: number; latest?: number } {
   let untimed = 0
+  let latest: number | undefined
   for (const line of text.split("\n")) {
     const trimmed = line.trim()
     if (!trimmed) continue
@@ -106,8 +107,9 @@ function countLines(text: string, mined: Mined, since?: number): number {
     // T399: a Pi session line is {"type":"message","message":{"role":...}}; its tool calls are `toolCall` blocks.
     const owner = kind === "user" || (kind === "message" && entry?.message?.role === "user") ? 1 : 0
     const tools = parts.filter((part) => part?.type === "tool_use" || part?.type === "tool" || part?.type === "toolCall")
+    const at = entryTime(entry)
+    if (at !== undefined && (latest === undefined || at > latest)) latest = at
     if (since !== undefined) {
-      const at = entryTime(entry)
       if (at === undefined) untimed += owner + tools.length
       if (at === undefined || at <= since) continue
     }
@@ -115,7 +117,7 @@ function countLines(text: string, mined: Mined, since?: number): number {
     mined.toolCalls += tools.length
     if (tools.some((part) => PROGRESS_TOOLS.test(String(part?.name ?? "")))) mined.progressCall = true
   }
-  return untimed
+  return { untimed, latest }
 }
 
 const decoder = new TextDecoder()
@@ -143,8 +145,22 @@ function completeEnd(bytes: Uint8Array): number {
  * bound to its session when that is later. Not detected: a same-inode rewrite only between the anchored windows. The cursor stops after the
  * last complete entry, so a partial line is read, and counted, at the next tick.
  */
-function minedIncrementally(state: RunState, path: string, read: NonNullable<RecordInputs["readTranscriptFrom"]>, now: number): (Mined & { untimed: number }) | undefined {
-  const cursor = usableCursor(state.transcript, path)
+function minedIncrementally(state: RunState, path: string, read: NonNullable<RecordInputs["readTranscriptFrom"]>, now: number): (Mined & { untimed: number; lost?: string }) | undefined {
+  const mined: Mined = { toolCalls: 0, ownerMessages: 0, progressCall: false }
+  const previous = state.transcript
+  // T458: at a rotation (the payload names another transcript) what was written to the old one after the last turn, a Stop's own
+  // late entries included, is read from the old cursor first; when that cannot be done it is named, never silently dropped.
+  let lost: string | undefined
+  let seen = previous?.at
+  if (previous && previous.path !== path) {
+    const old = usableCursor(previous, previous.path)
+    const tail = old ? read(old.path, old.offset, old.ino) : undefined
+    if (old && tail && tail.from === old.offset && tail.ino === old.ino && (tail.from === 0 || anchorAt(tail.head, tail.from, tail.before) === old.anchor)) {
+      const { latest } = countLines(decoder.decode(tail.bytes.subarray(0, completeEnd(tail.bytes))), mined)
+      if (latest !== undefined && (seen === undefined || latest > seen)) seen = latest
+    } else lost = `tool calls and messages written to the previous transcript (${previous.path}) after the last recorded turn (it could not be read again; not counted)`
+  }
+  const cursor = usableCursor(previous, path)
   let got = read(path, cursor?.offset ?? 0, cursor?.ino)
   if (!got) return undefined
   let goesOn = cursor !== undefined && got.from === cursor.offset && got.ino === cursor.ino
@@ -153,12 +169,14 @@ function minedIncrementally(state: RunState, path: string, read: NonNullable<Rec
     got = read(path, 0)
     if (!got) return undefined
   }
-  const mined: Mined = { toolCalls: 0, ownerMessages: 0, progressCall: false }
   const complete = got.bytes.subarray(0, completeEnd(got.bytes))
-  const untimed = countLines(decoder.decode(complete), mined, goesOn ? undefined : Math.max(state.transcript?.at ?? 0, state.bound?.at ?? state.createdAt))
+  const { untimed, latest } = countLines(decoder.decode(complete), mined, goesOn ? undefined : Math.max(seen ?? 0, state.bound?.at ?? state.createdAt))
   const offset = got.from + complete.length
-  state.transcript = { path, ino: got.ino, offset, anchor: anchorAt(got.head, offset, got.before, complete), at: now }
-  return { ...mined, untimed }
+  // T458: `at` is the newest entry time read so far, not the Stop's clock: an entry written while this Stop ran, after its start, is then
+  // not counted again by a later read from the start (after a rotation or a rewrite). Without a timed entry the clock stands in.
+  const newest = Math.max(seen ?? -Infinity, latest ?? -Infinity)
+  state.transcript = { path, ino: got.ino, offset, anchor: anchorAt(got.head, offset, got.before, complete), at: Number.isFinite(newest) ? newest : now }
+  return { ...mined, untimed, ...(lost ? { lost } : {}) }
 }
 
 export type TurnRecord = {
@@ -245,9 +263,10 @@ export async function recordTurn(state: RunState, _contract: Contract, inputs: R
       if (found === undefined) {
         couldNotSee.push(`the transcript at ${transcriptPath} (absent or unreadable)`)
       } else {
-        const { untimed, ...turn } = found
+        const { untimed, lost, ...turn } = found
         progressCall = turn.progressCall
         mined = { transcriptPath, ...turn }
+        if (lost) couldNotSee.push(lost)
         if (untimed > 0) couldNotSee.push(`whether ${untimed} tool calls and messages in the transcript belong to this turn (they name no time; not counted)`)
         else if (turn.toolCalls === 0 && turn.ownerMessages === 0) couldNotSee.push("any work of this turn in the transcript (it holds no tool calls or messages since the last recorded turn)")
       }

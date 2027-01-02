@@ -353,6 +353,37 @@ describe("incremental transcript reading (T270)", () => {
     expect(reads.length).toBe(2) // the inode is checked before any byte is read: no wasted read from the old offset
   })
 
+  test("an entry written while a Stop runs is counted once, also when the next Stop names a new transcript that copies the old one (T458)", async () => {
+    const old = fresh()
+    // The Stop starts at 10; the agent's last call of the turn lands at 15, before the read.
+    writeFileSync(old, `${transcript([toolUse("shell", 5), toolUse("write", 15)])}\n`)
+    const s = state()
+    expect(await tickOn(s, old, spy().read, 10)).toMatchObject({ toolCalls: 2 })
+    // While that Stop still runs, after its read, one more call lands in the old transcript.
+    appendFileSync(old, `${transcript([toolUse("edit", 16)])}\n`)
+    // The harness rotates: the new transcript carries the old entries (with their times) and the next turn's work.
+    const next = fresh()
+    writeFileSync(next, `${transcript([toolUse("shell", 5), toolUse("write", 15), toolUse("edit", 16), toolUse("grep", 25)])}\n`)
+    const { reads, read } = spy()
+    // The late call from the old file and the new one count; the copies of 15 and 16 do not count again.
+    expect(await tickOn(s, next, read, 30)).toMatchObject({ toolCalls: 2 })
+    expect(reads.map((x) => x.offset)).toEqual([readFileSync(old).length - Buffer.byteLength(`${JSON.stringify(toolUse("edit", 16))}\n`), 0])
+    expect(s.transcript).toMatchObject({ path: next, at: 25 })
+  })
+
+  test("calls left in an old transcript that cannot be read again at a rotation are named, not silently lost (T458)", async () => {
+    const old = fresh()
+    writeFileSync(old, `${transcript([toolUse("shell", 5)])}\n`)
+    const s = state()
+    await tickOn(s, old, spy().read, 10)
+    rmSync(old)
+    const next = fresh()
+    writeFileSync(next, `${transcript([toolUse("grep", 25)])}\n`)
+    const record = await recordTurn(s, contract, { fingerprint: () => "fp", payload: payloadFor(next), readTranscriptFrom: spy().read, now: 30 })
+    expect(record.mined).toMatchObject({ toolCalls: 1 })
+    expect(record.couldNotSee.join(" ")).toContain(`written to the previous transcript (${old}) after the last recorded turn`)
+  })
+
   test("an OLD run (no cursor), a cursor missing its anchor, or one for another transcript reads from the start", async () => {
     const path = fresh()
     writeFileSync(path, `${transcript([userMsg, toolUse("goal_progress")])}\n`)
@@ -362,8 +393,10 @@ describe("incremental transcript reading (T270)", () => {
       const s = state(cursor ? { transcript: cursor } : {})
       const { reads, read } = spy()
       expect(await tickOn(s, path, read)).toEqual(want)
-      expect(reads.map((x) => x.offset)).toEqual([0])
-      expect(s.transcript).toMatchObject({ path, offset: readFileSync(path).length, anchor: expect.any(String), at: 10 })
+      // T458: a cursor for another transcript is a rotation: its old file is tried first (here it is gone: bytes -1).
+      expect(reads.map((x) => x.offset)).toEqual(cursor?.path === "/elsewhere" ? [5, 0] : [0])
+      // T458: `at` is the newest entry time read (5 ms), not the Stop's clock.
+      expect(s.transcript).toMatchObject({ path, offset: readFileSync(path).length, anchor: expect.any(String), at: 5 })
     }
   })
 
@@ -477,11 +510,11 @@ describe("incremental transcript reading (T270)", () => {
     const root = goalProject()
     await tick({ root, store, fingerprint: () => "fp", payload: payloadFor(path), readTranscriptFrom: read, now: 10 })
     const first = JSON.parse(saved).transcript
-    expect(first).toMatchObject({ path, offset: readFileSync(path).length, anchor: expect.any(String), at: 10 })
+    expect(first).toMatchObject({ path, offset: readFileSync(path).length, anchor: expect.any(String), at: 5 })
     expect(JSON.parse(saved).turnFacts.tools).toBe(1)
     appendFileSync(path, `${transcript([toolUse("goal_progress"), toolUse("write")])}\n`)
     await tick({ root, store, fingerprint: () => "fp", payload: payloadFor(path), readTranscriptFrom: read, now: 20 })
-    expect(JSON.parse(saved)).toMatchObject({ transcript: { offset: readFileSync(path).length, at: 20 }, turnFacts: { tools: 2, progressRecorded: true } })
+    expect(JSON.parse(saved)).toMatchObject({ transcript: { offset: readFileSync(path).length, at: 5 }, turnFacts: { tools: 2, progressRecorded: true } })
     expect(reads).toEqual([
       { offset: 0, bytes: first.offset },
       { offset: first.offset, bytes: readFileSync(path).length - first.offset },
