@@ -9,7 +9,8 @@ import { runHostCheck } from "../verify/pipeline"
 import type { DecisionKind } from "./decisions"
 import { decide } from "./loop"
 import { waitUntil } from "./goal-wait"
-import { budgetUse, isActive, setStatus, type PendingKind, type RunState } from "./state"
+import { ownerStall } from "./owner-stall"
+import { budgetUse, isActive, OWNER_STALL, setStatus, type PendingKind, type RunState } from "./state"
 import type { LedgerInput, RunWriteOutcome, Store } from "./store"
 
 /** Per-session host facts the event loop and the context hook keep. */
@@ -18,7 +19,8 @@ export type SessionFacts = { busy: boolean; drives?: boolean; forms: Set<string>
 export type LoopHost = {
   /** The engine's options object itself (read at call time). */
   options: { liveChecks: boolean; cooldownMs: number; stallTurns: number; recoveryAt: number; backstopTurns: number; blockerRepeats: number; maxPromptFailures: number }
-  store: Pick<Store, "recent">
+  /** T444: `lockedText` reads the contract text a stall may pause on; a host without it never makes a stall the owner's. */
+  store: Pick<Store, "recent"> & Partial<Pick<Store, "lockedText">>
   /** The engine's per-session continuation notes — the same object, never a copy. */
   notes: Map<string, string>
   /** The engine's timer map — the same object admit, schedule and stop() use. */
@@ -41,6 +43,15 @@ export type LoopHost = {
 }
 
 /** A prompt entered the session: ours (tagged) or the owner's (a steer). */
+/** The contract text this run is locked to; undefined when it cannot be read. */
+function lockedTextOf(store: Partial<Pick<Store, "lockedText">>, state: RunState): string | undefined {
+  try {
+    return store.lockedText?.(state.slug, state.runId, state.lock)
+  } catch {
+    return undefined
+  }
+}
+
 export async function onEnqueued(host: LoopHost, state: RunState, data: any) {
   const meta = data.item?.payload?.metadata?.goal
   if (meta) return
@@ -103,9 +114,11 @@ export async function onTurnEnd(host: LoopHost, state: RunState) {
   const stallTurns = state.counters.noProgress
   const stalled = stallTurns >= host.options.stallTurns
   const active = stalled && host.store.recent(state.slug, 100).filter((e) => e.type === "turn").slice(-stallTurns).some((e) => e.activity === true || Number(e.tools) > 0)
-  const stallReason = active
+  // T444: a stall the owner's autonomy.on_stall: pause asks for waits for the owner; the locked text is read only when the run may pause.
+  const owner = stalled && ownerStall(lockedTextOf(host.store, state)) ? OWNER_STALL : ""
+  const stallReason = owner + (active
     ? `stalled: no visible change for ${stallTurns} turns while the agent kept working (host-visible activity)${unseenFingerprint(couldNotSee)}`
-    : `stalled: no change the host could see for ${stallTurns} turns${unseenFingerprint(couldNotSee)}`
+    : `stalled: no change the host could see for ${stallTurns} turns${unseenFingerprint(couldNotSee)}`)
   const action = decide(
     state,
     {

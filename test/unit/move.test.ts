@@ -1,10 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test"
+import { parse } from "yaml"
 import { spawnSync } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { callMcpTool } from "../../src/cli/mcp"
 import { finishMove, splitGoal } from "../../src/cli/move"
+import { ownerStallRule } from "../../src/engine/owner-stall"
 import { parseContract } from "../../src/contract/provider"
 import { heldSteps } from "../../src/engine/prerequisites"
 import { initialRun, type RunState } from "../../src/engine/state"
@@ -762,4 +764,24 @@ describe("what a split, combine or wait takes along or names (T445)", () => {
     }
     throw new Error("no kill left a journal")
   }, 240_000)
+})
+
+describe("a combine keeps the owner's stall rule, and makes none (T444)", () => {
+  const combine = (f: ReturnType<typeof project>) => f.bin(["combine", "a", "b", "--into", "ab", "--plan", "-", "--reason", "one piece of work"], "s", JSON.stringify({ title: "both", outcome: "both are done" }))
+  const idle = (f: ReturnType<typeof project>, slug: string) => f.edit(slug, (run) => { run.updatedAt -= 3_600_000; if (run.bound) run.bound.at -= 3_600_000 })
+  const written = (f: ReturnType<typeof project>) => (parse(f.file("ab")) as { autonomy?: Record<string, unknown> }).autonomy
+
+  test("two goals without the rule give a goal without it; one with it keeps it", () => {
+    const none = project({ a: goal("a", { more: "autonomy: {questions: allow}\n" }), b: goal("b") })
+    idle(none, "b")
+    expect(combine(none).json).toMatchObject({ ok: true })
+    expect(written(none)).toMatchObject({ questions: "allow" })
+    expect(written(none)?.on_stall).toBeUndefined()
+    expect(ownerStallRule(written(none))).toBe(false)
+    const rule = project({ a: goal("a", { more: "autonomy: {on_stall: pause}\n" }), b: goal("b", { more: "autonomy: {questions: allow}\n" }) })
+    idle(rule, "b")
+    expect(combine(rule).json).toMatchObject({ ok: true })
+    expect(written(rule)).toMatchObject({ on_stall: "pause" })
+    expect(ownerStallRule(written(rule))).toBe(true)
+  }, 60_000)
 })

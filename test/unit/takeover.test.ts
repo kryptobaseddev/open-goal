@@ -12,7 +12,8 @@ import { ownerStatePath } from "../../src/engine/owner-state"
 import { repairRunState } from "../../src/engine/run-recovery"
 import { Store } from "../../src/engine/store"
 import { takeOver } from "../../src/engine/takeover"
-import type { RunState } from "../../src/engine/state"
+import { applyOwnerAction, type OwnerActionHost } from "../../src/engine/owner-actions"
+import { ownerCan, type RunState } from "../../src/engine/state"
 
 // T428: a goal goes from one harness session to another through the built bin, with the old harness gone, and nothing is lost.
 
@@ -355,6 +356,54 @@ describe("cleo-goal takeover (T428)", () => {
       expect(f.run()).toEqual(before)
       expect(f.bin(["takeover", "move-me", "--from", "s"], f.shell("claude", "n")).json).toMatchObject({ status: "paused", resumed: false, next: expect.stringContaining(who) })
     }
+  }, 60_000)
+
+  /** Quiet Stops until the engine pauses the goal as stalled. */
+  const stall = (f: ReturnType<typeof project>) => {
+    for (let stops = 0; f.run().status === "running" && stops < 10; stops++) f.stop("codex", "old")
+    const stalled = f.run()
+    expect([stalled.status, /^(waits for the owner \(autonomy.on_stall: pause\): )?stalled: /.test(stalled.reason ?? "")]).toEqual(["paused", true])
+    return stalled
+  }
+
+  test("an owner's pause on a goal the engine paused as stalled is the owner's: no take-over or agent resume lifts it (T444)", async () => {
+    const f = project()
+    f.start("codex", "old")
+    const stalled = stall(f)
+    expect(ownerCan(stalled, "pause")).toBeUndefined()
+    const persisted: RunState[] = []
+    const host = { timers: new Map(), persist: (s: RunState) => { persisted.push(structuredClone(s)); return { written: true } }, transcript: async () => {} } as unknown as OwnerActionHost
+    expect(await applyOwnerAction(host, { sessionID: "old", action: "pause", state: stalled, contract: undefined })).toMatchObject({ ok: true })
+    f.edit((run) => Object.assign(run, { status: persisted[0]!.status, reason: persisted[0]!.reason, activeSince: null }))
+    expect(ownerCan(f.run(), "pause")).toBe("goal is paused")
+    const said = "paused by the owner (paused by you)"
+    const refused = f.bin(["resume", "move-me"], f.shell("codex", "old"))
+    expect([refused.code, refused.json.reason]).toEqual([1, expect.stringContaining(said)])
+    expect(f.bin(["takeover", "move-me", "--from", "old"], f.shell("claude", "n")).json).toMatchObject({ status: "paused", resumed: false, next: expect.stringContaining(said) })
+    expect(f.run().status).toBe("paused")
+  }, 60_000)
+
+  test("with on_stall: pause a stalled goal waits for the owner, and a take-over says so (T444)", () => {
+    const f = project()
+    writeFileSync(join(f.dir("move-me"), "goal.yaml"), `${goalText("move-me")}autonomy: {on_stall: pause}\n`)
+    f.start("codex", "old")
+    const stalled = stall(f)
+    expect(stalled.reason).toStartWith("waits for the owner (autonomy.on_stall: pause): stalled: ")
+    const said = `paused as stalled, and its contract says so (autonomy.on_stall: pause), so it waits for the owner (${stalled.reason})`
+    const refused = f.bin(["resume", "move-me"], f.shell("codex", "old"))
+    expect([refused.code, refused.json.reason]).toEqual([1, expect.stringContaining(said)])
+    expect(f.bin(["takeover", "move-me", "--from", "old"], f.shell("claude", "n")).json).toMatchObject({ status: "paused", resumed: false, next: expect.stringContaining(said) })
+    expect(f.bin(["takeover", "move-me"], f.shell("claude", "n")).json).toMatchObject({ status: "paused", resumed: false })
+    expect(f.run()).toMatchObject({ status: "paused", reason: stalled.reason })
+  }, 60_000)
+
+  test("a stalled goal whose contract writes the defaults out, as CLEO's generated ones do, is lifted by a take-over (T444)", () => {
+    const f = project()
+    writeFileSync(join(f.dir("move-me"), "goal.yaml"), `${goalText("move-me")}autonomy:\n  questions: defer\n  on_user_message: steer\n  on_interrupt: pause\n  amend: []\n  on_stall: pause\n`)
+    f.start("codex", "old")
+    const stalled = stall(f)
+    expect(stalled.reason).toStartWith("stalled: ")
+    expect(f.bin(["takeover", "move-me", "--from", "old"], f.shell("claude", "n")).json).toMatchObject({ status: "running", lifted: `paused by the engine, not by a person (${stalled.reason})` })
   }, 60_000)
 
   test("an owner's pause survives a damaged run.json: the repaired goal is not lifted (T433)", () => {
