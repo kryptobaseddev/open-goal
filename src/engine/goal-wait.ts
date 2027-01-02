@@ -157,10 +157,25 @@ export function storePorts(store: Store, slug: string): WaitPorts {
   }
 }
 
-/** T416: when the system says process `pid` started, as text (ps lstart, fixed for the life of the process); undefined when it cannot say. */
+/** T416: when process `pid` started, as text that stays the same for the life of the process whatever the clock does; undefined when
+ *  it cannot be told. On Linux the start in ticks since boot (field 22 of /proc/<pid>/stat) with the boot's id, so a restart cannot
+ *  match (ps works lstart out from the present clock there). Elsewhere ps lstart in UTC and the C locale, so the holder and the checker
+ *  read the same text whatever their time zone or language. */
 export const processStart = (pid: number): string | undefined => {
   if (process.platform === "win32") return undefined
-  const r = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 1000 })
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
+      // The command name (field 2) is in parentheses and may hold spaces; the fields after it start at field 3.
+      const after = stat.slice(stat.lastIndexOf(")") + 2).split(" ")
+      const ticks = after[19]
+      const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()
+      return ticks && /^\d+$/.test(ticks) ? `linux:${boot}:${ticks}` : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const r = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 1000, env: { ...process.env, TZ: "UTC", LC_ALL: "C" } })
   const text = r.status === 0 ? r.stdout.trim() : ""
   return text || undefined
 }

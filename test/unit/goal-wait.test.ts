@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { spawn } from "node:child_process"
+import { spawn , spawnSync } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -9,7 +9,7 @@ import { initialRun, type RunState } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
 import { decide } from "../../src/engine/loop"
 import { scheduleWait, type WorkerToolHost } from "../../src/engine/worker-tools"
-import { applyWait, awaitWait, cancelWaitMirror, claimMarker, TAKEOVER_LOCK_STALE_MS, cleoCliMirror, markerStaleMs, type WaitPorts, continueAfterResume, evaluateWait, mirrorFromEnv, nextDelay, noopMirror, resumeWait, reviveWaits, spawnAwait, storePorts, validateDescriptor, waitLine, waitStallOf, type CleoWaitMirror, type WaitExec } from "../../src/engine/goal-wait"
+import { applyWait, awaitWait, processStart, cancelWaitMirror, claimMarker, TAKEOVER_LOCK_STALE_MS, cleoCliMirror, markerStaleMs, type WaitPorts, continueAfterResume, evaluateWait, mirrorFromEnv, nextDelay, noopMirror, resumeWait, reviveWaits, spawnAwait, storePorts, validateDescriptor, waitLine, waitStallOf, type CleoWaitMirror, type WaitExec } from "../../src/engine/goal-wait"
 import { goalState } from "../../src/cli/goal-state"
 import { runTick } from "../../src/cli/tick"
 
@@ -685,6 +685,15 @@ test("T416: a wall clock set forward does not replace a live holder: the same pr
   } finally {
     holder.kill("SIGKILL")
   }
+})
+
+test("T416: a process's start reads the same whatever the caller's time zone, and on Linux comes from /proc", () => {
+  const read = (tz: string) => spawnSync(process.execPath, ["-e", `const { processStart } = await import(${JSON.stringify(join(import.meta.dir, "../../src/engine/goal-wait"))}); process.stdout.write(String(processStart(${process.pid})))`], { encoding: "utf8", env: { ...process.env, TZ: tz, LANG: tz === "UTC" ? "C" : "de_DE.UTF-8" } }).stdout
+  const here = read("UTC")
+  expect(here).not.toBe("undefined")
+  expect(read("Pacific/Kiritimati")).toBe(here)
+  if (process.platform === "linux") expect(here).toMatch(/^linux:[0-9a-f-]+:\d+$/)
+  expect(processStart(999_999)).toBeUndefined()
 })
 
 test("T408: concurrent takeovers of one dead marker (separate processes) have exactly one winner", async () => {
