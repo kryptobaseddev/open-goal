@@ -78,7 +78,7 @@ import { ownerStatePath, ownerStateReadPaths } from "../src/engine/owner-state"
 import { claimHeld } from "../src/contract/step-order"
 import { heldSteps } from "../src/engine/prerequisites"
 import { clearBlocker, recordProgress, reportBlocker } from "../src/engine/worker-tools"
-import { applyWait, awaitWait, cancelWaitMirror, continueAfterResume, mirrorEvent, mirrorFromEnv, noopMirror, resumeWait, reviveWaits, spawnAwait, storePorts, validateDescriptor, waitBins, waitGeneration, waitLine } from "../src/engine/goal-wait"
+import { keepReceiptToken, applyWait, awaitWait, cancelWaitMirror, continueAfterResume, mirrorEvent, mirrorFromEnv, noopMirror, resumeWait, reviveWaits, spawnAwait, storePorts, validateDescriptor, waitBins, waitGeneration, waitLine } from "../src/engine/goal-wait"
 import { runMcpStdio } from "../src/cli/mcp"
 import { callerOf, takeoverCommand } from "../src/cli/takeover"
 import { harnessSessionFromEnv } from "../src/cli/worker-session"
@@ -810,7 +810,8 @@ if (sub === "wait") {
   if (caller && caller !== own) waitFail("E_WAIT_SESSION", `goal "${slug}" belongs to harness session ${own}; this shell names ${caller}`, { runId })
   const checked = validateDescriptor(descriptor, run!)
   if (!checked.ok) waitFail(checked.code, checked.reason, { runId, currentGeneration: waitGeneration(run!) })
-  const wait = (checked as Extract<typeof checked, { ok: true }>).wait
+  // T455: an mbx wait's receipt token goes into a file of the goal's own before anything records the wait.
+  const wait = keepReceiptToken(store.locate(slug!), (checked as Extract<typeof checked, { ok: true }>).wait)
   applyWait(run!, wait)
   const detached = !argv.includes("--no-await")
   const mirror = mirrorFromEnv(process.env)

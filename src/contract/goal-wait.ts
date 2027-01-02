@@ -182,6 +182,13 @@ export interface GoalMbxWait extends GoalWaitBase {
   refKind: 'thread' | 'message';
   /** Required AgentMBX activity. */
   awaits: 'reply' | 'ack';
+  /**
+   * T455: the receipt token the sender got for the message (send --receipt-token), which lets a process without the mailbox's lease read
+   * its receipts. Given at registration only: it is then kept in a file of the goal's own (mode 0600), and the wait records `receiptTokenKept`.
+   */
+  receiptToken?: string;
+  /** T455: a receipt token for this wait is kept beside the goal; the token itself is never in the run, ledger, status or export. */
+  receiptTokenKept?: true;
 }
 
 /** A wait for a release tag to become available: it resolves once the tag's release is published and not a draft. */

@@ -1,5 +1,6 @@
 // Worker tool bodies run after their guard. A Stop harness can also record a progress note through the CLI.
 import { claimHeld, type Held, nextStep } from "../contract/step-order"
+import type { GoalExternalWait } from "../contract/goal-wait"
 import type { Contract } from "../contract/types"
 import { M, type EngineMessage } from "../server/messages"
 import { setStatus, type RunState } from "./state"
@@ -19,6 +20,8 @@ export type WorkerToolHost = {
   blockerRepeats: number
   /** T408: start the host's evaluation of a just-registered descriptor wait (the OpenCode engine evaluates in-process). */
   hostWait?(state: RunState): void
+  /** T455: keep an mbx wait's receipt token in a file of the goal's own; a host without it refuses such a wait. */
+  keepReceiptToken?(state: RunState, wait: GoalExternalWait): GoalExternalWait
 }
 
 type ProgressArgs = Pick<NonNullable<RunState["progress"]>, "note" | "next"> & { step?: string; step_done?: boolean }
@@ -123,11 +126,14 @@ export function scheduleWait(host: WorkerToolHost, state: RunState, args: any) {
     const parsed = typeof args.descriptor === "string" ? JSON.parse(args.descriptor) : args.descriptor
     const checked = validateDescriptor(parsed, state)
     if (!checked.ok) throw new Error(`${checked.code}: ${checked.reason}`)
-    applyWait(state, checked.wait)
-    const outcome = host.persist(state, { announce: [waitLine(checked.wait, { source: "goal_wait" })] })
+    const token = checked.wait.kind === "mbx" && typeof checked.wait.receiptToken === "string"
+    if (token && !host.keepReceiptToken) throw new Error("E_WAIT_UNSUPPORTED: this host cannot keep a receipt token; register the mbx wait with cleo-goal wait")
+    const wait = token ? host.keepReceiptToken!(state, checked.wait) : checked.wait
+    applyWait(state, wait)
+    const outcome = host.persist(state, { announce: [waitLine(wait, { source: "goal_wait" })] })
     if (!outcome.written) return `Wait not recorded: ${outcome.reason} run. Check the current goal status.`
-    if (hostEvaluated(checked.wait)) host.hostWait?.(state)
-    return `Waiting on the ${checked.wait.kind} wait ${waitTarget(checked.wait)} (${checked.wait.waitId}, generation ${checked.wait.generation}); the host checks it without model turns and resumes the goal when it settles. End your turn now.`
+    if (hostEvaluated(wait)) host.hostWait?.(state)
+    return `Waiting on the ${wait.kind} wait ${waitTarget(wait)} (${wait.waitId}, generation ${wait.generation}); the host checks it without model turns and resumes the goal when it settles. End your turn now.`
   }
   const seconds = Math.max(10, Math.min(3000, Number(args.seconds) || 60))
   const now = Date.now()
