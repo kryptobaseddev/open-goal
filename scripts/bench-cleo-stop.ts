@@ -173,6 +173,8 @@ try {
   let probed: Record<string, string> = {}
   /** Whether each active-probed sample through CLEO's hook answered from the probe it primed. */
   const cleoProbeHits: boolean[] = []
+  /** How many times the CLEO column's priming Stop kept no probe at all. */
+  let cleoPrimedNone = 0
 
   const stub = join(scratch, "cleo")
   writeFileSync(stub, `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(JSON.stringify({ success: false }))})\nprocess.exit(1)\n`)
@@ -288,7 +290,7 @@ try {
         probed = Object.fromEntries(readdirSync(targetDir()).filter((n) => n.startsWith("probe")).map((n) => [n, readFileSync(join(targetDir(), n), "utf8")]))
         if (!probed["probe.json"]) {
           if (path !== "cleo") throw new Error(`active-probed/${path}: the priming Stop kept no probe.json`)
-          cleoProbeHits.push(false) // CLEO's writes in .cleo left no probe to answer from (recorded, see T464)
+          cleoPrimedNone++ // CLEO's writes in .cleo left no probe to answer from (see T464); its samples count as misses below
         }
       }
       const answers = new Set<string>()
@@ -322,7 +324,7 @@ try {
     node: spawnSync("node", ["--version"], { encoding: "utf8" }).stdout.trim(),
     baseline: { version: BASELINE, available: base.bin !== undefined, ...(base.reason ? { reason: base.reason } : {}) },
     store: STORE === "opencode" ? ".opencode/goals" : ".cleo/goals",
-    cleo: { available: cleoOn, bin: cleoBin ?? null, version: cleoVersion, probeHits: cleoOn ? `${cleoProbeHits.filter(Boolean).length}/${cleoProbeHits.length}` : null, ...(cleoBin && !cleoOn ? { reason: "CLEO 2026.12.19 runs no tick on a .cleo/goals store (--store cleo)" } : {}) },
+    cleo: { available: cleoOn, bin: cleoBin ?? null, version: cleoVersion, probeHits: cleoOn ? `${cleoProbeHits.filter(Boolean).length}/${cleoProbeHits.length}` : null, primedNone: cleoOn ? cleoPrimedNone : null, ...(cleoBin && !cleoOn ? { reason: "CLEO 2026.12.19 runs no tick on a .cleo/goals store (--store cleo)" } : {}) },
     probe: { available: probeExport, statusJs: STATUS_JS, ...(probeExport ? {} : { reason: "this dist/status.js has no activeGoalForSession export (T355 not merged)" }) },
     cases: results,
   }
@@ -338,7 +340,7 @@ try {
     if (!probeExport) console.log(`  probe n/a: ${result.probe.reason}`)
     console.log(`  store ${result.store}; cleo ${cleoOn ? `${cleoBin} ${cleoVersion}` : `n/a: ${result.cleo.reason ?? "no cleo on PATH"}`}; warm tick() runs in this bench's bun process`)
     // T464: the cleo path runs in a repository of its own; through CLEO's hook its probe may miss, which this counts.
-    if (cleoOn) console.log(`  cleo hook: its own repository; active-probed samples that answered from the primed probe: ${result.cleo.probeHits}`)
+    if (cleoOn) console.log(`  cleo hook: its own repository; active-probed samples that answered from the primed probe: ${result.cleo.probeHits}${cleoPrimedNone ? ` (its priming Stop kept no probe ${cleoPrimedNone} time(s))` : ""}`)
     console.log(`  ${"case".padEnd(14)}${["spawned bin", "fresh import+tick()", "warm tick()", "probe (+tick)", "cleo hook stop", `${BASELINE} bin`].map((h) => h.padStart(22)).join("")}  output`)
     for (const name of CASES) {
       const row = results[name]
