@@ -16,9 +16,10 @@ import { recordProgress } from "../../src/engine/worker-tools"
 
 const CLI = join(import.meta.dir, "../../dist/cli.js")
 const dirs: string[] = []
+// Many projects, each with its goals and evidence: removing them takes longer than a hook's default 5 s on a loaded machine.
 afterAll(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
-})
+}, 60_000)
 
 type Over = { criteria?: string[]; owner?: boolean; more?: string; budget?: string }
 /** Different work, or a start refuses the second goal as a duplicate. */
@@ -726,6 +727,24 @@ describe("what a split, combine or wait takes along or names (T445)", () => {
     const ab = f.contract("ab")
     expect([ab.verification.model, ab.verification.effort, ab.execution.agent, ab.meta.plan, ab.meta.team]).toEqual([undefined, "high", undefined, [{ from: "a" }, { from: "b" }], "blue"])
   }, 60_000)
+
+  test("a second combine keeps the plans one flat list, and a split and combine again adds none twice", () => {
+    WORK.c = "copper kettles are polished"
+    const f = project({ a: goal("a", { more: "meta: {plan: {from: a}}\n" }), b: goal("b", { more: "meta: {plan: {from: b}}\n" }), c: goal("c", { more: "meta: {plan: {from: c}}\n" }) })
+    idle(f, "b")
+    idle(f, "c")
+    expect(combine(f).json).toMatchObject({ ok: true })
+    expect(f.contract("ab").meta.plan).toEqual([{ from: "a" }, { from: "b" }])
+    const more = f.bin(["combine", "ab", "c", "--into", "abc", "--plan", "-", "--reason", "all of it"], "s", JSON.stringify({ title: "all", outcome: "all are done" }))
+    expect(more.json, more.err).toMatchObject({ ok: true })
+    expect(f.contract("abc").meta.plan).toEqual([{ from: "a" }, { from: "b" }, { from: "c" }])
+    const split = f.bin(["split", "abc", "--plan", "-", "--reason", "too much"], "s", JSON.stringify({ goals: [{ slug: "x", title: "x", outcome: "x", criteria: ["C1"] }] }))
+    expect(split.json, split.err).toMatchObject({ ok: true })
+    idle(f, "x")
+    const again = f.bin(["combine", "abc", "x", "--into", "y", "--plan", "-", "--reason", "one again"], "s", JSON.stringify({ title: "y", outcome: "y is done" }))
+    expect(again.json, again.err).toMatchObject({ ok: true })
+    expect(f.contract("y").meta.plan).toEqual([{ from: "a" }, { from: "b" }, { from: "c" }])
+  }, 120_000)
 
   test("cleo-goal wait finishes a split that was stopped half way before it waits", () => {
     const plan = { goals: [{ slug: "b", title: "b", outcome: "b", criteria: ["C2"] }] }

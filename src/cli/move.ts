@@ -629,7 +629,8 @@ export async function combineGoals(input: MoveInput, slugs: readonly string[], i
       else one("execution.agent", (s) => s.contract.execution.agent)
       // T445: each different plan of the goals stands (one when they are equal); any other meta key whose value differs is named.
       const metas = sources.map((s) => (s.raw.meta ?? {}) as Raw)
-      const plans = union(...metas.map((m) => (m.plan === undefined ? [] : [m.plan])))
+      // A goal combined before holds a list already: it is taken apart, so plans stay one flat list and equal ones fall together.
+      const plans = union(...metas.map((m) => (m.plan === undefined ? [] : Array.isArray(m.plan) ? m.plan : [m.plan])))
       const differ = [...new Set(metas.flatMap((m) => Object.keys(m)))].filter((key) => !["plan", "origin", "source_outcome"].includes(key) && new Set(metas.map((m) => canonical(m[key]))).size > 1)
       if (differ.length) notes.push(`meta ${differ.join(", ")} differ between the goals; ${into} keeps the value of the last one that has it`)
       raw.meta = { ...Object.assign({}, ...metas), ...(plans.length ? { plan: plans.length === 1 ? plans[0] : plans } : {}), origin: sources.flatMap((s, i) => originOf(s, s.contract.criteria.map((c) => c.id), (c) => maps[i]!.C.get(c)!)), source_outcome: Object.fromEntries(sources.map((s) => [s.slug, s.contract.outcome])) }
