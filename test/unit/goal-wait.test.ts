@@ -696,6 +696,32 @@ test("T416: a process's start reads the same whatever the caller's time zone, an
   expect(processStart(999_999)).toBeUndefined()
 })
 
+test("T408: a resume that loses the race to another process's resume of the same wait answers already resumed, also while the winner's line lags", async () => {
+  for (const lag of [false, true]) {
+    const p = project()
+    const wait = register(p, KINDS.ci!)
+    const outcome = { version: 1 as const, waitId: wait.waitId, generation: wait.generation, observedAt: 2_000, outcome: "resolved" as const }
+    const mine = storePorts(p.store, "demo")
+    let raced = false
+    // Between the loser's read and its write, the winner writes the resumed run (and, unless its line lags, its wait-resumed line).
+    const loser: WaitPorts = { ...mine, write: (run, announce) => {
+      if (!raced) {
+        raced = true
+        const other = storePorts(new Store(p.root), "demo")
+        const won = other.read()!
+        won.waitGeneration = wait.generation + 1
+        won.wait = undefined
+        won.status = "running"
+        expect(other.write(won, lag ? [] : [{ type: "wait-resumed", waitId: wait.waitId, generation: wait.generation, outcome }])).toBe(true)
+      }
+      return mine.write(run, announce)
+    } }
+    const result = await resumeWait(loser, { waitId: wait.waitId, generation: wait.generation, outcome })
+    expect(result, `lag ${lag}`).toMatchObject({ ok: false, code: "E_WAIT_ALREADY_RESUMED" })
+    expect(p.store.all("demo").filter((e) => e.type === "wait-resumed")).toHaveLength(lag ? 0 : 1)
+  }
+})
+
 test("T408: concurrent takeovers of one dead marker (separate processes) have exactly one winner", async () => {
   const dir = mkdtempSync(join(tmpdir(), "goal-wait-claim-"))
   expect(claimMarker(dir, "m", 999_999)).toBe(true)

@@ -732,6 +732,13 @@ const RESUME_MARKER_STALE_MS = 60_000
  *  run running and writes wait-resumed. A wait held for a CLEO task asks the mirror first: its E_WAIT_* refusal wins, unless
  *  this run asked before, died before recording the answer, and CLEO's record is that very resume (T422). The local
  *  compare-and-swap still picks one winner, so a recovery that races a live process never resumes twice. */
+/** Whether another process resumed (waitId, generation): its wait-resumed line is in the ledger, or the run already carries a later wait
+ *  generation, which only a resume of this one hands out (the winner writes the run before its ledger line, so the line may still lag). */
+function resumedBySomebody(ports: WaitPorts, run: RunState | undefined, waitId: string, generation: number): boolean {
+  if (run && run.wait === undefined && waitGeneration(run) > generation) return true
+  return ports.lines().some((e) => e.type === "wait-resumed" && e.waitId === waitId && e.generation === generation)
+}
+
 export async function resumeWait(ports: WaitPorts, request: { waitId: string; generation: number; outcome?: unknown; mirror?: CleoWaitMirror }, now = Date.now()): Promise<ResumeResult> {
   const { waitId, generation } = request
   const run = ports.read()
@@ -743,7 +750,7 @@ export async function resumeWait(ports: WaitPorts, request: { waitId: string; ge
   // While the run still waits, a marker is a claim in progress or a dead process's, judged by claimMarker below.
   if (lines.some((e) => e.type === "wait-resumed" && e.waitId === waitId && e.generation === generation) || (stale && run && existsSync(join(ports.evidenceDir(run.runId), marker))))
     return refuse("E_WAIT_ALREADY_RESUMED", `wait ${waitId} generation ${generation} was already resumed`)
-  if (stale) return refuse("E_WAIT_STALE_GENERATION", stale)
+  if (stale) return refuse(resumedBySomebody(ports, run, waitId, generation) ? "E_WAIT_ALREADY_RESUMED" : "E_WAIT_STALE_GENERATION", resumedBySomebody(ports, run, waitId, generation) ? `wait ${waitId} generation ${generation} was already resumed` : stale)
   // Judged before CLEO is asked: CLEO's resume cannot be taken back.
   const outcome = request.outcome ?? resolvedOutcome(lines, waitId, generation)
   if (!isTerminalOutcome(outcome, waitId, generation))
@@ -770,8 +777,9 @@ export async function resumeWait(ports: WaitPorts, request: { waitId: string; ge
       ports.ledger({ type: "wait-resume-recovered", waitId, generation, attempt })
     } else if (!answer.ok) ports.ledger({ type: "wait-mirror-refused", waitId, generation, code: answer.code, reason: answer.reason })
     // The mirror's await yielded: the run may have moved meanwhile.
-    const moved = staleWait(ports.read(), waitId, generation, run!.runId)
-    if (moved) return refuse("E_WAIT_STALE_GENERATION", moved)
+    const now = ports.read()
+    const moved = staleWait(now, waitId, generation, run!.runId)
+    if (moved) return resumedBySomebody(ports, now, waitId, generation) ? refuse("E_WAIT_ALREADY_RESUMED", `wait ${waitId} generation ${generation} was already resumed`) : refuse("E_WAIT_STALE_GENERATION", moved)
   }
   // Claim, write, and on a lost revision fence release the claim (a stranded marker would refuse every later resume) and
   // retry once against a fresh read: a run still waiting on this wait at this generation lost the revision only to a
@@ -795,6 +803,8 @@ export async function resumeWait(ports: WaitPorts, request: { waitId: string; ge
       const fresh = ports.read()
       const moved = staleWait(fresh, waitId, generation, run!.runId) ?? (fresh!.turn !== run!.turn ? `the run moved to turn ${fresh!.turn}` : undefined)
       if (attempt > 0 || moved) {
+        // Another process resumed this very wait between our read and our write: it was resumed, not made stale.
+        if (resumedBySomebody(ports, fresh, waitId, generation)) return refuse("E_WAIT_ALREADY_RESUMED", `wait ${waitId} generation ${generation} was already resumed`, fresh ? waitGeneration(fresh) : current)
         const reason = moved ?? "run.json changed underneath the resume twice"
         ports.ledger({ type: "wait-resume-refused", waitId, generation, reason })
         return refuse("E_WAIT_STALE_GENERATION", `${reason}; nothing was resumed`, fresh ? waitGeneration(fresh) : current)
