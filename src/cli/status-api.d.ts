@@ -272,7 +272,7 @@ export declare function readStatusForGoal(projectRoot: string, slug: string, opt
  * live tick). "unknown": the tick holds without a selected, readable run, holds a budget_limited run (T364), or may write; run the tick.
  */
 export type ActiveGoal = { state: "active" | "none" | "unknown"; active: boolean; runId: string | null; budgetRatio: number | null; reason: string | null }
-export type ActiveGoalOptions = { sessionId: string; root?: string; now?: number }
+export type ActiveGoalOptions = { sessionId: string; root?: string; now?: number; harness?: string }
 /**
  * T355: what `ocg active --session <id> --json` prints. Resolves the run as the tick does, from run.json files and that one
  * run's goal.yaml; no git, worktree scan or CLEO read. budgetRatio is taken before the tick counts this Stop. Never throws.

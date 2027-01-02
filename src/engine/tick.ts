@@ -21,6 +21,7 @@ import { applyWait, isExternalWait, restForOrder, timerWait, waitLine, waitUntil
 import { ownerStall } from "./owner-stall"
 import { parseMessageId } from "./peer-transport"
 import { type RecordInputs, recordTurn, unseenFingerprint } from "./tick-record"
+import { withRunSession } from "./worker-commands"
 import { CONTINUATION_DRIVER_ENV, declaredDriver, STOP_NAMES_SESSION, tickAdapter, type ContinuationDriver, type HarnessAdapter, type HarnessIdentity, type HarnessName } from "./harness"
 import { breakStale, claim, removeIfSame, startedAfter } from "./lineage-store"
 import { resolveStoreRoots } from "./store-root"
@@ -306,11 +307,12 @@ export const TAKE_OVER = "To go on with one of them here: cleo-goal takeover <sl
  * an unbound run whose recorded session (`state.sessionID`, from `ocg start --session`) is that session. T456: every
  * other live run, bound or not, is another session's goal (`elsewhere`): every start names its session, so a run is never
  * taken because it is the only one here; `cleo-goal takeover` moves it. T457: a payload naming no session drives the only
- * live run, and only when that run's harness is not one whose Stop always names its session (STOP_NAMES_SESSION). Exported so `ocg claim` resolves its run through the same binding. */
+ * live run, and only when neither that run's harness nor the Stop's own (stopHarness) is one whose Stop always names its session (STOP_NAMES_SESSION). Exported so `ocg claim` resolves its run through the same binding. */
 export function liveRun(
   store: Pick<TickStore, "slugs" | "readRun">,
   log: string[],
   session: string | undefined,
+  stopHarness?: string,
 ): { live?: RunState; unreadable: boolean; foreign?: string[]; elsewhere?: string[]; elsewhereRuns?: RunState[] } {
   let slugs: string[]
   try {
@@ -342,7 +344,8 @@ export function liveRun(
   const names = () => candidates.map((state) => `${state.slug} (${state.bound?.sessionID ?? state.sessionID ?? "unnamed"})`).sort()
   if (!session) {
     const only = candidates.length === 1 ? candidates[0] : undefined
-    if (only && !STOP_NAMES_SESSION.has(only.harness?.name ?? "unknown")) return { live: only, unreadable, foreign }
+    // T458: the Stop's own harness decides too: one that always names its session sent a Stop that is not its goal's, also when the goal's harness is recorded as unknown.
+    if (only && !STOP_NAMES_SESSION.has(only.harness?.name ?? "unknown") && !STOP_NAMES_SESSION.has((stopHarness ?? "unknown") as HarnessName)) return { live: only, unreadable, foreign }
     return { unreadable, foreign, elsewhere: names() }
   }
   const mine = candidates.filter((state) => state.bound?.sessionID === session)
@@ -370,7 +373,8 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   // tick and the in-process path share the mechanism as well as the decision.
   // T401: a driver surface starts the detached reporter that types the prompt into the worker's terminal once it is idle,
   // and holds the session ({"final":false}), so CLEO's dispatcher runs nothing else on this Stop and the harness's own Stop ends.
-  const block = (tail: TailKind, reason: string, run: RunState): string => {
+  const block = (tail: TailKind, said: string, run: RunState): string => {
+    const reason = withRunSession(said, run)
     const surface = adapter.continuation(tail, reason)
     if (surface.kind === "driver") return drive(surface.driver, tail, reason, run)
     if (surface.kind !== "stop-block") throw new Error(`${adapter.name} cannot continue a session through the Stop dispatcher`)
@@ -451,7 +455,7 @@ export async function tick(deps: TickDeps): Promise<TickResult> {
   }
   // T212: the session this Stop came from (the Stop payload's own id; never the model's word) selects the run.
   const session = payloadSession(deps.payload)
-  const { live, unreadable, foreign, elsewhere, elsewhereRuns } = liveRun(deps.store, log, session)
+  const { live, unreadable, foreign, elsewhere, elsewhereRuns } = liveRun(deps.store, log, session, harness)
   for (const slug of foreign ?? []) log.push(`goal ${slug} is driven by OpenCode, which keeps its own record of the owner's approvals; not ticked`)
   if (!live && unreadable) {
     log.push("a run record could not be read; cannot rule out a live goal - holding")

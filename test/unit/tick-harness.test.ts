@@ -118,10 +118,11 @@ describe("the dispatcher names the harness (C3)", () => {
   test("T397 round 4: a sessionless Stop cannot name a legacy run with no harness field either", async () => {
     const h = storeOf(run({ harness: undefined }))
     const result = await tick({ root: project(), store: h.store, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "codex" } })
-    expect(h.runs.get(SLUG)!.harness).toEqual({ name: "unknown", version: null, capabilities: null })
+    // T458: a Codex Stop always names its session, so one that names none is not this goal's: nothing is recorded, not even the harness.
+    expect(result.stdout).toBe("")
+    expect(h.runs.get(SLUG)!.harness).toBeUndefined()
     expect(h.runs.get(SLUG)!.bound).toBeUndefined()
-    expect(harnessEvent(h.events)).toMatchObject({ name: "unknown", source: "tick" })
-    expect(result.log.join(" ")).toContain("did not take codex")
+    expect(harnessEvent(h.events)).toBeUndefined()
     // Once a Stop carries its own session, the declared producer is recorded and bound.
     const later = storeOf(run({ harness: undefined }))
     await tick({ root: project(), store: later.store, payload: stop, fingerprint: () => undefined, now: 10, env: { CLEO_HOOK_PROVIDER: "codex" } })

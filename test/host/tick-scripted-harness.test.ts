@@ -114,7 +114,7 @@ describe.each(RUNNERS)("a scripted harness drives a goal to complete through ocg
     writeFileSync(join(p.root, "proof.txt"), "status: ok\n")
 
     // ── 3. the scripted agent claims through OCG's own CLI.
-    const claim = await ocg(p.root, ["claim", "--summary", "wrote proof.txt", "--evidence", "C1=proof.txt exists", "--evidence", "C2=status: ok"])
+    const claim = await ocg(p.root, ["claim", "--summary", "wrote proof.txt", "--evidence", "C1=proof.txt exists", "--evidence", "C2=status: ok", "--session", "ses_harness"])
     expect(claim.code).toBe(0)
     expect(JSON.parse(claim.stdout)).toMatchObject({ ok: true, slug: SLUG })
 

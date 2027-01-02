@@ -4,6 +4,7 @@ import { existsSync } from "node:fs"
 import { resolve } from "node:path"
 import { unguarded, unguardedNote } from "../util/git"
 import { describeCheck, OCG_CLAIM_COMMAND, renderSystemBlock, unreadNote } from "../contract/provider"
+import { withRunSession } from "../engine/worker-commands"
 import { adapterFor, HARNESS_NAMES, type HarnessAdapter, type HarnessName, tickAdapter, withDeclaredDriver } from "../engine/harness"
 import { pauseSaid, type RunState } from "../engine/state"
 import { Store } from "../engine/store"
@@ -154,7 +155,8 @@ export function takeoverCommand(input: { store: Store; env: Env; slug?: string; 
     ...(run.blocker ? { blocker: run.blocker } : {}),
     ...(run.claim ? { claim: run.claim } : {}),
     ...(result.lifted ? { lifted: result.lifted } : {}),
-    next: nextStep(run, limits, result.lifted, contract, contract ? heldSteps(store, contract, run) : undefined),
-    ...(contract ? { ownerText: ownerWords(lockedText(store.locate(run.slug), run) ?? "") ?? contract.intent.verbatim, outcome: contract.outcome, brief: briefOf(contract, run.lock, store.relOf(run.slug)) } : {}),
+    // T458: the commands name the run's session when its harness has none of its own.
+    next: withRunSession(nextStep(run, limits, result.lifted, contract, contract ? heldSteps(store, contract, run) : undefined), run),
+    ...(contract ? { ownerText: ownerWords(lockedText(store.locate(run.slug), run) ?? "") ?? contract.intent.verbatim, outcome: contract.outcome, brief: withRunSession(briefOf(contract, run.lock, store.relOf(run.slug)), run) } : {}),
   }
 }
