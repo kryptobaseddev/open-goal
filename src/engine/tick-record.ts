@@ -190,6 +190,9 @@ export async function recordTurn(state: RunState, _contract: Contract, inputs: R
   // CLI progress belongs to the turn ending now. A previous Stop's mined facts alone are never a new report.
   const reported = state.progress?.turn === state.turn && state.turnFacts?.progressRecorded
   state.turn = (state.turn ?? 0) + 1
+  // T447: a Stop that finds the goal already resting or waiting (not on a claim) did no work on it; the Stop that starts a rest did, and counts.
+  // A turn in which progress was recorded for this goal did work on it, waiting or not; a changed file alone may be another goal's.
+  if (state.status === "waiting" && !state.claim && !reported) state.restTurns = (state.restTurns ?? 0) + 1
 
   // The fingerprint is the only progress the observer can measure itself.
   let changed = false
