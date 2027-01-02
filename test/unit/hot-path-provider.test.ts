@@ -58,3 +58,26 @@ test.skipIf(!Bun.which("node"))("start is served by core; a live goal's claim is
     rmSync(cwd, { recursive: true, force: true })
   }
 })
+
+// T467: the worker's every-turn commands never load core either, and a goal whose lock core wrote is still accepted (T276/T279).
+test.skipIf(!Bun.which("node"))("progress, claim, block and unblock use the bundled contract on a goal core started (T467)", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "ocg-hot-path-"))
+  try {
+    const goalDir = join(cwd, ".cleo", "goals", "hot")
+    mkdirSync(goalDir, { recursive: true })
+    writeFileSync(join(goalDir, "goal.yaml"), "schema: goal/v1\nid: hot\ntitle: hot path\nintent: {verbatim: x}\noutcome: proof.txt exists\nnon_goals: [none]\ncriteria:\n  - id: C1\n    statement: proof.txt exists\n    check: {kind: file, path: proof.txt}\nplan:\n  - {id: S1, title: write it, proves: [C1]}\nverification: {mode: host}\n")
+    for (const args of [["init", "-q", "-b", "main"], ["add", "."], ["commit", "-q", "-m", "seed"]]) spawnSync("git", args, { cwd, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@test.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@test.invalid" } })
+    expect(ocg(cwd, ["start", "hot", "--session", "s1", "--json"])).toMatchObject({ status: 0, imported: true })
+    const lines = () => readFileSync(join(goalDir, "ledger.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line))
+    expect(lines().find((e) => e.type === "start")?.contractProvider).toMatch(/^cleocode-core@/)
+    for (const args of [["progress", "--summary", "started", "--step", "S1"], ["block", "--key", "k", "--reason", "r"], ["unblock"]]) expect(ocg(cwd, args), args[0]).toMatchObject({ status: 0, imported: false })
+    writeFileSync(join(cwd, "proof.txt"), "ok\n")
+    expect(ocg(cwd, ["claim", "--summary", "wrote proof.txt"])).toMatchObject({ status: 0, imported: false })
+    const stop = JSON.stringify({ session_id: "s1", hook_event_name: "Stop", cwd })
+    expect(ocg(cwd, ["tick"], stop)).toMatchObject({ status: 0, imported: false })
+    expect(JSON.parse(readFileSync(join(goalDir, "run.json"), "utf8")).status).toBe("complete")
+    expect(lines().some((e) => e.type === "contract-lock-skew")).toBe(false)
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
