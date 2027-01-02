@@ -7,14 +7,14 @@
 // Every external read goes through an injectable exec seam (argv, never a shell), so tests never call gh or cleo.
 import { spawnSync } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, utimesSync, writeSync } from "node:fs"
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs"
 import { join } from "node:path"
 import type { GoalExternalWait, GoalExternalWaitKind, GoalTimerWait, GoalWaitCadence, GoalWaitOutcome, GoalWaitResumeRefusal, GoalWaitResumeRequest, TaskStatus } from "../contract/goal-wait"
 import { type Held, heldLine } from "../contract/step-order"
 import { restDelay, restsOnBlocker, restsOnOrder, UNBLOCK_TRIES } from "./unblock"
 import { type Drive, runOrca, type OrcaRun, spawnDrive, spawnOcg } from "./drive"
 import { account, opencodeDriven, setStatus, type RunState } from "./state"
-import { announceAfterWrite, type LedgerEvent, type LedgerInput, type Store } from "./store"
+import { announceAfterWrite, type LedgerEvent, type LedgerInput, RECEIPT_TOKEN_PREFIX, type Store } from "./store"
 import { why } from "../util/why"
 
 /** The pre-T408 wait (goal_wait before the descriptor); still read wherever a run.json carries one. */
@@ -23,7 +23,22 @@ export type RunWait = GoalExternalWait | LegacyWait
 
 export const WAIT_KINDS: readonly GoalExternalWaitKind[] = ["timer", "ci", "pr", "review", "issue", "mbx", "release", "decision", "check", "task"]
 /** T454: the kinds this host can evaluate. A wait of another kind would only end as an error, so it is not registered. */
-export const EVALUATED_KINDS = WAIT_KINDS.filter((kind) => kind !== "mbx" && kind !== "decision")
+export const EVALUATED_KINDS = WAIT_KINDS
+/** T455: where a wait's receipt token is kept: a file of the goal's own, at the top of its folder, which export leaves out (store.ts drops
+ *  every one whose wait is over at each run write). */
+export { RECEIPT_TOKEN_PREFIX }
+export const receiptTokenPath = (goalDir: string, waitId: string) => join(goalDir, `${RECEIPT_TOKEN_PREFIX}${waitId}.token`)
+/** Move an mbx wait's receipt token out of the descriptor into its file (mode 0600); the wait keeps only that one is there. */
+export function keepReceiptToken(goalDir: string, wait: GoalExternalWait): GoalExternalWait {
+  if (wait.kind !== "mbx" || typeof wait.receiptToken !== "string") return wait
+  const { receiptToken, ...rest } = wait
+  mkdirSync(goalDir, { recursive: true })
+  writeFileSync(receiptTokenPath(goalDir, wait.waitId), receiptToken, { mode: 0o600 })
+  chmodSync(receiptTokenPath(goalDir, wait.waitId), 0o600)
+  return { ...rest, receiptTokenKept: true }
+}
+/** T455: the evidence a postponing decision answer starts with; resumeWait keeps such a goal open and idle instead of running it. */
+export const POSTPONED = "postponed by the owner: "
 export const TASK_STATUSES: readonly TaskStatus[] = ["pending", "active", "blocked", "done", "cancelled", "archived", "proposed"]
 /** goal_wait's timer cadence (and the default the design agreed for host-written descriptors). */
 export const DEFAULT_CADENCE: GoalWaitCadence = { minIntervalMs: 10_000, maxIntervalMs: 3_000_000, factor: 2 }
@@ -98,13 +113,23 @@ export function validateDescriptor(input: unknown, run: RunState, now = Date.now
       case "pr": return need(text("ref") && repo() && oneOf("awaits", ["merged", "closed", "checks-green"]) && (d.headSha === undefined || text("headSha", 80)) && (d.containsCommit === undefined || text("containsCommit", 80)), "ref, repository (owner/name), awaits merged|closed|checks-green (headSha and containsCommit optional)")
       case "review": return need(text("ref") && repo() && text("acceptanceCriterion", 80) && oneOf("awaits", ["approved", "any-verdict"]) && (d.headSha === undefined || text("headSha", 80)), "ref, repository, acceptanceCriterion, awaits approved|any-verdict")
       case "issue": return need(text("ref") && repo() && oneOf("awaits", ["closed", "reopened"]), "ref, repository, awaits closed|reopened")
-      case "mbx": return need(text("ref") && oneOf("refKind", ["thread", "message"]) && oneOf("awaits", ["reply", "ack"]), "ref, refKind thread|message, awaits reply|ack")
+      case "mbx": {
+        // T455: a background process holds no mailbox lease, so it cannot read a thread's replies; an acknowledgement it reads with the
+        // message's receipt token.
+        if (d.awaits === "reply") return "UNSUPPORTED:an mbx wait cannot wait for a reply: the process that checks it holds no mailbox lease, so it cannot read the thread. Ask for an acknowledgement instead (awaits: ack, with the message's receiptToken from send --receipt-token), or wait on a decision (kind: decision)"
+        return need(text("ref") && d.refKind === "message" && d.awaits === "ack" && typeof d.receiptToken === "string" && /^rt_[A-Za-z0-9_-]{8,200}$/.test(d.receiptToken), "ref, refKind message, awaits ack and the message's receiptToken (rt_…, from send --receipt-token)")
+      }
       case "release": return need(repo() && text("tag", 200), "repository and tag")
-      case "decision": return need(text("decisionId", 128), "decisionId")
+      case "decision": {
+        const labels = (value: unknown) => value === undefined || (Array.isArray(value) && value.every((label) => typeof label === "string" && label.trim().length > 0 && label.length <= 200))
+        const lists = d.onOption === undefined || (typeof d.onOption === "object" && d.onOption !== null && !Array.isArray(d.onOption) && Object.keys(d.onOption).every((key) => key === "resolve" || key === "postpone") && labels(d.onOption.resolve) && labels(d.onOption.postpone))
+        return need(text("decisionId", 128) && lists, "decisionId (and onOption, when given, as {resolve?: [labels], postpone?: [labels]})")
+      }
       case "check": return need(repo() && text("checkName", 200) && text("headSha", 80) && oneOf("awaits", ["success", "completed"]), "repository, checkName, headSha, awaits success|completed")
       case "task": return need(text("ref", 64) && Array.isArray(d.awaits) && d.awaits.length > 0 && d.awaits.every((s: unknown) => TASK_STATUSES.includes(s as TaskStatus)), `ref and a non-empty awaits of ${TASK_STATUSES.join("|")}`)
     }
   })()
+  if (missing?.startsWith("UNSUPPORTED:")) return { ok: false, code: "E_WAIT_UNSUPPORTED", reason: missing.slice("UNSUPPORTED:".length) }
   if (missing) return bad(missing)
   return { ok: true, wait: { ...d, createdAt: d.createdAt ?? now, checks: d.checks ?? 0, nextCheckAt: d.nextCheckAt ?? now } as GoalExternalWait }
 }
@@ -140,6 +165,8 @@ export type WaitPorts = {
   lines(): readonly LedgerEvent[]
   /** The run's evidence folder, where the single-flight markers live. */
   evidenceDir(runId: string): string
+  /** T455: the goal's folder, where a wait's receipt token is kept; absent: no token can be read. */
+  goalDir?(): string
 }
 
 export function storePorts(store: Store, slug: string): WaitPorts {
@@ -154,6 +181,16 @@ export function storePorts(store: Store, slug: string): WaitPorts {
     ledger: (event) => store.ledger(slug, event),
     lines: () => store.recent(slug, 5000),
     evidenceDir: (runId) => join(store.locate(slug), "evidence", runId),
+    goalDir: () => store.locate(slug),
+  }
+}
+
+/** A kept receipt token, or undefined when it cannot be read. */
+const readToken = (path: string): string | undefined => {
+  try {
+    return readFileSync(path, "utf8").trim() || undefined
+  } catch {
+    return undefined
   }
 }
 
@@ -322,8 +359,8 @@ const rmQuiet = (path: string) => {
 
 /** One external read: argv only (no shell), killed at `timeoutMs`. drive.ts's runner is generic and is the default. */
 export type WaitExec = OrcaRun
-export type WaitBins = { gh: string; cleo: string }
-export const waitBins = (env: Record<string, string | undefined>): WaitBins => ({ gh: env.OCGOAL_GH_BIN?.trim() || "gh", cleo: env.OCGOAL_CLEO_BIN?.trim() || "cleo" })
+export type WaitBins = { gh: string; cleo: string; mbx?: string }
+export const waitBins = (env: Record<string, string | undefined>): WaitBins => ({ gh: env.OCGOAL_GH_BIN?.trim() || "gh", cleo: env.OCGOAL_CLEO_BIN?.trim() || "cleo", mbx: env.OCGOAL_MBX_BIN?.trim() || "agentmbx" })
 const EXEC_TIMEOUT_MS = 60_000
 
 /** One evaluation: still pending (with a transient error), terminal, or the observed target identity moved. */
@@ -352,7 +389,8 @@ function ciOutcome(found: { url?: unknown; databaseId?: unknown; conclusion?: un
 }
 
 /** Evaluate one wait once. Never throws: a failed read is a pending evaluation carrying its error. */
-export async function evaluateWait(wait: GoalExternalWait, exec: WaitExec = runOrca, bins: WaitBins = waitBins({}), now = Date.now()): Promise<Evaluation> {
+/** T455: `receiptToken` reads an mbx wait's kept token (undefined when it is gone). */
+export async function evaluateWait(wait: GoalExternalWait, exec: WaitExec = runOrca, bins: WaitBins = waitBins({}), now = Date.now(), receiptToken?: () => string | undefined): Promise<Evaluation> {
   try {
     const run = async (argv: string[]) => exec(argv, EXEC_TIMEOUT_MS)
     const gh = async (args: string[]) => {
@@ -460,10 +498,40 @@ export async function evaluateWait(wait: GoalExternalWait, exec: WaitExec = runO
         if (r.exit === 1 && /"unmet"|\bunmet\b/.test(r.stdout)) return wait.awaits === "any-verdict" ? { state: "terminal", outcome: "resolved", evidence } : { state: "terminal", outcome: "failed", evidence }
         return r.exit === 1 ? { state: "pending" } : { state: "pending", error: tailOf(r) }
       }
-      case "decision":
-        return unsupported("this cleo has no decision lookup to read a decision wait")
-      case "mbx":
-        return unsupported("AgentMBX waits are not evaluated by this host yet")
+      case "decision": {
+        // T455: the owner's answer, as cleo ask show gives it; anything else (no answer yet, an agent's answer) keeps waiting.
+        const r = await run([bins.cleo, "ask", "show", wait.decisionId])
+        const body = r.exit === 0 ? json(r.stdout) : undefined
+        if (!body) return { state: "pending", ...(r.exit === 0 ? { error: "cleo ask show printed no JSON" } : r.exit === 4 ? {} : { error: tailOf(r) }) }
+        const data = (body as { data?: Record<string, any> }).data ?? {}
+        const option = typeof data.answer?.option === "string" ? data.answer.option : undefined
+        if (!option || data.answeredBy !== "owner") return { state: "pending" }
+        const note = typeof data.answer?.note === "string" ? data.answer.note : typeof data.note === "string" ? data.note : undefined
+        const said = [`decision ${wait.decisionId} answered "${option}" by the owner`, ...(note ? [`note: ${note.slice(0, 500)}`] : [])]
+        const lists = wait.onOption
+        if (lists?.postpone?.includes(option)) return { state: "terminal", outcome: "cancelled", evidence: [`${POSTPONED}${said[0]}`, ...said.slice(1)] }
+        const listed = !lists || (!lists.resolve && !lists.postpone) || lists.resolve?.includes(option)
+        return { state: "terminal", outcome: "resolved", evidence: listed ? said : [...said, `"${option}" is in neither onOption list; taken as resolve`] }
+      }
+      case "mbx": {
+        if (wait.awaits !== "ack") return unsupported("an mbx wait can only wait for an acknowledgement: the process that checks it holds no mailbox lease")
+        const token = wait.receiptTokenKept ? receiptToken?.() : undefined
+        if (!token) return { state: "terminal", outcome: "error", error: "the receipt token of this wait is gone from the goal's folder; register the wait again with the message's receipt token" }
+        // The token never leaves this call: whatever AgentMBX prints (and may repeat) is read with it replaced.
+        const redact = (text: string) => text.split(token).join("rt_…")
+        const raw = await run([bins.mbx ?? "agentmbx", "receipts", wait.ref, "--token", token, "--json"])
+        const r = { ...raw, stdout: redact(raw.stdout ?? ""), stderr: redact(raw.stderr ?? "") }
+        const body = r.exit === 0 ? json(r.stdout) : undefined
+        if (!body) {
+          // A token AgentMBX does not know, or no longer knows, never turns valid: the wait ends with that reason instead of waiting for ever.
+          const said = `${r.stdout}\n${r.stderr}`
+          if (/receipt token|token cover|expired|unknown token/i.test(said)) return { state: "terminal", outcome: "error", error: `AgentMBX refused the receipt token: ${tailOf(r)}` }
+          return { state: "pending", error: tailOf(r) }
+        }
+        const recipients = Array.isArray((body as { recipients?: unknown }).recipients) ? ((body as { recipients: Array<{ address?: string; truth?: string; state?: string }> }).recipients) : []
+        const acked = recipients.filter((x) => (x.truth ?? x.state) === "acked").map((x) => String(x.address ?? "a recipient"))
+        return acked.length ? { state: "terminal", outcome: "resolved", evidence: [`mbx ${wait.ref} acknowledged by ${acked.join(", ")}`] } : { state: "pending" }
+      }
       default:
         return unsupported(`unknown wait kind ${String((wait as { kind?: unknown }).kind)}`)
     }
@@ -638,7 +706,7 @@ export async function awaitWait(options: AwaitOptions): Promise<AwaitResult> {
       await sleep(Math.min(wait.nextCheckAt, wait.expiresAt ?? Number.POSITIVE_INFINITY, t + wait.cadence.maxIntervalMs) - t)
       continue
     }
-    const evaluation = terminal ? undefined : await evaluateWait(wait, exec, options.bins, t)
+    const evaluation = terminal ? undefined : await evaluateWait(wait, exec, options.bins, t, () => (ports.goalDir ? readToken(receiptTokenPath(ports.goalDir(), wait.waitId)) : undefined))
     if (!held()) return claimLost()
     const fresh = ports.read()
     const moved = staleWait(fresh, waitId, generation, runId)
@@ -804,7 +872,10 @@ export async function resumeWait(ports: WaitPorts, request: { waitId: string; ge
       // T459: nobody works yet when a rest ends on a Stop harness without a driver.
       if ((restsOnBlocker(target) || restsOnOrder(target)) && !target.driver && !opencodeDriven(target, lines)) target.unattended = true
       target.wait = undefined
-      setStatus(target, "running", `wait ${waitId} ${outcome.outcome}`, now)
+      // T455: the owner postponed the work: the goal stays open and idle, paused as the owner's, and nothing runs it again.
+      const postponed = wait.kind === "decision" && outcome.outcome === "cancelled" && outcome.evidence?.[0]?.startsWith(POSTPONED)
+      if (postponed) setStatus(target, "paused", `${outcome.evidence![0]} (wait ${waitId}); the owner resumes it when the time has come`, now)
+      else setStatus(target, "running", `wait ${waitId} ${outcome.outcome}`, now)
       target.activity = undefined
       won = ports.write(target, [{ type: "wait-resumed", waitId, generation, outcome }])
       if (won) return { ok: true, run: target, wait, outcome }
@@ -849,6 +920,8 @@ export function resumeNote(wait: GoalExternalWait, outcome: GoalWaitOutcome): st
  *  engine (in-process, or when it next loads the run); a Stop harness without a driver continues on its next prompt. */
 export function continueAfterResume(input: { store: Store; root: string; run: RunState; wait: GoalExternalWait; outcome: GoalWaitOutcome; env?: Record<string, string | undefined>; drive?: Drive }): { via: "drive"; pid?: number; error?: string } | { via: "opencode" | "none" } {
   const { store, run, wait, outcome } = input
+  // T455: a postponed goal is not continued: it waits for the owner.
+  if (run.status !== "running") return { via: "none" }
   if (run.driver) {
     const prompt = resumeNote(wait, outcome)
     let promptFile: string

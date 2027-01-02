@@ -51,7 +51,7 @@
 //
 // We deliberately do NOT install our own Stop hook in any harness: CLEO's
 // dispatcher owns Stop, and a second entry would tick twice.
-import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync, writeSync } from "node:fs"
+import { rmSync, existsSync, readFileSync, realpathSync, renameSync, writeFileSync, writeSync } from "node:fs"
 import { basename, join, resolve } from "node:path"
 import { writeAtomic } from "../src/util/atomic"
 import pkg from "../package.json"
@@ -78,7 +78,7 @@ import { ownerStatePath, ownerStateReadPaths } from "../src/engine/owner-state"
 import { claimHeld } from "../src/contract/step-order"
 import { heldSteps } from "../src/engine/prerequisites"
 import { clearBlocker, recordProgress, reportBlocker } from "../src/engine/worker-tools"
-import { applyWait, awaitWait, cancelWaitMirror, continueAfterResume, mirrorEvent, mirrorFromEnv, noopMirror, resumeWait, reviveWaits, spawnAwait, storePorts, validateDescriptor, waitBins, waitGeneration, waitLine } from "../src/engine/goal-wait"
+import { keepReceiptToken, receiptTokenPath, applyWait, awaitWait, cancelWaitMirror, continueAfterResume, mirrorEvent, mirrorFromEnv, noopMirror, resumeWait, reviveWaits, spawnAwait, storePorts, validateDescriptor, waitBins, waitGeneration, waitLine } from "../src/engine/goal-wait"
 import { runMcpStdio } from "../src/cli/mcp"
 import { callerOf, takeoverCommand } from "../src/cli/takeover"
 import { harnessSessionFromEnv } from "../src/cli/worker-session"
@@ -287,8 +287,11 @@ if (sub === "--version" || sub === "-v" || sub === "version") {
 // T272 (owner decision D002): the Stop-hook tick and `status` are hot paths, so
 // they keep the bundled copy and never import @cleocode/core.
 // T408: wait, await and a wait's resume read no contract.
+// T467: progress, claim, block and unblock are what a worker calls every turn; they read only the locked contract's steps and essential
+// criteria, which the bundled copy parses as core does (contract parity), and @cleocode/core 2027.1.2 alone takes half a second to import.
 const waitResume = sub === "resume" && argv.includes("--wait")
-if (sub !== "tick" && sub !== "status" && sub !== "active" && sub !== "drive" && sub !== "wait" && sub !== "await" && sub !== "mcp" && !waitResume)
+const bundledOnly = ["tick", "status", "active", "drive", "wait", "await", "mcp", "progress", "claim", "block", "unblock"]
+if (!bundledOnly.includes(sub ?? "") && !waitResume)
   await loadContractProvider().catch((error: unknown) => {
     if (jsonOnce) answer(startRefusal("E_INTERNAL", why(error)).body, 1)
     throw error
@@ -719,14 +722,17 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
       return outcome
     }
     const host = { contractOf: () => undefined, persist, notice: () => {}, blockerRepeats: 3 }
-    if (sub === "block") {
-      const message = reportBlocker(host, live, { key: flag("--key"), reason: flag("--reason"), ...(needsValue ? { needs: needsValue } : {}) })
-      console.error(`ocg block: ${message}`)
-      answer({ ok: true, slug: live.slug, turn: live.turn, blocker: live.blocker ?? null, message }, 0)
+    // T447: a refused run write answers ok: false with its reason, never a recorded blocker that is not on disk.
+    let message: string
+    try {
+      message = sub === "block" ? reportBlocker(host, live, { key: flag("--key"), reason: flag("--reason"), ...(needsValue ? { needs: needsValue } : {}) }) : clearBlocker(host, live)
+    } catch (error) {
+      passEnd(error)
+      console.error(`ocg ${sub}: ${why(error)}`)
+      answer({ ok: false, slug: live.slug, turn: live.turn, reason: why(error) }, 1)
     }
-    const message = clearBlocker(host, live)
-    console.error(`ocg unblock: ${message}`)
-    answer({ ok: true, slug: live.slug, turn: live.turn, blocker: null, message }, 0)
+    console.error(`ocg ${sub}: ${message!}`)
+    answer({ ok: true, slug: live.slug, turn: live.turn, blocker: sub === "block" ? live.blocker ?? null : null, message: message! }, 0)
   }
   const evidence: Record<string, string> = {}
   for (let i = 0; i < argv.length; i++) {
@@ -744,7 +750,13 @@ if (sub === "claim" || sub === "progress" || sub === "block" || sub === "unblock
   }
   live.claim = { at: Date.now(), turn: live.turn, summary, evidence }
   account(atWork(live))
-  store.writeRun(live)
+  const claimed = store.writeRun(live)
+  // T447: a refused write is no claim: say so, and write no claim line.
+  if (!claimed.written) {
+    const reason = `the claim was not recorded: the run write was refused (${(claimed as { reason?: string }).reason ?? "unknown reason"} run). Read the goal's status and claim again.`
+    console.error(`ocg claim: ${reason}`)
+    answer({ ok: false, slug: live.slug, turn: live.turn, reason }, 1)
+  }
   store.ledger(live.slug, { type: "claim", turn: live.turn, source: "ocg-claim", evidence: Object.keys(evidence).length })
   console.error(`ocg claim: recorded on ${live.slug} (turn ${live.turn})`)
   writeStdout(`${JSON.stringify({ ok: true, slug: live.slug, turn: live.turn, criteria: Object.keys(evidence) })}\n`)
@@ -810,12 +822,16 @@ if (sub === "wait") {
   if (caller && caller !== own) waitFail("E_WAIT_SESSION", `goal "${slug}" belongs to harness session ${own}; this shell names ${caller}`, { runId })
   const checked = validateDescriptor(descriptor, run!)
   if (!checked.ok) waitFail(checked.code, checked.reason, { runId, currentGeneration: waitGeneration(run!) })
-  const wait = (checked as Extract<typeof checked, { ok: true }>).wait
+  // T455: an mbx wait's receipt token goes into a file of the goal's own before anything records the wait.
+  const wait = keepReceiptToken(store.locate(slug!), (checked as Extract<typeof checked, { ok: true }>).wait)
   applyWait(run!, wait)
   const detached = !argv.includes("--no-await")
   const mirror = mirrorFromEnv(process.env)
-  if (!storePorts(store, slug!).write(run!, [waitLine(wait, { source: "ocg-wait", evaluator: detached ? "detached" : "none", mirror: mirror !== noopMirror, ...(caller ? { sessionID: caller } : {}) })]))
+  if (!storePorts(store, slug!).write(run!, [waitLine(wait, { source: "ocg-wait", evaluator: detached ? "detached" : "none", mirror: mirror !== noopMirror, ...(caller ? { sessionID: caller } : {}) })])) {
+    // T455: a wait that was not registered keeps no token.
+    rmSync(receiptTokenPath(store.locate(slug!), wait.waitId), { force: true })
     waitFail("E_WAIT_STALE", "run.json changed underneath this wait; nothing was registered, read status and try again", { runId })
+  }
   await mirrorEvent(storePorts(store, slug!), mirror, wait, (m) => m.record(wait))
   const evaluator = detached ? spawnAwait(root, slug!, wait, process.env) : null
   if (evaluator && !evaluator.ok) store.ledger(slug!, { type: "wait-evaluator-failed", waitId: wait.waitId, generation: wait.generation, error: evaluator.error, source: "ocg-wait" })

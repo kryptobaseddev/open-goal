@@ -116,6 +116,8 @@ export type RunState = {
   createdAt: number
   updatedAt: number
   turn: number
+  /** T447: turns whose Stop found the goal resting or waiting; the turn budget does not count them. */
+  restTurns?: number
   activeMs: number
   activeSince: number | null
   usage: { tokens: number; cost: number; baseTokens: number | null; baseCost: number | null }
@@ -262,6 +264,8 @@ const clockRuns = (state: RunState): boolean => isActive(state.status) && !state
 /** Book the active (running/waiting/verifying) wall time up to now. Every write does this before it moves `updatedAt`, or the time off could no longer be told. */
 export function account(state: RunState, now = Date.now()): RunState {
   if (state.activeSince !== null) {
+    // T447: a clock set back leaves the start ahead of now; it is now, so the count goes on instead of standing until the clock catches up.
+    if (state.activeSince > now) state.activeSince = now
     state.activeMs += sinceActive(state, now)
     // Never back: time that is booked is not counted again.
     state.activeSince = clockRuns(state) ? Math.max(now, state.activeSince) : null
@@ -336,7 +340,8 @@ export const budgetUse = (state: RunState, contract: Contract, now = Date.now())
   const active = state.activeMs + sinceActive(state, now)
   const b = contract.budget
   const parts: Array<{ name: "turns" | "wall" | "tokens" | "cost"; used: number; limit: number }> = []
-  if (b.turns) parts.push({ name: "turns", used: state.turn, limit: b.turns })
+  // T447: Stops that found the goal resting or waiting did no work on it, so they spend none of its turns.
+  if (b.turns) parts.push({ name: "turns", used: state.turn - (state.restTurns ?? 0), limit: b.turns })
   if (b.wallMs) parts.push({ name: "wall", used: active, limit: b.wallMs })
   if (b.tokens) parts.push({ name: "tokens", used: state.usage.tokens, limit: b.tokens })
   if (b.cost_usd) parts.push({ name: "cost", used: state.usage.cost, limit: b.cost_usd })

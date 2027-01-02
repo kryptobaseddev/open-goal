@@ -187,11 +187,11 @@ function newGoal(raw: Raw, sources: Loaded[], id: string, now: number, criteria:
   return { slug, text, state, ledger: { type: "start", runId, sessionID: state.sessionID, lock: parsed.lock, ...(oldest.run.base.commit ? { commit: oldest.run.base.commit } : {}), ...(state.harness ? { harness: state.harness } : {}), ...lead, source: "ocg-move", move: id, from: sources.map((s) => ({ goal: s.slug, run: s.run.runId })) } }
 }
 
-/** Stopped, and not by the engine nor by a limit: only a person lifts it. */
 /** T444: a combine keeps the owner's stall rule when a source has one (ownerStallRule), and "continue" when every source continues. Otherwise it
  *  writes none: the parsed default "pause" is no rule of the owner's, and written out it would read as one. */
 const onStallOf = (sources: readonly Loaded[]): { on_stall?: "pause" | "continue" } =>
   sources.some((s) => ownerStallRule(s.raw.autonomy)) ? { on_stall: "pause" } : sources.every((s) => s.contract.autonomy.on_stall === "continue") ? { on_stall: "continue" } : {}
+/** Stopped, and not by the engine nor by a limit: only a person lifts it. */
 const stoppedByPerson = (run: RunState): boolean => ["paused", "needs_review", "blocked"].includes(run.status) && !pausedByEngine(run)
 const leadOf = (run: RunState) => run.parentRun?.id ?? run.parentSessionID
 
@@ -212,7 +212,8 @@ function budgetOf(raw: unknown, at: string): Budget {
 /** Share what is left of a goal's budget among its parts, by their number of criteria, so a split gains none. A budget the plan gives counts as given. */
 function shares(source: Loaded, parts: Array<{ size: number; given?: Budget }>, stays: number, now: number): { parts: Budget[]; rest: Budget; grows: string[] } {
   const { run, contract } = source
-  const used = { turns: run.turn, wallMs: run.activeMs + sinceActive(run, now), tokens: run.usage.tokens, cost_usd: run.usage.cost }
+  // T447: the turns it rested are no work, so a split does not charge them.
+  const used = { turns: run.turn - (run.restTurns ?? 0), wallMs: run.activeMs + sinceActive(run, now), tokens: run.usage.tokens, cost_usd: run.usage.cost }
   const unit = { turns: 1, wallMs: 60_000, tokens: 1, cost_usd: 0.01 }
   const out: Budget[] = parts.map((p) => ({ ...p.given })), rest: Budget = { ...contract.budget }, grows: string[] = []
   for (const key of LIMITS) {
@@ -618,7 +619,10 @@ export async function combineGoals(input: MoveInput, slugs: readonly string[], i
         for (const task of sources.flatMap((s) => list(s.raw.cleo?.tasks))) if (!tasks.has(typeof task === "string" ? task : String((task as Raw).id)) || typeof task !== "string") tasks.set(typeof task === "string" ? task : String((task as Raw).id), task)
         raw.cleo = { ...(sagas.size === 1 ? { saga: [...sagas][0] } : {}), ...(sources.some((s) => s.contract.cleo?.epics?.length) ? { epics: union(...sources.map((s) => s.raw.cleo?.epics)) } : {}), tasks: [...tasks.values()] }
       }
-      const level = AUTONOMY_LEVELS.find((l) => sources.some((s) => s.contract.autonomy.level === l))
+      // The strictest level any source has; a level only when every source has one, or one is conservative: a goal without a level never had
+      // the ceiling a level gives (standard lets an active stall go on), so a combine may not widen it that way.
+      const strictest = AUTONOMY_LEVELS.find((l) => sources.some((s) => s.contract.autonomy.level === l))
+      const level = strictest === "conservative" || sources.every((s) => s.contract.autonomy.level) ? strictest : undefined
       put(raw, "autonomy", same("autonomy") ? first.autonomy : { ...(level ? { level } : {}), questions: sources.some((s) => s.contract.autonomy.questions === "allow") ? "allow" : "defer", amend: sources[0]!.contract.autonomy.amend.filter((c) => sources.every((s) => s.contract.autonomy.amend.includes(c))), ...onStallOf(sources) })
       // T445: the verifier's model and effort, and the agent that works, stand when every goal that names one names the same; else they are named.
       const one = (what: string, of: (s: Loaded) => string | undefined) => {
@@ -642,6 +646,9 @@ export async function combineGoals(input: MoveInput, slugs: readonly string[], i
       const goal = newGoal(raw, sources, id, at, () => Object.fromEntries(sources.flatMap((s, i) => [...s.contract.criteria.map((c) => [maps[i]!.C.get(c.id)!, carried(s, c.id, again, `${into}#${maps[i]!.C.get(c.id)}`)] as const), ...s.contract.invariants.map((c) => [maps[i]!.I.get(c.id)!, { status: "unknown" as const, rejections: 0 }] as const)])), (state) => {
         // What was used stays used, so combining gains no budget.
         state.turn = sources.reduce((n, s) => n + s.run.turn, 0)
+        // T447: and the turns they rested stay rest turns, so the combined goal's budget counts only work.
+        const rested = sources.reduce((n, s) => n + (s.run.restTurns ?? 0), 0)
+        if (rested) state.restTurns = rested
         state.activeMs = sources.reduce((n, s) => n + s.run.activeMs + sinceActive(s.run, at), 0)
         state.usage = { tokens: sources.reduce((n, s) => n + s.run.usage.tokens, 0), cost: sources.reduce((n, s) => n + s.run.usage.cost, 0), baseTokens: null, baseCost: null }
         for (const [i, s] of sources.entries()) for (const [step, value] of Object.entries(s.run.steps)) if (value === "done" && maps[i]!.S.has(step)) state.steps[maps[i]!.S.get(step)!] = value

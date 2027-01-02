@@ -60,6 +60,8 @@ export type GoalStatusJson = {
   /** T408: optional and additive; present only for a waiting run whose host-evaluated wait nobody is checking. */
   waitStall?: WaitStall
   turn: number
+  /** T447: of `turn`, the Stops that found the goal resting or waiting; the turn budget does not count them. Present only when there are any. */
+  restTurns?: number
   reason: string | null
   criteria: StatusCriterion[]
   /** T373: why `criteria` carries no text; absent when the locked contract was read. */
@@ -202,6 +204,7 @@ export function goalStatus(store: Store, now = Date.now(), extras: { cleo?: Cleo
     ...(waiting && isExternalWait(run.wait) && run.wait.evaluation === "host" ? { waitEvaluator: waitEvaluatorStatus(join(store.locate(run.slug), "evidence", run.runId), run.wait) } : {}),
     ...(waitStall ? { waitStall } : {}),
     turn: run.turn,
+    ...(run.restTurns ? { restTurns: run.restTurns } : {}),
     reason: run.reason ?? null,
     criteria,
     ...(lockedContract ? {} : { criteriaReason: view.stepsReason ?? "the locked contract is unavailable" }),
