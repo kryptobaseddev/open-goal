@@ -304,6 +304,38 @@ test("T386: main's parent renamed away and back while git lists the worktrees ke
   expect((await warm(wt, e)).fp).toBe(cold(wt, e))
 })
 
+test("T386: main's parent renamed away and back with a name added in it while git lists the worktrees keeps nothing (its mtime moves too)", async () => {
+  const d = join(scratch, `aba-${++n}`)
+  mkdirSync(join(d, "par"), { recursive: true })
+  const root = join(d, "par", "main")
+  git(d, "init", "-q", "-b", "main", root)
+  writeFileSync(join(root, "a.txt"), "a\n")
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "init")
+  const wt = join(d, "wt")
+  git(root, "worktree", "add", "-q", "-b", `aba-${n}`, wt)
+  const trigger = join(d, "trigger")
+  const par = join(d, "par")
+  const par2 = join(d, "par2")
+  // While this one listing runs, main's parent is at par2 behind a compat symlink, so git prints main as par2/main; once git
+  // printed, the move is undone. Every real path reads the same before and after git ran; only the ancestor's stat line moved.
+  const e = wrapped(`aba-${n}`, {
+    match: "worktree list",
+    before: `if [ -f '${trigger}' ]; then mv '${par}' '${par2}'; ln -s par2 '${par}'; fi`,
+    after: `if [ -f '${trigger}' ]; then rm -f '${trigger}'; rm '${par}'; : > '${par2}/noise'; mv '${par2}' '${par}'; fi`,
+  })
+  await settle()
+  writeFileSync(trigger, "")
+  await warm(wt, e)
+  expect(existsSync(trigger)).toBe(false)
+  expect(existsSync(par2)).toBe(false)
+  await settle()
+  expect((await warm(wt, e)).fp).toBe(cold(wt, e))
+  writeFileSync(join(par, "main", "a.txt"), "EDITED\n")
+  await settle()
+  expect((await warm(wt, e)).fp).toBe(cold(wt, e))
+})
+
 test("T386: a linked worktree's .git symlink swapped to another main and restored while git lists the worktrees keeps nothing", async () => {
   const d = join(scratch, `aba-${++n}`)
   mkdirSync(d, { recursive: true })

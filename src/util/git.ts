@@ -1046,20 +1046,27 @@ const ancestries = (paths: string[]) => {
 }
 /** Whether an ancestry moved between two reads: an entry that appeared, vanished or is another file (device or inode), a symlink that
  *  changed at all (a symlink replaced by another can get the freed inode back, as on ext4), or a directory whose ctime moved while its
- *  mtime did not. Renaming a directory (or changing its mode or owner) moves its ctime alone; adding or removing a name
+ *  mtime did not, or whose ctime moved while the folder above it changed its names (a rename there, perhaps with a name added beside it). Renaming a directory (or changing its mode or owner) moves its ctime alone; adding or removing a name
  *  in it moves both, which is the everyday churn of a home or temp directory and is not a move of the path (the stat set sees a
  *  change that matters inside the repository). */
 function ancestryMoved(was: string, now: string): boolean {
   if (was === now) return false
-  const a = was.split(/[,|]/)
-  const b = now.split(/[,|]/)
-  if (a.length !== b.length) return true
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] === b[i]) continue
-    const [kindA, devA, inoA, mA, cA] = a[i]!.split(":")
-    const [kindB, devB, inoB, mB, cB] = b[i]!.split(":")
-    if (cA === undefined || cB === undefined || kindA !== "d" || kindB !== "d" || devA !== devB || inoA !== inoB) return true
-    if (cA !== cB && mA === mB) return true
+  const walksA = was.split("|")
+  const walksB = now.split("|")
+  if (walksA.length !== walksB.length) return true
+  for (let w = 0; w < walksA.length; w++) {
+    const a = walksA[w]!.split(",")
+    const b = walksB[w]!.split(",")
+    if (a.length !== b.length) return true
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] === b[i]) continue
+      const [kindA, devA, inoA, mA, cA] = a[i]!.split(":")
+      const [kindB, devB, inoB, mB, cB] = b[i]!.split(":")
+      if (cA === undefined || cB === undefined || kindA !== "d" || kindB !== "d" || devA !== devB || inoA !== inoB) return true
+      if (cA !== cB && mA === mB) return true
+      // A rename also moves the mtime of the folder it happens in, the next entry up; a name added beside it as well does not hide it.
+      if (cA !== cB && i + 1 < a.length && a[i + 1]!.split(":")[3] !== b[i + 1]!.split(":")[3]) return true
+    }
   }
   return false
 }
