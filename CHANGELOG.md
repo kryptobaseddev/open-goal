@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- **A turn's transcript entries count once, and a rotation no longer drops the old transcript's last calls (T458).** The transcript cursor remembers the newest entry time it has read instead of the Stop's clock, so an entry written while a Stop ran is not counted again when a later Stop reads a new or rewritten transcript from the start. When the Stop names a new transcript, what was written to the old one after the last turn is read from the old cursor first, and when the old file can no longer be read the turn says so instead of dropping those calls silently.
 - **A worker command or a Stop that names no session no longer acts on another session's goal (T458).**
   - `claim`, `progress`, `block` and `unblock` with no `--session` and no harness session variable fell back to the only live run even when it recorded another session. They now refuse it and name the fix, as the MCP tools already did.
   - A Stop that names no session drove the only live goal whose recorded harness may name none (T457), even when the Stop came from Claude Code or Codex, whose Stops always name their session. The harness the Stop comes from now decides too, and `activeGoalForSession` takes it as `harness` and agrees.

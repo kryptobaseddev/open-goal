@@ -188,16 +188,23 @@ describe.skipIf(!CLEO || !existsSync(DIST))("the same boundary on Codex (install
     mkdirSync(bin, { recursive: true })
     symlinkSync(DIST, join(bin, "cleo-goal"))
     symlinkSync(DIST, join(bin, "ocg"))
-    const env = { ...(process.env as Record<string, string>), PATH: `${bin}:${process.env.PATH ?? ""}`, CLEO_ASK_ENFORCE: "off", GIT_AUTHOR_NAME: "codex", GIT_AUTHOR_EMAIL: "codex@test.invalid", GIT_COMMITTER_NAME: "codex", GIT_COMMITTER_EMAIL: "codex@test.invalid" }
+    // T458: CLEO keeps Codex hooks in CODEX_HOME/hooks.json (its T14999, T13409), so the install writes a Codex home of the test's own,
+    // never the user's ~/.codex.
+    const codexHome = join(root, "codex-home")
+    mkdirSync(codexHome, { recursive: true })
+    const env = { ...(process.env as Record<string, string>), PATH: `${bin}:${process.env.PATH ?? ""}`, CODEX_HOME: codexHome, CLEO_ASK_ENFORCE: "off", GIT_AUTHOR_NAME: "codex", GIT_AUTHOR_EMAIL: "codex@test.invalid", GIT_COMMITTER_NAME: "codex", GIT_COMMITTER_EMAIL: "codex@test.invalid" }
     expect(spawn(["git", "init", "-q", "-b", "main"], root, env).code).toBe(0)
     expect(spawn(["git", "add", "."], root, env).code).toBe(0)
     expect(spawn(["git", "commit", "-q", "-m", "chore: seed"], root, env).code).toBe(0)
     expect(spawn([CLEO!, "init", "--name", "codex-proof"], root, env).code).toBe(0)
 
-    const hooksPath = join(root, ".codex", "hooks.json")
-    const hooks = JSON.parse(readFileSync(hooksPath, "utf8")) as { hooks?: Record<string, unknown> }
-    delete hooks.hooks?.Stop
-    writeFileSync(hooksPath, JSON.stringify(hooks, null, 2))
+    const hooksPath = join(codexHome, "hooks.json")
+    // cleo init writes no Codex hooks; a Stop hook from an earlier install would hide what this install adds.
+    if (existsSync(hooksPath)) {
+      const hooks = JSON.parse(readFileSync(hooksPath, "utf8")) as { hooks?: Record<string, unknown> }
+      delete hooks.hooks?.Stop
+      writeFileSync(hooksPath, JSON.stringify(hooks, null, 2))
+    }
     const install = spawn([CLEO!, "goal", "install", "--harness", "codex"], root, env)
     expect(install.code).toBe(0)
     const installed = JSON.parse(install.stdout) as { success: boolean; data: { harness: string; delivery: { provider: string; status: string; target: string } } }
