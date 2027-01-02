@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { spawn , spawnSync } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -8,7 +9,7 @@ import { initialRun, type RunState } from "../../src/engine/state"
 import { Store } from "../../src/engine/store"
 import { decide } from "../../src/engine/loop"
 import { scheduleWait, type WorkerToolHost } from "../../src/engine/worker-tools"
-import { applyWait, awaitWait, cancelWaitMirror, claimMarker, TAKEOVER_LOCK_STALE_MS, cleoCliMirror, markerStaleMs, type WaitPorts, continueAfterResume, evaluateWait, mirrorFromEnv, nextDelay, noopMirror, resumeWait, reviveWaits, spawnAwait, storePorts, validateDescriptor, waitLine, waitStallOf, type CleoWaitMirror, type WaitExec } from "../../src/engine/goal-wait"
+import { applyWait, awaitWait, processStart, cancelWaitMirror, claimMarker, TAKEOVER_LOCK_STALE_MS, cleoCliMirror, markerStaleMs, type WaitPorts, continueAfterResume, evaluateWait, mirrorFromEnv, nextDelay, noopMirror, resumeWait, reviveWaits, spawnAwait, storePorts, validateDescriptor, waitLine, waitStallOf, type CleoWaitMirror, type WaitExec } from "../../src/engine/goal-wait"
 import { goalState } from "../../src/cli/goal-state"
 import { runTick } from "../../src/cli/tick"
 
@@ -327,7 +328,8 @@ test("T425: a paused evaluator replaced by a live successor makes no later check
   const bGate = new Promise<void>((resolve) => { releaseB = resolve })
   const aPorts = tracked("A", storePorts(p.store, "demo"))
   const bPorts = tracked("B", storePorts(new Store(p.root), "demo"))
-  const resultA = awaitWait({ ports: aPorts, waitId: "w1", generation: 1, pid: 1000, now: () => now,
+  // Pids no process has: A is a holder that is gone (T416: a live process with its own start would keep its claim).
+  const resultA = awaitWait({ ports: aPorts, waitId: "w1", generation: 1, pid: 999_001, now: () => now,
     sleep: async () => { signalA(); await aGate }, exec: exec("A"), resume: (outcome) => {
       resumed.push("A")
       return resumeWait(aPorts, { waitId: outcome.waitId, generation: outcome.generation, outcome })
@@ -336,7 +338,7 @@ test("T425: a paused evaluator replaced by a live successor makes no later check
   const dir = join(p.store.locate("demo"), "evidence", "r1")
   const old = new Date(now - markerStaleMs(wait) - 1000)
   utimesSync(join(dir, "await-claim-w1-1"), old, old)
-  const resultB = awaitWait({ ports: bPorts, waitId: "w1", generation: 1, pid: 2000, now: () => now,
+  const resultB = awaitWait({ ports: bPorts, waitId: "w1", generation: 1, pid: 999_002, now: () => now,
     sleep: async () => { signalB(); await bGate }, exec: exec("B"), resume: (outcome) => {
       resumed.push("B")
       return resumeWait(bPorts, { waitId: outcome.waitId, generation: outcome.generation, outcome })
@@ -645,7 +647,7 @@ test("T408: a real race: resume with an outcome while the await loop writes wait
   expect(p.store.readRun("demo")).toMatchObject({ status: "running", waitGeneration: 2 })
 })
 
-test("T408: a claim marker unrefreshed past its stale window is taken over even when its pid is alive (pid reuse); the loop refreshes it", async () => {
+test("T408: a claim marker unrefreshed past its stale window is taken over even when its pid is alive (pid reuse, T416: a process with another start); the loop refreshes it", async () => {
   const p = project()
   const wait = register(p, KINDS.ci!)
   const dir = join(p.store.locate("demo"), "evidence", "r1")
@@ -655,13 +657,72 @@ test("T408: a claim marker unrefreshed past its stale window is taken over even 
   // A live pid (this process) holds it, freshly: refused.
   expect(claimMarker(dir, name, process.pid)).toBe(true)
   expect(claimMarker(dir, name, 4242, staleMs)).toBe(false)
-  // The same marker with no heartbeat for longer than the window: dead whatever the pid says.
+  // The same marker with no heartbeat for longer than the window, its pid now another process's (another start): dead.
+  const marker = JSON.parse(readFileSync(join(dir, name), "utf8"))
+  expect(typeof marker.processStart).toBe("string")
+  writeFileSync(join(dir, name), JSON.stringify({ ...marker, processStart: "Thu Jan  1 00:00:00 1970" }))
   const old = new Date(Date.now() - staleMs - 60_000)
   utimesSync(join(dir, name), old, old)
   const c = clock()
   expect(await awaitWait({ ports: storePorts(p.store, "demo"), waitId: "w1", generation: 1, exec: GREEN.exec, now: c.now, sleep: c.sleep })).toMatchObject({ result: "resolved" })
   expect(Date.now() - statSync(join(dir, name)).mtimeMs).toBeLessThan(staleMs)
   expect(readdirSync(dir).filter((f) => f.includes(".dead-"))).toEqual([])
+})
+
+test("T416: a wall clock set forward does not replace a live holder: the same process, with the same start, keeps its claim", () => {
+  const dir = mkdtempSync(join(tmpdir(), "goal-wait-clock-"))
+  const holder = spawn("sleep", ["30"])
+  try {
+    expect(claimMarker(dir, "m", holder.pid!)).toBe(true)
+    // every marker ages at once when the clock jumps an hour ahead
+    const old = new Date(Date.now() - 3_600_000)
+    utimesSync(join(dir, "m"), old, old)
+    expect(claimMarker(dir, "m", 4242, 60_000)).toBe(false)
+    // once the holder is gone, the marker is taken over
+    holder.kill("SIGKILL")
+    Bun.sleepSync(200)
+    expect(claimMarker(dir, "m", 4242, 60_000)).toBe(true)
+  } finally {
+    holder.kill("SIGKILL")
+  }
+})
+
+test("T416: a process's start reads the same whatever the caller's time zone, and on Linux comes from /proc", () => {
+  const read = (tz: string) => spawnSync(process.execPath, ["-e", `const { processStart } = await import(${JSON.stringify(join(import.meta.dir, "../../src/engine/goal-wait"))}); process.stdout.write(String(processStart(${process.pid})))`], { encoding: "utf8", env: { ...process.env, TZ: tz, LANG: tz === "UTC" ? "C" : "de_DE.UTF-8" } }).stdout
+  const here = read("UTC")
+  expect(here).not.toBe("undefined")
+  expect(read("Pacific/Kiritimati")).toBe(here)
+  if (process.platform === "linux") expect(here).toMatch(/^linux:[0-9a-f-]+:\d+$/)
+  expect(processStart(999_999)).toBeUndefined()
+})
+
+test("T408: a resume that loses the race to another process's resume answers already resumed only when the winner's line proves it", async () => {
+  // Between the loser's read and its write, another process moves the run past this generation and clears the wait. What it
+  // journals decides the answer: this wait's wait-resumed line (even late), a successor's, or nothing (a take-over).
+  for (const kind of ["line", "late line", "successor", "nothing"] as const) {
+    const p = project()
+    const wait = register(p, KINDS.ci!)
+    const outcome = { version: 1 as const, waitId: wait.waitId, generation: wait.generation, observedAt: 2_000, outcome: "resolved" as const }
+    const mine = storePorts(p.store, "demo")
+    const other = storePorts(new Store(p.root), "demo")
+    let raced = false
+    const loser: WaitPorts = { ...mine, write: (run, announce) => {
+      if (!raced) {
+        raced = true
+        const won = other.read()!
+        won.waitGeneration = wait.generation + (kind === "successor" ? 2 : 1)
+        won.wait = undefined
+        won.status = "running"
+        const line = { type: "wait-resumed", waitId: wait.waitId, generation: wait.generation, outcome }
+        const succ = { type: "wait-resumed", waitId: "w-next", generation: wait.generation + 1, outcome: { ...outcome, waitId: "w-next", generation: wait.generation + 1 } }
+        expect(other.write(won, kind === "line" ? [line] : kind === "successor" ? [succ] : [])).toBe(true)
+        if (kind === "late line") setTimeout(() => other.ledger(line), 30)
+      }
+      return mine.write(run, announce)
+    } }
+    const result = await resumeWait(loser, { waitId: wait.waitId, generation: wait.generation, outcome })
+    expect(result, kind).toMatchObject({ ok: false, code: kind === "line" || kind === "late line" ? "E_WAIT_ALREADY_RESUMED" : "E_WAIT_STALE_GENERATION" })
+  }
 })
 
 test("T408: concurrent takeovers of one dead marker (separate processes) have exactly one winner", async () => {
